@@ -1100,7 +1100,13 @@ wifi_took() {
 	got=$T/newroot/etc/wpa_supplicant/wpa_supplicant.conf
 	[ -f "$got" ] && [ ! -L "$got" ] && cmp -s "$got" "$W/$1" && [ "$(stat -c %a "$got")" = 600 ]
 	verdict $? "stage 1 installs the $1 Wi-Fi profile with mode 600, $2"
-	expect_test "no temporary Wi-Fi file is left in the new root, $2" "$(ls -A "$T/newroot/etc/wpa_supplicant")" = wpa_supplicant.conf
+	kept=$T/newroot/etc/wpa_supplicant/fallback.conf
+	if [ -n "${3:-}" ]; then
+		[ -f "$kept" ] && [ ! -L "$kept" ] && cmp -s "$kept" "$W/$3" && [ "$(stat -c %a "$kept")" = 600 ]
+		verdict $? "stage 1 keeps the replaced $3 configuration as fallback networks with mode 600, $2"
+		rm -f "$kept"
+	fi
+	expect_test "no other Wi-Fi file is left in the new root, $2" "$(ls -A "$T/newroot/etc/wpa_supplicant")" = wpa_supplicant.conf
 	expect_test "the stored Wi-Fi profiles keep their contents, owner and modes, $2" "$(wifi_snapshot)" = "$WIFI_BEFORE"
 	! grep -qF -e "$WIFI_KEY_ACTIVE" -e "$WIFI_KEY_PREV" -e "$WIFI_KEY_CORRUPT" "$T/log" "$T/events" "$T/out"
 	verdict $? "no Wi-Fi key reaches the log, the events or the output, $2"
@@ -1149,6 +1155,32 @@ data_left() {
 	! grep -q ubifs "$T/events" && [ -f "$N/data-skipped" ] && [ "$(cat "$T/newroot/etc/wpa_supplicant/wpa_supplicant.conf")" = own ] &&
 		[ "$(cat "$T/newroot/root/.ssh/authorized_keys")" = own ] && grep -q "leaving userdata alone" "$T/log"
 	verdict $? "stage 1 leaves userdata alone and tells the system: $1"
+}
+
+cache_volume() {
+	d=$T/nand/ubi0/ubi0_$1
+	mkdir -p "$d"
+	echo cache > "$d/name"
+	[ -z "$2" ] || echo "$2" > "$d/usable_eb_size"
+	case "$2" in '' | *[!0-9]*) lebs=516096 ;; *) lebs=$(($2 * ${4:-2})) ;; esac
+	{
+		head -c "$lebs" /dev/zero | tr '\000' '\377'
+		printf "$3"
+		head -c 4096 /dev/zero | tr '\000' '\377'
+	} > "$T/dev/ubi0_$1"
+}
+
+skip_record() {
+	printf '%s' "$1"
+	i=${#1}
+	while [ "$i" -lt 64 ]; do
+		printf '%s' "${2:-\\n}"
+		i=$((i + 1))
+	done
+}
+
+data_reason() {
+	expect_test "stage 1 tells the system why it left userdata alone: $2" "$(cat "$N/data-skipped" 2> /dev/null)" = "$1"
 }
 
 data_tests() {
@@ -1201,12 +1233,58 @@ data_tests() {
 		data_used "a fail count ${want%%:*}"
 	done
 
+	both="chosen opendot,boot-reason 'both-failing\\000'"
+	set_record=$(skip_record 'opendot-data-skip 1 probing')
+	data_case "both slots failing and no skip marker" "image_has marker wifi keys; cache_volume 7 258048 ''; $both"
+	data_left "both slots failing and no skip marker"
+	data_reason failing "both slots failing and no skip marker"
+	for leb in 64 4096 258048; do
+		data_case "a skip marker in a cache volume with LEBs of $leb bytes" "image_has marker wifi keys; cache_volume 7 $leb '$set_record'"
+		data_left "a skip marker, LEBs of $leb bytes"
+		data_reason marked "a skip marker, LEBs of $leb bytes"
+		grep -q "userdata is marked as not mounting" "$T/log"
+		verdict $? "stage 1 logs the skip marker, LEBs of $leb bytes"
+	done
+	data_case "a skip marker and both slots failing" "image_has marker wifi keys; cache_volume 7 258048 '$set_record'; $both"
+	data_left "a skip marker and both slots failing"
+	data_reason marked "a skip marker and both slots failing"
+	data_case "a skip marker, image without the switch" "image_has wifi keys; cache_volume 7 258048 '$set_record'"
+	data_used "a skip marker, image without the switch"
+	for part in wifi keys; do
+		data_case "a skip marker, image with only its own $part" "image_has marker $part; cache_volume 7 258048 '$set_record'"
+		data_used "a skip marker, image with only its own $part"
+	done
+	for other in "a cleared marker:$(skip_record 'opendot-data-skip 1 clear')" "an erased LEB:" \
+		"a marker padded with zero bytes:$(skip_record 'opendot-data-skip 1 probing' '\\000')" \
+		"a marker padded with spaces:$(skip_record 'opendot-data-skip 1 probing' ' ')" \
+		"a marker of another version:$(skip_record 'opendot-data-skip 2 probing')" \
+		"a marker with a byte before it:x$(skip_record 'opendot-data-skip 1 probing')" \
+		"a marker cut short:opendot-data-skip 1 probing\\n"; do
+		data_case "${other%%:*} in the cache volume" "image_has marker wifi keys; cache_volume 7 258048 '${other#*:}'"
+		data_used "${other%%:*}"
+	done
+	for lebs in 1 3; do
+		data_case "a skip marker in LEB $lebs of the cache volume" "image_has marker wifi keys; cache_volume 7 258048 '$set_record' $lebs"
+		data_used "a skip marker in LEB $lebs"
+	done
+	for size in "no LEB size:" "a LEB size that is not a number:4096x" "a LEB size of zero:0" "a LEB size that 64 does not divide:4000"; do
+		data_case "a skip marker and ${size%%:*}" "image_has marker wifi keys; cache_volume 7 '${size#*:}' '$set_record'"
+		data_used "a skip marker and ${size%%:*}"
+	done
+	data_case "two cache volumes with a skip marker" "image_has marker wifi keys; cache_volume 7 258048 '$set_record'; cache_volume 8 258048 '$set_record'"
+	data_used "two cache volumes with a skip marker"
+	data_case "a skip marker in a cache volume without a device" "image_has marker wifi keys; cache_volume 7 258048 '$set_record'; rm \$T/dev/ubi0_7"
+	data_used "a cache volume without a device"
+	data_case "a volume of another name with a skip marker" "image_has marker wifi keys; cache_volume 7 258048 '$set_record'; echo cache2 > \$T/nand/ubi0/ubi0_7/name"
+	data_used "a volume of another name with a skip marker"
+
 	data_case "userdata that does not mount" 'image_has marker wifi keys; : > $T/nand/no_userdata'
 	[ ! -e "$N/data-skipped" ] && [ "$(cat "$T/newroot/root/.ssh/authorized_keys")" = own ] && grep -q "userdata did not mount read-only" "$T/log"
 	verdict $? "the settings of the image stay when userdata does not mount"
 	data_case "userdata that does not unmount" 'image_has marker wifi keys; : > $T/nand/busy_userdata'
 	grep -qx 'umount -l /mnt/data' "$T/events" && [ -f "$N/data-skipped" ]
 	verdict $? "userdata that does not unmount is detached and the system leaves it alone"
+	data_reason busy "userdata that does not unmount"
 	case_tree b 0
 	: > "$T/nand/busy_userdata"
 	run
@@ -1236,12 +1314,12 @@ wifi_tests() {
 
 	for slot in a b; do
 		wifi_case "$slot" "slot $slot with stored Wi-Fi profiles" 'wifi_put wpa_supplicant.conf active; wifi_put wpa_supplicant.conf.prev prev'
-		wifi_took active "slot $slot"
+		wifi_took active "slot $slot" techo5
 	done
 	wifi_case b "a previous Wi-Fi profile without an active one" 'wifi_put wpa_supplicant.conf.prev prev'
-	wifi_took prev "no active profile"
+	wifi_took prev "no active profile" techo5
 	wifi_case b "a corrupt active Wi-Fi profile and a valid previous one" 'wifi_put wpa_supplicant.conf corrupt; wifi_put wpa_supplicant.conf.prev prev'
-	wifi_took prev "corrupt active profile"
+	wifi_took prev "corrupt active profile" techo5
 	wifi_case b "corrupt active and previous Wi-Fi profiles" 'wifi_put wpa_supplicant.conf corrupt; wifi_put wpa_supplicant.conf.prev corrupt'
 	wifi_took techo5 "both profiles corrupt"
 	wifi_case b "an active Wi-Fi profile that is a link" 'wifi_put ../elsewhere.conf active; ln -s ../elsewhere.conf $D/wpa_supplicant.conf; wifi_put wpa_supplicant.conf.prev prev'
@@ -1253,10 +1331,30 @@ wifi_tests() {
 	printf 'country=CZ\n' > "$W/region"
 	cat "$W/active" >> "$W/region"
 	wifi_case a "a saved profile with an existing country" 'wifi_put wpa_supplicant.conf active; echo "echo country=CZ > /mnt/data/techo5-linux/wpa_supplicant.conf" > $T/nand/at_userdata'
-	wifi_took region "country retained"
+	printf 'country=CZ\n' > "$W/country"
+	wifi_took region "country retained" country
 	printf 'country=invalid\n' > "$W/invalid"
 	wifi_case a "an ambiguous regulatory setting" 'wifi_put wpa_supplicant.conf active; echo "echo country=invalid > /mnt/data/techo5-linux/wpa_supplicant.conf" > $T/nand/at_userdata'
 	wifi_took invalid "unrecognized country leaves the initial file alone"
+	printf 'own\n' > "$W/own"
+	printf 'own\n\nnetwork\n' > "$W/own-techo5"
+	own='echo "echo own > /newroot/etc/wpa_supplicant/wpa_supplicant.conf; echo stale > /newroot/etc/wpa_supplicant/fallback.conf" > $T/nand/at_overlay'
+	wifi_case b "an image with its own Wi-Fi, a TECHO5 profile and a stored profile" "wifi_put wpa_supplicant.conf active; $own"
+	wifi_took active "own, TECHO5 and stored" own-techo5
+	printf 'own\nnetwork\n' > "$W/cut-techo5"
+	cut='echo "printf own > /newroot/etc/wpa_supplicant/wpa_supplicant.conf" > $T/nand/at_overlay'
+	wifi_case b "an image whose own Wi-Fi file has no last newline, a TECHO5 profile and a stored profile" "wifi_put wpa_supplicant.conf active; $cut"
+	wifi_took active "own without a last newline, TECHO5 and stored" cut-techo5
+	wifi_case b "an image with its own Wi-Fi and a TECHO5 profile" "$own"
+	wifi_took techo5 "own and TECHO5" own
+	wifi_case b "an image with its own Wi-Fi and a stored profile" "wifi_put wpa_supplicant.conf active; $own; echo 'rm /mnt/data/techo5-linux/wpa_supplicant.conf' > \$T/nand/at_userdata"
+	wifi_took active "own and stored" own
+	wifi_case b "an image with its own Wi-Fi and nothing in userdata" "$own; echo 'rm /mnt/data/techo5-linux/wpa_supplicant.conf' > \$T/nand/at_userdata"
+	expect_test "an image's own Wi-Fi configuration stays without fallback networks when userdata has none" \
+		"$(cat "$T/newroot/etc/wpa_supplicant/wpa_supplicant.conf"; ls -A "$T/newroot/etc/wpa_supplicant")" = "own
+wpa_supplicant.conf"
+	wifi_case b "an image with its own Wi-Fi and corrupt stored profiles" "wifi_put wpa_supplicant.conf corrupt; $own"
+	wifi_took techo5 "own, TECHO5 and corrupt stored" own
 }
 
 init_tests() {

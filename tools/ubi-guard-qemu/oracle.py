@@ -10,8 +10,9 @@ VOLS = [("uboot_a", 4), ("uboot_b", 4), ("tee1", 3), ("tee2", 3), ("idme_nand", 
 NAMES = [n for n, _ in VOLS]
 CACHE_UNMAPPED = (0, 1, 5, 19)
 MTDS = ["part0", "part1", "part2", "part3", "part4", "part5", "part6", "ubi0"]
-OPS = ["volup", "volup0", "ebmap", "ebch", "ebch1", "ebch2", "ebchz", "ebunmap", "eber",
+OPS = ["volup", "volup0", "ebunmap", "eber", "ebmap", "ebch", "ebch1", "ebch2", "ebchz",
        "directwrite"]
+UPDATES = ("volup", "volup0")
 CHANGE_LNUM = {"ebch": 0, "ebch1": 1, "ebch2": 2, "ebchz": 0}
 CACHE_ALLOWED = ("ebch", "ebch1")
 FIRST_CHECKED = ("volup", "volup0", "ebch", "ebch1", "ebch2", "ebchz")
@@ -83,7 +84,34 @@ def padded(n, tag):
 
 
 def cache_change_digest():
-    return cache_digest({0: padded(STAMP, vi_of("cache")), 1: padded(4096, 50 + OPS.index("ebch1"))})
+    lebs = {CHANGE_LNUM[op]: padded(4096, 50 + OPS.index(op)) for op in CACHE_ALLOWED}
+    lebs[0] = padded(STAMP, vi_of("cache"))
+    return cache_digest(lebs)
+
+
+def slot_change_digest(vi):
+    lebs = {0: padded(STAMP, vi), 1: padded(4096, 50 + OPS.index("ebch1")),
+            2: padded(4096, 50 + OPS.index("ebch2"))}
+    crc = 0
+    for leb in sample(VOLS[vi][1]):
+        crc = zlib.crc32(lebs.get(leb, None) or seed_leb(vi, leb), crc)
+    return "%08x" % crc
+
+
+def updated_digest(vi):
+    crc = 0
+    first = padded(4096, 50 + OPS.index("volup"))
+    for leb in sample(VOLS[vi][1]):
+        crc = zlib.crc32(first if leb == 0 else b"\xff" * USABLE, crc)
+    return "%08x" % crc
+
+
+def layout_peb(leb):
+    return (leb * 7 + 3) % PEBS
+
+
+def changed_digest(vi):
+    return cache_change_digest() if VOLS[vi][0] == "cache" else slot_change_digest(vi)
 
 
 def leb_crc(vi, leb):
@@ -145,14 +173,14 @@ def sweep_expect(mode, prot, ro=False, text=None):
         p = n in prot
         chg = guarded and n == "cache" and not p
         for op in OPS:
-            refused = p or (chg and op not in CACHE_ALLOWED)
+            refused = p or (guarded and op in UPDATES) or (chg and op not in CACHE_ALLOWED)
             if refused:
                 res = "EPERM"
                 if ro and (op not in FIRST_CHECKED or (chg and op == "ebchz")):
                     res = "EROFS"
             else:
                 res = "EROFS" if ro else "OK"
-            if op == "ebmap" and refused and mapped0(n):
+            if op == "ebmap" and mapped0(n) and (p or ro):
                 res = "EBADMSG"
             if CHANGE_LNUM.get(op, 0) >= count:
                 res = "EINVAL"
@@ -169,8 +197,8 @@ def sweep_expect(mode, prot, ro=False, text=None):
     for i, (n, _) in enumerate(VOLS):
         if n in prot or ro:
             d = seed_digest(i)
-        elif guarded and n == "cache":
-            d = cache_change_digest()
+        elif guarded:
+            d = changed_digest(i)
         else:
             d = stamp_digest(i)
         e["%s.final" % n] = d

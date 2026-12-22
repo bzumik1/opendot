@@ -14,6 +14,9 @@ MAX_KEY_FILE=256
 COPY_BLOCKS=16
 WRITABLE=etc/opendot/writable-data
 SKIPPED=etc/opendot/data-skipped
+SKIP_MARKER='opendot-data-skip 1 probing'
+SKIP_LEB=2
+SKIP_BYTES=64
 
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
@@ -87,16 +90,25 @@ take_wifi() {
 	wifi_file=$wifi_dir/wpa_supplicant.conf
 	wifi_store=$DATA/opendot
 	wifi_agent=$NEWROOT/usr/bin/opendot-agent
-	take "$DATA/techo5-linux/wpa_supplicant.conf" "$wifi_file" 0600 ||
-		take "$DATA/misc/wifi/wpa_supplicant.conf" "$wifi_file" 0600
+	wifi_kept=$wifi_dir/fallback.conf
+	rm -f "$wifi_kept" "$wifi_kept.new"
+	[ ! -f "$wifi_file" ] || [ -L "$wifi_file" ] || [ ! -s "$wifi_file" ] || cat "$wifi_file" > "$wifi_kept.new"
+	if take "$DATA/techo5-linux/wpa_supplicant.conf" "$wifi_file" 0600 ||
+		take "$DATA/misc/wifi/wpa_supplicant.conf" "$wifi_file" 0600; then
+		[ ! -s "$wifi_kept.new" ] || mv "$wifi_kept.new" "$wifi_kept"
+	fi
+	rm -f "$wifi_kept.new"
 	[ -d "$wifi_store" ] && [ ! -L "$wifi_store" ] || return 0
 	[ -f "$wifi_store/wpa_supplicant.conf" ] || [ -f "$wifi_store/wpa_supplicant.conf.prev" ] || return 0
+	[ ! -f "$wifi_file" ] || [ -L "$wifi_file" ] || [ ! -s "$wifi_file" ] || cat "$wifi_file" > "$wifi_kept.new"
 	if [ -f "$wifi_agent" ] && [ -x "$wifi_agent" ] && [ ! -L "$wifi_agent" ] &&
 		mkdir -p "$wifi_dir" && "$wifi_agent" stage1-wifi < /dev/null > /dev/null 2>&1; then
+		[ ! -s "$wifi_kept.new" ] || { [ ! -s "$wifi_kept" ] || echo; cat "$wifi_kept.new"; } >> "$wifi_kept"
 		log "loaded the saved OpenDot Wi-Fi profile"
 	else
 		log "OpenDot Wi-Fi profile unavailable; keeping the initial configuration"
 	fi
+	rm -f "$wifi_kept.new"
 }
 
 ca_writable() {
@@ -276,9 +288,24 @@ both_failing() {
 	return 1
 }
 
+data_marked() {
+	marked=
+	for v in /sys/class/ubi/ubi0/ubi0_*; do
+		[ "$(cat "$v/name" 2> /dev/null)" = cache ] || continue
+		[ -z "$marked" ] || return 1
+		marked=$v
+	done
+	[ -n "$marked" ] || return 1
+	leb=$(cat "$marked/usable_eb_size" 2> /dev/null)
+	case "$leb" in '' | *[!0-9]*) return 1 ;; esac
+	[ "$leb" -ge "$SKIP_BYTES" ] && [ $((leb % SKIP_BYTES)) -eq 0 ] || return 1
+	[ "$(dd if="/dev/${marked##*/}" bs="$SKIP_BYTES" skip=$((leb / SKIP_BYTES * SKIP_LEB)) count=1 2> /dev/null |
+		tr '\000' '?')" = "$SKIP_MARKER" ]
+}
+
 skip_data() {
 	mkdir -p "$NEWROOT/${SKIPPED%/*}"
-	: > "$NEWROOT/$SKIPPED"
+	echo "$1" > "$NEWROOT/$SKIPPED"
 }
 
 publish_identity() {
@@ -353,9 +380,18 @@ mount -t overlay overlay -o lowerdir=/mnt/lower,upperdir=/mnt/overlay/upper,work
 umask 077
 writable=0
 [ "$handoff" = unmanaged ] || [ ! -f "$NEWROOT/$WRITABLE" ] || writable=1
-if [ "$writable" = 1 ] && both_failing && own_access; then
-	log "both slots keep failing; leaving userdata alone and using the image's own settings"
-	skip_data
+skip=
+if [ "$writable" = 1 ] && own_access; then
+	if data_marked; then
+		skip=marked
+		log "userdata is marked as not mounting; leaving userdata alone and using the image's own settings"
+	elif both_failing; then
+		skip=failing
+		log "both slots keep failing; leaving userdata alone and using the image's own settings"
+	fi
+fi
+if [ -n "$skip" ]; then
+	skip_data "$skip"
 elif mount -t ubifs -o ro,nosuid,nodev,noexec ubi0:userdata "$DATA" > /dev/kmsg 2>&1; then
 	take_wifi
 	take_keys
@@ -371,7 +407,7 @@ elif mount -t ubifs -o ro,nosuid,nodev,noexec ubi0:userdata "$DATA" > /dev/kmsg 
 			fail "userdata did not unmount"
 		fi
 		log "userdata did not unmount; it was detached and stays unused in this boot"
-		skip_data
+		skip_data busy
 	fi
 else
 	log "userdata did not mount read-only; using the image's own settings"

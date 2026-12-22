@@ -1,0 +1,5 @@
+fbc2427b39051f55b9bdead21b97e54c978736a4e3b18db8e409cb2d7af0f80c  0001-c1-guard-refuses-volume-update.patch
+2e857f1aca423b9a1eebec49695dc869486d2e92cdc90b6773418f7504300cbf  0002-h1-guard-text-with-userdata.patch
+c90e61513e0ded6cf875942b7e93364d75dc3d7dedc1ec3abe3351739931f411  0003-h2-ota-keys-from-data-mount.patch
+e03b6bafbdccc75a1f270ae97c505f88139f344ffe792f0ae762ed6d2dec13b7  0004-m1-stop-data-before-system-update.patch
+9dedd32918d2c394f659a8cbbec6f4995f3f9c520c8bf336a5a3ed3ccf5f0b34  0005-m1-stop-data-before-loader-update.patch

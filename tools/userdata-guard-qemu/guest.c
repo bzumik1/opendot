@@ -263,6 +263,20 @@ static int vol_update(const char *name, int tag)
 	return r;
 }
 
+static int vol_change(const char *name, int tag)
+{
+	struct vol *v = byname(name);
+	int r = leb_change(v, 0, 8192, tag);
+
+	if (!r) {
+		r = peek(v, 0, 8192, buf);
+		fill(buf2, 8192, tag);
+		if (!r && memcmp(buf, buf2, 8192))
+			r = -EBADMSG;
+	}
+	return r;
+}
+
 static void finals(const char *skip)
 {
 	int i;
@@ -339,11 +353,9 @@ static void live_refusals(void)
 		err = 0;
 		for (op = 0; op < NOPS; op++) {
 			r = op_run(v, op, &prop);
-			if (r == -EPERM || (op == OP_EBMAP && r == -EBADMSG && !own))
+			if (own ? r == -EBUSY : r == -EPERM || (op == OP_EBMAP && r == -EBADMSG))
 				continue;
-			if (op_leb(op) >= v->lebs && r == -EINVAL)
-				continue;
-			if (own && r == -EBUSY)
+			if (!own && op_leb(op) >= v->lebs && r == -EINVAL)
 				continue;
 			if (bad < 0) {
 				bad = op;
@@ -471,6 +483,7 @@ static void scn_rw(void)
 	layout_digest(after, sizeof(after));
 	rec("control.log", "%s", sum.layout > base ? "layout written" : "nothing");
 	rec("control.digest", "%s", strcmp(before, after) ? "changed" : "same");
+	rec("change.boot_b", "%s", en(vol_change("boot_b", 8)));
 	rec("stop", "%s", en(remounted(MS_RDONLY)));
 	rec("save.stopped", "%d", save(0, 99));
 	rec("umount", "%s", en(unmounted()));
@@ -487,7 +500,7 @@ static void scn_after(void)
 	rec("stored.ca", "%d", stored(1, "/data/opendot"));
 	rec("save", "%d", save(0, 500));
 	rec("stored.new", "%d", stored(0, "/data/opendot"));
-	rec("update.boot_b", "%s", en(vol_update("boot_b", 9)));
+	rec("change.boot_b", "%s", en(vol_change("boot_b", 9)));
 	rec("umount", "%s", en(unmounted()));
 	rec("ro_mode", "%d", sysint("/sys/class/ubi/ubi0/ro_mode"));
 	finals("userdata,boot_b");
@@ -570,6 +583,37 @@ static void scn_empty_ro(void)
 	finals("userdata");
 }
 
+static void scn_wipe(void)
+{
+	struct vol *u;
+	int fd, l, r = 0;
+
+	pre();
+	u = byname("userdata");
+	syn("logreset");
+	fd = open_retry(u->node, O_RDWR);
+	if (fd < 0)
+		r = -errno;
+	for (l = 0; !r && l < u->lebs; l++)
+		r = ioc(fd, UBI_IOCEBER, &l);
+	if (fd >= 0)
+		close(fd);
+	rec("wipe", "%s", en(r));
+	rec("wipe.flash", "%s", logcount() ? "written" : "0");
+	recdigest("userdata.wiped", u);
+	if (!r) {
+		rec("mount.rw", "%s", en(mounted(0)));
+		rec("keep.write", "%s", en(wfile("/data/keep", 20000, 400)));
+		sync();
+		rec("umount", "%s", en(unmounted()));
+	}
+	rec("mount.ro", "%s", en(mounted(MS_RDONLY)));
+	keep("keep.first");
+	rec("umount.again", "%s", en(unmounted()));
+	rec("ro_mode", "%d", sysint("/sys/class/ubi/ubi0/ro_mode"));
+	finals("userdata");
+}
+
 static void scn_werr(void)
 {
 	char c[64];
@@ -585,7 +629,7 @@ static void scn_werr(void)
 	rec("fired", "%s", proc_count("fired ") > 0 ? "yes" : "no");
 	rec("ro_mode", "%d", sysint("/sys/class/ubi/ubi0/ro_mode"));
 	rec("save.next", "%s", save(0, 3) ? "failed" : "saved");
-	rec("update.boot_b", "%s", en(vol_update("boot_b", 8)));
+	rec("change.boot_b", "%s", en(vol_change("boot_b", 8)));
 	rec("umount", "%s", en(unmounted()));
 }
 
@@ -621,7 +665,7 @@ static void scn_full(void)
 	rec("fill.last", "%s", en(r));
 	rec("full.save", "%d", save(1, 2));
 	rec("full.stored", "%d", stored(1, "/data/opendot"));
-	rec("update.boot_b", "%s", en(vol_update("boot_b", 8)));
+	rec("change.boot_b", "%s", en(vol_change("boot_b", 8)));
 	rec("umount", "%s", en(unmounted()));
 	rec("ro_mode", "%d", sysint("/sys/class/ubi/ubi0/ro_mode"));
 	finals("userdata,boot_b");
@@ -956,7 +1000,7 @@ int main(void)
 		{ "udafter", scn_after }, { "udrefused", scn_refused }, { "udroopen", scn_roopen },
 		{ "udempty", scn_empty_ro }, { "udwerr", scn_werr }, { "udfull", scn_full },
 		{ "udfullafter", scn_fullafter }, { "udkill", scn_kill }, { "udcut", scn_powercut },
-		{ "udprepare", scn_prepare },
+		{ "udprepare", scn_prepare }, { "udwipe", scn_wipe },
 	};
 	char scn[32];
 	unsigned i;

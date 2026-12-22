@@ -53,14 +53,36 @@ build_conf() {
 	{
 		echo "ctrl_interface=DIR=$CTRL"
 		echo "update_config=0"
-		awk '
-			/^[[:space:]]*country=/ { print; next }
-			/^[[:space:]]*network[[:space:]]*=[[:space:]]*\{/ { block = 1 }
+		awk -v kept="${1:-}" '
+			/^[[:space:]]*country=/ { if (FILENAME != kept) print; next }
+			/^[[:space:]]*network[[:space:]]*=[[:space:]]*\{/ { block = 1; held = ""; drop = 0 }
+			block && FILENAME == kept && /^[[:space:]]*(mode|disabled)[[:space:]]*=/ {
+				value = $0
+				sub(/^[^=]*=[[:space:]]*/, "", value)
+				sub(/[[:space:]]*$/, "", value)
+				if ($0 ~ /^[[:space:]]*mode/ ? value != "0" : value != "0" && value != "1") drop = 1
+			}
+			block && /^[[:space:]]*priority[[:space:]]*=/ {
+				if (FILENAME == kept) next
+				level = $0
+				sub(/^[^=]*=[[:space:]]*/, "", level)
+				if (level + 0 < lowest) lowest = level + 0
+			}
+			block && /^[[:space:]]*\}/ {
+				if (FILENAME == kept && !drop) printf "%s\tpriority=%d\n", held, lowest - 1
+				if (FILENAME != kept || !drop) print
+				block = 0
+				next
+			}
+			block && FILENAME == kept { held = held $0 "\n"; next }
 			block { print }
-			block && /^[[:space:]]*\}/ { block = 0 }
-		' "$CONF"
+		' "$CONF" ${1:+"$1"}
 	} > "$RUN_CONF"
 	grep -q '^[[:space:]]*network[[:space:]]*=' "$RUN_CONF"
+}
+
+supplicant() {
+	wpa_supplicant -B -i "$IFACE" -D nl80211 -c "$RUN_CONF" -P "$WPA_PID" -f "$RUN/wpa_supplicant.log"
 }
 
 empty_config() {
@@ -83,16 +105,22 @@ connect() {
 	[ -d "/sys/class/net/$IFACE" ] || { log "no $IFACE after 60 s"; return 1; }
 	set_mac
 	: > "$ADDRESS_SET"
+	kept=
 	if [ "$ASSOC_SECONDS" -gt 0 ]; then
-		build_conf || { log "no network block in $CONF"; return 1; }
+		kept=${CONF%/*}/fallback.conf
+		[ -f "$kept" ] && [ ! -L "$kept" ] || kept=
+		build_conf "$kept" || { log "no network block in $CONF"; return 1; }
 	fi
 	mkdir -p -m 0700 "$CTRL"
 	: >> "$RUN/wpa_supplicant.log"
 	: >> "$RUN/udhcpc.log"
 	umask 022
 	ip link set "$IFACE" up
-	wpa_supplicant -B -i "$IFACE" -D nl80211 -c "$RUN_CONF" -P "$WPA_PID" -f "$RUN/wpa_supplicant.log" ||
-		{ log "wpa_supplicant did not start"; return 1; }
+	if ! supplicant; then
+		[ -n "$kept" ] && build_conf "" || { log "wpa_supplicant did not start"; return 1; }
+		log "wpa_supplicant did not start with the fallback networks; trying without them"
+		supplicant || { log "wpa_supplicant did not start"; return 1; }
+	fi
 	tries=0
 	until associated || [ "$tries" -ge "$ASSOC_SECONDS" ]; do
 		sleep 1

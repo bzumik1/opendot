@@ -18,7 +18,7 @@ SNAPSHOT = os.environ.get("USERDATA_SNAPSHOT", "")
 STAGE1 = os.path.join(G.REPO, "buildroot/board/cannoli/stage1/init")
 SERVICE = os.path.join(G.REPO, "buildroot/board/cannoli/writable-data/S42opendot-data")
 IMAGES = ("writable", "nocreds", "plain")
-EXPECTED_CASES = 31
+EXPECTED_CASES = 35
 WIFI = 'network={\n\tssid="lab-image"\n\tkey_mgmt=NONE\n}\n'
 KEYS = "ssh-ed25519 LAB lab-image\n"
 ZERO = b"\0\0\0\0"
@@ -43,9 +43,9 @@ set -eu
 umask 022
 cd /tmp
 unsquashfs -q -n -d root /snapshot/images/rootfs.squashfs > /dev/null
-cp /build/lab-probe root/usr/bin/lab-probe
+cp /build/lab-probe /build/lab-change root/usr/bin/
 cp /lab/S41zlab /lab/S99zlab root/etc/init.d/
-chmod 0755 root/usr/bin/lab-probe root/etc/init.d/S41zlab root/etc/init.d/S99zlab
+chmod 0755 root/usr/bin/lab-probe root/usr/bin/lab-change root/etc/init.d/S41zlab root/etc/init.d/S99zlab
 if [ "$IMAGE" != plain ]; then
 	install -m 0755 /helper root/usr/bin/opendot-data-save
 	install -m 0755 /service root/etc/init.d/S42opendot-data
@@ -88,8 +88,9 @@ def build_images():
         f.write(WIFI)
     with open(os.path.join(b, "keys"), "w") as f:
         f.write(KEYS)
-    shell("aarch64-linux-gnu-gcc -static -Os -Wall -Wextra -Werror -o /build/lab-probe /lab/lab-probe.c",
-          [(HERE, "/lab", "ro"), (b, "/build", "rw")])
+    for probe in ("lab-probe", "lab-change"):
+        shell("aarch64-linux-gnu-gcc -static -Os -Wall -Wextra -Werror -o /build/%s /lab/%s.c"
+              % (probe, probe), [(HERE, "/lab", "ro"), (b, "/build", "rw")])
     for image in IMAGES:
         shell(IMAGE_SCRIPT, [(HERE, "/lab", "ro"), (b, "/build", "rw"), (SNAPSHOT, "/snapshot", "ro"),
                              (U.HELPER, "/helper", "ro"), (SERVICE, "/service", "ro")],
@@ -142,11 +143,12 @@ class Case:
 
 
 def good(**kw):
-    e = {"state": "persistent", "mount": RW, "skipped": "no", "expired": "no", "guard": OPEN,
+    e = {"state": "persistent", "mount": RW, "skipped": "no", "probe": "none", "marker": "none",
+         "expired": "no", "guard": OPEN,
          "name": "Lab", "args": "first", "room": "offset 1", "ca": "no", "key": "no",
          "wifi": "lab-data", "keys": "lab-data lab-image",
-         "ssh": "SSH-2.0-dropbear", "save": "0", "saved": "second", "update": "written",
-         "ro_mode": "0"}
+         "ssh": "SSH-2.0-dropbear", "save": "0", "saved": "second", "update": "refused",
+         "change": "written", "ro_mode": "0"}
     e["passwd"] = ("/etc/wpa_supplicant/wpa_supplicant.conf:0 /root/.ssh/authorized_keys:0")
     e.update({k.replace("_", "."): v for k, v in kw.items() if k != "ro_mode"})
     if "ro_mode" in kw:
@@ -173,6 +175,9 @@ LEFT = "unavailable: stage 1 left userdata alone"
 LATE = "read-only: the mount took too long"
 S1_FAILED = r"opendot-stage1: userdata did not mount read-only"
 S1_LEFT = r"opendot-stage1: both slots keep failing; leaving userdata alone"
+S1_MARKED = r"opendot-stage1: userdata is marked as not mounting; leaving userdata alone"
+MARKED = "unavailable: userdata is marked as not mounting"
+PROBE_OK = r"opendot-data: userdata mounts; the next boot uses it again"
 
 
 def cases():
@@ -199,14 +204,14 @@ def cases():
                  args={"stop": 1, "hold": 60})]),
         Case("stop.write_error", "normal", [
             Boot(good(save="1", saved="first", stop="0", stop_state="read-only: a write failed",
-                      stop_mount=RO, stop_save="3", update="refused", ro_mode="1",
+                      stop_mount=RO, stop_save="3", change="refused", ro_mode="1",
                       fired="~fired [1-9]\\d*"),
                  args={"late": "fail,any,1,none,1000000,12", "stop": 1}),
             Boot(good(args="~first|second", saved="third"), args={"token": "third"})]),
         Case("ro.trial", "normal", [
-            Boot(readonly(NOT_COMMITTED, guard="cache", update="refused"), {"trial": ONE})]),
+            Boot(readonly(NOT_COMMITTED, guard="cache", change="refused"), {"trial": ONE})]),
         Case("ro.fallback", "normal", [
-            Boot(readonly(NOT_COMMITTED, guard="cache", update="refused"), {"reason": b"fallback\0"})]),
+            Boot(readonly(NOT_COMMITTED, guard="cache", change="refused"), {"reason": b"fallback\0"})]),
         Case("ro.one_failed_boot", "normal", [
             Boot(readonly("the last boot ended abnormally"), {"fails": ONE}), Boot(good())]),
         Case("ro.no_fail_count", "normal", [
@@ -235,14 +240,49 @@ def cases():
                  args={"arm": "park,any,1,none,1,12", "stop": 1, "release": 1})]),
         Case("bad.write_error", "normal", [
             Boot(good(state="read-only: the change to read-write failed", mount=RO, save="3",
-                      saved="first", update="refused", ro_mode="1", fired="~fired [1-9]\\d*"),
+                      saved="first", change="refused", ro_mode="1", fired="~fired [1-9]\\d*"),
                  args={"arm": "fail,any,1,none,1000000,12"}),
             Boot(good())]),
         Case("skip.both_failing", "normal", [
-            Boot(alone(LEFT, skipped="yes", guard="cache", update="refused"),
-                 {"reason": b"both-failing\0", "fails": SIX}, log=(S1_LEFT,)), Boot(good())]),
+            Boot(alone(LEFT, skipped="failing", probe="cleared", guard="cache", change="refused"),
+                 {"reason": b"both-failing\0", "fails": SIX}, log=(S1_LEFT, PROBE_OK)),
+            Boot(good(), nolog=(S1_MARKED,))]),
         Case("skip.six_failures", "normal", [
-            Boot(alone(LEFT, skipped="yes"), {"fails": SIX}, log=(S1_LEFT,))]),
+            Boot(alone(LEFT, skipped="failing", probe="cleared"), {"fails": SIX},
+                 log=(S1_LEFT, PROBE_OK))]),
+        Case("skip.hang_keeps_marker", "normal", [
+            Boot(alone(LEFT, skipped="failing", marker="probing", guard="cache", change="refused",
+                       fired="fired 1"),
+                 {"reason": b"both-failing\0", "fails": SIX},
+                 args={"arm": "park,read,1,none,1,12", "clean": 1}, log=(S1_LEFT,)),
+            Boot(alone(MARKED, skipped="marked", marker="probing", fired="fired 0"),
+                 args={"arm": "park,read,1,none,1,12"}, log=(S1_MARKED,), nolog=(S1_FAILED,)),
+            Boot(alone(MARKED, skipped="marked", marker="probing", retry="1",
+                       retry_marker="probing", retry_probe="none", fired="fired 1"),
+                 args={"arm": "park,read,1,none,1,12", "retry": 1}, log=(S1_MARKED,)),
+            Boot(alone(MARKED, skipped="marked", marker="probing", retry="0",
+                       retry_marker="none", retry_probe="cleared", wipe="1", wipe_marker="none"),
+                 args={"retry": 1, "wipe": 1}, log=(S1_MARKED, PROBE_OK)),
+            Boot(good(), nolog=(S1_MARKED,))]),
+        Case("skip.unmountable_keeps_marker", "superblock", [
+            Boot(alone(LEFT, skipped="failing", probe="kept", marker="probing", guard="cache",
+                       change="refused"),
+                 {"reason": b"both-failing\0", "fails": SIX}, log=(S1_LEFT,)),
+            Boot(alone(MARKED, skipped="marked", marker="probing", retry="1",
+                       retry_marker="probing", retry_probe="kept"),
+                 args={"retry": 1}, log=(S1_MARKED,), nolog=(S1_FAILED,)),
+            Boot(alone(MARKED, skipped="marked", marker="probing"), log=(S1_MARKED,))]),
+        Case("skip.wipe", "superblock", [
+            Boot(alone(LEFT, skipped="failing", probe="kept", marker="probing", guard="cache",
+                       change="refused", wipe="1", wipe_marker="probing"),
+                 {"reason": b"both-failing\0", "fails": SIX}, args={"wipe": 1}, log=(S1_LEFT,)),
+            Boot(alone(MARKED, skipped="marked", marker="probing", wipe="0", wipe_marker="none"),
+                 args={"wipe": 1}, log=(S1_MARKED, PROBE_OK), nolog=(S1_FAILED,)),
+            Boot(good(name="none", args="none", room="none", wifi="lab-image", keys="lab-image"),
+                 nolog=(S1_MARKED, S1_FAILED))]),
+        Case("skip.wipe_needs_marker", "normal", [
+            Boot(good(wipe="1", wipe_marker="none"), args={"wipe": 1}),
+            Boot(good(args="second", saved="third"), args={"token": "third"})]),
         Case("skip.not_without_access", "normal", [
             Boot(readonly("the last boot ended abnormally", keys="lab-data"), {"fails": SIX},
                  nolog=(S1_LEFT,))], image="nocreds"),
@@ -304,7 +344,7 @@ def run_boot(ctx, ram, case, n, boot, res):
         return secs, got
     for l in extra:
         if G.FORBIDDEN.search(l) and not any(a.search(l) for a in U.NOISE + [BANNER]) and \
-           not (case.name.startswith("bad.hang") and re.search(r"blocked for more", l)):
+           not ("hang" in case.name and re.search(r"blocked for more", l)):
             res.bad(where + "kernel problem: " + l)
     for rx in boot.log:
         res.checks += 1

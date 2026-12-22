@@ -24,13 +24,14 @@ G.RUN = os.path.join(OUT, "run")
 G.KERNELS = {v: os.path.join(OUT, "kernel-%s/out/arch/arm64/boot/Image" % v)
              for v in ("userdata", "unguarded")}
 G.ALLOWED = G.ALLOWED + [re.compile(r"^reboot: Restarting system")]
+O.CACHE_ALLOWED = ("ebch", "ebch1", "ebch2")
 
 NOISE = G.STACK + G.DUMP + [re.compile(r"^Not a node, first 24 bytes:$"),
                             re.compile(r"^[0-9a-f]{8}: ([0-9a-f]{2} ){24}"),
                             re.compile(r"^LEB \d+ has \d+ nodes ending at \d+$"),
                             re.compile(r"^Dumping node at LEB \d+:\d+ len \d+$"),
                             re.compile(r"^hrtimer: interrupt took \d+ ns$")]
-EXPECTED_CASES = 100
+EXPECTED_CASES = 104
 CUT_CHAINS = 12
 CUT_BOOTS = 20
 PARITY_CHAINS = 4
@@ -41,6 +42,7 @@ FALLBACK = {"slot": b"b\0", "trial": b"\0\0\0\0", "reason": b"fallback\0"}
 KEEP = "%08x %d" % (zlib.crc32(O.fill(20000, 400)), 20000)
 FIXED = ",".join(O.FIXED)
 UD = O.vi_of("userdata")
+DISCARDS = ("ebunmap", "eber")
 
 
 def guard_text(props):
@@ -49,36 +51,65 @@ def guard_text(props):
     return text + " userdata" if "boot_" in text else text
 
 
+def discarded(lebs=None):
+    crc = 0
+    for leb in O.sample(O.VOLS[UD][1]):
+        gone = lebs is None or leb in lebs
+        crc = zlib.crc32(b"\xff" * O.USABLE if gone else O.seed_leb(UD, leb), crc)
+    return "%08x" % crc
+
+
+def discards(props):
+    return guard_text(props).endswith(" userdata")
+
+
 def opted(exp, props):
     e = dict(exp)
     if e.get("sysfs", "ENOENT") != "ENOENT":
         e["sysfs"] = guard_text(props)
-    if "userdata.open" in e:
-        e["userdata.open"] = "EPERM"
-    if "blk.userdata.create" in e:
-        for part in ("crc", "rdwr", "wronly"):
-            e.pop("blk.userdata." + part, None)
-        e.update({"blk.userdata." + part: "EBADF" for part in ("create", "read", "remove")})
     for op in O.OPS:
         k = "userdata." + op
-        if k in e:
+        if k not in e:
+            continue
+        res = e[k].split()[0]
+        if op not in DISCARDS:
             e[k] = "res=EPERM%s flash=0 upd=0 corrupt=0 digest=same" % (
                 " prop=OK" if op == "directwrite" else "")
+        elif discards(props):
+            res = "res=OK" if res == "res=EPERM" else res
+            e[k] = "%s rb=%s upd=0 corrupt=0" % (res, "ok" if res == "res=OK" else "skip")
+            if res == "res=OK":
+                e["userdata.final"] = e["userdata.after"] = discarded({0})
     return e
 
 
-def opted_step(st):
-    if st.kernel != "guarded":
+def without_leb0(exp):
+    e = dict(exp)
+    for part in ("digest0", "final", "after"):
+        k = "userdata." + part
+        if e.get(k) == O.seed_digest(UD):
+            e[k] = discarded({0})
+    return e
+
+
+def opted_step(st, gone):
+    guarded = st.kernel == "guarded"
+    if st.expect is None or not (guarded or gone):
         return st
+
+    def adapt(pair):
+        x, ign = pair
+        if gone:
+            x = without_leb0(x)
+        return (opted(x, st.props) if guarded else x), ign
+
     e = st.expect
-    if callable(e):
-        def derive(prev, inner=e):
-            x, ign = inner(prev)
-            return opted(x, st.props), ign
-        new = derive
-    else:
-        new = (opted(e[0], st.props), e[1])
-    return G.Step("userdata", st.scn, st.props, st.args, st.loglevel, new, st.allow, st.require)
+    new = (lambda prev, inner=e: adapt(inner(prev))) if callable(e) else adapt(e)
+    args = st.args
+    if guarded and discards(st.props):
+        args = dict(args, disc="userdata")
+    return G.Step("userdata" if guarded else st.kernel, st.scn, st.props, args, st.loglevel, new,
+                  st.allow, st.require)
 
 
 def inherited_chains():
@@ -86,7 +117,12 @@ def inherited_chains():
     for c in G.matrix_chains() + G.malformed_chains() + G.special_chains() + G.late_chains():
         if not any(s.kernel == "guarded" for s in c.steps):
             continue
-        steps = [opted_step(s) for s in c.steps]
+        steps = []
+        gone = False
+        for s in c.steps:
+            steps.append(opted_step(s, gone))
+            gone = gone or (s.kernel == "guarded" and s.scn == "sweep" and discards(s.props)
+                            and not s.args.get("ro"))
         out.append(G.Chain("G." + c.name, steps, fresh=c.fresh, kind=c.kind))
     return out
 
@@ -123,8 +159,9 @@ def rw_step():
               "save.unknown": "2", "save.empty": "2", "files": "ok", "churn": "OK",
               "live.mtd7": "EACCES", "stored.args": "20", "stored.ca": "20",
               "layout.same": "yes", "log.layout": "0", "log.fixed": "0", "log.userdata": "many",
-              "log.moved": "enough", "log.lost": "0", "update.boot_b": "OK",
-              "control.log": "layout written", "control.digest": "changed", "stop": "OK",
+              "log.moved": "enough", "log.lost": "0", "update.boot_b": "EPERM",
+              "control.log": "nothing", "control.digest": "same", "change.boot_b": "OK",
+              "stop": "OK",
               "save.stopped": "3", "umount": "OK", "ro_mode": "0"})
     for n in ("uboot_a", "uboot_b", "boot_a", "system_a", "tee1", "tee2", "misc", "persist",
               "idme_nand", "userdata"):
@@ -139,7 +176,7 @@ def after_step(args, ca):
     e.update(OPENED)
     e.update(finals("userdata", "boot_b"))
     e.update({"keep.first": KEEP, "stored.args": args, "stored.ca": ca, "save": "0",
-              "stored.new": "500", "update.boot_b": "OK", "umount": "OK", "ro_mode": "0"})
+              "stored.new": "500", "change.boot_b": "OK", "umount": "OK", "ro_mode": "0"})
     return step("udafter", COMMITTED, e)
 
 
@@ -156,10 +193,22 @@ def refused_step(props):
 def roopen_step(props):
     e = pre(props, O.seed_digest(UD))
     for n in O.NAMES:
-        e[n + ".roopen"] = "EROFS EROFS EROFS EROFS EROFS EBADF"
+        e[n + ".roopen"] = "EROFS EROFS EROFS %s EROFS EBADF" % ("EPERM" if n == "userdata" else "EROFS")
         e[n + ".final"] = O.seed_digest(O.vi_of(n))
     e["flash"] = "0"
     return step("udroopen", props, e, allow=())
+
+
+def wipe_step(props):
+    e = pre(props)
+    e.update(finals("userdata"))
+    e.update({"mount.ro": "OK", "keep.first": KEEP, "umount.again": "OK", "ro_mode": "0"})
+    if discards(props):
+        e.update({"wipe": "OK", "wipe.flash": "written", "userdata.wiped": discarded(),
+                  "mount.rw": "OK", "keep.write": "OK", "umount": "OK"})
+    else:
+        e.update({"wipe": "EPERM", "wipe.flash": "0", "userdata.wiped": "@userdata.digest0"})
+    return step("udwipe", props, e)
 
 
 def empty_step(digest, error):
@@ -179,7 +228,7 @@ def write_error_steps(hard):
     e.update({"save": "0", "arm": "OK", "fired": "yes", "umount": "OK",
               "save.error": "failed" if hard else "saved", "ro_mode": "1" if hard else "0",
               "save.next": "failed" if hard else "saved",
-              "update.boot_b": "EROFS" if hard else "OK"})
+              "change.boot_b": "EROFS" if hard else "OK"})
     first = step("udwerr", COMMITTED, e, {"hard": hard})
     return [first, after_step("1" if hard else "3", "1" if hard else "2")]
 
@@ -189,7 +238,7 @@ def full_steps():
     e.update(OPENED)
     e.update(finals("userdata", "boot_b"))
     e.update({"save": "0", "fill.first": "OK", "floor.save": "3", "floor.stored": "1",
-              "fill.last": "ENOSPC", "full.save": "3", "full.stored": "1", "update.boot_b": "OK",
+              "fill.last": "ENOSPC", "full.save": "3", "full.stored": "1", "change.boot_b": "OK",
               "umount": "OK", "ro_mode": "0"})
     f = pre(COMMITTED)
     f["boot_b.digest0"] = "@boot_b.digest0"
@@ -212,7 +261,9 @@ def negative_step():
                                           "misc", "persist", "idme_nand")}
     e.update({"dev." + k: "res=OK" for k in ("mkvol", "rsvol.cache", "rnvol.cache", "rnvol.swap",
                                              "rnvol.misc", "rmvol.cache", "rmvol.misc")})
-    e.update({"save": "0", "live.userdata": "refused", "live.mtd7": "OPENED", "layout.same": "no"})
+    e.update({"save": "0", "live.userdata": "refused", "live.mtd7": "OPENED", "layout.same": "no",
+              "update.boot_b": "OK", "control.log": "layout written", "control.digest": "changed",
+              "change.boot_b": "OK"})
     return G.Step("unguarded", "udrw", COMMITTED, {"mb": 32, "fixed": FIXED}, 5, (e, ()), NOISE)
 
 
@@ -267,6 +318,8 @@ def own_chains():
            G.Chain("R.foreign_content", [empty_step(O.seed_digest(UD), "EINVAL")], kind="plain"),
            G.Chain("R.empty_volume", [blank_step(), empty_step("@userdata.digest0", "EROFS")],
                    kind="plain"),
+           G.Chain("R.wipe.committed", [wipe_step(COMMITTED)], kind="ubifs"),
+           G.Chain("R.wipe.trial", [wipe_step(TRIAL)], kind="ubifs"),
            G.Chain("W.error.once", write_error_steps(0), kind="ubifs"),
            G.Chain("W.error.lasting", write_error_steps(1), kind="ubifs"),
            G.Chain("W.full", full_steps(), kind="ubifs"),

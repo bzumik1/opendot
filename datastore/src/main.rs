@@ -1,4 +1,4 @@
-use opendot_datastore::{ENTRIES, Saved, Store, prepare, writable};
+use opendot_datastore::{ENTRIES, Saved, Store, prepare, skip, wipe, writable};
 use std::{
     env, fs,
     io::{self, Read},
@@ -12,6 +12,8 @@ const DIRECTORY: &str = "/data/opendot";
 const LOCK: &str = "/run/opendot/data.lock";
 const MOUNTINFO: &str = "/proc/self/mountinfo";
 const WAIT: Duration = Duration::from_secs(5);
+const UBI: &str = "/sys/class/ubi/ubi0";
+const DEV: &str = "/dev";
 
 struct Failure {
     code: u8,
@@ -73,8 +75,31 @@ fn save(name: &str) -> Result<String, Failure> {
     Ok(format!("{verb} {name}"))
 }
 
+fn skip_marker(verb: &str) -> Result<String, Failure> {
+    let set = match verb {
+        "set" => Some(true),
+        "clear" => Some(false),
+        "show" => None,
+        _ => return Err(failure(2, "--skip-marker takes set, clear or show")),
+    };
+    let volume = skip::find(Path::new(UBI), Path::new(DEV))?;
+    let marked = match set {
+        Some(set) => {
+            skip::write(&volume, set)?;
+            set
+        }
+        None => skip::read(&volume)?,
+    };
+    Ok(if marked { "probing" } else { "none" }.into())
+}
+
 fn run(args: &[String]) -> Result<String, Failure> {
     match args {
+        [flag, verb] if flag == "--skip-marker" => skip_marker(verb),
+        [flag] if flag == "--wipe-userdata" => {
+            let target = wipe::find(Path::new(UBI), Path::new(DEV))?;
+            Ok(format!("erased {}", wipe::wipe(&target)?))
+        }
         [flag] if flag == "--prepare" => {
             check_mounted()?;
             prepare(Path::new(DATA))?;
@@ -88,7 +113,7 @@ fn run(args: &[String]) -> Result<String, Failure> {
         [name] => save(name),
         _ => Err(failure(
             2,
-            "usage: opendot-data-save NAME < content | --prepare | --check",
+            "usage: opendot-data-save NAME < content | --prepare | --check | --skip-marker set|clear|show | --wipe-userdata",
         )),
     }
 }

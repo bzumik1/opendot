@@ -29,23 +29,41 @@ save() {
 	echo $?
 }
 
-update() {
+marker() {
+	[ -x /usr/bin/opendot-data-save ] || { echo none; return; }
+	opendot-data-save --skip-marker show || echo unreadable
+}
+
+node() {
 	for v in /sys/class/ubi/ubi0/ubi0_*; do
-		[ "$(cat "$v/name")" = "$1" ] && node=/dev/${v##*/}
+		[ "$(cat "$v/name")" = "$1" ] && echo "/dev/${v##*/}"
 	done
+}
+
+update() {
+	before=$(head -c 1048576 "$1" | sha256sum)
 	dd if=/dev/urandom of=/run/lab-update bs=65536 count=16
-	if ! ubiupdatevol "$node" /run/lab-update; then
-		echo refused
-	elif head -c 1048576 "$node" | cmp -s - /run/lab-update; then
+	if ubiupdatevol "$1" /run/lab-update; then
 		echo written
+	elif [ "$(cat "/sys/class/ubi/ubi0/${1##*/}/upd_marker")" != 0 ]; then
+		echo marked
+	elif [ "$(head -c 1048576 "$1" | sha256sum)" != "$before" ]; then
+		echo changed
 	else
-		echo differs
+		echo refused
 	fi
 }
 
+tenths=0
+while [ -d /run/opendot/data-probing ] && [ "$tenths" -lt 100 ]; do
+	usleep 100000
+	tenths=$((tenths + 1))
+done
 rec state "$(data_state)"
 rec mount "$(data_mount | tr '\n' ';')"
-rec skipped "$([ -e /etc/opendot/data-skipped ] && echo yes || echo no)"
+rec skipped "$(cat /etc/opendot/data-skipped || echo no)"
+rec probe "$(cat /run/opendot/data-probed || echo none)"
+rec marker "$(marker)"
 rec expired "$([ -e /run/opendot/data-expired ] && echo yes || echo no)"
 rec guard "$(cat /sys/class/ubi/opendot_guard)"
 rec name "$(head -c 40 /etc/opendot/name || echo none)"
@@ -75,8 +93,21 @@ if [ -n "$(arg stop)" ]; then
 	rec stop.mount "$(data_mount | tr '\n' ';')"
 	rec stop.save "$(save late)"
 fi
-rec update "$(update "$(arg update)")"
+target=$(node "$(arg update)")
+rec update "$(update "$target")"
+rec change "$(lab-change "$target" /run/lab-update)"
 rec ro_mode "$(cat /sys/class/ubi/ubi0/ro_mode)"
+if [ -n "$(arg retry)" ]; then
+	"$service" retry > /dev/null
+	rec retry $?
+	rec retry.marker "$(marker)"
+	rec retry.probe "$(cat /run/opendot/data-probed || echo none)"
+fi
+if [ -n "$(arg wipe)" ]; then
+	"$service" wipe userdata > /dev/null
+	rec wipe $?
+	rec wipe.marker "$(marker)"
+fi
 if [ -n "$(arg release)" ]; then
 	echo release > /proc/synthnand
 	sleep 5

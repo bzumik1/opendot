@@ -36,6 +36,12 @@ fn usage_errors_exit_2() {
         &["../name"],
         &["wpa_supplicant.conf"],
         &[""],
+        &["--skip-marker"],
+        &["--skip-marker", "other"],
+        &["--skip-marker", ""],
+        &["--skip-marker", "set", "clear"],
+        &["--wipe-userdata", "now"],
+        &["--wipe"],
     ] {
         let output = run(args, b"x");
         assert_eq!(code(&output), 2, "{args:?}");
@@ -65,4 +71,22 @@ fn a_host_without_the_userdata_volume_exits_3_and_prints_no_content() {
         assert!(output.stdout.is_empty());
         one_line(&output);
     }
+}
+
+#[test]
+fn a_host_without_the_cache_volume_exits_1_for_the_skip_marker() {
+    for verb in ["set", "clear", "show"] {
+        let output = run(&["--skip-marker", verb], b"");
+        assert_eq!(code(&output), 1, "{verb}");
+        assert!(output.stdout.is_empty());
+        one_line(&output);
+    }
+}
+
+#[test]
+fn a_host_without_the_userdata_volume_exits_1_for_the_wipe() {
+    let output = run(&["--wipe-userdata"], b"");
+    assert_eq!(code(&output), 1);
+    assert!(output.stdout.is_empty());
+    one_line(&output);
 }
