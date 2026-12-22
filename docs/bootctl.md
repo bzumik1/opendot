@@ -637,21 +637,26 @@ Both containers are named by ID, run without network, and are never pulled. The 
 
 `build-identity.sh` itself needs `fdtget`, `cpio`, `zstd`, `busybox` and `bwrap`, only reads its inputs, and takes their paths from `PAIR`, `EXPORT`, `LINUX_FIT`, `RUNS` and `FIXTURE`. CI has none of the inputs, so it runs only the Rust side. After a change to stage 1, the loader or the kernel the file has to be made again by hand.
 
-**The run behind the committed file** (2026-12-19, commit `cb0f02df5336f91c6cc26ac58129212f7545d085`, one core, no network):
+**The run behind the committed file** (2026-12-22, the tree of commit `b2b5833c1b08826ebce9015fd07fe823931666d9` with `OPENDOT_OTA=1 OPENDOT_SATELLITE=1`, one core, no network). The container image with the pinned ID was not on this machine, so the image was built again and a local commit in the clone changed only its ID in the script:
 
 | Artifact | SHA-256 |
 |---|---|
-| `cannoli-612-Image`, 11,251,720 B | `2bb0a1a464c3fd4408e9f67a8796b8a84c700d4aef34dac888d7698067f2b97f` |
-| `/init` in that `Image` | `d69a1bf6fbc9c2367bce3a25e7aea3e31e77006acdd066081caf810e3837148c` |
-| `system-cannoli-base.sqfs` | `ea0dd9a8afd3a9c29267d5b2ec12666eccf7767fd1f08252187ac3d2d7d505bb` |
-| `mt8519-amazon-cannoli-ro.dtb` | `5a002bbf92e34a160133742876f8a14d1cfd68d793c63ad0e77f6d76b914a3d1` |
-| `a.itb` | `f1df2ecc476b497ee95e6f7ad989ef3b8646cc5559a9180bdb29340b718bf647` |
-| `b.itb` | `3905d0d9a5c221b4a9b17c801a186cd0c9f7b142b3bd4d28874f3ff942078fa5` |
-| U-Boot sandbox, `2026.10-00001-gf111a62c6f92` | `27c9802876085f40250f3667c4070b5879965c6a288fdb3e90976ede37206f79` |
-| `pair/SHA256SUMS` | `68a16860b130e64732f89464598e88d724b1cf24635552dccc77e6df97a9abfa` |
-| `export/SHA256SUMS` | `155763e989a368bb5850d0e797fc97ec6ebd8b2de2a1f643d0d06a937e288616` |
+| `cannoli-612-Image`, 11,317,256 B | `84ae1b8a700e61cfd20a5ebdc6d11641615bde0cd71e7b9afb393c7a844d0efb` |
+| `/init` in that `Image` | `2db924bb4d299672b32c19ee61c9aa20a91cf1fce59d74c75661073e084b6efb` |
+| `system-cannoli-base.sqfs` | `85a077ee7dace7f0a84d46fc2a8a2de55fd48676504c6db6af219bcb8097d5e3` |
+| `mt8519-amazon-cannoli-ro.dtb` | `586a1156ebaea3889b89d7d2b64cb6b5032ab878065ac9110e5336c1a193ed1b` |
+| `a.itb` | `2330e5b04add879057f108f80ee2dc2120a29523b351b9ee4be33702ea2fc773` |
+| `b.itb` | `23c36734fa7a178a9a7d38aa9f779801f0e99da5f01dc96408281ce0dc673d5a` |
+| U-Boot sandbox, `2026.10-00001-g3cb72e34ef1d` | `e4d67dac44ba544fda806c564ae2fee32daecbcd6b0e89afc6cea805daf30ce1` |
+| `pair/SHA256SUMS` | `d9a49072fd37be88f80b4d54f8328a54ca3cc84e8c30dffeabd155986e0913ac` |
+| `export/SHA256SUMS` | `1509ad274d98681c23426cb960c82060ac1ce9bbbac65c22ee537f96d807718f` |
 
-- All 11 boots ended `bootm` properly and wrote nothing to the NAND. `tools/test-load-slot.sh` in the same container: 166 passed, 0 failed, 4 skipped, because `OPENDOT_LINUX_FIT`, `OPENDOT_TRIO_INPUTS`, `OPENDOT_DEPLOYED_FIT` and `OPENDOT_RUNNING_SYSTEM` were not set.
+- All 11 boots ended `bootm` properly and wrote nothing to the NAND. The system and the DTB are byte for byte those of the clean image build. The `Image` is not: a relinked kernel differs from one built in one pass, which has the SHA-256 `f5e220bb...`.
+- `build-identity.sh` passed 22 of 22 checks and `handover.rs` 12 of 12 tests with the new file. Only sizes, hashes, the records made of them and the U-Boot version changed against the file of 2026-12-19 (`cb0f02d`).
+
+Observations from the run of 2026-12-19, not repeated with the new file:
+
+- `tools/test-load-slot.sh` in the same container: 166 passed, 0 failed, 4 skipped, because `OPENDOT_LINUX_FIT`, `OPENDOT_TRIO_INPUTS`, `OPENDOT_DEPLOYED_FIT` and `OPENDOT_RUNNING_SYSTEM` were not set.
 - An earlier run from another commit with the same sources gave the same `Image`, pair and sandbox binary. Both reuse the same seed, so this shows that the relink repeats, not that the kernel builds the same from nothing.
 - Against the `Image` of `f9d9bca` (`fc4a038f...`), 76 bytes outside the initramfs differ, and 6 symbols moved, because the initramfs has another size.
 - Negative control with the `Image`, a signed FIT and two handed-over DTBs of `f9d9bca`: none of its boots counts as one build with today's stage 1, and its own `/init` (`828ac403...`) boots the system but leaves no `running-system`, so `build-identity.sh` refuses it.

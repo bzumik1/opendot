@@ -43,7 +43,9 @@ The host reads the synthetic NAND before and after the update and compares the c
 
 ## Results
 
-On 22 December 2026 all eight cases passed in one run each on a local machine, first with the guard patch with the SHA-256 `c07ecf8f29b06e7643394afaec643c7a80f644816bdef65f539400e479c7c517` and then with its later version `c7d955be28754f48ec5091fb06bfe46e6ab70d5774113abaf9500f6600479439`, which also keeps wear levelling away from the volume table. If the patch changes again, build the kernel anew and repeat the run.
+On 22 December 2026 the eight cases of that time (without `s8`) passed in one run each on a local machine, first with the guard patch with the SHA-256 `c07ecf8f29b06e7643394afaec643c7a80f644816bdef65f539400e479c7c517` and then with its later version `c7d955be28754f48ec5091fb06bfe46e6ab70d5774113abaf9500f6600479439`, which also keeps wear levelling away from the volume table. If the patch changes again, build the kernel anew and repeat the run.
+
+Later that day all nine cases, `s8` included, passed in one run on the integrated tree at commit `ee5b4544dc11392de2607c6222428168f235408c`, with the guard patch `c7d955be...` and the programs of that tree. `s8` and `s2` each ended by the watchdog 330 s after the start of the guest.
 
 - In `s2` the watchdog ended the unconfirmed trial 328 s and 329 s after the start of the guest and U-Boot's code chose A with `trial-failed`.
 - `s1`, `s2`, `s2b`, `s3` and `s7` changed exactly `boot_b`, `system_b` and `cache`. So did the flipped image in `s4`. The controller's refusals in `s4` and the cases `s5` and `s6` changed no volume.

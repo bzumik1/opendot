@@ -183,6 +183,8 @@ The length and the hash are the ones it compared with the volume, not a claim of
 
 The lab kernel was a fresh, clean Linux 6.12.120 build (SHA-256 `ffbc5d24746e6ab7602ec26d62fcf3a95a2974b2ab53f79bbbd443bdc8c9e932`). The `cannoli-612-Image` and SquashFS of the default and observer snapshots are byte-identical to `1.0` and `1.1` of the [UL9 ring profile](ota-rounds.md#alternative-profile-with-the-ul9-ring). In each `Image`, `__initramfs_start` minus `_text` (8,610,404) and the initramfs size from `System.map` (1,403,584 bytes default, 1,403,578 observer) locate exactly the embedded initramfs bytes.
 
+On 22 December 2026 the harness ran again with the image of the integrated tree, which has the slot write guard (`OPENDOT_OTA=1 OPENDOT_SATELLITE=1`), and its observer build. The full run ended with status 0 and 13/13 scenarios, on the lab kernel above and on one with the guard (SHA-256 `7d9b30601bfee113944b965f8fc66b53f9b7d7c0c1293632045a22cca214d206`).
+
 The machine is a synthetic QEMU `virt` with a synthetic `/chosen`, a lab kernel and CFI flash. There was no U-Boot or FIT boot, no MT8519 and no real NAND, so the run confirms nothing about the board and its resets are those of the lab kernel.
 
 ### Writes to NAND
