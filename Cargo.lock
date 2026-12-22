@@ -427,6 +427,7 @@ dependencies = [
  "opendot-bootctl",
  "opendot-bootctl-ubi",
  "opendot-peripherals",
+ "opendot-ultrasound-presence",
  "rustls",
  "snow",
  "voice-input",
@@ -478,6 +479,10 @@ dependencies = [
  "ring",
  "sha2",
 ]
+
+[[package]]
+name = "opendot-ultrasound-presence"
+version = "0.1.0"
 
 [[package]]
 name = "p256"

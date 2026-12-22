@@ -11,7 +11,11 @@ import unicodedata
 import urllib.parse
 
 CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
-LOCAL = {"opendot-agent": "agent", "opendot-peripherals": "peripherals"}
+LOCAL = {
+    "opendot-agent": "agent",
+    "opendot-peripherals": "peripherals",
+    "opendot-ultrasound-presence": "ultrasound-presence",
+}
 OBSERVER_LOCAL = {"opendot-bootctl": "bootctl", "opendot-bootctl-ubi": "bootctl-ubi"}
 IMPROV_LOCAL = {"opendot-peripherals": "peripherals"}
 RUST_TARGET = "aarch64-unknown-linux-musl"

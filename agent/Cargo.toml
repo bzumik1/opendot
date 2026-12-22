@@ -18,6 +18,7 @@ simulated-output = []
 announce = ["simulated-output"]
 announce-https = ["announce", "dep:rustls"]
 simulated-peripherals = ["simulated-output"]
+simulated-ultrasound = []
 
 [dependencies]
 opendot-bootctl = { path = "../bootctl", optional = true }
@@ -29,6 +30,7 @@ snow = { version = "0.10.3", default-features = false, features = ["std", "use-c
 micprobe = { path = "../tools/micprobe", optional = true }
 voice-input = { path = "../voice-input", optional = true }
 opendot-peripherals = { path = "../peripherals", features = ["improv-read"] }
+opendot-ultrasound-presence = { path = "../ultrasound-presence" }
 wake-word = { path = "../wake-word", optional = true }
 
 [lints.rust]

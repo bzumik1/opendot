@@ -20,10 +20,12 @@ REGISTRY = notices.CRATES_IO
 LOCAL_IDS = {
     "opendot-agent": "path+file:///src/agent#opendot-agent@0.1.0",
     "opendot-peripherals": "path+file:///src/peripherals#opendot-peripherals@0.1.0",
+    "opendot-ultrasound-presence": "path+file:///src/ultrasound-presence#opendot-ultrasound-presence@0.1.0",
 }
 LOCAL_MANIFESTS = {
     "opendot-agent": "/src/agent/Cargo.toml",
     "opendot-peripherals": "/src/peripherals/Cargo.toml",
+    "opendot-ultrasound-presence": "/src/ultrasound-presence/Cargo.toml",
 }
 HTTPS_FEATURES = ["announce", "announce-https", "simulated-output"]
 IMPROV_FEATURES = ["improv-read", "improv-store"]
@@ -92,7 +94,7 @@ def checksum_of(name, version):
 
 class Fixture:
     lock_name = "Cargo.lock"
-    local_names = ("opendot-agent", "opendot-peripherals")
+    local_names = ("opendot-agent", "opendot-peripherals", "opendot-ultrasound-presence")
 
     def __init__(self, base, profile):
         self.base = pathlib.Path(base)
@@ -249,7 +251,7 @@ class ImprovFixture(ObserverFixture):
 class Ul9RingFixture(ObserverFixture):
     lock_name = "Cargo.lock"
     features = ["ul9-button", "ul9-improv", "ul9-input", "ul9-ring"]
-    local_names = ("opendot-agent", "opendot-peripherals", "micprobe", "voice-input", "wake-word")
+    local_names = ("opendot-agent", "opendot-peripherals", "opendot-ultrasound-presence", "micprobe", "voice-input", "wake-word")
 
     def __init__(self, base, profile):
         super().__init__(base, profile)
@@ -269,6 +271,7 @@ class Ul9RingFixture(ObserverFixture):
         binary["target"]["name"] = "opendot-agent"
         return self.registry_entries() + [
             self.local_artifact("peripherals", "opendot-peripherals"),
+            self.local_artifact("ultrasound-presence", "opendot-ultrasound-presence"),
             self.local_artifact("tools/micprobe", "micprobe"),
             self.local_artifact("voice-input", "voice-input"),
             self.local_artifact("wake-word", "wake-word"),
