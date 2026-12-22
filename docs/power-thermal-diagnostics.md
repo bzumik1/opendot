@@ -101,7 +101,7 @@ Replace the estimates with the results of the [bench protocol](#bench-protocol).
 opendot-peripherals telemetry
 ```
 
-It prints one JSON object and exits. `--interface NAME` chooses another Wi-Fi interface; `--sysfs DIR` and `--proc DIR` read a copied tree. A value that cannot be read is an object such as `{"error":"absent"}`.
+It prints one JSON object and exits. `--interface NAME` chooses another Wi-Fi interface; `--sysfs DIR` and `--proc DIR` read a copied tree. A value that cannot be read is an object such as `{"error":"absent"}`. The exit code is 0 when every value could be read, 1 when at least one could not (the JSON is still complete) and 2 for a wrong option; `power_save` does not count.
 
 `headroom_millidegrees` is the distance to the passive trip. `throttled` is true while the cooling device limits the CPU. If the cooling device cannot be read, it is false only when the highest allowed frequency equals that of the hardware, and otherwise an error.
 
