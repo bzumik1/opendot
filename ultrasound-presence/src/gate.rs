@@ -38,6 +38,7 @@ pub struct Conditions {
     pub mute: Mute,
     pub capture: Capture,
     pub speaker: Speaker,
+    pub safe_mode: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -50,13 +51,14 @@ pub enum Block {
     CaptureAbsent,
     CaptureFault,
     SpeakerFault,
+    SafeModeOff,
     Stale,
     OptedOut,
     SpeakerBusy,
 }
 
 impl Block {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::PlaybackDisabled,
         Self::PlaybackNotEnabled,
         Self::UnknownBoard,
@@ -65,6 +67,7 @@ impl Block {
         Self::CaptureAbsent,
         Self::CaptureFault,
         Self::SpeakerFault,
+        Self::SafeModeOff,
         Self::Stale,
         Self::OptedOut,
         Self::SpeakerBusy,
@@ -84,6 +87,7 @@ impl Block {
             Self::CaptureAbsent => "The microphone input is not available",
             Self::CaptureFault => "The microphone input failed",
             Self::SpeakerFault => "The speaker reports a fault",
+            Self::SafeModeOff => "The safe mode of the speaker is off",
             Self::Stale => "The safety checks stopped",
             Self::OptedOut => "Turned off",
             Self::SpeakerBusy => "The speaker is playing",
@@ -113,6 +117,9 @@ pub fn check(conditions: &Conditions) -> Option<Block> {
     }
     if conditions.speaker == Speaker::Fault {
         return Some(Block::SpeakerFault);
+    }
+    if !conditions.safe_mode {
+        return Some(Block::SafeModeOff);
     }
     if !conditions.opt_in {
         return Some(Block::OptedOut);

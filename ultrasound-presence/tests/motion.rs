@@ -62,6 +62,20 @@ fn summary<const C: usize>(name: &str, seen: &[(Reading, [Levels; C])]) -> bool 
     occupied
 }
 
+fn measured<const C: usize>(seen: &[(Reading, [Levels; C])]) -> f64 {
+    let scored = seen
+        .iter()
+        .filter(|(_, levels)| levels.iter().filter(|level| level.score > 0.0).count() >= C.min(2));
+    scored.count() as f64 / seen.len() as f64
+}
+
+fn moving<const C: usize>(seen: &[(Reading, [Levels; C])]) -> f32 {
+    seen.iter()
+        .flat_map(|(_, levels)| levels)
+        .filter(|level| level.symmetry < 0.7)
+        .fold(0.0, |top, level| top.max(level.score))
+}
+
 fn all(rate: Rate) -> Vec<u32> {
     let mut carriers = vec![18_000, 19_000, 20_000, 21_000, 22_000];
     if rate == Rate::Hz96000 {
@@ -110,11 +124,121 @@ fn an_unchanging_room_stays_clear() {
 #[test]
 fn speech_hiss_and_music_are_not_motion() {
     for rate in Rate::ALL {
-        for scene in [Scene::Speech, Scene::Hiss, Scene::Music] {
+        for (scene, least, most) in [
+            (Scene::Speech, 0.95, 2.51),
+            (Scene::Hiss, 0.5, 2.51),
+            (Scene::Music, 0.95, 4.0),
+        ] {
+            for seed in [3, 5, 7] {
+                let mut trial = Trial::<3>::new(config(rate, 21_000, 5, 2), seed);
+                trial.play(Scene::Still, 6.0);
+                let seen = trial.play(scene, 20.0);
+                assert!(!summary(&format!("{rate:?} {scene:?} {seed}"), &seen));
+                assert!(seen.iter().all(|(reading, _)| *reading == Reading::Clear));
+                let top = moving(&seen);
+                let share = measured(&seen);
+                println!("{rate:?} {scene:?} {seed}: measured {share:.3} one-sided {top:.2}");
+                assert!(share >= least, "{share}");
+                assert!(top < most, "{top}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_long_talk_does_not_hold_an_empty_room() {
+    for rate in Rate::ALL {
+        for scene in [Scene::Speech, Scene::Hiss] {
             let mut trial = Trial::<3>::new(config(rate, 21_000, 5, 2), 3);
             trial.play(Scene::Still, 6.0);
-            let seen = trial.play(scene, 20.0);
-            assert!(!summary(&format!("{rate:?} {scene:?}"), &seen));
+            assert!(summary("walk", &trial.play(Scene::Walk, 3.0)));
+            let seen = trial.play(scene, 60.0);
+            let end = seen.iter().position(|(r, _)| *r != Reading::Occupied);
+            println!("{rate:?} {scene:?}: clear after {end:?}");
+            assert!((400..1_500).contains(&end.unwrap()), "{end:?}");
+            let rest = &seen[end.unwrap()..];
+            assert!(rest.iter().all(|(r, _)| *r == Reading::Clear));
+        }
+    }
+}
+
+#[test]
+fn the_room_is_learned_through_speech_and_hiss() {
+    for rate in Rate::ALL {
+        for scene in [Scene::Speech, Scene::Hiss] {
+            let mut trial = Trial::<3>::new(config(rate, 21_000, 5, 2), 3);
+            let seen = trial.play(scene, 15.0);
+            let learned = seen.iter().position(|(r, _)| *r == Reading::Clear);
+            println!("{rate:?} {scene:?}: learned after {learned:?}");
+            assert!(learned.unwrap() < 1_200, "{learned:?}");
+            assert!(summary("walk", &trial.play(Scene::Walk, 3.0)));
+        }
+    }
+}
+
+#[test]
+fn noise_that_hides_the_tone_is_neither_empty_nor_occupied() {
+    for rate in Rate::ALL {
+        let mut trial = Trial::<3>::new(config(rate, 21_000, 5, 2), 3);
+        trial.play(Scene::Still, 6.0);
+        let seen = trial.play(Scene::Shout, 20.0);
+        assert!(!summary(&format!("{rate:?} shout"), &seen));
+        println!("{rate:?} shout: measured {:.3}", measured(&seen));
+        assert_eq!(seen.last().unwrap().0, Reading::Masked);
+        let clear = seen.iter().filter(|(r, _)| *r == Reading::Clear).count();
+        assert!((300..1_000).contains(&clear), "{clear}");
+        let after = trial.play(Scene::Still, 12.0);
+        assert_eq!(after.last().unwrap().0, Reading::Clear);
+        assert!(after.iter().any(|(r, _)| *r == Reading::Learning));
+    }
+}
+
+#[test]
+fn noise_does_not_run_down_the_hold() {
+    let mut trial = Trial::<3>::new(config(Rate::Hz48000, 21_000, 2, 2), 3);
+    trial.play(Scene::Still, 6.0);
+    assert!(summary("walk", &trial.play(Scene::Walk, 3.0)));
+    let seen = trial.play(Scene::Shout, 20.0);
+    let end = seen.iter().position(|(r, _)| *r != Reading::Occupied);
+    assert_eq!(seen[end.unwrap()].0, Reading::Masked);
+    assert!(seen.iter().all(|(r, _)| *r != Reading::Clear));
+}
+
+#[test]
+fn clipped_microphones_are_neither_empty_nor_occupied() {
+    for first in [Scene::Still, Scene::Walk] {
+        let mut trial = Trial::<3>::new(config(Rate::Hz48000, 21_000, 2, 2), 3);
+        trial.play(Scene::Still, 6.0);
+        let before = trial.play(first, 3.0).last().unwrap().0;
+        assert_eq!(before == Reading::Occupied, first == Scene::Walk);
+        let (mut emitted, mut heard) = (vec![0.0; 480], vec![[0.0; 3]; 480]);
+        for step in 0..1_000 {
+            trial.carrier.render(&mut emitted);
+            trial.room.hear(&emitted, &mut heard);
+            heard[7][1] = 1.0;
+            for frame in &heard {
+                trial.detector.push(frame).unwrap();
+            }
+            let reading = trial.detector.reading();
+            let wanted = [before, Reading::Masked];
+            assert!(wanted.contains(&reading), "{step} {reading:?}");
+        }
+        assert_eq!(trial.detector.reading(), Reading::Masked);
+        trial.play(Scene::Still, 12.0);
+        assert_eq!(trial.detector.reading(), Reading::Clear);
+    }
+}
+
+#[test]
+fn a_walker_is_not_learned_as_an_empty_room() {
+    for rate in Rate::ALL {
+        for seed in [1, 3, 11] {
+            let mut trial = Trial::<3>::new(config(rate, 21_000, 5, 2), seed);
+            let seen = trial.play(Scene::Walk, 50.0);
+            assert!(seen.iter().all(|(r, _)| *r == Reading::Learning));
+            let quiet = trial.play(Scene::Still, 6.0);
+            assert_eq!(quiet.last().unwrap().0, Reading::Clear);
+            assert!(summary("walks again", &trial.play(Scene::Walk, 3.0)));
         }
     }
 }
@@ -142,9 +266,19 @@ fn a_person_is_found_again_right_after_the_music() {
 
 #[test]
 fn a_fan_that_was_running_before_is_part_of_the_room() {
-    let mut trial = Trial::<3>::new(config(Rate::Hz96000, 21_000, 5, 2), 9);
-    let seen = trial.play(Scene::Fan, 40.0);
-    assert!(!summary("fan", &seen));
+    for (rate, seed) in [
+        (Rate::Hz96000, 9),
+        (Rate::Hz48000, 1),
+        (Rate::Hz48000, 5),
+        (Rate::Hz48000, 3),
+    ] {
+        let mut trial = Trial::<3>::new(config(rate, 21_000, 5, 2), seed);
+        let seen = trial.play(Scene::Fan, 90.0);
+        assert!(!summary("fan", &seen));
+        let learned = seen.iter().position(|(r, _)| *r == Reading::Clear);
+        assert!((5_500..7_000).contains(&learned.unwrap()), "{learned:?}");
+        assert_eq!(seen.last().unwrap().0, Reading::Clear);
+    }
 }
 
 #[test]
@@ -261,5 +395,55 @@ fn extreme_but_finite_input_never_makes_a_bad_level() {
             assert!(level.score.is_finite() && level.carrier.is_finite());
             assert!((0.0..=1.01).contains(&level.symmetry));
         }
+    }
+}
+
+#[test]
+fn extreme_values_on_top_of_a_carrier_are_measured_without_a_bad_level() {
+    for (size, least) in [
+        (1.0e-45, 0.95),
+        (1.0e-39, 0.95),
+        (3.0e-20, 0.95),
+        (1.0e-3, 0.95),
+        (0.1, 0.0),
+        (0.9, 0.0),
+    ] {
+        let mut trial = Trial::<3>::new(config(Rate::Hz48000, 21_000, 5, 2), 4);
+        trial.play(Scene::Still, 6.0);
+        let (mut emitted, mut heard) = (vec![0.0; 480], vec![[0.0; 3]; 480]);
+        let mut seen = Vec::new();
+        for step in 0..600 {
+            trial.carrier.render(&mut emitted);
+            trial.room.hear(&emitted, &mut heard);
+            for (index, frame) in heard.iter_mut().enumerate() {
+                let sign = if (index / 7 + step) % 2 == 0 {
+                    size
+                } else {
+                    -size
+                };
+                *frame = if index % 48 == 0 {
+                    [sign; 3]
+                } else {
+                    frame.map(|sample| sample + sign)
+                };
+                trial.detector.push(frame).unwrap();
+            }
+            for level in trial.detector.levels() {
+                assert!(level.score.is_finite() && level.carrier.is_finite());
+                assert!((0.0..=1.01).contains(&level.symmetry));
+            }
+            assert_ne!(trial.detector.reading(), Reading::Occupied, "{size}");
+            seen.push((trial.detector.reading(), *trial.detector.levels()));
+        }
+        let share = measured(&seen);
+        println!("{size:e}: measured {share:.3}");
+        if share < 0.5 {
+            let end = seen.last().unwrap().0;
+            assert!(
+                matches!(end, Reading::Masked | Reading::NoEcho),
+                "{size:e} {end:?}"
+            );
+        }
+        assert!(share >= least, "{size:e}: {share}");
     }
 }

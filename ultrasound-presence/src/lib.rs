@@ -26,7 +26,10 @@ pub use config::{
 };
 pub use detector::{Detector, Levels, Reading};
 pub use gate::{Block, Capture, Conditions, Mute, Speaker, Variant, check};
-pub use session::{CAPTURE_LIMIT, NO_ECHO_RETRY, RESTART_DELAY, Session, Status, UPDATE_LIMIT};
+pub use session::{
+    ANSWER_LIMIT, CAPTURE_LIMIT, MASKED_LIMIT, NO_ECHO_RETRY, RESTART_DELAY, Session, Status,
+    UPDATE_LIMIT,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fault {

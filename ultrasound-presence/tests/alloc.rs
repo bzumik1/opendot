@@ -5,6 +5,7 @@ use opendot_ultrasound_presence::{
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
+    time::Duration,
 };
 
 struct Counting;
@@ -59,6 +60,7 @@ fn a_whole_session_allocates_nothing() {
             mute: Mute::Unmuted,
             capture: Capture::Healthy,
             speaker: Speaker::Idle,
+            safe_mode: true,
         };
         let muted = Conditions {
             mute: Mute::Muted,
@@ -75,10 +77,11 @@ fn a_whole_session_allocates_nothing() {
                 if step == 8 * steps {
                     room.set(Scene::Walk);
                 }
-                session.update(if step > 12 * steps { &muted } else { &good });
-                session.render(&mut out);
+                let now = Duration::from_secs(1) / steps * step;
+                session.update(now, if step > 12 * steps { &muted } else { &good });
+                session.render(now, &mut out);
                 room.hear(&out, &mut heard);
-                session.capture(&heard);
+                session.capture(now, &heard);
                 match session.status() {
                     Status::Clear => seen[0] = true,
                     Status::Occupied => seen[1] = true,

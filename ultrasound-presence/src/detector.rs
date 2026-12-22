@@ -13,6 +13,8 @@ const DOPPLER: std::ops::RangeInclusive<usize> = 5..=137;
 const GUARD: std::ops::RangeInclusive<usize> = 171..=300;
 const SETTLE_HOPS: u32 = 12;
 const LEARN_HOPS: u32 = 36;
+const LEARN_LIMIT: Duration = Duration::from_secs(60);
+const BLIND_LIMIT: Duration = Duration::from_secs(5);
 const RECENT: u32 = 8;
 const TRIGGER_VOTES: u32 = 6;
 const SUSTAIN_VOTES: u32 = 2;
@@ -21,6 +23,7 @@ const OFF: f32 = 2.51;
 const LOWEST_FLOOR: f32 = 3.2e-9;
 const LOWEST_CARRIER: f32 = 1.0e-10;
 const CARRIER_OVER_GUARD: f32 = 1_000.0;
+const NO_CARRIER_OVER_GUARD: f32 = 0.1;
 const SYMMETRY_LIMIT: f32 = 0.7;
 const FLOOR_DOWN: f32 = 0.043;
 const FLOOR_UP: f32 = 0.0043;
@@ -31,6 +34,7 @@ const CLIPPED: f32 = 0.999;
 pub enum Reading {
     Learning,
     NoEcho,
+    Masked,
     Clear,
     Occupied,
 }
@@ -49,6 +53,13 @@ struct Bands {
     guard: f32,
     symmetry: f32,
     echo: bool,
+    absent: bool,
+}
+
+impl Bands {
+    fn lowest(&self) -> f32 {
+        self.guard.max(self.carrier * LOWEST_FLOOR)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -63,10 +74,15 @@ pub struct Detector<const C: usize> {
     fresh: usize,
     work: [Complex; POINTS],
     floor: [f32; C],
+    average: [f32; C],
     levels: [Levels; C],
     hops: u32,
     learned: u32,
+    tried: u32,
+    learn_limit: u32,
     missing: u32,
+    blind: u32,
+    blind_limit: u32,
     trigger: u32,
     sustain: u32,
     clipped: u32,
@@ -95,10 +111,15 @@ impl<const C: usize> Detector<C> {
             fresh: 0,
             work: [[0.0; 2]; POINTS],
             floor: [0.0; C],
+            average: [0.0; C],
             levels: [Levels::default(); C],
             hops: 0,
             learned: 0,
+            tried: 0,
+            learn_limit: hops(LEARN_LIMIT),
             missing: 0,
+            blind: 0,
+            blind_limit: hops(BLIND_LIMIT),
             trigger: 0,
             sustain: 0,
             clipped: 0,
@@ -118,15 +139,11 @@ impl<const C: usize> Detector<C> {
         self.baseband = [[[0.0; 2]; POINTS]; C];
         self.at = 0;
         self.fresh = 0;
-        self.floor = [0.0; C];
         self.levels = [Levels::default(); C];
         self.hops = 0;
-        self.learned = 0;
         self.missing = 0;
-        self.trigger = 0;
-        self.sustain = 0;
         self.clipped = 0;
-        self.reading = Reading::Learning;
+        self.relearn();
         self.since_motion = 0;
         self.since_clear = 0;
     }
@@ -188,35 +205,31 @@ impl<const C: usize> Detector<C> {
             *band = self.analyse(channel);
         }
         let needed = votes_needed(C);
-        if bands.iter().filter(|band| band.echo).count() < needed {
-            self.missing += 1;
-            if self.missing >= SETTLE_HOPS {
-                self.missing = SETTLE_HOPS;
-                self.reading = Reading::NoEcho;
-                self.trigger = 0;
-                self.sustain = 0;
-            }
+        let clipped = self.clipped > 0;
+        self.clipped = self.clipped.saturating_sub(1);
+        if bands.iter().filter(|band| !band.absent).count() < needed {
+            self.missing = (self.missing + 1).min(SETTLE_HOPS);
+        } else {
+            self.missing = 0;
+        }
+        if clipped || bands.iter().filter(|band| band.echo).count() < needed {
+            self.unheard(&bands);
             return;
         }
-        self.missing = 0;
-        if self.reading == Reading::NoEcho {
-            self.reading = Reading::Learning;
-            self.learned = 0;
-            self.floor = [0.0; C];
-        }
-        if self.clipped > 0 {
-            self.clipped -= 1;
-            self.advance(false, false);
-            return;
+        self.blind = self.blind.saturating_sub(1);
+        match self.reading {
+            Reading::NoEcho => self.relearn(),
+            Reading::Masked if self.blind > 0 => return,
+            Reading::Masked => self.relearn(),
+            Reading::Learning | Reading::Clear | Reading::Occupied => {}
         }
         if self.reading == Reading::Learning {
-            self.learn(&bands);
+            self.learn(&bands, needed);
             return;
         }
         let (mut on, mut off) = (0, 0);
         for (channel, band) in bands.iter().enumerate() {
-            let lowest = band.guard.max(band.carrier * LOWEST_FLOOR);
-            let score = band.doppler / self.floor[channel].max(lowest);
+            let score = band.doppler / self.floor[channel].max(band.lowest());
             self.levels[channel] = Levels {
                 carrier: band.carrier,
                 score,
@@ -239,15 +252,58 @@ impl<const C: usize> Detector<C> {
         self.advance(on >= needed, off >= needed);
     }
 
-    fn learn(&mut self, bands: &[Bands; C]) {
-        for (floor, band) in self.floor.iter_mut().zip(bands) {
-            *floor += band.doppler / LEARN_HOPS as f32;
+    fn relearn(&mut self) {
+        self.reading = Reading::Learning;
+        self.floor = [0.0; C];
+        self.average = [0.0; C];
+        self.learned = 0;
+        self.tried = 0;
+        self.blind = 0;
+        self.trigger = 0;
+        self.sustain = 0;
+    }
+
+    fn unheard(&mut self, bands: &[Bands; C]) {
+        for (level, band) in self.levels.iter_mut().zip(bands) {
+            *level = Levels {
+                carrier: band.carrier,
+                ..Levels::default()
+            };
         }
-        self.learned += 1;
-        if self.learned >= LEARN_HOPS {
-            self.reading = Reading::Clear;
-            self.since_clear = self.cooldown;
+        self.blind = (self.blind + 1).min(self.blind_limit);
+        let reading = if self.missing >= SETTLE_HOPS {
+            Reading::NoEcho
+        } else if self.blind >= self.blind_limit && self.reading != Reading::NoEcho {
+            Reading::Masked
+        } else {
+            return;
+        };
+        self.reading = reading;
+        self.trigger = 0;
+        self.sustain = 0;
+    }
+
+    fn learn(&mut self, bands: &[Bands; C], needed: usize) {
+        let moving = bands
+            .iter()
+            .filter(|band| band.symmetry < SYMMETRY_LIMIT && band.doppler >= band.lowest() * ON)
+            .count();
+        self.tried += 1;
+        mean(&mut self.average, bands, self.tried);
+        if moving >= needed {
+            self.learned = 0;
+        } else {
+            self.learned += 1;
+            mean(&mut self.floor, bands, self.learned);
         }
+        if self.learned < LEARN_HOPS {
+            if self.tried < self.learn_limit {
+                return;
+            }
+            self.floor = self.average;
+        }
+        self.reading = Reading::Clear;
+        self.since_clear = self.cooldown;
     }
 
     fn advance(&mut self, on: bool, off: bool) {
@@ -274,7 +330,7 @@ impl<const C: usize> Detector<C> {
                     self.trigger = 0;
                 }
             }
-            Reading::Learning | Reading::NoEcho => {}
+            Reading::Learning | Reading::NoEcho | Reading::Masked => {}
         }
     }
 
@@ -318,7 +374,14 @@ impl<const C: usize> Detector<C> {
                 0.0
             },
             echo: carrier > LOWEST_CARRIER && carrier > guard * CARRIER_OVER_GUARD,
+            absent: carrier <= LOWEST_CARRIER || carrier <= guard * NO_CARRIER_OVER_GUARD,
         }
+    }
+}
+
+fn mean<const C: usize>(average: &mut [f32; C], bands: &[Bands; C], count: u32) {
+    for (average, band) in average.iter_mut().zip(bands) {
+        *average += (band.doppler - *average) / count as f32;
     }
 }
 
