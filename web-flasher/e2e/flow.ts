@@ -46,7 +46,7 @@ export const walk = async (page: Page, rig: Rig, options: Walk = {}): Promise<st
   let dangerSeen = false
   for (;;) {
     await page.waitForTimeout(150)
-    const busy = await page.locator('.danger').count()
+    const busy = await page.locator('.danger progress').count()
     if (busy > 0 && options.onDanger && !dangerSeen) {
       dangerSeen = true
       await options.onDanger()

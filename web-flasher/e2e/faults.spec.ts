@@ -79,6 +79,7 @@ test('a torn uboot_b write shows the guidance and recovers', async ({ page }) =>
   const seen: string[] = []
   let armed = false
   let guided = false
+  let held = false
   await walk(page, rig, {
     until: (heading) => heading === finish,
     onHeading: async (heading) => {
@@ -87,6 +88,7 @@ test('a torn uboot_b write shows the guidance and recovers', async ({ page }) =>
         guided = true
         rig.bench.faults({})
       }
+      if ((await page.getByText('A write to the Echo has begun and is not checked yet').count()) > 0) held = true
       if (heading === 'Write U-Boot, second copy' && !armed) {
         armed = true
         rig.bench.faults({ tear: { volume: 'uboot_b' } })
@@ -95,5 +97,6 @@ test('a torn uboot_b write shows the guidance and recovers', async ({ page }) =>
   })
   expect(armed).toBe(true)
   expect(guided).toBe(true)
+  expect(held).toBe(true)
   expect(rig.consoleErrors).toEqual([])
 })

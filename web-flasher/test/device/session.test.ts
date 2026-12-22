@@ -232,6 +232,28 @@ describe('the second folder', () => {
     await refused()
   })
 
+  test('keeps its own whole manifest while the first is being read again', async () => {
+    const { bench, second } = await paired()
+    const mine = join(bench.store.root, 'backup/manifest.json')
+    const theirs = readFileSync(join(second.root, 'backup/manifest.json'), 'utf8')
+    writeFileSync(mine, theirs.replace('"complete":true', '"complete":false'))
+    expect(readFileSync(mine, 'utf8')).not.toBe(theirs)
+    bench.second = second
+    expect((await bench.engine()).snapshot().mirror).toBe('kept')
+    expect(readFileSync(join(second.root, 'backup/manifest.json'), 'utf8')).toBe(theirs)
+  })
+
+  test('that cannot be written can be given up while it is still chosen', async () => {
+    const bench = from('copy')
+    const full: Store = { label: 'full', open: async () => null, remove: async () => {}, create: async () => { throw new Error('no space') } }
+    const engine = await Engine.open(host(bench, { second: full }), bench.tuning())
+    await expect(engine.act({ type: 'step', at: 'forward/copy', input: {} })).rejects.toThrow()
+    expect(engine.snapshot().at).toBe('forward/copy')
+    await engine.act({ type: 'step', at: 'forward/copy', input: { phrase: 'ONE COPY' } })
+    expect(engine.snapshot()).toMatchObject({ mirror: 'none' })
+    expect(engine.snapshot().at).not.toBe('forward/copy')
+  })
+
   test('with another session in it is refused before the first copy', async () => {
     const { second } = await paired()
     const bench = make()

@@ -8,6 +8,14 @@ import { t } from './text'
 export const Danger = (): JSX.Element | null => {
   const { snap } = useApp()
   const busy = snap.busy
+  if (snap.started && !busy && snap.link === 'serial') {
+    return (
+      <div class="danger" role="alert">
+        <p class="danger-title">{t.danger.title}</p>
+        <p>{t.danger.open}</p>
+      </div>
+    )
+  }
   if (!busy?.danger) return null
   return (
     <div class="danger" role="alert">

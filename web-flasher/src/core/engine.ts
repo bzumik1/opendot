@@ -183,7 +183,7 @@ export class Engine implements Backend {
     const { store } = this.host
     await this.ownFolder(second)
     try {
-      for (const path of ['backup/manifest.json', 'package/uboot', 'presave/opendot.tar']) {
+      for (const path of ['package/uboot', 'presave/opendot.tar']) {
         if (await store.open(path)) await copyFile(store, second, path)
       }
       await writeJournal(second, this.journal)
@@ -251,14 +251,14 @@ export class Engine implements Backend {
     const keyFiles: string[] = []
     for (const name of PUBLIC) if (await store.open(`keys/public/${name}`)) keyFiles.push(name)
     for (const name of Object.keys(OPTIONAL)) if (await store.open(`keys/stage/${name}`)) keyFiles.push(name)
-    const tool = await store.open('helper/reboot_arg')
+    const tool = (await store.open('helper/reboot_arg')) && (await load(store, 'helper/reboot_arg', 65536))
     this.present = {
       flasher: (await store.open('flasher.itb')) !== null,
       versions,
       approved: (await store.open('package/approved')) !== null,
       uboot: (await store.open('package/uboot')) !== null,
       keyFiles,
-      helper: tool ? helperLines(await load(store, 'helper/reboot_arg', 65536)) : [],
+      helper: tool && plan.rebootTools.includes(sha(tool)) ? helperLines(tool) : [],
     }
   }
 
@@ -667,7 +667,8 @@ export class Engine implements Backend {
 
   private async copy(input: StepInput): Promise<void> {
     const { store, second } = this.host
-    if (second) {
+    if (input.phrase !== 'ONE COPY') {
+      if (!second) throw new Stop('E_CONFIRM', 'Choose a second folder, or type ONE COPY to go on without one.')
       this.mirrored = false
       await this.ownFolder(second)
       const manifest = await verifyBackup(store)
@@ -684,12 +685,13 @@ export class Engine implements Backend {
           throw new Stop('E_DISK', `The second copy of ${path} is not equal.`)
         }
       }
+      await writeJournal(second, this.journal)
       this.journal.copy = 'done'
       this.mirrored = true
       await this.advance('Second copy checked')
       return
     }
-    if (input.phrase !== 'ONE COPY') throw new Stop('E_CONFIRM', 'Choose a second folder, or type ONE COPY to go on without one.')
+    this.mirrored = false
     this.journal.copy = 'declined'
     await this.advance()
   }

@@ -50,7 +50,7 @@ export const CheckpointPanel = (props: Checkpoint): JSX.Element => {
     if (props.command === 'try-b-helper') {
       items.push(
         <li key="run">
-          {snap.helper.length > 0 ? <Command label={t.report.trialHelper} text={snap.helper.join('\n')} /> : <p>{t.report.trialHelper}</p>}
+          {snap.helper.length > 0 ? <Command label={t.report.trialHelper} text={snap.helper.join('\n')} /> : <p class="warning">{t.report.noHelper}</p>}
         </li>,
       )
     } else {
@@ -105,7 +105,10 @@ export const CheckpointPanel = (props: Checkpoint): JSX.Element => {
       <Button
         primary
         disabled={busy || answer.trim() === '' || (props.cold && !cut)}
-        onClick={() => void props.submit({ report: answer, cut: props.cold === true && cut })}
+        onClick={async () => {
+          await props.submit({ report: answer, cut: props.cold === true && cut })
+          setCut(false)
+        }}
       >
         {t.report.check}
       </Button>

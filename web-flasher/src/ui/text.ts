@@ -93,6 +93,7 @@ export const t = {
     ssh: 'Open an SSH session to the Echo.',
     stop: 'Stop the update controller in Home Assistant, so that no update starts during the trial.',
     trialRun: 'Start the trial. Paste this command in the SSH session:',
+    noHelper: 'The file helper/reboot_arg is missing from the session folder or is damaged. Do not start the trial in another way. Put the file back and load this page again, or connect the Echo over USB and go back to the old software.',
     trialHelper: 'Start the trial. Paste all of these lines in the SSH session. The last line starts the trial:',
     trialWait: 'Wait for the restart and open a new SSH session.',
     reachable: 'Within 300 seconds, run this command, or the trial ends at once:',
@@ -254,6 +255,7 @@ export const t = {
     verifiedTitle: 'Done and checked',
   },
   danger: {
+    open: 'A write to the Echo has begun and is not checked yet. It may still be running. Do not disconnect the USB cable, do not cut the power, and repeat this step.',
     title: 'Do not disconnect USB or power',
     text: 'The Echo is being written. A cut now can destroy it.',
     command: 'Now:',
