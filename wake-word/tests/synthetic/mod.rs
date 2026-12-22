@@ -1,0 +1,281 @@
+#![allow(dead_code)]
+
+pub const INT8: i8 = 9;
+pub const UINT8: i8 = 3;
+pub const INT32: i8 = 2;
+pub const RESOURCE: i8 = 13;
+
+#[derive(Clone)]
+pub enum Value {
+    Byte(i8),
+    Int(i32),
+    Vector(usize, Vec<u8>),
+    Table(Vec<(usize, Value)>),
+    Tables(Vec<Value>),
+}
+
+#[derive(Clone)]
+pub struct Tensor {
+    pub shape: Vec<i32>,
+    pub kind: i8,
+    pub data: Vec<u8>,
+    pub scales: Vec<f32>,
+    pub zeros: Vec<i64>,
+    pub axis: i32,
+}
+
+#[derive(Clone)]
+pub struct Operator {
+    pub code: i32,
+    pub inputs: Vec<i32>,
+    pub outputs: Vec<i32>,
+    pub options: Vec<(usize, Value)>,
+}
+
+#[derive(Clone)]
+pub struct Graph {
+    pub tensors: Vec<Tensor>,
+    pub inputs: Vec<i32>,
+    pub outputs: Vec<i32>,
+    pub operators: Vec<Operator>,
+}
+
+impl Value {
+    pub fn ints(values: &[i32]) -> Value {
+        let bytes = values.iter().flat_map(|value| value.to_le_bytes());
+        Value::Vector(4, bytes.collect())
+    }
+
+    fn write(&self, out: &mut Vec<u8>) {
+        match self {
+            Value::Byte(value) => out.push(value.cast_unsigned()),
+            Value::Int(value) => out.extend(value.to_le_bytes()),
+            Value::Vector(width, bytes) => {
+                out.extend(((bytes.len() / width) as u32).to_le_bytes());
+                out.extend(bytes);
+            }
+            Value::Table(_) => unreachable!("a table is written by its parent"),
+            Value::Tables(tables) => {
+                out.extend((tables.len() as u32).to_le_bytes());
+                let slots = out.len();
+                out.resize(slots + 4 * tables.len(), 0);
+                for (i, table) in tables.iter().enumerate() {
+                    table.follow(out, slots + 4 * i);
+                }
+            }
+        }
+    }
+
+    fn follow(&self, out: &mut Vec<u8>, slot: usize) {
+        let at = match self {
+            Value::Table(fields) => table(out, fields),
+            other => {
+                let at = out.len();
+                other.write(out);
+                at
+            }
+        };
+        out[slot..slot + 4].copy_from_slice(&((at - slot) as u32).to_le_bytes());
+    }
+}
+
+fn table(out: &mut Vec<u8>, fields: &[(usize, Value)]) -> usize {
+    let slots = fields.iter().map(|(index, _)| index + 1).max().unwrap_or(0);
+    let directory = out.len();
+    let size = 4 + 2 * slots;
+    out.extend((size as u16).to_le_bytes());
+    out.extend((4 + 4 * fields.len() as u16).to_le_bytes());
+    out.resize(directory + size, 0);
+    for (i, (index, _)) in fields.iter().enumerate() {
+        let entry = directory + 4 + 2 * index;
+        out[entry..entry + 2].copy_from_slice(&(4 + 4 * i as u16).to_le_bytes());
+    }
+    let at = out.len();
+    out.extend((size as i32).to_le_bytes());
+    out.resize(at + 4 + 4 * fields.len(), 0);
+    for (i, (_, value)) in fields.iter().enumerate() {
+        let slot = at + 4 + 4 * i;
+        match value {
+            Value::Byte(value) => out[slot] = value.cast_unsigned(),
+            Value::Int(value) => out[slot..slot + 4].copy_from_slice(&value.to_le_bytes()),
+            value => value.follow(out, slot),
+        }
+    }
+    at
+}
+
+pub fn encode(graphs: &[Graph]) -> Vec<u8> {
+    let mut codes: Vec<i32> = Vec::new();
+    let mut buffers = vec![Value::Table(Vec::new())];
+    let mut written = Vec::new();
+    for graph in graphs {
+        let mut tensors = Vec::new();
+        for tensor in &graph.tensors {
+            let buffer = if tensor.data.is_empty() {
+                0
+            } else {
+                buffers.push(Value::Table(vec![(
+                    0,
+                    Value::Vector(1, tensor.data.clone()),
+                )]));
+                buffers.len() as i32 - 1
+            };
+            let scales = tensor.scales.iter().flat_map(|scale| scale.to_le_bytes());
+            let zeros = tensor.zeros.iter().flat_map(|zero| zero.to_le_bytes());
+            tensors.push(Value::Table(vec![
+                (0, Value::ints(&tensor.shape)),
+                (1, Value::Byte(tensor.kind)),
+                (2, Value::Int(buffer)),
+                (
+                    4,
+                    Value::Table(vec![
+                        (2, Value::Vector(4, scales.collect())),
+                        (3, Value::Vector(8, zeros.collect())),
+                        (6, Value::Int(tensor.axis)),
+                    ]),
+                ),
+            ]));
+        }
+        let mut operators = Vec::new();
+        for operator in &graph.operators {
+            let code = codes.iter().position(|&code| code == operator.code);
+            let code = code.unwrap_or_else(|| {
+                codes.push(operator.code);
+                codes.len() - 1
+            });
+            operators.push(Value::Table(vec![
+                (0, Value::Int(code as i32)),
+                (1, Value::ints(&operator.inputs)),
+                (2, Value::ints(&operator.outputs)),
+                (4, Value::Table(operator.options.clone())),
+            ]));
+        }
+        written.push(Value::Table(vec![
+            (0, Value::Tables(tensors)),
+            (1, Value::ints(&graph.inputs)),
+            (2, Value::ints(&graph.outputs)),
+            (3, Value::Tables(operators)),
+        ]));
+    }
+    let codes = codes
+        .into_iter()
+        .map(|code| Value::Table(vec![(3, Value::Int(code))]))
+        .collect();
+    let mut out = b"\0\0\0\0TFL3".to_vec();
+    let root = table(
+        &mut out,
+        &[
+            (1, Value::Tables(codes)),
+            (2, Value::Tables(written)),
+            (4, Value::Tables(buffers)),
+        ],
+    );
+    out[..4].copy_from_slice(&(root as u32).to_le_bytes());
+    out
+}
+
+pub fn held(shape: &[i32], kind: i8, scale: f32, zero: i64) -> Tensor {
+    Tensor {
+        shape: shape.to_vec(),
+        kind,
+        data: Vec::new(),
+        scales: vec![scale],
+        zeros: vec![zero],
+        axis: 0,
+    }
+}
+
+pub fn constant(shape: &[i32], values: &[i32]) -> Tensor {
+    let mut tensor = held(shape, INT32, 1.0, 0);
+    tensor.data = values
+        .iter()
+        .flat_map(|value| value.to_le_bytes())
+        .collect();
+    tensor
+}
+
+pub fn weights(shape: &[i32]) -> Tensor {
+    let mut tensor = held(shape, INT8, 0.01, 0);
+    let length: i32 = shape.iter().product();
+    tensor.data = (0..length).map(|i| (i * 37 % 251) as u8).collect();
+    tensor
+}
+
+fn operator(code: i32, inputs: &[i32], outputs: &[i32], options: &[(usize, Value)]) -> Operator {
+    Operator {
+        code,
+        inputs: inputs.to_vec(),
+        outputs: outputs.to_vec(),
+        options: options.to_vec(),
+    }
+}
+
+pub fn graphs() -> Vec<Graph> {
+    let variable = [(1, Value::Vector(1, b"stream".to_vec()))];
+    let half = 0.5;
+    let handle = held(&[1], RESOURCE, 1.0, 0);
+    let mut initial = held(&[1, 2, 1, 40], INT8, half, 3);
+    initial.data = vec![3; 80];
+    let mut last = weights(&[1, 2]);
+    last.scales = vec![0.001];
+    let main = Graph {
+        tensors: vec![
+            held(&[1, 1, 40], INT8, half, 3),
+            held(&[1, 1, 1, 40], INT8, half, 3),
+            handle.clone(),
+            held(&[1, 2, 1, 40], INT8, half, 3),
+            held(&[1, 3, 1, 40], INT8, half, 3),
+            constant(&[4], &[0, 1, 0, 0]),
+            constant(&[4], &[1, 3, 1, 40]),
+            constant(&[4], &[1, 1, 1, 1]),
+            held(&[1, 2, 1, 40], INT8, half, 3),
+            constant(&[3], &[1, 2, 0]),
+            constant(&[1], &[1]),
+            held(&[1, 1, 1, 40], INT8, half, 3),
+            held(&[1, 2, 1, 40], INT8, half, 3),
+            weights(&[1, 3, 1, 40]),
+            constant(&[40], &[7; 40]),
+            held(&[1, 1, 1, 40], INT8, half, -5),
+            weights(&[2, 1, 1, 40]),
+            constant(&[2], &[-9, 9]),
+            held(&[1, 1, 1, 2], INT8, 4.0, 0),
+            last,
+            constant(&[1], &[1]),
+            held(&[1, 1], INT8, 0.1, 0),
+            held(&[1, 1], INT8, 1.0 / 256.0, -128),
+            held(&[1, 1], UINT8, 1.0 / 256.0, 0),
+        ],
+        inputs: vec![0],
+        outputs: vec![23],
+        operators: vec![
+            operator(129, &[], &[], &[(0, Value::Int(1))]),
+            operator(142, &[], &[2], &variable),
+            operator(22, &[0], &[1], &[]),
+            operator(143, &[2], &[3], &[]),
+            operator(2, &[3, 1], &[4], &[(0, Value::Int(1))]),
+            operator(45, &[4, 5, 6, 7], &[8], &[]),
+            operator(144, &[2, 8], &[], &[]),
+            operator(102, &[4, 9, 10], &[11, 12], &[]),
+            operator(
+                4,
+                &[4, 13, 14],
+                &[15],
+                &[(0, Value::Byte(1)), (3, Value::Int(1)), (4, Value::Byte(1))],
+            ),
+            operator(3, &[15, 16, 17], &[18], &[(0, Value::Byte(1))]),
+            operator(9, &[18, 19, 20], &[21], &[]),
+            operator(14, &[21], &[22], &[]),
+            operator(114, &[22], &[23], &[]),
+        ],
+    };
+    let start = Graph {
+        tensors: vec![handle, initial],
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        operators: vec![
+            operator(142, &[], &[0], &variable),
+            operator(144, &[0, 1], &[], &[]),
+        ],
+    };
+    vec![main, start]
+}
