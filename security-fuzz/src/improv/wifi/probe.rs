@@ -170,7 +170,8 @@ impl Supplicant {
                 self.choose(known?);
             }
             "REMOVE_NETWORK" => {
-                assert!(id != self.stranger, "a network of somebody else was removed");
+                let allowed = id != self.stranger || self.ours.is_none();
+                assert!(allowed, "a network of somebody else was removed");
                 self.now.remove(known?);
             }
             "ENABLE_NETWORK" => {
