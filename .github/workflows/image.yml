@@ -30,6 +30,7 @@ on:
       - tools/micprobe/**
       - wake-word/**
       - peripherals/**
+      - datastore/**
       - bootctl/**
       - bootctl-ubi/src/**
       - bootctl-ubi/tests/**

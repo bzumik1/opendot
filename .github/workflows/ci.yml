@@ -117,10 +117,10 @@ jobs:
           sudo apt-get install -y --no-install-recommends device-tree-compiler shellcheck
       - run: |
           set -e
-          for f in buildroot/board/cannoli/*.sh tools/test-check-chosen.sh tools/test-audio.sh tools/test-linux-inputs.sh; do
+          for f in buildroot/board/cannoli/*.sh buildroot/board/cannoli/writable-data/S42opendot-data tools/userdata-guard-qemu/*.sh tools/userdata-guard-qemu/S41zlab tools/userdata-guard-qemu/S99zlab tools/test-check-chosen.sh tools/test-audio.sh tools/test-linux-inputs.sh; do
             sh -n "$f"
           done
-          shellcheck -S warning buildroot/board/cannoli/*.sh tools/test-check-chosen.sh tools/test-audio.sh tools/test-linux-inputs.sh
+          shellcheck -S warning buildroot/board/cannoli/*.sh buildroot/board/cannoli/writable-data/S42opendot-data tools/userdata-guard-qemu/*.sh tools/userdata-guard-qemu/S41zlab tools/userdata-guard-qemu/S99zlab tools/test-check-chosen.sh tools/test-audio.sh tools/test-linux-inputs.sh
           sh tools/test-check-chosen.sh
           sh tools/test-linux-inputs.sh
           sh tools/test-audio.sh
