@@ -1,7 +1,7 @@
 use crate::{
     average::Average,
     bands::{Bands, PIECE},
-    biquad::{Cascade, Coefficients, Memory, high_pass},
+    biquad::{Cascade, Coefficients, Memory, high_pass, run_chain},
     heat::Heat,
     level::{Ceiling, FLAT_CEILING_DBFS, Ramp, amplitude},
     limiter::Limiter,
@@ -9,6 +9,7 @@ use crate::{
     tuning::Tuning,
 };
 use std::{
+    array::{from_mut, from_ref},
     fmt,
     time::{Duration, Instant},
 };
@@ -21,6 +22,7 @@ const VOLUME_SECONDS: f64 = 0.02;
 const GATE_SECONDS: f64 = 0.005;
 const HEAT_SECONDS: f64 = 0.1;
 const RING_SECONDS: f64 = 0.02;
+const CHAIN: usize = 4;
 
 mod sealed {
     pub trait Sealed {}
@@ -122,7 +124,7 @@ pub struct Engine {
     memories: [Memory; MAX_FILTERS],
     high_pass: Cascade<2>,
     bands: Bands,
-    full: Limiter,
+    full: Limiter<1>,
     average: Average,
     heat: Heat,
     cooling: Ramp,
@@ -170,9 +172,9 @@ impl Engine {
             high_pass: Cascade::new(high_pass(rate)),
             bands: Bands::new(rate, thresholds),
             full: Limiter::new(
-                limit(Limit::Full),
+                [limit(Limit::Full)],
                 frames(rate, LOOK_AHEAD_SECONDS),
-                rate * RELEASE_SECONDS,
+                [rate * RELEASE_SECONDS],
             ),
             average: Average::new(rate, limit(Limit::Average)),
             heat: Heat::default(),
@@ -302,15 +304,21 @@ impl Engine {
             *x = sum / CHANNELS as f64 * volume.advance();
         }
         self.volume = volume;
-        for (section, memory) in sections.iter().zip(&mut self.memories) {
-            memory.run_block(section, block);
+        let (chains, single) = sections.as_chunks::<CHAIN>();
+        let chained = self.memories.as_chunks_mut::<CHAIN>().0;
+        for (chain, memories) in chains.iter().zip(chained) {
+            run_chain(chain, memories, block);
+        }
+        let rest = self.memories.iter_mut().skip(chains.len() * CHAIN);
+        for (section, memory) in single.iter().zip(rest) {
+            run_chain(from_ref(section), from_mut(memory), block);
         }
         self.high_pass.run_block(block);
         for x in &mut *block {
             *x *= self.trim;
         }
         self.bands.run_block(block);
-        self.full.run_block(block);
+        self.full.run_block(block.as_chunks_mut::<1>().0);
         let mut sound = true;
         let (mut average, mut cooling, mut gate) = (self.average, self.cooling, self.gate);
         for (x, frame) in block.iter().zip(frames) {
@@ -372,41 +380,35 @@ mod tests {
 
     #[test]
     fn a_broken_state_silences_the_whole_buffer_and_latches() {
-        type Poison = fn(&mut Engine);
+        type Poison = Box<dyn Fn(&mut Engine)>;
+        let mut delayed: Vec<Poison> = vec![Box::new(|e| e.full.poison(0))];
+        delayed.extend((0..4).map(|n| Box::new(move |e: &mut Engine| e.bands.poison(n)) as Poison));
         let mut poisons: Vec<Poison> = vec![
-            |e| e.memories[0].poison(),
-            |e| e.memories[1].poison(),
-            |e| e.memories[MAX_FILTERS - 1].poison(),
-            |e| e.trim = f64::NAN,
-            |e| e.trim = f64::INFINITY,
-            |e| e.volume.poison(),
-            |e| e.cooling.poison(),
-            |e| e.gate.poison(),
-            |e| e.high_pass.poison(),
-            |e| e.full.poison(),
-            |e| e.average.poison(),
+            Box::new(|e| e.trim = f64::NAN),
+            Box::new(|e| e.trim = f64::INFINITY),
+            Box::new(|e| e.volume.poison()),
+            Box::new(|e| e.cooling.poison()),
+            Box::new(|e| e.gate.poison()),
+            Box::new(|e| e.average.poison()),
         ];
-        let bands: [Poison; 12] = [
-            |e| e.bands.poison(0),
-            |e| e.bands.poison(1),
-            |e| e.bands.poison(2),
-            |e| e.bands.poison(3),
-            |e| e.bands.poison(4),
-            |e| e.bands.poison(5),
-            |e| e.bands.poison(6),
-            |e| e.bands.poison(7),
-            |e| e.bands.poison(8),
-            |e| e.bands.poison(9),
-            |e| e.bands.poison(10),
-            |e| e.bands.poison(11),
-        ];
-        poisons.extend(bands);
+        poisons
+            .extend((0..2 * MAX_FILTERS).map(|n| {
+                Box::new(move |e: &mut Engine| e.memories[n / 2].poison(n % 2)) as Poison
+            }));
+        poisons.extend(
+            (0..4).map(|n| Box::new(move |e: &mut Engine| e.high_pass.poison(n)) as Poison),
+        );
+        poisons
+            .extend((4..32).map(|n| Box::new(move |e: &mut Engine| e.bands.poison(n)) as Poison));
+        let buffers = [(&delayed, 4_000), (&poisons, 4_000), (&poisons, 1)];
         let tunings: [fn() -> Tuning; 2] =
             [equalized, || Tuning::flat(Rate::Hz96000, Refusal::Missing)];
-        let cases = tunings
-            .iter()
-            .flat_map(|tuning| poisons.iter().map(move |poison| (tuning, poison)));
-        for (which, (tuning, poison)) in cases.enumerate() {
+        let cases = tunings.iter().flat_map(|tuning| {
+            buffers.iter().flat_map(move |(poisons, frames)| {
+                poisons.iter().map(move |poison| (tuning, poison, *frames))
+            })
+        });
+        for (which, (tuning, poison, frames)) in cases.enumerate() {
             let mut engine = engine(tuning());
             let now = Instant::now();
             let loud: Vec<f32> = (0..4_000).map(|n| (n as f32 * 0.1).sin()).collect();
@@ -414,7 +416,7 @@ mod tests {
             assert_eq!(engine.process(&mut pcm, Layout::Mono, now), Ok(()));
             assert!(pcm.iter().any(|sample| *sample != 0.0));
             poison(&mut engine);
-            let mut pcm = loud.clone();
+            let mut pcm = loud[..frames].to_vec();
             let result = engine.process(&mut pcm, Layout::Mono, now);
             assert_eq!(result, Err(Fault::Failed), "{which}");
             assert!(pcm.iter().all(|sample| *sample == 0.0), "{which}");

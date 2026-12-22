@@ -169,8 +169,8 @@ pub struct Memory {
 
 impl Memory {
     #[cfg(test)]
-    pub fn poison(&mut self) {
-        self.s2 = f64::NAN;
+    pub fn poison(&mut self, which: usize) {
+        *[&mut self.s1, &mut self.s2][which] = f64::NAN;
     }
 
     #[inline]
@@ -179,14 +179,6 @@ impl Memory {
         self.s1 = fused(-c.a1, y, fused(c.b1, x, self.s2));
         self.s2 = fused(-c.a2, y, c.b2 * x);
         y
-    }
-
-    pub fn run_block(&mut self, coefficients: &Coefficients, block: &mut [f64]) {
-        let (c, mut memory) = (*coefficients, *self);
-        for x in block {
-            *x = memory.run(&c, *x);
-        }
-        *self = memory;
     }
 
     pub fn settle(&mut self) {
@@ -202,51 +194,122 @@ impl Memory {
     }
 }
 
+pub fn run_chain<const N: usize>(
+    sections: &[Coefficients; N],
+    memories: &mut [Memory; N],
+    block: &mut [f64],
+) {
+    let (sections, mut chain) = (*sections, *memories);
+    for x in block {
+        *x = sections
+            .iter()
+            .zip(&mut chain)
+            .fold(*x, |x, (section, memory)| memory.run(section, x));
+    }
+    *memories = chain;
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Cascade<const N: usize> {
-    sections: [(Coefficients, Memory); N],
+    sections: [Coefficients; N],
+    memories: [Memory; N],
 }
 
 impl<const N: usize> Cascade<N> {
     pub fn new(sections: [Coefficients; N]) -> Self {
         Self {
-            sections: sections.map(|section| (section, Memory::default())),
+            sections,
+            memories: [Memory::default(); N],
+        }
+    }
+
+    pub fn run_block(&mut self, block: &mut [f64]) {
+        run_chain(&self.sections, &mut self.memories, block);
+    }
+
+    pub fn clear(&mut self) {
+        self.memories = [Memory::default(); N];
+    }
+
+    pub fn settle(&mut self) {
+        self.memories.iter_mut().for_each(Memory::settle);
+    }
+
+    pub fn sound(&self) -> bool {
+        self.memories.iter().all(Memory::sound)
+    }
+
+    #[cfg(test)]
+    pub fn poison(&mut self, which: usize) {
+        self.memories[which / 2].poison(which % 2);
+    }
+}
+
+#[inline]
+fn fused_lanes<const N: usize>(a: [f64; N], b: [f64; N], mut c: [f64; N]) -> [f64; N] {
+    for ((c, a), b) in c.iter_mut().zip(a).zip(b) {
+        *c = fused(a, b, *c);
+    }
+    c
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Lanes<const N: usize> {
+    b0: [f64; N],
+    b1: [f64; N],
+    b2: [f64; N],
+    minus_a1: [f64; N],
+    minus_a2: [f64; N],
+    s1: [f64; N],
+    s2: [f64; N],
+}
+
+impl<const N: usize> Lanes<N> {
+    pub fn new(sections: [Coefficients; N]) -> Self {
+        Self {
+            b0: sections.map(|section| section.b0),
+            b1: sections.map(|section| section.b1),
+            b2: sections.map(|section| section.b2),
+            minus_a1: sections.map(|section| -section.a1),
+            minus_a2: sections.map(|section| -section.a2),
+            s1: [0.0; N],
+            s2: [0.0; N],
         }
     }
 
     #[inline]
-    pub fn run(&mut self, x: f64) -> f64 {
-        self.sections
-            .iter_mut()
-            .fold(x, |x, (section, memory)| memory.run(section, x))
-    }
-
-    pub fn run_block(&mut self, block: &mut [f64]) {
-        let mut cascade = *self;
-        for x in block {
-            *x = cascade.run(*x);
+    pub fn run(&mut self, x: [f64; N]) -> [f64; N] {
+        let y = fused_lanes(self.b0, x, self.s1);
+        self.s1 = fused_lanes(self.minus_a1, y, fused_lanes(self.b1, x, self.s2));
+        let mut last = self.b2;
+        for (last, x) in last.iter_mut().zip(x) {
+            *last *= x;
         }
-        *self = cascade;
+        self.s2 = fused_lanes(self.minus_a2, y, last);
+        y
     }
 
     pub fn clear(&mut self) {
-        for (_, memory) in &mut self.sections {
-            *memory = Memory::default();
-        }
+        (self.s1, self.s2) = ([0.0; N], [0.0; N]);
     }
 
     pub fn settle(&mut self) {
-        for (_, memory) in &mut self.sections {
-            memory.settle();
+        for state in self.s1.iter_mut().chain(&mut self.s2) {
+            if state.abs() < QUIET {
+                *state = 0.0;
+            }
         }
     }
 
     pub fn sound(&self) -> bool {
-        self.sections.iter().all(|(_, memory)| memory.sound())
+        self.s1
+            .iter()
+            .chain(&self.s2)
+            .all(|state| state.is_finite())
     }
 
     #[cfg(test)]
-    pub fn poison(&mut self) {
-        self.sections[N - 1].1.s2 = f64::NAN;
+    pub fn poison(&mut self, which: usize) {
+        [&mut self.s1, &mut self.s2][which / N][which % N] = f64::NAN;
     }
 }

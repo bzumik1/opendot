@@ -81,6 +81,31 @@ fn measured_filters_are_the_planned_ones_and_never_boost() {
 }
 
 #[test]
+fn every_filter_of_a_long_step_is_heard() {
+    let centres = [
+        150.0, 230.0, 350.0, 520.0, 800.0, 1_200.0, 1_800.0, 2_700.0, 4_100.0, 6_200.0, 9_300.0,
+    ];
+    let rate = Rate::Hz48000;
+    for count in 1..=centres.len() {
+        let mut lines = String::from("step 100\n");
+        for (index, hz) in centres[..count].iter().enumerate() {
+            lines += &format!("peak {hz} -{} 4\n", 1 + index % 3);
+        }
+        let tuning = || Tuning::load(Ok(sealed(&lines)), rate);
+        assert!(tuning().outcome().is_ok());
+        let (response, _) = impulse(tuning(), LOUD);
+        for hz in centres {
+            let planned = tuning().decibels(100, hz) + expected_high_pass(rate, hz);
+            let gain = gain(rate, hz, &response);
+            assert!(
+                (gain - planned).abs() < 0.02,
+                "{count} {hz} {gain} {planned}"
+            );
+        }
+    }
+}
+
+#[test]
 fn bypass_leaves_out_only_the_equaliser() {
     let rate = Rate::Hz96000;
     let lines = "limit high -20\nstep 100\npeak 1000 -20 0.5\n";

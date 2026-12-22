@@ -1,5 +1,5 @@
 use crate::{
-    biquad::{Cascade, split_high, split_low, split_phase},
+    biquad::{Lanes, split_high, split_low, split_phase},
     limiter::Limiter,
 };
 
@@ -8,154 +8,118 @@ pub const PIECE: usize = 128;
 const LOOK_AHEAD_SECONDS: f64 = 0.005;
 const RELEASE_SECONDS: [f64; 4] = [0.2, 0.1, 0.1, 0.05];
 
-struct Splitter {
-    low: Cascade<2>,
-    high: Cascade<2>,
-}
-
-impl Splitter {
-    fn new(rate: f64, hz: f64) -> Self {
-        Self {
-            low: Cascade::new([split_low(rate, hz); 2]),
-            high: Cascade::new([split_high(rate, hz); 2]),
-        }
-    }
-
-    fn split(&mut self, low: &mut [f64], high: &mut [f64]) {
-        high.copy_from_slice(low);
-        self.low.run_block(low);
-        self.high.run_block(high);
-    }
-}
-
 pub struct Crossover {
-    middle: Splitter,
-    lower: Splitter,
-    upper: Splitter,
-    lower_phase: Cascade<1>,
-    upper_phase: Cascade<1>,
+    middle: [Lanes<2>; 2],
+    phase: Lanes<2>,
+    outer: [Lanes<4>; 2],
 }
 
 impl Crossover {
     pub fn new(rate: f64) -> Self {
         let [first, second, third] = SPLITS;
         Self {
-            middle: Splitter::new(rate, second),
-            lower: Splitter::new(rate, first),
-            upper: Splitter::new(rate, third),
-            lower_phase: Cascade::new([split_phase(rate, third)]),
-            upper_phase: Cascade::new([split_phase(rate, first)]),
+            middle: [Lanes::new([split_low(rate, second), split_high(rate, second)]); 2],
+            phase: Lanes::new([split_phase(rate, third), split_phase(rate, first)]),
+            outer: [Lanes::new([
+                split_low(rate, first),
+                split_high(rate, first),
+                split_low(rate, third),
+                split_high(rate, third),
+            ]); 2],
         }
     }
 
-    pub fn split(&mut self, bands: [&mut [f64]; 4]) {
-        let [first, second, third, fourth] = bands;
-        self.middle.split(first, third);
-        self.lower_phase.run_block(first);
-        self.upper_phase.run_block(third);
-        self.lower.split(first, second);
-        self.upper.split(third, fourth);
-    }
-
-    fn pairs(&mut self) -> [&mut Cascade<2>; 6] {
-        [
-            &mut self.middle.low,
-            &mut self.middle.high,
-            &mut self.lower.low,
-            &mut self.lower.high,
-            &mut self.upper.low,
-            &mut self.upper.high,
-        ]
+    pub fn split(&mut self, input: &[f64], bands: &mut [[f64; 4]]) {
+        let (mut middle, mut phase) = (self.middle, self.phase);
+        for (x, bands) in input.iter().zip(&mut *bands) {
+            let halves = middle.iter_mut().fold([*x; 2], |x, section| section.run(x));
+            let [low, high] = phase.run(halves);
+            *bands = [low, low, high, high];
+        }
+        (self.middle, self.phase) = (middle, phase);
+        let mut outer = self.outer;
+        for bands in bands {
+            *bands = outer.iter_mut().fold(*bands, |x, section| section.run(x));
+        }
+        self.outer = outer;
     }
 
     pub fn clear(&mut self) {
-        self.pairs().into_iter().for_each(Cascade::clear);
-        self.lower_phase.clear();
-        self.upper_phase.clear();
+        self.middle.iter_mut().for_each(Lanes::clear);
+        self.phase.clear();
+        self.outer.iter_mut().for_each(Lanes::clear);
     }
 
     pub fn settle(&mut self) {
-        self.pairs().into_iter().for_each(Cascade::settle);
-        self.lower_phase.settle();
-        self.upper_phase.settle();
+        self.middle.iter_mut().for_each(Lanes::settle);
+        self.phase.settle();
+        self.outer.iter_mut().for_each(Lanes::settle);
     }
 
-    pub fn sound(&mut self) -> bool {
-        self.pairs().into_iter().all(|pair| pair.sound())
-            && self.lower_phase.sound()
-            && self.upper_phase.sound()
+    pub fn sound(&self) -> bool {
+        self.middle.iter().all(Lanes::sound)
+            && self.phase.sound()
+            && self.outer.iter().all(Lanes::sound)
     }
 }
 
 pub struct Bands {
     crossover: Crossover,
-    limiters: [Limiter; 4],
+    limiter: Limiter<4>,
 }
 
 impl Bands {
     pub fn new(rate: f64, thresholds: [f64; 4]) -> Self {
         let window = (rate * LOOK_AHEAD_SECONDS) as usize;
-        let mut releases = RELEASE_SECONDS.into_iter();
         Self {
             crossover: Crossover::new(rate),
-            limiters: thresholds.map(|threshold| {
-                Limiter::new(threshold, window, rate * releases.next().unwrap_or(0.2))
-            }),
+            limiter: Limiter::new(
+                thresholds,
+                window,
+                RELEASE_SECONDS.map(|seconds| rate * seconds),
+            ),
         }
     }
 
     pub fn latency(&self) -> usize {
-        let [first, ..] = &self.limiters;
-        first.latency()
+        self.limiter.latency()
     }
 
     pub fn run_block(&mut self, block: &mut [f64]) {
         for piece in block.chunks_mut(PIECE) {
-            let mut buffers = [[0.0; PIECE]; 3];
-            let [second, third, fourth] = &mut buffers;
-            let frames = piece.len();
-            let (Some(second), Some(third), Some(fourth)) = (
-                second.get_mut(..frames),
-                third.get_mut(..frames),
-                fourth.get_mut(..frames),
-            ) else {
+            let mut buffer = [[0.0; 4]; PIECE];
+            let Some(bands) = buffer.get_mut(..piece.len()) else {
                 piece.fill(0.0);
                 continue;
             };
-            self.crossover.split([piece, second, third, fourth]);
-            let [low, low_mid, high_mid, high] = &mut self.limiters;
-            low.run_block(piece);
-            low_mid.run_block(second);
-            high_mid.run_block(third);
-            high.run_block(fourth);
-            for (((sum, second), third), fourth) in
-                piece.iter_mut().zip(second).zip(third).zip(fourth)
-            {
-                *sum += *second + *third + *fourth;
+            self.crossover.split(piece, bands);
+            self.limiter.run_block(bands);
+            for (sum, [low, low_mid, high_mid, high]) in piece.iter_mut().zip(bands) {
+                *sum = *low + (*low_mid + *high_mid + *high);
             }
         }
     }
 
     pub fn clear(&mut self) {
         self.crossover.clear();
-        self.limiters.iter_mut().for_each(Limiter::clear);
+        self.limiter.clear();
     }
 
     pub fn settle(&mut self) {
         self.crossover.settle();
     }
 
-    pub fn sound(&mut self) -> bool {
+    pub fn sound(&self) -> bool {
         self.crossover.sound()
     }
 
     #[cfg(test)]
     pub fn poison(&mut self, which: usize) {
         match which {
-            0..4 => self.limiters[which].poison(),
-            4..10 => self.crossover.pairs()[which - 4].poison(),
-            10 => self.crossover.lower_phase.poison(),
-            _ => self.crossover.upper_phase.poison(),
+            0..4 => self.limiter.poison(which),
+            4..12 => self.crossover.middle[(which - 4) / 4].poison((which - 4) % 4),
+            12..16 => self.crossover.phase.poison(which - 12),
+            _ => self.crossover.outer[(which - 16) / 8].poison((which - 16) % 8),
         }
     }
 }
@@ -173,8 +137,8 @@ mod tests {
         let frames = (cycles * rate / hz).round() as usize;
         for n in 0..settle + frames {
             let phase = TAU * hz * n as f64 / rate;
-            let mut bands = [[phase.sin()], [0.0], [0.0], [0.0]];
-            crossover.split(bands.each_mut().map(|band| &mut band[..]));
+            let mut bands = [[0.0; 4]];
+            crossover.split(&[phase.sin()], &mut bands);
             let sum: f64 = bands
                 .as_flattened()
                 .iter()
