@@ -84,9 +84,7 @@ impl Classifier {
         match level {
             Level::Hot if held >= limits.enter_after => self.soaked = Some(true),
             Level::Cool if self.soaked.is_none() => self.soaked = Some(false),
-            Level::Cool | Level::Between if held >= limits.leave_after => {
-                self.soaked = Some(false);
-            }
+            Level::Cool if held >= limits.leave_after => self.soaked = Some(false),
             _ => {}
         }
         self.soaked

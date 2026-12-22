@@ -732,6 +732,7 @@ mod tests {
             [Some(true), Some(false)],
             [Some(false), Some(true)],
             [None, Some(false)],
+            [Some(false), None],
         ] {
             telemetry.simulate([Some(false), Some(false)]);
             until(&ambient, good);

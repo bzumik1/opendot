@@ -6,7 +6,7 @@ Three read-only tools for `cannoli` (MediaTek MT8519):
 - `opendot-agent serve --diagnostics /sys` sends six of these values to Home Assistant;
 - [`tools/acoustic-emi-diag`](../tools/acoustic-emi-diag) looks for noise, hum and interference in a recorded capture, on a PC.
 
-**None of this has run on an Echo.** The code was tested with synthetic files and signals, under QEMU for ARM64, and with a real Home Assistant Core in a container. The service on the Echo (`S60opendot-agent`) passes neither `--diagnostics` nor `--acoustic-report`, so an installed image behaves as before.
+**None of this has run on an Echo.** The [tests](#tests) use synthetic files and signals and a Home Assistant Core in a container. The service on the Echo (`S60opendot-agent`) passes neither `--diagnostics` nor `--acoustic-report`, so an installed image behaves as before.
 
 Labels on this page:
 
@@ -36,7 +36,7 @@ Labels on this page:
 Two consequences:
 
 - **No tool here reports watts.** The SoC temperature and the frequency are the only signs of power use. A number in watts would be invented.
-- **The AUXADC is shared** by the SoC sensors and the board thermistors. Reading a thermistor while the thermal controller converts could disturb a conversion, and a false value above 105 °C would power the Echo off. This was found by reading the code. `--diagnostics` and `telemetry` never read a thermistor. They read only the `temp` file of the zone `cpu-thermal`. The thermal controller converts on its own all the time, and this file only returns its last results, so reading it starts no conversion [S]. See [sensors-ha-entities.md](sensors-ha-entities.md#options) for the thermistors.
+- **The AUXADC is shared** by the SoC sensors and the board thermistors. Reading a thermistor while the thermal controller converts could disturb a conversion, and a false value above 105 °C would power the Echo off. This was found by reading the code. `--diagnostics` and `telemetry` never read a thermistor. They read only `opendot_temperatures` ([patch 0016](../buildroot/patches/linux/0016-thermal-mt8519-report-all-sensors.patch)) and, where that file is missing, `temp` of the zone `cpu-thermal`. The thermal controller converts on its own all the time, and both files only return its last results, so reading them starts no conversion [S]. See [sensors-ha-entities.md](sensors-ha-entities.md#options) for the thermistors.
 
 ## What may be read and what must not be written
 
@@ -44,14 +44,14 @@ Two consequences:
 
 | Value | File |
 |---|---|
-| SoC temperature, passive trip | `temp`, `trip_point_*_type`, `trip_point_*_temp` of the thermal zone with the type `cpu-thermal` |
+| SoC temperature, passive trip | `opendot_temperatures` or `temp`, `trip_point_*_type`, `trip_point_*_temp` of the thermal zone with the type `cpu-thermal` |
 | Throttling | `cur_state` of the cooling device `cpufreq-cpu0` |
 | Frequency, limits, governor | `scaling_*_freq`, `cpuinfo_*_freq` and `scaling_governor` in `cpufreq/policy0` |
 | Load, memory, uptime | `/proc/loadavg`, `/proc/meminfo`, `/proc/uptime` |
 | Wi-Fi signal and quality | the row of the interface in `/proc/net/wireless` |
 | Power state of the Wi-Fi chip | `device/power/runtime_status` of the interface |
 
-The reader opens files for reading only, reads at most 4 KiB of each, and reports a value as `absent`, `ambiguous`, `unreadable` or `malformed` rather than guess. Devices are found by their type, not by their number. It never asks for the network name, the access point, or a hardware or IP address, and `/proc/net/wireless` contains none.
+The reader opens regular files for reading only, reads at most 4 KiB of each, and reports a value as `absent`, `ambiguous`, `unreadable` or `malformed` rather than guess. Devices are found by their type, not by their number. It never asks for the network name, the access point, or a hardware or IP address, and `/proc/net/wireless` contains none.
 
 A read can still block: `/proc/net/wireless` waits for locks of the network stack and asks the Wi-Fi chip. The agent therefore reads Wi-Fi on a thread of its own, every 30 s.
 
@@ -128,11 +128,11 @@ All six are diagnostic entities. The uptime is not among them because the agent 
 
 **Thermal throttling** stays on for 60 s after it was last seen, so that short episodes are visible. The kernel can throttle and stop between two looks; such an episode is missed.
 
-**Heat soak** turns on after 300 s at 60 °C or more and off after 600 s below 60 °C that began with a reading below 55 °C. In between, the last side counts. After a start it is off as soon as one reading is below 55 °C, and unknown until then otherwise. A gap of more than 60 s in the readings starts over.
+**Heat soak** turns on after 300 s at 60 °C or more and off after 600 s below 60 °C that began with a reading below 55 °C. In between, the last side counts. After a start it is off as soon as one reading is below 55 °C. Until then it is unknown, or on after 300 s of heat, however long the temperature stays between the two limits. A gap of more than 60 s in the readings starts over.
 
 ### Effect on the room temperature
 
-With both `--diagnostics` and `--sensors`, throttling, heat soak and an unknown heat soak count as [load](sensors-ha-entities.md#when-it-is-trustworthy). The room temperature is then not trustworthy, and it stays so until `load_settle` has passed. An SoC sensor that cannot be read makes the room temperature unknown. Without `--diagnostics` the room temperature works as before.
+With both `--diagnostics` and `--sensors`, throttling and heat soak count as [load](sensors-ha-entities.md#when-it-is-trustworthy). An unknown value of either counts too. The room temperature is then not trustworthy, and it stays so until `load_settle` has passed. An SoC sensor that cannot be read makes the room temperature unknown. Without `--diagnostics` the room temperature works as before.
 
 With both options there are two entities for the same temperature: `cpu_temperature` from `--sensors`, which reports every change, and `soc_temperature`, which is filtered.
 
@@ -174,26 +174,31 @@ Every level is relative to full scale, where **a full-scale sine is 0 dBFS**. Th
 | dBA | the A-weighted level plus 94 dB minus `--sensitivity` | an estimate, and only with a sensitivity measured for that microphone; otherwise `null` |
 | DC offset | mean of the samples, as a part of full scale | |
 | Clipping | samples at full scale, their ratio and the longest run | |
-| 50 and 60 Hz hum | fundamental within ±1 % and eight harmonics, each above 10 times the noise around it | "present" needs the fundamental or two harmonics; 300 Hz belongs to both and decides nothing |
+| 50 and 60 Hz hum | fundamental within ±1 % and eight harmonics, each above 10 times the noise around it | "present" needs the fundamental or two harmonics; 300 Hz belongs to both and decides nothing. It is part of both totals, so the two totals must not be added |
 | Impulses | 1 ms blocks more than 10 dB above the median block, in the difference of neighbouring samples | up to 50 ms long; weaker bursts are missed |
 | Period of the impulses | from 8 impulses with 80 % regular gaps, 10 ms to 1 s | |
 | Like Wi-Fi beacons | a period within 1 % of 102.4 ms | says only that the period fits. The cause has to be shown by comparing captures |
 
 **Comparing.** `--baseline quiet.raw` measures a second capture of the same layout and prints the change of the noise floor, the A-weighted level and the impulses per second. Record the baseline with one thing different, for example without Wi-Fi traffic.
 
-**Amplifier.** `--amp-controls FILE` takes the output of `od-alsactl get` for the five controls and checks them against the [limits](audio.md#device-tree): Safe Mode on, Digital Volume at most 67, Speaker Volume at most 1, both ramps on. A missing control gives "incomplete", never "within limits". What Safe Mode does inside the chip is not documented [U]. The temperature of the MAX98396 is not measured: the driver does not report it, so the output says so.
+**Amplifier.** `--amp-controls FILE` takes the output of `od-alsactl get` for the five controls and checks them against the [limits](audio.md#device-tree): Safe Mode on, Digital Volume at most 67, Speaker Volume at most 1, both ramps on. A missing control gives "incomplete", never "within limits", and a file without its last line end is refused. What Safe Mode does inside the chip is not documented [U]. The temperature of the MAX98396 is not measured: the driver does not report it, so the output says so.
 
 **Heat.** `--telemetry FILE` takes the output of `opendot-peripherals telemetry` from the time of the capture and shows the headroom of the SoC, not of the amplifier.
 
 ## Bench protocol
 
-Not run yet. It needs Jakub's approval, because it records a room and shares an Echo. It changes no setting, but it needs the Echo quiet, so it runs under the lock:
+Not run yet. It has two parts:
+
+- **[Temperature](#temperature)** writes no setting. It shares an Echo and needs it undisturbed, so it runs under the lock.
+- **[Noise, hum and Wi-Fi bursts](#noise-hum-and-wi-fi-bursts) is blocked.** A capture needs mixer writes, and no reviewed tool here makes one that can be analysed. The reasons are in that section.
+
+Both need Jakub's approval. Take the lock first:
 
 ```sh
 tools/echo-lock.sh root@ECHO acquire "<agent> · power and noise diagnostics"
 ```
 
-Write `Start` with the way back to #1 first. The way back: stop the started commands and delete the files in `/tmp`; a reboot does both. Release the lock and write `Done` at the end.
+Write `Start` with the way back to #1 first. The way back for the temperature part: stop the started commands and delete the files in `/tmp`; a reboot does both. It does not cover a mixer write. Release the lock and write `Done` at the end.
 
 Stop at once and release the lock if the SoC reaches 70 °C, the Echo reports throttling, a command hangs, or something smells or feels hot.
 
@@ -202,7 +207,6 @@ Stop at once and release the lock if the SoC reaches 70 °C, the Echo reports th
 1. Note the unit's name from the state board, the image, the power supply, the room temperature from a separate thermometer and how long the Echo has been on. Leave out addresses and serial numbers.
 2. Put the ARM64 `opendot-peripherals` into `/tmp`, which is in RAM. Do not install anything.
 3. Run `telemetry` once. Every value should be a number; write down each error.
-4. Check `available_kib`. Six channels at 96 kHz and 32 bits need 2.3 MB per second, so 20 s take 46 MB of RAM. Stop unless at least three times that is free.
 
 ### Temperature
 
@@ -215,7 +219,22 @@ The heat soak limits should lie above the highest normal active temperature and 
 
 ### Noise, hum and Wi-Fi bursts
 
-The capture path and its mute rules are in [mic.md](mic.md) and [ul9-ram-bundle.md](ul9-ram-bundle.md). Everyone in the room has to know about the recording. Captures stay on the bench PC and are deleted after the analysis.
+**Do not run this part yet.** At idle the four `CHn_ASI_EN` switches and the routes to all six channels are off ([mic.md](mic.md#what-is-known-and-how)), so a capture without mixer writes would be digital silence. These writes would be needed:
+
+| Controls | For |
+|---|---|
+| `CH1_ASI_EN Switch` to `CH4_ASI_EN Switch`, `O26 I42 Switch` to `O29 I45 Switch` | the three microphones and the unwired channel 3 |
+| `O30 I40 Switch`, `O31 I41 Switch` | the speaker reference on channels 4 and 5 |
+
+The reviewed [session wrapper](ul9-energy.md#session-wrapper) makes only the first eight, verifies them and puts them back, but it runs only `ul9-energy`, which prints statistics and saves no samples. **Never set these switches by hand.** The part can start when a capture tool exists that
+
+- writes and restores the settings like that wrapper, and has a way back for when it is killed or the power fails;
+- records 20 s into a file in `/tmp`, readable only by its user;
+- has passed its own review, and Jakub has approved the recording.
+
+The rest of this section is the plan for that day. The mute rules are in [mic.md](mic.md) and [ul9-ram-bundle.md](ul9-ram-bundle.md). Everyone in the room has to know about the recording. Captures stay on the bench PC and are deleted after the analysis.
+
+Check `available_kib` in the output of `telemetry` first. Six channels at 96 kHz and 32 bits need 2.3 MB per second, so 20 s take 46 MB of RAM. Stop unless at least three times that is free.
 
 **Record into `/tmp` and copy the file afterwards.** Sending it over Wi-Fi during the capture creates the bursts that the test looks for.
 
@@ -235,7 +254,7 @@ acoustic-emi-diag wifi.raw --raw S32_LE --rate 96000 --channels 6 --baseline qui
 
 How to read the result:
 
-- Channels 0 to 2 are the microphones, 3 is not wired and 4 and 5 are the speaker reference ([mic.md](mic.md)). Interference on channel 3 as well did not come through a microphone.
+- Channels 0 to 2 are the microphones, 3 is not wired and 4 and 5 are the speaker reference ([mic.md](mic.md)). Without the last two routes, 4 and 5 are zero. Interference on channel 3 as well did not come through a microphone.
 - Hum that is as strong in every channel comes from the supply or the ground. Hum in the microphones alone may be sound in the room; repeat it with the Echo in another place.
 - Bursts that appear only in `wifi` are coupled from the radio or its supply. A period of 102.4 ms in both captures is consistent with beacons.
 - Digital silence in a microphone means mute or a broken capture. It is not a low noise floor.
@@ -271,7 +290,7 @@ tools/ha-core-telemetry-check.sh target/x86_64-unknown-linux-musl/debug/opendot-
 
 | Test | Shows |
 |---|---|
-| `peripherals/tests/telemetry.rs` | every value, missing, wrong, truncated and random content, no address or network name in the output |
+| `peripherals/tests/telemetry.rs` | every value, missing, wrong, truncated and random content, a pipe in place of a file, no address or network name in the output |
 | `peripherals/tests/telemetry_heap.rs` | repeated reading allocates nothing |
 | `agent/src/telemetry/tests.rs` | entities, steps and intervals, stale and hanging reads, the report file |
 | `tools/ha-core-telemetry-check.sh` | Home Assistant Core 2026.12.2 in a container without a network: option off, on, together with `--sensors`, and off again. About 20 minutes |

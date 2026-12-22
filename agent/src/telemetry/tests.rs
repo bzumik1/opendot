@@ -202,11 +202,12 @@ fn the_noise_floor_needs_a_present_and_recent_report() {
 }
 
 #[test]
-fn throttling_counts_as_heat_and_its_absence_alone_does_not_clear_it() {
+fn heat_is_clear_only_when_neither_part_is_on_or_unknown() {
     let telemetry = Telemetry::simulated();
     for (soaked, throttled, heat) in [
         (Some(false), Some(false), Some(false)),
-        (Some(false), None, Some(false)),
+        (Some(false), None, None),
+        (Some(true), None, Some(true)),
         (Some(false), Some(true), Some(true)),
         (Some(true), Some(false), Some(true)),
         (None, Some(true), Some(true)),

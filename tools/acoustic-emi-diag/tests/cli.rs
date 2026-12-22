@@ -260,7 +260,7 @@ fn the_report_is_what_the_agent_reads() {
     let staged = folder.file("noise.new", "mine");
     bad(
         &[&base[..], &time, &["--channel", "0"]].concat(),
-        "cannot write",
+        "ending in .new",
     );
     assert_eq!(fs::read_to_string(staged).unwrap(), "mine");
 }

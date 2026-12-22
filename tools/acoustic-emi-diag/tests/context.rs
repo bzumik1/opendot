@@ -63,10 +63,10 @@ fn missing_settings_are_never_called_safe() {
             .filter(|line| !line.starts_with(limit.control))
             .collect();
         assert_eq!(rest.len(), 4);
-        assert_eq!(judge(&rest.join("\n")), Verdict::Incomplete);
+        assert_eq!(judge(&(rest.join("\n") + "\n")), Verdict::Incomplete);
     }
     assert_eq!(
-        judge("Digital Volume min=0 max=127 values=100"),
+        judge("Digital Volume min=0 max=127 values=100\n"),
         Verdict::OutsideLimits
     );
 }
@@ -83,7 +83,11 @@ fn wrong_control_lines_are_refused() {
         "Digital Volume min=0 max=67 values=1\nDigital Volume min=0 max=67 values=1",
         "Digital Volume min=0 max=67 values=99999999999999999999",
     ] {
-        assert!(Controls::parse(text).is_err(), "{text}");
+        assert!(Controls::parse(&format!("{text}\n")).is_err(), "{text}");
+    }
+    for cut in 1..SAFE.len() {
+        let whole = SAFE[..cut].ends_with('\n');
+        assert_eq!(Controls::parse(&SAFE[..cut]).is_ok(), whole, "{cut}");
     }
 }
 

@@ -293,12 +293,13 @@ impl Telemetry {
 
     pub fn heat(&self, now: Instant) -> Option<bool> {
         let values = self.values(now);
-        if values[THROTTLING] == Some(Value::Binary(true)) {
-            return Some(true);
-        }
-        match values[SOAK] {
-            Some(Value::Binary(soaked)) => Some(soaked),
-            _ => None,
+        let both = [values[THROTTLING], values[SOAK]];
+        if both.contains(&Some(Value::Binary(true))) {
+            Some(true)
+        } else if both.contains(&None) {
+            None
+        } else {
+            Some(false)
         }
     }
 

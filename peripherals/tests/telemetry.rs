@@ -8,6 +8,7 @@ use opendot_peripherals::telemetry::{
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
+    process::Command,
     time::{Duration, Instant},
 };
 
@@ -315,6 +316,24 @@ fn check(s: &opendot_peripherals::telemetry::Snapshot) {
     }
 }
 
+#[test]
+fn a_pipe_or_a_directory_is_unreadable_and_does_not_block() {
+    let (root, mut reader) = bench();
+    let path = root.0.join("proc/loadavg");
+    fs::remove_file(&path).unwrap();
+    assert!(
+        Command::new("mkfifo")
+            .arg(&path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(reader.snapshot(&wlan()).load, Err(Fault::Unreadable));
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    assert_eq!(reader.snapshot(&wlan()).load, Err(Fault::Unreadable));
+}
+
 fn seconds(s: u64) -> Duration {
     Duration::from_secs(s)
 }
@@ -363,10 +382,13 @@ fn the_start_is_unknown_until_it_is_clear() {
         assert_eq!(hot.update(start + seconds(s), Some(70_000)), None);
     }
     assert_eq!(hot.update(start + seconds(300), Some(70_000)), Some(true));
-    for s in (0..600).step_by(30) {
+    for s in (0..3600).step_by(30) {
         assert_eq!(warm.update(start + seconds(s), Some(57_000)), None);
     }
-    assert_eq!(warm.update(start + seconds(600), Some(57_000)), Some(false));
+    assert_eq!(
+        warm.update(start + seconds(3600), Some(54_999)),
+        Some(false)
+    );
     assert_eq!(Classifier::default().update(start, None), None);
 }
 

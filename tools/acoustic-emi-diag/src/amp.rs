@@ -66,6 +66,9 @@ pub struct Controls(pub [Option<i64>; LIMITS.len()]);
 
 impl Controls {
     pub fn parse(text: &str) -> Result<Self, &'static str> {
+        if !text.is_empty() && !text.ends_with('\n') {
+            return Err("the last control line is cut");
+        }
         let mut found = Self::default();
         for line in text.lines().filter(|line| !line.trim().is_empty()) {
             let (name, rest) = line

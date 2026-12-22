@@ -9,7 +9,7 @@ use acoustic_emi_diag::{
 use std::{
     collections::HashSet,
     env, fs,
-    io::{Read, Write},
+    io::{ErrorKind, Read, Write},
     path::{Path, PathBuf},
     process::ExitCode,
 };
@@ -150,7 +150,12 @@ fn store(path: &Path, text: &str) -> Result<(), String> {
         .write(true)
         .create_new(true)
         .open(&staged)
-        .map_err(fail)?;
+        .map_err(|e| match e.kind() {
+            ErrorKind::AlreadyExists => {
+                "an unfinished report ending in .new is in the way, delete it first".into()
+            }
+            _ => fail(e),
+        })?;
     file.write_all(text.as_bytes())
         .and_then(|()| file.sync_all())
         .and_then(|()| fs::rename(&staged, path))

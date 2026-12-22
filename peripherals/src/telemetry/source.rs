@@ -2,7 +2,7 @@ use super::{Fault, Value};
 use std::{
     ffi::OsString,
     fmt::{Arguments, Write},
-    fs::File,
+    fs::{self, File},
     io::{ErrorKind, Read},
     path::Path,
     str::FromStr,
@@ -31,6 +31,10 @@ impl Source {
         self.path.clear();
         self.path.push(&self.root);
         self.path.write_fmt(entry).map_err(|_| Fault::Unreadable)?;
+        let entry = fs::metadata(&self.path).map_err(|e| fault(e.kind()))?;
+        if !entry.is_file() {
+            return Err(Fault::Unreadable);
+        }
         let mut file = File::open(&self.path).map_err(|e| fault(e.kind()))?;
         let mut length = 0;
         while length < self.buffer.len() {
