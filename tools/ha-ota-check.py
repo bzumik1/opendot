@@ -842,11 +842,9 @@ async def failures(home):
     await home.call("allow_retry", version="1.1")
 
 
-def last_report_summary():
+def last_report_summary(messages):
     from custom_components.opendot_ota.update import OtaUpdateEntity
 
-    texts = json.loads(pathlib.Path("/integration/opendot_ota/translations/en.json").read_text())
-    messages = texts["entity"]["update"]["release_notes_messages"]
     simulated = "Simulated device. "
     recovery = "This device needs manual recovery before another update. "
     showed = "The last verified report showed this version committed."
@@ -939,7 +937,8 @@ def last_report_summary():
 
 
 async def unclear(home):
-    last_report_summary()
+    texts = json.loads(await asyncio.to_thread(pathlib.Path("/integration/opendot_ota/translations/en.json").read_text))
+    last_report_summary(texts["entity"]["update"]["release_notes_messages"])
     lab = home.lab
 
     async def opened(target):
