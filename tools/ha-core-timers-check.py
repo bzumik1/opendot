@@ -33,6 +33,7 @@ PANEL = re.compile(r"panel: (lit|released), .*, voice mute (\S+) (.+), control .
 CEILING = 20
 LOUDEST = math.floor(32767 * 10 ** (-3 / 20))
 SLACK = 1.5
+AWAY_SECONDS = 8
 UNATTENDED_SECONDS = 300
 NAMES = ("pizza", "tea", "eggs", "bread", "laundry", "rice", "potatoes")
 FEATURE = 8
@@ -266,8 +267,7 @@ async def finished(bench, timer):
     await bench.silence("after Action")
     check(not bench.agent.since(mark, "requested") and not core.new_runs(bench.hass, runs), "the press that silences a timer starts no Assist run")
     await bench.emptied("after Action")
-    item = (await bench.held()).get(timer)
-    check(item is None or item["status"] == "finished", "Home Assistant has it finished")
+    check((await bench.held())[timer]["status"] == "finished", "Home Assistant has it finished")
 
 
 async def changed(bench):
@@ -371,7 +371,7 @@ async def disconnected(bench, proxy):
     await bench.agent.wait_for(mark, "voice: client subscribed", 90)
     await until(lambda: bench.satellite.state == "idle", "Home Assistant is back")
     await bench.settle((1, 0, 0), "the dismissed timer does not come back")
-    check((await bench.held()).get(timer, {"status": "finished"})["status"] == "finished", "it finished in Home Assistant too")
+    check((await bench.held())[timer]["status"] == "finished", "it finished in Home Assistant too")
     held = (await bench.held())[longer]
     check(held["status"] == "active", "the longer timer runs on both sides")
     await bench.call("add_time", timer_id=longer, duration={"seconds": 100})
@@ -381,7 +381,7 @@ async def disconnected(bench, proxy):
     await bench.quiet()
 
 
-async def restarted(bench):
+async def restarted(bench, proxy):
     say("-- the agent is killed and started again")
     loop = asyncio.get_running_loop()
     began = loop.time()
@@ -390,31 +390,34 @@ async def restarted(bench):
     await bench.call("pause_timer", timer_id=held)
     await bench.settle((1, 1, 0), "started")
     await bench.stored(held, False, 200, "before the kill")
+    proxy.accepting = False
     await bench.agent.kill()
     await until(lambda: bench.satellite.state == "unavailable", "the satellite is unavailable")
+    await asyncio.sleep(AWAY_SECONDS)
     agent = bench.start()
-    await agent.wait_for(0, "voice: client subscribed", 90)
+    await agent.wait_for(0, "timers: restored 1 running, 1 paused and 0 ringing timers, 0 ended too long ago", 20)
     counts, light = await bench.timers()
     check(sum(counts) == 2 and light == "no light", "both timers are back, without a light while the mute state is unknown")
     await agent.command("mute off")
-    opened = loop.time()
-    await bench.settle((0, 1, 1), "the running timer finishes", 45)
-    rang = loop.time()
-    late = rang - began - 30
-    check(late >= -0.5, f"the restart does not make it ring early ({late:+.2f} s)")
-    late = rang - max(began + 30, opened)
-    check(late <= 1.5, f"nor late by the time the agent was away ({late:+.2f} s)")
+    check(loop.time() < began + 25, "the agent is back before the timer ends")
+    await agent.wait_for(0, "timers: 1 finished", 45)
+    late = loop.time() - began - 30
+    check(-0.5 <= late <= 1.5, f"without Home Assistant it rings on time, not {AWAY_SECONDS} s late ({late:+.2f} s)")
+    await bench.settle((0, 1, 1), "after the end")
+    check(not agent.since(0, "voice: client subscribed"), "Home Assistant had no part in it")
     await bench.heard(0, "after the restart")
     mark = agent.mark()
     agent.process.send("panel tap action")
     await agent.wait_for(mark, "timers: 1 dismissed by the Action button")
+    proxy.accepting = True
+    await agent.wait_for(mark, "voice: client subscribed", 90)
     await until(lambda: bench.satellite.state == "idle", "the satellite is back")
     await bench.call("unpause_timer", timer_id=held)
     await bench.stored(held, True, 200, "resumed after the restart")
     await bench.call("cancel_timer", timer_id=held)
     await bench.settle((0, 0, 0), "cancelled after the restart")
     await bench.emptied("at the end")
-    check((await bench.held()).get(short, {"status": "finished"})["status"] == "finished", "the short one finished in Home Assistant too")
+    check((await bench.held())[short]["status"] == "finished", "the short one finished in Home Assistant too")
 
 
 async def unattended(bench):
@@ -475,7 +478,7 @@ async def lifecycle(bench, proxy):
     await overlapping(bench)
     await muted(bench)
     await disconnected(bench, proxy)
-    await restarted(bench)
+    await restarted(bench, proxy)
 
 
 def scenario(alone, history):
