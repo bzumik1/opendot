@@ -119,6 +119,7 @@ outside the workspace.
 - [Read-only Home Assistant boot sensor in the lab](docs/bootctl.md#home-assistant-boot-sensor)
 - [Home Assistant update simulation](docs/ota-home-assistant.md) and [repeated updates and rollback](docs/ota-rounds.md)
 - [Updates on a real Echo](docs/ota-device.md), [keys](docs/ota-keys.md) and [where the controller runs](docs/ota-controller-placement.md), not yet run on hardware
+- [The neural accelerator](docs/az2-neural-edge-nna.md), research from source code only; OpenDot does not use it
 - [Release evidence checklist](docs/release-readiness.md), [production checklist #21](https://github.com/bzumik1/opendot/issues/21) and [upstream work](docs/upstream.md)
 
 OpenDot draws on [TECHO5 Dot](https://github.com/HuskerMinion/techo5-dot)
