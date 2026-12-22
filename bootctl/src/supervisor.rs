@@ -359,7 +359,7 @@ fn moment(text: &str) -> Option<Duration> {
     Some(Duration::from_secs(seconds) + Duration::from_millis(centis * 10))
 }
 
-pub(crate) fn parse_uptime(text: &str) -> Option<Duration> {
+pub fn parse_uptime(text: &str) -> Option<Duration> {
     text.split_once(' ').and_then(|(up, _)| moment(up))
 }
 
