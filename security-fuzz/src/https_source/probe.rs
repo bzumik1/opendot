@@ -98,7 +98,7 @@ pub fn pem(data: &[u8]) {
     }
 }
 
-const WORDS: [&str; 26] = [
+const WORDS: [&str; 27] = [
     "https://",
     "http://",
     "ha.example",
@@ -114,6 +114,7 @@ const WORDS: [&str; 26] = [
     "0.0.0.0",
     ":8443",
     ":443",
+    ":08443",
     ":0",
     ":",
     "/",
@@ -144,6 +145,9 @@ pub fn site(data: &[u8]) {
         return;
     };
     assert_eq!(text, format!("https://{}{}", site.authority(), site.prefix()));
+    let port = format!(":{}", site.port);
+    let named = site.authority().ends_with(&port);
+    assert_eq!(named, site.port != DEFAULT_PORT, "a port written another way");
     let _ = check_pins(&pins, std::slice::from_ref(&site));
     let Ok(origin) = Origin::secure(&site, &pins, &trust) else {
         return;

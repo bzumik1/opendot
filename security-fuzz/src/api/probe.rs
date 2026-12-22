@@ -1,9 +1,9 @@
 use super::*;
 use crate::source::Source;
-use std::cell::OnceCell;
+use std::{cell::RefCell, net::Ipv4Addr};
 
 thread_local! {
-    static LISTENER: OnceCell<TcpListener> = const { OnceCell::new() };
+    static LISTENER: RefCell<(u16, Option<TcpListener>)> = const { RefCell::new((0, None)) };
 }
 
 struct Mute;
@@ -20,15 +20,28 @@ impl output::Playback for Mute {
     fn stop(&self) {}
 }
 
+fn listen(host: u16) -> TcpListener {
+    let [high, low] = host.to_be_bytes();
+    TcpListener::bind((Ipv4Addr::new(127, 1, high, low), 0)).expect("a loopback listener")
+}
+
 fn pair() -> (TcpStream, TcpStream) {
-    LISTENER.with(|listener| {
-        let listener = listener.get_or_init(|| {
-            TcpListener::bind(("127.0.0.1", 0)).expect("a loopback listener")
-        });
-        let address = listener.local_addr().expect("a bound address");
-        let client = TcpStream::connect(address).expect("a loopback connection");
-        let (server, _) = listener.accept().expect("the same connection");
-        (client, server)
+    LISTENER.with_borrow_mut(|(host, listener)| {
+        loop {
+            let open = listener.get_or_insert_with(|| listen(*host));
+            let address = open.local_addr().expect("a bound address");
+            match TcpStream::connect(address) {
+                Ok(client) => {
+                    let (server, _) = open.accept().expect("the same connection");
+                    return (client, server);
+                }
+                Err(e) if e.kind() == ErrorKind::AddrNotAvailable && *host < u16::MAX => {
+                    *host += 1;
+                    *listener = None;
+                }
+                Err(e) => panic!("no loopback connection: {e}"),
+            }
+        }
     })
 }
 
@@ -142,17 +155,20 @@ pub fn deaf(data: &[u8]) {
 
 pub fn slow(data: &[u8]) {
     let mut source = Source::new(data);
-    let config = config(source.byte() | 1);
+    let mut config = config(source.byte() | 1);
+    config.write_timeout = Duration::from_secs(20);
     let pause = Duration::from_millis(u64::from(source.byte() % 4));
     let step = 1 << (9 + source.byte() % 8);
     let times = usize::from(source.byte());
     let mut asked = Vec::new();
+    let mut plain = true;
     while !source.is_empty() {
         let kind = match source_kind(source.byte()) {
             5 | 6 => PING_RESPONSE,
             kind => kind,
         };
         let payload = if source.bool() { source.block() } else { &[] };
+        plain &= payload.is_empty();
         asked.extend(encode_frame(kind, payload));
     }
     let times = times.min(16 * 1024 / asked.len().max(1));
@@ -163,9 +179,10 @@ pub fn slow(data: &[u8]) {
     let (client, server) = pair();
     let reading = thread::spawn(move || {
         client
-            .set_read_timeout(Some(Duration::from_secs(5)))
+            .set_read_timeout(Some(Duration::from_secs(10)))
             .expect("a connected socket");
-        if (&client).write_all(&sent).is_err() {
+        if let Err(e) = (&client).write_all(&sent) {
+            assert!(!plain, "closed on good requests: {e}");
             return;
         }
         let mut heard = Vec::new();
@@ -174,9 +191,10 @@ pub fn slow(data: &[u8]) {
         while answered < pings {
             thread::sleep(pause);
             let read = match (&client).read(&mut chunk) {
-                Ok(0) => return,
+                Ok(0) if !plain => return,
+                Ok(0) => panic!("closed after {answered} of {pings} answers"),
                 Ok(read) => read,
-                Err(e) if e.kind() == ErrorKind::ConnectionReset => return,
+                Err(e) if e.kind() == ErrorKind::ConnectionReset && !plain => return,
                 Err(e) => panic!("no answer in time: {e}"),
             };
             heard.extend_from_slice(&chunk[..read]);

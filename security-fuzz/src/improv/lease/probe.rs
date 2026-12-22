@@ -32,6 +32,21 @@ fn piece(source: &mut Source, usual: &str) -> String {
     }
 }
 
+const ADDRESSES: [&str; 12] = [
+    "192.0.2.7",
+    "192.0.2.7",
+    "192.0.2.7",
+    "192.0.2.7",
+    "192.0.2.7",
+    "192.0.2.7",
+    "192.0.2.7",
+    "169.254.0.1",
+    "127.0.0.1",
+    "224.0.0.1",
+    "255.255.255.255",
+    "0.0.0.0",
+];
+
 pub fn evidence(data: &[u8]) {
     let mut source = Source::new(data);
     let watch = Watch {
@@ -40,8 +55,11 @@ pub fn evidence(data: &[u8]) {
         sent: true,
     };
     let now = 1000 + u64::from(source.byte()) * 4;
-    let lease = piece(&mut source, WORDS[3]);
-    let status = piece(&mut source, &WORDS[..3].concat());
+    let own = source.pick(&ADDRESSES);
+    let [good_lease, good_status] =
+        [WORDS[3], &WORDS[..3].concat()].map(|text| text.replace("192.0.2.7", own));
+    let lease = piece(&mut source, &good_lease);
+    let status = piece(&mut source, &good_status);
     let routes = piece(&mut source, WORDS[4]);
     let proof = super::evidence(&lease, &watch, 42, now, &status, &routes);
     if let Ok(proven) = proof {
@@ -59,8 +77,10 @@ pub fn evidence(data: &[u8]) {
             assert!(status.lines().any(|line| line == own) && routes.contains("wlan0"));
         }
     }
-    let usual = lease == WORDS[3] && status == WORDS[..3].concat() && routes == WORDS[4];
-    if usual && now >= 1500 {
+    let usual = lease == good_lease && status == good_status && routes == WORDS[4];
+    if usual && own != ADDRESSES[0] {
+        assert!(proof.is_err(), "an address that no network gives");
+    } else if usual && now >= 1500 {
         assert_eq!(proof.unwrap(), watch.after < 1500);
     }
     let uptime = source.text(&WORDS);

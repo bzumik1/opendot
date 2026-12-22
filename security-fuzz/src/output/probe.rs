@@ -20,6 +20,28 @@ impl Playback for Heard {
     }
 }
 
+fn obeyed(request: &Request, before: Level) -> Level {
+    let percent = match request.volume {
+        Some(volume) => {
+            assert!((0.0..=1.0).contains(&volume), "a volume out of range");
+            (f64::from(volume) * 100.0).round() as i32
+        }
+        None => i32::from(before.percent),
+    };
+    let (step, muted) = match request.command {
+        Some(3) => (0, true),
+        Some(4) => (0, false),
+        Some(6) => (5, before.muted),
+        Some(7) => (-5, before.muted),
+        Some(2) | None => (0, before.muted),
+        Some(other) => panic!("the unknown command {other} was taken"),
+    };
+    Level {
+        percent: (percent + step).clamp(0, 100) as u8,
+        muted,
+    }
+}
+
 const KEY: u32 = 0x0102_0304;
 
 fn deliver(output: &Output, payload: &[u8], plays: bool) {
@@ -42,6 +64,8 @@ fn deliver(output: &Output, payload: &[u8], plays: bool) {
             let addressed = (request.key, request.device) == (KEY, 0);
             if !addressed || request.check(plays).is_err() || request.media.is_some() {
                 assert_eq!(before, after);
+            } else {
+                assert_eq!(after, obeyed(&request, before));
             }
             if !addressed || !plays || request.check(true).is_err() {
                 assert!(heard.is_empty());

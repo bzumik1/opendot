@@ -301,6 +301,23 @@ mod tests {
     }
 
     #[test]
+    fn an_address_that_no_network_gives_proves_nothing() {
+        let usual = Ipv4Addr::new(192, 0, 2, 7).to_string();
+        assert!(valid(&receipt(450), &status(), ROUTE));
+        for own in [
+            Ipv4Addr::UNSPECIFIED,
+            Ipv4Addr::LOCALHOST,
+            Ipv4Addr::BROADCAST,
+            Ipv4Addr::new(169, 254, 0, 1),
+            Ipv4Addr::new(224, 0, 0, 1),
+        ] {
+            let [receipt, status] =
+                [receipt(450), status()].map(|text| text.replace(&usual, &own.to_string()));
+            assert!(!valid(&receipt, &status, ROUTE), "{own}");
+        }
+    }
+
+    #[test]
     fn rejects_other_networks_ambiguous_status_and_stale_ip() {
         for bad in [
             status().replace("id=7", "id=17"),

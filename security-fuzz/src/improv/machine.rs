@@ -175,7 +175,7 @@ pub fn gestures(data: &[u8]) {
     }
 }
 
-fn pdu(source: &mut Source) -> Vec<u8> {
+fn pdu(source: &mut Source, next: usize) -> Vec<u8> {
     let handle = match source.below(4) {
         0 => source.u16(),
         1 => 13,
@@ -197,9 +197,10 @@ fn pdu(source: &mut Source) -> Vec<u8> {
         8 => [&[0x12, 13, 0][..], &packet].concat(),
         9..=11 => {
             let cut = source.below(packet.len() + 1);
-            let (at, piece) = match source.bool() {
-                true => (0, &packet[..cut]),
-                false => (cut, &packet[cut..]),
+            let (at, piece) = match source.below(3) {
+                0 => (cut, &packet[cut..]),
+                1 => (0, &packet[..cut]),
+                _ => (next, &packet[..cut]),
             };
             return [&[0x16, 13, 0, at as u8, 0][..], piece].concat();
         }
@@ -223,6 +224,7 @@ pub fn server(data: &[u8]) {
     let mut connection = Connection::accept(&mut session, now).unwrap();
     let mut attempts: Vec<Attempt> = Vec::new();
     let mut mtu = 23;
+    let mut next = 0;
     let mut finished = false;
     while !source.is_empty() {
         now += wait(&mut source);
@@ -246,7 +248,7 @@ pub fn server(data: &[u8]) {
             }
             3 => connection.poll(now),
             _ => {
-                let pdu = pdu(&mut source);
+                let pdu = pdu(&mut source, next);
                 let mut begun = None;
                 let mut out = connection.request(now, &pdu, |attempt, settings| {
                     assert_eq!(
@@ -272,6 +274,20 @@ pub fn server(data: &[u8]) {
                     assert!(!reply.is_empty() && reply.len() <= mtu.max(5));
                     if reply[0] == 1 {
                         assert_eq!((reply.len(), reply[1]), (5, pdu[0]));
+                    }
+                    if reply[0] == 0x17 {
+                        assert!(
+                            hand.approved(now) && hand.down.is_none(),
+                            "queued without approval"
+                        );
+                        assert_eq!((pdu[0], &reply[1..]), (0x16, &pdu[1..]));
+                        assert_eq!(pdu[1..3], [13, 0]);
+                        let at = usize::from(u16::from_le_bytes([pdu[3], pdu[4]]));
+                        assert!(at == 0 || at == next, "a gap in the queued packet");
+                        next = at + pdu.len() - 5;
+                        assert!(next <= 100, "the queued packet is too long");
+                    } else if matches!(pdu[0], 0x16 | 0x18) {
+                        next = 0;
                     }
                     if reply[0] == 3 {
                         assert_eq!(mtu, 23, "the size was agreed twice");

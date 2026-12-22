@@ -101,8 +101,17 @@ pub fn statement(data: &[u8]) {
     assert_eq!(BootReason::ALL[usize::from(statement[113])], boot.reason);
     assert_eq!(boot.trial, boot.reason.is_trial());
     assert!(boot.fail_count <= 15 && running.build().is_complete());
-    if observed.seen.committed {
-        let current = observed.current.expect("a committed record");
-        assert_eq!(current.active, boot.slot);
-    }
+    let committed = observed.current.as_ref().is_some_and(|current| {
+        let build = current.build_id[usize::from(boot.slot.index())];
+        current.active == boot.slot
+            && current.is_bootable(boot.slot)
+            && build != [0; 8]
+            && build == running.build().system.build_id()
+    });
+    let elsewhere = observed
+        .current
+        .as_ref()
+        .is_some_and(|current| current.active != boot.slot);
+    assert_eq!(observed.seen.committed, committed);
+    assert_eq!(observed.seen.undecided, !committed && !elsewhere);
 }

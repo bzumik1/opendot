@@ -238,6 +238,40 @@ impl<'a> Seat<'a> {
     }
 }
 
+struct Answer {
+    tts: Tts,
+    phase: Phase,
+    unanswered: bool,
+}
+
+impl Answer {
+    fn of(voice: &Voice) -> Self {
+        let inner = voice.guard();
+        Self {
+            tts: inner.tts,
+            phase: inner.phase,
+            unanswered: inner.unanswered,
+        }
+    }
+}
+
+fn ordered(before: &Answer, after: &Answer, payload: &[u8]) {
+    let kind = numbers(payload, [1]).map_or(0, |[kind]| kind);
+    if after.tts != before.tts {
+        let allowed = matches!(
+            (kind, before.tts, after.tts),
+            (7, Tts::Waiting, Tts::Started) | (8, Tts::Started, Tts::Ended)
+        );
+        assert!(allowed, "the spoken answer is out of order");
+    }
+    if before.unanswered && before.phase != Phase::Idle {
+        assert!(
+            after.unanswered && after.phase != Phase::Idle,
+            "an event settled a run that was never answered"
+        );
+    }
+}
+
 pub fn machine(data: &[u8]) {
     let mut source = Source::new(data);
     let room = Arc::new(Room::default());
@@ -254,7 +288,12 @@ pub fn machine(data: &[u8]) {
         match action % 24 {
             0..=6 => {
                 let (kind, payload) = message(&mut source);
-                match seats[index].link.receive(kind, &payload) {
+                let before = Answer::of(&voice);
+                let result = seats[index].link.receive(kind, &payload);
+                if kind == EVENT_RESPONSE {
+                    ordered(&before, &Answer::of(&voice), &payload);
+                }
+                match result {
                     Ok(Some((_, reply))) => assert!(reply.len() <= 8),
                     Ok(None) => {}
                     Err(_) => seats[index] = Seat::new(&voice),

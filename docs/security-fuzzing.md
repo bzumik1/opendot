@@ -57,7 +57,7 @@ Put the input into `corpus/TARGET.txt` as `<name> <hex>` with a name that says w
 
 The libFuzzer crate [security-fuzz/fuzz](../security-fuzz/fuzz) has one binary. `SECURITY_FUZZ_TARGET` picks the target, so 71 targets need one link. It builds with the stable compiler, because the campaign script passes the coverage flags itself; `cargo-fuzz` is not needed.
 
-The inputs are deterministic, the runs are not fully so. A Noise handshake uses a fresh ephemeral key, and the `api_*` targets use loopback sockets with short timeouts.
+The inputs are deterministic, the runs are not fully so. A Noise handshake uses a fresh ephemeral key, and the `api_*` targets use loopback sockets with short timeouts. When the ports to one loopback address run out, the probe moves to the next address.
 
 ### Add a target
 
@@ -65,6 +65,7 @@ The inputs are deterministic, the runs are not fully so. A Noise handshake uses 
 2. Write `pub fn name(data: &[u8])` in its probe. Assert what must hold, not only that it does not panic: compare with a second simple reader, encode and parse again, or check the limits.
 3. Add it to `TARGETS` with the smallest heap limit that a valid input needs.
 4. Add `corpus/name.txt` with at least one accepted and one refused input. The corpus test fails while the file is missing.
+5. In a scratch copy, remove each check that the target guards and see the test fail. If only a rare mutation finds it, add that input as a seed named after the check, such as `queue_past_the_limit`.
 
 ## Attack surface
 

@@ -192,6 +192,15 @@ fn damage(source: &mut Source, bytes: &mut Vec<u8>) {
     }
 }
 
+fn pad(source: &mut Source, bytes: &mut Vec<u8>) {
+    let fields: Vec<_> = (1..bytes.len())
+        .filter(|&at| bytes[at - 1] == b' ')
+        .collect();
+    if !fields.is_empty() {
+        bytes.insert(source.pick(&fields), source.pick(b"0+"));
+    }
+}
+
 fn list(source: &mut Source) -> (Builds, String) {
     let mut builds = Builds::default();
     for n in 0..1 + source.below(4) {
@@ -233,8 +242,12 @@ pub fn approved(data: &[u8]) {
     assert_eq!(whole.builds, builds);
 
     let mut edited = body.clone().into_bytes();
-    for _ in 0..1 + source.below(3) {
-        damage(&mut source, &mut edited);
+    if source.bool() {
+        pad(&mut source, &mut edited);
+    } else {
+        for _ in 0..1 + source.below(3) {
+            damage(&mut source, &mut edited);
+        }
     }
     if let Ok(edited) = String::from_utf8(edited) {
         let signed = sign(&key, &edited);
@@ -315,8 +328,12 @@ pub fn install(data: &[u8]) {
     let mut left = &bytes[..];
     let read = Install::read(&mut left).expect("a whole request");
     assert_eq!((read.header(), left), (header, &b"body"[..]));
-    for _ in 0..1 + source.below(3) {
-        damage(&mut source, &mut bytes);
+    if source.bool() {
+        pad(&mut source, &mut bytes);
+    } else {
+        for _ in 0..1 + source.below(3) {
+            damage(&mut source, &mut bytes);
+        }
     }
     let mut left = &bytes[..];
     if let Ok(read) = Install::read(&mut left) {
@@ -350,7 +367,16 @@ pub fn supervisor(data: &[u8]) {
     for _ in 0..source.below(4) {
         damage(&mut source, &mut text);
     }
-    let text = String::from_utf8_lossy(&text).into_owned();
+    let mut text = String::from_utf8_lossy(&text).into_owned();
+    if source.bool() {
+        let flags = ["alive", "network", "feed", "expired", "trial"];
+        for flag in &flags[..1 + source.below(flags.len())] {
+            let value = u8::from(source.bool());
+            for old in ["0", "1"] {
+                text = text.replace(&format!("\n{flag} {old}\n"), &format!("\n{flag} {value}\n"));
+            }
+        }
+    }
     let start = Instant::now();
     let Ok(report) = SupervisorReport::from_parts(&text, &uptime, start) else {
         return;
@@ -366,6 +392,10 @@ pub fn supervisor(data: &[u8]) {
     assert!(whole <= seconds, "a report from the future");
     let times = [report.fed(), report.confirmed(), report.committed()];
     assert!(times.iter().flatten().all(|t| t.as_secs() <= seconds));
+    assert!(
+        report.alive() || !report.network(),
+        "a network without an agent"
+    );
 
     let later = Duration::from_millis(u64::from(source.u16()));
     let Some(monotonic) = start.checked_add(later) else {

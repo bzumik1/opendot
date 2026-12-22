@@ -17,6 +17,12 @@ pub fn payload(data: &[u8]) {
 pub fn clock(data: &[u8]) {
     let mut source = Source::new(data);
     let (clock, wake) = Clock::pair(Duration::from_secs(60)).expect("a socket pair");
+    let age = Duration::from_millis(u64::from(source.u16()) * 2);
+    if let Some(sent) = Instant::now().checked_sub(age) {
+        let late = clock.expired(sent);
+        assert!(late || age <= Duration::from_secs(60), "an old answer counts");
+        assert!(!late || sent.elapsed() > Duration::from_secs(60), "a new answer is late");
+    }
     let going = AtomicBool::new(true);
     let mut outstanding = false;
     let mut closed = false;
