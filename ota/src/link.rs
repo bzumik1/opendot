@@ -8,6 +8,7 @@ use std::time::Duration;
 use bootctl::confirm::{Nonce, SIGNATURE_BYTES, SIGNED_STATEMENT_BYTES};
 use bootctl::control::Order;
 use bootctl::identity::{BootId, BuildIdentity, hex, unhex};
+use bootctl::record::{SEQ_FIRST, SEQ_LAST};
 use bootctl::slot::Slot;
 
 use crate::approved::Package;
@@ -73,6 +74,12 @@ fn plain(text: &str) -> String {
         .collect()
 }
 
+pub(crate) fn sequence(text: &str) -> Option<u32> {
+    let seq = text.parse().ok()?;
+    let canonical = (SEQ_FIRST..=SEQ_LAST).contains(&seq) && seq.to_string() == text;
+    canonical.then_some(seq)
+}
+
 impl Link {
     pub fn new(transport: Transport, timeout: Duration) -> Link {
         let Transport::Simulation(socket) = transport;
@@ -126,14 +133,14 @@ impl Link {
         if let Some(reason) = answer.strip_prefix("uncertain ") {
             return Err(LinkError::Uncertain(plain(reason)));
         }
-        match answer.strip_prefix("ok") {
-            Some(rest) => Ok(rest.trim_start().to_owned()),
-            None => Err(LinkError::Silent),
+        match answer.split_once(' ').unwrap_or((&answer, "")) {
+            ("ok", body) => Ok(body.to_owned()),
+            _ => Err(LinkError::Silent),
         }
     }
 
     fn number(&self, line: &str) -> Result<u32, LinkError> {
-        self.call(line)?.parse().map_err(|_| LinkError::Silent)
+        sequence(&self.call(line)?).ok_or(LinkError::Silent)
     }
 
     pub fn statement(&self, nonce: &Nonce) -> Result<[u8; SIGNED_STATEMENT_BYTES], LinkError> {
@@ -177,7 +184,7 @@ impl Link {
             return Err(InstallError::Refused(plain(why)));
         }
         last.strip_prefix("ok ")
-            .and_then(|seq| seq.parse().ok())
+            .and_then(sequence)
             .ok_or(InstallError::Unknown)
     }
 
@@ -215,5 +222,78 @@ impl Link {
             Route::Local(_) => true,
             Route::LabSsh(remote) => remote.reach(boot_id, self.timeout).is_ok(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::env;
+    use std::fs;
+    use std::os::unix::net::UnixListener;
+    use std::process;
+    use std::thread;
+
+    use bootctl::identity::SystemId;
+
+    use super::*;
+
+    fn retained(name: &str, answers: &[&str]) -> Vec<Result<u32, LinkError>> {
+        let socket = env::temp_dir().join(format!("ota-link-{}-{name}", process::id()));
+        let _ = fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        let link = Link::new(
+            Transport::Simulation(socket.clone()),
+            Duration::from_secs(5),
+        );
+        let build = BuildIdentity {
+            fit_sha256: [1; 32],
+            system: SystemId {
+                bytes: 4096,
+                sha256: [2; 32],
+            },
+        };
+        let told = answers.iter().map(|answer| {
+            thread::scope(|scope| {
+                scope.spawn(|| {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    stream.read_to_end(&mut Vec::new()).unwrap();
+                    stream.write_all(answer.as_bytes()).unwrap();
+                });
+                link.retained(&[3; 16], Slot::B, &build)
+            })
+        });
+        let told = told.collect();
+        fs::remove_file(&socket).unwrap();
+        told
+    }
+
+    #[test]
+    fn only_a_whole_ok_with_a_canonical_sequence_is_taken() {
+        assert_eq!(
+            retained("good", &["ok 1\n", "ok 4294967294\n"]),
+            [Ok(1), Ok(SEQ_LAST)]
+        );
+        let bad = [
+            "okay 5\n",
+            "okay\n",
+            "ok\n",
+            "ok \n",
+            "ok 0\n",
+            "ok +5\n",
+            "ok 05\n",
+            "ok  5\n",
+            "ok 5 \n",
+            "ok 5",
+            "ok 4294967295\n",
+            "ok 4294967296\n",
+        ];
+        assert_eq!(
+            retained("bad", &bad),
+            [const { Err(LinkError::Silent) }; 12]
+        );
+        assert_eq!(
+            retained("refused", &["refused busy\n"]),
+            [Err(LinkError::Refused("busy".to_owned()))]
+        );
     }
 }

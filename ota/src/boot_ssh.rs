@@ -361,9 +361,7 @@ fn control_reply(verb: &[u8], answer: &[u8]) -> io::Result<String> {
                 bootctl::identity::unhex::<{ bootctl::confirm::SIGNED_STATEMENT_BYTES }>(body)
                     .is_some()
             }
-            b"retained" => body
-                .parse::<u32>()
-                .is_ok_and(|seq| seq != 0 && seq != u32::MAX && seq.to_string() == body),
+            b"retained" => crate::link::sequence(body).is_some(),
             b"try" | b"try-retained" | b"confirm" | b"reboot" => body.is_empty(),
             _ => false,
         },
