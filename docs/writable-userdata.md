@@ -203,7 +203,7 @@ OPENDOT_WRITABLE_DATA=1 tools/build-image.sh
 
 `/data` then stays read-only until the restart, also when the update fails.
 
-The installer, the guard parsers and the update service live on other branches. [ota-preseal-fixes.md](ota-preseal-fixes.md#applying-the-patches) holds the patches that make them do this and accept the guard text with ` userdata`, to be applied when the branches are merged.
+The installer does both, and the guard parsers accept the text with ` userdata` ([ota-preseal-fixes.md](ota-preseal-fixes.md#applying-the-patches), whose patches are applied in this tree). Case `s9` of the [device lab](ota-device-lab.md) updates in both directions while a program saves without a pause.
 
 **Before the first image with the switch.** Back up the contents of `userdata`. A kernel 6.12 replays and rewrites its journal, and the kernels of TECHO5 and Fire OS have not been seen mounting it afterwards.
 

@@ -4,7 +4,7 @@
 
 OpenDot is an experimental Linux system for the Amazon Echo Dot 5th generation. The goal is a voice satellite for [Home Assistant](https://www.home-assistant.io/) that needs no cloud, returns to a working system when an update fails, and records nothing while it is muted.
 
-> **Do not install this.** There is no release and no supported installation. The development unit has no USB recovery path any more, and none of the [21 release requirements](docs/release-readiness.md) is complete. A mistake can make an Echo unusable for good. Read [project status and recovery limits](docs/recovery-limits.md) first.
+> **Do not install this.** There is no release and no supported installation. The development unit has no USB recovery path any more, and none of the [21 release requirements](docs/release-readiness.md) is complete. A mistake can make an Echo unusable for good. Read [project status and recovery limits](docs/recovery-limits.md) first. What is ready for a bench session with USB, and what is not, is on [one page](docs/pre-sealing-readiness.md).
 
 You can build everything and run most tests on a PC without an Echo.
 
@@ -38,7 +38,7 @@ As of 23 December 2026. **Bench** means seen on a real Echo with a development b
 | Boot | Linux 6.12.120 from NAND in both slots with OpenDot's U-Boot, five cold boots in a row | | 20 cold boots, 200 power cuts |
 | Fallback | Bad hash; unconfirmed trial 3 of 3; hanging kernel 3 of 3; stopped supervisor | Damaged records, stale trials | The current image and signed slots |
 | Signed boot | | RSA-4096 signatures and all refusals in U-Boot's sandbox | A production key; no Echo has run a signed image |
-| Updates | | 50 updates and 25 rollbacks with Home Assistant on simulated flash; the [installer for the Echo](docs/ota-device.md), the write guard and [U-Boot updates](docs/uboot-wifi-ota.md) in QEMU | No update has run on an Echo. The [hardware checks](docs/ota-safety-audit.md) need a unit with USB |
+| Updates | | 50 updates and 25 rollbacks with Home Assistant on simulated flash; the [installer for the Echo](docs/ota-device.md), the write guard and [U-Boot updates](docs/uboot-wifi-ota.md) in QEMU | No update has run on an Echo. The [hardware checks](docs/pre-sealing-readiness.md) need a unit with USB |
 | Wi-Fi and SSH | Connects; key-only SSH | Recovery after a lost router | The network did not come back by itself in the one long loss tested |
 | Home Assistant | An older agent, run from memory: uptime, temperature, light level | Encrypted API, sensors, reconnects, long runs | The agent as a service in an installed image |
 | Buttons | Single taps of Volume, Action and Mute | Long press, lost events | |
@@ -161,7 +161,7 @@ These guides are a preview. There is no supported installation yet.
 
 Good places to start in the documentation:
 
-- **Safety:** [recovery limits](docs/recovery-limits.md), [release checklist](docs/release-readiness.md), [security policy](SECURITY.md), [fuzzing](docs/security-fuzzing.md)
+- **Safety:** [recovery limits](docs/recovery-limits.md), [audit of updates and NAND writes](docs/ota-safety-audit.md), [readiness before sealing](docs/pre-sealing-readiness.md), [release checklist](docs/release-readiness.md), [security policy](SECURITY.md), [fuzzing](docs/security-fuzzing.md)
 - **Boot and updates:** [U-Boot](docs/mainline-uboot.md), [signatures](docs/fit-signatures.md), [key policy](docs/fit-key-lifecycle.md), [slot record](docs/bootctl.md), [updates from Home Assistant](docs/ota-home-assistant.md), [repeated updates](docs/ota-rounds.md), [NAND tests](docs/ubi-current-results.md), [updates on an Echo](docs/ota-device.md), its [lab](docs/ota-device-lab.md), [keys](docs/ota-keys.md) and [controller](docs/ota-controller-placement.md), [quality of the Home Assistant integrations](docs/ha-integrations-quality.md), [slot writes](docs/ota-ebch-hardening.md), [U-Boot updates](docs/uboot-wifi-ota.md), [safety audit](docs/ota-safety-audit.md), [watchdog](docs/watchdog-restart.md), [Wi-Fi recovery](docs/wifi-recovery.md), [the one USB session](docs/non-usb-update-plan.md) and its [flasher kit](docs/usb-flasher-kit.md), [web flasher and local companion](docs/web-flasher.md)
 - **Image:** [Buildroot](docs/buildroot.md), [writable data](docs/writable-userdata.md), [integration record](docs/cannoli-integration-20261219.md), [HTTPS profile](docs/agent-image-https.md), [notices](docs/agent-notices.md)
 - **Voice and sound:** [satellite](docs/satellite.md), [microphones](docs/mic.md), [Mute evidence](docs/mute-evidence.md), [voice input](docs/voice-input.md), [wake word training](docs/wake-word-training.md), [media player](docs/media-player.md), [timers](docs/timers-alarms.md), [audio output](docs/audio.md), [first speaker test](docs/speaker-first-test.md), [virtual player](docs/player-loop.md), [LED ring and sensors](docs/peripherals.md), [room temperature and tap in Home Assistant](docs/sensors-ha-entities.md), [power, thermal and noise diagnostics](docs/power-thermal-diagnostics.md), [presence from ultrasound](docs/ultrasound-presence.md), [speaker limiter](docs/rust-speaker-dsp.md), [echo canceller link](docs/mic-ipc.md)

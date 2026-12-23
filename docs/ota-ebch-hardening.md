@@ -214,6 +214,8 @@ What the two failing cases show and what they do not: the attach that fails is L
 
 The [device lab](ota-device-lab.md) (`s1` to `s7`, eight cases) also passed on the same kernels with the LEB writer as the installer's default.
 
+On 23 December 2026 the LEB writer ran again on the integrated tree, where patch `0018` also refuses every volume update: once with the default kernel (commit `a2204c33`) and once with writable `/data` in the kernel and the guest (`49199881`). In both runs the 7 steps of `ab` and the 46 steps each of the cuts into slot A and into slot B gave +0 / +0 / +0, and the layout PEBs did not move. The volume update cannot run on that kernel any more.
+
 ## Recommendation
 
 For Integration 2/2: build the image with the LEB writer (the default of `cannoli-install`; `buildroot/board/cannoli/post-build.sh` needs no change) and with the write guard, and keep `volume-update-writer` only for the labs that compare the two. The volume-update writer should not run on a unit without USB, because of the read-only attach failure above.

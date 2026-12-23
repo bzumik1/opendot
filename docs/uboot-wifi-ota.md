@@ -286,9 +286,23 @@ All runs are on the final state of the code. "Checks" are single assertions; a k
 | of these: `matrix-*` | 533 cut states of 8 steps, 2,952 start sequences over four BL2 rules, 460 Linux boots from them |
 | of these: `live-cuts-*` | 86 real power losses of the model equal the replay byte for byte |
 | Existing guard lab, U-Boot option off (23 December) | 79 of 79 cases, 25,955 checks, after a fix to the test (below) |
-| Guard with the options for `userdata` and for U-Boot together | compiles without a warning; not run |
 
-In the guard lab `A.b.t0.trial-load-failed` had failed in 2 of 41 runs: the test counted flash writes during an operation that the guard refused. The operation was refused both times and the data did not change. A control run without any operation saw UBI's own wear levelling copy a block in the same window, so the test now waits until the flash is quiet before it counts. The case then passed 30 more runs, which alone would prove little for so rare a failure.
+### Results on the integrated tree, 23 December 2026
+
+The rows above belong to the branch that added the U-Boot updates. These belong to the tree with patches `0018` and `0019` together, the LEB writer and the refusal of every volume update:
+
+| Suite | Guard options | Commit | Result |
+|---|---|---|---|
+| Rust workspace and the crates outside it | – | `8bab129e` | 1,489 tests pass, 26 ignored |
+| Guard lab | neither | `a2204c33` | 81 of 81 cases, 26,112 checks |
+| Guard lab | U-Boot | `a2204c33` | 81 of 81 cases, 26,228 checks |
+| QEMU lab, 35 cases | U-Boot | `a2204c33` | 61,919 checks, no failure |
+| QEMU lab, 35 cases | `userdata` and U-Boot | `a2204c33` | 61,919 checks, no failure |
+| `userdata` lab | `userdata` and U-Boot | `a2204c33` | 106 of 106 cases, 33,853 checks |
+
+The bundle tools were also run on a stamped pair built from this tree with a throwaway key. That pair is not the one for a unit.
+
+In the guard lab of the U-Boot branch `A.b.t0.trial-load-failed` had failed in 2 of 41 runs: the test counted flash writes during an operation that the guard refused. The operation was refused both times and the data did not change. A control run without any operation saw UBI's own wear levelling copy a block in the same window, so the test now waits until the flash is quiet before it counts. The case then passed 30 more runs, which alone would prove little for so rare a failure.
 
 `matrix-sync` contains the one known case with more than one start of the new `uboot_a` (limit 5). `bl2-reserve-faults` contains the known exposures of limit 6. The lab found no other state without a way back.
 
@@ -311,7 +325,7 @@ The way back is the same for every step: start the RAM system of the USB flasher
 
 A probe names the unit by 8 hex digits of a hash, and the boot and the kernel in the same way, so `check` can refuse probes of another unit, of the same boot under two names, or of another kernel. Name each probe as in the table below and put all of them in one folder. The probes and the block dumps belong with the backups of the unit, not in the repository.
 
-The raw blocks for H4, H6 and H7 need `nandwrite` and `flash_erase` in the RAM system. The USB flasher has neither today. It also refuses to write `misc`, on purpose. Extending it is part of preparing the session. A second block of the same LEB goes into a block that UBI lists as free: one with a lower and one with a higher number than the block in use.
+The raw blocks for H4, H6 and H7 are written with the commands `bench` and `block` of `opendot-flash` in the USB flasher ([usb-flasher-kit.md](usb-flasher-kit.md#hardware-checks-h1-to-h8)). They check the unit, the block and the file, and have run only on a synthetic NAND. Do not call `nandwrite` or `flash_erase` by hand. A second block of the same LEB goes into a block that UBI lists as free: one with a lower and one with a higher number than the block in use.
 
 ### The checks
 

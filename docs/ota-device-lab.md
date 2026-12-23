@@ -10,6 +10,12 @@ The kernel needs the write guard, patch `0018` of this repository. Build it once
 sh bootctl-ubi/lab/cannoli/build-kernel.sh linux-6.12.120.tar.xz [GUARD_PATCH]
 ```
 
+The guest shares nine source files with the pair lab. Extract them once per checkout into `out/ubi-lab/transfer/`, and again after they change:
+
+```sh
+sh bootctl-ubi/lab/extract-transfer.sh . --head
+```
+
 Then set the inputs and run all cases, or name some of them:
 
 ```sh
@@ -50,6 +56,17 @@ The host reads the synthetic NAND before and after the update and compares the c
 On 22 December 2026 the eight cases of that time (without `s8`) passed in one run each on a local machine, first with the guard patch with the SHA-256 `c07ecf8f29b06e7643394afaec643c7a80f644816bdef65f539400e479c7c517` and then with its later version `c7d955be28754f48ec5091fb06bfe46e6ab70d5774113abaf9500f6600479439`, which also keeps wear levelling away from the volume table. If the patch changes again, build the kernel anew and repeat the run.
 
 Later that day all nine cases, `s8` included, passed in one run on the integrated tree at commit `ee5b4544dc11392de2607c6222428168f235408c`, with the guard patch `c7d955be...` and the programs of that tree. `s8` and `s2` each ended by the watchdog 330 s after the start of the guest.
+
+On 23 December 2026 the lab ran on the integrated tree with the final patch `0018` (`c8d2e3e93ceae44ab3c8e47da3743e005d0d1e9efc229e41d3d8a19471d52312`), the LEB writer and four kernels:
+
+| Commit | Writable `/data` | Guard option for U-Boot | Result |
+|---|---|---|---|
+| `a2204c33` | no | off | 9 of 9 |
+| `49199881` | no | on | 9 of 9 |
+| `49199881` | yes | off | 10 of 10 with `s9` |
+| `49199881` | yes | on | 10 of 10 with `s9` |
+
+The first run of `s9` had failed for a real reason: the key bundle did not carry the mode of `opendot/`, so a unit enrolled as documented would have kept `/data` read-only. The [bundle](ota-keys.md) now sets it.
 
 - In `s2` the watchdog ended the unconfirmed trial 328 s and 329 s after the start of the guest and U-Boot's code chose A with `trial-failed`.
 - `s1`, `s2`, `s2b`, `s3` and `s7` changed exactly `boot_b`, `system_b` and `cache`. So did the flipped image in `s4`. The controller's refusals in `s4` and the cases `s5` and `s6` changed no volume.

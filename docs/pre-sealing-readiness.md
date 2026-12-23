@@ -1,0 +1,150 @@
+# Pre-sealing flash readiness status
+
+State of 23 December 2026 for the branch `t3-hp/integrated-v1-complete`. It answers the [OTA and NAND safety audit](ota-safety-audit.md): what is ready, what was only shown in QEMU, and what still needs a unit with USB.
+
+**The software is ready for the bench session. The port must not be sealed yet, and no unit without USB may get a slot write.** Nothing on this page was tried on an Echo. No unit has USB today ([recovery limits](recovery-limits.md)), so every hardware item below is open.
+
+| Question | Answer |
+|---|---|
+| Can the merged tree be built into a release image? | Yes, see [the image](#the-image) |
+| Do all labs of the audit pass on it? | Yes, in QEMU on synthetic NAND, with two limits: the runs are spread over several commits, and no run starts a system and a loader update at the same moment. See [the matrix](#test-matrix) |
+| May the image be flashed over USB on a unit with a verified way back? | Yes, after gate section A, with [Jakub's approval and the review](../CLAUDE.md#the-echos) |
+| May the image go to a unit without USB? | No. The hardware checks 0 to 7 come first |
+| May the port be sealed? | No. Sections A to E of the [gate checklist](ota-safety-audit.md#7-pre-sealing-gate-checklist) are open |
+| May U-Boot updates be switched on? | No. H1 to H8 come first, and H-6 stays a risk that Jakub has to accept in writing |
+
+## The image
+
+Built from a clean clone of commit `141cf5c3` with `OPENDOT_OTA=1` and every other option at its default. A second clean build from commit `8bab129e` in another directory gave the same `SHA256SUMS`. No later commit changes a file that goes into the image, see [the proof](#why-the-image-of-141cf5c3-still-stands). The files are in `/workspace/od-integ2/out-rel/build/images` on the build machine and are not in git.
+
+| File | Bytes | SHA-256 |
+|---|---|---|
+| `cannoli-612-Image` | 11,382,792 | `13b2fd8d0f371b049f1e4700c6cc43305acafa77db4b58b16a275c65f6ce573e` |
+| `mt8519-amazon-cannoli-ro.dtb` | 24,539 | `1737f7d832d74c4ae5b36549cf95d61a985962a1de8b81c4e3a7ce161d3ac117` |
+| `mt8519-amazon-cannoli-ram.dtb` | 24,514 | `839225848c06c6525a0b6f6b3c170fd2870a6469a363aba00057056d9aa16e5a` |
+| `system-cannoli-base.sqfs` | 8,060,928 | `c2aea616598a08a98d3b5df2dd8f0c57a3a6920f1f4bca9c032a2fa167d9ea0c` |
+| `system-cannoli-base.manifest` | 113 | `8d5a0ab843241020e604eba3a01b8974935280abec443163ed2b13d22b7537df` |
+| `SHA256SUMS` | 461 | `0ae19cdde258c990b9b625f1a390c2e360dd5298d3848a4f20f6287c54beec1e` |
+
+`Image` and device tree together leave 1,290,269 bytes of the FIT limit of 12,697,600 bytes.
+
+| Setting | Value in this image |
+|---|---|
+| Slot writer (`opendot-ubi-install --writer`) | `leb-change`. The image build fails with any other |
+| `CONFIG_MTD_UBI_OPENDOT_GUARD` | `y` |
+| `CONFIG_MTD_UBI_OPENDOT_GUARD_USERDATA` (`OPENDOT_WRITABLE_DATA`) | off |
+| `CONFIG_MTD_UBI_OPENDOT_GUARD_UBOOT` (`OPENDOT_UBOOT_UPDATES`) | off |
+| `CONFIG_WATCHDOG_NOWAYOUT`, `CONFIG_WATCHDOG_HANDLE_BOOT_ENABLED` | `y` |
+| `opendot,playback-enabled` | in the installed device tree, deleted from the one for RAM starts |
+| `OPENDOT_SATELLITE`, Improv over Bluetooth, boot observer, the microphone daemon | off |
+
+`tools/make-source-bundle.sh` writes the sources and notices that go with these files.
+
+These files are not signed. Every key used in the labs was thrown away: the signed FITs, packages and the U-Boot pair of the tests must never go to a unit. The release is signed later with the real keys, with the tools of the present commit, because `tools/ota-keys.sh` and `tools/make-ota-package.sh` were fixed after `141cf5c3`.
+
+### Why the image of `141cf5c3` still stands
+
+`git diff --stat 141cf5c3..HEAD` was read file by file:
+
+| Changed after the image was built | Why the image stays the same |
+|---|---|
+| `buildroot/board/cannoli/post-image.sh` | One line, the directive `# shellcheck disable=SC3013` |
+| `agent/src/voice_input/satellite.rs` | One line inside the test module |
+| `bootctl-ubi/lab/`, `bootctl/tests/data/handover.txt` | Lab and test fixture |
+| `tools/`: labs, tests, flashers, packages, keys, the source bundle, `opendot-ctl`, `player-loop`, `ota-cut-signal.sh` | Programs for the computer or the lab, not installed by the image build |
+| `web-flasher/`, `docs/`, `.github/` | Not part of the image |
+
+Kernel patches, device trees, the kernel and Buildroot configuration, `post-build.sh`, the init scripts, the lock files and the code of every installed program are the same. The second build from `8bab129e` covers most of these commits. No third build was made from the last commit.
+
+## The mandatory checklist of the audit
+
+| Item | State |
+|---|---|
+| 1. Only the LEB writer, checked by the image build | done |
+| 2. The guard refuses the layout volume and every volume update | done, guard lab |
+| 3. Guard text with and without ` userdata`, compared exactly | done |
+| 4. `S45opendot-ota` finds its keys in a mounted `/data` | done, run in the Cannoli lab with writable data |
+| 5. `S42opendot-data stop` before the first write | done, case `s9` of the [Cannoli lab](ota-device-lab.md) |
+| 6. Flasher with a stamped pair, E3-11, E3-13, E3-14 | done, all 30 phases of the flasher's NAND lab with a kit whose FIT has 5,813,460 bytes and the SHA-256 `bba7f7defd094ada7a88b44ea0939b7e52bd7c779d6f807e55d7e834d8a22121` |
+| 7. Switch for `GUARD_UBOOT`, default off | done |
+| 8. The panic guard covers loader jobs | done, unit test |
+| 9. H1: playback not in the RAM device tree | done, checked on the built files |
+| 10. Labs, results and handover fixture | done in QEMU, with the two limits named in the [matrix](#test-matrix): several commits, and no single run of both updates at once. The results are in [uboot-wifi-ota.md](uboot-wifi-ota.md) and the handover fixture is renewed |
+| 11. Documents follow H4b | done |
+| 12. H2a, H2b, H3 and H4a unchanged | checked after the merges, see [below](#decisions-checked-again) |
+
+## Test matrix
+
+The audit asked for every row on one merged commit. The labs ran while the last test and tool fixes were made, so the column "Commit" names the tree of each run. Between these commits nothing changed that goes into the image (see [the proof](#why-the-image-of-141cf5c3-still-stands)).
+
+| Row | Result | Commit | Open or different |
+|---|---|---|---|
+| T1 | Workspace and the crates outside it: 1,489 tests pass, 26 ignored. `fmt`, `clippy` with and without all features, `check-repo.py`, the fuzz suite and the Home Assistant quality check pass | `8bab129e` | Later fixes were tested one by one. The steps of the GitHub workflows were run again in a container, and those that need Docker on their own. This found one race in the ring test of `tools/ha-peripherals-check.py`, now fixed. Not run: the `aloop` job of `voice-input` and the `mute-driver` simulation of `micprobe` |
+| T2 | Guard lab, U-Boot option off: 81 of 81 cases, 26,112 checks. On: 81 of 81, 26,228 checks. `userdata` lab: 106 of 106 cases, 33,889 checks, with both options 106 of 106, 33,853 checks | `a2204c33` | – |
+| T3 | Stage 1 matrix with writable data 0: 13 of 13 on the second run. With writable data 1: 13 of 13. A guard text with the foreign word `tee1` was refused on slot a and on slot b, and the unit reset. With writable data the real stage 1 passed 35 of 35 whole-boot cases, 95 boots, 1,565 checks | `27b93513`, whole boots `a2204c33` | The first run with writable data 0 had 12 of 13: one QEMU guest hung in the reset of case `t7-flashC-bitflip-system_a`. 300 watched starts gave 6 such hangs, traced to a lost wakeup in QEMU 8.2.2 and not to the guest |
+| T4 | Cannoli lab: 9 of 9 with U-Boot updates off and on. With writable data 10 of 10 with U-Boot updates off and on | `a2204c33`, `49199881` | Writable data first failed case `s9`: the key bundle lacked the mode of `opendot/`. Fixed in `49199881` |
+| T5 | ebch lab with `leb-change`, writable data 0 and 1: update of A and B, 46 cuts into slot A and 46 into slot B. No boot failure, no fallback, no lost slot (0/0/0) | `a2204c33`, `49199881` | – |
+| T6 | `/data` lab (T2, T3), and `s9`: a system update while a program saves, with U-Boot updates off and on | `49199881` | – |
+| T7 | All 35 cases of the U-Boot lab: 61,919 checks without writable data and 61,919 with it, no failure | `a2204c33` | – |
+| T8 | Busy refusal and the panic of a loader worker: unit tests of `ota` and `bootctl-ubi`. Loader update while a system update waits for its commit: two cases of the U-Boot lab | `8bab129e`, `a2204c33` | **No single QEMU run starts both updates at the same moment** |
+| T9 | NAND lab of the flasher: all 30 phases, with the loader pair and the `table` commands. FIT lab passes | flasher `d965a5a1`, kernel `6d320f7` | The kernel is from the older commit because it must have no guard (M-12) |
+| T10 | Release image and image with both options build. `--writer` is `leb-change` in both, and the RAM device tree has no playback | `141cf5c3` | The two images with only one option on were not built. Their lab kernels were |
+| T11 | Handover check against the renewed fixture: 11 boots, 12 of 12 tests | `1325189e` | – |
+| T12 | Torn volume table and repair at attach: cases `D.table.*` of the guard lab | `a2204c33` | What BL2 does with a torn table is hardware check 7 |
+
+Also run against an isolated Home Assistant Core 2026.12.2: 4,986 checks of the agent (speech, media, timers, both LED rings, lost connections, HTTPS, a failed output and the sensors), 447 of the update entity and 79 of the loader entity. All pass.
+
+The network lab of the updates passed on the tree of `27b93513`, from the signed list in Home Assistant to the slot on synthetic NAND. The main counts:
+
+- 50 rounds over the network gave the same result as the simulation, 75 of 75 trial slots agree.
+- 12 resets during an install, 16 during a commit and 28 during the weekly check. The guest started again each time: after an install reset from the untouched slot, after a commit reset from the old or the new one.
+- 12 health trials with 5 recoveries. Unapproved, damaged, swapped and interrupted files were refused.
+- Home Assistant installed 50 updates and made 25 rollbacks against the guest, 843 checks.
+
+The resets are simulated, some of them in the middle of a page write. None is a power cut of a real chip.
+
+### Decisions checked again
+
+| Decision | What was checked |
+|---|---|
+| H2a | The verified mute evidence stays `Evidence::NONE` (`tools/micprobe/src/hardware/switch.rs`), so no build opens the real microphone |
+| H2b | Evidence can only be given for `TLV320ADC5140` with `LP5036`; `ak5704` and every unknown pair is refused before a device is opened, with a test |
+| H3 | No file of echo64's `dsp/` directory is in the tree or in its new history. The microphone code of echo64 runs only as a separate process and is off by default |
+| H4a | `tools/watchdog-restart/` is not in the image |
+
+## What needs USB
+
+The image and the labs cannot answer these. Each step runs on a unit with a verified way back over USB, under the Echo lock and the review rules.
+
+| What | Where | Needed for |
+|---|---|---|
+| Restore the wiring, start the RAM flasher through BL2 twice, take and verify a full backup | gate A1 to A7 | everything |
+| Write the image to both slots, practise one restore, compare both copies of the record | gate B1 to B6 | everything |
+| Hardware checks 0 to 7: the guard, forced block moves, power cuts, and what BL2 does with a torn volume table (check 7 can cost the unit: nobody has shown that BL2 opens its USB window before it reads the table) | [buildroot.md](buildroot.md#writes-to-nand), gate C | sealing, and any slot write on a unit without USB |
+| Write one stamped pair, A to `uboot_a` and B to `uboot_b`, read both back, start cold with the id of A | gate D1, D2 | sealing, **also when U-Boot updates stay off** |
+| H1 to H8 and the written acceptance of H-6 | [uboot-wifi-ota.md](uboot-wifi-ota.md#hardware-checks-before-the-port-is-closed), gate D3 to D11 | only U-Boot updates over Wi-Fi |
+| 50 starts, several days of running, one more update, the backup read back | gate E | sealing |
+
+The flasher now has the commands for the raw blocks of H4, H6 and H7 and for check 7, with [a procedure for each](usb-flasher-kit.md#check-7-the-volume-table). They have run only on synthetic NAND. The run on a unit needs its own `risk-reviewer` pass and Jakub's written approval.
+
+The backup and the images have to get to and from the flasher over its serial port. [`tools/usb-flasher/transfer.py`](usb-flasher-kit.md#transfer) does this on the command line and takes the raw NAND dump. Its 34 tests pass on the Python of the tools image and on Python 3.9.25, and it ran in QEMU against the flasher's own init and shell, with a full dump of 566,525,952 bytes. Two things are open:
+
+- It has never talked to an Echo, to its USB serial port or from a Mac. Run `transfer.py check` first, on the computer of the session.
+- That an interrupted dump goes on where it stopped is shown by unit tests, not in QEMU.
+
+The [web flasher and its companion](web-flasher.md) also move files, but only inside their own guided session, which does not support the stamped pair and has none of the hardware checks.
+
+If H1 to H8 are not done, the unit is sealed with `GUARD_UBOOT` off, and its loader stays as it is for the life of the unit.
+
+## Decisions and preparations left to Jakub
+
+- Speaker playback on real hardware ([audio.md](audio.md#decision-for-jakub)). Before the first start of this image, `userdata/opendot/satellite.args` of the unit must name no speaker.
+- The signing key of the release and the approved package ([before soldering](non-usb-update-plan.md#before-soldering)).
+- Whether `OPENDOT_WRITABLE_DATA=1` goes into the release. T3 to T6 and a real update with writable data pass in the Cannoli lab, so the software condition of the audit is met. It stays off until gate C6 passed on hardware.
+- The LED ring limit of 26 of 255 is calculated from the data sheet, not measured ([peripherals.md](peripherals.md)).
+
+## What this status does not cover
+
+- The labs use synthetic NAND and lab kernels with the same patches, not the release `Image`. Stage 1 and the handover check use the files of the image build.
+- QEMU does not model BL2, wear, bit errors or the behaviour of the real chip at a power cut.
+- Kernel and device tree changes for the room temperature and the accelerometer are in the tree but not in the image ([upstream.md](upstream.md)).

@@ -1,6 +1,6 @@
 # Release evidence checklist
 
-This page tracks the evidence behind the 21 open items of the [production checklist (#21)](https://github.com/bzumik1/opendot/issues/21) as of 21 December 2026. It does not declare readiness. **No supported installation exists** ([recovery limits](recovery-limits.md)), and no item below is complete.
+This page tracks the evidence behind the 21 open items of the [production checklist (#21)](https://github.com/bzumik1/opendot/issues/21) as of 21 December 2026. It does not declare readiness. **No supported installation exists** ([recovery limits](recovery-limits.md)), and no item below is complete. The state of the software for the bench session with USB is in [pre-sealing-readiness.md](pre-sealing-readiness.md).
 
 ## Reading this page
 

@@ -245,6 +245,8 @@ All rows run on the one merged commit, with the commit and the kernel hash in th
 
 ## 7. Pre-sealing gate checklist
 
+The state of the software for this checklist, with the image and the test matrix, is in [pre-sealing-readiness.md](pre-sealing-readiness.md).
+
 For Jakub at the bench, on the unit that will be sealed. The Echo lock and the review rules of `CLAUDE.md` apply. Stop at the first line that fails and leave the port accessible.
 
 **A. Before the first write**

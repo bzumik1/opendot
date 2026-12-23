@@ -17,7 +17,7 @@ Tests the opt-in build described in [writable userdata](../../docs/writable-user
 
 The kernels: `userdata` has the option on, `unguarded` has no patch, and `system` is `userdata` plus the drivers stage 1 needs in QEMU.
 
-## Part 1: guard and saves (`userdata_test.py`, 104 cases)
+## Part 1: guard and saves (`userdata_test.py`, 106 cases)
 
 - **The inherited guard cases with the option on.** The same operations on all 17 volumes as in `tools/ubi-guard-qemu`, for every combination of slot, trial and boot reason. The expected text ends with ` userdata` in committed boots only. On `userdata` VOLUP, EBCH, EBMAP and the direct write fail with `EPERM` in every boot, without a flash write; EBER and EBUNMAP work in committed boots and are refused in the others. `cache` accepts EBCH on LEB 2 too. All other expectations are those of the option off.
 - **`R.*`.** In a committed boot UBIFS mounts read-write and a save survives a restart. In a trial and a fallback boot the read-write mount and remount fail with `EPERM` without a flash write. A foreign or empty volume does not mount read-only and is not changed. `R.wipe.committed`: a program erases every eraseblock of the unmounted volume, UBIFS formats it at the read-write mount, and a file written then is there after the next mount. `R.wipe.trial`: the same erase is refused in a trial and the old file system still mounts. The `R.*`, `W.*` and `N.*` steps also change an eraseblock of `boot_b` with the atomic change that an installer uses, next to the mounted `userdata`.

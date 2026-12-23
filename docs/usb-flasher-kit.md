@@ -341,7 +341,7 @@ docker run --rm --init --network=none -v "$PWD:/repo:ro" -v "$PWD/out/kit/lab:/l
   opendot-usb-flasher-tools tools/usb-flasher/lab/run_transfer.py /lab /work
 ```
 
-It passed on 23 December 2026 with the FIT `2d2929797e9834b711dd04537dfbf2ce99644125108cd80ce0eeeeba8a3955c2`: all 566,525,952 bytes of the 8 partitions were right, and the dump took 23 minutes on one emulated CPU. This says nothing about the speed of an Echo.
+It passed on 23 December 2026 with the FIT `2d2929797e9834b711dd04537dfbf2ce99644125108cd80ce0eeeeba8a3955c2`: all 566,525,952 bytes of the 8 partitions were right, and the dump took 23 minutes on one emulated CPU. That FIT is older than the `table` commands. The final one differs in the script `opendot-flash` and was not used for this run. This says nothing about the speed of an Echo.
 
 That run also found an error that the simulated Echo had hidden. The BusyBox of the flasher has no `timeout`, which `od1.sh` used for every upload, so no upload could work. `od1.sh` no longer needs it, the simulated Echo now has only the commands that the tool uses, and `run_transfer.py` checks that the real BusyBox has them all.
 

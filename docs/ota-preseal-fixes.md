@@ -11,6 +11,8 @@ The OTA and NAND safety audit (`docs/ota-safety-audit.md` at commit `efdfd16`, b
 | H-2 | [`0003`](../tools/ota-preseal-patches/) | patch for the integration |
 | M-1 | [`0004`, `0005`](../tools/ota-preseal-patches/) | patch for the integration |
 
+"This branch" is `t3-hp/ota-audit-preseal-fixes`. The integrated tree contains it and has the patches `0001` to `0005` applied. The results on that tree are in [pre-sealing-readiness.md](pre-sealing-readiness.md).
+
 Nothing here was run on an Echo. Every check below is a host test or a QEMU lab.
 
 ## The layout volume guard

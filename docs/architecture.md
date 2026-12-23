@@ -380,3 +380,4 @@ flowchart LR
 - [Hardware variants](hardware-variants.md): which chips exist and which were tested
 - [Troubleshooting](troubleshooting.md): from a symptom to a fix
 - [Release evidence checklist](release-readiness.md): the exact state of every open item
+- [Pre-sealing readiness](pre-sealing-readiness.md): what is ready for the bench session, and what must pass before the case is closed
