@@ -59,6 +59,7 @@ for req in init etc/opendot/system.manifest sbin/opendot-watchdogd bin/busybox u
 	lib/firmware/mediatek/mt7663_n9_v3.bin lib/firmware/regulatory.db; do
 	printf '%s\n' "$list" | grep -qx "$req" || fail "the built-in initramfs lacks $req"
 done
+# shellcheck disable=SC3013
 [ "$LINUX_DIR/usr/initramfs_inc_data" -nt "$BINARIES_DIR/opendot-stage1.list" ] ||
 	fail "the kernel was built before the current stage-1 list; run make all"
 [ "$(head -c 4 "$LINUX_DIR/usr/initramfs_inc_data" | od -An -tx1 | tr -d ' \n')" = 28b52ffd ] ||
