@@ -78,7 +78,7 @@ ECC error counts as corrupted and the older one stays.
 ---
 --- a/drivers/mtd/ubi/Kconfig
 +++ b/drivers/mtd/ubi/Kconfig
-@@ -146,4 +146,26 @@ config MTD_UBI_OPENDOT_GUARD
+@@ -174,4 +174,26 @@ config MTD_UBI_OPENDOT_GUARD_USERDATA
  
  	  If in doubt, say "N".
  
@@ -183,7 +183,7 @@ ECC error counts as corrupted and the older one stays.
  		return -EPERM;
  
  	err = leb_write_lock(ubi, vol_id, lnum);
-@@ -475,6 +474,14 @@ out_unlock:
+@@ -475,6 +474,14 @@ int ubi_eba_unmap_leb(struct ubi_device *ubi, struct ubi_volume *vol,
  	return err;
  }
  
@@ -198,7 +198,7 @@ ECC error counts as corrupted and the older one stays.
  #ifdef CONFIG_MTD_UBI_FASTMAP
  /**
   * check_mapping - check and fixup a mapping
-@@ -1181,7 +1188,7 @@ out:
+@@ -1181,7 +1188,7 @@ int ubi_eba_write_leb_st(struct ubi_device *ubi, struct ubi_volume *vol,
  }
  
  /*
@@ -207,7 +207,7 @@ ECC error counts as corrupted and the older one stays.
   * @ubi: UBI device description object
   * @vol: volume description object
   * @lnum: logical eraseblock number
-@@ -1197,8 +1204,8 @@ out:
+@@ -1197,8 +1204,8 @@ int ubi_eba_write_leb_st(struct ubi_device *ubi, struct ubi_volume *vol,
   * UBI reserves one LEB for the "atomic LEB change" operation, so only one
   * LEB change may be done at a time. This is ensured by @ubi->alc_mutex.
   */
@@ -218,7 +218,7 @@ ECC error counts as corrupted and the older one stays.
  {
  	int err, tries, vol_id = vol->vol_id;
  	struct ubi_vid_io_buf *vidb;
-@@ -1271,6 +1278,15 @@ out_mutex:
+@@ -1271,6 +1278,15 @@ int ubi_eba_atomic_leb_change(struct ubi_device *ubi, struct ubi_volume *vol,
  	return err;
  }
  
@@ -236,7 +236,7 @@ ECC error counts as corrupted and the older one stays.
   * @err: code of the error happened during reading
 --- a/drivers/mtd/ubi/opendot_guard.c
 +++ b/drivers/mtd/ubi/opendot_guard.c
-@@ -85,6 +85,24 @@ static bool chosen_boot_committed(void)
+@@ -91,6 +91,24 @@ static bool chosen_boot_committed(void)
  	return false;
  }
  
@@ -261,7 +261,7 @@ ECC error counts as corrupted and the older one stays.
  void __init ubi_opendot_guard_init(void)
  {
  	const struct guard_policy *p = &policy_none;
-@@ -94,6 +112,7 @@ void __init ubi_opendot_guard_init(void)
+@@ -100,6 +118,7 @@ void __init ubi_opendot_guard_init(void)
  	else if (chosen_string_is("opendot,slot", "b"))
  		p = chosen_boot_committed() ? &policy_b_inactive : &policy_cache;
  
@@ -269,7 +269,7 @@ ECC error counts as corrupted and the older one stays.
  	policy = p;
  	pr_info("ubi: opendot guard: writable volumes: %s\n", p->text);
  }
-@@ -112,6 +131,8 @@ bool ubi_opendot_guard_allows_change(const struct ubi_volume *vol, int lnum)
+@@ -119,6 +138,8 @@ bool ubi_opendot_guard_allows_change(const struct ubi_volume *vol, int lnum)
  {
  	if (policy->cache && !strcmp(vol->name, "cache"))
  		return lnum >= 0 && lnum < GUARD_CACHE_LEBS;

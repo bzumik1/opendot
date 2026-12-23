@@ -1,16 +1,16 @@
 Subject: [PATCH] gpio: amzncpld: add an optional mute state diagnostic
 
-GPIO_AMZNCPLD_MUTE_DIAG, off by default, adds the root-only, read-only sysfs
-attribute mute_diag to the CPLD's I2C device. Each read makes one SMBus read
-of the mute state register, the same one gpio-keys makes on every mute event,
-and returns the raw bit with the CLOCK_MONOTONIC times around the transfer
-and a sequence number, or the error of the transfer. Nothing is cached and no
-register is written.
+GPIO_AMZNCPLD_MUTE_DIAG, off by default, adds the root-only, read-only
+sysfs attribute mute_diag to the CPLD's I2C device. Each read makes one
+SMBus read of the mute state register, the same one gpio-keys makes on
+every mute event, and returns the raw bit with the CLOCK_MONOTONIC times
+around the transfer and a sequence number, or the error of the transfer.
+Nothing is cached and no register is written.
 
-The CPLD drops interrupts raised between the status read and the clear, so a
-transfer in between would widen that window. With the option on, a mutex
-covers the window and the attribute returns EBUSY instead of waiting for it.
-With the option off the object code is unchanged.
+The CPLD drops interrupts raised between the status read and the clear,
+so a transfer in between would widen that window. With the option on, a
+mutex covers the window and the attribute returns EBUSY instead of
+waiting for it. With the option off the object code is unchanged.
 
 ---
 diff --git a/drivers/gpio/Kconfig b/drivers/gpio/Kconfig

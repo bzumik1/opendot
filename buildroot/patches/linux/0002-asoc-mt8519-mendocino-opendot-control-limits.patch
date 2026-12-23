@@ -1,5 +1,11 @@
 Subject: [PATCH] ASoC: mt8519: mendocino: enforce OpenDot amplifier limits
 
+Read control names, initial values and upper bounds from the device
+tree when the card is set up. Apply the initial values, refuse a mixer
+write above its bound and compare selected amplifier registers with the
+expected values. Do not register the card when any step fails. Refuse
+speaker playback unless the device tree has opendot,playback-enabled.
+
 ---
 diff --git a/sound/soc/mediatek/mt8519/mendocino.c b/sound/soc/mediatek/mt8519/mendocino.c
 index d70e8ac..e3a9f7a 100644
