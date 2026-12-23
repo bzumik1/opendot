@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
     paths: &paths
+      - "tools/accel/**"
       - "tools/room-temp/**"
       - ".github/workflows/sensor-tools.yml"
   pull_request:
@@ -21,7 +22,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        crate: [room-temp]
+        crate: [accel, room-temp]
     defaults:
       run:
         working-directory: tools/${{ matrix.crate }}

@@ -7,7 +7,7 @@ dtc=${DTC:-dtc}
 work=$(mktemp -d "${TMPDIR:-/tmp}/sensor-patches.XXXXXX")
 trap 'rm -rf "${work:?}"' EXIT
 fails=0
-patches="room-temp/dts-mt8519-amazon-cannoli-add-board-thermistors.patch"
+patches="room-temp/dts-mt8519-amazon-cannoli-add-board-thermistors.patch accelerometer/dts-mt8519-amazon-cannoli-add-the-accelerometer.patch"
 
 mkdir -p "$work/$board"
 cp -R "$root/$board/echo64" "$root/$board"/mt8519-*.dts "$work/$board/"

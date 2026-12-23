@@ -95,6 +95,7 @@ Lab binaries that never leave the machine are not distributed, so they are not a
 | `peripherals` | `MIT OR Apache-2.0` | no | `ring`, only with `improv-store` |
 | `voice-input` | `MIT OR Apache-2.0` | no | no |
 | `tools/micprobe` | `MIT OR Apache-2.0` | no | no |
+| `tools/accel` | `MIT OR Apache-2.0` | no | no |
 | `tools/room-temp` | `MIT OR Apache-2.0` | no | no |
 | `tools/player-loop` | `MIT OR Apache-2.0` | no | no |
 | `datastore` | `MIT OR Apache-2.0` | no | no |
@@ -169,4 +170,4 @@ Three points to know:
 - `unicode-ident` adds Unicode-3.0, but only the compiler uses it.
 - The notices for the agent and the observer come from the packages that Cargo really compiled ([agent-notices.md](agent-notices.md)), not from this table.
 
-`tools/player-loop` has only `libc`, and `tools/micprobe` has no registry package. To make the table again, run `cargo metadata --locked --format-version 1` in the root, `bootctl-ubi`, `bootctl-ubi/pair`, `tools/micprobe` and `tools/player-loop`, and read `name`, `version` and `license`. [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) can refuse a new licence in CI.
+`tools/accel` and `tools/player-loop` have only `libc`, and `tools/room-temp` and `tools/micprobe` have no registry package. To make the table again, run `cargo metadata --locked --format-version 1` in the root, `bootctl-ubi`, `bootctl-ubi/pair`, `tools/accel`, `tools/room-temp`, `tools/micprobe` and `tools/player-loop`, and read `name`, `version` and `license`. [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) can refuse a new licence in CI.

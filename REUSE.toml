@@ -25,6 +25,7 @@ SPDX-License-Identifier = "GPL-2.0-or-later"
 [[annotations]]
 path = [
     "bootctl-ubi/lab/cannoli/*.patch",
+    "buildroot/board/cannoli/accelerometer/*.patch",
     "buildroot/board/cannoli/mt8519-amazon-cannoli-ram.dts",
     "buildroot/board/cannoli/mt8519-amazon-cannoli-ro.dts",
     "buildroot/board/cannoli/post-image.sh",

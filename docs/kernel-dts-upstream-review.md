@@ -61,7 +61,7 @@ Two branches use or proposed `0018`, and the accelerometer and room temperature 
 | with `ota-nand-write` | `ff1a61c521f58178ac3db5466fe00c9d6dd7d9b821c99d009f53697d6f4b94b5` | `186221c5efcd8dde6411362f845a74ca51334217bd0ed6e40d4bd66b10c768c0` |
 | with `ota-nand-write` and the DTS of `integrated-v1-candidate` | `bceaa6a0ca13c06b2c5106ebfc50dbda139c63f41a6ac7d9a2461c395ef135dc` | `839225848c06c6525a0b6f6b3c170fd2870a6469a363aba00057056d9aa16e5a` |
 
-- `accelerometer/0002` has the line `fixedregulator@6 { };` as context. It is now `regulator-led-power { };`. With that line changed it applies.
+- `accelerometer/0002` has the line `fixedregulator@6 { };` as context. It is now `regulator-led-power { };`. The patch is regenerated on this tree as `accelerometer/dts-mt8519-amazon-cannoli-add-the-accelerometer.patch` and goes after the one of the room temperature.
 - `room-temp/0002` applies as it is. It is now `room-temp/dts-mt8519-amazon-cannoli-add-board-thermistors.patch` and goes first.
 - `mt8519-amazon-cannoli-ram.dts` needs a first line `// SPDX-License-Identifier: GPL-2.0-only`. A comment does not change the hash.
 
@@ -346,34 +346,7 @@ Order for a submission: 0022 and 0023 as single fixes, 0024; bindings, clocks, p
 
 ## Rows for `docs/upstream.md`
 
-`docs/upstream.md` on this branch has the rows for `0001`–`0017`, `0023`, `0026` and the changed device tree. These are for the branches that are not merged yet. Links are relative to `docs/`. Copy a row in the change that brings the patch.
-
-### `ota-nand-write`
-
-The second row replaces the row "Adapted: the stage-1 sequence".
-
-```markdown
-| Linux `v6.12.120`, `drivers/mtd/ubi/` and `drivers/mtd/mtdchar.c` | [Patch 0018](../buildroot/patches/linux/0018-mtd-ubi-opendot-slot-write-guard.patch) adds `CONFIG_MTD_UBI_OPENDOT_GUARD`: UBI volume writes only as atomic changes of the first two LEBs of `cache` and, after a committed boot, to the boot and system volumes of the slot that is not running; wear levelling and scrubbing leave the volume table and the volumes that the loaders before U-Boot read, and those nothing in Linux refreshes, in place; no changes of the volume table, no further attach or detach from user space, no writable MTD character device. | GPL-2.0-only for the new file; the changed files keep their GPL-2.0-or-later | [Writes to NAND](buildroot.md#writes-to-nand), `tools/ubi-guard-qemu/` | no (OpenDot-specific) |
-| echo64 (same commit) | Adapted: the stage-1 sequence of `scripts/stage1-init.sh` (`ubiattach`, `ubiblock`, SquashFS under a tmpfs overlay, copying settings from `userdata`, `switch_root`) rewritten as `stage1/init` with a UBI attach that is read-only or under the write guard of patch `0018`, a read-only `userdata`, `system_<slot>` from `/chosen/opendot,slot` checked against a length and SHA-256 built into the initramfs, and a reset instead of the USB rescue shell; the safety checks of `scripts/build-boot-fit.sh` (`ubi0` geometry, read-only partitions, kernel options, an initramfs that needs only musl) in `post-image.sh` and `stage1/assemble.sh`; the MT7663 firmware set in the initramfs | GPL-2.0-only | `buildroot/board/cannoli/` | not needed |
-```
-
-### `speaker-output`
-
-```markdown
-| Linux `v6.12.120`, `sound/soc/codecs/max98396.c` | [Patch 0020](../buildroot/patches/linux/0020-asoc-max98396-add-speaker-fault-interface.patch) adds sysfs files for the latched fault, a manual silence through the reset line and I²C, and the supply and temperature the amplifier measures, on Cannoli only. It prints the raw and latched interrupt registers when the monitor trips. | GPL-2.0-only, Analog Devices Inc. | [Speaker faults](amp-probe.md#speaker-faults-and-manual-silence) | no (OpenDot-specific) |
-| Linux `v6.12.120`, `sound/soc/codecs/max98396.c` | **Upstream bug, fixed by [patch 0022](../buildroot/patches/linux/0022-asoc-max98396-fix-data-monitor-threshold.patch):** `max98396_probe()` writes the magnitude threshold of the data monitor with the mask of the stuck threshold, so the magnitude is never set and the stuck threshold becomes 0. It also accepts 22 bits where the datasheet has 11. | GPL-2.0-only, Analog Devices Inc. | [Data monitor](amp-probe.md#data-monitor) | no (needs Jakub) |
-| echo64 MT8519 machine driver on Linux 6.12.120 | [Patch 0021](../buildroot/patches/linux/0021-asoc-mt8519-speaker-off-at-stream-end.patch) sets `ignore_pmdown_time` on the ETDM back ends, so the amplifier goes off when its stream closes and not 5 s later. | GPL-2.0-only | [End of a stream](amp-probe.md#order-at-the-end-of-a-stream) | no (needs Jakub) |
-| [TECHO5](https://github.com/HuskerMinion/techo5) at `fe93be78dcc7d5f240b4f2553d5412c04f3e8233` (`echod/internal/hardware/speaker/paths_cannoli.go`, `paths_cronos.go`) and [TECHO5 Dot](https://github.com/HuskerMinion/techo5-dot) at `4d0e58010b7f758a1484fd92a4f33dae52406eca` (`docs/hardware-cannoli.md`) | Facts, no code or tuning copied: playback device and route of the Echo Dot 5, the amplifier gain in normal use, the measured effect of Safe Mode, a 15 V adapter | MIT | [Speaker evidence](audio.md#evidence) | not needed |
-| [echo64](https://github.com/b0bs0n/echo64) at `f42fe4edf980d4a2bbf0dd31d328e5c37efd9f66` (`dsp/alsa/cannoli.conf`, `dsp/cannoli_dsp.c`) | Facts, no code or tuning copied: playback device and format. The equaliser, limiters and thermal limits are not used because they appear to be fitted to Amazon's tuning | GPL-2.0-only | [Speaker evidence](audio.md#evidence) | not needed |
-| [MAX98396 datasheet](https://web.archive.org/web/20220317223147id_/https://datasheets.maximintegrated.com/en/ds/MAX98396.pdf) 19-101016 Rev 1 | Facts: limits, level formula, Safe Mode, monitors, ADC scale. The file is not in the repository | Analog Devices, all rights reserved | [Speaker evidence](audio.md#evidence) | not needed |
-```
-
-### `accelerometer`
-
-```markdown
-| echo64 `drivers/misc/cannoli-board-probe.c` on Linux 6.12.120 | [Patch 0025](../buildroot/patches/linux/0025-misc-cannoli-board-probe-detect-the-accelerometer.patch) reads `WHO_AM_I` at `0x19` on `i2c2` and enables the matching node, LIS2DH12 or LIS2DW12. Any failure counts as a missing optional part. The sensors use the unchanged mainline drivers. | GPL-2.0-only | [Accelerometer](accelerometer.md) | no (OpenDot-specific) |
-| [echo64](https://github.com/b0bs0n/echo64) at `c5a3c40e50f50790cf8690796d0ffc564b021ea9` | `mt8519-amazon-cannoli.dts` gains `i2c2` with its pins, two disabled accelerometer nodes at `0x19`, and aliases that keep the numbers of the other I²C buses | GPL-2.0-only | [Accelerometer](accelerometer.md) | no (needs Jakub) |
-```
+`docs/upstream.md` has the rows for `0001`–`0026` and the changed device tree. These are for the branch that is not merged yet. Links are relative to `docs/`. Copy a row in the change that brings the patch.
 
 ### `mt8519-hifi4-adsp`
 

@@ -507,7 +507,7 @@ def check_rust(root, report):
         (".", ["cargo", "fmt", "--all", "--check"]),
         (".", ["cargo", "clippy", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"]),
     ]
-    for folder in ("tools/micprobe", "tools/room-temp"):
+    for folder in ("tools/accel", "tools/micprobe", "tools/room-temp"):
         commands.append((folder, ["cargo", "fmt", "--all", "--check"]))
         commands.append((folder, ["cargo", "clippy", "--locked", "--all-targets", "--", "-D", "warnings"]))
     for folder, command in commands:
