@@ -13,7 +13,6 @@ Each step has one of these labels:
 |---|---|
 | **Works today** | Runs on your computer. You can do it now without an Echo |
 | **Lab only** | The code is here. It ran in simulators, QEMU or containers. It is not cleared for your Echo |
-| **Integration 2/2** | Finished on its own branch and not merged here. File names of these parts are shown as plain text, not as links |
 
 ## The way in one picture
 
@@ -36,11 +35,11 @@ USB is needed **once**. It writes OpenDot into both slots and replaces the boot 
 |---|---|
 | [1. Prepare the computer](#1-prepare-the-computer) | Works today |
 | [2. Check the package](#2-check-the-package) | Works today |
-| [3. The USB session](#3-the-usb-session) | Integration 2/2, never run on an Echo |
+| [3. The USB session](#3-the-usb-session) | Lab only, never run on an Echo |
 | [4. Wi-Fi](#4-wi-fi) | Wi-Fi from a file: ran on a development unit. Improv: lab only |
 | [5. Home Assistant](#5-home-assistant) | Lab only, plus one manual check with a real Echo |
-| [6. First quiet speaker test](#6-first-quiet-speaker-test) | Integration 2/2, never run on an Echo |
-| [7. Updates over Wi-Fi](#7-updates-over-wi-fi) | Integration 2/2, never run on an Echo |
+| [6. First quiet speaker test](#6-first-quiet-speaker-test) | Lab only, never run on an Echo |
+| [7. Updates over Wi-Fi](#7-updates-over-wi-fi) | Lab only, never run on an Echo |
 
 ## What you need
 
@@ -118,7 +117,7 @@ The session only writes files that are ready. Have all of these first:
 - [ ] **The update keys** and the update service next to Home Assistant, tried in the lab.
 - [ ] **A tested way to move large files** over the serial console, or the web flasher.
 
-`opendot-ctl recovery-guide --section before` prints the complete list. The tools for it arrive with Integration 2/2.
+`opendot-ctl recovery-guide --section before` prints the complete list.
 
 ### Check the SSH host key
 
@@ -132,7 +131,7 @@ Replace `ADDRESS` with the name or address that you use for the Echo. If the com
 
 ## 3. The USB session
 
-**Integration 2/2. Nobody has run this session on an Echo.** The plan is called "Option B": it replaces the boot loader and both slots in one supervised session, so that later updates need no wires.
+**Lab only. Nobody has run this session on an Echo.** The [plan](non-usb-update-plan.md) is called "Option B": it replaces the boot loader and both slots in one supervised session, so that later updates need no wires.
 
 Print the full checklist and keep it next to you:
 
@@ -179,9 +178,9 @@ The web flasher guides you through the session in eight stages: Check hardware a
 - It needs **Chrome, Chromium or Edge on a computer**. Firefox and Safari have no WebUSB. Phones and tablets do not work.
 - It refuses to continue if the Echo is not a `cannoli` board, or if the loader or flasher is not the expected one.
 - It continues only after a complete backup. Keep this backup private: it holds your Wi-Fi password and keys.
-- For other browsers its page names a local helper, `tools/opendot-flasher/install.sh`. This helper is not in any branch yet.
+- For other browsers there is a local helper: `tools/opendot-flasher/install.sh` builds it and shows the same page at `http://127.0.0.1`.
 
-It ran only against a simulated Echo. The source is in `web-flasher/` on the branch `t3-hp/web-flasher`.
+Both ran only against a simulated Echo. [Web flasher and local companion](web-flasher.md) explains how to start them.
 
 ### Way 2: the command line
 
@@ -191,7 +190,8 @@ Here you start the flasher in RAM and work in its serial console. It has one too
 
 | Command | Purpose |
 |---|---|
-| `opendot-flash attach`, `opendot-flash status` | Open the flash and show what is on it |
+| `opendot-flash attach UNIT_SHA256` | Open the flash, only if it is the unit with this fingerprint |
+| `opendot-flash status` | Show what is on it |
 | `opendot-flash write VOLUME FILE SHA256` | Write one volume and read it back |
 | `opendot-flash verify VOLUME BYTES SHA256` | Read and compare again |
 | `opendot-flash provision STAGE_DIR NEW_BACKUP_TAR` | Save, then add the settings of this Echo |
@@ -204,7 +204,7 @@ Read its answer literally:
 - `REFUSED`: nothing was written. Fix the cause and repeat.
 - `FAILED`: **stay in the flasher, keep the power on**, and repeat the write or go back.
 
-The kit is described in `docs/usb-flasher-kit.md` on the branch `t3-hp/usb-flasher-kit`. It ran only in QEMU. Send scripts as files: its console cuts long pasted lines.
+The kit is described in [USB flasher kit](usb-flasher-kit.md). It ran only in QEMU. Send scripts as files: its console cuts long pasted lines.
 
 **You are done when** steps 1 to 17 of the checklist have passed, including two updates over Wi-Fi. With the block writer, step 16 runs without the power cut. Step 18 then removes the wires. If one of the steps 11 to 17 fails, do not remove the wires and do not close the case.
 
@@ -269,9 +269,9 @@ An Echo without a key announces nothing and accepts no connection from the netwo
 
 ## 6. First quiet speaker test
 
-**Integration 2/2. The speaker has never played a sound with OpenDot.** Playback is disabled in images from this branch, so there is nothing to test yet.
+**Lab only. The speaker has never played a sound with OpenDot.** The installed device tree allows playback, but the agent does not use the speaker unless it is told to. The test still waits for a [decision of the owner](audio.md#decision-for-jakub).
 
-A wrong amplifier setting can destroy the speaker or make it dangerously loud. So the first sound is a test of its own, not a song. The full procedure is `docs/speaker-first-test.md` on the branch `t3-hp/speaker-output`. In short:
+A wrong amplifier setting can destroy the speaker or make it dangerously loud. So the first sound is a test of its own, not a song. The full procedure is the [first speaker test](speaker-first-test.md). In short:
 
 **Before you start**
 
@@ -306,7 +306,7 @@ If the script reports a speaker fault, the amplifier stays off until the next re
 
 ## 7. Updates over Wi-Fi
 
-**Integration 2/2. It ran only in QEMU.** After the USB session an update takes no wires:
+**Lab only. It ran only in QEMU.** After the USB session an update takes no wires:
 
 1. Home Assistant shows an **Update** entity when an approved build is available.
 2. Select **Install**. The Echo keeps working while the other slot is written.
@@ -319,14 +319,14 @@ Good to know:
 
 - In the lab, every tested power cut during an update left the old system startable. This was not tested on an Echo, so do not cut the power on purpose.
 - A build that failed its trial is blocked. After you know why, allow it again with the action `opendot_ota.allow_retry`.
-- The first update needs preparation in the USB session: a signed and approved package, a slot record and the update keys. It also needs a small update service next to Home Assistant. On this branch, [Updates from Home Assistant](ota-home-assistant.md) describes the design.
+- The first update needs preparation in the USB session: a signed and approved package, a slot record and the update keys. It also needs a small update service next to Home Assistant. [Updates from Home Assistant](ota-home-assistant.md) describes the design.
 - **Wi-Fi updates never change** the boot loader, Wi-Fi settings, SSH keys or the API key.
 
 ## The LED ring
 
-**Today the ring stays dark.** Nobody has approved a safe LED current yet, so no image switches the LEDs on. A dark ring is no sign of a fault.
+**The default image keeps the ring dark.** Only a [satellite build](satellite.md#ring) uses it, and only with the LP5036 controller. Its brightness is limited to 26 of 255. That limit was calculated, not measured, and OpenDot has not lit a ring on an Echo yet. A dark ring is no sign of a fault.
 
-These are the planned colours ([details](satellite.md#ring)):
+These are the colours:
 
 | Ring | Meaning | What to do |
 |---|---|---|
@@ -336,6 +336,7 @@ These are the planned colours ([details](satellite.md#ring)):
 | Dim cyan, steady | Speaking | Listen, or press Action to stop |
 | Amber for about 2 seconds | The request failed | Try again. If it repeats, see [troubleshooting](troubleshooting.md#voice-does-not-work) |
 | White | Volume changed | Nothing |
+| Violet | A local timer runs out or rings. Only with [timers](timers-alarms.md) switched on | Press Action to stop the sound |
 
 If two states apply, the first one in this order wins: muted, error, listening, thinking, speaking, ready. A red ring is not used, so it cannot be confused with the red light of the Mute button.
 

@@ -1,6 +1,6 @@
 # Buttons, mute, LED ring and output volume of the voice satellite, simulated
 
-With the feature `simulated-peripherals` the agent connects the crate `peripherals/` ([peripherals.md](peripherals.md)) to its Assist satellite ([voice-satellite.md](voice-satellite.md)). The feature `simulated-output`, which it includes, adds an output volume and mute that Home Assistant and the panel share. **The buttons, the switch, the LED ring and the output are simulated. No build opens a microphone, a sound output, an input device or an LED, and no result below says anything about the Echo's hardware.**
+With the feature `simulated-peripherals` the agent connects the crate `peripherals/` ([peripherals.md](peripherals.md)) to its Assist satellite ([voice-satellite.md](voice-satellite.md)). The feature `simulated-output`, which it includes, adds an output volume and mute that Home Assistant and the panel share. **The buttons, the switch, the LED ring and the output are simulated. A build with this feature opens no microphone, sound output, input device or LED, and no result below says anything about the Echo's hardware.**
 
 ```sh
 cargo build --locked -p opendot-agent --features simulated-peripherals
@@ -21,7 +21,7 @@ opendot-agent serve --encryption-key-file PATH --voice simulated-ul9 --periphera
 |---|---|
 | `DIRECTORY` | required with `--peripherals`, refused without it: where the [history of the ring's faults](#the-history-of-faults-over-a-restart) is kept. It has to be on a tmpfs, and every agent needs its own |
 
-- Nothing is on by default: without `--peripherals` there is no panel, without `--output` no media player, and the default build refuses both options. The Buildroot image builds the agent without features.
+- Nothing is on by default: without `--peripherals` there is no panel, without `--output` no media player, and the default build refuses both options. The default Buildroot image builds the agent without features; the [satellite build](satellite.md) uses the real button and ring instead of the simulated ones.
 - With `--peripherals` but without `--output` the buttons change a volume that only the panel knows.
 - `CEILING` (1–255) has no default, because no safe LED value is known. The numbers in the tests are arbitrary.
 - The option needs a simulated `--voice` source. There is no value for a real device, a path or a live input.

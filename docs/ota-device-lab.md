@@ -4,7 +4,7 @@
 
 ## Running it
 
-The kernel needs the write guard patch, which is a separate change. Build it once, with the archive that Buildroot downloads:
+The kernel needs the write guard, patch `0018` of this repository. Build it once, with the archive that Buildroot downloads:
 
 ```sh
 sh bootctl-ubi/lab/cannoli/build-kernel.sh linux-6.12.120.tar.xz [GUARD_PATCH]

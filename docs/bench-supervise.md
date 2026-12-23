@@ -12,8 +12,9 @@ It starts exactly this, in its working directory, and takes no arguments:
 
 ## Build
 
+You need the [cross toolchain](../CONTRIBUTING.md#cross-toolchain).
+
 ```
-source /workspace/opendot-toolchain/env.sh
 rustc --edition 2024 -C opt-level=2 -C panic=abort -C strip=symbols -C target-feature=+crt-static -C linker=rust-lld --target aarch64-unknown-linux-musl -o bench-supervise tools/bench-supervise.rs
 sha256sum bench-supervise
 ```
@@ -118,8 +119,9 @@ The `events-presses` source fixes its own schedule of 300 samples every 100 ms, 
 
 Any other argument, none, or more than one ends with status 125 before anything starts. There is no `--source direct`, no polarity option, no other input and no audio, and the build reads nothing from the environment (`BENCH_*` has no effect). The bounded supervision (TERM, KILL, reaping, the death signal, passing the status on) is the same code as in the default build, and `--cfg bench_test` cannot be combined with it.
 
+You need the [cross toolchain](../CONTRIBUTING.md#cross-toolchain).
+
 ```
-source /workspace/opendot-toolchain/env.sh
 rustc --edition 2024 -C opt-level=2 -C panic=abort -C strip=symbols -C target-feature=+crt-static -C linker=rust-lld --target aarch64-unknown-linux-musl --cfg bench_mute -o bench-supervise-mute tools/bench-supervise.rs
 sha256sum bench-supervise-mute
 ```

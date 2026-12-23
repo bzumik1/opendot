@@ -63,7 +63,7 @@ The details are in [mic.md](mic.md) and [peripherals.md](peripherals.md).
 | Wi-Fi and Bluetooth | MT7663 | Wi-Fi: **verified**. Improv over Bluetooth: simulated |
 | Light sensor | TSL2540 | Raw counts: **verified** once. Lux: not available, needs a calibration |
 | Buttons and mute switch | Amazon CPLD | Single presses: **verified**. Which position is muted: **gated**, not proven |
-| Accelerometer | ST LIS2DH12, according to one published probe | Source only. It arrives with Integration 2/2 |
+| Accelerometer | ST LIS2DH12, according to one published probe | Source only. Its [kernel patch](accelerometer.md) is not in the image until a bench check |
 
 ## Why some parts are gated
 

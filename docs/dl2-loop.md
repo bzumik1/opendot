@@ -16,11 +16,10 @@
 
 ## Build
 
-The binary is a dynamic aarch64 musl executable linked against the Buildroot `libasound.so.2`. With the toolchain environment sourced and `HOST` and `SYSROOT` set to the Buildroot host tree and its target sysroot:
+The binary is a dynamic aarch64 musl executable linked against the Buildroot `libasound.so.2`. With the [cross toolchain](../CONTRIBUTING.md#cross-toolchain) and `HOST` and `SYSROOT` set to the Buildroot host tree and its target sysroot:
 
 ```sh
-. /workspace/opendot-toolchain/env.sh
-HOST=/workspace/opendot-buildroot/out/build/host
+HOST=/path/to/buildroot/out/build/host
 SYSROOT=$HOST/aarch64-buildroot-linux-musl/sysroot
 nice -n 19 rustc --edition 2024 --target aarch64-unknown-linux-musl \
   --cfg 'feature="announce"' -C target-feature=-crt-static \

@@ -8,7 +8,7 @@ Start with the symptom. Each section has the quick checks first and the repair l
 2. **Do not restart it again and again.** Three failed starts change the slot.
 3. **Press no button while service wires are connected.**
 
-No supported installation exists ([recovery limits](recovery-limits.md)). Parts marked **2/2** arrive with Integration 2/2.
+No supported installation exists ([recovery limits](recovery-limits.md)). Parts marked **Lab only** have never run on an Echo.
 
 ## Find your problem
 
@@ -190,9 +190,9 @@ A ring that is lit without a reason is more interesting than a dark one: save a 
 
 ## The speaker
 
-**No sound is normal.** Playback is disabled in images from this branch.
+**No sound is normal.** The agent does not use the speaker unless it is told to, and nobody has heard it with OpenDot yet.
 
-With the speaker driver of **2/2**:
+If the speaker is switched on (**Lab only**):
 
 | Symptom | Do this |
 |---|---|
@@ -205,7 +205,7 @@ Never raise a limit to "fix" the volume. They are explained in [Audio and speake
 
 ## An update fails
 
-**2/2.** In nearly every case the old system keeps running and nothing is lost.
+**Lab only.** In nearly every case the old system keeps running and nothing is lost.
 
 ```mermaid
 flowchart TD
@@ -245,7 +245,7 @@ A job that stays open because the Echo never came back can be closed with `opend
 
 ## The USB session
 
-**2/2.** Keep the power on, and read the last word of `opendot-flash`. **Never cut the power while it writes.**
+**Lab only.** Keep the power on, and read the last word of `opendot-flash`. **Never cut the power while it writes.**
 
 | Answer | Meaning | Do this |
 |---|---|---|

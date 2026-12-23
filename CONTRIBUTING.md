@@ -61,6 +61,14 @@ Some parts have more tests:
 
 The workflows in [.github/workflows/](.github/workflows) run on pull requests that touch their files. Say in the pull request what you ran, what failed and what you could not run.
 
+### Cross toolchain
+
+Some guides build a program for the Echo by hand. They need:
+
+- Rust 1.100.0 with the target `aarch64-unknown-linux-musl` (`rustup target add aarch64-unknown-linux-musl`),
+- `aarch64-linux-gnu-gcc` in `PATH` and `CROSS_COMPILE=aarch64-linux-gnu-` for lab kernels,
+- for programs that link ALSA, the finished Buildroot output of `tools/build-image.sh`: its `build/host` directory has the compiler `bin/aarch64-linux-gcc` and the sysroot.
+
 ## Licence of contributions
 
 A contribution is under the licence of the part it changes: `MIT OR Apache-2.0` unless the `Cargo.toml`, an SPDX line or [REUSE.toml](REUSE.toml) says otherwise ([licensing](docs/licensing.md)). There is nothing to sign. Only send work that you wrote or may pass on. A new file that is not under `MIT OR Apache-2.0` needs a line in `REUSE.toml` in the same pull request.

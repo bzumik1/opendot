@@ -31,7 +31,7 @@ const fn gate(label: &'static str, text: &'static str, stop: &'static str) -> St
     }
 }
 
-pub const NOTICE: &str = "This is a checklist, not a permission. No supported installation exists, and nobody has run this session on an Echo yet. It covers only a unit that already starts OpenDot's U-Boot from flash, has slot A committed, and has a tested way to start the USB flasher in RAM. There is no path from Amazon's original software. The full plan is docs/non-usb-update-plan.md on the branch t3-hp/usb-flasher-kit; it wins if this list differs.";
+pub const NOTICE: &str = "This is a checklist, not a permission. No supported installation exists, and nobody has run this session on an Echo yet. It covers only a unit that already starts OpenDot's U-Boot from flash, has slot A committed, and has a tested way to start the USB flasher in RAM. There is no path from Amazon's original software. The full plan is docs/non-usb-update-plan.md; it wins if this list differs.";
 
 pub const SECTIONS: [Section; 6] = [
     Section {
@@ -211,7 +211,7 @@ pub const SECTIONS: [Section; 6] = [
             ),
             gate(
                 "16",
-                "Cut Wi-Fi during a transfer. In another run cut the power while the installer writes system_ of the inactive slot. With the volume-update installer that is only while upd_marker of this volume is 1. If the installer writes single blocks (branch t3-hp/ota-ubi-ebch-hardening), leave the power cut out: upd_marker stays 0 there and no safe signal is defined yet. After each cut the active slot must start and a new attempt must work.",
+                "Cut Wi-Fi during a transfer. In another run cut the power while the installer writes system_ of the inactive slot. The installer of this repository writes single blocks, so leave the power cut out: upd_marker stays 0 and no safe signal is defined yet. Only an older volume-update installer shows a safe moment, while upd_marker of this volume is 1. After each cut the active slot must start and a new attempt must work.",
                 "the active slot does not start",
             ),
             step(

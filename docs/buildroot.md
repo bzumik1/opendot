@@ -262,7 +262,7 @@ Before forking it also opens `/sys`, which stays usable after `switch_root`, and
 | Boot observer | Optional static `opendot-boot-observe` under `/usr/bin`, with [notices](agent-notices.md). It can report the signed boot state over loopback and [verify a stored slot](bootctl.md#verify-a-stored-slot-against-a-signed-release) locally against a signed list. It cannot order or confirm a trial. |
 | Logs | BusyBox `syslogd` (`S01syslogd`) and `klogd` from Buildroot's default BusyBox configuration, into `/var/log/messages` on the tmpfs `/tmp`, rotated by size; checked in the `Image` artifact of `f127b31`. The agent logs through `logger`, and `post-build.sh` fails when `logger`, `syslogd` or its start script are missing |
 
-There is no NTP, Bluetooth stack, audio daemon or update tool yet.
+There is no NTP, Bluetooth stack or audio daemon. The update programs are in the image only with `OPENDOT_OTA=1` ([ota-device.md](ota-device.md)).
 
 ## Sizes
 
@@ -281,7 +281,7 @@ A clean build (`out/build` removed, downloads kept) took 9 minutes. Two rebuilds
 
 echo64 reports these on its own units: the kernel, patches and DTB boot `cannoli` from `boot_a`/`boot_b`, the stage-1 initramfs mounts `system_<slot>`, Wi-Fi, Bluetooth, audio, LEDs, thermal and the USB console work, and A/B updates through `ubiblock` and sub-page writes keep the NAND healthy. It does not say which `cannoli` board revisions it was tried on; `cannoli-board-probe` chooses between the LED, amplifier and microphone parts at boot.
 
-The proposed hardware profile includes a MAX98396 amplifier, a TLV320ADC5140 microphone ADC and an LP5036 LED driver. echo64's DTS describes all three (`max98396@38` on `i2c3`, `tlv320adc5140@4c` on `i2c4`, `lp5036@31` on `i2c0`), `cannoli-board-probe` chooses each of them when it finds it, the `mendocino` machine driver selects `SND_SOC_MAX98396` and `SND_SOC_TLV320ADCX140` (with echo64's patches `0017` and `0018` for the ADC5140), and the config enables `LEDS_LP50XX`. echo64 lists them as supported alternatives, but the TLV320ADC5140 and LP5036 are untested on `cannoli` as far as this project knows.
+The proposed hardware profile includes a MAX98396 amplifier, a TLV320ADC5140 microphone ADC and an LP5036 LED driver. echo64's DTS describes all three (`max98396@38` on `i2c3`, `tlv320adc5140@4c` on `i2c4`, `lp5036@31` on `i2c0`), `cannoli-board-probe` chooses each of them when it finds it, the `mendocino` machine driver selects `SND_SOC_MAX98396` and `SND_SOC_TLV320ADCX140` (with echo64's patches `0017` and `0018` for the ADC5140), and the config enables `LEDS_LP50XX`. echo64 lists them as supported alternatives. On the bench unit the TLV320ADC5140 delivered captures ([mic.md](mic.md)) and the LP5036 answered its probe; no light of the LP5036 has been seen on an Echo with OpenDot.
 
 Open questions for the proposed stock-loader trial on the no-USB unit:
 - No OpenDot boot on this unit has been established. The exact combination of board components still needs confirmation.

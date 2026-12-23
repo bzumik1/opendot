@@ -85,7 +85,7 @@ Details of UBI that matter here:
 
 ## The write guard
 
-The guard (`0018-mtd-ubi-opendot-slot-write-guard.patch`, a separate change, not in this branch) names the volumes that Linux may write, from `/chosen`: the inactive `boot_` and `system_` volumes and the record LEBs of `cache` on a committed boot, only `cache` otherwise.
+The guard (`0018-mtd-ubi-opendot-slot-write-guard.patch`) names the volumes that Linux may write, from `/chosen`: the inactive `boot_` and `system_` volumes and the record LEBs of `cache` on a committed boot, only `cache` otherwise.
 
 - It hooks `ubi_eba_unmap_leb()`, `ubi_eba_write_leb()`, `ubi_eba_atomic_leb_change()`, `ubi_start_update()` and `ubi_start_leb_change()`. The LEB writer therefore passes exactly where the volume update did, and is refused in the same places: the lab runs it on the guard kernel, and the installer still asks the guard before it writes.
 - It allows internal volumes, because a volume update must write the table. With the LEB writer as the only writer, the guard could refuse `ubi_eba_atomic_leb_change()` on the layout volume outright, which would turn "the installer does not write the table" into "nothing in the running system can". That is a change to the guard and belongs to its own review.

@@ -162,7 +162,7 @@ Broken input never becomes a result. A sample that is not a finite number, or mi
 | Condition | Must be | On an Echo today |
 |---|---|---|
 | Option | given explicitly | off |
-| `opendot,playback-enabled` in `/sound` | there, without data | missing in every image |
+| `opendot,playback-enabled` in `/sound` | there, without data | in the device tree of the installed system, not in the one for RAM starts |
 | `--playback-disabled` | not given; a RAM or flasher system passes it | – |
 | Board | one `tlv320adc5140` and one `lp5036` bound to their drivers, nothing else of their kind | known |
 | Mute switch | read, and not muted | **cannot be read with certainty yet** ([mute-evidence.md](mute-evidence.md)) |
@@ -242,7 +242,7 @@ The room in [`simulation.rs`](../ultrasound-presence/src/simulation.rs) has a di
 
 This is a plan. **Nothing in it is approved.** Each session needs its own review, Jakub's approval in the thread that runs it and the Echo lock, on the bench unit only.
 
-**Sessions 2 to 4 are blocked.** The bench unit has no USB since 19 December 2026, so there is no RAM boot and no repair path, and no working rollback has been shown ([recovery-limits.md](recovery-limits.md#current-bench-access)). No image carries `opendot,playback-enabled`, so a tone needs a new image in a slot. That installation is not part of this plan. It needs its own reviewed procedure with a way back that works over Wi-Fi alone. Session 1 only reads, with the system that is already installed, and writes nothing to NAND; it runs only if that system has the capture device and `micprobe` can run from RAM.
+**Sessions 2 to 4 are blocked.** The bench unit has no USB since 19 December 2026, so there is no RAM boot and no repair path, and no working rollback has been shown ([recovery-limits.md](recovery-limits.md#current-bench-access)). The system installed on it is older than `opendot,playback-enabled`, so a tone needs a new image in a slot. That installation is not part of this plan. It needs its own reviewed procedure with a way back that works over Wi-Fi alone. Session 1 only reads, with the system that is already installed, and writes nothing to NAND; it runs only if that system has the capture device and `micprobe` can run from RAM.
 
 The way back from a tone is always the same: end the player, write to `speaker_silence`, cut the power. It restores silence, not a broken image.
 
@@ -307,7 +307,7 @@ Only then does it make sense to talk about switching the option on anywhere else
 ## Limits of the integration
 
 - `S60opendot-agent` does not pass `--ultrasound-presence`, and no image turns on `simulated-ultrasound`.
-- This feature is no reason to add `opendot,playback-enabled`. A RAM or flasher system passes `--playback-disabled` and its device tree deletes the property.
+- This feature is no reason to accept speaker playback; that is a [decision](audio.md#decision-for-jakub) of its own. A RAM or flasher system passes `--playback-disabled` and its device tree deletes the property.
 - The tone never goes behind the ceiling. The ceiling stays the last step and no ultrasound may join after it.
 
 **What is missing for a real tone**, in this order, each with its own review:

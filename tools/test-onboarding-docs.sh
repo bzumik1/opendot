@@ -14,8 +14,6 @@ from urllib.parse import unquote
 
 GUIDES = ("getting-started", "architecture", "troubleshooting", "hardware-variants", "opendot-ctl")
 SOURCES = "tools/opendot-ctl/src"
-SNIPPET = "docs/opendot-ctl.md"
-OTHER_BRANCH = {"docs/non-usb-update-plan.md"}
 LINK = re.compile(r"\[[^\]]*\]\(<?([^)\s>]+)>?\)")
 SPAN = re.compile(r"`[^`]*`")
 KINDS = {"flowchart", "sequenceDiagram", "stateDiagram-v2"}
@@ -181,8 +179,6 @@ def check_sources(root):
                 yield path, number, "private address"
             for name, section in re.findall(r"(docs/[\w-]+\.md)(?:, section: ([^\"\\]+))?", line):
                 if not (root / name).is_file():
-                    if name in OTHER_BRANCH:
-                        continue
                     yield path, number, f"names a missing guide: {name}"
                 elif section and section not in headings((root / name).read_text()).values():
                     yield path, number, f"names a missing section: {section}"
@@ -236,16 +232,13 @@ def main():
         diagrams += sum(block[0] == "mermaid" for block in split(text)[1])
         for number, problem in (*check_guide(root, path), *check_commands(text, helps)):
             problems.append(f"docs/{name}.md:{number}: {problem}")
-    snippets = [b for b in split((root / SNIPPET).read_text())[1] if b[0] == "markdown"]
-    if len(snippets) != 1:
-        problems.append(f"{SNIPPET}: not exactly one README snippet")
-    for _, _, lines in snippets:
-        linked = {target for _, line in lines for target in LINK.findall(line)}
-        for name in GUIDES:
-            if f"docs/{name}.md" not in linked:
-                problems.append(f"{SNIPPET}: the README snippet does not link {name}")
-        for number, problem in check_links(root, root / "README.md", lines):
-            problems.append(f"{SNIPPET}:{number}: README snippet: {problem}")
+    readme = split((root / "README.md").read_text())[0]
+    linked = {target for _, line in readme for target in LINK.findall(line)}
+    for name in GUIDES:
+        if f"docs/{name}.md" not in linked:
+            problems.append(f"README.md: no link to {name}")
+    for number, problem in check_links(root, root / "README.md", readme):
+        problems.append(f"README.md:{number}: {problem}")
     for path, number, problem in check_sources(root):
         problems.append(f"{path.relative_to(root)}:{number}: {problem}")
     print("\n".join(problems) or f"guides: {len(GUIDES)}, diagrams: {diagrams}, no problem")

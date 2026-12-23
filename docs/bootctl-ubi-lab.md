@@ -19,8 +19,9 @@ Current builds extract the nine transfer sources at `e6771a3` and check the shar
 
 ## Build
 
+You need the [cross toolchain](../CONTRIBUTING.md#cross-toolchain).
+
 ```sh
-. /workspace/opendot-toolchain/env.sh
 sh bootctl-ubi/lab/extract-transfer.sh .
 cd bootctl-ubi/pair
 nice -n 19 cargo --config VENDOR_TOML test --locked --target aarch64-unknown-linux-musl --test guest --no-run
@@ -53,8 +54,9 @@ The optional [weekly read test](weekly-boot-reads.md) checks both FIT volumes wi
 
 See [50 full-size installs and 25 rollbacks](ota-rounds.md) for the shared inputs, separate Home Assistant and ARM64 runs, and checks after each round.
 
+You need the [cross toolchain](../CONTRIBUTING.md#cross-toolchain).
+
 ```sh
-. /workspace/opendot-toolchain/env.sh
 LAB_KERNEL_TREE=/path/to/clean/linux-6.12.120 sh bootctl-ubi/lab/build-kernel-net.sh
 sh bootctl-ubi/lab/build-pair-guest.sh
 sh bootctl-ubi/lab/run-net.sh [groups]

@@ -2,7 +2,7 @@
 
 How OpenDot starts, updates itself, protects the speaker and talks to Home Assistant. The page is for people who want to understand or change OpenDot. To set one up, read [Getting started](getting-started.md).
 
-**This is the design, not a list of proven features.** No supported installation exists ([recovery limits](recovery-limits.md)). Each section says what ran on a real Echo and what ran only in a lab. "Integration 2/2" means work that is finished on its own branch and not merged here yet.
+**This is the design, not a list of proven features.** No supported installation exists ([recovery limits](recovery-limits.md)). Each section says what ran on a real Echo and what ran only in a lab.
 
 | Section | Question it answers |
 |---|---|
@@ -106,7 +106,7 @@ Stage 1 also copies the settings of this one Echo (Wi-Fi, SSH keys, API key) fro
 
 Raw flash access is refused as well. So an update cannot damage the running system, but it also cannot replace U-Boot or change the Wi-Fi settings. Both need USB.
 
-**State.** Both slots, the record, the fallback and stage 1 ran on a development unit with an older build. The write guard, signed FITs in U-Boot and the property `opendot,fit-sha256` have run only in QEMU and U-Boot's sandbox. The write guard arrives with Integration 2/2; images built from this branch have no updater and keep the flash read-only.
+**State.** Both slots, the record, the fallback and stage 1 ran on a development unit with an older build. The write guard, signed FITs in U-Boot and the property `opendot,fit-sha256` have run only in QEMU and U-Boot's sandbox. The write guard is in every kernel. The updater is in an image only with `OPENDOT_OTA=1`; without it nothing in the image writes a slot.
 
 ## Choosing a slot
 
@@ -151,7 +151,7 @@ The fallback and Volume Up start the other slot only if the record marks it boot
 
 ## Updates over Wi-Fi
 
-All of this section arrives with Integration 2/2. It ran in QEMU with synthetic flash, never on an Echo.
+All of this section needs an image with `OPENDOT_OTA=1`. It ran in QEMU with synthetic flash, never on an Echo.
 
 ```mermaid
 sequenceDiagram
@@ -183,7 +183,7 @@ sequenceDiagram
 
 UBI, the flash layer, keeps a **volume table**. The usual command for a volume update changes this table. A power cut at a bad moment then puts the whole flash at risk, including the good slot. The block writer therefore writes single erase blocks with `UBI_IOCEBER` and `UBI_IOCEBCH` and never changes the table.
 
-It is on the branch `t3-hp/ota-ubi-ebch-hardening`. The candidate `t3-hp/integrated-v1-candidate` still has the usual volume update.
+It is the only writer in an image: the build stops if the installer uses another one, and the write guard in the kernel refuses the usual volume update. Details are in [Writing a slot without the volume table](ota-ebch-hardening.md).
 
 ```mermaid
 stateDiagram-v2
@@ -268,7 +268,7 @@ flowchart TD
 
 The calculated worst case is about 3 mW at the speaker with the default ceiling, and 184 mW with the highest one. That switching off really cuts the output has not been checked on hardware.
 
-**State.** On this branch playback is disabled ([audio.md](audio.md)). The chain above arrives with Integration 2/2. **It has never made a sound on an Echo.** The first test is a supervised procedure of its own ([Getting started](getting-started.md#6-first-quiet-speaker-test)).
+**State.** The installed device tree allows playback ([audio.md](audio.md)), but the agent plays into a software sink unless it is told to use the speaker. **It has never made a sound on an Echo.** The first test is a supervised procedure of its own ([Getting started](getting-started.md#6-first-quiet-speaker-test)).
 
 ## Microphones and mute
 
@@ -294,7 +294,7 @@ flowchart TD
 - **`echo-micd` is a separate program** behind a Unix socket. This keeps its GPL code out of the agent, and a crash in the signal processing cannot take the agent down. The frames have a 24-byte header with the magic `ODMI`. If an answer takes longer than 15 ms, the agent goes on without it and starts a new process.
 - **A mute press resets it.** `MUTE_RESET` clears the audio history, so nothing from before the press can come out later.
 
-**State.** Both parts ran with simulated audio only. `echo-micd` arrives with Integration 2/2 and is left out of images by default.
+**State.** Both parts ran with simulated audio only. `echo-micd` is left out of images by default.
 
 ## Home Assistant
 
@@ -330,7 +330,7 @@ Without a key the Echo is invisible on purpose: it never speaks plaintext on you
 
 ```mermaid
 flowchart LR
-  subgraph NOW["On this branch"]
+  subgraph NOW["Agent, core"]
     UP["Uptime"]
     CPU["CPU temperature"]
     L0["Light channel 0 raw"]
@@ -339,7 +339,7 @@ flowchart LR
     RP["Ring problem"]
     VC["Voice control and Voice notice"]
   end
-  subgraph NEXT["Integration 2/2"]
+  subgraph NEXT["Agent and integration, optional"]
     RT["Room temperature"]
     MV["Movement and Tap"]
     MP["Media player"]
@@ -370,10 +370,10 @@ flowchart LR
 | Assist satellite | assist_satellite | No, needs a satellite build ([satellite.md](satellite.md)) | The microphone stays closed until the mute evidence is accepted |
 | Ring problem | binary_sensor | No, simulated peripherals only | |
 | Voice control, Voice notice | text sensor | No, simulated peripherals only | Shows, for example, `muted` or `mute_unknown` |
-| Room temperature, Movement, Tap and their diagnostics | sensor, binary_sensor, event | Integration 2/2, needs `--sensors` | Room temperature needs a calibration of each unit |
-| Media player | media_player | Integration 2/2 | Uses the limited speaker output above |
-| Local timers | none, part of Assist | Integration 2/2 | Keep running without Home Assistant |
-| Update | update | Integration 2/2 | From the OpenDot update integration, not from the agent |
+| Room temperature, Movement, Tap and their diagnostics | sensor, binary_sensor, event | No, needs `--sensors` and kernel patches that are not in the image | Room temperature needs a calibration of each unit |
+| Media player | media_player | No, needs a satellite build or the feature `announce` | Uses the limited speaker output above |
+| Local timers | none, part of Assist | No, needs `--timers` | Keep running without Home Assistant |
+| Update | update | No, needs `OPENDOT_OTA=1` and the update service | From the OpenDot update integration, not from the agent |
 
 ## Where to go next
 
