@@ -179,11 +179,16 @@ def other_guard(scenario):
     return "cache" if scenario.guard != "cache" else "none"
 
 
+def swapped_userdata(text):
+    return text.removesuffix(lab.USERDATA_SUFFIX) if text.endswith(lab.USERDATA_SUFFIX) else text + lab.USERDATA_SUFFIX
+
+
 def guard_mutations(scenario):
     guard = check_log.GUARD_ANY
     return [
         mutation("no write guard line", drop_line(guard)),
         mutation("another guard text", replace_in_line(guard, scenario.guard, other_guard(scenario))),
+        mutation("the guard text of the other userdata build", replace_in_line(guard, scenario.guard, swapped_userdata(scenario.guard))),
         mutation("an empty guard text", replace_in_line(guard, scenario.guard, "")),
         mutation("the write guard line twice", lambda lines: insert_after(guard, lines[first_index(lines, guard)].split("] ", 1)[-1])(lines)),
         mutation("the write guard line only after the UBI attach", move_after(guard, ATTACH)),
@@ -200,6 +205,7 @@ def kernel_guard_mutations(scenario):
     return [
         mutation("no kernel guard line", drop_line(KERNEL_GUARD)),
         mutation("another policy in the kernel guard line", replace_in_line(KERNEL_GUARD, lab.kernel_policy(scenario), other)),
+        mutation("the kernel policy of the other userdata build", replace_in_line(KERNEL_GUARD, lab.kernel_policy(scenario), swapped_userdata(lab.kernel_policy(scenario)))),
         mutation("the kernel guard line twice", insert_after(KERNEL_GUARD, "ubi: opendot guard: writable volumes: " + lab.kernel_policy(scenario))),
     ]
 
@@ -358,7 +364,7 @@ def cli_cases(args, seed_name, work):
         result = subprocess.run(
             [sys.executable, "-I", os.path.join(HERE, "check_log.py"), "--scenarios", args.scenarios, "--runs", runs,
              "--inputs", args.inputs, "--nonces", args.nonces, "--flash", args.flash, "--dtb", args.dtb,
-             "--not-before", str(args.not_before), *extra],
+             "--not-before", str(args.not_before), *(["--guard-userdata"] if args.guard_userdata else []), *extra],
             capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=300)
         return result.returncode, result.stdout, result.stderr
 
@@ -367,7 +373,7 @@ def cli_cases(args, seed_name, work):
     code, out, err = check(args.runs, "--only", "no-such-scenario")
     yield "--only with an unknown name fails", code == lab.EXIT_FAIL and "no scenario named" in err
     code, out, err = check(args.runs)
-    count = len(lab.load_scenarios(args.scenarios))
+    count = len(lab.load_scenarios(args.scenarios, args.guard_userdata))
     yield "the full matrix passes only with every scenario", code == lab.EXIT_PASS and out.splitlines()[-1] == f"{count} of {count} scenarios passed" and "PARTIAL" not in out
     copied = os.path.join(work, "cli-runs")
     os.makedirs(copied)
@@ -518,6 +524,7 @@ def main():
     parser.add_argument("--flash", required=True)
     parser.add_argument("--dtb", required=True)
     parser.add_argument("--not-before", type=float, required=True)
+    parser.add_argument("--guard-userdata", action="store_true")
     args = parser.parse_args()
     try:
         return run(args)
@@ -527,7 +534,7 @@ def main():
 
 
 def run(args):
-    scenarios = lab.load_scenarios(args.scenarios)
+    scenarios = lab.load_scenarios(args.scenarios, args.guard_userdata)
     infos = check_log.load_inputs(args.inputs)
     provenance = check_log.load_provenance(args.inputs)
     expected = check_log.Expected(infos, provenance, check_log.load_nonces(args.nonces), args.not_before, args.flash, args.dtb)

@@ -400,7 +400,7 @@ def run(args):
     print(f"PASS harness: {len(provenance['harness'])} files match the hashes recorded when the inputs were verified")
     if args.harness_only:
         return lab.EXIT_PASS
-    scenarios = lab.load_scenarios(args.scenarios)
+    scenarios = lab.load_scenarios(args.scenarios, args.guard_userdata)
     expected = Expected(load_inputs(args.inputs), provenance, load_nonces(args.nonces), args.not_before, args.flash, args.dtb)
     return judge(scenarios, args.only, args.runs, expected)
 
@@ -414,6 +414,7 @@ def main():
     parser.add_argument("--flash", required=True)
     parser.add_argument("--dtb", required=True)
     parser.add_argument("--not-before", type=float, required=True)
+    parser.add_argument("--guard-userdata", action="store_true")
     parser.add_argument("--only")
     parser.add_argument("--harness-only", action="store_true")
     args = parser.parse_args()

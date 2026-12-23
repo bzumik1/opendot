@@ -28,7 +28,9 @@ sh run-matrix.sh --snapshot-default DIR --snapshot-observer DIR \
     --tools-image IMAGE --out NEW_RESULT_DIR
 ```
 
-Options of `build-kernel.sh`: `--tree`, `--build-image`, `--out` and `--max-mb` as before, and exactly one of `--guard-patch FILE` (build the guarded kernel with that patch) or `--no-guard` (build without it). Giving both or neither is refused before Docker is used.
+For an image built with `OPENDOT_WRITABLE_DATA=1`, whose kernel also lets UBIFS write `userdata` after a committed boot, build the guarded kernel with `--guard-patch FILE --guard-userdata`, take both snapshots from builds with `OPENDOT_WRITABLE_DATA=1`, and run the matrix with `--guard-userdata 1`. The scenarios and the table stay the same; the harness then expects ` userdata` at the end of the two committed guard texts (`cache boot_b system_b userdata`, `cache boot_a system_a userdata`), from the kernel and from stage 1, and nowhere else. A kernel or a flag of the other build fails the run, because the texts are compared whole.
+
+Options of `build-kernel.sh`: `--tree`, `--build-image`, `--out` and `--max-mb` as before, and exactly one of `--guard-patch FILE` (build the guarded kernel with that patch) or `--no-guard` (build without it). Giving both or neither is refused before Docker is used. `--guard-userdata` also sets `CONFIG_MTD_UBI_OPENDOT_GUARD_USERDATA=y` and is refused with `--no-guard`.
 
 Options of `run-matrix.sh`:
 
@@ -43,6 +45,7 @@ Options of `run-matrix.sh`:
 | `--timeout SEC` | 120 | Limit per VM. |
 | `--max-mb N` | 900 | Output cap, checked at checkpoints, see Requirements. |
 | `--only NAME` | all scenarios | Run and check one scenario. |
+| `--guard-userdata 0\|1` | 0 | Whether the guarded kernel was built with `--guard-userdata`. |
 
 Every option takes exactly one value. An option without a value (also as the last argument) and an unknown option are usage errors (status 2). A value that is present but not acceptable is refused with status 1: an empty value, a `--timeout` or `--max-mb` that is not a positive whole number, a path that is not absolute after resolution or contains a character outside the allowed set. An explicitly empty `--only ''` is refused the same way; it never means "all scenarios", and a full run happens only when `--only` is absent. A name that matches no scenario also ends with status 1.
 
@@ -146,6 +149,12 @@ dtc -I dts -O dtb -o lab.dtb lab.dts
 - The harness hash recheck detects changes of the harness files between the input verification and the end of the run. It cannot detect a harness that was already changed before the run started, or a modified tools image, Docker or host.
 - The UBI parser covers the structures `ubinize` writes here (two volume table copies, dynamic volumes, header CRCs); it is not a general UBI implementation.
 - Timing is emulated and not representative; only the VM timeout is enforced.
+
+## A hang of QEMU 8.2.2
+
+A scenario can end in a timeout although neither stage 1 nor the kernel did anything wrong. QEMU 8.2.2 (Debian package `1:8.2.2+ds-0ubuntu1.20`, TCG) sometimes loses a wakeup of its main loop: the main thread sleeps in `poll`, the thread of the virtual CPU sleeps on a futex, neither uses any processor time, and the guest stands still, for example between stage 1's `resetting` and the reset. Any event for the main loop ends it. In the runs that looked for the cause, a connection to the QMP socket was enough: the clock of the guest jumped forward, its overdue timers fired and QEMU exited with status 0, as in a good run.
+
+Of 300 boots of `t7-flashC-bitflip-system_a` that were watched for this, 6 hung and went on after such a connection, and 294 reset by themselves. The harness does not work around it. It reports the timeout as a failure, and a run with a timeout is repeated as a whole; keep the failed output directory. A timeout that comes back in the same scenario is not this hang until a run with a QMP socket shows it.
 
 ## Cleanup
 

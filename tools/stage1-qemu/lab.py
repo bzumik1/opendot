@@ -11,9 +11,10 @@ KERNEL_VARIANTS = ("guarded", "unguarded")
 NO_GUARD_LINE = "-"
 GUARD_TEXTS = ("none", "cache", "cache boot_a system_a", "cache boot_b system_b")
 COMMITTED_REASONS = ("normal", "trial-failed", "trial-load-failed")
+USERDATA_SUFFIX = " userdata"
 GUARD_MARK = b"opendot_guard"
 PIN_REFUSAL = "differ from the pinned scenario table"
-Scenario = collections.namedtuple("Scenario", FIELDS)
+Scenario = collections.namedtuple("Scenario", FIELDS + ("committed_suffix",), defaults=("",))
 
 BASE_CMDLINE = "console=ttyAMA0 loglevel=8 ignore_loglevel panic=5 rdinit=/init"
 RUN_KEY = "opendot.lab_run"
@@ -47,7 +48,13 @@ def harness_hashes(root):
             if name.endswith(HARNESS_SUFFIXES) and os.path.isfile(os.path.join(root, name))}
 
 
-def load_scenarios(path):
+def with_userdata(scenario):
+    slot_guard = scenario.guard not in (NO_GUARD_LINE, "none", "cache")
+    guard = scenario.guard + USERDATA_SUFFIX if slot_guard else scenario.guard
+    return scenario._replace(guard=guard, committed_suffix=USERDATA_SUFFIX)
+
+
+def load_scenarios(path, userdata=False):
     with open(path, "rb") as handle:
         raw = handle.read()
     rows = list(csv.reader(raw.decode().splitlines(keepends=True), delimiter="\t"))
@@ -74,7 +81,7 @@ def load_scenarios(path):
     if digest != MATRIX_SHA256:
         raise ValueError(f"{path}: the table bytes {PIN_REFUSAL} ({len(scenarios)} rows, sha256 {digest}, pinned {MATRIX_SHA256}); "
                          "the pin covers the table bytes only, not the code that interprets them")
-    return scenarios
+    return [with_userdata(scenario) for scenario in scenarios] if userdata else scenarios
 
 
 def find_scenario(path, name):
@@ -89,7 +96,7 @@ def kernel_policy(scenario):
         return "none"
     if scenario.trial == "0" and scenario.reason in COMMITTED_REASONS:
         other = "b" if scenario.slot == "a" else "a"
-        return f"cache boot_{other} system_{other}"
+        return f"cache boot_{other} system_{other}{scenario.committed_suffix}"
     return "cache"
 
 

@@ -382,6 +382,11 @@ def shell_cases(root, first_scenario):
     code, out, err = matrix(kernel_unguarded="no-such-file")
     yield "run-matrix.sh", "a missing unguarded kernel file refused", code == 1 and "not a file" in err and not docker_calls()
     yield "run-matrix.sh", "EXPECTED_SCENARIOS in lib.sh is the number of table rows", f"EXPECTED_SCENARIOS={SCENARIO_COUNT}\n" in real_text
+    for value in ("", "2", "yes"):
+        code, out, err = matrix("--guard-userdata", value)
+        yield "run-matrix.sh", f"--guard-userdata {value!r} refused", code == 1 and "--guard-userdata must be 0 or 1" in err and not docker_calls()
+    code, out, err = matrix("--guard-userdata", "1")
+    yield "run-matrix.sh", "--guard-userdata 1 gets as far as the image check", code == 1 and "is not present locally" in err and docker_calls() == DOCKER_CALLS_BEFORE_IMAGE_CHECK
     code, out, err = matrix("--unknown", "x")
     yield "run-matrix.sh", "an unknown option shows the usage", code == 2 and "usage:" in err and "exit status" in err and not docker_calls()
     code, out, err = matrix("--only", "")
@@ -412,6 +417,8 @@ def shell_cases(root, first_scenario):
     yield "build-kernel.sh", "neither --guard-patch nor --no-guard refused", code == 1 and "--guard-patch FILE or --no-guard" in err and not docker_calls()
     code, out, err = shell(build + ["--tree", base, "--no-guard", "--guard-patch", os.path.join(base, "Image")])
     yield "build-kernel.sh", "both --guard-patch and --no-guard refused", code == 1 and "exclude each other" in err and not docker_calls()
+    code, out, err = shell(build + ["--tree", base, "--no-guard", "--guard-userdata"])
+    yield "build-kernel.sh", "--guard-userdata with --no-guard refused", code == 1 and "--guard-userdata needs --guard-patch" in err and not docker_calls()
     code, out, err = shell(build + ["--tree", base, "--guard-patch"])
     yield "build-kernel.sh", "--guard-patch without a value shows the usage", code == 2 and "usage:" in err and not docker_calls()
     code, out, err = shell(build + ["--tree", base, "--guard-patch", os.path.join(base, "no-such.patch")])
@@ -476,6 +483,12 @@ def kernel_cases(root):
     ):
         scenario = lab.Scenario(*("x", "flashA", "default", slot, trial, reason, "_a", "rw", "guarded", "-", "boot"))
         yield "guard policy", f"slot {slot} trial {trial} reason {reason} gives '{policy}'", lab.kernel_policy(scenario) == policy
+        wide = policy + " userdata" if "system_" in policy else policy
+        yield "guard policy", f"slot {slot} trial {trial} reason {reason} gives '{wide}' with writable userdata", lab.kernel_policy(lab.with_userdata(scenario)) == wide
+    table = os.path.join(HERE, "scenarios.tsv")
+    for plain, wide in zip(lab.load_scenarios(table), lab.load_scenarios(table, True), strict=True):
+        guard = plain.guard + " userdata" if "system_" in plain.guard else plain.guard
+        yield "guard policy", f"{plain.name} expects '{guard}' with writable userdata", wide == plain._replace(guard=guard, committed_suffix=" userdata")
 
 
 def snapshot_cases(root):

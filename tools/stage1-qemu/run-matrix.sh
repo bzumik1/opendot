@@ -31,12 +31,13 @@ usage() {
 	cat >&2 <<USAGE
 usage: run-matrix.sh --snapshot-default DIR --snapshot-observer DIR --kernel-image GUARDED_FILE
                      --kernel-image-unguarded FILE --tools-image IMAGE --out NEW_DIR [--timeout SEC] [--max-mb N] [--only SCENARIO]
+                     [--guard-userdata 0|1]
 exit status: 0 full pass, 1 failure, 2 usage, 3 partial (--only passed)
 USAGE
 	exit 2
 }
 
-default='' observer='' kernel='' kernel_unguarded='' tools='' out='' timeout=120 max_mb=900 only=''
+default='' observer='' kernel='' kernel_unguarded='' tools='' out='' timeout=120 max_mb=900 only='' guard_userdata=0
 only_given=''
 while [ $# -gt 0 ]; do
 	[ $# -ge 2 ] || usage
@@ -50,6 +51,7 @@ while [ $# -gt 0 ]; do
 	--timeout) timeout=$2 ;;
 	--max-mb) max_mb=$2 ;;
 	--only) only=$2; only_given=1 ;;
+	--guard-userdata) guard_userdata=$2 ;;
 	*) usage ;;
 	esac
 	shift 2
@@ -63,6 +65,10 @@ require_option --out "$out"
 [ -z "$only_given" ] || require_option --only "$only"
 require_positive_int --timeout "$timeout"
 require_positive_int --max-mb "$max_mb"
+case $guard_userdata in
+0 | 1) ;;
+*) die "--guard-userdata must be 0 or 1, got '$guard_userdata'" ;;
+esac
 
 default=$(abs_dir "$default")
 observer=$(abs_dir "$observer")
@@ -113,6 +119,7 @@ started_utc=$(utc_now)
 	echo "tools image $tools $tools_image_id"
 	echo "docker $docker_version"
 	echo "started $started_utc"
+	echo "guard-userdata $guard_userdata"
 } > "$out/host.txt"
 
 echo "== inputs"
@@ -196,6 +203,7 @@ fi
 check_cap "$out" "$max_mb"
 
 check_args="--scenarios /harness/scenarios.tsv --runs /out/runs --inputs /out/inputs --nonces /out/nonces.tsv --flash /out/flash --dtb /out/dtb --not-before $started"
+[ "$guard_userdata" = 0 ] || check_args="$check_args --guard-userdata"
 
 harness_python() {
 	script=$1

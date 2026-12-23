@@ -6,15 +6,16 @@ lower_priority "$@"
 
 usage() {
 	cat >&2 <<USAGE
-usage: build-kernel.sh --tree LINUX_SOURCE --build-image IMAGE --out NEW_DIR (--guard-patch FILE | --no-guard) [--max-mb N]
+usage: build-kernel.sh --tree LINUX_SOURCE --build-image IMAGE --out NEW_DIR (--guard-patch FILE [--guard-userdata] | --no-guard) [--max-mb N]
 USAGE
 	exit 2
 }
 
-tree= image= out= max_mb=900 guard_patch= no_guard=
+tree= image= out= max_mb=900 guard_patch= no_guard= userdata=0
 while [ $# -gt 0 ]; do
 	case $1 in
 	--no-guard) no_guard=1; shift; continue ;;
+	--guard-userdata) userdata=1; shift; continue ;;
 	esac
 	[ $# -ge 2 ] || usage
 	case $1 in
@@ -35,6 +36,9 @@ if [ -n "$no_guard" ] && [ -n "$guard_patch" ]; then
 fi
 if [ -z "$no_guard" ] && [ -z "$guard_patch" ]; then
 	die "missing option --guard-patch FILE or --no-guard"
+fi
+if [ -n "$no_guard" ] && [ "$userdata" = 1 ]; then
+	die "--guard-userdata needs --guard-patch FILE"
 fi
 
 tree=$(abs_dir "$tree")
@@ -62,7 +66,7 @@ else
 fi
 
 echo "building Linux $version ($variant) for arm64, log in $out/build.log"
-docker run $SANDBOX --cpus=4 --memory=4g --tmpfs /tmp:rw,exec,size=1500m --env=VARIANT=$variant \
+docker run $SANDBOX --cpus=4 --memory=4g --tmpfs /tmp:rw,exec,size=1500m --env=VARIANT=$variant --env=USERDATA=$userdata \
 	$mounts -v "$HERE/kernel.fragment:/kernel.fragment:ro" -v "$out:/out" \
 	--entrypoint nice "$image" -n 19 sh -euc '
 	if [ "$VARIANT" = guarded ]; then
@@ -79,6 +83,7 @@ docker run $SANDBOX --cpus=4 --memory=4g --tmpfs /tmp:rw,exec,size=1500m --env=V
 	make -s -C /linux O="$obj" allnoconfig
 	cat /kernel.fragment >> "$obj/.config"
 	[ "$VARIANT" != guarded ] || echo CONFIG_MTD_UBI_OPENDOT_GUARD=y >> "$obj/.config"
+	[ "$USERDATA" = 0 ] || echo CONFIG_MTD_UBI_OPENDOT_GUARD_USERDATA=y >> "$obj/.config"
 	make -s -C /linux O="$obj" olddefconfig
 	missing=0
 	while IFS= read -r line; do
@@ -86,6 +91,7 @@ docker run $SANDBOX --cpus=4 --memory=4g --tmpfs /tmp:rw,exec,size=1500m --env=V
 	done < /kernel.fragment
 	if [ "$VARIANT" = guarded ]; then
 		grep -qxF CONFIG_MTD_UBI_OPENDOT_GUARD=y "$obj/.config" || { echo "MISSING CONFIG_MTD_UBI_OPENDOT_GUARD=y"; missing=1; }
+		[ "$(grep -cxF CONFIG_MTD_UBI_OPENDOT_GUARD_USERDATA=y "$obj/.config")" = "$USERDATA" ] || { echo "WRONG CONFIG_MTD_UBI_OPENDOT_GUARD_USERDATA"; missing=1; }
 	else
 		! grep -q OPENDOT_GUARD "$obj/.config" || { echo "UNEXPECTED OPENDOT_GUARD in the config"; missing=1; }
 	fi
@@ -97,6 +103,7 @@ docker run $SANDBOX --cpus=4 --memory=4g --tmpfs /tmp:rw,exec,size=1500m --env=V
 	{
 		aarch64-linux-gnu-gcc --version | head -n 1
 		echo "variant $VARIANT"
+		echo "guard userdata $USERDATA"
 		echo "guard patch sha256 $patch_sha256"
 	} > /out/toolchain.txt
 	cd /out
