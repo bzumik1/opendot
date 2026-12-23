@@ -32,7 +32,7 @@ FORBIDDEN = re.compile(r"Kernel panic|BUG:|WARNING:|Oops|Call trace|Unable to ha
                        r"general protection|segfault|rcu:|Internal error|not syncing")
 ALLOWED = [re.compile(p) for p in (r"^UBI(-\d+)?( error| warning)?:", r"^ubi:", r"^UBIFS",
                                    r"^START$", r"^ubi\d+( error| warning)?:", r"^reboot: Power down$")]
-EXPECTED_CASES = 78
+EXPECTED_CASES = 80
 STACK = [re.compile(p) for p in (r"^CPU: \d+ UID: ", r"^Hardware name: ", r"^Workqueue: ", r"^Call trace:",
                                  r"^\s+[A-Za-z_][\w.]*\+0x[0-9a-f]+/0x[0-9a-f]+$")]
 DUMP = [re.compile(p) for p in (r"^\t", r"^\(pid \d+\) (start|finish) dumping")]
@@ -292,8 +292,11 @@ def sweep_step(kernel, props, ro=False, mode=None, loglevel=5):
         csv = ",".join(n for n in O.NAMES if n in prot)
         exp, ign = O.sweep_expect("guarded", prot, ro=ro, text=text)
     args = {"prot": csv}
+    if m != "control":
+        args["noup"] = 1
     if m != "control" and "cache" not in prot:
         args["chg"] = "cache"
+        args["chglebs"] = len(O.CACHE_ALLOWED)
     if ro:
         args["ro"] = 1
     return Step(kernel, "sweep", p, args, loglevel, (exp, ign)), text
@@ -306,10 +309,8 @@ def verify_step(prot_names, props):
         exp["%s.open" % n] = "OK"
         if n in prot_names:
             exp["%s.digest0" % n] = O.seed_digest(i)
-        elif n == "cache":
-            exp["%s.digest0" % n] = O.cache_change_digest()
         else:
-            exp["%s.digest0" % n] = O.stamp_digest(i)
+            exp["%s.digest0" % n] = O.changed_digest(i)
         exp["%s.final" % n] = exp["%s.digest0" % n]
     exp["ro_mode.final"] = "0"
     exp["ro_mode.attach"] = "0"
@@ -432,12 +433,43 @@ def special_chains():
         if kernel == "guarded":
             exp["sysfs"] = "cache boot_b system_b"
             exp["sysfs.mode"] = "0444"
-        exp["layout.update"] = "OK"
+        exp["layout.update"] = "EPERM" if kernel == "guarded" else "OK"
         for l in (0, 1):
             exp["layout.speb%d" % l] = "res=OK " + (
                 "moved=no flash=none" if kernel == "guarded" else "moved=yes flash=some")
-        out.append(Chain("D.layout.%s" % kernel, [Step(kernel, "layout", committed, {}, 5, (exp, ()))],
+        args = {"lpeb0": O.layout_peb(0), "lpeb1": O.layout_peb(1)}
+        out.append(Chain("D.layout.%s" % kernel, [Step(kernel, "layout", committed, args, 5, (exp, ()))],
                          kind="D"))
+
+    for name, nth in (("set", 2), ("clear", 4)):
+        e1 = base_vol_exp(None)
+        e1["sysfs"] = "ENOENT"
+        e1["table.arm"] = "OK"
+        e1["table.update"] = "~EIO|EROFS"
+        e1["ro_mode.final"] = "1"
+        s1 = Step("unguarded", "table", committed, {"table": "cut%d" % nth}, 5, (e1, ()),
+                  allow=STACK, require=(r"^ubi0 (error|warning): .*(-5|failed)",))
+        e2 = {"sysfs": "cache boot_b system_b", "sysfs.mode": "0444", "reg.ro": "OK",
+              "mtd.ubi0": "7", "attach": "EROFS", "table.written": "0"}
+        s2 = Step("guarded", "table", committed, {"table": "ro"}, 5, (e2, ()), allow=STACK,
+                  require=(r"^ubi0 warning: .*volume table copy #2 is corrupted",))
+        e3 = base_vol_exp(None)
+        e3["sysfs"] = "cache boot_b system_b"
+        e3["sysfs.mode"] = "0444"
+        bi = O.vi_of("boot_b")
+        e3["boot_b.digest0"] = "EBADF" if nth == 2 else O.updated_digest(bi)
+        e3["table.repair"] = "yes"
+        e3["table.marker"] = "1" if nth == 2 else "0"
+        e3["table.update"] = "EPERM"
+        e3["table.update0"] = "EPERM"
+        e3["table.rewritten"] = "no"
+        e3["table.marker.after"] = "1 0" if nth == 2 else "0 0"
+        e3["table.change"] = "OK ok"
+        e3["table.record"] = "OK ok"
+        e3["ro_mode.final"] = "0"
+        s3 = Step("guarded", "table", committed, {"table": "fix"}, 5, (e3, ()),
+                  require=(r"^ubi0 warning: .*volume table copy #2 is corrupted",))
+        out.append(Chain("D.table.%s" % name, [s1, s2, s3], kind="Dtable"))
 
     for kernel in ("guarded", "unguarded"):
         exp = base_vol_exp(None)
@@ -549,6 +581,7 @@ def late_chains():
                                          (exp, ()))], kind="H"))
 
     st0, _ = sweep_step("unguarded", pa, ro=True, mode="guarded")
+    st0.args["skipup"] = 1
     st, _ = sweep_step("guarded", pa, ro=True)
     st0.expect = None
     st.expect = ro_equivalence(st.expect)

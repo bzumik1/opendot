@@ -10,24 +10,36 @@ volume cache is writable. The boot and system volumes of the other slot
 are writable as well when opendot,trial is zero and opendot,boot-reason
 is normal, trial-failed or trial-load-failed. A missing or malformed
 slot leaves nothing writable, a missing or malformed trial or reason only
-cache. Internal volumes stay writable, because every volume update
-rewrites the volume table. The policy is readable in
-/sys/class/ubi/opendot_guard, which exists only with the option, so that
-stage 1 can refuse to attach a writable partition without a guard.
+cache. The policy is readable in /sys/class/ubi/opendot_guard, which
+exists only with the option, so that stage 1 can refuse to attach a
+writable partition without a guard.
 
 In cache only the atomic change of the first two logical eraseblocks is
 allowed, which hold the two copies of the A/B record. An update, erase,
 map, unmap or plain write could lose both copies at once.
 
-Data changes on a protected volume (the four eba write paths, volume
-update, atomic LEB change, erase, map and unmap) fail with EPERM before
-the update marker or any flash write. In read-only mode the eba paths
-still fail with EROFS first; the volume update and the atomic change
-check the policy first, so that a refused update does not set the update
-marker in memory. Volume creation, removal, resizing and renaming, a
-second attach, detach and the formatting of an empty device fail with
-EPERM, and auto-resize is skipped. Opening an MTD character device for
-writing fails with EACCES for every partition.
+A volume update is refused for every volume, with EPERM, before the
+update marker is set. Setting and clearing the marker rewrites both
+copies of the volume table one after the other. A power cut between the
+two leaves two valid copies that differ, and the attach must then
+rewrite one of them, which a read-only attach cannot do: U-Boot attaches
+read-only and would find no volume at all. The slot volumes are written
+with atomic eraseblock changes instead, which never touch the table.
+The internal volumes are not writable through the eba paths either, so
+no ioctl, no kernel user of a volume and no later change in UBI writes
+the layout volume while the system runs. The repair of the volume table
+during the attach writes the flash below the eba layer and stays
+allowed: without it a table that an earlier kernel left half written
+could never be repaired.
+
+Data changes on a protected volume (the four eba write paths, atomic
+LEB change, erase, map and unmap) fail with EPERM before any flash
+write. In read-only mode the eba paths still fail with EROFS first; the
+volume update and the atomic change check the policy first. Volume
+creation, removal, resizing and renaming, a second attach, detach and
+the formatting of an empty device fail with EPERM, and auto-resize is
+skipped. Opening an MTD character device for writing fails with EACCES
+for every partition.
 
 Scrubbing and wear levelling relocate only the eraseblocks of boot_*,
 system_*, cache and userdata, not the volume table. How the loaders
@@ -58,10 +70,10 @@ index 335c702..f7582ad 100644
  		goto out1;
  	}
 diff --git a/drivers/mtd/ubi/Kconfig b/drivers/mtd/ubi/Kconfig
-index e28a3af..4895653 100644
+index e28a3af..30baa8c 100644
 --- a/drivers/mtd/ubi/Kconfig
 +++ b/drivers/mtd/ubi/Kconfig
-@@ -126,4 +126,24 @@ config MTD_UBI_NVMEM
+@@ -126,4 +126,30 @@ config MTD_UBI_NVMEM
  
  	   If in doubt, say "N".
  
@@ -78,6 +90,12 @@ index e28a3af..4895653 100644
 +	  Wear levelling and scrubbing move only the eraseblocks of the
 +	  volumes boot_*, system_*, cache and userdata, never the volume table
 +	  or the volumes that the loaders before U-Boot read.
++
++	  Volume updates are refused for every volume, because the update
++	  marker rewrites both copies of the volume table and a power cut
++	  between them leaves a table that only a writable attach repairs.
++	  The slot volumes are written with atomic eraseblock changes. The
++	  repair of the volume table during the attach is not restricted.
 +
 +	  Volume creation, removal, resizing and renaming, further attaches
 +	  and detaches, the formatting of an empty device and writes through
@@ -247,7 +265,7 @@ index c7ba7a1..54b2e61 100644
  	 * We do not want anybody to write to this logical eraseblock while we
 diff --git a/drivers/mtd/ubi/opendot_guard.c b/drivers/mtd/ubi/opendot_guard.c
 new file mode 100644
-index 0000000..7daf0b4
+index 0000000..c035958
 --- /dev/null
 +++ b/drivers/mtd/ubi/opendot_guard.c
 @@ -0,0 +1,137 @@
@@ -356,7 +374,7 @@ index 0000000..7daf0b4
 +	const struct guard_policy *p = policy;
 +
 +	if (vol->vol_id >= UBI_INTERNAL_VOL_START)
-+		return true;
++		return false;
 +	return p->boot && (!strcmp(vol->name, p->boot) ||
 +			   !strcmp(vol->name, p->system));
 +}
@@ -423,14 +441,14 @@ index 515e478..12321ff 100644
  void ubi_do_get_device_info(struct ubi_device *ubi, struct ubi_device_info *di);
  void ubi_do_get_volume_info(struct ubi_device *ubi, struct ubi_volume *vol,
 diff --git a/drivers/mtd/ubi/upd.c b/drivers/mtd/ubi/upd.c
-index 962f693..72223e9 100644
+index 962f693..eaf0541 100644
 --- a/drivers/mtd/ubi/upd.c
 +++ b/drivers/mtd/ubi/upd.c
 @@ -116,6 +116,9 @@ int ubi_start_update(struct ubi_device *ubi, struct ubi_volume *vol,
  {
  	int i, err;
  
-+	if (!ubi_opendot_guard_allows(vol))
++	if (ubi_opendot_guard_enabled())
 +		return -EPERM;
 +
  	dbg_gen("start update of volume %d, %llu bytes", vol->vol_id, bytes);

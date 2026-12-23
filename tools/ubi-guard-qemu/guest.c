@@ -23,7 +23,7 @@
 #define NVMAX 32
 
 struct vol {
-	int id, lebs, usable, prot, chg;
+	int id, lebs, usable, prot, chg, disc;
 	char name[48], node[32];
 };
 
@@ -37,6 +37,10 @@ static unsigned char buf2[LEBMAX + 8192];
 static char logb[1 << 21];
 static char protcsv[512];
 static char chgcsv[64];
+static char disccsv[64];
+static int noup;
+static int skipup;
+static int chglebs = 2;
 
 static void emit(const char *line)
 {
@@ -278,6 +282,7 @@ static void discover(void)
 		v->usable = sysint("/sys/class/ubi/ubi0_%d/usable_eb_size", id);
 		v->prot = inlist(protcsv, v->name);
 		v->chg = !v->prot && inlist(chgcsv, v->name);
+		v->disc = inlist(disccsv, v->name);
 		snprintf(v->node, sizeof(v->node), "/dev/ubi0_%d", id);
 		NV++;
 	}
@@ -445,10 +450,10 @@ static int mtd_by_name(const char *name)
 	return -1;
 }
 
-enum { OP_VOLUP, OP_VOLUP0, OP_EBMAP, OP_EBCH, OP_EBCH1, OP_EBCH2, OP_EBCHZ, OP_EBUNMAP,
-       OP_EBER, OP_DIRECT, NOPS };
-static const char * const opn[NOPS] = { "volup", "volup0", "ebmap", "ebch", "ebch1", "ebch2",
-					"ebchz", "ebunmap", "eber", "directwrite" };
+enum { OP_VOLUP, OP_VOLUP0, OP_EBUNMAP, OP_EBER, OP_EBMAP, OP_EBCH, OP_EBCH1, OP_EBCH2,
+       OP_EBCHZ, OP_DIRECT, NOPS };
+static const char * const opn[NOPS] = { "volup", "volup0", "ebunmap", "eber", "ebmap", "ebch",
+					"ebch1", "ebch2", "ebchz", "directwrite" };
 
 static int op_leb(int op)
 {
@@ -564,9 +569,15 @@ static void sweep_ops(struct vol *v)
 
 	for (op = 0; op < NOPS; op++) {
 		int prop = 0, r, fl = 0, upd, cor;
-		int refused = v->prot || (v->chg && op != OP_EBCH && op != OP_EBCH1);
+		int change = op == OP_EBCH || op == OP_EBCH1 || op == OP_EBCH2;
+		int discard = v->disc && (op == OP_EBUNMAP || op == OP_EBER);
+		int refused = !discard &&
+			      (v->prot || (noup && (op == OP_VOLUP || op == OP_VOLUP0)) ||
+			       (v->chg && !(change && op_leb(op) < chglebs)));
 		uint32_t c0 = 0, c1 = 0;
 
+		if (skipup && (op == OP_VOLUP || op == OP_VOLUP0))
+			continue;
 		snprintf(id, sizeof(id), "%s.%s", v->name, opn[op]);
 		if (refused) {
 			peekcrc(v, 8192, &c0);
@@ -600,7 +611,7 @@ static void stamp(struct vol *v)
 	long long n = 8192;
 
 	snprintf(id, sizeof(id), "%s.stamp", v->name);
-	if (v->chg) {
+	if (v->chg || noup) {
 		if (fd >= 0)
 			close(fd);
 		rec(id, "%s", en(leb_change(v, 0, 8192, v->id)));
@@ -944,9 +955,11 @@ static void scn_layout(void)
 		return;
 	syn("logreset");
 	rec("layout.update", "%s", en(op_run(v, OP_VOLUP, &prop)));
-	for (l = 0; l < 2; l++)
+	for (l = 0; l < 2; l++) {
+		snprintf(id, sizeof(id), "og.lpeb%d", l);
 		if (find_vid(layout, l, &peb[l]) != 1)
-			peb[l] = -1;
+			peb[l] = getint(id, -1);
+	}
 	usleep(500000);
 	for (l = 0; l < 2; l++) {
 		snprintf(id, sizeof(id), "layout.speb%d", l);
@@ -964,6 +977,54 @@ static void scn_layout(void)
 		rec(id, "res=%s moved=%s flash=%s", en(r), f == 1 ? "yes" : "no",
 		    logcount() ? "some" : "none");
 	}
+}
+
+static void scn_table(void)
+{
+	const int layout = 0x7fffefff;
+	struct vol *boot, *system, *cache;
+	int nth, peb = -1, prop = 0, i, ro;
+	char what[32], c[96];
+
+	getarg("og.table", what, sizeof(what));
+	ro = !strcmp(what, "ro");
+	if (ro)
+		rec("reg.ro", "%s", en(syn("reg ubi0 2027 1")));
+	syn("logreset");
+	pre();
+	if (ro) {
+		rec("table.written", "%d", logcount());
+		return;
+	}
+	boot = byname("boot_b");
+	system = byname("system_b");
+	cache = byname("cache");
+	if (!boot || !system || !cache)
+		return;
+	if (sscanf(what, "cut%d", &nth) == 1) {
+		snprintf(c, sizeof(c), "arm cut vid %d none 1 %d", nth, layout);
+		rec("table.arm", "%s", en(syn(c)));
+		rec("table.update", "%s", en(op_run(boot, OP_VOLUP, &prop)));
+		for (i = 0; i < 100 && sysint("/sys/class/ubi/ubi0/ro_mode") != 1; i++)
+			usleep(50000);
+		rec("ro_mode.final", "%d", sysint("/sys/class/ubi/ubi0/ro_mode"));
+		return;
+	}
+	rec("table.repair", "%s", find_vid(layout, 1, &peb) == 1 ? "yes" : "no");
+	rec("table.marker", "%d", sysint("/sys/class/ubi/ubi0_%d/upd_marker", boot->id));
+	usleep(500000);
+	syn("logreset");
+	rec("table.update", "%s", en(op_run(boot, OP_VOLUP, &prop)));
+	rec("table.update0", "%s", en(op_run(system, OP_VOLUP0, &prop)));
+	rec("table.rewritten", "%s", find_vid(layout, 0, &peb) == 1 ||
+	    find_vid(layout, 1, &peb) == 1 ? "yes" : "no");
+	rec("table.marker.after", "%d %d", sysint("/sys/class/ubi/ubi0_%d/upd_marker", boot->id),
+	    sysint("/sys/class/ubi/ubi0_%d/upd_marker", system->id));
+	i = op_run(system, OP_EBCH1, &prop);
+	rec("table.change", "%s %s", en(i), i ? "skip" : readback(system, OP_EBCH1));
+	i = op_run(cache, OP_EBCH1, &prop);
+	rec("table.record", "%s %s", en(i), i ? "skip" : readback(cache, OP_EBCH1));
+	rec("ro_mode.final", "%d", sysint("/sys/class/ubi/ubi0/ro_mode"));
 }
 
 static void scn_scrub(void)
@@ -1354,6 +1415,10 @@ int main(void)
 	crc_init();
 	getarg("og.prot", protcsv, sizeof(protcsv));
 	getarg("og.chg", chgcsv, sizeof(chgcsv));
+	getarg("og.disc", disccsv, sizeof(disccsv));
+	noup = getint("og.noup", 0);
+	skipup = getint("og.skipup", 0);
+	chglebs = getint("og.chglebs", 2);
 	if (!strcmp(protcsv, "-"))
 		protcsv[0] = 0;
 	getarg("og.scn", scn, sizeof(scn));
@@ -1368,6 +1433,8 @@ int main(void)
 		scn_scrub();
 	else if (!strcmp(scn, "layout"))
 		scn_layout();
+	else if (!strcmp(scn, "table"))
+		scn_table();
 	else if (!strcmp(scn, "wl"))
 		scn_wl();
 	else if (!strcmp(scn, "cut"))

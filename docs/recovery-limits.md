@@ -89,7 +89,7 @@ The guard also changes what a fault can do:
 - When both copies in `cache` are lost, U-Boot starts slot A with the reason `no-record`. The guard then allows `cache`, so `bootctl` can write a new record, but not the other slot. Only a start without a valid `opendot,slot` leaves the guard at `none`, and stage 1 does not attach a writable NAND then.
 - `cache` cannot be truncated or erased from Linux. A `cache` left by another system, or one with an update marker, has to be cleared by the flasher with `ubiupdatevol -t /dev/ubi0_11` before the first start of the installed system. If that truncation is interrupted, its update marker stays and the installed system can neither read nor repair `cache`. The first installation is therefore complete only when the flasher has read 0 from `/sys/class/ubi/ubi0_11/upd_marker` and `corrupted` afterwards, before USB is removed.
 - An installed system has not yet attached the real NAND read-write. The [checks for that](buildroot.md#writes-to-nand) need a unit with working USB recovery, which no unit has at present.
-- An update rewrites the volume table. What BL2 does after a power cut at that moment is unknown and could cost the unit. Only step 7 of those checks answers it; until then, whether a unit without USB takes updates is Jakub's decision.
+- A guarded kernel no longer rewrites the volume table at run time: it refuses the volume update, so an update has to write the slot volumes with atomic eraseblock changes, and only the repair at attach writes the table. An installer that still uses the volume update fails with `EPERM` on such a kernel before anything is written.
 - A RAM boot uses `mt8519-amazon-cannoli-ram.dtb`, which keeps every partition read-only.
 
 ## What a RAM rehearsal could establish
