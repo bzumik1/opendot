@@ -50,12 +50,21 @@ VOLUME = (
     MediaPlayerEntityFeature.VOLUME_SET | MediaPlayerEntityFeature.VOLUME_MUTE | MediaPlayerEntityFeature.VOLUME_STEP
 )
 PLAYBACK = (
-    MediaPlayerEntityFeature.PLAY_MEDIA | MediaPlayerEntityFeature.STOP | MediaPlayerEntityFeature.MEDIA_ANNOUNCE
+    MediaPlayerEntityFeature.PAUSE
+    | MediaPlayerEntityFeature.PLAY_MEDIA
+    | MediaPlayerEntityFeature.STOP
+    | MediaPlayerEntityFeature.CLEAR_PLAYLIST
+    | MediaPlayerEntityFeature.PLAY
+    | MediaPlayerEntityFeature.BROWSE_MEDIA
+    | MediaPlayerEntityFeature.REPEAT_SET
+    | MediaPlayerEntityFeature.MEDIA_ANNOUNCE
+    | MediaPlayerEntityFeature.MEDIA_ENQUEUE
 )
 FIRST_BLOCK = (
     r"announce: first block ([\d.]+) ms after the command \(cue ([\d.]+) ms, source response ([\d.]+) ms, "
     r"decode ([\d.]+) ms\), (\d+) Hz (\d) ch"
 )
+MEDIA_ENDED = r"media: ended \((.*?)\)(?: after ([\d.]+) s)?$"
 ENDED = r"announce: ended \((.*)\) after ([\d.]+) s of stream audio"
 SHORT = audio.tone(RATE, 0.5)
 SECOND = audio.tone(RATE, 1.0)
@@ -274,10 +283,10 @@ class Bench:
         (client or self.client).command(media_url=self.source.url(name), announcement=announcement)
         return mark, seen, sent
 
-    async def ended(self, mark, outcome, label, seconds=10):
-        match = await self.agent.line(ENDED, mark, seconds)
+    async def ended(self, mark, outcome, label, seconds=10, plain=False):
+        match = await self.agent.line(MEDIA_ENDED if plain else ENDED, mark, seconds)
         check(match[1] == outcome, f"{label}: {match[1]}, {match[2]} s of stream audio")
-        return float(match[2])
+        return float(match[2] or 0)
 
     async def interrupted(self, mark, label, seconds=10):
         await self.ended(mark, "interrupted by the voice input", label, seconds)
@@ -345,7 +354,7 @@ async def refused_starts(binary, default_binary, port, key_file, source, directo
         refusal(binary, *simulated, "--announce-source", bad)
     check("needs --output simulated" in refusal(binary, *approved), "a source without the output is refused")
     check("--encryption-key-file" in refusal(binary, *simulated, *approved, key=None), "a source without a key is refused")
-    check("needs --announce-source" in refusal(binary, *simulated, "--announce-capture", f"{directory}/none"), "a capture without a source is refused")
+    check("need --announce-source" in refusal(binary, *simulated, "--announce-capture", f"{directory}/none"), "a capture without a source is refused")
     taken = directory / "taken"
     taken.write_bytes(b"kept")
     refusal(binary, *simulated, *approved, "--announce-capture", str(taken))
@@ -379,7 +388,7 @@ def check_entity(player, plain):
         and player.object_id == "announcer",
         "the announcer keeps its identity",
     )
-    check(player.feature_flags == VOLUME | PLAYBACK, "it adds play media, stop and announce to the volume and the mute")
+    check(player.feature_flags == VOLUME | PLAYBACK, "it adds pause, play, play media, stop, clear, browse, repeat, announce and enqueue to the volume and the mute")
     check(
         [(f.format, f.sample_rate, f.num_channels, f.purpose, f.sample_bytes) for f in player.supported_formats]
         == [("wav", RATE, 1, purpose, 2) for purpose in (MediaPlayerFormatPurpose.DEFAULT, MediaPlayerFormatPurpose.ANNOUNCEMENT)],
@@ -447,7 +456,7 @@ async def live_changes(bench, announcement=True):
         position, level = position + settled, (percent, muted)
     check(not bench.agent.count("announce: ended", mark), "the announcement played through the changes")
     bench.client.command(command=MediaPlayerCommand.STOP)
-    await bench.ended(mark, "stopped", "stop after the changes")
+    await bench.ended(mark, "stopped", "stop after the changes", plain=not announcement)
     await bench.client.level(100, False)
 
 
@@ -514,7 +523,7 @@ async def plain_media(bench):
             mark, seen, _ = await bench.announce("short", announcement=flag)
             seen = await client.state(seen, state=PLAYING)
             await client.state(seen, state=IDLE)
-            await bench.ended(mark, "finished", label)
+            await bench.ended(mark, "finished", label, plain=True)
             stream = bench.played(mark, cue=False)[1]
             check(stream == audio.scaled(SHORT, percent, muted), f"{label}: all {len(stream)} samples are the source's, scaled, with no cue")
     await client.level(100, False)
@@ -523,25 +532,24 @@ async def plain_media(bench):
     client.command(command=MediaPlayerCommand.STOP)
     await client.state(seen, state=IDLE)
     check(time.monotonic() - asked < 0.5, "plain media: stop is idle within 0.5 s")
-    await bench.ended(mark, "stopped", "plain media: stop")
+    await bench.ended(mark, "stopped", "plain media: stop", plain=True)
     size = bench.capture.size
     await asyncio.sleep(0.3)
     check(bench.capture.size == size, "plain media: no sample reaches the output after stop")
-    mark, _ = await bench.streaming("plain media", announcement=None)
+    mark, start = await bench.streaming("plain media", announcement=None)
     second, seen, _ = await bench.announce("short")
-    await bench.ended(mark, "replaced", "plain media replaced by an announcement")
     await bench.agent.line(r"announce: ended \(finished\)", second)
-    await until(lambda: client.states[-1].state == IDLE, "idle after the announcement")
-    check(bench.played(second)[1] == SHORT, "the announcement that replaced plain media has its cue and is played whole")
-    mark, _ = await bench.streaming("announcement")
-    second, seen, _ = await bench.announce("short", announcement=None)
-    await bench.ended(mark, "replaced", "an announcement replaced by plain media")
-    await bench.agent.line(r"announce: ended \(finished\)", second)
-    await until(lambda: client.states[-1].state == IDLE, "idle after the plain media")
-    check(bench.played(second, cue=False)[1] == SHORT, "the plain media that replaced an announcement has no cue and is played whole")
+    check(not bench.agent.count("media: ended", mark), "an announcement over plain media does not end the media")
+    check(bench.played(second)[1] == SHORT, "the announcement over plain media has its cue and is played whole")
+    held = bench.capture.size
+    await until(lambda: bench.capture.size > held + RATE, "the plain media resumes after the announcement")
+    check(client.states[-1].state == PLAYING, "the player shows playing through the announcement and after it")
+    client.command(command=MediaPlayerCommand.STOP)
+    await bench.ended(mark, "stopped", "plain media after the announcement", plain=True)
+    await client.state(seen, state=IDLE)
     requests = bench.source.requests.count("missing")
     mark, seen, _ = await bench.announce("missing", announcement=None)
-    await bench.ended(mark, "failed: HTTP status 404", "plain media from a source that answers 404")
+    await bench.ended(mark, "failed: HTTP status 404", "plain media from a source that answers 404", plain=True)
     await client.state(seen, state=IDLE)
     check(bench.source.requests.count("missing") == requests + 1 and not bench.streams(mark), "plain media that fails plays no cue and no sample")
 
@@ -603,11 +611,10 @@ async def voice_conflict(bench, port, key):
     await agent.line("voice: subscription refused", mark)
     requests = len(bench.source.requests)
     for who, sender in (("the voice client", client), ("another client", other)):
-        for kind, flag in (("an announcement", True), ("plain media", None)):
-            asked, seen, _ = await bench.announce("short", sender, flag)
-            await agent.line("output: refused, the voice input is open", asked)
-            await sender.state(seen, state=IDLE)
-            check(True, f"{kind} from {who} is refused during the run")
+        asked, seen, _ = await bench.announce("short", sender, True)
+        await agent.line("output: refused, the voice input is open", asked)
+        await sender.state(seen, state=IDLE)
+        check(True, f"an announcement from {who} is refused during the run")
     count = len(client.frames)
     await until(lambda: len(client.frames) > count + 10, "the frames go on")
     check((client.starts, client.stops, other.starts, other.frames) == (1, [], 0, []), "the run and its only client are untouched")
@@ -623,13 +630,22 @@ async def voice_conflict(bench, port, key):
     mark, _ = await bench.streaming("plain media before the voice", announcement=None)
     seen, frames = len(client.states), len(client.frames)
     agent.process.send("start 900")
-    await bench.interrupted(mark, "a voice run starts during plain media")
-    await client.state(seen, state=IDLE)
+    await agent.line(r"voice: run \d+ requested", mark)
     await until(lambda: client.starts == 2 and len(client.frames) > frames + 10, "the second run starts and its frames reach the client")
+    await asyncio.sleep(0.3)
+    held = bench.capture.size
+    await asyncio.sleep(0.5)
+    check(bench.capture.size == held, "plain media is held while the run is open, no sample reaches the output")
+    check(not agent.count("media: ended", mark) and client.states[-1].state == PLAYING, "plain media is held, not ended, and the player shows playing")
+    asked, seen, _ = await bench.announce("short", client, None)
+    await asyncio.sleep(0.5)
+    check(not agent.count("output: refused", asked) and bench.capture.size == held, "new plain media during the run is accepted and held")
+    await bench.ended(asked, "stopped", "the held plain media that the new one replaced", plain=True)
+    asked = agent.mark
     agent.process.send("stop")
     await agent.line("voice: run .* stopped", mark)
     client.api.send_voice_assistant_event(VoiceAssistantEventType.VOICE_ASSISTANT_RUN_END, None)
-    await asyncio.sleep(0.5)
+    await bench.ended(asked, "finished", "the held plain media plays after the run", plain=True)
     check(client.starts == 2, "after the run nothing starts by itself")
     await other.api.disconnect()
 

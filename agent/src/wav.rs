@@ -112,6 +112,10 @@ impl<R: Read> Decoder<R> {
         self.format
     }
 
+    pub fn source(&mut self) -> &mut R {
+        &mut self.source
+    }
+
     pub fn next_block(&mut self) -> io::Result<Option<&[u8]>> {
         let frame = self.format.frame_bytes();
         let capacity = BLOCK_BYTES - BLOCK_BYTES % frame;

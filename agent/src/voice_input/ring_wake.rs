@@ -144,8 +144,10 @@ fn ul9_timed_ring_wake() {
                 .into_bytes()]
         );
         let first = source
-            .chunks_exact(SLOT)
-            .position(|frame| frame == &raw[..SLOT])
+            .as_chunks::<SLOT>()
+            .0
+            .iter()
+            .position(|frame| frame[..] == raw[..SLOT])
             .unwrap();
         link.receive(RUN_RESPONSE, &[]).unwrap();
 

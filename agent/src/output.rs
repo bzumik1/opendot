@@ -31,12 +31,27 @@ pub const OBJECT_ID: &str = "announcer";
 pub const PROBLEM_OBJECT_ID: &str = "output_problem";
 pub const STEP: u8 = 5;
 
+const FEATURE_PAUSE: u64 = 1;
 const FEATURE_VOLUME_SET: u64 = 1 << 2;
 const FEATURE_VOLUME_MUTE: u64 = 1 << 3;
 const FEATURE_PLAY_MEDIA: u64 = 1 << 9;
 const FEATURE_VOLUME_STEP: u64 = 1 << 10;
 const FEATURE_STOP: u64 = 1 << 12;
+const FEATURE_CLEAR_PLAYLIST: u64 = 1 << 13;
+const FEATURE_PLAY: u64 = 1 << 14;
+const FEATURE_BROWSE_MEDIA: u64 = 1 << 17;
+const FEATURE_REPEAT_SET: u64 = 1 << 18;
 const FEATURE_MEDIA_ANNOUNCE: u64 = 1 << 20;
+const FEATURE_MEDIA_ENQUEUE: u64 = 1 << 21;
+const PLAYER_FEATURES: u64 = FEATURE_PAUSE
+    | FEATURE_PLAY_MEDIA
+    | FEATURE_STOP
+    | FEATURE_CLEAR_PLAYLIST
+    | FEATURE_PLAY
+    | FEATURE_BROWSE_MEDIA
+    | FEATURE_REPEAT_SET
+    | FEATURE_MEDIA_ANNOUNCE
+    | FEATURE_MEDIA_ENQUEUE;
 const PURPOSES: [u64; 2] = [0, 1];
 const PLAYED_FORMAT: pcm::Format = pcm::Format {
     rate: 48_000,
@@ -44,11 +59,19 @@ const PLAYED_FORMAT: pcm::Format = pcm::Format {
 };
 const STATE_IDLE: u64 = 1;
 const STATE_PLAYING: u64 = 2;
+const STATE_PAUSED: u64 = 3;
+const COMMAND_PLAY: u64 = 0;
+const COMMAND_PAUSE: u64 = 1;
 const COMMAND_STOP: u64 = 2;
 const COMMAND_MUTE: u64 = 3;
 const COMMAND_UNMUTE: u64 = 4;
+const COMMAND_TOGGLE: u64 = 5;
 const COMMAND_VOLUME_UP: u64 = 6;
 const COMMAND_VOLUME_DOWN: u64 = 7;
+const COMMAND_ENQUEUE: u64 = 8;
+const COMMAND_REPEAT_ONE: u64 = 9;
+const COMMAND_REPEAT_OFF: u64 = 10;
+const COMMAND_CLEAR_PLAYLIST: u64 = 11;
 const CATEGORY_DIAGNOSTIC: u64 = 2;
 const FIRST_PERCENT: u8 = 50;
 #[cfg(any(feature = "simulated-output", not(feature = "speaker-output")))]
@@ -70,10 +93,20 @@ impl fmt::Display for Level {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Activity {
+    #[default]
+    Idle,
+    #[cfg_attr(not(feature = "announce"), allow(dead_code))]
+    Playing,
+    #[cfg_attr(not(feature = "announce"), allow(dead_code))]
+    Paused,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Report {
     pub level: Level,
-    pub playing: bool,
+    pub activity: Activity,
 }
 
 #[derive(Clone)]
@@ -94,16 +127,42 @@ impl Order {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Transport {
+    Play,
+    Pause,
+    Toggle,
+    RepeatOne,
+    RepeatOff,
+    ClearPlaylist,
+}
+
+impl Transport {
+    fn of(command: u64) -> Option<Self> {
+        Some(match command {
+            COMMAND_PLAY => Self::Play,
+            COMMAND_PAUSE => Self::Pause,
+            COMMAND_TOGGLE => Self::Toggle,
+            COMMAND_REPEAT_ONE => Self::RepeatOne,
+            COMMAND_REPEAT_OFF => Self::RepeatOff,
+            COMMAND_CLEAR_PLAYLIST => Self::ClearPlaylist,
+            _ => return None,
+        })
+    }
+}
+
 pub trait Playback: Send + Sync {
     fn announce(&self, url: &str, order: Order) -> Result<(), String>;
     fn play(&self, url: &str, order: Order) -> Result<(), String>;
+    fn enqueue(&self, url: &str, order: Order) -> Result<(), String>;
+    fn transport(&self, transport: Transport);
     fn stop(&self);
 }
 
 struct Inner {
     level: Level,
     revision: u64,
-    playing: bool,
+    activity: Activity,
     reports: u64,
     failed: bool,
     next_id: u64,
@@ -126,7 +185,7 @@ impl Default for Output {
                     muted: false,
                 },
                 revision: 0,
-                playing: false,
+                activity: Activity::Idle,
                 reports: 0,
                 failed: false,
                 next_id: 0,
@@ -205,10 +264,10 @@ impl Output {
     }
 
     #[cfg(feature = "announce")]
-    pub fn set_playing(&self, playing: bool) {
+    pub fn set_activity(&self, activity: Activity) {
         let mut inner = self.lock();
-        if inner.playing != playing {
-            inner.playing = playing;
+        if inner.activity != activity {
+            inner.activity = activity;
             inner.report();
         }
     }
@@ -228,7 +287,12 @@ impl Output {
 
     #[cfg(all(test, feature = "announce"))]
     pub fn playing(&self) -> bool {
-        self.lock().playing
+        self.activity() == Activity::Playing
+    }
+
+    #[cfg(all(test, feature = "announce"))]
+    pub fn activity(&self) -> Activity {
+        self.lock().activity
     }
 
     pub fn attach(&self) -> io::Result<Link<'_>> {
@@ -315,17 +379,28 @@ impl Request {
         Ok(request)
     }
 
+    fn enqueues(&self) -> bool {
+        self.command == Some(COMMAND_ENQUEUE) && self.media.is_some()
+    }
+
+    fn transport(&self) -> Option<Transport> {
+        self.command.and_then(Transport::of)
+    }
+
     fn check(&self, plays: bool) -> Result<(), Refused> {
         let stops = plays && self.command == Some(COMMAND_STOP);
+        let enqueues = plays && self.enqueues();
         match (&self.media, self.announcement) {
             (None, None) => {}
             _ if !plays => return Err(Refused::Playback),
             (None, Some(_)) if stops => {}
-            (Some(_), _) if self.command.is_none() && self.volume.is_none() => {}
+            (Some(_), _) if (self.command.is_none() || enqueues) && self.volume.is_none() => {}
             _ => return Err(Refused::Mixed),
         }
         if let Some(command) = self.command
             && !stops
+            && !enqueues
+            && !(plays && self.transport().is_some())
             && !matches!(
                 command,
                 COMMAND_MUTE | COMMAND_UNMUTE | COMMAND_VOLUME_UP | COMMAND_VOLUME_DOWN
@@ -385,7 +460,7 @@ impl Link<'_> {
         let inner = self.output.lock();
         let report = Report {
             level: inner.level,
-            playing: inner.playing,
+            activity: inner.activity,
         };
         (self.subscribed && self.reported != Some(inner.reports)).then_some((inner.reports, report))
     }
@@ -433,13 +508,20 @@ impl Link<'_> {
             let url = std::str::from_utf8(url).map_err(|_| Refused::Url)?;
             let started = if request.announcement == Some(true) {
                 player.announce(url, order)
+            } else if request.enqueues() {
+                player.enqueue(url, order)
             } else {
                 player.play(url, order)
             };
             return started.map_err(Refused::Player);
         }
-        if let (Some(player), Some(COMMAND_STOP)) = (player, request.command) {
-            player.stop();
+        if let Some(player) = player {
+            if request.command == Some(COMMAND_STOP) {
+                player.stop();
+            }
+            if let Some(transport) = request.transport() {
+                player.transport(transport);
+            }
         }
         self.output.change("the API", |level| request.apply(level));
         Ok(())
@@ -462,7 +544,8 @@ pub fn entity(key: u32, plays: bool) -> Vec<u8> {
         .fixed32(2, key)
         .string(3, "Announcer");
     if plays {
-        features |= FEATURE_PLAY_MEDIA | FEATURE_STOP | FEATURE_MEDIA_ANNOUNCE;
+        features |= PLAYER_FEATURES;
+        message = message.bool(8, true);
         for purpose in PURPOSES {
             let format = Message::default()
                 .string(1, "wav")
@@ -476,10 +559,15 @@ pub fn entity(key: u32, plays: bool) -> Vec<u8> {
     message.uint(11, features).into_bytes()
 }
 
-pub fn state(key: u32, Report { level, playing }: Report) -> Vec<u8> {
+pub fn state(key: u32, Report { level, activity }: Report) -> Vec<u8> {
+    let state = match activity {
+        Activity::Idle => STATE_IDLE,
+        Activity::Playing => STATE_PLAYING,
+        Activity::Paused => STATE_PAUSED,
+    };
     Message::default()
         .fixed32(1, key)
-        .uint(2, if playing { STATE_PLAYING } else { STATE_IDLE })
+        .uint(2, state)
         .float(3, f32::from(level.percent) / 100.0)
         .bool(4, level.muted)
         .into_bytes()
@@ -574,8 +662,17 @@ pub(crate) mod tests {
     }
 
     fn state(key: u32, level: Level) -> Vec<u8> {
-        let playing = false;
-        super::state(key, Report { level, playing })
+        super::state(
+            key,
+            Report {
+                level,
+                activity: Activity::Idle,
+            },
+        )
+    }
+
+    fn state_of(level: Level, activity: Activity) -> Vec<u8> {
+        super::state(key(), Report { level, activity })
     }
 
     fn volume(value: f32) -> Vec<u8> {
@@ -900,6 +997,17 @@ pub(crate) mod tests {
             self.record("play", url)
         }
 
+        fn enqueue(&self, url: &str, _: Order) -> Result<(), String> {
+            self.record("enqueue", url)
+        }
+
+        fn transport(&self, transport: Transport) {
+            self.0
+                .lock()
+                .unwrap()
+                .push(format!("transport {transport:?}"));
+        }
+
         fn stop(&self) {
             self.0.lock().unwrap().push("stop".into());
         }
@@ -933,7 +1041,7 @@ pub(crate) mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(flags(&entity(key(), false)), [0x40c]);
-        assert_eq!(flags(&entity(key(), true)), [0x10_160c]);
+        assert_eq!(flags(&entity(key(), true)), [0x36_760d]);
         let formats: Vec<_> = Fields::new(&entity(key(), true))
             .filter_map(|field| match field.unwrap() {
                 (9, Value::Bytes(format)) => Some(format.to_vec()),
@@ -1100,18 +1208,292 @@ pub(crate) mod tests {
         assert_eq!(output.level(), level(50, false));
     }
 
+    const TURN_ON: u64 = 12;
+    const TURN_OFF: u64 = 13;
+
+    fn serve_calls() -> (Arc<Output>, Arc<Calls>, NoiseClient) {
+        let calls = Arc::new(Calls::default());
+        let output = Arc::new(Output::default());
+        let mut config = noise_config();
+        config.output = Some(Arc::clone(&output));
+        config.player = Some(Arc::clone(&calls) as Arc<dyn Playback>);
+        let client = subscribed_player(start(config), false);
+        (output, calls, client)
+    }
+
+    fn with_command(message: Message, command: u64) -> Vec<u8> {
+        message.bool(2, true).uint(3, command).into_bytes()
+    }
+
+    fn recorded(calls: &Calls) -> Vec<String> {
+        calls.0.lock().unwrap().clone()
+    }
+
+    #[test]
+    fn transport_commands_reach_the_player_as_the_right_transport() {
+        let (output, calls, mut client) = serve_calls();
+        let idle = state(key(), level(50, false));
+        for command in [
+            0,
+            COMMAND_PAUSE,
+            COMMAND_TOGGLE,
+            COMMAND_REPEAT_ONE,
+            COMMAND_REPEAT_OFF,
+            COMMAND_CLEAR_PLAYLIST,
+        ] {
+            client.send(COMMAND_REQUEST as u16, &order(command));
+            assert_eq!(client.expect(STATE_RESPONSE), idle, "{command}");
+        }
+        assert_eq!(
+            recorded(&calls),
+            [
+                "transport Play",
+                "transport Pause",
+                "transport Toggle",
+                "transport RepeatOne",
+                "transport RepeatOff",
+                "transport ClearPlaylist",
+            ]
+        );
+        assert_eq!(output.level(), level(50, false));
+        for (command, transport) in [
+            (COMMAND_PLAY, Transport::Play),
+            (COMMAND_PAUSE, Transport::Pause),
+            (COMMAND_TOGGLE, Transport::Toggle),
+            (COMMAND_REPEAT_ONE, Transport::RepeatOne),
+            (COMMAND_REPEAT_OFF, Transport::RepeatOff),
+            (COMMAND_CLEAR_PLAYLIST, Transport::ClearPlaylist),
+        ] {
+            assert_eq!(Transport::of(command), Some(transport));
+        }
+        for command in [COMMAND_STOP, COMMAND_MUTE, COMMAND_ENQUEUE, TURN_ON, 14] {
+            assert_eq!(Transport::of(command), None);
+        }
+    }
+
+    #[test]
+    fn a_url_with_the_enqueue_command_is_queued_and_not_played() {
+        let (_, calls, mut client) = serve_calls();
+        let idle = state(key(), level(50, false));
+        for payload in [
+            with_command(plain(b"first"), COMMAND_ENQUEUE),
+            with_command(plain(b"second-busy"), COMMAND_ENQUEUE),
+            plain(b"third").into_bytes(),
+        ] {
+            client.send(COMMAND_REQUEST as u16, &payload);
+            assert_eq!(client.expect(STATE_RESPONSE), idle);
+        }
+        assert_eq!(
+            recorded(&calls),
+            ["enqueue first", "enqueue second-busy", "play third"]
+        );
+    }
+
+    #[test]
+    fn enqueue_without_a_url_and_enqueue_with_more_is_refused() {
+        let (output, calls, mut client) = serve_calls();
+        let idle = state(key(), level(50, false));
+        let refused = [
+            order(COMMAND_ENQUEUE),
+            with_command(
+                Message::default().fixed32(1, key()).bool(6, false),
+                COMMAND_ENQUEUE,
+            ),
+            with_command(plain(b"loud"), COMMAND_ENQUEUE)
+                .into_iter()
+                .chain(Message::default().bool(4, true).float(5, 1.0).into_bytes())
+                .collect(),
+        ];
+        for payload in refused {
+            client.send(COMMAND_REQUEST as u16, &payload);
+            assert_eq!(client.expect(STATE_RESPONSE), idle, "{payload:?}");
+        }
+        assert_eq!(recorded(&calls), Vec::<String>::new());
+        assert_eq!(output.level(), level(50, false));
+        let request = Request::parse(&order(COMMAND_ENQUEUE)).unwrap();
+        assert_eq!(request.check(true), Err(Refused::Command(COMMAND_ENQUEUE)));
+    }
+
+    #[test]
+    fn turning_on_off_and_unknown_numbers_are_refused() {
+        let (output, calls, mut client) = serve_calls();
+        let idle = state(key(), level(50, false));
+        for command in [TURN_ON, TURN_OFF, 14, 15, 255, u64::MAX] {
+            client.send(COMMAND_REQUEST as u16, &order(command));
+            assert_eq!(client.expect(STATE_RESPONSE), idle, "{command}");
+            let request = Request::parse(&order(command)).unwrap();
+            assert_eq!(request.check(true), Err(Refused::Command(command)));
+        }
+        assert_eq!(recorded(&calls), Vec::<String>::new());
+        assert_eq!(output.level(), level(50, false));
+    }
+
+    #[test]
+    fn a_url_with_another_command_or_with_a_volume_is_refused() {
+        let (output, calls, mut client) = serve_calls();
+        let idle = state(key(), level(50, false));
+        let loud = || Message::default().bool(4, true).float(5, 0.8).into_bytes();
+        let mut refused = Vec::new();
+        for command in [
+            COMMAND_PLAY,
+            COMMAND_PAUSE,
+            COMMAND_STOP,
+            COMMAND_MUTE,
+            COMMAND_UNMUTE,
+            COMMAND_TOGGLE,
+            COMMAND_VOLUME_UP,
+            COMMAND_VOLUME_DOWN,
+            COMMAND_REPEAT_ONE,
+            COMMAND_REPEAT_OFF,
+            COMMAND_CLEAR_PLAYLIST,
+            TURN_ON,
+        ] {
+            refused.push(with_command(plain(b"url"), command));
+            refused.push(with_command(media(b"url", true), command));
+        }
+        let enqueue = with_command(plain(b"url"), COMMAND_ENQUEUE);
+        refused.push([enqueue.clone(), loud()].concat());
+        refused.push([plain(b"url").into_bytes(), loud()].concat());
+        refused.push([media(b"url", true).into_bytes(), loud()].concat());
+        for payload in refused {
+            client.send(COMMAND_REQUEST as u16, &payload);
+            assert_eq!(client.expect(STATE_RESPONSE), idle, "{payload:?}");
+        }
+        assert_eq!(recorded(&calls), Vec::<String>::new());
+        assert_eq!(output.level(), level(50, false));
+    }
+
+    #[test]
+    fn a_volume_with_a_transport_command_applies_both() {
+        let (output, calls, mut client) = serve_calls();
+        let payload = with_command(
+            Message::default()
+                .fixed32(1, key())
+                .bool(4, true)
+                .float(5, 0.8),
+            COMMAND_PAUSE,
+        );
+        client.send(COMMAND_REQUEST as u16, &payload);
+        assert_eq!(
+            client.expect(STATE_RESPONSE),
+            state(key(), level(80, false))
+        );
+        assert_eq!(recorded(&calls), ["transport Pause"]);
+        assert_eq!(output.level(), level(80, false));
+    }
+
+    #[test]
+    fn every_transport_is_refused_without_a_player() {
+        let (output, addr) = serve();
+        let mut client = subscribed(addr, level(50, false));
+        let idle = state(key(), level(50, false));
+        for command in [
+            COMMAND_PLAY,
+            COMMAND_PAUSE,
+            COMMAND_STOP,
+            COMMAND_TOGGLE,
+            COMMAND_ENQUEUE,
+            COMMAND_REPEAT_ONE,
+            COMMAND_REPEAT_OFF,
+            COMMAND_CLEAR_PLAYLIST,
+        ] {
+            let request = Request::parse(&order(command)).unwrap();
+            assert_eq!(request.check(false), Err(Refused::Command(command)));
+            client.send(COMMAND_REQUEST as u16, &order(command));
+            assert_eq!(client.expect(STATE_RESPONSE), idle, "{command}");
+        }
+        assert_eq!(output.level(), level(50, false));
+        let enqueue = with_command(plain(b"url"), COMMAND_ENQUEUE);
+        assert_eq!(
+            Request::parse(&enqueue).unwrap().check(false),
+            Err(Refused::Playback)
+        );
+        client.send(COMMAND_REQUEST as u16, &enqueue);
+        assert_eq!(client.expect(STATE_RESPONSE), idle);
+        sync(&mut client);
+    }
+
+    #[test]
+    fn the_three_activities_are_encoded_as_idle_playing_and_paused() {
+        let encoded = |activity| {
+            let message = state_of(level(50, false), activity);
+            Fields::new(&message)
+                .filter_map(|field| match field.unwrap() {
+                    (2, Value::Varint(value)) => Some(value),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(encoded(Activity::Idle), [1]);
+        assert_eq!(encoded(Activity::Playing), [2]);
+        assert_eq!(encoded(Activity::Paused), [3]);
+        assert_eq!(
+            state_of(level(0, false), Activity::Paused),
+            [
+                0x0d,
+                key().to_le_bytes()[0],
+                key().to_le_bytes()[1],
+                key().to_le_bytes()[2],
+                key().to_le_bytes()[3],
+                0x10,
+                3
+            ]
+        );
+        assert_eq!(
+            Report {
+                level: level(1, false),
+                activity: Activity::default()
+            }
+            .activity,
+            Activity::Idle
+        );
+    }
+
+    #[cfg(feature = "announce")]
+    #[test]
+    fn volume_and_mute_work_during_media_and_do_not_reach_the_player() {
+        let (output, calls, mut client) = serve_calls();
+        output.set_activity(Activity::Playing);
+        assert_eq!(
+            client.expect(STATE_RESPONSE),
+            state_of(level(50, false), Activity::Playing)
+        );
+        for (payload, expected) in [
+            (volume(0.3), level(30, false)),
+            (order(COMMAND_MUTE), level(30, true)),
+            (order(COMMAND_VOLUME_UP), level(35, true)),
+            (order(COMMAND_UNMUTE), level(35, false)),
+            (order(COMMAND_VOLUME_DOWN), level(30, false)),
+        ] {
+            client.send(COMMAND_REQUEST as u16, &payload);
+            assert_eq!(
+                client.expect(STATE_RESPONSE),
+                state_of(expected, Activity::Playing)
+            );
+            assert_eq!(output.level(), expected);
+        }
+        output.set_activity(Activity::Paused);
+        assert_eq!(
+            client.expect(STATE_RESPONSE),
+            state_of(level(30, false), Activity::Paused)
+        );
+        client.send(COMMAND_REQUEST as u16, &order(COMMAND_MUTE));
+        assert_eq!(
+            client.expect(STATE_RESPONSE),
+            state_of(level(30, true), Activity::Paused)
+        );
+        assert_eq!(recorded(&calls), Vec::<String>::new());
+    }
+
     #[cfg(feature = "announce")]
     #[test]
     fn playing_is_reported_and_survives_a_reconnect() {
         let (output, addr) = serve();
         let mut client = subscribed(addr, level(50, false));
-        let playing = |level| {
-            let playing = true;
-            super::state(key(), Report { level, playing })
-        };
-        output.set_playing(true);
+        let playing = |level| state_of(level, Activity::Playing);
+        output.set_activity(Activity::Playing);
         assert_eq!(client.expect(STATE_RESPONSE), playing(level(50, false)));
-        output.set_playing(true);
+        output.set_activity(Activity::Playing);
         output.set_percent(20, "test");
         assert_eq!(client.expect(STATE_RESPONSE), playing(level(20, false)));
         assert_eq!(output.snapshot().0, 1);
@@ -1120,7 +1502,7 @@ pub(crate) mod tests {
         client.send(SUBSCRIBE, &[]);
         let first = [client.receive().unwrap(), client.receive().unwrap()];
         assert!(first.contains(&(STATE_RESPONSE, playing(level(20, false)))));
-        output.set_playing(false);
+        output.set_activity(Activity::Idle);
         assert_eq!(
             client.expect(STATE_RESPONSE),
             state(key(), level(20, false))
@@ -1143,7 +1525,7 @@ pub(crate) mod tests {
                 key(),
                 Report {
                     level: level(percent, muted),
-                    playing: true,
+                    activity: Activity::Playing,
                 }
             )
         );
@@ -1176,7 +1558,7 @@ pub(crate) mod tests {
             key(),
             Report {
                 level: full,
-                playing: true,
+                activity: Activity::Playing,
             },
         );
         client.send(COMMAND_REQUEST as u16, &volume(1.0));
@@ -1227,7 +1609,8 @@ pub(crate) mod tests {
         let output = Arc::new(Output::default());
         let sources = vec![origin(source.addr)];
         let player =
-            crate::player_with_sink(sources, sink, Arc::clone(&output), None, true).unwrap();
+            crate::player_with_sink(sources, Vec::new(), sink, Arc::clone(&output), None, true)
+                .unwrap();
         let mut config = noise_config();
         config.output = Some(Arc::clone(&output));
         config.player = Some(Arc::clone(&player) as Arc<dyn Playback>);

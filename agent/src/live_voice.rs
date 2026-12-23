@@ -40,7 +40,7 @@ use wake_word::{Detector, MAX_MODEL};
 #[cfg(feature = "speaker-output")]
 macro_rules! speaker_usage {
     () => {
-        "\nAppend --output speaker [--speaker-ceiling-dbfs N] --announce-source URL... [--announce-ca PATH] [--announce-address NAME=ADDRESS...] to play announcements on the speaker (ceiling -60..-12 dBFS, default -31). Not in dedicated button-only mode."
+        "\nAppend --output speaker [--speaker-ceiling-dbfs N] --announce-source URL... [--media-source URL...] [--announce-ca PATH] [--announce-address NAME=ADDRESS...] to play announcements and media on the speaker (ceiling -60..-12 dBFS, default -31). Not in dedicated button-only mode."
     };
 }
 

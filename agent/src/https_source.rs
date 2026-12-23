@@ -436,7 +436,7 @@ impl Stream {
         cancel: &AtomicBool,
     ) -> Result<Self, Refusal> {
         let session = identity.session(sample)?;
-        let socket = connect(addr, limits.connect, cancel)?;
+        let socket = connect(addr, limits, cancel)?;
         socket
             .set_nodelay(true)
             .and_then(|()| socket.set_read_timeout(Some(READ_SLICE)))
@@ -465,6 +465,10 @@ impl Stream {
         }
         stream.flush().map_err(|_| Fault::Handshake)?;
         Ok(stream)
+    }
+
+    pub fn socket(&self) -> &TcpStream {
+        &self.socket
     }
 
     fn flush(&mut self) -> io::Result<()> {
@@ -1023,6 +1027,7 @@ pub mod tests {
             handshake: Duration::from_secs(10),
             response: Duration::from_secs(10),
             stall: Duration::from_secs(10),
+            receive: crate::http_source::Limits::default().receive,
         };
         let fetching = thread::spawn(move || {
             let mut body = fetch(&origin, "/api/a.wav", patient, stop, &at(Some(clock)))?;
@@ -1171,6 +1176,7 @@ pub mod tests {
             config.output = Some(Arc::clone(&output));
             let player = crate::simulated_announcer(
                 vec![origin],
+                Vec::new(),
                 Some(&capture),
                 Arc::clone(&output),
                 Some(Arc::clone(&voice)),
@@ -1328,6 +1334,33 @@ pub mod tests {
     }
 
     #[test]
+    fn plain_media_through_the_https_source_asks_for_the_time_and_plays_without_a_cue() {
+        let audio = pcm(9600);
+        let home = serve_wav(audio.clone());
+        let device = Device::new("plain-media", home.origin(&usual_trust()));
+        let mut client = device.subscribed();
+        let command = Message::default()
+            .fixed32(1, 0x1ddc_4c7a)
+            .bool(6, true)
+            .string(7, &home.url("media.wav"));
+        client.send(COMMAND, &command.into_bytes());
+        assert!(client.expect(REQUEST).is_empty());
+        client.send(RESPONSE as u16, &response(NOW as u32));
+        let started = Instant::now();
+        while device.captured() != audio {
+            assert!(started.elapsed() < Duration::from_secs(5), "not captured");
+            thread::sleep(Duration::from_millis(5));
+        }
+        while device.output.playing() {
+            assert!(started.elapsed() < Duration::from_secs(5), "not ended");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(home.requests().len(), 1);
+        assert!(home.requests()[0].1.starts_with("GET /api/media.wav "));
+        sync(&mut client);
+    }
+
+    #[test]
     fn plaintext_sessions_are_never_asked_for_the_time() {
         let mut config = noise_config();
         config.encryption = None;
@@ -1336,6 +1369,7 @@ pub mod tests {
         let output = Arc::new(Output::default());
         let player = crate::simulated_announcer(
             vec![origin],
+            Vec::new(),
             None,
             Arc::clone(&output),
             None,

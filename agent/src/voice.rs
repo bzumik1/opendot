@@ -1036,6 +1036,12 @@ impl Voice {
         self.lock().reserved()
     }
 
+    #[cfg(feature = "announce")]
+    pub fn engaged(&self) -> bool {
+        let inner = self.lock();
+        inner.phase != Phase::Idle || inner.responding || inner.speech.is_some()
+    }
+
     fn guard(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -4769,11 +4775,11 @@ pub(crate) mod tests {
             announce::{
                 Player,
                 tests::{
-                    Brittle, Fault, Gate, Log, constant, held, logged_player, url, wait_quiet,
+                    Brittle, Fault, Gate, Log, constant, held, logged_player, ticket, url,
+                    wait_quiet,
                 },
             },
             http_source::tests::Script,
-            output::Playback,
             speech::Completion,
         };
         use std::sync::{
@@ -5561,6 +5567,7 @@ pub(crate) mod tests {
             log: Arc<Log>,
             gate: Arc<Gate>,
             _stream: (Script, mpsc::Sender<()>),
+            _running: std::sync::Arc<crate::speech::Ticket>,
         }
 
         impl Interrupted {
@@ -5578,7 +5585,10 @@ pub(crate) mod tests {
             let player = Arc::new(logged_player(&[source], Brittle::new(&log, fault, &gate)));
             let (voice, opened, mut client) =
                 counting(timing(), true, Arc::clone(&player) as Arc<dyn Speaker>);
-            player.play(&url(source), Order::now()).unwrap();
+            let running = ticket();
+            player
+                .speak(&[&url(source)], Order::now(), running.completion())
+                .unwrap();
             log.wait_for("write", 1);
             voice.start(1).unwrap();
             gate.wait_entered(1);
@@ -5596,6 +5606,7 @@ pub(crate) mod tests {
                 log,
                 gate,
                 _stream: stream,
+                _running: running,
             }
         }
 

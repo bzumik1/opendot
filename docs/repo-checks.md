@@ -34,6 +34,7 @@ Allowed on purpose:
 
 - MAC addresses `aa:bb:cc:dd:ee:ff`, `00:11:22:33:44:55` and `:66`, all zeros, all ones, `01:00:00:00:00:01` and everything under `02:00:00`. Use `02:00:00:…` in new tests.
 - The network addresses `10.0.0.0`, `172.16.0.0`, `192.168.0.0` and `100.64.0.0`. Use `192.0.2.0/24`, `198.51.100.0/24` or `203.0.113.0/24` in new tests and examples.
+- A short list of invented private addresses, only in the files about `--media-source`, which accepts nothing but private addresses. The list is `MEDIA_SOURCE_EXAMPLES` in the script.
 - 32-byte keys in Base64 whose bytes are all below 32, such as the counting key of the ESPHome examples. Make a new test key at run time instead.
 - SPDX lines, shebangs, `shellcheck` directives, `# CONFIG_… is not set`, and `#` lines inside a heredoc.
 - Comments and links in `buildroot/board/cannoli/echo64/`, which is echo64's own code, and comments in patches.

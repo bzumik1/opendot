@@ -152,7 +152,7 @@ It does not cover:
 
 One `Output` in the agent holds the volume in percent and the mute. The API, the panel and the console change it; nothing keeps a copy.
 
-- **Entity.** One `media_player`, object id `announcer`, key FNV-1 of it, messages 63, 64 and 65. It advertises volume, mute and volume steps (4, 8 and 1024), no pause, no playback, no announcement and no format, and its state is always *idle*. A later player has to extend this entity, not add a second one.
+- **Entity.** One `media_player`, object id `announcer`, key FNV-1 of it, messages 63, 64 and 65. It advertises volume, mute and volume steps (4, 8 and 1024), no pause, no playback, no announcement and no format, and its state is always *idle*. The [player](media-player.md) extends this entity and adds no second one.
 - **Reports.** Every change gives the state a new revision and wakes every connection, which sends the present state if it has not sent this revision. A slow client may miss steps in between, never the last one. A new subscription gets the state at once. Field 3 of message 64 is the real volume.
 - **Refused as a whole**, with the log line `output: refused, ...` and the unchanged state sent back: a volume that is not a number from 0 to 1, a command other than mute, unmute, volume up and down, and any media or announcement. The log never holds the URL. A command for another key or device is ignored. A malformed message closes the connection.
 - **The microphone is separate.** `Output` has no access to `Voice`. Unmuting the output, from anywhere, changes neither the gate nor the switch, and starts no run.

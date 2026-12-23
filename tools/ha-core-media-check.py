@@ -53,7 +53,7 @@ EDGE_SPAN = 0.3
 MEASURED = 1.0
 FIRST = 0.5
 LEVELS = ((100, False), (35, False), (100, True))
-STREAM_END = re.compile(r"announce: ended \(.*\) after ([\d.]+) s of stream audio")
+STREAM_END = re.compile(r"media: ended \(.*\) after ([\d.]+) s")
 STREAM_FORMAT = re.compile(r"(\d+) Hz (\d+) ch$")
 
 
@@ -252,18 +252,18 @@ class Place:
         known = set(conversions(self.hass))
         player.states, player.sizes = [], []
         await player.play(source.url, announce=None)
-        line = await agent.wait_for(mark, "announce: first block", 20)
-        check("(cue " not in line, f"{label}: the log has no cue time")
+        line = await agent.wait_for(mark, "media: first block", 20)
+        check("(cue " not in line and not agent.since(mark, "announce: first block"), f"{label}: the log has no cue time and no announcement line")
         found = STREAM_FORMAT.search(line)
         check(found and tuple(map(int, found.groups())) == STREAM, f"{label}: the stream is 48 kHz mono")
-        await announcer.ended(agent, mark, "finished", label)
+        await announcer.ended(agent, mark, "finished", label, plain=True)
         await until(lambda: player.states == ["playing", "idle"], f"{label}: Home Assistant shows playing, then idle")
         seen = announcer.streams(agent, mark)
         check(len(seen) == 1, f"{label}: one sound and no cue")
         [(begin, rate, channels)] = seen
         check((rate, channels) == FORMAT, f"{label}: the output is 96 kHz stereo, 16 bit ({rate} Hz, {channels} ch logged)")
         check(begin == size and begin % dl2.FRAME_BYTES == 0, f"{label}: the media starts on a frame, right after the earlier samples")
-        [spent] = [float(match.group(1)) for text in agent.since(mark, "announce: ended") if (match := STREAM_END.search(text))]
+        [spent] = [float(match.group(1)) for text in agent.since(mark, "media: ended") if (match := STREAM_END.search(text))]
         check(abs(spent - SECONDS) <= LENGTH, f"{label}: {spent:.2f} s of stream audio for {SECONDS} s of media")
         self.proxy(label, known)
         self.fetches(label, requests)
@@ -301,7 +301,7 @@ class Place:
         )
         await agent.wait_for(mark, "output: refused, source not approved")
         await asyncio.sleep(0.5)
-        check(not agent.since(mark, "announce:"), f"{label}: no stream, no cue and no end")
+        check(not any(agent.since(mark, text) for text in ("announce: first block", "announce: ended", "media: first block", "media: ended", "capturing from")), f"{label}: no stream, no cue and no end")
         check(len(source.requests) == requests, f"{label}: nobody fetched the source")
         check(set(conversions(self.hass)) == known, f"{label}: Home Assistant made no proxy conversion")
         check(
@@ -333,7 +333,7 @@ async def scenario(hass, binary, key_file, key, wrong_key):
         [entity_id] = [item.entity_id for item in items if item.domain == "media_player"]
         player = Player(hass, entity_id, capture)
         check(player.state == "idle", "the announcer is idle")
-        check(player.attributes["supported_features"] & announcer.FEATURES == announcer.FEATURES, "it plays media")
+        check(player.attributes["supported_features"] == announcer.FEATURES, "it has exactly the features of the media player")
         await core.quiet_start(hass, agent)
         place = Place(hass, agent, player, source)
         for percent, muted in LEVELS:

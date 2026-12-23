@@ -10,7 +10,7 @@ use std::{
     os::fd::{AsRawFd, FromRawFd, OwnedFd},
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -20,6 +20,13 @@ const MAX_HEAD_BYTES: usize = 8 * 1024;
 const MAX_CHUNK_LINE_BYTES: usize = 256;
 const READ_SLICE: Duration = Duration::from_millis(50);
 
+pub const SPEECH_RECEIVE_BYTES: usize = 64 * 1024;
+const MEDIA_RECEIVE_BYTES: usize = 192 * 1024;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+const KERNEL_SHARE: usize = 2;
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+const KERNEL_SHARE: usize = 1;
+
 const PLAIN: &str = "http://";
 
 #[derive(Debug, Clone)]
@@ -28,8 +35,67 @@ pub struct Origin {
     addr: SocketAddr,
     host: String,
     prefix: String,
+    foreign: bool,
     #[cfg(feature = "announce-https")]
     identity: Option<Identity>,
+}
+
+const MAX_MEDIA_ORIGINS: usize = 4;
+
+#[derive(Debug, Clone)]
+pub struct MediaOrigin(Origin);
+
+impl MediaOrigin {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let (host, path, addr) = split_url(text, PLAIN)
+            .and_then(|(host, path)| Some((host, path, literal(host)?)))
+            .ok_or("the media source must be http://PRIVATE-IP:PORT/PATH/")?;
+        let private = match addr.ip() {
+            IpAddr::V4(ip) => ip.is_private(),
+            IpAddr::V6(ip) => ip.is_unique_local(),
+        };
+        if !private {
+            return Err("the media source must be an RFC 1918 or fc00::/7 address".into());
+        }
+        if path == "/" || !path.ends_with('/') || path.contains(['?', '#']) || !clean_path(path) {
+            return Err(
+                "the media source path must be plain, end with / and name a directory".into(),
+            );
+        }
+        Ok(Self(Origin {
+            scheme: PLAIN,
+            addr,
+            host: host.to_string(),
+            prefix: path.to_string(),
+            foreign: true,
+            #[cfg(feature = "announce-https")]
+            identity: None,
+        }))
+    }
+
+    pub fn add(origins: &mut Vec<Self>, text: &str) -> Result<(), String> {
+        let origin = Self::parse(text)?;
+        if origins.len() == MAX_MEDIA_ORIGINS {
+            return Err(format!(
+                "--media-source can be given at most {MAX_MEDIA_ORIGINS} times"
+            ));
+        }
+        if origins.iter().any(|known| known.0.addr != origin.0.addr) {
+            return Err("every --media-source must name the same address and port".into());
+        }
+        if origins
+            .iter()
+            .any(|known| known.0.prefix == origin.0.prefix)
+        {
+            return Err("every --media-source must name another path".into());
+        }
+        origins.push(origin);
+        Ok(())
+    }
+
+    pub fn origin(&self) -> &Origin {
+        &self.0
+    }
 }
 
 impl Origin {
@@ -48,6 +114,7 @@ impl Origin {
             addr,
             host: host.to_string(),
             prefix: path.to_string(),
+            foreign: false,
             #[cfg(feature = "announce-https")]
             identity: None,
         })
@@ -61,6 +128,7 @@ impl Origin {
             addr,
             host: site.authority().to_string(),
             prefix: site.prefix().to_string(),
+            foreign: false,
             identity: Some(identity),
         })
     }
@@ -105,7 +173,7 @@ fn literal(host: &str) -> Option<SocketAddr> {
         let (ip, port) = inner.split_once("]:")?;
         (ip, port)
     } else {
-        host.rsplit_once(':')?
+        host.split_once(':')?
     };
     let ip: IpAddr = ip.parse().ok()?;
     if port.is_empty() || port.starts_with('0') || !port.bytes().all(|b| b.is_ascii_digit()) {
@@ -193,6 +261,18 @@ pub struct Limits {
     pub handshake: Duration,
     pub response: Duration,
     pub stall: Duration,
+    pub receive: usize,
+}
+
+impl Limits {
+    pub fn media() -> Self {
+        Self {
+            response: Duration::from_secs(25),
+            stall: Duration::from_secs(15),
+            receive: MEDIA_RECEIVE_BYTES,
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for Limits {
@@ -203,6 +283,7 @@ impl Default for Limits {
             handshake: Duration::from_secs(5),
             response: Duration::from_secs(10),
             stall: Duration::from_secs(5),
+            receive: SPEECH_RECEIVE_BYTES,
         }
     }
 }
@@ -232,7 +313,10 @@ impl Transport {
             return Ok(Self::Tls(Box::new(stream)));
         }
         let _ = order;
-        let stream = connect(origin.addr(), limits.connect, cancel)?;
+        let stream = connect(origin.addr(), limits, cancel)?;
+        if origin.foreign && !peer_is_foreign(&stream) {
+            return Err(Refusal::NotApproved);
+        }
         stream
             .set_nodelay(true)
             .and_then(|()| stream.set_read_timeout(Some(READ_SLICE)))
@@ -255,6 +339,21 @@ impl Transport {
             #[cfg(feature = "announce-https")]
             Self::Tls(stream) => stream.read(out),
         }
+    }
+
+    fn socket(&self) -> &TcpStream {
+        match self {
+            Self::Plain(stream) => stream,
+            #[cfg(feature = "announce-https")]
+            Self::Tls(stream) => stream.socket(),
+        }
+    }
+}
+
+fn peer_is_foreign(stream: &TcpStream) -> bool {
+    match (stream.local_addr(), stream.peer_addr()) {
+        (Ok(local), Ok(peer)) => local.ip() != peer.ip(),
+        _ => false,
     }
 }
 
@@ -352,6 +451,48 @@ pub struct Body {
     wire: Wire,
     framing: Framing,
     pub responded: Instant,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Backlog {
+    pub bytes: usize,
+    pub closed: bool,
+}
+
+impl Body {
+    pub fn within(&mut self, limit: Instant, late: Refusal) {
+        self.wire.stall = Duration::MAX;
+        self.wire.deadline = Some(limit);
+        self.wire.deadline_kind = late;
+    }
+
+    pub fn capacity(&self) -> usize {
+        receive_buffer(self.wire.stream.socket()).unwrap_or(0)
+    }
+
+    pub fn backlog(&self) -> Backlog {
+        let fd = self.wire.stream.socket().as_raw_fd();
+        let mut waiting: libc::c_int = 0;
+        let asked = unsafe { libc::ioctl(fd, libc::FIONREAD, &raw mut waiting) };
+        let bytes = if asked == 0 {
+            usize::try_from(waiting).unwrap_or(0)
+        } else {
+            0
+        };
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let ending = libc::POLLRDHUP;
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        let ending = libc::POLLHUP;
+        let mut poll = libc::pollfd {
+            fd,
+            events: ending,
+            revents: 0,
+        };
+        let ready = unsafe { libc::poll(&raw mut poll, 1, 0) };
+        let closed =
+            asked != 0 || ready > 0 && poll.revents & (ending | libc::POLLHUP | libc::POLLERR) != 0;
+        Backlog { bytes, closed }
+    }
 }
 
 impl Read for Body {
@@ -497,7 +638,48 @@ fn read_head(wire: &mut Wire) -> io::Result<Framing> {
     })
 }
 
-fn begin_connect(addr: SocketAddr) -> io::Result<TcpStream> {
+fn receive_buffer(socket: &impl AsRawFd) -> io::Result<usize> {
+    let mut size: libc::c_int = 0;
+    let mut length = size_of_val(&size) as libc::socklen_t;
+    let read = unsafe {
+        libc::getsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            (&raw mut size).cast(),
+            &raw mut length,
+        )
+    };
+    if read != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(usize::try_from(size).unwrap_or(0) / KERNEL_SHARE)
+}
+
+static CLAMP_TOLD: AtomicUsize = AtomicUsize::new(0);
+
+fn bound_receive_buffer(socket: &impl AsRawFd, bytes: usize) -> io::Result<()> {
+    let size = libc::c_int::try_from(bytes).map_err(|_| ErrorKind::InvalidInput)?;
+    let set = unsafe {
+        libc::setsockopt(
+            socket.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_RCVBUF,
+            (&raw const size).cast(),
+            size_of_val(&size) as libc::socklen_t,
+        )
+    };
+    if set != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let held = receive_buffer(socket)?;
+    if held < bytes && CLAMP_TOLD.fetch_max(bytes, Ordering::Relaxed) < bytes {
+        eprintln!("stream: the kernel allows a receive buffer of {held} bytes, not {bytes}");
+    }
+    Ok(())
+}
+
+fn begin_connect(addr: SocketAddr, receive: usize) -> io::Result<TcpStream> {
     let family = if addr.is_ipv4() {
         libc::AF_INET
     } else {
@@ -512,6 +694,7 @@ fn begin_connect(addr: SocketAddr) -> io::Result<TcpStream> {
         return Err(io::Error::last_os_error());
     }
     let socket = unsafe { OwnedFd::from_raw_fd(socket) };
+    bound_receive_buffer(&socket, receive)?;
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     if unsafe { libc::fcntl(socket.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
         return Err(io::Error::last_os_error());
@@ -551,14 +734,14 @@ fn begin_connect(addr: SocketAddr) -> io::Result<TcpStream> {
 
 pub(crate) fn connect(
     addr: SocketAddr,
-    limit: Duration,
+    limits: Limits,
     cancel: &AtomicBool,
 ) -> Result<TcpStream, Refusal> {
     if cancel.load(Ordering::SeqCst) {
         return Err(Refusal::Cancelled);
     }
-    let deadline = Instant::now() + limit;
-    let stream = begin_connect(addr).map_err(|_| Refusal::Connect)?;
+    let deadline = Instant::now() + limits.connect;
+    let stream = begin_connect(addr, limits.receive).map_err(|_| Refusal::Connect)?;
     loop {
         if cancel.load(Ordering::SeqCst) {
             return Err(Refusal::Cancelled);
@@ -652,6 +835,7 @@ pub mod tests {
             handshake: Duration::from_millis(400),
             response: Duration::from_millis(400),
             stall: Duration::from_millis(300),
+            receive: SPEECH_RECEIVE_BYTES,
         }
     }
 
@@ -924,6 +1108,417 @@ pub mod tests {
         assert_eq!(fetching.join().unwrap(), Err(Refusal::Cancelled));
         assert!(started.elapsed() < Duration::from_millis(500));
         drop((listener, held));
+    }
+
+    fn media(text: &str) -> Result<MediaOrigin, String> {
+        MediaOrigin::parse(text)
+    }
+
+    #[test]
+    fn media_origin_policy() {
+        for good in [
+            "http://10.0.0.2:8095/media/",
+            "http://10.255.255.255:1/a/",
+            "http://172.16.0.2:80/a/b/",
+            "http://172.31.255.254:80/a/",
+            "http://192.168.0.2:8123/api/",
+            "http://[fd00::2]:8095/media/",
+            "http://[fc00::2]:1/x/",
+            "http://[fdff::2]:65535/x/y/",
+        ] {
+            assert!(media(good).is_ok(), "{good}");
+        }
+        for bad in [
+            "",
+            "10.0.0.2:8095/media/",
+            "https://10.0.0.2:8095/media/",
+            "HTTP://10.0.0.2:8095/media/",
+            "http://localhost:8095/media/",
+            "http://example.com:80/media/",
+            "http://nas.local:8095/media/",
+            "http://127.0.0.1:8095/media/",
+            "http://127.0.0.2:8095/media/",
+            "http://[::1]:8095/media/",
+            "http://169.254.169.254:80/media/",
+            "http://169.254.0.1:80/media/",
+            "http://[fe80::1]:80/media/",
+            "http://100.64.0.1:80/media/",
+            "http://100.127.255.254:80/media/",
+            "http://fd00::2:80/media/",
+            "http://fd00::2/media/",
+            "http://[::ffff:10.0.0.2]:80/media/",
+            "http://[::ffff:192.168.0.2]:80/media/",
+            "http://[::ffff:127.0.0.1]:80/media/",
+            "http://224.0.0.1:80/media/",
+            "http://239.255.255.250:1900/media/",
+            "http://[ff02::1]:80/media/",
+            "http://0.0.0.0:80/media/",
+            "http://[::]:80/media/",
+            "http://255.255.255.255:80/media/",
+            "http://8.8.8.8:80/media/",
+            "http://11.0.0.2:80/media/",
+            "http://172.15.255.254:80/media/",
+            "http://172.32.0.2:80/media/",
+            "http://192.167.0.2:80/media/",
+            "http://192.169.0.2:80/media/",
+            "http://[2001:db8::2]:80/media/",
+            "http://[fe00::2]:80/media/",
+            "http://[fb00::2]:80/media/",
+            "http://10.0.0.2/media/",
+            "http://10.0.0.2:/media/",
+            "http://10.0.0.2:0/media/",
+            "http://10.0.0.2:080/media/",
+            "http://10.0.0.2:65536/media/",
+            "http://10.0.0.2:8x/media/",
+            "http://[fd00::2]/media/",
+            "http://010.0.0.2:80/media/",
+            "http://10.0.0.2:8095",
+            "http://10.0.0.2:8095/",
+            "http://10.0.0.2:8095//",
+            "http://10.0.0.2:8095/media",
+            "http://10.0.0.2:8095/media/?x=1/",
+            "http://10.0.0.2:8095/media?x=1/",
+            "http://10.0.0.2:8095/media/#x/",
+            "http://10.0.0.2:8095/media/?/",
+            "http://10.0.0.2:8095/media/../",
+            "http://10.0.0.2:8095/media/./",
+            "http://10.0.0.2:8095/../media/",
+            "http://10.0.0.2:8095/media/%2e%2e/",
+            "http://10.0.0.2:8095/media/%2E/",
+            "http://10.0.0.2:8095/media/%2f/",
+            "http://10.0.0.2:8095/media/%5C/",
+            "http://10.0.0.2:8095/media\\x/",
+            "http://10.0.0.2:8095/me//dia/",
+            "http://user@10.0.0.2:8095/media/",
+            "http://user:secret@10.0.0.2:8095/media/",
+            "http://10.0.0.2:8095@10.0.0.3:80/media/",
+        ] {
+            assert!(media(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_media_origin_refuses_everything_outside_its_prefix() {
+        for text in [
+            "http://10.0.0.2:8095/media/",
+            "http://[fd00::2]:8095/media/",
+        ] {
+            let origin = media(text).unwrap();
+            let origin = origin.origin();
+            let host = text.trim_end_matches("media/");
+            assert_eq!(
+                origin.admit(&format!("{host}media/a.wav?token=abc")),
+                Ok("/media/a.wav?token=abc")
+            );
+            assert_eq!(
+                origin.admit(&format!("{host}media/sub/a.wav")),
+                Ok("/media/sub/a.wav")
+            );
+            assert!(!origin.secured());
+            for bad in [
+                "http://10.0.0.3:8095/media/a.wav",
+                "http://[fd00::3]:8095/media/a.wav",
+                "http://10.0.0.2:8096/media/a.wav",
+                "http://[fd00::2]:8096/media/a.wav",
+                "http://10.0.0.2/media/a.wav",
+                "http://[::ffff:10.0.0.2]:8095/media/a.wav",
+                "http://127.0.0.1:8095/media/a.wav",
+                "https://10.0.0.2:8095/media/a.wav",
+                "https://[fd00::2]:8095/media/a.wav",
+                "http://10.0.0.2:8095/other/a.wav",
+                "http://10.0.0.2:8095/medi/a.wav",
+                "http://10.0.0.2:8095/mediax/a.wav",
+                "http://10.0.0.2:8095/media",
+                "http://10.0.0.2:8095/",
+                "http://10.0.0.2:8095/media/../a.wav",
+                "http://10.0.0.2:8095/media/%2e%2e/a.wav",
+                "http://10.0.0.2:8095/media/%2fa.wav",
+                "http://10.0.0.2:8095/media/a.wav#f",
+                "http://10.0.0.2:8095/media//a.wav",
+                "http://user@10.0.0.2:8095/media/a.wav",
+                "http://10.0.0.2:8095@10.0.0.3:8095/media/a.wav",
+                "http://10.0.0.2:8095/media/a b.wav",
+            ] {
+                assert_eq!(
+                    origin.admit(bad),
+                    Err(Refusal::NotApproved),
+                    "{text}: {bad}"
+                );
+            }
+        }
+    }
+
+    fn held(head: &'static [u8], body: Vec<u8>) -> (Script, mpsc::Sender<()>) {
+        let (hold, release) = mpsc::channel::<()>();
+        let script = serve(move |mut s| {
+            s.write_all(head).unwrap();
+            s.write_all(&body).unwrap();
+            let _ = release.recv_timeout(Duration::from_secs(5));
+        });
+        (script, hold)
+    }
+
+    fn opened(addr: SocketAddr, limits: Limits) -> Body {
+        fetch(
+            &origin(addr),
+            "/announce/a.wav",
+            limits,
+            Arc::new(AtomicBool::new(false)),
+            &Order::now(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn the_receive_buffer_is_bounded_for_speech_and_for_media() {
+        assert_eq!(Limits::default().receive, 64 * 1024);
+        assert_eq!(Limits::media().receive, 196_608);
+        assert_eq!(Limits::media().response, Duration::from_secs(25));
+        assert_eq!(Limits::media().stall, Duration::from_secs(15));
+        for expected in [Limits::default().receive, Limits::media().receive] {
+            let (script, hold) = held(b"HTTP/1.1 200 OK\r\n\r\n", Vec::new());
+            let limits = Limits {
+                receive: expected,
+                ..quick()
+            };
+            let body = opened(script.addr, limits);
+            let capacity = body.capacity();
+            assert!(capacity > 0, "{expected}: the buffer cannot be read back");
+            assert!(capacity <= expected, "{expected}: {capacity}");
+            drop(hold);
+        }
+        let (script, hold) = held(b"HTTP/1.1 200 OK\r\n\r\n", Vec::new());
+        let small = Limits {
+            receive: 4096,
+            ..quick()
+        };
+        let capacity = opened(script.addr, small).capacity();
+        assert!(
+            capacity > 0 && capacity < Limits::default().receive,
+            "{capacity}"
+        );
+        drop(hold);
+    }
+
+    #[test]
+    fn within_ends_a_silent_peer_at_its_deadline_with_the_given_refusal() {
+        for kind in [Refusal::Stalled, Refusal::ResponseTimeout] {
+            let (script, hold) = held(b"HTTP/1.1 200 OK\r\n\r\nsome", Vec::new());
+            let mut body = opened(script.addr, quick());
+            let mut four = [0u8; 4];
+            body.read_exact(&mut four).unwrap();
+            let started = Instant::now();
+            body.within(started + Duration::from_millis(700), kind);
+            let error = body.read(&mut four).unwrap_err();
+            assert_eq!(Refusal::from_io(&error), kind);
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed >= Duration::from_millis(650) && elapsed < Duration::from_millis(1000),
+                "{kind:?}: {elapsed:?}"
+            );
+            drop(hold);
+        }
+    }
+
+    #[test]
+    fn within_ends_a_trickling_peer_at_its_deadline() {
+        for kind in [Refusal::Stalled, Refusal::ResponseTimeout] {
+            let (hold, release) = mpsc::channel::<()>();
+            let script = serve(move |mut s| {
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+                for _ in 0..100 {
+                    if s.write_all(b"x").is_err() {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(20));
+                }
+                let _ = release.recv_timeout(Duration::from_secs(5));
+            });
+            let mut body = opened(script.addr, quick());
+            let started = Instant::now();
+            body.within(started + Duration::from_millis(300), kind);
+            let mut sink = Vec::new();
+            let error = body.read_to_end(&mut sink).unwrap_err();
+            assert_eq!(Refusal::from_io(&error), kind);
+            let elapsed = started.elapsed();
+            assert!(
+                elapsed >= Duration::from_millis(280) && elapsed < Duration::from_millis(600),
+                "{kind:?}: {elapsed:?}"
+            );
+            assert!(
+                !sink.is_empty(),
+                "the bytes that arrived were not delivered"
+            );
+            drop(hold);
+        }
+    }
+
+    #[test]
+    fn within_replaces_the_stall_limit() {
+        let (script, hold) = held(b"HTTP/1.1 200 OK\r\n\r\nsome", Vec::new());
+        let mut body = opened(script.addr, quick());
+        let mut four = [0u8; 4];
+        body.read_exact(&mut four).unwrap();
+        let started = Instant::now();
+        body.within(
+            started + Duration::from_millis(800),
+            Refusal::ResponseTimeout,
+        );
+        let error = body.read(&mut four).unwrap_err();
+        assert_eq!(Refusal::from_io(&error), Refusal::ResponseTimeout);
+        assert!(started.elapsed() >= Duration::from_millis(750));
+        drop(hold);
+    }
+
+    fn wait_for(mut done: impl FnMut() -> bool) {
+        let limit = Instant::now() + Duration::from_secs(3);
+        while !done() {
+            assert!(Instant::now() < limit, "the condition never held");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn the_backlog_counts_what_waits_in_the_kernel_and_sees_a_closed_peer() {
+        let (hold, release) = mpsc::channel::<()>();
+        let script = serve(move |mut s| {
+            s.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+            let _ = release.recv_timeout(Duration::from_secs(5));
+            s.write_all(&vec![7u8; 20_000]).unwrap();
+            let _ = release.recv_timeout(Duration::from_secs(5));
+        });
+        let mut body = opened(script.addr, quick());
+        assert_eq!(
+            body.backlog(),
+            Backlog {
+                bytes: 0,
+                closed: false
+            }
+        );
+        hold.send(()).unwrap();
+        wait_for(|| body.backlog().bytes >= 20_000);
+        let waiting = body.backlog();
+        assert_eq!(
+            waiting,
+            Backlog {
+                bytes: 20_000,
+                closed: false
+            }
+        );
+        let mut taken = [0u8; 100];
+        body.read_exact(&mut taken).unwrap();
+        assert!(taken.iter().all(|byte| *byte == 7));
+        let rest = body.backlog();
+        assert!(
+            rest.bytes < 20_000 && rest.bytes >= 20_000 - 1024 - 100 && !rest.closed,
+            "{rest:?}"
+        );
+        hold.send(()).unwrap();
+        wait_for(|| body.backlog().closed);
+        assert_eq!(
+            body.backlog(),
+            Backlog {
+                bytes: rest.bytes,
+                closed: true
+            }
+        );
+        let mut all = Vec::new();
+        body.read_to_end(&mut all).unwrap();
+        assert_eq!(all.len(), 19_900);
+        drop(script);
+    }
+
+    #[test]
+    fn the_backlog_of_a_peer_that_closes_at_once_is_closed_and_empty() {
+        let script = serve(|mut s| s.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap());
+        let body = opened(script.addr, quick());
+        wait_for(|| body.backlog().closed);
+        assert_eq!(body.backlog().bytes, 0);
+    }
+
+    fn pair(host: &str) -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind(format!("{host}:0")).unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server, _) = listener.accept().unwrap();
+        (client, server)
+    }
+
+    #[test]
+    fn a_peer_on_the_same_address_is_not_foreign() {
+        let (client, server) = pair("127.0.0.1");
+        assert!(!peer_is_foreign(&client));
+        assert!(!peer_is_foreign(&server));
+        if TcpListener::bind("[::1]:0").is_ok() {
+            let (client, server) = pair("[::1]");
+            assert!(!peer_is_foreign(&client));
+            assert!(!peer_is_foreign(&server));
+        }
+    }
+
+    #[test]
+    fn a_peer_on_another_address_is_foreign() {
+        let (client, _server) = pair("127.0.0.2");
+        assert_ne!(
+            client.local_addr().unwrap().ip(),
+            client.peer_addr().unwrap().ip()
+        );
+        assert!(peer_is_foreign(&client));
+    }
+
+    #[test]
+    fn a_foreign_origin_refuses_a_peer_that_is_the_local_host() {
+        let script = serve(|mut s| {
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\nabc");
+        });
+        let foreign = Origin {
+            foreign: true,
+            ..origin(script.addr)
+        };
+        let result = fetch(
+            &foreign,
+            "/announce/a.wav",
+            quick(),
+            Arc::new(AtomicBool::new(false)),
+            &Order::now(),
+        )
+        .map(|_| ());
+        assert_eq!(result, Err(Refusal::NotApproved));
+        assert_eq!(script.handle.join().unwrap(), Some(String::new()));
+    }
+
+    #[test]
+    fn a_foreign_origin_on_another_address_is_fetched() {
+        let listener = TcpListener::bind("127.0.0.2:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let head = read_request(&mut stream);
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc")
+                .unwrap();
+            head
+        });
+        let foreign = Origin {
+            foreign: true,
+            ..origin(addr)
+        };
+        let mut body = fetch(
+            &foreign,
+            "/announce/a.wav",
+            quick(),
+            Arc::new(AtomicBool::new(false)),
+            &Order::now(),
+        )
+        .unwrap();
+        let mut all = Vec::new();
+        body.read_to_end(&mut all).unwrap();
+        assert_eq!(all, b"abc");
+        assert!(
+            handle
+                .join()
+                .unwrap()
+                .starts_with("GET /announce/a.wav HTTP/1.1\r\n")
+        );
     }
 
     #[test]

@@ -40,6 +40,16 @@ PRIVATE_IP = re.compile(
 LOCAL_IPV6 = re.compile(r"(?<![0-9A-Za-z:])f[cd][0-9a-f]{2}:[0-9a-f:]*[0-9a-f]", re.IGNORECASE)
 KEY_BASE64 = re.compile(r"(?<![0-9A-Za-z+/=])[A-Za-z0-9+/]{43}=(?![0-9A-Za-z=])")
 NETWORK_BASES = {"10.0.0.0", "172.16.0.0", "192.168.0.0", "100.64.0.0"}
+MEDIA_SOURCE_FILES = {
+    "agent/src/announce/deck_tests.rs", "agent/src/http_source.rs", "agent/src/main.rs",
+    "agent/src/speaker_cli.rs", "docs/media-player.md",
+    "tools/check-repo.py",
+}
+MEDIA_SOURCE_EXAMPLES = {
+    "10.0.0.2", "10.0.0.3", "10.255.255.255", "10.77.0.1", "10.77.0.2", "100.127.255.254", "100.64.0.1",
+    "100.64.0.2", "172.16.0.2", "172.31.255.254", "192.168.0.2", "fc00::2", "fd00:0:0:0:0:0:0:2", "fd00::2",
+    "fd00::2:80", "fd00::3", "fdff::2",
+}
 PATTERNS = (
     ("private key", re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY(?: BLOCK)?-----(?![\"'])|b3BlbnNzaC1rZXktdjE[A]")),
     ("token", re.compile(
@@ -118,6 +128,7 @@ def sample_key(value):
 
 def check_private(texts, report):
     for name, text in texts.items():
+        examples = MEDIA_SOURCE_EXAMPLES if name in MEDIA_SOURCE_FILES else set()
         if "\r\n" in text:
             report(name, 0, "CRLF line ends")
         for number, line in enumerate(text.split("\n"), 1):
@@ -125,9 +136,9 @@ def check_private(texts, report):
                 report(name, number, "merge conflict marker")
             if any(not placeholder_mac(match.group()) for match in MAC.finditer(line)):
                 report(name, number, "MAC address")
-            if any(match.group() not in NETWORK_BASES for match in PRIVATE_IP.finditer(line)):
+            if any(match.group() not in NETWORK_BASES | examples for match in PRIVATE_IP.finditer(line)):
                 report(name, number, "private IPv4 address")
-            if LOCAL_IPV6.search(line):
+            if any(match.group() not in examples for match in LOCAL_IPV6.finditer(line)):
                 report(name, number, "private IPv6 address")
             if any(not sample_key(match.group()) for match in KEY_BASE64.finditer(line)):
                 report(name, number, "base64 key")

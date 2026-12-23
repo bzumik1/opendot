@@ -2,8 +2,8 @@
 
 use crate::{
     announce::Player,
-    http_source::Origin,
-    output::{Order, Output, Playback},
+    http_source::{MediaOrigin, Origin},
+    output::{Order, Output, Playback, Transport},
     speaker::Ceiling,
     stop::Closing,
     voice::Voice,
@@ -21,6 +21,7 @@ const SETTLE: Duration = Duration::from_millis(3500);
 pub struct Setup {
     pub ceiling: Ceiling,
     pub sources: Vec<Origin>,
+    pub media: Vec<MediaOrigin>,
 }
 
 pub struct Installed {
@@ -53,6 +54,12 @@ impl Playback for Unavailable {
         Err("the speaker is unavailable".into())
     }
 
+    fn enqueue(&self, _url: &str, _order: Order) -> Result<(), String> {
+        Err("the speaker is unavailable".into())
+    }
+
+    fn transport(&self, _transport: Transport) {}
+
     fn stop(&self) {}
 }
 
@@ -71,6 +78,7 @@ pub fn parse(tail: &[OsString]) -> Result<Option<Setup>, String> {
     let mut selected = false;
     let mut ceiling = None;
     let mut sources = Vec::new();
+    let mut media = Vec::new();
     #[cfg(feature = "announce-https")]
     let mut secure = crate::Secure::default();
     let mut args = tail.iter();
@@ -100,6 +108,7 @@ pub fn parse(tail: &[OsString]) -> Result<Option<Setup>, String> {
             #[cfg(feature = "announce-https")]
             "--announce-ca" => secure.ca = Some(value.into()),
             "--announce-source" => sources.push(Origin::parse(value)?),
+            "--media-source" => MediaOrigin::add(&mut media, value)?,
             _ => return Err(format!("unknown option {flag}")),
         }
     }
@@ -111,12 +120,14 @@ pub fn parse(tail: &[OsString]) -> Result<Option<Setup>, String> {
     Ok(Some(Setup {
         ceiling: ceiling.unwrap_or(Ceiling::new(crate::speaker::DEFAULT_CEILING)?),
         sources,
+        media,
     }))
 }
 
 #[cfg(all(feature = "speaker-output", any(opendot_aloop, opendot_ul9)))]
 pub fn build(
     sources: Vec<Origin>,
+    media: Vec<MediaOrigin>,
     ceiling: Ceiling,
     output: Arc<Output>,
     voice: Option<Arc<Voice>>,
@@ -126,13 +137,14 @@ pub fn build(
         .and_then(|board| Speaker::new(board, ceiling))
         .map_err(Failure::Unavailable)?;
     eprintln!("output: speaker, ceiling {} dBFS", ceiling.dbfs());
-    crate::player_with_sink(sources, Box::new(speaker), output, voice, true)
+    crate::player_with_sink(sources, media, Box::new(speaker), output, voice, true)
         .map_err(Failure::Unbuildable)
 }
 
 #[cfg(not(any(opendot_aloop, opendot_ul9)))]
 pub fn build(
     _sources: Vec<Origin>,
+    _media: Vec<MediaOrigin>,
     _ceiling: Ceiling,
     _output: Arc<Output>,
     _voice: Option<Arc<Voice>>,
@@ -146,6 +158,7 @@ pub fn install(setup: Setup, voice: &Arc<Voice>) -> Result<Installed, String> {
     let output = Arc::new(Output::default());
     let built = build(
         setup.sources,
+        setup.media,
         setup.ceiling,
         Arc::clone(&output),
         Some(Arc::clone(voice)),
@@ -253,16 +266,19 @@ mod tests {
             SOURCE,
             "--announce-source",
             "http://127.0.0.1:8001/other/",
+            "--media-source",
+            "http://10.0.0.2:8097/flow/",
         ]))
         .unwrap()
         .unwrap();
         assert_eq!(setup.ceiling.dbfs(), -20);
         assert_eq!(setup.sources.len(), 2);
+        assert_eq!(setup.media.len(), 1);
     }
 
     #[test]
     fn everything_else_is_refused_with_a_plain_reason() {
-        let cases: [(&[&str], &str); 9] = [
+        let cases: [(&[&str], &str); 11] = [
             (
                 &["--output", "speaker"],
                 "--output speaker needs --announce-source",
@@ -331,6 +347,26 @@ mod tests {
                 "the announcement source must be http://LOOPBACK-IP:PORT/PATH/",
             ),
             (&["--output"], "--output needs a UTF-8 value"),
+            (
+                &[
+                    "--output",
+                    "speaker",
+                    "--media-source",
+                    "http://10.0.0.2:8097/flow/",
+                ],
+                "--output speaker needs --announce-source",
+            ),
+            (
+                &[
+                    "--output",
+                    "speaker",
+                    "--announce-source",
+                    SOURCE,
+                    "--media-source",
+                    "http://8.8.8.8:8097/flow/",
+                ],
+                "the media source must be an RFC 1918 or fc00::/7 address",
+            ),
         ];
         for (args, expected) in cases {
             assert_eq!(
@@ -407,6 +443,8 @@ mod tests {
         let refusal = Err("the speaker is unavailable".to_string());
         assert_eq!(installed.playback.announce("u", Order::now()), refusal);
         assert_eq!(installed.playback.play("u", Order::now()), refusal);
+        assert_eq!(installed.playback.enqueue("u", Order::now()), refusal);
+        installed.playback.transport(Transport::Play);
         installed.playback.stop();
         assert_eq!(link.pending_problem(), Some(true));
         assert!(voice.set_speaker(Arc::new(Mute)));

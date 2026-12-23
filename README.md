@@ -97,7 +97,7 @@ The default agent has no voice, sound or lights. Cargo features and build option
 | `--voice synthetic` | An Assist satellite that sends generated audio | [voice satellite](docs/voice-satellite.md) |
 | `simulated-voice-input` | The microphone path and wake word with generated frames | [voice input](docs/voice-input.md), [wake word](docs/wake-word.md) |
 | `simulated-peripherals` | Simulated buttons, Mute, ring and volume | [peripherals](docs/voice-peripherals.md) |
-| `announce`, `announce-https` | Announcements to an output without sound | [announcements](docs/announcements.md) |
+| `announce`, `announce-https` | Announcements, and music from Home Assistant or Music Assistant, to an output without sound | [announcements](docs/announcements.md), [media player](docs/media-player.md) |
 | `weekly-lab` | Weekly flash reads in an emulated guest | [weekly reads](docs/weekly-boot-reads.md) |
 | `OPENDOT_UL9_BUTTON=1`, `OPENDOT_UL9_RING=1` | A second agent for the real microphone in the image, never started by itself and stopped by the Mute gate | [voice input](docs/voice-input.md#dedicated-ul9-agent) |
 | `OPENDOT_SATELLITE=1` | The voice satellite as a service that starts at boot. Its microphone stays closed until the Mute evidence is supplied | [satellite](docs/satellite.md) |
@@ -130,7 +130,7 @@ Good places to start in the documentation:
 - **Safety:** [recovery limits](docs/recovery-limits.md), [release checklist](docs/release-readiness.md), [security policy](SECURITY.md)
 - **Boot and updates:** [U-Boot](docs/mainline-uboot.md), [signatures](docs/fit-signatures.md), [key policy](docs/fit-key-lifecycle.md), [slot record](docs/bootctl.md), [updates from Home Assistant](docs/ota-home-assistant.md), [repeated updates](docs/ota-rounds.md), [NAND tests](docs/ubi-current-results.md), [updates on an Echo](docs/ota-device.md), its [lab](docs/ota-device-lab.md), [keys](docs/ota-keys.md) and [controller](docs/ota-controller-placement.md), [quality of the Home Assistant integrations](docs/ha-integrations-quality.md), [slot writes](docs/ota-ebch-hardening.md), [U-Boot updates](docs/uboot-wifi-ota.md), [safety audit](docs/ota-safety-audit.md), [watchdog](docs/watchdog-restart.md), [Wi-Fi recovery](docs/wifi-recovery.md)
 - **Image:** [Buildroot](docs/buildroot.md), [writable data](docs/writable-userdata.md), [integration record](docs/cannoli-integration-20261219.md), [HTTPS profile](docs/agent-image-https.md), [notices](docs/agent-notices.md)
-- **Voice and sound:** [satellite](docs/satellite.md), [microphones](docs/mic.md), [Mute evidence](docs/mute-evidence.md), [voice input](docs/voice-input.md), [audio output](docs/audio.md), [first speaker test](docs/speaker-first-test.md), [virtual player](docs/player-loop.md), [LED ring and sensors](docs/peripherals.md)
+- **Voice and sound:** [satellite](docs/satellite.md), [microphones](docs/mic.md), [Mute evidence](docs/mute-evidence.md), [voice input](docs/voice-input.md), [media player](docs/media-player.md), [audio output](docs/audio.md), [first speaker test](docs/speaker-first-test.md), [virtual player](docs/player-loop.md), [LED ring and sensors](docs/peripherals.md)
 - **Project:** [contributing](CONTRIBUTING.md), [licensing](docs/licensing.md), [upstream register](docs/upstream.md), [repository checks](docs/repo-checks.md), [audit of December 2026](docs/opensource-audit.md)
 
 ## Licence

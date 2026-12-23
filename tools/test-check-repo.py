@@ -103,6 +103,15 @@ class CheckRepo(unittest.TestCase):
         self.write("a.txt", "aa:bb:cc:dd:ee:ff 02:00:00:00:00:07 10.0.0.0/8 192.168.0.0/16 127.0.0.1 192.0.2.1 2001:db8::1 AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=\n")
         self.assertEqual(self.problems(), [])
 
+    def test_media_source_examples_count_only_in_their_files(self):
+        example = ".".join(["10", "0", "0", "2"])
+        other = ".".join(["10", "0", "0", "9"])
+        self.write("agent/src/http_source.rs", f'const A: &str = "{example}";\nconst B: &str = "{other}";\n')
+        self.write("a.txt", f"{example}\n")
+        self.assertEqual(self.problems(), [
+            "a.txt:1: private IPv4 address", "agent/src/http_source.rs:2: private IPv4 address",
+        ])
+
     def test_links(self):
         self.write("docs/b.md", "# One `two`, three\n# Same\n# Same\n```\n# Not a heading\n```\n")
         self.write("a.md", "\n".join([
