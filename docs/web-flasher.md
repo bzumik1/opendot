@@ -18,7 +18,7 @@ You need all of this. The tool cannot do any of it for you.
 - An Echo Dot 5th generation, opened, with its service USB pads wired to a USB data cable. This is a one-time hardware job.
 - A unit that is **already unlocked** and can start the OpenDot U-Boot from RAM with your own method. That U-Boot shows up as fastboot `18d1:4ee0` ([mainline U-Boot](mainline-uboot.md)).
 - A working OpenDot baseline in slot A with SSH, and OpenDot U-Boot in both copies. A unit with stock software gets "not supported" and no write.
-- The flasher image of the USB flasher kit, the U-Boot file, a release folder with `SHA256SUMS`, and the signed list `approved`.
+- The flasher image of the USB flasher kit, the U-Boot file or the stamped pair of U-Boot files, a release folder with `SHA256SUMS`, and the signed list `approved`.
 - A computer on mains power with sleep switched off, and about 2 GB of free space; better also a second disk for a copy of the backup.
 
 ### No bypass
@@ -54,6 +54,8 @@ tools/opendot-flasher/install.sh --cli --session DIR --copy-to OTHER_DISK_DIR \
   --flasher FILE --package DIR --approved FILE --uboot FILE --keys DIR
 ```
 
+A release with a stamped pair takes `--uboot-a FILE --uboot-b FILE` in place of `--uboot FILE`. Without any of them the program asks which of the two the release has.
+
 `status --session DIR` shows where a session stands, `verify-backup --session DIR` hashes the backup again, and `record` writes a slot record file. `--help` lists every option.
 
 Some answers have to be typed in full, so that Enter alone never does something you did not mean:
@@ -76,7 +78,7 @@ While `serve` runs, Enter in its terminal shows a new link with a fresh code, fo
 3. **Backup.** The whole NAND with OOB. It cannot be skipped.
 4. **Release.** Every file is checked against `SHA256SUMS` and the signed list.
 5. **Keys.** Keys for this Echo are made on your computer.
-6. **Install.** Slot B, proof, slot A, proof, first U-Boot copy, proof, second U-Boot copy.
+6. **Install.** Slot B, proof, slot A, proof, then U-Boot: the first copy, proof, the second copy; or both copies of a stamped pair, then the proof.
 7. **Go back.** One button starts it, at any time after the flash was first opened. Before that nothing was written, so there is nothing to bring back.
 8. **Wi-Fi and Home Assistant.**
 
@@ -86,7 +88,7 @@ If the flasher already runs, for example after a pulled cable or a lost tab, cho
 
 ### Sessions in the downloads folder
 
-A browser without folder access can only offer downloads, and it does not tell the page whether a file reached the disk. The tool therefore asks for every file again, hashes it and counts it only then. Files are offered at most four per second, because Chrome silently drops a faster burst; "Download these files again" repeats the ones that are missing. To open such a session again after the flash was opened, choose all its files together: the session file, the whole backup, the old volumes, the records, the saved settings and the new U-Boot. The keys are among the downloads as plain files; move them to a private place and keep them out of a folder that is copied to a cloud service.
+A browser without folder access can only offer downloads, and it does not tell the page whether a file reached the disk. The tool therefore asks for every file again, hashes it and counts it only then. Files are offered at most four per second, because Chrome silently drops a faster burst; "Download these files again" repeats the ones that are missing. To open such a session again after the flash was opened, choose all its files together: the session file, the whole backup, the old volumes, the records, the saved settings and the new U-Boot files. The keys are among the downloads as plain files; move them to a private place and keep them out of a folder that is copied to a cloud service.
 
 The journal is kept in the storage of this browser (IndexedDB) after every change. It holds hashes and the position in the plan, no keys. It is also a file: before the first command that can write to the Echo, and again before `provision`, the current `opendot--session-NNNN.json` must be on the disk and chosen again. To go on later, choose all `opendot--…` files under "Files of an earlier session". The highest number wins, and a newer journal in the browser wins over an older file. If the browser has lost its data, the file alone leads back to the way back.
 
@@ -124,18 +126,28 @@ The released image does not start the [Improv service](improv-ble.md) yet, so th
 | `fit-1` … `fit-3` | Three cold starts and one trial of A | `/chosen/opendot,fit-sha256` equal to the FIT that was written |
 | `uboot-b`, `final` | Second U-Boot copy; last cold start | `VERIFIED`; report |
 
-The shorter order "slot B, cold start, slot A, cold start, `uboot_a`, `fit-sha256`, `uboot_b`" is kept. The extra records, trials and cold starts are those of [the update plan](non-usb-update-plan.md) and stand inside the checkpoints.
+With a stamped pair two of these steps do something else, at the same positions ([below](#one-u-boot-file-or-a-stamped-pair)):
 
-Steps that need nothing from you follow each other after one click. They always stop before a `uboot_*` write.
+| Step | With a pair | What must hold to go on |
+|---|---|---|
+| `uboot-a` | Both copies, with `write-pair` | Both slots verified again just before; `VERIFIED` for each copy and for the pair |
+| `fit-1` | Cold start | As above, and the U-Boot that started is copy A of this pair |
+| `uboot-b` | Both copies compared once more, with `verify-pair`; nothing is written | `VERIFIED PAIR` |
+
+The shorter order "slot B, cold start, slot A, cold start, `uboot_a`, `fit-sha256`, `uboot_b`" is kept for a single U-Boot file. The extra records, trials and cold starts are those of [the update plan](non-usb-update-plan.md) and stand inside the checkpoints.
+
+Steps that need nothing from you follow each other after one click. They always stop before a step that writes or compares `uboot_*`.
 
 ### Reports
 
-A checkpoint is passed with evidence, not with a click. The page shows one read-only command for the SSH session of the running Echo. It prints one line `OPENDOT-REPORT 1 …` with the slot, trial, record sequence, boot reason, FIT hash, boot id, uptime and a hash of the MAC address with a nonce of the session, plus a check sum. The engine compares every field with what the plan expects. A boot id counts only once, so an old report cannot pass a new checkpoint. The MAC address itself is not in the line, but treat the report as private anyway.
+A checkpoint is passed with evidence, not with a click. The page shows one read-only command for the SSH session of the running Echo. It prints one line `OPENDOT-REPORT 1 …` with the slot, trial, record sequence, boot reason, FIT hash, build of U-Boot, boot id, uptime and a hash of the MAC address with a nonce of the session, plus a check sum. The engine compares every field with what the plan expects. A boot id counts only once, so an old report cannot pass a new checkpoint. The MAC address itself is not in the line, but treat the report as private anyway.
 
 What a report cannot prove:
 
 - **That the power was off.** It proves a new boot of the expected slot, not that you pulled the plug instead of restarting. The page asks for ten seconds without power, and that part is your word.
-- **That the new U-Boot build starts from NAND.** The `dryrun` step starts a U-Boot from RAM and reads its slot decision. It shows that the decision is right for the present record; it does not show that the RAM copy is the same build as the container that is written next. The proof for the written copy is `fit-1` to `fit-3`, and until they pass `uboot_b` keeps the old build.
+- **That the new U-Boot build starts from NAND.** The `dryrun` step starts a U-Boot from RAM and reads its slot decision. It shows that the decision is right for the present record; it does not show that the RAM copy is the same build as the container that is written next. The proof for the written copy is `fit-1` to `fit-3`. With a single file `uboot_b` keeps the old build until they pass. With a pair both copies are new by then.
+- **That copy B of a pair starts.** The stamp in the report names the copy that started. The plan expects copy A, and copy B is only read back.
+- **Why copy B of a pair started.** BL2 chooses the copy from its own record in `misc`. Neither `write-pair` nor this tool reads that record first. If copy B starts, copy A may be broken, or this Echo may be set to begin with copy B. How BL2 chooses is still open (question Q5 in [mainline-uboot.md](mainline-uboot.md#8-open-questions)). The checkpoint stops in both cases. In the RAM flasher `opendot-flash block status UNIT_SHA256`, after `detach` and with the SHA-256 of `idme_nand` that also `attach` takes, prints which copy BL2 looks at first; look there before you write U-Boot again.
 
 ### What can never be written
 
@@ -143,7 +155,31 @@ The engines can write `uboot_a`, `uboot_b`, `boot_a`, `boot_b`, `system_a`, `sys
 
 ### U-Boot files and the anti-rollback version
 
-A U-Boot container is accepted only if its FIT carries `anti-rollback-version` and every such property is exactly 2. Missing, lower, higher or of the wrong length: refused. A higher number would burn an eFuse, which has no way back. Every configuration of the FIT must declare it, `conf-1` must exist, and after the FIT the container holds only zeros. The check runs when the release is chosen and once more directly before each `uboot_a` and `uboot_b` write, on the same bytes that are sent. The two old U-Boots of the backup must pass it too before anything is written, because the flasher would refuse to bring back one that does not.
+A U-Boot container is accepted only if its FIT carries `anti-rollback-version` and every such property is exactly 2. Missing, lower, higher or of the wrong length: refused. A higher number would burn an eFuse, which has no way back. Every configuration of the FIT must declare it, `conf-1` must exist, and after the FIT the container holds only zeros. The rules are those of `check_uboot.py` of the kit, and the texts of both engines name the same reasons. The check runs when the release is chosen and once more directly before each write of a U-Boot copy, on the same bytes that are sent. The two old U-Boots of the backup must pass it too before anything is written, because the flasher would refuse to bring back one that does not.
+
+### One U-Boot file or a stamped pair
+
+A release has one of the two, never both:
+
+| | One file | A stamped pair |
+|---|---|---|
+| Files | one container without a stamp | `uboot_a.fit` and `uboot_b.fit` from one run of [`make-uboot-pair.sh`](../tools/make-uboot-pair.sh) |
+| What you enter | one SHA-256 | one SHA-256 for each copy |
+| Writing | `uboot_a`, three cold starts, then `uboot_b` with the same file | both in one step with `write-pair` |
+| Updates of U-Boot over Wi-Fi | not possible without a later step over USB | what the stamp is made for |
+
+**With a pair the Echo does not start between the two copies.** The kit has no command that writes one half alone, because two halves of different builds would leave a unit without U-Boot updates. When the Echo first starts with the new U-Boot, both copies are therefore new, and only the service USB connection can repair one that does not start. The plan of the kit asks for a fresh start of the RAM flasher from power off directly before `write-pair`, as a proof that this connection works. The steps `dryrun` and `attach-4` are that start: they stand directly before the write, after the Echo has run from its own flash. The page says all this at the choice of the files and again at the step, and the terminal asks for `yes`.
+
+What both engines refuse before the first write, and again on the bytes that are sent:
+
+- one half of a pair as the single file, and an unstamped file as a half;
+- only one of the two files, or a single file together with a pair;
+- exchanged halves, two files with the same stamp, halves of two builds, or halves that differ in anything but the slot, the id and the hashes that follow from them;
+- a container whose hashes, load address, size or number of parts `opendot-uboot` would not accept.
+
+Two limits remain. As in the kit, `write-pair` does not look at the public keys that the loader carries; `opendot-uboot describe` does that on the workstation, before the SHA-256 values are published. And a new session starts only from the U-Boot in `knownUboot` of `plan.json`, the same file in both copies: an Echo that already holds a stamped pair is refused as a baseline, and U-Boot updates over Wi-Fi are its way on.
+
+After the cold start the report must name the id of copy A, which the U-Boot leaves in `/chosen/opendot,uboot-build`. Three answers stop the session there, each with its own text: copy B started instead of copy A; another U-Boot started; or, after a single file, a stamped one.
 
 ## Backup and way back
 
@@ -171,12 +207,11 @@ After a successful installation this file stays on the Echo. It holds the old AP
 
 ### Going back
 
-The order is that of `opendot-flash rollback`: `rollback begin`, `uboot_a`, `uboot_b` (`uboot_b` first if only `uboot_a` is sound), then the spare slot, its record, the other slot, the saved `cache` and at last `userdata`. Each step is read back. The Echo itself says which step is next and the page follows; after a restart the sequence begins again from the first step. To start it, type `GO BACK`. After the last step the page asks for a report of the old software. If the Echo does not start, type `GO BACK` again there: the whole sequence is written once more.
+The order is that of `opendot-flash rollback`: `rollback begin`, both U-Boots (`uboot_a` first as a rule, see below), then the spare slot, its record, the other slot, the saved `cache` and at last `userdata`. Each step is read back. The Echo itself says which step is next and the page follows; after a restart the sequence begins again from the first step. To start it, type `GO BACK`. After the last step the page asks for a report of the old software. If the Echo does not start, type `GO BACK` again there: the whole sequence is written once more.
 
-If a U-Boot copy is torn, the page says **keep the power on** and offers only the step that repairs it:
+It works from every state that an installation can leave: the old copies, one new copy, a whole pair, and a pair that a power cut stopped between the copies or inside one. `rollback begin` reads both copies and begins with the one that does not start. If only `uboot_a` is whole, that is `uboot_b`; in every other case it is `uboot_a`.
 
-- `uboot_b` torn, `uboot_a` whole: the old file goes to `uboot_b` first, then to `uboot_a`, so one sound copy remains at every moment.
-- Both torn: the old file goes to `uboot_a` first, then to `uboot_b`. Cutting the power in this state can leave the Echo without a U-Boot that starts.
+If a U-Boot copy is torn, the page says **keep the power on**. Do not restart the Echo before both copies are written again. If both are torn, cutting the power can leave the Echo without a U-Boot that starts. During the installation there are two ways on: run the step again, or go back.
 
 ## Keys
 
@@ -232,7 +267,7 @@ A wrong hash or a silent line repeats the piece, up to 5 times. After a lost cab
 
 ### Jobs
 
-`opendot-flash` runs in its own session through `setsid`, with a log and an exit code in files. A lost cable or a closed tab does not stop a write that has begun. After reconnecting, the host finds the job, waits for its end and judges the result. Only one job can exist. A write counts only with exit code 0 **and** the line `VERIFIED VOLUME BYTES bytes SHA256, upd_marker 0, corrupted 0` with exactly the expected values.
+`opendot-flash` runs in its own session through `setsid`, with a log and an exit code in files. A lost cable or a closed tab does not stop a write that has begun. After reconnecting, the host finds the job, waits for its end and judges the result. Only one job can exist. A write counts only with exit code 0 **and** the line `VERIFIED VOLUME BYTES bytes SHA256, upd_marker 0, corrupted 0` with exactly the expected values. `write-pair` must print that line for each copy and then `VERIFIED PAIR uboot_a SHA256 uboot_b SHA256, one build for both slots`; `verify-pair` prints only the last one.
 
 After a power cut the flasher is gone. The host first checks which content the volume of the present step has, and repeats the write if it is not the new one.
 
@@ -290,22 +325,25 @@ npx playwright test -c playwright.companion.config.ts
 
 The last command drives the companion's own page in three browsers. The example `simulated_echo` is the real server and engine with the simulator in place of the USB devices; `OPENDOT_SIMULATED_ECHO` names another build of it. WebKit reports a blocked inline style for every `<select>` a page creates under `style-src 'self'`, also for a bare one. The element looks the same with and without the policy, so the policy stays strict. In WebKit the test accepts exactly this report, and one console message for each. Playwright 1.64 also sometimes never returns from choosing a folder in WebKit (16 of 2000 calls on a bare page), although the page already has the files. There the test stops waiting for that call after 10 s, and the page must still say that the files were read.
 
-Both engines must understand the same session folder. The first command leaves one that the TypeScript engine made, the second opens it with the Rust engine:
+Both engines must understand the same session folder. The first command leaves one that the TypeScript engine made, the others open it with the Rust engine, once with a single U-Boot file and once with a pair:
 
 ```sh
 cd web-flasher
-OPENDOT_EXPORT=DIR npx vitest run --project device test/device/install.test.ts
+OPENDOT_EXPORT=DIR npx vitest run --project device test/device/install.test.ts test/device/pair.test.ts
 cd ../tools/opendot-flasher
 OPENDOT_TS_SESSION=DIR/session OPENDOT_TS_PLAN=DIR/plan.json cargo test --locked --test core_interop -- --ignored
+OPENDOT_TS_SESSION=DIR/pair/session OPENDOT_TS_PLAN=DIR/pair/plan.json cargo test --locked --test core_interop -- --ignored
 ```
 
-`testkit/device.py` simulates the Echo: NAND with a real UBI layout, the serial line, reports of a start, and faults such as flipped bits, a lost link and a power cut in the middle of a write. It runs the real `od1.sh` with BusyBox. `OPENDOT_BUSYBOX` names the binary, and `unshare -rm` must work for the browser tests. Run only one of the simulator suites at a time in one checkout.
+`testkit/device.py` simulates the Echo: NAND with a real UBI layout, the serial line, reports of a start, and faults such as flipped bits, a lost link and a power cut in the middle of a write. It runs the real `od1.sh` with BusyBox. `OPENDOT_BUSYBOX` names the binary, and `unshare -rm` must work for the browser tests. Run only one of the simulator suites at a time in one checkout. The page tests use the ports 4173 and 4174; `OPENDOT_TEST_PORT` names another first port.
+
+`python3 testkit/device.py fixtures DIR` writes the U-Boot files that both suites judge: good ones, true and false pairs, and one file for each reason to refuse. With the kit's directory as a second argument it adds the fixtures of the kit itself, so that both engines are held to the same files as `check_uboot.py`.
 
 With `OPENDOT_KIT_DIR` set to the directory `tools/usb-flasher` of the flasher kit, the same suites use its real `opendot-flash.sh` and compare the slot records with `make_record.py`. Without it those comparisons are skipped, and golden bytes from `bootctl/src/record.rs` are used alone.
 
 ## Tie to the flasher kit
 
-`plan.json` pins SHA-256 values of the kit: `flasherFits`, `flashTools` and `rebootTools`. They belong to kit commit `6d320f7`. A new kit build needs its new values there, in one commit with a run of all suites with `OPENDOT_KIT_DIR`; until then the tool refuses the new flasher.
+`plan.json` pins SHA-256 values of the kit: `flasherFits`, `flashTools` and `rebootTools`. They belong to the kit of `d965a5a`, built with the kernel of `6d320f7` as [usb-flasher-kit.md](usb-flasher-kit.md) describes. A unit test fails if `opendot-flash.sh` changes without its new value here; the value of the FIT needs a kit build. A new kit build needs its new values there, in one commit with a run of all suites with `OPENDOT_KIT_DIR`; until then the tool refuses the new flasher.
 
 This is what the tool uses of that kit beyond plain writes and reads:
 
@@ -314,14 +352,8 @@ This is what the tool uses of that kit beyond plain writes and reads:
 | `attach UNIT_SHA256` | with the hash of `idme_nand` from the backup of this session, at every new connection; without a match nothing can be written |
 | `baseline FILE` | before the settings are saved, and before the last step of a rollback |
 | `provision STAGE BACKUP_TAR` | its line about the first backup is compared with the session |
+| `write-pair`, `verify-pair` | for a release with a stamped pair, always with both files and both hashes; a repeated `write-pair` skips a copy that already holds its file |
+| `rollback begin` | its answer says which U-Boot copy comes first |
 | `rollback userdata FILE SHA256` | with the first backup that the Echo holds |
 
-### Two different U-Boot files are not supported yet
-
-This tool accepts `uboot_b` only if `uboot_a` holds the same file: a release has one `uboot` file, and both copies get it. The kit does the same with a file without a stamp. The loader for U-Boot updates over Wi-Fi needs two files, each stamped with its slot. Since `6d320f7` the kit writes such a pair with `write-pair`, and its way back accepts one, but this tool does not use that command yet. A file that already carries the stamp of one slot (the text `OpenDot U-Boot 1` with a slot or a build number after it) is refused as the `uboot` of a release, because one of the two copies would then carry the wrong slot. An installation made with this tool therefore starts and updates its system as described, but updates of U-Boot over Wi-Fi cannot be switched on for it without a later step over USB.
-
-To support the pair, these parts change together:
-
-- **`plan.json`.** Two roles in place of `uboot`, their entries in the signed list, and the new pins. The order stays: `uboot_a` alone, three cold starts with `fit-sha256`, then `uboot_b`.
-- **Both engines.** The check of a container also reads the stamp; `uboot-b` writes its own file, not that of `uboot-a`.
-- **`testkit/device.py` and the suites.** The same rules in the simulated script, and a power cut between the two writes, before and after the way back is started.
+The commands `block` and `bench` of the kit are for the checks at the bench before U-Boot updates over Wi-Fi are switched on. They write raw blocks, also of `misc`, or break a copy on purpose. This tool does not offer them and never sends them.

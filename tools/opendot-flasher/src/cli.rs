@@ -6,6 +6,7 @@ use crate::serve::Wifi;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
@@ -38,7 +39,9 @@ Options:
   --flasher FILE   flasher image
   --package DIR    release folder (SHA256SUMS and one folder per build)
   --approved FILE  signed list of approved builds
-  --uboot FILE     U-Boot file
+  --uboot FILE     U-Boot file without a stamp, for both copies
+  --uboot-a FILE   U-Boot file for copy A of a stamped pair (needs --uboot-b)
+  --uboot-b FILE   U-Boot file for copy B of a stamped pair (needs --uboot-a)
   --keys DIR       public key files from the enrolment (and optional ha-ca.pem, satellite.args)
   --port N         port for serve (default: any free port)
   --help           this text
@@ -52,6 +55,8 @@ pub struct Options {
     pub package: Option<PathBuf>,
     pub approved: Option<PathBuf>,
     pub uboot: Option<PathBuf>,
+    pub uboot_a: Option<PathBuf>,
+    pub uboot_b: Option<PathBuf>,
     pub keys: Option<PathBuf>,
     pub port: u16,
 }
@@ -114,6 +119,8 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             "--package" => options.package = Some(PathBuf::from(value("--package")?)),
             "--approved" => options.approved = Some(PathBuf::from(value("--approved")?)),
             "--uboot" => options.uboot = Some(PathBuf::from(value("--uboot")?)),
+            "--uboot-a" => options.uboot_a = Some(PathBuf::from(value("--uboot-a")?)),
+            "--uboot-b" => options.uboot_b = Some(PathBuf::from(value("--uboot-b")?)),
             "--keys" => options.keys = Some(PathBuf::from(value("--keys")?)),
             "--port" => {
                 options.port = value("--port")?
@@ -213,15 +220,29 @@ struct StepDef {
     expect: Option<Expect>,
 }
 
+#[derive(Deserialize, Clone)]
+struct PairDef {
+    kind: String,
+    title: String,
+}
+
 #[derive(Deserialize)]
 struct PlanFile {
     forward: Vec<StepDef>,
+    pair: BTreeMap<String, PairDef>,
 }
 
-fn plan() -> Vec<StepDef> {
-    serde_json::from_str::<PlanFile>(PLAN)
-        .map(|plan| plan.forward)
-        .unwrap_or_default()
+fn plan(pair: bool) -> Vec<StepDef> {
+    let Ok(mut plan) = serde_json::from_str::<PlanFile>(PLAN) else {
+        return Vec::new();
+    };
+    for step in &mut plan.forward {
+        if let Some(other) = plan.pair.get(&step.id).filter(|_| pair) {
+            step.kind = other.kind.clone();
+            step.title = other.title.clone();
+        }
+    }
+    plan.forward
 }
 
 fn sentence(id: &str) -> &'static str {
@@ -648,9 +669,11 @@ fn package_input(backend: &dyn Backend, opts: &Options, io: &mut Io) -> Result<S
         "Release folder (holds SHA256SUMS and one folder per build):",
     )?;
     let approved = resolve(io, &opts.approved, "Signed list of approved builds:")?;
-    let uboot = resolve(io, &opts.uboot, "U-Boot file:")?;
+    let uboots = uboot_files(opts, io)?;
     upload(backend, "approved", &approved)?;
-    upload(backend, "uboot", &uboot)?;
+    for (role, path) in &uboots {
+        upload(backend, role, path)?;
+    }
     upload_package(backend, &dir, io)?;
     let versions = backend.snapshot().versions;
     if versions.len() < 2 {
@@ -666,13 +689,53 @@ fn package_input(backend: &dyn Backend, opts: &Options, io: &mut Io) -> Result<S
         io,
         "Copy the 64 characters from the page of the release, not from the package.",
     );
-    let sha = ask(io, "SHA-256 of the U-Boot file:")?;
-    Ok(StepInput {
+    let mut input = StepInput {
         version_a: Some(a),
         version_b: Some(b),
-        uboot_sha: Some(sha),
         ..StepInput::default()
-    })
+    };
+    if uboots.len() == 1 {
+        input.uboot_sha = Some(ask(io, "SHA-256 of the U-Boot file:")?);
+    } else {
+        input.uboot_sha_a = Some(ask(io, "SHA-256 of the U-Boot file for copy A:")?);
+        input.uboot_sha_b = Some(ask(io, "SHA-256 of the U-Boot file for copy B:")?);
+    }
+    Ok(input)
+}
+
+fn uboot_files(opts: &Options, io: &mut Io) -> Result<Vec<(&'static str, PathBuf)>, Stop> {
+    let named = opts.uboot_a.is_some() || opts.uboot_b.is_some();
+    if named && opts.uboot.is_some() {
+        return Err(Stop::new(
+            "E_PACKAGE",
+            "Give one U-Boot file for both copies or a pair with one file for each copy, not both.",
+        ));
+    }
+    let pair = named
+        || (opts.uboot.is_none()
+            && match ask(
+                io,
+                "Does the release have one U-Boot file for both copies, or a stamped pair? Type one or pair:",
+            )?
+            .as_str()
+            {
+                "one" => false,
+                "pair" => true,
+                _ => return Err(Stop::new("E_FILE", "Type one or pair.")),
+            });
+    if !pair {
+        return Ok(vec![("uboot", resolve(io, &opts.uboot, "U-Boot file:")?)]);
+    }
+    Ok(vec![
+        (
+            "uboot_a",
+            resolve(io, &opts.uboot_a, "U-Boot file for copy A:")?,
+        ),
+        (
+            "uboot_b",
+            resolve(io, &opts.uboot_b, "U-Boot file for copy B:")?,
+        ),
+    ])
 }
 
 fn keys_input(
@@ -829,7 +892,17 @@ fn run_step(
                 ..StepInput::default()
             }
         }
-        "backup" | "attach" | "presave" | "provision" | "write" => {
+        "write-pair" => {
+            if !snap.started {
+                say(io, PAIR_WARNING);
+                if !ask(io, "Type yes to write both copies:")?.eq_ignore_ascii_case("yes") {
+                    return Err(Stop::new("E_CONFIRM", "Both copies stay as they are."));
+                }
+            }
+            ensure_serial(backend, io, opts)?;
+            single
+        }
+        "backup" | "attach" | "presave" | "provision" | "write" | "verify-pair" => {
             ensure_serial(backend, io, opts)?;
             single
         }
@@ -842,6 +915,7 @@ fn run_step(
 }
 
 const ONE_COPY: &str = "ONE COPY";
+const PAIR_WARNING: &str = "The Echo does not start between the two copies, so this step is not tried out before both are written. Keep the service USB connection and the power connected. If the new U-Boot does not start, only that connection can repair the Echo.";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Choice {
@@ -955,10 +1029,10 @@ pub fn guided(
     opts: &Options,
     io: &mut Io,
 ) -> Result<(), Stop> {
-    let steps = plan();
     let mut choice = Choice::Again;
     loop {
         let snap = backend.snapshot();
+        let steps = plan(snap.pair);
         if snap.mode == Mode::Rollback {
             return rollback(backend, opts, io);
         }
@@ -1098,7 +1172,7 @@ pub fn rollback(backend: &dyn Backend, opts: &Options, io: &mut Io) -> Result<()
 }
 
 pub fn status(session: &Path, io: &mut Io) -> Result<(), Stop> {
-    let steps = plan();
+    let steps = plan(false);
     let value: Option<Value> = fs::read(session.join("session.json"))
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok());

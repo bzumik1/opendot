@@ -32,7 +32,8 @@ export interface Snapshot {
   flasher: boolean
   versions: string[]
   approved: boolean
-  uboot: boolean
+  uboots: string[]
+  pair: boolean
   releases: { a: string; b: string } | null
   keys: { mode: KeyMode; devicePub: string | null } | null
   keyFiles: string[]
@@ -50,6 +51,8 @@ export interface StepInput {
   versionA?: string
   versionB?: string
   ubootSha?: string
+  ubootShaA?: string
+  ubootShaB?: string
   mac?: string
   name?: string
   approver?: string

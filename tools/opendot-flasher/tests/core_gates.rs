@@ -444,3 +444,17 @@ fn a_fresh_session_accepts_no_device_changing_step() {
     drop(engine);
     bench.is_old();
 }
+
+#[test]
+fn a_session_file_from_before_the_pairs_goes_on_with_its_single_uboot() {
+    let bench = stages().from("attach-4");
+    patch_journal(&bench, |json| {
+        json["package"].as_object_mut().unwrap().remove("pair");
+    });
+    let engine = bench.engine().unwrap();
+    assert!(!engine.snapshot().pair);
+    bench.drive(&engine, Some("fit-1")).unwrap();
+    assert_eq!(engine.snapshot().at, "forward/fit-1");
+    assert!(bench.volume("uboot_a") != bench.original("uboot_a"));
+    assert!(bench.volume("uboot_b") == bench.original("uboot_b"));
+}

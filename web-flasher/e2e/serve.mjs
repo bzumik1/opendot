@@ -5,7 +5,8 @@ import { fileURLToPath } from 'node:url'
 
 const root = fileURLToPath(new URL('../dist-test/', import.meta.url))
 const types = { '.html': 'text/html', '.js': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml' }
-const targets = { 4173: 'hosted', 4174: 'companion' }
+const first = Number(process.env.OPENDOT_TEST_PORT ?? 4173)
+const targets = { [first]: 'hosted', [first + 1]: 'companion' }
 
 for (const [port, target] of Object.entries(targets)) {
   createServer(async (request, response) => {

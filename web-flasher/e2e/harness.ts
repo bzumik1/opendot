@@ -233,7 +233,7 @@ export const prepare = async (page: Page, rig: Rig, options: Record<string, bool
 export const watch = (page: Page, rig: Rig): void => {
   page.on('request', (request) => {
     const url = request.url()
-    if (!url.startsWith('http://127.0.0.1:417') && !url.startsWith('blob:') && !url.startsWith('data:')) rig.requests.push(url)
+    if (!url.startsWith(`http://127.0.0.1:${process.env.OPENDOT_TEST_PORT ?? 4173}/`) && !url.startsWith('blob:') && !url.startsWith('data:')) rig.requests.push(url)
   })
   page.on('console', (message) => {
     if (message.type() === 'error') rig.consoleErrors.push(message.text())

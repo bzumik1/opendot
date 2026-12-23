@@ -30,6 +30,15 @@ fn steps() -> Vec<(String, String, bool)> {
         .collect()
 }
 
+fn paired(list: &mut [(String, String, bool)]) {
+    let plan: serde_json::Value = serde_json::from_str(PLAN).unwrap();
+    for (id, kind, _) in list {
+        if let Some(other) = plan["pair"].get(id.as_str()) {
+            *kind = other["kind"].as_str().unwrap().to_owned();
+        }
+    }
+}
+
 struct Fake {
     snap: Mutex<Snapshot>,
     log: Mutex<Vec<String>>,
@@ -52,6 +61,13 @@ impl Fake {
             files: Mutex::new(Vec::new()),
             list,
         }
+    }
+
+    fn new_pair() -> Fake {
+        let mut fake = Fake::new();
+        paired(&mut fake.list);
+        fake.snap.lock().unwrap().pair = true;
+        fake
     }
 
     fn at(&self, position: usize) {
@@ -122,7 +138,8 @@ impl Backend for Fake {
                     "keys" if input.mac.is_none() => {
                         return Err(Stop::new("E_KEYS", "No address."));
                     }
-                    "backup" | "attach" | "presave" | "provision" | "write" | "leave"
+                    "backup" | "attach" | "presave" | "provision" | "write" | "write-pair"
+                    | "verify-pair" | "leave"
                         if snap.link != LinkKind::Serial && !input.off =>
                     {
                         return Err(Stop::new("E_LINK", "Connect first."));
@@ -247,8 +264,20 @@ fn kit() -> Kit {
     }
 }
 
+fn pair_kit() -> Kit {
+    let mut kit = kit();
+    for name in ["uboot_a", "uboot_b"] {
+        kit._temp.write(name, b"half");
+    }
+    kit.options.uboot = None;
+    kit.options.uboot_a = Some(kit._temp.path("uboot_a"));
+    kit.options.uboot_b = Some(kit._temp.path("uboot_b"));
+    kit
+}
+
 fn script(list: &[(String, String, bool)], until: &str) -> String {
     let mut text = String::new();
+    let pair = list.iter().any(|(_, kind, _)| kind == "write-pair");
     for (id, kind, cold) in list {
         if id == until {
             break;
@@ -262,7 +291,9 @@ fn script(list: &[(String, String, bool)], until: &str) -> String {
                 text.push_str("OPENDOT-REPORT 1 stub\n");
             }
             "copy" => text.push_str("ONE COPY\n"),
+            "package" if pair => text.push_str("v1\nv2\nabc\ndef\n"),
             "package" => text.push_str("v1\nv2\nabc\n"),
+            "write-pair" => text.push_str("yes\n"),
             "keys" => text.push_str(&format!(
                 "import\n{}\nkitchen\n",
                 ["AA", "BB", "CC", "DD", "EE", "FF"].join(":")
@@ -320,6 +351,92 @@ fn whole_flow_with_piped_input() {
     );
     assert!(!result.out.contains("the-api-key"));
     assert!(result.out.contains("only on a terminal"));
+}
+
+#[test]
+fn whole_flow_with_a_stamped_pair() {
+    let kit = pair_kit();
+    let fake = Fake::new_pair();
+    let list = fake.list.clone();
+    let input = script(&list, "no-such-step");
+    let result = run(&input, false, |io| {
+        cli::guided(&fake, None, &kit.options, io)
+    });
+    result.result.unwrap();
+    assert_eq!(result.left, "", "the script was not used up");
+    let files = fake.files.lock().unwrap().clone();
+    assert!(files.contains(&"uboot_a".to_owned()) && files.contains(&"uboot_b".to_owned()));
+    assert!(!files.contains(&"uboot".to_owned()));
+    let inputs = fake.inputs.lock().unwrap().join("\n");
+    assert!(inputs.contains("uboot_sha_a: Some(\"abc\")"));
+    assert!(inputs.contains("uboot_sha_b: Some(\"def\")"));
+    assert_eq!(
+        result
+            .out
+            .matches("only that connection can repair the Echo")
+            .count(),
+        1
+    );
+    assert!(result.out.contains("Write U-Boot, both copies"));
+}
+
+#[test]
+fn the_pair_is_written_only_after_a_yes_and_repeated_without_one() {
+    let kit = pair_kit();
+    let fake = Fake::new_pair();
+    let index = fake
+        .list
+        .iter()
+        .position(|(_, kind, _)| kind == "write-pair")
+        .unwrap();
+    fake.at(index);
+    let result = run("no\nq\n", false, |io| {
+        cli::guided(&fake, None, &kit.options, io)
+    });
+    assert_eq!(result.result.unwrap_err().code, "E_CONFIRM");
+    assert!(fake.actions().is_empty());
+    fake.snap.lock().unwrap().started = true;
+    let result = run("", false, |io| cli::guided(&fake, None, &kit.options, io));
+    assert!(!result.out.contains("Type yes to write both copies"));
+    assert!(fake.actions().contains(&"step uboot-a".to_owned()));
+}
+
+#[test]
+fn the_kind_of_uboot_is_asked_and_a_mixture_is_refused() {
+    let mut kit = pair_kit();
+    let fake = Fake::new();
+    let index = fake
+        .list
+        .iter()
+        .position(|(_, kind, _)| kind == "package")
+        .unwrap();
+    fake.at(index);
+    kit.options.uboot = Some(kit._temp.path("uboot"));
+    let result = run("q\n", false, |io| {
+        cli::guided(&fake, None, &kit.options, io)
+    });
+    assert_eq!(result.result.unwrap_err().code, "E_PACKAGE");
+    kit.options.uboot = None;
+    kit.options.uboot_a = None;
+    kit.options.uboot_b = None;
+    let result = run("both\nq\n", false, |io| {
+        cli::guided(&fake, None, &kit.options, io)
+    });
+    assert_eq!(result.result.unwrap_err().code, "E_FILE");
+    assert!(fake.files.lock().unwrap().is_empty());
+    let answers = format!(
+        "pair\n{}\n{}\nv1\nv2\nabc\ndef\nq\n",
+        kit._temp.path("uboot_a").display(),
+        kit._temp.path("uboot_b").display()
+    );
+    let _ = run(&answers, false, |io| {
+        cli::guided(&fake, None, &kit.options, io)
+    });
+    assert!(
+        fake.actions()
+            .contains(&format!("step {}", fake.list[index].0))
+    );
+    assert!(fake.files.lock().unwrap().contains(&"uboot_b".to_owned()));
 }
 
 #[test]

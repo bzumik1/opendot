@@ -24,9 +24,16 @@ export const doneSteps = (verified: string[], order: { step: string }[]): number
   return count
 }
 
+export const orderOf = (verified: string[]): { step: string }[] => {
+  const written = verified.filter((line) => line.startsWith('Way back:')).map((line) => /VERIFIED (\w+)/.exec(line)?.[1] ?? '')
+  const order = rollbackOrder(written.find((name) => name.startsWith('system_')) === 'system_a' ? 'b' : 'a')
+  if (written.find((name) => name.startsWith('uboot_')) !== 'uboot_b') return order
+  return [...order.slice(1, 2), ...order.slice(0, 1), ...order.slice(2)]
+}
+
 const List = (): JSX.Element => {
   const { snap } = useApp()
-  const order = rollbackOrder('a')
+  const order = orderOf(snap.verified)
   const done = doneSteps(snap.verified, order)
   const active = snap.mode === 'rollback' && snap.rollback === 'write'
   const state = (index: number): keyof typeof t.rollback.state => (index < done ? 'done' : active && snap.busy && index === done ? 'now' : 'todo')

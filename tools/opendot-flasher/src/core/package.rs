@@ -1,11 +1,10 @@
 use crate::api::{Outcome, Stop};
-use crate::core::bytes::{hex, is_hex, text, unhex};
-use crate::core::fdt::{
-    anti_rollback, every_configuration_declares, fdt_header, is_fit, properties,
-};
+use crate::core::bytes::{hex, is_hex, sha, text, unhex};
+use crate::core::fdt::{fdt_header, properties};
 use crate::core::plan::{Plan, Slot};
 use crate::core::record::squashfs_length;
 use crate::core::store::{Digest, Store, digest_source, read_all};
+use crate::core::uboot::{inspect_pair, inspect_single};
 use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
 use std::collections::BTreeMap;
 
@@ -19,7 +18,7 @@ pub const PACKAGE_FILES: [&str; 6] = [
 ];
 pub const FIT: &str = "cannoli-612.itb";
 pub const SYSTEM: &str = "system-cannoli-base.sqfs";
-const STAMP: &[u8] = b"OpenDot U-Boot 1";
+pub const UBOOTS: [&str; 3] = ["uboot", "uboot_a", "uboot_b"];
 const CONTEXT: &str = "opendot approved builds 1\0";
 
 fn refuse<T>(message: impl Into<String>) -> Outcome<T> {
@@ -202,60 +201,89 @@ pub fn boot_fits(plan: &Plan, image: &[u8]) -> Outcome<bool> {
     Ok(image.len() != other && fdt_header(image).is_ok() && properties(image).is_ok())
 }
 
-pub fn inspect_uboot(plan: &Plan, data: &[u8]) -> Outcome<()> {
-    let size = plan.capacity("uboot_a")?;
-    if data.len() != size {
-        return refuse(format!("The U-Boot file must have exactly {size} bytes."));
-    }
-    if !is_fit(data) {
-        return refuse("The U-Boot file is not a FIT.");
-    }
-    let (Ok(versions), Ok(everywhere)) = (anti_rollback(data), every_configuration_declares(data))
-    else {
-        return refuse("The U-Boot file is damaged.");
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Half {
+    pub bytes: u64,
+    pub sha256: String,
+    pub full: String,
+    pub id: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Halves {
+    pub a: Half,
+    pub b: Half,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Uboot {
+    Single(Digest),
+    Pair(Halves),
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct UbootSums {
+    pub single: String,
+    pub a: String,
+    pub b: String,
+}
+
+fn read_uboot(plan: &Plan, store: &Store, role: &str, sum: &str) -> Outcome<(Vec<u8>, Digest)> {
+    let name = match role.strip_prefix("uboot_") {
+        None => "The U-Boot file".to_owned(),
+        Some(slot) => format!("The U-Boot file for copy {}", slot.to_uppercase()),
     };
-    if !everywhere || versions.iter().any(|v| *v != plan.anti_rollback_version) {
-        return refuse(format!(
-            "The U-Boot file must carry anti-rollback version {} in every configuration and no other. A higher one would burn a fuse.",
-            plan.anti_rollback_version
-        ));
-    }
-    Ok(())
-}
-
-pub fn stamped(data: &[u8]) -> bool {
-    data.windows(STAMP.len())
-        .enumerate()
-        .filter(|(_, window)| *window == STAMP)
-        .any(|(at, _)| {
-            data.get(at + 20).is_none_or(|slot| *slot != 0)
-                || data[at..].iter().take(64).skip(32).any(|byte| *byte != 0)
-        })
-}
-
-pub fn check_container(plan: &Plan, store: &Store, path: &str, sum: &str) -> Outcome<Digest> {
-    let Some(source) = store.open(path)? else {
-        return refuse("The U-Boot file is missing.");
+    let Some(source) = store.open(&format!("package/{role}"))? else {
+        return refuse(format!("{name} is missing."));
     };
     let size = plan.capacity("uboot_a")? as u64;
     if source.size() != size {
-        return refuse(format!("The U-Boot file must have exactly {size} bytes."));
+        return refuse(format!("{name} must have exactly {size} bytes."));
     }
     let digest = digest_source(source.as_ref(), size, &mut |_| {})?;
     if !is_hex(sum, 64) || digest.sha256 != sum {
-        return refuse("The U-Boot file does not have the SHA-256 that you entered.");
+        return refuse(format!(
+            "{name} does not have the SHA-256 that you entered."
+        ));
     }
     if plan.known_uboot.contains(&digest.sha256) {
         return refuse("This is the U-Boot that the Echo already has.");
     }
     let data = read_all(source.as_ref(), None)?;
-    inspect_uboot(plan, &data)?;
-    if stamped(&data) {
+    if sha(&data) != sum {
+        return refuse(format!("{name} changed while it was read."));
+    }
+    Ok((data, digest))
+}
+
+pub fn check_uboot(plan: &Plan, store: &Store, sums: &UbootSums) -> Outcome<Uboot> {
+    let pair = !sums.a.is_empty() || !sums.b.is_empty();
+    if !sums.single.is_empty() && pair {
         return refuse(
-            "This U-Boot file is stamped for one of the two copies. This tool writes one file to both, so it takes only a file without a stamp.",
+            "Give one U-Boot file for both copies or a pair with one file for each copy, not both.",
         );
     }
-    Ok(digest)
+    if !pair {
+        let (data, digest) = read_uboot(plan, store, "uboot", &sums.single)?;
+        inspect_single(plan, &data)?;
+        return Ok(Uboot::Single(digest));
+    }
+    if sums.a.is_empty() || sums.b.is_empty() {
+        return refuse("A pair needs the SHA-256 of both U-Boot files.");
+    }
+    let (first, first_digest) = read_uboot(plan, store, "uboot_a", &sums.a)?;
+    let (second, second_digest) = read_uboot(plan, store, "uboot_b", &sums.b)?;
+    let (a, b) = inspect_pair(plan, &first, &second)?;
+    let half = |digest: Digest, id: String| Half {
+        bytes: digest.bytes,
+        sha256: digest.sha256,
+        full: digest.full,
+        id,
+    };
+    Ok(Uboot::Pair(Halves {
+        a: half(first_digest, a.id),
+        b: half(second_digest, b.id),
+    }))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -393,26 +421,6 @@ pub fn approved_text(sequence: u64, builds: &[Build], seed: &[u8; 32]) -> String
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_stamp_with_a_slot_or_a_build_id_is_found() {
-        let marked = |at: Option<usize>| {
-            let mut data = vec![7u8; 100];
-            data.extend_from_slice(STAMP);
-            data.resize(164, 0);
-            if let Some(at) = at {
-                data[100 + at] = b'a';
-            }
-            data
-        };
-        assert!(!stamped(&marked(None)));
-        assert!(!stamped(&marked(Some(16))));
-        for at in [20, 32, 63] {
-            assert!(stamped(&marked(Some(at))), "{at}");
-        }
-        assert!(stamped(&marked(None)[..120]));
-        assert!(!stamped(b"OpenDot U-Boot 2"));
-    }
-
     fn sums_text(extra: &str) -> String {
         let mut out = String::new();
         for file in PACKAGE_FILES {
@@ -504,13 +512,20 @@ mod tests {
         store
     }
 
+    fn single(sum: &str) -> UbootSums {
+        UbootSums {
+            single: sum.to_owned(),
+            ..UbootSums::default()
+        }
+    }
+
     fn refusal(plan: &Plan, data: Option<Vec<u8>>) -> String {
         let store = session("refuse", data.as_deref());
         let sum = data
             .as_deref()
             .map(crate::core::bytes::sha)
             .unwrap_or_else(|| "a".repeat(64));
-        match check_container(plan, &store, "package/uboot", &sum) {
+        match check_uboot(plan, &store, &single(&sum)) {
             Ok(_) => "accepted".to_owned(),
             Err(stop) => stop.text,
         }
@@ -524,12 +539,10 @@ mod tests {
         let good = container_bytes(&plan, build_uboot(&[Some(two)]));
         let store = session("good", Some(&good));
         let sum = crate::core::bytes::sha(&good);
-        assert_eq!(
-            check_container(&plan, &store, "package/uboot", &sum)
-                .unwrap()
-                .sha256,
-            sum
-        );
+        let Ok(Uboot::Single(digest)) = check_uboot(&plan, &store, &single(&sum)) else {
+            panic!("an unstamped file is taken");
+        };
+        assert_eq!(digest.sha256, sum);
         assert!(refusal(&plan, None).contains("missing"));
         let (one, three, huge): (&[u8], &[u8], &[u8]) = (&[0, 0, 0, 1], &[0, 0, 0, 3], &[0xff; 4]);
         for versions in [
@@ -565,13 +578,13 @@ mod tests {
         let store = session("sum", Some(&good));
         let other = "b".repeat(64);
         assert!(
-            check_container(&plan, &store, "package/uboot", &other)
+            check_uboot(&plan, &store, &single(&other))
                 .unwrap_err()
                 .text
                 .contains("SHA-256")
         );
         assert!(
-            check_container(&plan, &store, "package/uboot", &sum.to_uppercase())
+            check_uboot(&plan, &store, &single(&sum.to_uppercase()))
                 .unwrap_err()
                 .text
                 .contains("SHA-256")

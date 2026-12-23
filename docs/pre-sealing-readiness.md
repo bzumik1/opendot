@@ -52,7 +52,7 @@ These files are not signed. Every key used in the labs was thrown away: the sign
 | `agent/src/voice_input/satellite.rs` | One line inside the test module |
 | `bootctl-ubi/lab/`, `bootctl/tests/data/handover.txt` | Lab and test fixture |
 | `tools/`: labs, tests, flashers, packages, keys, the source bundle, `opendot-ctl`, `player-loop`, `ota-cut-signal.sh` | Programs for the computer or the lab, not installed by the image build |
-| `web-flasher/`, `docs/`, `.github/` | Not part of the image |
+| `web-flasher/`, `docs/`, `.github/`, `README.md` | Not part of the image |
 
 Kernel patches, device trees, the kernel and Buildroot configuration, `post-build.sh`, the init scripts, the lock files and the code of every installed program are the same. The second build from `8bab129e` covers most of these commits. No third build was made from the last commit.
 
@@ -94,6 +94,10 @@ The audit asked for every row on one merged commit. The labs ran while the last 
 
 Also run against an isolated Home Assistant Core 2026.12.2: 4,986 checks of the agent (speech, media, timers, both LED rings, lost connections, HTTPS, a failed output and the sensors), 447 of the update entity and 79 of the loader entity. All pass.
 
+The web flasher and its companion pass their suites with the stamped pair and with the real `opendot-flash.sh` of this tree: 192 unit tests, 209 device tests, 246 tests of the companion, 18 browser tests of the page and 7 of the companion in three browsers. A session that the page began opens in the companion, with one U-Boot file and with a pair. Both engines accept the pair that `make-uboot-pair.sh` built for the labs and refuse it with the halves exchanged. All of this runs against the simulated Echo.
+
+The watchdog restart lab (`tools/watchdog-restart/`, not in the image) passes in QEMU as well.
+
 The network lab of the updates passed on the tree of `27b93513`, from the signed list in Home Assistant to the slot on synthetic NAND. The main counts:
 
 - 50 rounds over the network gave the same result as the simulation, 75 of 75 trial slots agree.
@@ -132,7 +136,7 @@ The backup and the images have to get to and from the flasher over its serial po
 - It has never talked to an Echo, to its USB serial port or from a Mac. Run `transfer.py check` first, on the computer of the session.
 - That an interrupted dump goes on where it stopped is shown by unit tests, not in QEMU.
 
-The [web flasher and its companion](web-flasher.md) also move files, but only inside their own guided session, which does not support the stamped pair and has none of the hardware checks.
+The [web flasher and its companion](web-flasher.md) also move files, but only inside their own guided session, which writes the stamped pair but has none of the hardware checks. Both know the final FIT and flash tool. They have run only against the simulated Echo.
 
 If H1 to H8 are not done, the unit is sealed with `GUARD_UBOOT` off, and its loader stays as it is for the life of the unit.
 

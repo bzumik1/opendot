@@ -1,5 +1,5 @@
 import type { JSX } from 'preact'
-import { plan, type Step } from '../core/plan'
+import { stepsFor, type Step } from '../core/plan'
 import { Connect } from './connect'
 import { Button, Heading } from './kit'
 import { useApp } from './hooks'
@@ -21,7 +21,7 @@ export const Verified = (props: { lines: string[]; title?: string }): JSX.Elemen
   )
 }
 
-const label = (step: Step): { name: string; help: string } => {
+const label = (step: Step): { name: string; help: string; warn?: string } => {
   switch (step.kind) {
     case 'attach':
       return { name: t.install.attach, help: t.install.attachHelp }
@@ -31,6 +31,10 @@ const label = (step: Step): { name: string; help: string } => {
       return { name: step.title, help: t.install.presaveHelp }
     case 'write':
       return { name: t.install.write(step.volume ?? ''), help: t.install.writeHelp }
+    case 'write-pair':
+      return { name: t.install.writePair, help: t.install.writePairHelp, warn: t.install.writePairWarn }
+    case 'verify-pair':
+      return { name: t.install.verifyPair, help: t.install.verifyPairHelp }
     default:
       return { name: t.install.leave, help: t.install.leaveHelp }
   }
@@ -46,6 +50,7 @@ export const DeviceStep = (props: { step: Step }): JSX.Element => {
       <Heading>{step.title}</Heading>
       {text.name === step.title ? null : <p>{text.name}</p>}
       <p>{text.help}</p>
+      {text.warn ? <p class="warning">{text.warn}</p> : null}
       {snap.link !== 'serial' ? <Connect need="serial" /> : null}
       {snap.link === 'serial' ? (
         <Button primary disabled={busy} onClick={() => void run({ type: 'step', at: snap.at, input: {} })}>
@@ -85,7 +90,7 @@ export const Dryrun = (props: { step: Step }): JSX.Element => {
 
 export const StepList = (): JSX.Element => {
   const { snap } = useApp()
-  const steps = plan.forward.map((step, index) => ({ step, index })).filter((entry) => entry.step.stage === 6)
+  const steps = stepsFor(snap.pair).map((step, index) => ({ step, index })).filter((entry) => entry.step.stage === 6)
   return (
     <details class="all-steps">
       <summary>{t.install.listTitle}</summary>

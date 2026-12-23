@@ -136,12 +136,26 @@
   "reports": [
     {
       "nonce": "0123456789abcdef",
-      "line": "OPENDOT-REPORT 1 0123456789abcdef slot=61 reason=6e6f726d616c00 trial=00000000 seq=00000007 fit=abababababababababababababababababababababababababababababababab boot=11111111-2222-3333-4444-555555555555 up=42 mac=cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd sum=4a24102d",
+      "line": "OPENDOT-REPORT 1 0123456789abcdef slot=61 reason=6e6f726d616c00 trial=00000000 seq=00000007 fit=abababababababababababababababababababababababababababababababab uboot=none boot=11111111-2222-3333-4444-555555555555 up=42 mac=cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd sum=9218a76f",
       "slot": "a",
       "reason": "normal",
       "trial": 0,
       "seq": 7,
       "fit": "abababababababababababababababababababababababababababababababab",
+      "uboot": null,
+      "boot": "11111111-2222-3333-4444-555555555555",
+      "up": 42,
+      "mac": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"
+    },
+    {
+      "nonce": "0123456789abcdef",
+      "line": "OPENDOT-REPORT 1 0123456789abcdef slot=61 reason=6e6f726d616c00 trial=00000000 seq=00000007 fit=abababababababababababababababababababababababababababababababab uboot=6364636463646364636463646364636463646364636463646364636463646364636463646364636463646364636463646364636463646364636463646364636400 boot=11111111-2222-3333-4444-555555555555 up=42 mac=cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd sum=fb9e2a2f",
+      "slot": "a",
+      "reason": "normal",
+      "trial": 0,
+      "seq": 7,
+      "fit": "abababababababababababababababababababababababababababababababab",
+      "uboot": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
       "boot": "11111111-2222-3333-4444-555555555555",
       "up": 42,
       "mac": "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd"

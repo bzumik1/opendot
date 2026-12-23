@@ -10,14 +10,14 @@ const MAC = 'cd'.repeat(32)
 const hexOf = (text: string): string => [...new TextEncoder().encode(text + '\0')].map((byte) => byte.toString(16).padStart(2, '0')).join('')
 
 const line = (over: Partial<Record<string, string>> = {}, nonce = NONCE, damage = false): string => {
-  const f = { slot: hexOf('a').slice(0, 2), reason: hexOf('normal'), trial: '00000000', seq: '00000007', fit: FIT, boot: BOOT, up: '42', mac: MAC, ...over }
-  const body = `${nonce} slot=${f.slot} reason=${f.reason} trial=${f.trial} seq=${f.seq} fit=${f.fit} boot=${f.boot} up=${f.up} mac=${f.mac}`
+  const f = { slot: hexOf('a').slice(0, 2), reason: hexOf('normal'), trial: '00000000', seq: '00000007', fit: FIT, uboot: 'none', boot: BOOT, up: '42', mac: MAC, ...over }
+  const body = `${nonce} slot=${f.slot} reason=${f.reason} trial=${f.trial} seq=${f.seq} fit=${f.fit} uboot=${f.uboot} boot=${f.boot} up=${f.up} mac=${f.mac}`
   const sum = sha(utf8(body)).slice(0, 8)
   return `OPENDOT-REPORT 1 ${body} sum=${damage ? '00000000' : sum}`
 }
 
 const expectFor = (over: Partial<Expect> = {}): Expect => ({ slot: 'a', trial: 0, reasons: ['normal'], seq: 0, fit: 'a', fitRequired: false, ...over }) as Expect
-const known = { seq: 7, fits: { a: FIT, b: null } as never, boots: [] as string[], mac: MAC }
+const known = { seq: 7, fits: { a: FIT, b: null } as never, boots: [] as string[], mac: MAC, pair: null }
 
 describe('start report', () => {
   test('parses a good line, also when the terminal broke it', () => {
@@ -59,5 +59,20 @@ describe('start report', () => {
     expect(() => judgeReport(parseReport(line({ fit: 'none' }), NONCE), expectFor(), known)).not.toThrow()
     expect(() => judgeReport(good, expectFor({ fit: 'b' as never }), known)).not.toThrow()
     expect(() => judgeReport(good, expectFor({ fit: 'b' as never, fitRequired: true }), known)).toThrow('proves nothing')
+  })
+
+  test('the build of U-Boot must be the one that was written', () => {
+    const pair = { a: '1a'.repeat(32), b: '2b'.repeat(32) }
+    const judge = (uboot: string, other: typeof pair | null, fitRequired = true): (() => void) => () =>
+      judgeReport(parseReport(line({ uboot }), NONCE), expectFor({ fitRequired }), { ...known, pair: other })
+    expect(parseReport(line({ uboot: hexOf(pair.a) }), NONCE).uboot).toBe(pair.a)
+    expect(parseReport(line(), NONCE).uboot).toBeNull()
+    expect(judge(hexOf(pair.a), pair)).not.toThrow()
+    expect(judge('none', null)).not.toThrow()
+    expect(judge(hexOf(pair.b), pair)).toThrow('copy A does not start')
+    expect(judge(hexOf('3c'.repeat(32)), pair)).toThrow('another U-Boot')
+    expect(judge('none', pair)).toThrow('another U-Boot')
+    expect(judge(hexOf(pair.a), null)).toThrow('without a stamp')
+    for (const uboot of ['none', hexOf(pair.b)]) expect(judge(uboot, pair, false)).not.toThrow()
   })
 })

@@ -567,7 +567,7 @@ pub fn role_limit(role: &str) -> Option<u64> {
     const SYSTEM: u64 = 258_048 * 508;
     match role {
         "flasher" => return Some(16_777_216),
-        "uboot" => return Some(258_048 * 4),
+        "uboot" | "uboot_a" | "uboot_b" => return Some(258_048 * 4),
         "approved" => return Some(16_384),
         "package/SHA256SUMS" => return Some(1_048_576),
         _ => {}

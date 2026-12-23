@@ -13,7 +13,7 @@ export interface Expect {
 
 export type StepKind =
   | 'confirm' | 'report' | 'backup' | 'extract' | 'copy' | 'package' | 'keys' | 'attach'
-  | 'presave' | 'provision' | 'write' | 'leave' | 'dryrun' | 'finish'
+  | 'presave' | 'provision' | 'write' | 'write-pair' | 'verify-pair' | 'leave' | 'dryrun' | 'finish'
 
 export interface Step {
   id: string
@@ -69,6 +69,7 @@ export interface Plan {
   writable: string[]
   records: Record<string, RecordSpec>
   forward: Step[]
+  pair: Record<string, Pick<Step, 'kind' | 'title'>>
   rollback: { step: string; file: string }[]
 }
 
@@ -81,6 +82,20 @@ export const capacity = (volume: string): number => {
   if (!found) throw new Error(`no volume ${volume}`)
   return found.lebs * LEB
 }
+
+export const stepAt = (position: number, pair: boolean): Step => {
+  const step = plan.forward[position] as Step
+  const other = pair && Object.hasOwn(plan.pair, step.id) ? plan.pair[step.id] : undefined
+  return other ? { id: step.id, stage: step.stage, ...other } : step
+}
+
+export const stepsFor = (pair: boolean): Step[] => plan.forward.map((_, position) => stepAt(position, pair))
+
+export const writesOf = (step: Step): string[] =>
+  step.kind === 'write-pair' ? ['uboot_a', 'uboot_b'] : step.kind === 'write' && step.volume ? [step.volume] : []
+
+export const handlesUboot = (step: Step): boolean =>
+  step.kind === 'write-pair' || step.kind === 'verify-pair' || (step.volume?.startsWith('uboot_') ?? false)
 
 export const stepIndex = (id: string): number => {
   const index = plan.forward.findIndex((step) => step.id === id)
@@ -97,15 +112,22 @@ export interface Expected {
   cacheOpen: boolean
 }
 
-export const expectedAt = (position: number): Expected => {
+export const expectedAt = (position: number, pair: boolean): Expected => {
   const volumes: Record<string, string> = {}
   for (const name of plan.writable) if (name !== 'cache') volumes[name] = `old/${name}`
   let record = 'old/cache'
   let cacheOpen = false
   const records: string[] = []
-  plan.forward.slice(0, position + 1).forEach((step, index) => {
-    if (step.kind !== 'write' || !step.volume || !step.file) return
+  stepsFor(pair).slice(0, position + 1).forEach((step, index) => {
     const current = index === position
+    if (step.kind === 'write-pair') {
+      for (const volume of writesOf(step)) {
+        if (current) delete volumes[volume]
+        else volumes[volume] = `new/${volume}`
+      }
+      return
+    }
+    if (step.kind !== 'write' || !step.volume || !step.file) return
     if (step.volume === 'cache') {
       if (current) {
         records.push(record)

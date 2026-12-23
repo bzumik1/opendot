@@ -79,6 +79,13 @@ fn parse_accepts_the_documented_forms() {
     assert_eq!(options.approved, Some(PathBuf::from("a")));
     assert_eq!(options.uboot, Some(PathBuf::from("u")));
     assert_eq!(options.keys, Some(PathBuf::from("k")));
+    let Command::Guided(options) = cli::parse(&words("--cli --uboot-a a --uboot-b b")).unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(options.uboot, None);
+    assert_eq!(options.uboot_a, Some(PathBuf::from("a")));
+    assert_eq!(options.uboot_b, Some(PathBuf::from("b")));
     assert!(matches!(
         cli::parse(&words("status --session s")).unwrap(),
         Command::Status(_)

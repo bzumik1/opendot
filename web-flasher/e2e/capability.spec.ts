@@ -39,7 +39,7 @@ test('the companion build tells that the program cannot be reached', async ({ pa
   watch(page, rig)
   await prepare(page, rig)
   const code = 'A'.repeat(43)
-  await page.goto(`http://127.0.0.1:4174/#code=${code}`)
+  await page.goto(`http://127.0.0.1:${Number(process.env.OPENDOT_TEST_PORT ?? 4173) + 1}/#code=${code}`)
   await expect(page.getByText(/companion program could not be reached/i)).toBeVisible({ timeout: 30000 })
   await snap(page, 'capability-companion')
 })

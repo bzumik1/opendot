@@ -1,6 +1,6 @@
 import { nonce, text, utf8 } from './bytes'
 import type { SlotRecord } from './record'
-import type { Build } from './package'
+import type { Build, Uboot } from './package'
 import { plan, type Slot } from './plan'
 import { load, save, type Digest, type Store } from './store'
 import { Stop } from './stop'
@@ -57,7 +57,7 @@ export interface Journal {
   idmePeb: number | null
   attached: boolean
   copy: 'done' | 'declined' | null
-  package: { a: Build; b: Build; uboot: Digest } | null
+  package: ({ a: Build; b: Build } & Uboot) | null
   keys: { mode: KeyMode; devicePub: string | null; stage: { name: string; bytes: number; sha256: string }[] } | null
   presave: { bytes: number; sha256: string; boot: string; ota: boolean } | null
   provision: 'no' | 'started' | 'done'
@@ -94,6 +94,11 @@ const digest = (value: unknown): boolean => typeof value === 'string' && /^[0-9a
 const reported = (journal: Journal): boolean =>
   plan.forward.slice(0, journal.position).every((step) => step.kind !== 'report' || journal.reports.some((entry) => entry.step === step.id))
 
+const oneUboot = ({ package: chosen }: Journal): boolean =>
+  chosen === null || (chosen.pair === null
+    ? table(chosen.uboot) && digest(chosen.uboot.sha256)
+    : chosen.uboot === null && table(chosen.pair) && [chosen.pair.a, chosen.pair.b].every((half) => table(half) && digest(half.sha256) && digest(half.id)))
+
 const sound = (journal: Journal): boolean =>
   Number.isSafeInteger(journal.revision) && journal.revision >= 0 &&
   typeof journal.started === 'boolean' && typeof journal.attached === 'boolean' &&
@@ -105,7 +110,7 @@ const sound = (journal: Journal): boolean =>
   table(journal.volumes) && table(journal.records) &&
   [journal.seq, journal.idmePeb, journal.resume].every((value) => value === null || Number.isSafeInteger(value)) &&
   [journal.package, journal.keys, journal.presave].every((value) => value === null || table(value)) &&
-  reported(journal) && (!journal.attached || (digest(journal.volumes.idme_nand) && journal.idmePeb !== null))
+  oneUboot(journal) && reported(journal) && (!journal.attached || (digest(journal.volumes.idme_nand) && journal.idmePeb !== null))
 
 export const checkJournal = (value: Partial<Journal> | null): Journal => {
   const position = value?.position
@@ -116,6 +121,7 @@ export const checkJournal = (value: Partial<Journal> | null): Journal => {
     throw new Stop('E_SESSION', 'session.json in this folder belongs to another version.')
   }
   const journal = { ...newJournal(), ...value } as Journal
+  if (table(journal.package)) journal.package = { pair: null, uboot: null, ...journal.package } as Journal['package']
   if (!sound(journal)) throw new Stop('E_SESSION', 'session.json in this folder is damaged.')
   return journal
 }

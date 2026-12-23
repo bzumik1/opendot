@@ -5,7 +5,7 @@ import type { Host, StepInput } from '../src/core/backend'
 import { sha } from '../src/core/bytes'
 import { Engine } from '../src/core/engine'
 import type { UsbPipe } from '../src/core/fastboot'
-import { plan } from '../src/core/plan'
+import { stepAt, type Step } from '../src/core/plan'
 import { bytesSource, type Source, type Store } from '../src/core/store'
 import { Device, MockFastboot } from './device'
 
@@ -61,10 +61,17 @@ export class Bench extends Device implements Host {
   readonly kind = 'companion' as const
   readonly store: DiskStore
   second: DiskStore | null = null
+  pair = false
 
   constructor(from?: Bench) {
     super(from)
     this.store = new DiskStore(join(this.root, 'session'))
+    this.pair = from?.pair ?? false
+  }
+
+  ubootSums(): StepInput {
+    const sum = (name: string): string => sha(new Uint8Array(readFileSync(join(this.base, name))))
+    return this.pair ? { ubootShaA: sum('uboot_a.fit'), ubootShaB: sum('uboot_b.fit') } : { ubootSha: sum('uboot') }
   }
 
   unconfirmed(): string[] {
@@ -86,7 +93,9 @@ export class Bench extends Device implements Host {
   async files(engine: Engine): Promise<void> {
     const from = join(this.base, 'package')
     const put = async (role: string, data: Uint8Array): Promise<void> => engine.putFile(role, bytesSource(new Uint8Array(data)))
-    await put('uboot', readFileSync(join(this.base, 'uboot')))
+    for (const [role, file] of this.pair ? [['uboot_a', 'uboot_a.fit'], ['uboot_b', 'uboot_b.fit']] : [['uboot', 'uboot']]) {
+      await put(role as string, readFileSync(join(this.base, file as string)))
+    }
     await put('approved', this.approved())
     await put('package/SHA256SUMS', readFileSync(join(from, 'SHA256SUMS')))
     for (const version of this.versions()) {
@@ -100,14 +109,14 @@ export class Bench extends Device implements Host {
 
   async drive(engine: Engine, until?: string): Promise<void> {
     for (;;) {
-      const { at, position } = engine.snapshot()
-      const step = plan.forward[position] as (typeof plan.forward)[number]
+      const { at, position, pair } = engine.snapshot()
+      const step = stepAt(position, pair)
       if (step.id === until || step.kind === 'finish') return
       await this.next(engine, at, step)
     }
   }
 
-  async next(engine: Engine, at: string, step: (typeof plan.forward)[number]): Promise<void> {
+  async next(engine: Engine, at: string, step: Step): Promise<void> {
     const act = (input: StepInput = {}): Promise<string | null> => engine.act({ type: 'step', at, input })
     switch (step.kind) {
       case 'confirm':
@@ -127,7 +136,7 @@ export class Bench extends Device implements Host {
       case 'package': {
         await this.files(engine)
         const [versionA, versionB] = this.versions()
-        await act({ versionA, versionB, ubootSha: sha(new Uint8Array(readFileSync(join(this.base, 'uboot')))) })
+        await act({ versionA, versionB, ...this.ubootSums() })
         return
       }
       case 'keys': {
