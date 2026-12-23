@@ -13,7 +13,7 @@ cd "$work"
 trap 'rm -rf -- "$work"' EXIT
 mkdir home cargo registry regwork upper scratch empty
 git -C "$repo" archive HEAD Cargo.toml Cargo.lock .cargo/config.toml agent bootctl bootctl-ubi/src \
-    bootctl-ubi/Cargo.toml ota ota-sim peripherals voice-input wake-word tools/micprobe \
+    bootctl-ubi/Cargo.toml datastore improv-ble ota ota-sim peripherals voice-input wake-word tools/micprobe \
     tools/ul9-{e2e,assist,session,session-test}.c tools/ul9-kmsg.h |
 nice -n 19 timeout --foreground -k 5s 15m unshare -Urmpfn --kill-child --mount-proc \
     env -i PATH="$PATH" LANG=C HOME="$work/home" TMPDIR="$work" \

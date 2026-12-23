@@ -1,0 +1,13 @@
+config BR2_PACKAGE_OPENDOT_IMPROV_BLE
+	bool "opendot-improv-ble"
+	depends on BR2_aarch64
+	depends on !BR2_PACKAGE_OPENDOT_STAGE1_STOCK_LOADER
+	help
+	  Wi-Fi provisioning over Bluetooth LE (Improv). The service
+	  powers Bluetooth on only after a long press of the Action
+	  button and off again when the window ends. It uses the
+	  kernel management and L2CAP sockets, not BlueZ or D-Bus.
+
+	  Do not combine it with OPENDOT_IMPROV=1. Needs OpenDot U-Boot,
+	  CONFIG_BT_LE and CONFIG_BT_MTKSDIO, and a writable userdata
+	  mount. See docs/improv-ble.md.

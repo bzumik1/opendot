@@ -36,6 +36,7 @@ on:
       - tools/micprobe/**
       - wake-word/**
       - peripherals/**
+      - improv-ble/**
       - datastore/**
       - bootctl/**
       - bootctl-ubi/src/**

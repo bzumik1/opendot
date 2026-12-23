@@ -59,7 +59,7 @@ GPL-2.0-only allows no added conditions. Apache-2.0 has some, among them its pat
 | Part | Where it is linked | Can it be replaced? |
 |---|---|---|
 | `wake-word/src/frontend.rs`, a rewrite of the TensorFlow microfrontend | Every agent that captures: `simulated-voice-input`, `ul9-input`, `ul9-button`, `ul9-improv`, `ul9-ring` | Only by a front end written without that source, which the models may not accept |
-| `ring` 0.17.14, `Apache-2.0 AND ISC` | `announce-https`, `weekly-lab`, `ul9-improv`, `ul9-ring` and the program `opendot-improv` | `rustls` takes other providers; the Improv store would need another cipher crate |
+| `ring` 0.17.14, `Apache-2.0 AND ISC` | `announce-https`, `weekly-lab`, `ul9-improv`, `ul9-ring` and the programs `opendot-improv` and `opendot-improv-ble` | `rustls` takes other providers; the Improv store would need another cipher crate |
 
 Every other Rust package in an agent can be taken under MIT, BSD-3-Clause or ISC. The UL9 agents also load alsa-lib (LGPL-2.1-or-later) and GCC's runtime (GPL-3.0-or-later with the runtime library exception) as shared libraries, which is allowed on both sides. The LLVM parts of the Rust runtime carry an exception made for GPL-2.0.
 
@@ -93,6 +93,7 @@ Lab binaries that never leave the machine are not distributed, so they are not a
 |---|---|---|---|
 | `agent` | `MIT OR Apache-2.0` | `bootctl` and `bootctl-ubi`, only with `weekly-lab` and in tests | `ring` and the wake word, by feature |
 | `peripherals` | `MIT OR Apache-2.0` | no | `ring`, only with `improv-store` |
+| `improv-ble` | `MIT OR Apache-2.0` | no | `ring` |
 | `voice-input` | `MIT OR Apache-2.0` | no | no |
 | `tools/micprobe` | `MIT OR Apache-2.0` | no | no |
 | `tools/accel` | `MIT OR Apache-2.0` | no | no |

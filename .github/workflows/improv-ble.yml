@@ -1,0 +1,44 @@
+name: improv-ble
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: &paths
+      - "improv-ble/**"
+      - "peripherals/**"
+      - "buildroot/package/opendot-improv-ble/**"
+      - "buildroot/board/cannoli/rootfs-overlay/usr/share/udhcpc/**"
+      - "tools/improv-ble-check.sh"
+      - "tools/improv-ble-check/**"
+      - "Cargo.*"
+      - ".cargo/config.toml"
+      - ".github/workflows/improv-ble.yml"
+  pull_request:
+    paths: *paths
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Select Rust
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal --component clippy,rustfmt
+          rustup default 1.100.0
+      - name: Allow the network lab its own namespace
+        run: |
+          sudo sysctl -qw kernel.apparmor_restrict_unprivileged_userns=0 || true
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq iproute2
+      - run: tools/improv-ble-check.sh rust
+      - run: tools/improv-ble-check.sh shell
+      - run: tools/improv-ble-check.sh lab
+      - run: tools/improv-ble-check.sh arm64
