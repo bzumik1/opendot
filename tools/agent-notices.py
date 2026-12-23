@@ -98,6 +98,7 @@ OBSERVER = {
     "libc 0.2.191": DUAL,
     "rustc_version 0.4.1": DUAL,
     "semver 1.0.28": DUAL,
+    "sha1 0.11.0": DUAL,
     "sha2 0.11.3": DUAL,
     "signature 3.0.0": DUAL,
     "subtle 2.6.1": ("LICENSE",),

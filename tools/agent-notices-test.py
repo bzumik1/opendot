@@ -965,7 +965,7 @@ class Attribution(Base):
 class Ota(Base):
     def test_the_three_binaries_share_one_notice(self):
         text = self.fixture("ota").generate()
-        self.assertTrue(text.startswith("OpenDot OTA third-party notices, profile ota\n17 crates.io packages\n"))
+        self.assertTrue(text.startswith("OpenDot OTA third-party notices, profile ota\n18 crates.io packages\n"))
 
     def binaries(self, fixture):
         return [e for e in fixture.entries if e.get("target", {}).get("kind") == ["bin"]]
@@ -994,7 +994,7 @@ class Ota(Base):
 class Observer(Base):
     def test_every_reviewed_notice_is_rendered(self):
         text = self.fixture("observer").generate()
-        self.assertTrue(text.startswith("OpenDot boot observer third-party notices, profile observer\n17 crates.io packages\n"))
+        self.assertTrue(text.startswith("OpenDot boot observer third-party notices, profile observer\n18 crates.io packages\n"))
         for key, files in notices.OBSERVER.items():
             name, version = split(key)
             body = section(text, name)
