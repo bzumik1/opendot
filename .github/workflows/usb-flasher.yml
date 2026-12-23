@@ -8,6 +8,7 @@ on:
       - tools/verify-option-b-kit.sh
       - tools/make-ram-linux-fit.sh
       - tools/check-ram-audio-fit.py
+      - web-flasher/shared/od1.sh
       - bootctl/tests/oracle/driver.c
       - bootloader/u-boot/src/board/opendot/cannoli/**
       - docs/usb-flasher-kit.md

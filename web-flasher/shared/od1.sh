@@ -119,9 +119,9 @@ do_put() {
 	}
 	trap 'restore; rm -f "$D/part"' EXIT
 	trap 'exit 1' HUP INT TERM
-	[ -z "$saved" ] || busybox stty -echo
+	[ -z "$saved" ] || busybox stty -echo -icanon min 0 time 255
 	reply READY
-	busybox timeout 120 busybox awk '$0 == "." { exit } { print substr($0, 2) }' | busybox base64 -d > "$D/part" 2> /dev/null
+	busybox awk '$0 == "." { exit } { print substr($0, 2) }' | busybox base64 -d > "$D/part" 2> /dev/null
 	size=$(size_of "$D/part")
 	[ "$size" -eq "$3" ] || fail E_HASH "size $size"
 	[ "$(digest < "$D/part")" = "$4" ] || fail E_HASH sum

@@ -16,6 +16,7 @@ Tools for the one USB session of [non-usb-update-plan.md](non-usb-update-plan.md
 | `tools/usb-flasher/make_record.py` | writes slot records with build ids on the workstation |
 | `tools/usb-flasher/check_uboot.py` | checks on the workstation that every configuration of a U-Boot container declares `anti-rollback-version` 2, its hashes and its slot stamp; with `--pair` also that two containers are one build |
 | `tools/usb-flasher/check_fit.py` | checks a finished FIT byte by byte |
+| `tools/usb-flasher/transfer.py` | moves files between the computer and the RAM of the flasher and fetches the raw NAND dump, see [Transfer](#transfer) |
 | `tools/usb-flasher/scan.py` | looks for binaries, addresses, serial numbers, keys and tokens in the kit's files |
 | `tools/usb-flasher/test-offline.sh` | the tests that need no Buildroot output; `.github/workflows/usb-flasher.yml` runs them |
 | `tools/usb-flasher/lab/` | QEMU guests, fixtures and the lab kernel configuration |
@@ -152,7 +153,7 @@ A refusal prints `REFUSED` and has written nothing. `FAILED` means that a write 
 
 `tee*`, `idme_nand`, `persist`, `mcupm_*` and `scp_*` cannot be written at all. `misc` can be written only by the commands for the hardware checks.
 
-The shell of the flasher cut a pasted line at about 1024 characters in December. Send files, not long commands.
+The shell of the flasher cut a pasted line at about 1024 characters in December. Send files with [`transfer.py`](#transfer), not long commands.
 
 ## Hardware checks H1 to H8
 
@@ -268,4 +269,80 @@ Note the commit of the kit, the SHA-256 of the flasher FIT that passed, and the 
 
 ## Transfer
 
-The flasher has no network, only a shell on a USB serial port. **The repository has no program for the host side**, and this kit does not add one. It must send files of about 7 MB and fetch the raw dump. `mtd7` with OOB is about 565 MB, more than the RAM of the unit, so read it in parts with `nanddump --oob -s OFFSET -l LENGTH`, check each part's SHA-256 on both sides and delete it.
+The flasher has no network, only a shell on a USB serial port. `tools/usb-flasher/transfer.py` moves files over it: images and settings to the RAM of the Echo, saved files and the raw NAND dump back. It runs on Linux and macOS with Python 3.9 or newer and needs no other package. It never writes the flash.
+
+It does not need another flasher. It sends the helper that the web flasher uses, `web-flasher/shared/od1.sh`, to `/run/od1` itself and compares its SHA-256 before it uses it. Everything else that it needs is in the FIT.
+
+### Commands
+
+Run them in a checkout of this repository, on a computer with the Echo in the flasher:
+
+```sh
+T=tools/usb-flasher/transfer.py
+python3 $T check
+python3 $T dump ~/opendot-dump
+python3 $T put cannoli-612.itb
+python3 $T put stage
+python3 $T get /run/before.tar ~/opendot-dump/before.tar
+```
+
+| Command | What it does |
+|---|---|
+| `check` | Shows the free RAM, the partitions and whether `opendot-flash` is the one of this checkout, then sends 1 MiB there and back. Run it first |
+| `put SOURCE [NAME]` | Sends a file or a folder to `/run/kit/NAME`. Without `NAME` it keeps its own name. For a folder it also checks that the Echo holds exactly the same files |
+| `get SOURCE [TARGET]` | Fetches a file or a folder. A `SOURCE` that does not start with `/` is a name under `/run/kit` |
+| `dump FOLDER` | Fetches all 8 MTD partitions with OOB as `mtd0.bin` to `mtd7.bin`. `--mtd 7` fetches only one |
+
+On Linux it finds the port by the USB ids `0525:a4a7`. On macOS it takes the only `/dev/cu.usbmodem*`, whatever device that is, so **unplug other USB serial devices on a Mac** or name the port before the command: `python3 $T --port /dev/cu.usbmodem101 check`. The first line shows which port it uses.
+
+**Only `VERIFIED` means success.** The line gives the size and the SHA-256 that both sides computed. For `opendot-flash write` use this hash and the path `/run/kit/NAME`. `transfer: FAILED` ends with exit code 1. The file that failed was not put in place, but files of the same folder that already printed `VERIFIED` stay.
+
+To see the hashes again later:
+
+```sh
+cd ~/opendot-dump && sha256sum -c SHA256SUMS
+cd ~/opendot-dump && shasum -a 256 -c SHA256SUMS
+```
+
+The first line is for Linux, the second for macOS.
+
+### Order and care
+
+- **Make the dump before the first `attach`.** Attaching writable UBI may already move or erase blocks, so `dump` refuses while UBI is attached. After a `detach` it cannot know that UBI was attached before.
+- **Close every other program that uses the port**, for example `screen`. The tool locks the port, and a second program would take part of the answers.
+- **On Linux, stop ModemManager from probing the port** and give yourself access to it. `tools/opendot-flasher/70-opendot-flasher.rules` does both.
+- **Keep the dump private.** It holds the Wi-Fi password, the keys and the serial number of the unit. `dump` and `get` refuse a folder inside a git work tree and make files that only you can read.
+- **The RAM of the Echo is empty after every restart.** Run the same `put` again.
+
+### After an error
+
+Every block has its own SHA-256. A block that arrives damaged, cut or not at all is sent again, up to five times. If the port disappears, the tool waits a minute for it and goes on.
+
+After a longer break, or after Ctrl-C, **run the same command again**. It goes on where it stopped, but only after both sides have hashed what is already there. If the hashes differ, that part starts over. After a restart of the Echo, `put` starts over and `dump` goes on.
+
+`put` builds the file under another name, compares the SHA-256 of the whole file and only then moves it into place. `get` does the same on the computer.
+
+`dump` reads the NAND in pieces of 4 MiB, because the whole partition does not fit in the RAM. When a partition is complete, the Echo reads and hashes all of it a second time, and this must match the file on the computer. If not, the pieces that differ are read again. `SHA256SUMS` is written last: **a folder without it is not a finished dump.** With `--mtd` it lists only the partitions that you chose; a complete dump has all 8. The tool checks the free space first; the dump needs about 570 MB and 64 MiB must stay free.
+
+- `WARNING ... uncorrectable bit errors at` names pages that the NAND could not correct. The dump is complete, but the data of these pages is not reliable.
+- `UNSTABLE` in place of `VERIFIED`, and exit code 3, mean that such a piece also read differently each time, so nobody can say which copy is right. The hash of that partition is in the file `UNSTABLE`, not in `SHA256SUMS`. Do not continue the session with this dump without looking at the named pieces.
+- A piece that changes **without** a reported error is refused.
+- `is not what an earlier run saved` means that the folder holds pieces of another Echo, or that the NAND was written in between, for example by `attach`. The earlier pieces stay as they were. Use a new folder.
+
+### What was tested
+
+`test_transfer.py` runs the tool against a simulated Echo: a pseudo-terminal, a BusyBox shell and the real helper. It covers uploads, downloads and dumps with flipped, missing and added bytes, damaged answers about partitions and bit errors, a lost connection, a restart of the Echo, a second run that continues, wrong hashes on either side, too little space, and NAND that reads differently each time.
+
+`lab/run_transfer.py` runs it against the real initramfs of the flasher in QEMU, with the init, the shell and the `nanddump` that will run on the Echo. The NAND is the synthetic one, in full size and filled with random data, with a bad block and a page that cannot be corrected. The script compares the dump with what it put into the NAND. It needs `lab/kernel` and `lab/parts` of a kit that `verify-option-b-kit.sh` has checked:
+
+```sh
+mkdir -p out/transfer
+docker run --rm --init --network=none -v "$PWD:/repo:ro" -v "$PWD/out/kit/lab:/lab:ro" -v "$PWD/out/transfer:/work" -w /repo \
+  opendot-usb-flasher-tools tools/usb-flasher/lab/run_transfer.py /lab /work
+```
+
+It passed on 23 December 2026 with the FIT `2d2929797e9834b711dd04537dfbf2ce99644125108cd80ce0eeeeba8a3955c2`: all 566,525,952 bytes of the 8 partitions were right, and the dump took 23 minutes on one emulated CPU. This says nothing about the speed of an Echo.
+
+That run also found an error that the simulated Echo had hidden. The BusyBox of the flasher has no `timeout`, which `od1.sh` used for every upload, so no upload could work. `od1.sh` no longer needs it, the simulated Echo now has only the commands that the tool uses, and `run_transfer.py` checks that the real BusyBox has them all.
+
+**Not tested:** a real Echo, its USB serial port and its speed, and macOS. The lab kernel has a UART instead of the USB gadget. So run `check` on the Mac or PC of the session, with the Echo in the flasher, before anything depends on it.
