@@ -25,10 +25,11 @@ Use a private directory outside every repository. Placeholders are in capitals.
 1. `tools/ota-keys.sh approver APPROVER_DIR` writes the approver key and prints the public key.
 2. `tools/ota-keys.sh device DEVICE_DIR` writes `device.seed` and `device.pub`.
 3. Read the Echo's SSH host key (public part) and save it as `HOSTKEY_FILE`.
-4. `opendot-ota-controller enrol STATE_DIR ID IPV4 PORT HOSTKEY_FILE DEVICE_PUB_HEX OUT_DIR` creates the controller state, `install.pub`, `control.pub` and `controller.pub` in `OUT_DIR`.
-5. `tools/ota-keys.sh bundle DEVICE_DIR APPROVER_PUB OUT_DIR OUT_TAR` checks everything and writes a deterministic tar with `opendot/ota/` and the five files.
-6. Unpack the tar into the userdata volume (see below) and reboot the Echo.
-7. Approve packages with `tools/approve-package.sh` and the approver key.
+4. `mkdir -m 700 STATE_DIR OUT_DIR`, then `opendot-ota-controller init STATE_DIR`. It makes the controller key, once for all units, and prints its public half. Neither `init` nor `enrol` creates a directory.
+5. `opendot-ota-controller enrol STATE_DIR ID IPV4 PORT HOSTKEY_FILE DEVICE_PUB_HEX OUT_DIR` creates the keys of this unit in `STATE_DIR` and writes `install.pub`, `control.pub` and `controller.pub` to `OUT_DIR`. It prints a `device` line. Complete it and add it to `STATE_DIR/registry` ([registry format](ota-controller-placement.md)).
+6. `tools/ota-keys.sh bundle DEVICE_DIR APPROVER_PUB OUT_DIR OUT_TAR` checks everything and writes a deterministic tar with `opendot/ota/` and the five files.
+7. Unpack the tar into the userdata volume (see below) and reboot the Echo.
+8. Approve packages with `tools/approve-package.sh` and the approver key.
 
 Never paste a seed or a private key into a chat, an issue or a log. The scripts print public values only.
 
@@ -48,7 +49,7 @@ Without that option, no unit has USB, so on a unit that still has TECHO5 only th
 
 - **Install or control key:** stop the controller and move `devices/ID` out of the state directory, because `enrol` refuses an existing one. Run `enrol` for the unit with an empty OUT_DIR, build a new bundle and write it to userdata. Until the Echo has the new bundle and has restarted, it accepts only the old keys and the controller cannot reach it.
 - **Controller key:** all units share it. Make a new state directory with `init`, enrol every unit into it and write a new bundle to each. The new ledger is empty, so the controller no longer knows which builds failed: leave those out of the new registry and approval list.
-- **After either change:** The init script removes nothing it did not add, so delete the old lines from `authorized_keys` by rewriting the volume and rebooting. The `restrict,command` lines are rebuilt from the files at every boot, because the RAM root starts clean.
+- **After either change:** once the new bundle is in userdata, restart the Echo. `S45opendot-ota` writes the `restrict,command` lines only to `authorized_keys` in the RAM root, so they are rebuilt from the new files and the old ones are gone. Leave the login keys in userdata as they are.
 - **Device trial key:** make a new one with `device`, give the controller the new public half and write a new bundle.
 - **Approver key:** no command over the network replaces it, on purpose. The device reads `approver.pub` from the userdata bundle at every boot, so a rotation is a new bundle with the new public half, written the same way as the first one. After it, sign the approval list again with the new key.
 - **Suspected leak of the approver key:** stop approving, keep the old packages unapproved and tell Jakub. There is no remote revocation.

@@ -32,7 +32,7 @@ Six separate roles: FIT signing key; [approver key](ota-home-assistant.md#a-new-
 
 - An unrehearsed backup is not yet trusted. It counts after the owner restores it on a machine without an original copy and shows it decrypts, matches its certificate and recorded fingerprint, and leaves no decrypted key on disk.
 - Key and passphrase never share a medium or location. Two rehearsed encrypted copies in two locations; none on GitHub, CI, unit backups or logs.
-- The proposal forbids `PASS_FILE` for release keys, at creation and at signing. The owner types the passphrase at the tool's prompt, and neither passphrase nor decrypted key goes to a file, argument, environment or log ([decrypted key](fit-signatures.md#32-the-decrypted-key)). Whether a prompt-only path works in the intended signing environment is not verified.
+- The proposal forbids `PASS_FILE` for release keys, at creation and at signing. The owner types the passphrase at the tool's prompt, and neither passphrase nor decrypted key goes to a file, argument, environment or log ([decrypted key](fit-signatures.md#32-the-decrypted-key)). `tools/sign-fit.sh` and `tools/fit-key.sh` can ask, `tools/make-ota-package.sh` cannot: it refuses an encrypted key without `PASS_FILE`. Whether a prompt-only path works in the intended signing environment is not verified.
 - Swap and hibernation of the signing machine, and the swap, memory dumps and snapshots of any virtual-machine host under a container, are unresolved ([decrypted key](fit-signatures.md#32-the-decrypted-key)). This proposal approves no signing environment.
 - The approver key is not proposed for release while its tool takes only an unencrypted file.
 

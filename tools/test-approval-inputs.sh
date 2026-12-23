@@ -11,6 +11,14 @@ ln -s package/self.crt linked.crt
 ln -s package/self.pem linked.pem
 pin=$(printf '%064d' 1)
 
+pinned=$(sed -n 's/^TOOLS_COMMIT=//p' "$dir/handover-tools.sh")
+if [ "$(git -C "$dir" rev-parse --is-shallow-repository 2> /dev/null)" = false ]; then
+	git -C "$dir" merge-base --is-ancestor "$pinned" HEAD ||
+		{ echo "the pinned tools commit $pinned is not in this history" >&2; exit 1; }
+else
+	echo "no full history here: the pinned tools commit was not checked"
+fi
+
 refuse() {
 	expected=$1
 	shift

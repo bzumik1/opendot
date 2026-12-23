@@ -73,7 +73,7 @@ tools/opendot-device-name.sh install NAME root@ECHO [DATA_DIR]
 tools/opendot-device-name.sh install-ram NAME root@ECHO
 ```
 
-`install` writes the userdata file (directory 0700, file 0600) and stays for the next boots. `install-ram` writes `/etc/opendot/name` in the running system, restarts the service and reports `NOT ACTIVATED` when that fails. Both change an Echo, so they run under the Echo lock.
+`install` writes the userdata file (directory 0700, file 0600) and stays for the next boots. It needs a `/data` that can be written: TECHO5, or an image with [writable userdata](writable-userdata.md). On a default image of the bench unit only `install-ram` works ([writing userdata](ota-keys.md#writing-userdata)). `install-ram` writes `/etc/opendot/name` in the running system, restarts the service and reports `NOT ACTIVATED` when that fails. Both change an Echo, so they run under the Echo lock.
 
 ## Speaker
 

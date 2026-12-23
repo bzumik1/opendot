@@ -28,6 +28,15 @@ This page tracks the evidence behind the 21 open items of the [production checkl
 - **Final-PDU path counters and close timing, separate from the counts and diagnostics above.** On 21 December 2026 an exact-handle counter series passed boots 1 to 7 and missed on boot 8. The sender's `send` returned 4 and 6, but the final result was not counted at the virtual controller's input and the peer drained only the state. That places the absence before the counter and gives no rate or cause. A separate series of 18 timing boots with and without 100 ms pauses delivered the exact pair every time and shows no change in loss ([details](improv-ble.md#linux-advertising)). Simulated only, no production fix and no physical claim.
 - **No bench USB.** See above. [Audio Session A](audio.md#ram-only-checks-on-the-bench-unit-no-pcm-no-nand-write) and the [peripheral measurements](peripherals.md#measurements-still-needed) assume a USB way back.
 
+## Checks that CI does not run
+
+These need Docker images, a built kernel or signed fixtures that CI does not have. Repeat them by hand for each release commit and record the result with that commit:
+
+- `tools/test-approve-package.sh`, the only test of the FIT signature check, and `tools/test-make-ota-package.sh`;
+- `bootctl-ubi/lab/cannoli/run.sh`, the shipped installer, control service and restart helper against the write guard ([lab](ota-device-lab.md));
+- `tools/ubi-guard-qemu/run.sh` and `tools/userdata-guard-qemu/run.sh`, the guard itself ([update writes](buildroot.md#writes-to-nand), [userdata](writable-userdata.md));
+- `tools/uboot-ota-qemu/run.sh`, on a kernel with the guard and loader updates together ([loader updates](uboot-wifi-ota.md)).
+
 ## Checklist
 
 ### 1. Remote trial confirmation, no loops on router loss

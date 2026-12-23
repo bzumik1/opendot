@@ -29,7 +29,7 @@ Every check below must pass, otherwise it writes nothing:
 - the running pair, read back in full from NAND, is the build that booted;
 - the offered build is in the list that the pinned approver signed, with its lengths and hashes.
 
-It opens `cache` for exclusive writing first and keeps it open. UBI allows one writer per volume, so a second installer or the control service gets `busy`. It then marks the inactive slot not bootable in both record copies, empties `boot_` and `system_` of that slot one eraseblock at a time, writes the system and then the FIT with atomic eraseblock changes, the first eraseblock of the FIT last, reads both back in full and only then marks the slot bootable. It never starts a volume update, so it never rewrites UBI's volume table; [the reasons, the order and the tests](ota-ebch-hardening.md) have their own page. A slot volume with a pending update marker is refused. A cut at any point leaves the running slot committed and bootable in the labs, which run on synthetic NAND. How Amazon's BL2 and the real chip behave after a cut has not been measured.
+It opens `cache` for exclusive writing first and keeps it open. UBI allows one writer per volume, so a second installer or the control service gets `busy`. It then marks the inactive slot not bootable in both record copies, empties `boot_` and `system_` of that slot one eraseblock at a time, writes the system and then the FIT with atomic eraseblock changes, the first eraseblock of the FIT last, reads both back in full and only then marks the slot bootable. It never starts a volume update, so it never rewrites UBI's volume table; [the reasons, the order and the tests](ota-ebch-hardening.md) have their own page. A slot volume with a pending update marker is refused. A cut at any point leaves the boot record and the contents of the running slot valid in the labs, which run on synthetic NAND. This says nothing about the other metadata of `ubi0`: any write can make UBI move eraseblocks, and an image with the older `volume-update` writer would also rewrite the volume table, which BL2 reads to find `uboot_a` and `uboot_b`. How Amazon's BL2 and the real chip behave after a cut has not been measured.
 
 **No slot write on a unit without USB.** Until [checks 0 to 7](buildroot.md#writes-to-nand) and [H1 to H8](uboot-wifi-ota.md) have passed on a unit with the same BL2 and working USB recovery, no OpenDot slot is written on a unit without USB (panel decision H4b, [safety audit](ota-safety-audit.md)). This holds for the first update and for every later one.
 
@@ -62,6 +62,8 @@ Without a valid record U-Boot starts slot A with the reason `no-record`. The uni
 
 ## Releasing an update
 
+**No slot write on a unit without USB** until [checks 0 to 7](buildroot.md#writes-to-nand) and [H1 to H8](uboot-wifi-ota.md) have passed on a unit with the same BL2 and working USB recovery (panel decision H4b). No program checks this. Building, signing and running the labs is allowed.
+
 1. Build the new image and make one package with **every** build that a unit still runs or keeps for a rollback, and the new one.
 2. Approve it with the next sequence.
 3. Copy the new files into the controller's `builds/`, replace `approved` by a rename, set the new version in the registry and restart the controller.
@@ -75,9 +77,10 @@ The Echo restarts into the new slot as a trial. The controller confirms it only 
 
 ## Limits
 
+- **No slot write on a unit without USB** until [checks 0 to 7](buildroot.md#writes-to-nand) and [H1 to H8](uboot-wifi-ota.md) have passed on a unit with the same BL2 and working USB recovery (panel decision H4b).
 - **Not tested on hardware.** The time to write and read back a slot, the behaviour of the MT8519 watchdog, the restart into a trial from this service and the memory use on the Echo are unknown.
 - **The list is lost at a restart.** The approval list lives in `/run`. The controller sends it before every install, rollback and trial. The Echo therefore has no memory of the highest sequence across restarts, and whoever has the controller's SSH key could offer an older list that the approver signed. Such a list must still hold the running build. A stored list that no longer verifies counts as none, so its sequence is forgotten in the same way.
-- **Enrolment files.** The running system cannot change `userdata`. Rotating a key needs USB, or TECHO5 on a unit that still has it.
+- **Enrolment files.** The running system of a default image cannot change `userdata`. Rotating a key there needs USB, or TECHO5 on a unit that still has it; an image with [`OPENDOT_WRITABLE_DATA=1`](ota-keys.md#writing-userdata) can do it itself.
 - **A restart that hangs in the kernel.** The restart helper stops the services, asks the kernel to restart and asks again if the call returns; the control service starts another helper if the unit still runs after 90 s. Neither helps when the kernel itself hangs after it has stopped the watchdog. That gap and its candidate patch are in [watchdog-restart.md](watchdog-restart.md). Until the patch is in the image, such a hang needs a power cut, after which U-Boot starts the committed slot.
 - **The control service is not restarted** when it dies. A trial then ends unconfirmed and the old slot returns. On a committed slot the unit keeps working but refuses updates until it restarts.
 - **Fallback states.** After `both-failing`, `fallback-load-failed` or `manual` the installer refuses, as [bootctl.md](bootctl.md) requires. There is no remote recovery command.

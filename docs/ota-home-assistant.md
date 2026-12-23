@@ -156,7 +156,7 @@ A refusal ends the job with `device_refused:approval-…` before any transfer, s
 | The expected SHA-256 of its modulus | A separate argument. The operator must know it from somewhere other than the package or the place of the certificate; the script cannot check that |
 | The approver's private key | An argument: an unencrypted PEM file with the mode 400 or 600, not from the package |
 | The approver's expected public key and the sequence | Two arguments. The key must be the one that the devices have pinned |
-| `fit-key.sh`, `check-cannoli-fit.sh`, `check-system-binding.py` and what they need | Read with `git archive` from the commit pinned in `tools/handover-tools.sh` (`6ef409b`), or from the commit in `OPENDOT_TOOLS_COMMIT` (40 lower-case hex digits) that the operator gives for a real build, so a changed working tree has no effect |
+| `fit-key.sh`, `check-cannoli-fit.sh`, `check-system-binding.py` and what they need | Read with `git archive` from the commit pinned in `tools/handover-tools.sh` (`f7c1206`), or from the commit in `OPENDOT_TOOLS_COMMIT` (40 lower-case hex digits) that the operator gives for a real build, so a changed working tree has no effect |
 | The commits of the builds | `OPENDOT_BUILD_COMMITS`, full commits separated by spaces; without it, the tools commit. The operator states what he expects; nothing is read from the package for this |
 | `fit_check_sign`, `fdt_add_pubkey` (U-Boot) | A directory; their SHA-256 is pinned in the same file |
 | The container image with `dtc`, OpenSSL and `dumpimage` | Its local ID, pinned in the same file, without a network |
@@ -169,7 +169,7 @@ A refusal ends the job with `device_refused:approval-…` before any transfer, s
 4. `check-cannoli-fit.sh --signed` compares the FIT with the profile of 15 configurations and their default, which the signature does not cover, and the kernel and DTB with the files of the package. It calls `check-system-binding.py`, which reads the length and SHA-256 of the system from the initramfs inside the signed kernel and compares them with the SquashFS.
 5. The manifest, the lengths, that `ORIGIN` holds exactly one line `commit `, naming one of the commits in `OPENDOT_BUILD_COMMITS`, and that no two versions have the same FIT. The report states the commit of each version.
 
-**A package from builds.** `tools/make-ota-package.sh` makes the package from the outputs of `tools/build-image.sh` and signs the FITs with the release key, which is mounted read-only into a container without a network and never copied. A version is either a build directory (`out/build/images`) or a signed version directory of an earlier package, copied unchanged, so that builds in use stay in the list. A build directory without `ORIGIN` needs `OPENDOT_BUILD_COMMIT`. An encrypted key needs `PASS_FILE`. The key and the output must lie outside any git work tree.
+**A package from builds.** `tools/make-ota-package.sh` makes the package from the outputs of `tools/build-image.sh` and signs the FITs with the release key, which is mounted read-only into a container without a network and never copied. A version is either a build directory (`out/build/images`) or a signed version directory of an earlier package, copied unchanged, so that builds in use stay in the list. A build directory without `ORIGIN` needs `OPENDOT_BUILD_COMMIT`. An encrypted key needs `PASS_FILE`; there is no prompt, so no packager supports the rule of the [key lifecycle proposal](fit-key-lifecycle.md) that a release passphrase is only typed. The key and the output must lie outside any git work tree.
 
 ```
 OPENDOT_TOOLS_COMMIT=$(git rev-parse HEAD) OPENDOT_BUILD_COMMIT=<40 hex of build B> \
@@ -191,7 +191,7 @@ The list and the store appear together under the new name, by one rename, after 
 
 | Real here | Modelled |
 |---|---|
-| Two kernels and two different SquashFS files built by the handover tools of commit `6ef409b`, in FITs signed with a throwaway test key, byte for byte | UBI and NAND: no volume update, erase blocks, bad blocks or wear. A file keeps its length; a UBI volume does not, so a real backend must use the approved length |
+| Two kernels and two different SquashFS files built by the handover tools of commit `f7c1206`, in FITs signed with a throwaway test key, byte for byte | UBI and NAND: no volume update, erase blocks, bad blocks or wear. A file keeps its length; a UBI volume does not, so a real backend must use the approved length |
 | Separate controller and device processes, the socket, both streams, `SIGKILL` at exact bytes | The link to an Echo: no Wi-Fi, no authentication or encryption of the transfer. The list of approved builds is signed, and the files are compared with it |
 | SHA-256 and length on sending, receiving and in the readback | The readback comes from the page cache of the host, so it finds wrong writes, not a bad flash |
 | `begin_update`, `mark_installed`, signed statements and confirmations from `bootctl` | U-Boot: a slot loads if its two files match a line of `approved`. The RSA signature is checked before approval, with U-Boot's host tool, and **not** by the controller, the device or a U-Boot on a board |
@@ -388,7 +388,7 @@ tools/ha-ota-check.sh $bin/opendot-ota-controller $bin/opendot-ota-sim $bin/ota-
 
 The host CI runs `tools/test-approval-inputs.sh` with empty files. It checks sequence and fingerprint syntax, key permissions and rejection of package-supplied trust files including symlinks. Valid inputs must reach the missing handover repository check. These tests stop before Docker or signing and leave the output directory empty.
 
-The full package approval test runs separately. The real files need a clone with commit `6ef409b`, the three U-Boot tools, the local image, two pairs of kernel and system exported by that commit (`PAIR_1.0`, `PAIR_1.1`) and the cache of FIT inputs. `OPENDOT_CPU` selects the one CPU to use:
+The full package approval test runs separately. The real files need a clone with commit `f7c1206`, the three U-Boot tools, the local image, two pairs of kernel and system exported by that commit (`PAIR_1.0`, `PAIR_1.1`) and the cache of FIT inputs. `OPENDOT_CPU` selects the one CPU to use:
 
 ```
 tools/make-ota-test-package.sh HANDOVER_REPO UBOOT_TOOLS_DIR FIT_INPUT_CACHE PAIR_1.0 PAIR_1.1 local/two-systems
