@@ -26,9 +26,9 @@ Run the first command before every commit. It takes a few seconds, prints one li
 | Rust in CI | Every job that uses `cargo` or `rustup` selects the version of `buildroot/Containerfile` with `rustup default` |
 | Uploads | Only paths that end in `.log`, `.config`, `.manifest` or `SHA256SUMS`: a binary in a public artifact would be a [distribution](licensing.md#before-publishing-an-image) |
 | `--shell` | `sh -n` or `bash -n`, BusyBox `ash -n` when BusyBox is installed, and `shellcheck -S warning` |
-| `--rust` | `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` in the root workspace and `tools/micprobe` |
+| `--rust` | `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings` in the root workspace, `tools/micprobe` and `tools/room-temp` |
 
-`--rust` is left out of the workflow, because `ci.yml` and `micprobe.yml` already run those commands.
+`--rust` is left out of the workflow, because `ci.yml`, `micprobe.yml` and `sensor-tools.yml` already run those commands.
 
 Allowed on purpose:
 

@@ -28,6 +28,7 @@ path = [
     "buildroot/board/cannoli/mt8519-amazon-cannoli-ram.dts",
     "buildroot/board/cannoli/mt8519-amazon-cannoli-ro.dts",
     "buildroot/board/cannoli/post-image.sh",
+    "buildroot/board/cannoli/room-temp/*.patch",
     "buildroot/board/cannoli/stage1/**",
     "buildroot/package/opendot-stage1/**",
     "buildroot/patches/**",

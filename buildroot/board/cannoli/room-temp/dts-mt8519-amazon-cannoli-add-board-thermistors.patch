@@ -1,0 +1,158 @@
+Subject: [PATCH] arm64: dts: mediatek: mt8519-amazon-cannoli: add the board thermistors
+
+The board has five 100 kOhm NTC thermistors (Murata NCP03WF104), each
+with a 100 kOhm pull-up to 1.8 V, on AUXADC channels 0 to 3. GPIO62
+drives an analog switch that selects the source of channels 0 and 1:
+
+  channel 0, GPIO62 low   thermistor 0
+  channel 0, GPIO62 high  thermistor 1
+  channel 1, GPIO62 low   not described as a thermistor by the vendor
+  channel 1, GPIO62 high  thermistor 2
+  channel 2               thermistor 3
+  channel 3               thermistor 4
+
+The values and the 5 ms settling time are those of the vendor's
+cannoli-cheesecake.dtsi. Describe the switch as a gpio-mux with two
+io-channel-mux children and give every thermistor a thermal zone, whose
+type is the stable name that userspace looks for. The zones have no trips
+and no polling, so the kernel converts only when somebody reads.
+
+Leave out the vendor's five TMP108 sensors. The vendor's shared file
+enables them, but both of its cannoli DVT board files, the latest board
+revision it published, disable them all.
+
+The multiplexed thermistors need RAW and SCALE from mt6577_auxadc.
+---
+ .../cannoli/echo64/dts/mt8519-amazon-cannoli.dts   |  112 ++++++++++++++++++++
+ 1 file changed, 112 insertions(+)
+
+diff --git a/buildroot/board/cannoli/echo64/dts/mt8519-amazon-cannoli.dts b/buildroot/board/cannoli/echo64/dts/mt8519-amazon-cannoli.dts
+index b7a48b2825e4..744108b52e09 100644
+--- a/buildroot/board/cannoli/echo64/dts/mt8519-amazon-cannoli.dts
++++ b/buildroot/board/cannoli/echo64/dts/mt8519-amazon-cannoli.dts
+@@ -56,6 +56,112 @@
+ 		adc-reset-supply = <&reset_adc>;
+ 		sound-card = <&sound>;
+ 	};
++
++	therm_sel: mux-controller {
++		compatible = "gpio-mux";
++		#mux-control-cells = <0>;
++		mux-gpios = <&pio 62 0>;
++		idle-state = <0>;
++		pinctrl-names = "default";
++		pinctrl-0 = <&therm_sel_pins>;
++	};
++
++	therm_mux0: adc-mux-0 {
++		compatible = "io-channel-mux";
++		io-channels = <&auxadc 0>;
++		io-channel-names = "parent";
++		#io-channel-cells = <1>;
++		mux-controls = <&therm_sel>;
++		settle-time-us = <5000>;
++		channels = "ntc0", "ntc1";
++	};
++
++	therm_mux1: adc-mux-1 {
++		compatible = "io-channel-mux";
++		io-channels = <&auxadc 1>;
++		io-channel-names = "parent";
++		#io-channel-cells = <1>;
++		mux-controls = <&therm_sel>;
++		settle-time-us = <5000>;
++		channels = "reference", "ntc2";
++	};
++
++	therm0: thermistor-0 {
++		compatible = "murata,ncp03wf104";
++		io-channels = <&therm_mux0 0>;
++		pullup-uv = <1800000>;
++		pullup-ohm = <100000>;
++		pulldown-ohm = <0>;
++		#thermal-sensor-cells = <0>;
++	};
++
++	therm1: thermistor-1 {
++		compatible = "murata,ncp03wf104";
++		io-channels = <&therm_mux0 1>;
++		pullup-uv = <1800000>;
++		pullup-ohm = <100000>;
++		pulldown-ohm = <0>;
++		#thermal-sensor-cells = <0>;
++	};
++
++	therm2: thermistor-2 {
++		compatible = "murata,ncp03wf104";
++		io-channels = <&therm_mux1 1>;
++		pullup-uv = <1800000>;
++		pullup-ohm = <100000>;
++		pulldown-ohm = <0>;
++		#thermal-sensor-cells = <0>;
++	};
++
++	therm3: thermistor-3 {
++		compatible = "murata,ncp03wf104";
++		io-channels = <&auxadc 2>;
++		pullup-uv = <1800000>;
++		pullup-ohm = <100000>;
++		pulldown-ohm = <0>;
++		#thermal-sensor-cells = <0>;
++	};
++
++	therm4: thermistor-4 {
++		compatible = "murata,ncp03wf104";
++		io-channels = <&auxadc 3>;
++		pullup-uv = <1800000>;
++		pullup-ohm = <100000>;
++		pulldown-ohm = <0>;
++		#thermal-sensor-cells = <0>;
++	};
++
++	thermal-zones {
++		ap-ntc0-thermal {
++			polling-delay-passive = <0>;
++			polling-delay = <0>;
++			thermal-sensors = <&therm0>;
++		};
++
++		ap-ntc1-thermal {
++			polling-delay-passive = <0>;
++			polling-delay = <0>;
++			thermal-sensors = <&therm1>;
++		};
++
++		ap-ntc2-thermal {
++			polling-delay-passive = <0>;
++			polling-delay = <0>;
++			thermal-sensors = <&therm2>;
++		};
++
++		ap-ntc3-thermal {
++			polling-delay-passive = <0>;
++			polling-delay = <0>;
++			thermal-sensors = <&therm3>;
++		};
++
++		ap-ntc4-thermal {
++			polling-delay-passive = <0>;
++			polling-delay = <0>;
++			thermal-sensors = <&therm4>;
++		};
++	};
+ };
+ 
+ /include/ "mt8519-amazon-common.dtsi"
+@@ -115,6 +221,12 @@
+ 			input-enable;
+ 		};
+ 	};
++
++	therm_sel_pins: therm-sel-pins {
++		pins_sel {
++			pinmux = <0x3e00>;
++		};
++	};
+ };
+ 
+ &i2c0 {

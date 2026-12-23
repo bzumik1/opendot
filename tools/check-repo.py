@@ -503,12 +503,13 @@ def check_shell(root, texts, report):
 
 
 def check_rust(root, report):
-    commands = (
+    commands = [
         (".", ["cargo", "fmt", "--all", "--check"]),
         (".", ["cargo", "clippy", "--locked", "--workspace", "--all-targets", "--", "-D", "warnings"]),
-        ("tools/micprobe", ["cargo", "fmt", "--all", "--check"]),
-        ("tools/micprobe", ["cargo", "clippy", "--locked", "--all-targets", "--", "-D", "warnings"]),
-    )
+    ]
+    for folder in ("tools/micprobe", "tools/room-temp"):
+        commands.append((folder, ["cargo", "fmt", "--all", "--check"]))
+        commands.append((folder, ["cargo", "clippy", "--locked", "--all-targets", "--", "-D", "warnings"]))
     for folder, command in commands:
         if subprocess.run(command, cwd=root / folder, check=False).returncode:
             report(folder, 0, f"{' '.join(command[:2])} failed")

@@ -48,7 +48,7 @@ Two branches use or proposed `0018`, and the accelerometer and room temperature 
 
 - `0024` must follow `0023`. It applies with line offsets only.
 - Numbers stay reserved when a branch is dropped. New work starts at `0027`, then `0034`.
-- `accelerometer/0002` and `room-temp/0002` change files of this repository, not the kernel tree. They get no number: whoever integrates the branch applies them to the DTS and drops the files.
+- The device tree patches of the accelerometer and the room temperature change files of this repository, not the kernel tree. They get no number: whoever integrates the branch applies them to the DTS and drops the files.
 - A file in `buildroot/patches/linux/` is applied to every image. A patch that should stay out of the image stays in its own directory until then.
 
 ## Merging the branches
@@ -62,7 +62,7 @@ Two branches use or proposed `0018`, and the accelerometer and room temperature 
 | with `ota-nand-write` and the DTS of `integrated-v1-candidate` | `bceaa6a0ca13c06b2c5106ebfc50dbda139c63f41a6ac7d9a2461c395ef135dc` | `839225848c06c6525a0b6f6b3c170fd2870a6469a363aba00057056d9aa16e5a` |
 
 - `accelerometer/0002` has the line `fixedregulator@6 { };` as context. It is now `regulator-led-power { };`. With that line changed it applies.
-- `room-temp/0002` applies as it is.
+- `room-temp/0002` applies as it is. It is now `room-temp/dts-mt8519-amazon-cannoli-add-board-thermistors.patch` and goes first.
 - `mt8519-amazon-cannoli-ram.dts` needs a first line `// SPDX-License-Identifier: GPL-2.0-only`. A comment does not change the hash.
 
 ## Categories
@@ -366,13 +366,6 @@ The second row replaces the row "Adapted: the stage-1 sequence".
 | [TECHO5](https://github.com/HuskerMinion/techo5) at `fe93be78dcc7d5f240b4f2553d5412c04f3e8233` (`echod/internal/hardware/speaker/paths_cannoli.go`, `paths_cronos.go`) and [TECHO5 Dot](https://github.com/HuskerMinion/techo5-dot) at `4d0e58010b7f758a1484fd92a4f33dae52406eca` (`docs/hardware-cannoli.md`) | Facts, no code or tuning copied: playback device and route of the Echo Dot 5, the amplifier gain in normal use, the measured effect of Safe Mode, a 15 V adapter | MIT | [Speaker evidence](audio.md#evidence) | not needed |
 | [echo64](https://github.com/b0bs0n/echo64) at `f42fe4edf980d4a2bbf0dd31d328e5c37efd9f66` (`dsp/alsa/cannoli.conf`, `dsp/cannoli_dsp.c`) | Facts, no code or tuning copied: playback device and format. The equaliser, limiters and thermal limits are not used because they appear to be fitted to Amazon's tuning | GPL-2.0-only | [Speaker evidence](audio.md#evidence) | not needed |
 | [MAX98396 datasheet](https://web.archive.org/web/20220317223147id_/https://datasheets.maximintegrated.com/en/ds/MAX98396.pdf) 19-101016 Rev 1 | Facts: limits, level formula, Safe Mode, monitors, ADC scale. The file is not in the repository | Analog Devices, all rights reserved | [Speaker evidence](audio.md#evidence) | not needed |
-```
-
-### `room-temperature`
-
-```markdown
-| Linux 6.12.120 `drivers/iio/adc/mt6577_auxadc.c` | [Patch 0024](../buildroot/patches/linux/0024-iio-adc-mt6577_auxadc-expose-raw-and-scale.patch) also reports the calibrated sample as `RAW` with a `SCALE` of 1500 mV / 4096. `io-channel-mux` forwards only these two, so a thermistor behind an analog multiplexer had no readable value. `PROCESSED` stays. Needs patch 0023, which keeps the reads away from the thermal controller. | GPL-2.0-only | [Room temperature](room-temperature.md) | no (needs Jakub) |
-| [echo64](https://github.com/b0bs0n/echo64) at `c5a3c40e50f50790cf8690796d0ffc564b021ea9` | `mt8519-amazon-cannoli.dts` gains the five board thermistors: a `gpio-mux`, two `io-channel-mux` nodes, five `murata,ncp03wf104` nodes and their thermal zones without trips | GPL-2.0-only | [Room temperature](room-temperature.md) | no (needs Jakub) |
 ```
 
 ### `accelerometer`

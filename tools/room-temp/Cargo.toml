@@ -1,0 +1,26 @@
+[package]
+name = "opendot-room-temp"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace]
+
+[lib]
+name = "opendot_room_temp"
+path = "src/lib.rs"
+
+[[bin]]
+name = "opendot-room-temp"
+path = "src/main.rs"
+
+[profile.test]
+opt-level = 2
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1
+opt-level = "s"
+panic = "abort"

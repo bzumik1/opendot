@@ -95,6 +95,7 @@ Lab binaries that never leave the machine are not distributed, so they are not a
 | `peripherals` | `MIT OR Apache-2.0` | no | `ring`, only with `improv-store` |
 | `voice-input` | `MIT OR Apache-2.0` | no | no |
 | `tools/micprobe` | `MIT OR Apache-2.0` | no | no |
+| `tools/room-temp` | `MIT OR Apache-2.0` | no | no |
 | `tools/player-loop` | `MIT OR Apache-2.0` | no | no |
 | `datastore` | `MIT OR Apache-2.0` | no | no |
 | `wake-word` | `Apache-2.0 AND BSD-3-Clause` | no | is itself |
