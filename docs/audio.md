@@ -221,7 +221,7 @@ Voltages are RMS. A square wave or a constant value of the same peak doubles the
 
 **After a kernel panic** the amplifier is not switched off at once. DMA can repeat the last buffer, 80 ms with the agent, until `panic=5` resets the board after 5 s. The clocks run on, so the clock monitor does not end it; the data monitor would only stop a stuck or very loud signal. The level stays under the limits above. A handler that touched the GPIO during a panic was left out on purpose, because it could take a lock and prevent the reset. After the reset the amplifier driver holds the chip in reset before it configures it.
 
-Amazon's speaker tuning stays out in every case, and so does echo64's `dsp/` until its parameters have a reviewed provenance.
+Amazon's speaker tuning stays out in every case, and so does all of echo64's `dsp/`: its volume table matches the one attributed to Amazon and its safety limits fail open ([reasons](audio-dsp-aec.md#speaker-dsp-excluded)).
 
 ## Decision for Jakub
 

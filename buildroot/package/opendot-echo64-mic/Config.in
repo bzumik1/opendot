@@ -1,0 +1,15 @@
+config BR2_PACKAGE_OPENDOT_ECHO64_MIC
+	bool "opendot-echo64-mic"
+	depends on BR2_aarch64
+	depends on BR2_TOOLCHAIN_GCC_AT_LEAST_12
+	help
+	  echo-micd, the echo64 echo canceller and beamformer for the
+	  Echo Dot 5 (cannoli) as a standalone GPL-2.0-only program. It
+	  opens no audio device and nothing starts it at boot; a client
+	  runs it as the user echo-micd and exchanges audio over a
+	  socket. OpenDot's agent does not use it yet. See
+	  docs/mic-ipc.md.
+
+comment "opendot-echo64-mic needs gcc >= 12"
+	depends on BR2_aarch64
+	depends on !BR2_TOOLCHAIN_GCC_AT_LEAST_12

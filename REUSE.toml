@@ -50,6 +50,17 @@ SPDX-FileCopyrightText = "The echo64 authors, see NOTICE in that directory"
 SPDX-License-Identifier = "GPL-2.0-only"
 
 [[annotations]]
+path = [
+    "buildroot/board/cannoli/echo64/mic/SOURCE",
+    "buildroot/board/cannoli/echo64/mic/opendot_echo_micd.c",
+    "buildroot/board/cannoli/echo64/mic/tests/opendot_reset.c",
+    "buildroot/package/opendot-echo64-mic/**",
+]
+precedence = "closest"
+SPDX-FileCopyrightText = "2026 The OpenDot authors"
+SPDX-License-Identifier = "GPL-2.0-only"
+
+[[annotations]]
 path = "tools/ha-core-loss.patch"
 precedence = "override"
 SPDX-FileCopyrightText = "The Home Assistant authors"

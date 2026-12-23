@@ -1,5 +1,5 @@
 [workspace]
-members = ["agent", "bootctl", "datastore", "improv-ble", "ota", "ota-sim", "peripherals", "speaker-dsp", "voice-input", "wake-word"]
+members = ["agent", "bootctl", "datastore", "improv-ble", "mic-ipc", "ota", "ota-sim", "peripherals", "speaker-dsp", "voice-input", "wake-word"]
 exclude = ["tools/micprobe", "bootctl-ubi"]
 resolver = "3"
 

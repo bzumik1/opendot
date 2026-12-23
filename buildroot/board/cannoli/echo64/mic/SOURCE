@@ -1,0 +1,24 @@
+echo-micd: licence and corresponding source
+
+/usr/bin/echo-micd is licensed under the GNU General Public License,
+version 2 only (SPDX: GPL-2.0-only). The licence text is in the file
+LICENSE next to this one. The program comes with no warranty.
+
+It is a separate program. It is not linked with the OpenDot agent or with
+any other program in this image, and it talks to the agent only through a
+socket, with the protocol described in docs/mic-ipc.md.
+
+Corresponding source: the directory buildroot/board/cannoli/echo64/mic and
+the recipe buildroot/package/opendot-echo64-mic of
+https://github.com/bzumik1/opendot at the revision in the last line of the
+installed copy of this file. Whoever distributes this program has to provide
+that source under section 3 of the licence, next to the image: the archive
+that "make legal-info" creates from the first directory, and the recipe,
+which that archive does not contain.
+
+Origin: https://github.com/b0bs0n/echo64, directory mic, commit
+f42fe4edf980d4a2bbf0dd31d328e5c37efd9f66, by the echo64 authors. OpenDot
+added opendot_echo_micd.c, tests/opendot_reset.c and this file, changed the
+Makefile, README.md and .gitignore, and left out the capture daemon, the
+ALSA plugin, the control program, their tests and tools/export_lkww.py, all
+in December 2026. The other files are unchanged.

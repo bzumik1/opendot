@@ -1,0 +1,50 @@
+name: mic-ipc
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: &paths
+      - "mic-ipc/**"
+      - "buildroot/board/cannoli/echo64/mic/**"
+      - "buildroot/package/opendot-echo64-mic/**"
+      - "tools/test-echo-mic-ipc.sh"
+      - "tools/test-audio-dsp-aec.sh"
+      - "Cargo.*"
+      - ".cargo/config.toml"
+      - ".github/workflows/mic-ipc.yml"
+  pull_request:
+    paths: *paths
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Install the cross compiler, emulator and Rust
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-user gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          rustup toolchain install 1.100.0 --profile minimal --component clippy,rustfmt --target aarch64-unknown-linux-musl
+          rustup default 1.100.0
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: cargo fmt -p mic-ipc --check
+      - run: cargo clippy --locked -p mic-ipc --all-targets -- -D warnings
+      - name: Test the client, the helper and their separation
+        env:
+          REQUIRE_ALL: "1"
+          CROSS_CC: /usr/bin/aarch64-linux-gnu-gcc
+          CROSS_SYSROOT: /usr/aarch64-linux-gnu
+        run: tools/test-echo-mic-ipc.sh
+      - name: Run echo64's own tests
+        env:
+          REQUIRE_ALL: "1"
+          STEPS: mic-host
+        run: tools/test-audio-dsp-aec.sh

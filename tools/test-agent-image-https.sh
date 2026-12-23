@@ -3,6 +3,7 @@ set -u
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 BUILD_IMAGE=$ROOT/tools/build-image.sh
+REVISION=$(git -C "$ROOT" describe --always --dirty --abbrev=40 --exclude='*')
 POST_BUILD=$ROOT/buildroot/board/cannoli/post-build.sh
 SHELL_UNDER_TEST=${1:-sh}
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/opendot-image-https-test.XXXXXX")
@@ -157,6 +158,8 @@ OPENDOT_SATELLITE=${9:-0}
 OPENDOT_UBOOT_UPDATES=${10:-0}
 -e
 OPENDOT_WRITABLE_DATA=${11:-0}
+-e
+OPENDOT_REVISION=$REVISION
 opendot-buildroot
 sh
 -euc

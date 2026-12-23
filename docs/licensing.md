@@ -52,7 +52,7 @@ CI uploads no image, kernel or U-Boot binary: a published artifact is a distribu
 
 ## The GPL-2.0-only boundary
 
-The branch `t3-hp/audio-dsp-aec` brings echo64's `dsp/` (speaker equalizer, compressor, limiter) and `mic/` (echo cancellation). Both are GPL-2.0-only; files without an SPDX line fall under echo64's `NOTICE`, which says GPL version 2. That branch's document recommends compiling them into the agent.
+echo64 has `dsp/` (speaker equalizer, compressor, limiter) and `mic/` (echo cancellation). Both are GPL-2.0-only; files without an SPDX line fall under echo64's `NOTICE`, which says GPL version 2. OpenDot carries only `mic/`, as [a program of its own](mic-ipc.md) that is off by default; `dsp/` [stays out completely](audio-dsp-aec.md#speaker-dsp-excluded). An earlier proposal was to compile both into the agent. This section says why that is not possible.
 
 GPL-2.0-only allows no added conditions. Apache-2.0 has some, among them its patent clause, so one program cannot satisfy both. GPL-3.0 accepts them, which is why "or later" is safe and "only" is not. The Apache-2.0-only parts are:
 
@@ -72,11 +72,11 @@ Every other Rust package in an agent can be taken under MIT, BSD-3-Clause or ISC
 
 The FSF [draws the line](https://www.gnu.org/licenses/gpl-faq.html#MereAggregation) at separate programs that exchange simple data, not at the mechanism alone. Sharing echo64's headers or complex internal structures over shared memory would weaken the separation, so OpenDot should define the format itself.
 
-**Suggested design.** It keeps the technical advantages for which the other document prefers the library:
+**Design.** `echo-micd` and its client `mic-ipc` implement it for the microphones; the agent does not use them yet. The speaker has OpenDot's own processing in `speaker-dsp`, which needs no helper.
 
 1. The agent keeps the microphone device, the Mute gate and the speaker device.
-2. A small helper, `GPL-2.0-only` with echo64's code, gets only audio that the gate has released, over a pipe, and returns the cleaned channel. A second one, or the same one, does this between the agent's mixer and its speaker output.
-3. The helper opens no device and needs no privileges. When the gate closes, the agent stops sending, discards what comes back and restarts or resets the helper. When the helper dies or is late, the agent sends silence.
+2. A small helper, `GPL-2.0-only` with echo64's code, gets only audio that the gate has released, over a socket, and returns the cleaned channel.
+3. The helper opens no device and needs no privileges. When the gate closes, the agent stops sending, discards what comes back and restarts or resets the helper. When the helper dies or is late, the client reports it and the block it returns is silent.
 4. The added delay and CPU time have to be measured; nothing about them is known yet.
 
 Other ways, in order: ask echo64's author for "GPL-2.0-or-later" or an exception for the files in `dsp/` and `mic/` (Jakub has to ask), or write the processing independently. With "or later", the library could be linked and the agent binary would be GPL-3.0.
@@ -95,6 +95,7 @@ Lab binaries that never leave the machine are not distributed, so they are not a
 | `peripherals` | `MIT OR Apache-2.0` | no | `ring`, only with `improv-store` |
 | `improv-ble` | `MIT OR Apache-2.0` | no | `ring` |
 | `voice-input` | `MIT OR Apache-2.0` | no | no |
+| `mic-ipc` | `MIT OR Apache-2.0` | no: it starts `echo-micd` as a separate program | no |
 | `speaker-dsp`, `tools/speaker-cal` | `MIT OR Apache-2.0` | no | no |
 | `tools/micprobe` | `MIT OR Apache-2.0` | no | no |
 | `tools/accel` | `MIT OR Apache-2.0` | no | no |
@@ -119,7 +120,7 @@ Outside the crates, `custom_components/`, the scripts in `tools/`, the init scri
 | Part | Licence | What OpenDot has of it | Notice |
 |---|---|---|---|
 | echo64 `c5a3c40e`: kernel patches, drivers, device trees, kernel config | GPL-2.0-only; some files GPL-2.0-or-later, `GPL-2.0 OR MIT` or ISC | Copied to `buildroot/board/cannoli/echo64/`; hardware data rewritten for U-Boot; the Stage 1 `init` and image checks adapted from its scripts | `LICENSE`, `NOTICE` and `LICENSES/MIT` there; complete |
-| echo64 `f42fe4ed`: `dsp/`, `mic/` | GPL-2.0-only | Copied, on `t3-hp/audio-dsp-aec` only | Covered by the same `NOTICE` |
+| echo64 `f42fe4ed`: `mic/` | GPL-2.0-only | Copied to `buildroot/board/cannoli/echo64/mic/` without its daemon, ALSA plugin and control program; built only as the separate program `echo-micd`, off by default | `LICENSE` and `SOURCE` there, installed with the program, and the same `NOTICE` |
 | Linux 6.12.120 | GPL-2.0-only | Patches in `buildroot/patches/linux/`; source fetched | In each file |
 | U-Boot v2026.10 | GPL-2.0-or-later as a whole. Nine OpenDot files and parts of `mtk-snand` are GPL-2.0-only, so the built loader is too | Patches and new files in `bootloader/u-boot/`; source fetched | SPDX lines |
 | mtk-openwrt/u-boot `99042fe2`, `mtk-snand` | `GPL-2.0 OR BSD-3-Clause` for five files, GPL-2.0 for the others | Patches; source fetched at build time | In the fetched files |

@@ -38,6 +38,7 @@ on:
       - peripherals/**
       - speaker-dsp/**
       - improv-ble/**
+      - mic-ipc/**
       - datastore/**
       - bootctl/**
       - bootctl-ubi/src/**

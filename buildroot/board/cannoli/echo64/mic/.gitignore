@@ -1,0 +1,5 @@
+/build/
+/echo-micd
+/test_echo_mic_*
+!/test_echo_mic_*.c
+*.dSYM/

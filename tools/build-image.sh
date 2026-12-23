@@ -20,6 +20,7 @@ satellite=${OPENDOT_SATELLITE-0}
 uboot_updates=${OPENDOT_UBOOT_UPDATES-0}
 writable_data=${OPENDOT_WRITABLE_DATA-0}
 targets=${*:-all}
+revision=$(git -C "$repo" describe --always --dirty --abbrev=40 --exclude='*' 2> /dev/null || true)
 
 case "$improv" in
 0 | 1) ;;
@@ -185,6 +186,7 @@ docker run --rm \
 	-e OPENDOT_SATELLITE="$satellite" \
 	-e OPENDOT_UBOOT_UPDATES="$uboot_updates" \
 	-e OPENDOT_WRITABLE_DATA="$writable_data" \
+	-e OPENDOT_REVISION="$revision" \
 	"$IMAGE" sh -euc '
 		src=/out/buildroot-$BUILDROOT_VERSION
 		if [ ! -d "$src/.git" ]; then
