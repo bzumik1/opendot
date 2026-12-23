@@ -1,4 +1,4 @@
-import { expect, type Page } from '@playwright/test'
+import { errors, expect, type Page } from '@playwright/test'
 import { join } from 'node:path'
 import { MockFastboot } from '../testkit/device'
 import { approvedFile, keyFiles, nonceOf, snap, type Rig } from './harness'
@@ -15,6 +15,15 @@ export interface Walk {
 
 const present = async (page: Page, name: string | RegExp, exact = false): Promise<boolean> =>
   (await page.getByRole('button', { name, exact }).count()) > 0
+
+const chooseFolder = async (page: Page, label: string, folder: string): Promise<void> => {
+  const webkit = page.context().browser()?.browserType().name() === 'webkit'
+  try {
+    await page.getByLabel(label).setInputFiles(folder, webkit ? { timeout: 10_000 } : {})
+  } catch (error) {
+    if (!webkit || !(error instanceof errors.TimeoutError)) throw error
+  }
+}
 
 export const enter = async (page: Page): Promise<void> => {
   await page.goto('/')
@@ -101,7 +110,7 @@ export const walk = async (page: Page, rig: Rig, options: Walk = {}): Promise<st
       }
     } else if (heading === 'Choose the release') {
       const [a, b] = bench.versions()
-      await page.getByLabel('Choose the release folder').setInputFiles(bench.packageDir())
+      await chooseFolder(page, 'Choose the release folder', bench.packageDir())
       await expect(page.getByText(/files were read/)).toBeVisible()
       await page.getByLabel('Choose the U-Boot file').setInputFiles(bench.ubootFile())
       await expect(page.locator('.content[aria-busy="false"]')).toBeVisible()
