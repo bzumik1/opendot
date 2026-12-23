@@ -34,6 +34,8 @@ mod api;
 ))]
 mod ceiling;
 mod check;
+#[cfg(feature = "announce")]
+mod chime;
 #[cfg(any(
     feature = "simulated-output",
     all(feature = "media-output", not(feature = "speaker-output"))
@@ -123,6 +125,8 @@ mod stop;
 ))]
 mod tap_voice;
 mod telemetry;
+mod timer_state;
+mod timers;
 mod voice;
 #[cfg(feature = "simulated-voice-input")]
 mod voice_input;
@@ -296,6 +300,10 @@ const OPTIONS: &[(&str, &str)] = &[
     (
         "--wake-word MODEL",
         "Detect this wake word model in the simulated input or the UL9 microphone. Needs --voice ul9. Without it only the Action button starts Assist.",
+    ),
+    (
+        "--timers memory|FILE",
+        "Keep the voice timers of Home Assistant on the device: they count down, ring and light the ring without a connection. FILE holds them over a restart, memory does not. Sounds need --announce-source. Needs --voice.",
     ),
     (
         "--playback-disabled",
@@ -774,6 +782,52 @@ impl Secure {
     }
 }
 
+#[cfg(feature = "announce")]
+type Sounder = announce::Player;
+#[cfg(not(feature = "announce"))]
+enum Sounder {}
+
+fn keep_timers(
+    place: &str,
+    voice: &Arc<voice::Voice>,
+    player: Option<Arc<Sounder>>,
+) -> Result<Arc<timers::Timers>, String> {
+    let store = match place {
+        "memory" => None,
+        file => Some(timer_state::Store::open(PathBuf::from(file))?),
+    };
+    #[cfg(feature = "announce")]
+    let chimer = player
+        .clone()
+        .map(|player| player as Arc<dyn timers::Chimer>);
+    #[cfg(not(feature = "announce"))]
+    let chimer = player.map(|player| match *player {});
+    let kept = if store.is_some() { "a file" } else { "memory" };
+    let sound = if chimer.is_some() { "with" } else { "without" };
+    let assist = Arc::clone(voice);
+    let timers = timers::Timers::start(timers::Parts {
+        chimer,
+        busy: Box::new(move || assist.occupied()),
+        store,
+        limit: timers::RING_LIMIT,
+    })?;
+    if !voice.set_timers(Arc::clone(&timers)) {
+        return Err("the voice satellite already has timers".into());
+    }
+    #[cfg(feature = "announce")]
+    if let Some(player) = player {
+        let stopped = Arc::clone(&timers);
+        player.on_stop(Box::new(move || {
+            stopped.dismiss(timers::Dismissal::MediaStop);
+        }));
+    }
+    eprintln!(
+        "timers: kept in {kept}, {sound} sounds; commands on stdin: {}",
+        timers::COMMANDS
+    );
+    Ok(timers)
+}
+
 #[cfg(any(
     feature = "simulated-output",
     all(feature = "media-output", not(feature = "speaker-output"))
@@ -803,6 +857,7 @@ fn serve(args: &[OsString]) -> Result<(), String> {
     let mut ultrasound = None;
     let mut playback_disabled = false;
     let mut options = Options::default();
+    let mut timers = None;
     #[cfg(any(
         feature = "simulated-voice-input",
         all(feature = "satellite", opendot_ul9)
@@ -867,6 +922,7 @@ fn serve(args: &[OsString]) -> Result<(), String> {
             "--mac" => mac = Some(value),
             "--encryption-key-file" => key_file = Some(PathBuf::from(value)),
             "--voice" => voice = Some(value),
+            "--timers" => timers = Some(value),
             "--sensors" => sensors = Some(PathBuf::from(value)),
             "--room-temperature" => room_temperature = Some(PathBuf::from(value)),
             "--proc" => proc = Some(PathBuf::from(value)),
@@ -1020,6 +1076,9 @@ fn serve(args: &[OsString]) -> Result<(), String> {
     if let Some(voice) = voice {
         config.enable_voice(voice)?;
     }
+    if timers.is_some() && config.voice.is_none() {
+        return Err("--timers needs --voice".into());
+    }
     if playback_disabled {
         eprintln!("playback is disabled, nothing is played");
     }
@@ -1085,6 +1144,16 @@ fn serve(args: &[OsString]) -> Result<(), String> {
         let timing = telemetry::Timing::default();
         config.telemetry = Some(telemetry::Telemetry::start(sources, timing)?);
     }
+    let timers = match (&timers, &config.voice) {
+        (Some(place), Some(voice)) => {
+            #[cfg(feature = "announce")]
+            let player = announcing.clone();
+            #[cfg(not(feature = "announce"))]
+            let player = None;
+            Some(keep_timers(place, voice, player)?)
+        }
+        _ => None,
+    };
     if let Some(root) = sensors {
         if let Some(mode) = ultrasound {
             let sources = presence::Sources {
@@ -1120,6 +1189,7 @@ fn serve(args: &[OsString]) -> Result<(), String> {
         None
     };
     let server = api::Server::bind(listen, config)?;
+    let timers = timers.map(|timers| timers as Arc<dyn stop::Closing>);
     #[cfg(feature = "announce")]
     let closing = announcing.map(|player| player as Arc<dyn stop::Closing>);
     #[cfg(not(feature = "announce"))]
@@ -1134,7 +1204,7 @@ fn serve(args: &[OsString]) -> Result<(), String> {
         Some(satellite) => {
             let latch: Arc<dyn stop::Closing> = satellite.latch.clone();
             let closing: Arc<dyn stop::Closing> = match closing {
-                Some(other) => Arc::new(satellite::Both(other, latch)),
+                Some(other) => Arc::new(stop::Both(other, latch)),
                 None => latch,
             };
             (Some(closing), Some(satellite))
@@ -1146,6 +1216,12 @@ fn serve(args: &[OsString]) -> Result<(), String> {
         all(feature = "satellite", opendot_ul9)
     )))]
     let _unused = pending;
+    let closing = match (timers, closing) {
+        (Some(timers), Some(other)) => {
+            Some(Arc::new(stop::Both(timers, other)) as Arc<dyn stop::Closing>)
+        }
+        (timers, other) => timers.or(other),
+    };
     signals
         .watch(stopping, closing)
         .map_err(|e| format!("cannot wait for signals: {e}"))?;
@@ -1418,6 +1494,7 @@ mod tests {
             ("--voice", true),
             ("--wake-word", wake),
             ("--simulated-speech", voice_input),
+            ("--timers", true),
             ("--playback-disabled", true),
             ("--output", output),
             ("--speaker-ceiling-dbfs", speaker),
@@ -1550,6 +1627,7 @@ mod tests {
             ("--acoustic-report", "needs --diagnostics"),
             ("--ultrasound-presence", "needs --sensors"),
             ("--ultrasound-presence", "off without this option"),
+            ("--timers", "needs --voice"),
             ("--playback-disabled", "takes no value"),
         ] {
             if let Some((_, text)) = meaning(flag) {
@@ -1563,7 +1641,24 @@ mod tests {
     }
 
     #[test]
+    fn timers_need_a_voice_and_a_place() {
+        let device = ["--mac", "02:00:00:00:00:01"];
+        let memory = [&device[..], &["--timers", "memory"]].concat();
+        assert_eq!(refusal(&memory), "--timers needs --voice");
+        let (voice, _) = synthetic_voice();
+        assert!(keep_timers("/", &voice, None).is_err());
+        let timers = keep_timers("memory", &voice, None).unwrap();
+        assert_eq!(voice.features() & timers::FEATURE, timers::FEATURE);
+        assert!(keep_timers("memory", &voice, None).is_err());
+        stop::Closing::close(&*timers);
+    }
+
+    #[test]
     fn the_playback_switch_takes_no_value() {
+        let device = ["--mac", "02:00:00:00:00:01"];
+        let refused =
+            refusal(&[&["--playback-disabled"], &device[..], &["--timers", "x"]].concat());
+        assert_eq!(refused, "--timers needs --voice");
         assert_eq!(
             refusal(&["--playback-disabled", "yes", "x"]),
             "unknown option yes"

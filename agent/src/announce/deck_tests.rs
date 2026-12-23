@@ -5,6 +5,7 @@ use crate::{
     http_source::tests::{origin, quick, read_request},
     output::{Level, Output, Playback},
     speech::{Speaker, Ticket},
+    timers::{Chimer, Sound},
     wav::tests::header,
 };
 use std::{
@@ -621,6 +622,52 @@ fn an_announcement_over_paused_media_leaves_it_paused() {
     assert_eq!(rig.activity(), Activity::Paused);
     rig.player.transport(Transport::Play);
     rig.sounds(2_400);
+}
+
+#[test]
+fn only_a_finished_timer_interrupts_media_and_the_media_goes_on_after_it() {
+    let source = ramp(RATE);
+    let sent = source.clone();
+    let shop = Shop::new(move |_, mut stream| file(&mut stream, &sent));
+    let rig = Rig::new(&shop);
+    rig.play(&shop.url("a.wav"));
+    rig.sounds(9_600);
+    for sound in [Sound::Ack, Sound::Started, Sound::Cancelled] {
+        assert_eq!(
+            rig.player.chime(sound, false),
+            Err("the output is in use".into())
+        );
+    }
+    rig.player.chime(Sound::Finished(0), false).unwrap();
+    assert_eq!(rig.activity(), Activity::Playing);
+    assert_eq!(
+        rig.player.chime(Sound::Finished(0), true),
+        Err("another sound is playing".into())
+    );
+    rig.idle();
+    let mut takes = rig.booth.takes();
+    assert_eq!(takes.len(), 3);
+    assert_eq!(
+        takes.remove(1).samples,
+        crate::chime::samples(Sound::Finished(0))
+    );
+    close_to_source(&takes, &source);
+}
+
+#[test]
+fn a_timer_cue_plays_over_paused_media_and_leaves_it_paused() {
+    let shop = Shop::new(|_, stream| endless(stream));
+    let rig = Rig::new(&shop);
+    rig.play(&shop.url("a.wav"));
+    rig.sounds(2_400);
+    rig.player.transport(Transport::Pause);
+    rig.wait("quiet", |rig| rig.player.quiet());
+    let count = rig.booth.takes().len();
+    rig.player.chime(Sound::Started, false).unwrap();
+    rig.wait("quiet", |rig| rig.player.quiet());
+    assert_eq!(rig.booth.takes().len(), count + 1);
+    rig.silent(Duration::from_millis(150));
+    assert_eq!(rig.activity(), Activity::Paused);
 }
 
 #[test]

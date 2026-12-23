@@ -50,8 +50,10 @@ The feature `satellite-ring` (it implies `satellite` and the ring writer, not `u
 | Thinking | Waiting, cyan |
 | Speaking | steady dim cyan, distinct from Waiting |
 | Error | amber (255, 96, 0) for about 2 seconds, never solid red |
+| A finished timer rings | violet, breathing ([timers-alarms.md](timers-alarms.md#ring)) |
+| The last 15 minutes of a timer | violet countdown |
 
-The priority is muted, error, listening, thinking, speaking, idle. A new run replaces the error scene. Every scene is dark unless the mute switch is off, and a Mute press releases the ring at once. Only a failed run is an error. A Mute press, a stop or an announcement is not. `opendot-peripherals simulate --voice` accepts `speaking` and `error` as well.
+The priority is muted, listening, thinking, error, speaking, ringing timer, countdown, idle. The two timer scenes need `--timers`, which the service does not pass yet. A new run replaces the error scene. Every scene is dark unless the mute switch is off, and a Mute press releases the ring at once. Only a failed run is an error. A Mute press, a stop or an announcement is not. `opendot-peripherals simulate --voice` accepts `speaking` and `error` as well.
 
 Nothing waits for the ring: audio and the mute path never depend on a transfer.
 

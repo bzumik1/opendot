@@ -32,6 +32,8 @@ const GIVE: u8 = 9;
 const SLOW: u8 = 10;
 const SPEAKING: u8 = 11;
 const ERROR: u8 = 12;
+const COUNTDOWN: u8 = 13;
+const RINGING: u8 = 14;
 
 struct Linked {
     leds: SimulatedLeds,
@@ -85,18 +87,17 @@ impl Request {
         if state.mute != Mute::Off {
             return Self(RELEASE, 0, 0);
         }
-        let op = match state.voice {
-            Voice::Idle => IDLE,
-            Voice::Ready => READY,
-            Voice::Waiting => WAITING,
-            Voice::Speaking => SPEAKING,
-            Voice::Error => ERROR,
+        let dim = state.dim.into();
+        let (op, value) = match state.voice {
+            Voice::Idle => (IDLE, dim),
+            Voice::Ready => (READY, dim),
+            Voice::Waiting => (WAITING, dim),
+            Voice::Speaking => (SPEAKING, dim),
+            Voice::Error => (ERROR, dim),
+            Voice::Countdown(left) => (COUNTDOWN, left.into()),
+            Voice::Ringing(step) => (RINGING, step.into()),
         };
-        Self(
-            op,
-            state.volume.map_or(255, Volume::percent),
-            state.dim.into(),
-        )
+        Self(op, state.volume.map_or(255, Volume::percent), value)
     }
 
     fn apply(self, ring: &mut Ring, profile: Profile) -> io::Result<Reply> {
@@ -121,6 +122,16 @@ impl Request {
                     dim: value == 1,
                 })
             }
+            (COUNTDOWN | RINGING, 0..=100 | 255, 0..=255) => ring.show(&State {
+                mute: Mute::Off,
+                voice: if op == COUNTDOWN {
+                    Voice::Countdown(value as u8)
+                } else {
+                    Voice::Ringing(value as u8)
+                },
+                volume: Volume::new(index),
+                dim: false,
+            }),
             (FAIL, _, _) if usize::from(index) < MODULES => {
                 ring.leds_mut().leds.fail_writes(&module(), value);
                 done
@@ -187,8 +198,10 @@ impl Reply {
         let mut header = [0; 5];
         socket.read_exact(&mut header)?;
         let [code, writes, peak, high, low] = header;
-        let shown = matches!(request.0, READY | WAITING | SPEAKING | ERROR | REFRESH)
-            || (request.0 == IDLE && request.1 != 255);
+        let shown = matches!(
+            request.0,
+            READY | WAITING | SPEAKING | ERROR | COUNTDOWN | RINGING | REFRESH
+        ) || (request.0 == IDLE && request.1 != 255);
         if code != 2 && code != u8::from(shown) {
             return Err(io::ErrorKind::InvalidData.into());
         }

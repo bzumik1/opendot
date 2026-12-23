@@ -55,6 +55,8 @@ impl Monitor {
             scene::Voice::Error
         } else if status.responding {
             scene::Voice::Speaking
+        } else if status.phase == "idle" {
+            status.timer.unwrap_or_default().scene()
         } else {
             scene::Voice::Idle
         }
@@ -158,7 +160,13 @@ impl Monitor {
                     || !(matches!(
                         current.phase,
                         "starting" | "requested" | "streaming" | "awaiting the end"
-                    ) || matches!(light, scene::Voice::Speaking | scene::Voice::Error))
+                    ) || matches!(
+                        light,
+                        scene::Voice::Speaking
+                            | scene::Voice::Error
+                            | scene::Voice::Countdown(_)
+                            | scene::Voice::Ringing(_)
+                    ))
                 {
                     if timed(&mut send, Request::Release) {
                         self.shown = None;

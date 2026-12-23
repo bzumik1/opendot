@@ -5,6 +5,7 @@ use crate::{
     diagnostics::{Control, Diagnostics, Report},
     history::Store,
     output::{self, Level, Output},
+    timers,
     voice::{self, MAX_FRAMES, Voice},
 };
 use opendot_peripherals::{
@@ -36,6 +37,7 @@ const VOLUME_SHOWN: Duration = Duration::from_secs(2);
 const RETRY: Duration = Duration::from_millis(100);
 const CHECK: Duration = Duration::from_millis(200);
 const PULSE: Duration = Duration::from_secs(1);
+const TIMER_CHECK: Duration = Duration::from_secs(1);
 const SLOWEST: Duration = Duration::from_millis(500);
 const MAX_SLOW_MS: u64 = 1000;
 const _: () = assert!(Volume::STEP == output::STEP);
@@ -137,9 +139,15 @@ fn state(status: &voice::Status, volume: Option<Volume>) -> State {
         voice::Mute::On => Mute::On,
         voice::Mute::Off => Mute::Off,
     };
+    let timer = match status.phase {
+        "idle" => status.timer.unwrap_or_default().scene(),
+        _ => scene::Voice::Idle,
+    };
     State {
         mute,
-        voice: voice.unwrap_or_default(),
+        voice: voice
+            .filter(|voice| *voice != scene::Voice::Idle)
+            .unwrap_or(timer),
         volume,
         dim: false,
     }
@@ -180,6 +188,8 @@ fn scene_name(state: &State) -> &'static str {
         (_, Some(_)) => "volume",
         (scene::Voice::Waiting, None) => "waiting",
         (scene::Voice::Speaking, None) => "speaking",
+        (scene::Voice::Countdown(_), None) => "countdown",
+        (scene::Voice::Ringing(_), None) => "ringing",
         (scene::Voice::Idle, None) => "idle",
     }
 }
@@ -397,7 +407,11 @@ impl Panel {
         self.signal(&status, state, now);
         self.diagnostics.publish(self.report(&self.voice.status()));
         let pulse = self.pulse.map(|(at, _)| at);
-        [reopen, self.volume_until, self.check, pulse]
+        let timer = status.timer.map(|light| match light {
+            timers::Light::None => now + TIMER_CHECK,
+            _ => now + timers::LIGHT_STEP,
+        });
+        [reopen, self.volume_until, self.check, pulse, timer]
             .into_iter()
             .flatten()
             .min()
@@ -951,6 +965,57 @@ mod tests {
     fn on_both(run: impl Fn(&mut Panel, &Link)) {
         for name in BOTH {
             streaming(name, &run);
+        }
+    }
+
+    fn timer_event(timers: &timers::Timers, kind: u64, id: &str, left: u64) {
+        let payload = timers::tests::message(kind, id, "", left, left, kind < 2);
+        timers.receive(timers::decode(&payload).unwrap().unwrap());
+    }
+
+    #[test]
+    fn a_timer_lights_the_ring_below_the_ceiling_and_action_silences_it() {
+        for (name, ceiling) in [
+            ("simulated-lp5036:26:set-is-muted", 26),
+            ("simulated-lp5036:1:set-is-muted", 1),
+            (BOTH[1], 20),
+        ] {
+            let mut panel = panel(name);
+            let (timers, _) = timers::tests::service(timers::RING_LIMIT);
+            assert!(panel.voice.set_timers(Arc::clone(&timers)));
+            panel.voice.set_mute(voice::Mute::Off);
+            verified(&mut panel);
+            let voice = Arc::clone(&panel.voice);
+            let link = voice.attach().unwrap();
+            subscribe(&link);
+            timer_event(&timers, 0, "a", 600);
+            panel.step(clock());
+            let full = colors(&panel);
+            assert_eq!(full, vec![full[0]; 12]);
+            assert_eq!(full[0].1.iter().max(), Some(&ceiling));
+            timer_event(&timers, 3, "b", 0);
+            let mut seen = std::collections::BTreeSet::new();
+            let end = Instant::now() + timers::LIGHT_STEP * 9;
+            while Instant::now() < end {
+                let wait = panel.step(clock()).unwrap();
+                assert!(wait <= clock() + timers::LIGHT_STEP);
+                assert_eq!(scene_name(panel.shown.as_ref().unwrap()), "ringing");
+                let ring = colors(&panel);
+                assert_eq!(ring, vec![ring[0]; 12]);
+                assert!(ring[0].1.iter().all(|value| *value <= ceiling));
+                seen.insert(ring[0].1);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert_eq!(seen.len(), if ceiling == 1 { 1 } else { 5 });
+            act(&mut panel, "tap action");
+            assert_eq!(panel.voice.status().phase, "idle");
+            assert_eq!(scene_name(panel.shown.as_ref().unwrap()), "countdown");
+            act(&mut panel, "tap action");
+            assert_eq!(panel.voice.status().phase, "starting");
+            panel.voice.stop();
+            panel.voice.set_mute(voice::Mute::On);
+            panel.step(clock());
+            assert!(dark(&panel) || colors(&panel).iter().all(|c| c.1 == [0; 3]));
         }
     }
 

@@ -2,10 +2,12 @@
 mod deck;
 
 use crate::{
+    chime,
     http_source::{self, Body, Limits, Origin, Refusal},
     output::{Activity, Order, Output, Playback, Transport},
     pcm::{Attenuated, Format, Sink},
     speech::{Completion, Speaker},
+    timers::{Chimer, Sound, Started},
     wav::{DecodeError, Decoder},
 };
 use std::{
@@ -28,6 +30,7 @@ pub use deck::{Desk, Pace};
 const MAX_WORKERS: usize = 2;
 const REAP_STEP: Duration = Duration::from_millis(2);
 const STOPPING: &str = "the agent is stopping";
+const CHIME_BLOCK: usize = 1920;
 const CUE_FORMAT: Format = Format {
     rate: 48_000,
     channels: 1,
@@ -243,9 +246,16 @@ pub struct Report {
     pub outcome: Outcome,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part {
+    Speech,
+    Chime,
+}
+
 #[derive(Clone)]
 struct Job {
     id: u64,
+    part: Part,
     cancel: Arc<AtomicBool>,
     fetch: Arc<AtomicBool>,
     why: Arc<OnceLock<Outcome>>,
@@ -372,11 +382,13 @@ impl Drop for Worker {
 }
 
 type Listening = Arc<dyn Fn() -> bool + Send + Sync>;
+type OnStop = Box<dyn Fn() + Send + Sync>;
 
 pub struct Player {
     sources: Vec<Origin>,
     limits: Limits,
     listening: Listening,
+    on_stop: OnceLock<OnStop>,
     shared: Arc<Shared>,
     desk: Arc<Desk>,
 }
@@ -395,6 +407,7 @@ impl Player {
             sources,
             limits,
             listening,
+            on_stop: OnceLock::new(),
             desk: Arc::new(Desk {
                 origins: Vec::new(),
                 limits: Limits::media(),
@@ -416,6 +429,10 @@ impl Player {
     pub fn with_desk(mut self, desk: Desk) -> Self {
         self.desk = Arc::new(desk);
         self
+    }
+
+    pub fn on_stop(&self, observer: OnStop) -> bool {
+        self.on_stop.set(observer).is_ok()
     }
 
     fn admit(&self, url: &str) -> Result<Target, String> {
@@ -511,14 +528,18 @@ impl Player {
         self.shared.publish(&state);
     }
 
-    fn replace(&self) -> Option<Job> {
-        let mut state = self.shared.lock();
+    fn replace(&self, part: Part) -> Option<Job> {
+        self.replace_locked(&mut self.shared.lock(), part)
+    }
+
+    fn replace_locked(&self, state: &mut State, part: Part) -> Option<Job> {
         if state.closed {
             return None;
         }
         state.next_id += 1;
         let job = Job {
             id: state.next_id,
+            part,
             cancel: Arc::default(),
             fetch: Arc::default(),
             why: Arc::default(),
@@ -536,12 +557,13 @@ impl Player {
         self.refuse_broken()?;
         let target = self.admit(url)?;
         let worker = self.worker()?;
-        let job = self.replace().ok_or(STOPPING)?;
+        let job = self.replace(Part::Speech).ok_or(STOPPING)?;
         if (self.listening)() {
             self.interrupt();
             return Err("the voice input is open".into());
         }
         let task = Task {
+            sound: None,
             cue: true,
             targets: vec![target],
             limits: self.limits,
@@ -570,10 +592,61 @@ impl Playback for Player {
     }
 
     fn stop(&self) {
+        if let Some(observer) = self.on_stop.get() {
+            observer();
+        }
         let mut state = self.shared.lock();
         state.deck.end();
         self.shared.take(&mut state, |_| true, Outcome::Stopped);
         self.shared.publish(&state);
+    }
+}
+
+impl Chimer for Player {
+    fn chime(&self, sound: Sound, insist: bool) -> Result<Started, String> {
+        self.refuse_broken()?;
+        if (self.listening)() {
+            return Err("the voice input is open".into());
+        }
+        let worker = self.worker()?;
+        let job = {
+            let mut state = self.shared.lock();
+            let alarm = matches!(sound, Sound::Finished(_));
+            match state.current.as_ref().map(|job| job.part) {
+                None if alarm || !state.deck.sounding => {}
+                Some(Part::Chime) => return Err("another sound is playing".into()),
+                Some(Part::Speech) if alarm && insist => {}
+                _ => return Err("the output is in use".into()),
+            }
+            let job = self
+                .replace_locked(&mut state, Part::Chime)
+                .ok_or(STOPPING)?;
+            state.speaking = false;
+            self.shared.publish(&state);
+            job
+        };
+        let id = job.id;
+        if (self.listening)() {
+            self.shared.end_job(id, Outcome::Interrupted);
+            return Err("the voice input is open".into());
+        }
+        let task = Task {
+            sound: Some(sound),
+            cue: false,
+            targets: Vec::new(),
+            limits: self.limits,
+            order: Order::now(),
+            job,
+        };
+        self.spawn(worker, task, None)?;
+        Ok(Started {
+            id,
+            length: chime::length(sound),
+        })
+    }
+
+    fn silence(&self, id: u64) {
+        self.shared.end_job(id, Outcome::Stopped);
     }
 }
 
@@ -585,9 +658,10 @@ impl Speaker for Player {
             .map(|url| self.admit(url))
             .collect::<Result<Vec<_>, _>>()?;
         let worker = self.worker()?;
-        let job = self.replace().ok_or(STOPPING)?;
+        let job = self.replace(Part::Speech).ok_or(STOPPING)?;
         let id = job.id;
         let task = Task {
+            sound: None,
             cue: false,
             targets,
             limits: self.limits,
@@ -634,6 +708,7 @@ struct Target {
 }
 
 struct Task {
+    sound: Option<Sound>,
     cue: bool,
     targets: Vec<Target>,
     limits: Limits,
@@ -711,6 +786,9 @@ impl Task {
         report: &mut Report,
         pending: &mut bool,
     ) -> Result<(), String> {
+        if let Some(sound) = self.sound {
+            return self.synthesized(sink, report, pending, sound);
+        }
         let mut targets = self.targets.iter();
         if self.cue
             && let Some(target) = targets.next()
@@ -734,6 +812,30 @@ impl Task {
             *pending = true;
             self.stream(shared, sink, report, opened)?;
         }
+        Ok(())
+    }
+
+    fn synthesized(
+        &self,
+        sink: &mut (dyn Sink + Send),
+        report: &mut Report,
+        pending: &mut bool,
+        sound: Sound,
+    ) -> Result<(), String> {
+        let pcm = chime::pcm(sound);
+        if self.job.cancelled() {
+            return Ok(());
+        }
+        sink.begin(chime::FORMAT);
+        *pending = true;
+        report.format = Some(chime::FORMAT);
+        for block in pcm.chunks(CHIME_BLOCK) {
+            if !sink.write(block, &self.job.cancel) {
+                return Err(output_failed());
+            }
+            report.frames += (block.len() / chime::FORMAT.frame_bytes()) as u64;
+        }
+        report.seconds = report.frames as f64 / f64::from(chime::FORMAT.rate);
         Ok(())
     }
 
@@ -2189,6 +2291,128 @@ pub(crate) mod tests {
             assert!(started.elapsed() < Duration::from_secs(4), "no report");
             thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    #[test]
+    fn a_timer_sound_plays_whole_and_follows_the_volume() {
+        for percent in [100, 50] {
+            let h = harness(dead_origin());
+            h.plain();
+            h.output.set_percent(percent, "test");
+            let started = h.player.chime(Sound::Finished(9), false).unwrap();
+            assert!(h.player.playing());
+            let report = settle(&h.player);
+            assert_eq!(report.outcome, Outcome::Finished);
+            assert_eq!(report.format, Some(chime::FORMAT));
+            assert!((report.seconds - started.length.as_secs_f64()).abs() < 1e-3);
+            let whole = chime::samples(Sound::Finished(9));
+            assert_eq!(report.frames, whole.len() as u64);
+            let played = h.samples();
+            assert_eq!(played.len(), whole.len());
+            assert!(
+                played
+                    .iter()
+                    .all(|s| s.unsigned_abs() <= chime::CEILING as u16)
+            );
+            let record = h.record.lock().unwrap();
+            assert_eq!(record.formats, [chime::FORMAT]);
+            assert!(record.largest_block <= CHIME_BLOCK);
+            let peak = |samples: &[i16]| samples.iter().map(|s| s.unsigned_abs()).max().unwrap();
+            if percent == 100 {
+                assert_eq!(played, whole);
+            } else {
+                assert!(peak(&played) < peak(&whole));
+            }
+        }
+    }
+
+    #[test]
+    fn a_muted_output_plays_a_timer_sound_as_silence() {
+        let h = harness(dead_origin());
+        h.plain();
+        h.output.set_muted(true, "test");
+        h.player.chime(Sound::Finished(9), true).unwrap();
+        assert_eq!(settle(&h.player).outcome, Outcome::Finished);
+        assert!(h.samples().iter().all(|sample| *sample == 0));
+    }
+
+    #[test]
+    fn a_timer_sound_never_plays_into_an_open_voice_input() {
+        let h = harness(dead_origin());
+        h.listening.store(true, Ordering::SeqCst);
+        for insist in [false, true] {
+            assert_eq!(
+                h.player.chime(Sound::Finished(0), insist),
+                Err("the voice input is open".into())
+            );
+        }
+        assert!(!h.player.playing());
+        assert!(h.record.lock().unwrap().formats.is_empty());
+    }
+
+    #[test]
+    fn a_finished_timer_waits_for_speech_until_it_insists() {
+        let (script, hold) = held(constant(10_000, 48_000));
+        let h = harness(script.addr);
+        h.plain();
+        let spoken = ticket();
+        h.player
+            .speak(&[&url(script.addr)], Order::now(), spoken.completion())
+            .unwrap();
+        h.first_block.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(
+            h.player.chime(Sound::Finished(0), false),
+            Err("the output is in use".into())
+        );
+        assert_eq!(spoken.played(), None);
+        h.player.chime(Sound::Finished(0), true).unwrap();
+        assert!(!played(&spoken));
+        assert_eq!(settle(&h.player).outcome, Outcome::Finished);
+        drop(hold);
+    }
+
+    #[test]
+    fn silence_ends_the_timer_sound_and_nothing_else() {
+        let (script, hold) = held(constant(10_000, 48_000));
+        let h = harness(script.addr);
+        h.plain();
+        let sound = h.player.chime(Sound::Finished(9), false).unwrap();
+        h.first_block.recv_timeout(Duration::from_secs(2)).unwrap();
+        h.player.silence(sound.id + 1);
+        assert!(h.player.playing());
+        h.player.silence(sound.id);
+        assert!(!h.player.playing());
+        settle(&h.player);
+        h.player.play(&url(script.addr), Order::now()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !h.player.playing() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(h.player.playing());
+        h.player.silence(sound.id);
+        thread::sleep(Duration::from_millis(50));
+        assert!(h.player.playing());
+        h.player.stop();
+        wait_media_idle(&h.player);
+        drop(hold);
+    }
+
+    #[test]
+    fn a_media_stop_reaches_the_timers() {
+        let h = harness(dead_origin());
+        let stops = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&stops);
+        let observer = move || {
+            seen.fetch_add(1, Ordering::SeqCst);
+        };
+        assert!(h.player.on_stop(Box::new(observer)));
+        assert!(!h.player.on_stop(Box::new(|| {})));
+        h.player.interrupt();
+        assert_eq!(stops.load(Ordering::SeqCst), 0);
+        h.player.stop();
+        assert_eq!(stops.load(Ordering::SeqCst), 1);
+        h.player.close();
+        assert!(h.player.chime(Sound::Finished(0), true).is_err());
     }
 
     #[test]

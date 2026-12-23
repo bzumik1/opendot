@@ -72,6 +72,8 @@ fn options(command: &str, args: &[String]) -> Option<Options> {
                 options.state.voice = match value.as_str() {
                     "speaking" => Voice::Speaking,
                     "error" => Voice::Error,
+                    "countdown" => Voice::Countdown(6),
+                    "ringing" => Voice::Ringing(0),
                     _ => Voice::from_phase(value, Capture::Running)?,
                 }
             }

@@ -437,6 +437,70 @@ mod tests {
         f(&mut rig);
     }
 
+    fn timed(rig: &Rig) -> Arc<crate::timers::Timers> {
+        let (timers, _) = crate::timers::tests::service(crate::timers::RING_LIMIT);
+        assert!(rig.voice.set_timers(Arc::clone(&timers)));
+        timers
+    }
+
+    fn timer_event(timers: &crate::timers::Timers, kind: u64, id: &str, left: u64) {
+        let payload = crate::timers::tests::message(kind, id, "", left, left, kind < 2);
+        timers.receive(crate::timers::decode(&payload).unwrap().unwrap());
+    }
+
+    fn ringing(scene: Option<&scene::Voice>) -> bool {
+        matches!(scene, Some(scene::Voice::Ringing(_)))
+    }
+
+    #[test]
+    fn a_countdown_and_a_ringing_timer_light_the_verified_ring() {
+        rig(|rig| {
+            let timers = timed(rig);
+            timer_event(&timers, 0, "a", 600);
+            rig.verified();
+            rig.script.clear();
+            rig.run_for(Duration::from_secs(1));
+            let shown = rig.script.shown();
+            assert!(shown.iter().all(|s| *s == scene::Voice::Countdown(12)));
+            timer_event(&timers, 3, "b", 0);
+            rig.run_for(STEP);
+            assert!(ringing(rig.script.shown().last()));
+            assert!(rig.voice.status().ready);
+            timers.dismiss(crate::timers::Dismissal::Console);
+            rig.run_for(STEP);
+            assert_eq!(
+                rig.script.shown().last(),
+                Some(&scene::Voice::Countdown(12))
+            );
+            timer_event(&timers, 2, "a", 0);
+            rig.script.clear();
+            rig.run_for(Duration::from_millis(300));
+            assert!(rig.script.shown().is_empty());
+            assert!(rig.script.last().is_some());
+            assert!(rig.voice.status().ready);
+        });
+    }
+
+    #[test]
+    fn listening_covers_a_ringing_timer_and_the_mute_ends_it() {
+        rig(|rig| {
+            let timers = timed(rig);
+            timer_event(&timers, 3, "a", 0);
+            rig.verified();
+            rig.run_for(STEP);
+            assert!(ringing(rig.script.shown().last()));
+            rig.begin(Capture::Running);
+            rig.script.clear();
+            rig.run_for(Duration::from_secs(1));
+            assert!(!rig.script.shown().iter().any(|s| ringing(Some(s))));
+            assert_eq!(rig.voice.status().phase, "starting");
+            rig.voice.set_mute(Mute::On);
+            rig.script.clear();
+            rig.run_for(Duration::from_secs(1));
+            assert!(rig.script.shown().is_empty());
+        });
+    }
+
     #[test]
     fn a_configured_ring_that_is_not_verified_or_failed_blocks_listening() {
         rig(|rig| {

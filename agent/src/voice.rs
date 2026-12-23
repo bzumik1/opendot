@@ -1,6 +1,7 @@
 use crate::proto::{Fields, FrameError, Message, Value};
 #[cfg(feature = "announce-https")]
 use crate::session_time::Clock;
+use crate::timers::{self, Dismissal, Timers};
 #[cfg(feature = "announce")]
 use crate::{
     output::Order,
@@ -56,7 +57,7 @@ const DEFAULT_FRAMES: u32 = 94;
 const MAX_LINE: u64 = 64;
 const CLOSE_MARGIN: Duration = Duration::from_millis(250);
 
-pub const COMMANDS: &str = "start [FRAMES], stop, mute on|off|unknown, status";
+pub const COMMANDS: &str = "start [FRAMES], stop, mute on|off|unknown, status, timers, dismiss";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Supply {
@@ -181,6 +182,15 @@ pub enum Refused {
     Signalling,
     Stopping,
     OutputFailed,
+    #[cfg_attr(
+        not(any(
+            feature = "simulated-peripherals",
+            feature = "simulated-voice-input",
+            all(feature = "ul9-button", opendot_ul9)
+        )),
+        allow(dead_code)
+    )]
+    Dismissed,
     #[cfg_attr(not(feature = "simulated-voice-input"), allow(dead_code))]
     Outdated,
 }
@@ -202,6 +212,7 @@ impl fmt::Display for Refused {
             Self::Signalling => f.write_str("the signalling is not verified"),
             Self::Stopping => f.write_str("the agent stops"),
             Self::OutputFailed => f.write_str("the output failed"),
+            Self::Dismissed => f.write_str("it silenced the finished timer"),
             Self::Outdated => f.write_str("the conditions changed since it was heard"),
         }
     }
@@ -290,6 +301,11 @@ pub struct Status {
         all(feature = "panel-ring", opendot_ul9)
     ))]
     pub failures: u64,
+    #[cfg(any(
+        feature = "simulated-peripherals",
+        all(feature = "panel-ring", opendot_ul9)
+    ))]
+    pub timer: Option<timers::Light>,
     #[cfg(feature = "simulated-peripherals")]
     pub output_healthy: bool,
     #[cfg(any(
@@ -833,6 +849,7 @@ pub struct Voice {
     observer: OnceLock<Observer>,
     #[cfg(feature = "announce")]
     speaker: OnceLock<Arc<dyn Speaker>>,
+    timers: OnceLock<Arc<Timers>>,
     closing: OnceLock<Instant>,
     released: Condvar,
 }
@@ -899,6 +916,7 @@ impl Voice {
             observer: OnceLock::new(),
             #[cfg(feature = "announce")]
             speaker: OnceLock::new(),
+            timers: OnceLock::new(),
             closing: OnceLock::new(),
             released: Condvar::new(),
         }
@@ -907,6 +925,42 @@ impl Voice {
     #[cfg(feature = "announce")]
     pub fn set_speaker(&self, speaker: Arc<dyn Speaker>) -> bool {
         self.speaker.set(speaker).is_ok()
+    }
+
+    pub fn set_timers(&self, timers: Arc<Timers>) -> bool {
+        let inner = self.lock();
+        let open = inner.mute() == Mute::Off;
+        let set = self.timers.set(Arc::clone(&timers)).is_ok();
+        if set {
+            timers.gate(open);
+        }
+        set
+    }
+
+    pub fn occupied(&self) -> bool {
+        let inner = self.lock();
+        inner.phase != Phase::Idle || inner.responding
+    }
+
+    fn dismiss(&self, by: Dismissal) -> bool {
+        self.timers.get().is_some_and(|timers| timers.dismiss(by))
+    }
+
+    fn timer(&self, id: u64, payload: &[u8]) -> io::Result<()> {
+        let Some(timers) = self.timers.get() else {
+            return Ok(());
+        };
+        let event = timers::decode(payload).map_err(malformed)?;
+        let inner = self.lock();
+        let waits = inner.waiting.as_ref().is_some_and(|w| w.client.id == id);
+        let known = inner.owned_by(id) || waits;
+        drop(inner);
+        match event {
+            _ if !known => eprintln!("timers: ignored, the client is not subscribed"),
+            Ok(event) => timers.receive(event),
+            Err(reason) => eprintln!("timers: refused, {reason}"),
+        }
+        Ok(())
     }
 
     #[cfg(feature = "announce")]
@@ -1038,6 +1092,12 @@ impl Voice {
 
     #[cfg(feature = "announce")]
     pub fn engaged(&self) -> bool {
+        let rings = |timers: &Arc<Timers>| {
+            matches!(timers.light(Instant::now()), timers::Light::Ringing(_))
+        };
+        if self.timers.get().is_some_and(rings) {
+            return true;
+        }
         let inner = self.lock();
         inner.phase != Phase::Idle || inner.responding || inner.speech.is_some()
     }
@@ -1047,11 +1107,15 @@ impl Voice {
     }
 
     pub fn features(&self) -> u64 {
+        let mut features = FEATURES;
         #[cfg(feature = "announce")]
         if self.speaker.get().is_some() {
-            return FEATURES | FEATURE_ANNOUNCE;
+            features |= FEATURE_ANNOUNCE;
         }
-        FEATURES
+        if self.timers.get().is_some() {
+            features |= timers::FEATURE;
+        }
+        features
     }
 
     fn lock(&self) -> Locked<'_> {
@@ -1151,6 +1215,11 @@ impl Voice {
                 all(feature = "panel-ring", opendot_ul9)
             ))]
             failures: inner.failures,
+            #[cfg(any(
+                feature = "simulated-peripherals",
+                all(feature = "panel-ring", opendot_ul9)
+            ))]
+            timer: self.timers.get().map(|timers| timers.light(Instant::now())),
             #[cfg(feature = "simulated-peripherals")]
             output_healthy: self.healthy(),
             #[cfg(any(
@@ -1194,6 +1263,9 @@ impl Voice {
             || inner.epoch.wrapping_add(self.generation()) != epoch
         {
             return Err(Refused::Outdated);
+        }
+        if self.dismiss(Dismissal::WakeWord) {
+            return Err(Refused::Dismissed);
         }
         self.begin(inner, MAX_FRAMES, Some(phrase))
     }
@@ -1347,6 +1419,9 @@ impl Voice {
             return Err(Refused::Outdated);
         }
         if press.idle {
+            if self.dismiss(Dismissal::Action) {
+                return Err(Refused::Dismissed);
+            }
             self.begin(inner, MAX_FRAMES, None)
         } else {
             self.stop_locked(inner);
@@ -1553,6 +1628,12 @@ impl Voice {
         }
     }
 
+    fn gate_timers(&self, inner: &Inner) {
+        if let Some(timers) = self.timers.get() {
+            timers.gate(inner.mute() == Mute::Off);
+        }
+    }
+
     fn change_mute(&self, change: impl FnOnce(&mut Inner)) {
         let mut inner = self.lock();
         let before = inner.mute();
@@ -1560,6 +1641,7 @@ impl Voice {
         if inner.mute() != before {
             inner.epoch += 1;
         }
+        self.gate_timers(&inner);
         if inner.mute() != Mute::Off {
             if before == Mute::Off {
                 inner.closings += 1;
@@ -2206,6 +2288,7 @@ impl Voice {
             return Err(Refused::Outdated);
         }
         inner.mute = Mute::Off;
+        self.gate_timers(&inner);
         inner.enter(None);
         if supervised {
             inner.attempt = inner.owner.as_ref().map(|owner| (owner.id, inner.run));
@@ -2240,6 +2323,7 @@ impl Voice {
             inner.closings += 1;
         }
         inner.mute = Mute::Unknown;
+        self.gate_timers(&inner);
         inner.epoch += 1;
     }
 }
@@ -2302,6 +2386,7 @@ impl Link<'_> {
                 Ok(None)
             }
             PING_RESPONSE => self.voice.pong(self.id),
+            timers::EVENT => self.voice.timer(self.id, payload).map(|()| None),
             #[cfg(feature = "announce")]
             ANNOUNCE_REQUEST => self.voice.announce(self.id, payload, self.order()),
             CONFIGURATION_REQUEST => Ok(Some((CONFIGURATION_RESPONSE, Vec::new()))),
@@ -2429,7 +2514,20 @@ fn command(voice: &Voice, line: &str) -> Result<(), String> {
             let frames = frames.parse().map_err(|_| Refused::Length.to_string())?;
             voice.start(frames).map_err(|e| e.to_string())?;
         }
-        ["stop"] => voice.stop(),
+        ["stop"] => {
+            voice.stop();
+            voice.dismiss(Dismissal::Console);
+        }
+        ["dismiss"] => {
+            if !voice.dismiss(Dismissal::Console) {
+                return Err("no timer rings".into());
+            }
+        }
+        ["timers"] => {
+            let timers = voice.timers.get().ok_or("the timers are off")?;
+            eprintln!("timers: {}", timers.describe());
+            return Ok(());
+        }
         ["mute", "on"] => voice.set_mute(Mute::On),
         ["mute", "off"] => voice.set_mute(Mute::Off),
         ["mute", "unknown"] => voice.set_mute(Mute::Unknown),
@@ -3034,6 +3132,148 @@ pub(crate) mod tests {
         assert_eq!(client.expect(RUN_REQUEST), run_request(None));
         assert_eq!(voice.wake(heard, PHRASE), Err(Refused::Outdated));
         assert_eq!(voice.status().run, 2);
+    }
+
+    fn timed(
+        voice: &Voice,
+    ) -> (
+        Arc<crate::timers::Timers>,
+        Arc<crate::timers::tests::FakeChimer>,
+    ) {
+        let (timers, chimer) = crate::timers::tests::service(crate::timers::RING_LIMIT);
+        assert!(voice.set_timers(Arc::clone(&timers)));
+        assert!(!voice.set_timers(Arc::clone(&timers)));
+        (timers, chimer)
+    }
+
+    fn timer_event(client: &mut NoiseClient, kind: u64, id: &str, left: u64) {
+        let payload = crate::timers::tests::message(kind, id, "", left, left, kind < 2);
+        client.send(crate::timers::EVENT as u16, &payload);
+        sync(client);
+    }
+
+    #[test]
+    fn timers_are_offered_only_when_they_are_kept() {
+        let (voice, _, mut client) = ready(timing());
+        assert_eq!(voice.features(), 5);
+        timer_event(&mut client, 3, "a", 0);
+        assert_eq!(command(&voice, "timers"), Err("the timers are off".into()));
+        timed(&voice);
+        assert_eq!(voice.features(), 13);
+        client.send(DEVICE_INFO, &[]);
+        let info = client.expect(10);
+        assert!(Fields::new(&info).any(|f| matches!(f, Ok((17, Value::Varint(13))))));
+    }
+
+    #[test]
+    fn a_timer_is_kept_while_the_client_is_away() {
+        let (voice, addr, mut client) = ready(timing());
+        let (timers, _) = timed(&voice);
+        timer_event(&mut client, 0, "a", 600);
+        timer_event(&mut client, 0, "b", 1);
+        assert!(timers.describe().starts_with("2 running"));
+        drop(client);
+        crate::timers::tests::wait("the end", || {
+            timers
+                .describe()
+                .starts_with("1 running, 0 paused, 1 ringing")
+        });
+        let mut client = connect(addr);
+        timer_event(&mut client, 2, "a", 0);
+        assert!(timers.describe().starts_with("1 running"));
+        subscribe(&mut client, 4);
+        timer_event(&mut client, 2, "a", 0);
+        timer_event(&mut client, 3, "b", 0);
+        assert!(
+            timers
+                .describe()
+                .starts_with("0 running, 0 paused, 1 ringing")
+        );
+        assert_eq!(command(&voice, "dismiss"), Ok(()));
+        assert_eq!(command(&voice, "dismiss"), Err("no timer rings".into()));
+    }
+
+    #[test]
+    fn a_bad_timer_event_does_not_end_the_connection_and_a_broken_one_does() {
+        let (voice, _, mut client) = ready(timing());
+        let (timers, _) = timed(&voice);
+        timer_event(&mut client, 9, "a", 5);
+        timer_event(&mut client, 0, "", 5);
+        assert!(timers.describe().starts_with("0 running"));
+        full_run(&voice, &mut client, 2);
+        client.send(crate::timers::EVENT as u16, &[0x12, 200]);
+        assert!(client.receive().is_none());
+    }
+
+    #[test]
+    fn a_ringing_timer_follows_the_microphone_mute() {
+        let (voice, _, mut client) = ready(timing());
+        let (timers, chimer) = timed(&voice);
+        timer_event(&mut client, 3, "a", 0);
+        crate::timers::tests::wait("the melody", || !chimer.sounds().is_empty());
+        #[cfg(feature = "announce")]
+        assert!(voice.engaged());
+        for (count, mute) in [(1, Mute::On), (2, Mute::Unknown)] {
+            voice.set_mute(mute);
+            #[cfg(feature = "announce")]
+            assert!(!voice.engaged());
+            assert_eq!(chimer.silenced.lock().unwrap().len(), count);
+            assert_eq!(timers.light(Instant::now()), crate::timers::Light::None);
+            std::thread::sleep(Duration::from_millis(50));
+            assert_eq!(chimer.sounds().len(), count);
+            voice.set_mute(Mute::Off);
+            crate::timers::tests::wait("the melody again", || chimer.sounds().len() > count);
+            assert_ne!(timers.light(Instant::now()), crate::timers::Light::None);
+        }
+        voice.set_mute(Mute::On);
+        assert_eq!(command(&voice, "stop"), Ok(()));
+        assert!(timers.describe().contains("0 ringing"));
+        voice.set_mute(Mute::Off);
+        #[cfg(feature = "announce")]
+        assert!(!voice.engaged());
+    }
+
+    #[cfg(any(
+        feature = "simulated-peripherals",
+        feature = "simulated-voice-input",
+        all(feature = "ul9-button", opendot_ul9)
+    ))]
+    #[test]
+    fn the_action_button_silences_a_timer_before_it_starts_a_run() {
+        let (voice, _, mut client) = ready(timing());
+        let (timers, _) = timed(&voice);
+        timer_event(&mut client, 0, "a", 600);
+        timer_event(&mut client, 3, "b", 0);
+        let press = voice.action_press();
+        assert_eq!(voice.action_release(&press), Err(Refused::Dismissed));
+        assert!(
+            timers
+                .describe()
+                .starts_with("1 running, 0 paused, 0 ringing")
+        );
+        expect_silence(&mut client);
+        let press = voice.action_press();
+        assert_eq!(voice.action_release(&press), Ok(()));
+        accept(&mut client);
+        let payload = crate::timers::tests::message(3, "c", "", 0, 0, false);
+        timers.receive(crate::timers::decode(&payload).unwrap().unwrap());
+        assert!(voice.occupied());
+        let press = voice.action_press();
+        assert_eq!(voice.action_release(&press), Ok(()));
+        assert!(timers.describe().contains("1 ringing"));
+    }
+
+    #[cfg(feature = "simulated-voice-input")]
+    #[test]
+    fn the_wake_word_silences_a_timer_before_it_starts_a_run() {
+        let (voice, _, mut client) = ready(timing());
+        let (timers, _) = timed(&voice);
+        timer_event(&mut client, 3, "a", 0);
+        let heard = voice.listening().unwrap();
+        assert_eq!(voice.wake(heard, "okay nabu"), Err(Refused::Dismissed));
+        assert!(timers.describe().contains("0 ringing"));
+        assert_eq!(voice.wake(heard, "okay nabu"), Ok(()));
+        assert_eq!(client.expect(RUN_REQUEST), run_request(Some("okay nabu")));
     }
 
     #[test]
