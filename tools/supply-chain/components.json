@@ -1,0 +1,166 @@
+{
+  "project": {
+    "name": "opendot",
+    "license": null,
+    "license_note": "The licence of OpenDot's own code is not decided on this branch (audit decision D1). Files taken from echo64, the kernel patches and the device trees are GPL-2.0-only; crates that declare a licence carry it in their own package.",
+    "namespace": "https://github.com/bzumik1/opendot/sbom"
+  },
+  "rust_roles": {
+    "micprobe": "test",
+    "opendot-ota-sim": "test",
+    "opendot-pair-compat": "test",
+    "opendot-pair-lab": "test",
+    "opendot-pair-model": "test",
+    "opendot-pair-otactl": "test",
+    "opendot-pair-store": "test",
+    "player-loop": "test"
+  },
+  "components": [
+    {
+      "id": "buildroot",
+      "kind": "source",
+      "name": "buildroot",
+      "version": "2026.02.3",
+      "role": "build",
+      "buildroot": "buildroot",
+      "license": "GPL-2.0-or-later",
+      "vcs": {"url": "https://gitlab.com/buildroot.org/buildroot.git", "commit": "679b9ead7620bbf193620d1ebf56f53c1764d37a"},
+      "purl": "pkg:generic/buildroot@2026.02.3?vcs_url=git%2Bhttps://gitlab.com/buildroot.org/buildroot.git%40679b9ead7620bbf193620d1ebf56f53c1764d37a",
+      "configs": ["buildroot/configs/opendot_cannoli_defconfig", "buildroot/external.desc", "buildroot/external.mk", "buildroot/Config.in"],
+      "evidence": [
+        {"path": "tools/build-image.sh", "line": "BUILDROOT_VERSION=2026.02.3"},
+        {"path": "tools/build-image.sh", "line": "BUILDROOT_COMMIT=679b9ead7620bbf193620d1ebf56f53c1764d37a"},
+        {"path": "buildroot/configs/opendot_cannoli_defconfig", "line": "BR2_REPRODUCIBLE=y"},
+        {"path": "buildroot/configs/opendot_cannoli_defconfig", "line": "BR2_DOWNLOAD_FORCE_CHECK_HASHES=y"}
+      ]
+    },
+    {
+      "id": "linux",
+      "kind": "operating-system",
+      "name": "linux",
+      "version": "6.12.120",
+      "buildroot": "linux",
+      "license": "GPL-2.0-only WITH Linux-syscall-note",
+      "archive": {
+        "url": "https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.120.tar.xz",
+        "sha256": "00cef364529fbbb19aa0b69b28292af615d60d395caff411c76c753e3292ac24"
+      },
+      "purl": "pkg:generic/linux@6.12.120",
+      "configs": ["buildroot/board/cannoli/echo64/configs/mt8519-612-base.config", "buildroot/board/cannoli/linux.fragment"],
+      "patches": ["buildroot/board/cannoli/echo64/patches/mt8519-612", "buildroot/patches/linux"],
+      "evidence": [
+        {"path": "buildroot/configs/opendot_cannoli_defconfig", "line": "BR2_LINUX_KERNEL_CUSTOM_VERSION_VALUE=\"6.12.120\""},
+        {"path": "buildroot/patches/linux/linux.hash", "line": "sha256  00cef364529fbbb19aa0b69b28292af615d60d395caff411c76c753e3292ac24  linux-6.12.120.tar.xz"}
+      ]
+    },
+    {
+      "id": "echo64",
+      "kind": "source",
+      "name": "echo64",
+      "role": "patch",
+      "parent": "linux",
+      "license": "GPL-2.0-only",
+      "vcs": {"url": "https://github.com/b0bs0n/echo64", "commit": "c5a3c40e50f50790cf8690796d0ffc564b021ea9"},
+      "purl": "pkg:github/b0bs0n/echo64@c5a3c40e50f50790cf8690796d0ffc564b021ea9",
+      "comment": "MT8519 drivers, patches, device tree and kernel configuration, vendored under buildroot/board/cannoli/echo64 with its LICENSE and NOTICE.",
+      "patches": ["buildroot/board/cannoli/echo64/patches", "buildroot/board/cannoli/echo64/dts"],
+      "notices": ["buildroot/board/cannoli/echo64/LICENSE", "buildroot/board/cannoli/echo64/NOTICE", "buildroot/board/cannoli/echo64/LICENSES"],
+      "evidence": [
+        {"path": "docs/upstream.md", "text": "[echo64](https://github.com/b0bs0n/echo64) at `c5a3c40e50f50790cf8690796d0ffc564b021ea9` | Linux 6.12.120 MT8519 drop-in drivers"}
+      ]
+    },
+    {
+      "id": "u-boot",
+      "kind": "firmware",
+      "name": "u-boot",
+      "version": "2026.10",
+      "license": "GPL-2.0-or-later",
+      "vcs": {"url": "https://source.denx.de/u-boot/u-boot.git", "commit": "5508406582f6f7120dce0c4b3059819a41788db2"},
+      "purl": "pkg:generic/u-boot@2026.10?vcs_url=git%2Bhttps://source.denx.de/u-boot/u-boot.git%405508406582f6f7120dce0c4b3059819a41788db2",
+      "comment": "Built by tools/build-bootloader.sh outside Buildroot; the tag is checked against the commit.",
+      "configs": ["bootloader/u-boot/configs", "bootloader/u-boot/fragments"],
+      "patches": ["bootloader/u-boot/patches", "bootloader/u-boot/dts", "bootloader/u-boot/src"],
+      "evidence": [
+        {"path": "tools/build-bootloader.sh", "line": "UBOOT_TAG=v2026.10"},
+        {"path": "tools/build-bootloader.sh", "line": "UBOOT_COMMIT=5508406582f6f7120dce0c4b3059819a41788db2"},
+        {"path": "tools/sign-fit.sh", "line": "UBOOT_VERSION=2026.10"}
+      ]
+    },
+    {
+      "id": "mtk-snand",
+      "kind": "source",
+      "name": "mtk-snand",
+      "role": "patch",
+      "parent": "u-boot",
+      "license": "GPL-2.0-only AND (GPL-2.0-only OR BSD-3-Clause)",
+      "vcs": {"url": "https://github.com/mtk-openwrt/u-boot.git", "commit": "99042fe2c08ef835b088e906d07495ab74324ed0"},
+      "purl": "pkg:github/mtk-openwrt/u-boot@99042fe2c08ef835b088e906d07495ab74324ed0",
+      "comment": "The MediaTek SPI-NAND driver copied into the U-Boot tree by tools/build-bootloader.sh; docs/upstream.md lists the files and their licences.",
+      "evidence": [
+        {"path": "tools/build-bootloader.sh", "line": "SNAND_COMMIT=99042fe2c08ef835b088e906d07495ab74324ed0"}
+      ]
+    },
+    {
+      "id": "rust-toolchain",
+      "kind": "application",
+      "name": "rust",
+      "version": "1.100.0",
+      "role": "build",
+      "license": "MIT OR Apache-2.0",
+      "purl": "pkg:generic/rust@1.100.0",
+      "comment": "Installed in the build container by rustup 1.29.4, whose installer is checked by SHA-256.",
+      "evidence": [
+        {"path": "buildroot/Containerfile", "line": "ARG RUST_VERSION=1.100.0"},
+        {"path": "buildroot/Containerfile", "line": "ARG RUSTUP_VERSION=1.29.4"}
+      ]
+    },
+    {
+      "id": "build-container",
+      "kind": "container",
+      "name": "ubuntu",
+      "version": "24.04",
+      "role": "build",
+      "purl": "pkg:oci/ubuntu@sha256%3Ab70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18?repository_url=docker.io/library/ubuntu",
+      "comment": "Base image of the Buildroot build container. The packages installed into it with apt are not pinned (audit finding E7-02).",
+      "evidence": [
+        {"path": "buildroot/Containerfile", "line": "FROM docker.io/library/ubuntu:24.04@sha256:b70dd3c4c01054b2d52f59986b17a9b070612a0a8eee1bc8a8dde885bd120e18"}
+      ]
+    },
+    {
+      "id": "mt7663-firmware",
+      "kind": "firmware",
+      "name": "opendot-mt7663-firmware",
+      "version": "20250917",
+      "buildroot": "opendot-mt7663-firmware",
+      "license": "MediaTek firmware licence (redistributable binary)",
+      "purl": "pkg:generic/linux-firmware-mediatek-mt7663@20250917",
+      "comment": "mt7663pr2h.bin and mt7663_n9_v3.bin from linux-firmware, fetched at build time and checked by SHA-256 together with LICENCE.mediatek; never committed.",
+      "configs": ["buildroot/package/opendot-mt7663-firmware"],
+      "evidence": [
+        {"path": "buildroot/package/opendot-mt7663-firmware/opendot-mt7663-firmware.mk", "line": "OPENDOT_MT7663_FIRMWARE_VERSION = 20250917"},
+        {"path": "buildroot/package/opendot-mt7663-firmware/opendot-mt7663-firmware.hash", "line": "sha256  534f2152f9b0f48dfcec9c1727b0bab9a3727a655d76d5ec818cc39a55602336  mt7663pr2h.bin"},
+        {"path": "buildroot/package/opendot-mt7663-firmware/opendot-mt7663-firmware.hash", "line": "sha256  d8b8488f37f65e41ded9a911950afb000d236b36e5aa94ad9650ad0c3a86fd45  mt7663_n9_v3.bin"},
+        {"path": "buildroot/package/opendot-mt7663-firmware/opendot-mt7663-firmware.hash", "line": "sha256  a90d3f66704d85889945fec5525ea77622549da83aced1aac99828383f8f1805  LICENCE.mediatek"}
+      ]
+    },
+    {
+      "id": "wake-word-okay-nabu",
+      "kind": "model",
+      "name": "okay_nabu",
+      "version": "40ff33f57f8fc6ad71a75ef085abbf742495b225",
+      "license": "Apache-2.0",
+      "archive": {
+        "url": "https://raw.githubusercontent.com/esphome/micro-wake-word-models/40ff33f57f8fc6ad71a75ef085abbf742495b225/models/v2/okay_nabu.tflite",
+        "sha256": "0689abe1912a95a3318a0d8cb2e67bad0cbcfe3e24dd6e050c75debddfb6f891"
+      },
+      "purl": "pkg:github/esphome/micro-wake-word-models@40ff33f57f8fc6ad71a75ef085abbf742495b225#models/v2/okay_nabu.tflite",
+      "comment": "Only in satellite images; fetched at build time, never committed (audit decision D10). The publisher releases the weights under Apache-2.0; the training data includes WHAM!, which is CC BY-NC. An image that ships the model ships the upstream LICENSE and has to carry the upstream NOTICE.",
+      "evidence": [
+        {"path": "tools/wake-word-models.sh", "line": "commit=40ff33f57f8fc6ad71a75ef085abbf742495b225"},
+        {"path": "tools/wake-word-models.sh", "line": "fetch models/v2/okay_nabu.tflite 0689abe1912a95a3318a0d8cb2e67bad0cbcfe3e24dd6e050c75debddfb6f891 okay_nabu.tflite"},
+        {"path": "tools/wake-word-models.sh", "line": "fetch LICENSE c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4 LICENSE"},
+        {"path": "docs/wake-word.md", "text": "WHAM! (**CC BY-NC**)"}
+      ]
+    }
+  ]
+}
