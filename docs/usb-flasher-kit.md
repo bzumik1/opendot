@@ -86,6 +86,7 @@ The same initramfs runs on a lab kernel with `bootctl-ubi/lab/synthnand.c`, whic
 | `raw_break` | H6 | `uboot_b` broken on purpose and armed; then a power cut while the `misc` block is written |
 | `raw_restore` | H7 | restored after that cut; a failed erase of the `misc` block, after which nothing is written; a write error in `misc` restored; `misc` without a record |
 | `raw_first` | H7 | with slot B committed, `uboot_a` broken and armed; a record with two empty slots |
+| `raw_table` | [check 7](#check-7-the-volume-table) | for each of the two blocks of the volume table a newer whole copy and a newer torn one, in front and behind; the next attach keeps the whole newer copy and drops the torn one; `table drop` brings the old copy back before an attach, once from a whole copy and once from a torn one; a write error in the header and one in the data, `table drop` after each; a newer copy with other data is refused; refused while UBI is attached, on another unit, on a third copy, without a second copy, with a loader slot that is not marked successful and in a rollback |
 | `rollback_cut` | way back | containers with another `anti-rollback-version` or none are refused here too; every other volume is refused before `uboot_a`; a damaged `uboot_a` blocks `uboot_b`; a power cut inside `boot_a` |
 | `rollback_cache` | way back | begun again, up to a power cut between emptying `cache` and the record for slot A |
 | `rollback_swap` | way back | U-Boot now starts slot A, so slot B comes first with its own record; a power cut while `userdata/opendot` is restored |
@@ -101,7 +102,7 @@ After each command the lab reads the log of the synthetic NAND and compares whic
 - The real SPI-NAND, its driver and bad blocks, the MT8519, BL2, the RAM U-Boot, the USB serial shell and the hardware watchdog.
 - The flasher's own kernel writing NAND. It cannot run the synthetic NAND, so the writes are tested on the lab kernel with the same user programs.
 - The new system starting, the write guard and the OTA steps 11 to 17. The labs in `tools/ubi-guard-qemu`, `tools/userdata-guard-qemu`, `tools/ota-ebch-qemu` and [ota-rounds.md](ota-rounds.md) test these.
-- What BL2 does with a volume table that a power cut left half written. See the plan, "Before closing the case".
+- What BL2 does with a volume table that a power cut left half written. [Check 7](#check-7-the-volume-table) is the way to find out.
 
 ## opendot-flash
 
@@ -125,9 +126,12 @@ opendot-flash bench restore SAVED_DIR SUMS_SHA256
 opendot-flash block status UNIT_SHA256
 opendot-flash block save UNIT_SHA256 BLOCK NEW_FILE
 opendot-flash block write UNIT_SHA256 BLOCK FILE SHA256 SAVED_DIR SUMS_SHA256
+opendot-flash table status UNIT_SHA256
+opendot-flash table add UNIT_SHA256 0|1 whole|torn front|behind
+opendot-flash table drop UNIT_SHA256 0|1
 ```
 
-The second group is only for the hardware checks, see [below](#hardware-checks-h1-to-h8).
+The second group is only for the hardware checks, see [below](#hardware-checks-h1-to-h8) and [check 7](#check-7-the-volume-table).
 
 A refusal prints `REFUSED` and has written nothing. `FAILED` means that a write or a check went wrong: stay in the flasher and repeat the command or go back. An `attach` that finds another unit or another volume table is `FAILED` too, because attaching writable UBI may already move or erase blocks; it detaches again. Only `VERIFIED` means that a volume was read back in full. Both errors exit with 1.
 
@@ -182,6 +186,64 @@ UBI sets the copy flag itself when it moves a block. If `block status` shows `co
 **If `block write` fails or is cut,** `misc` may be missing. BL2 is then expected to start slot A; do not try that out, but `attach` and `bench restore`. The restore writes the loaders first and `misc` last, and it takes the state from `DIR` only if its hashes, its unit and the given SHA-256 of `SHA256SUMS` are right. During a way back all of these commands refuse. A session that is given up with a changed `misc` starts with `bench restore`, then `rollback begin`, because `rollback` does not touch `misc`.
 
 `nandwrite` and `flash_erase` are in the flasher too. `opendot-flash` uses `flash_erase` for its one block and reads it back, because `flash_erase` skips a bad block and still ends with 0. It does not use `nandwrite`: after a write error that program erases the block and goes on with the **next** one, which nobody checked and which it does not erase. Do not call either by hand.
+
+## Check 7: the volume table
+
+This is the procedure for step 7 of [Writes to NAND](buildroot.md#writes-to-nand). UBI keeps its volume table in two blocks with the same content, table 0 and table 1. Every `ubiupdatevol` replaces both, one after the other: the new copy goes into a free block, then the old one is erased. A power cut in between leaves two copies of one table block, the newer one whole or torn. Linux copes with both. What BL2 does with them is not known, and BL2 needs the table to find `uboot_a` and `uboot_b`. `opendot-flash table add` makes these states on purpose.
+
+**Status:** tested on the synthetic NAND (`raw_table`), never on an Echo. A run needs USB on the bench unit, a full NAND dump from the same session, a finished review by `risk-reviewer`, Jakub's approval in the executing thread, and the Echo lock.
+
+**This check can cost the unit.** The way back needs the USB download mode of BL2, and nobody has shown that BL2 opens it before it reads the volume table. What is known: the window opens on every cold start and warm reset seen so far, and it does not depend on `misc` or `uboot_*`. All those starts had a whole table. If BL2 stopped at the table first, nothing could repair the unit. So the check runs only after one of these two:
+
+- evidence that BL2 opens the window first, for example a serial log of BL2 that shows the handshake before the first UBI message;
+- Jakub has written in the executing thread that this unit may be lost.
+
+**Before the first round:** the flasher has started over the USB download mode of BL2 in this session, `attach UNIT_SHA256` and `status` show the expected unit, both loaders are the pair that will stay on the unit, and OpenDot has started cold with it. Do H1 to H8 first: they show that BL2 reads the raw blocks as expected.
+
+One round:
+
+1. Start the flasher. `attach UNIT_SHA256`, then `detach`.
+2. `table status UNIT_SHA256`. It must find each table block exactly once, both with the same content, both loaders sound, and in `misc` a loader slot that is marked successful. Note the two block numbers and the free blocks in front and behind.
+3. `table add UNIT_SHA256 0|1 whole|torn front|behind`, as in the table below. Go on only after `VERIFIED`. After `FAILED` do **not** attach UBI: run `table drop UNIT_SHA256 0|1`. After `DROPPED`, or if it finds no second copy, go back to step 1. For any other refusal see the way back below.
+4. **Do not attach UBI and do not reboot.** The tool has already run `sync`. Remove the power for 10 s and start cold, without the USB download mode. A `reboot` would be a warm start first: it would use up the state, and the cold start after it would show nothing.
+5. Watch the serial console from this first start. Note whether BL2 loads U-Boot, which loader it takes, and how far the start gets. OpenDot attaches UBI and cleans up, so the state exists for one start only.
+6. Start the flasher again, `attach`, `detach`, `table status`. Each table block must be there once again, and both loaders sound. UBI erases the copy it did not keep in the background, so if `table status` still finds two, `attach`, wait 10 s, `detach` and look again.
+7. Start OpenDot cold once more, now with the table that UBI has cleaned up. After a whole copy the table block has moved, and this start shows that BL2 finds it in its new place. Only then begin the next round.
+
+| Round | Table block | Newer copy | Place |
+|---|---|---|---|
+| 1, 2 | 0 | whole | front, behind |
+| 3, 4 | 0 | torn | front, behind |
+| 5, 6 | 1 | whole | front, behind |
+| 7, 8 | 1 | torn | front, behind |
+
+Step 7 of the list in `buildroot.md` asks for four states. Both places are tried because BL2 may keep the first or the last copy it meets. If `table status` shows `none` for one place, that round cannot be done: write that down, it is not a pass.
+
+**It passes** when BL2 loads U-Boot in the first start and in the clean start of every round that was done, with at least one place for each of the four states.
+
+**If BL2 does not load U-Boot,** stop: check 7 has failed, and the case stays open. The way back:
+
+1. Start the flasher over the USB download mode. **Do not run `attach`.** After a whole copy it would keep the copy that BL2 did not accept and erase the old one.
+2. `table drop UNIT_SHA256 0|1` with the table block of the round. It erases only the added copy.
+3. After `DROPPED`: `attach`, wait 10 s, `detach`, `table status`. Only the old copy is left now, so the attach is safe. UBI gives the blank block its header back in the background, and a `detach` that comes too early cancels that. So `table status` must list the same free blocks as in step 2 of the round. If it lists another one, `attach`, wait 10 s, `detach` and look again. Go on only when they are the same: then the NAND holds what it held before step 3 of the round.
+4. Start cold. BL2 must load U-Boot as before the round.
+5. If `table drop` finds no second copy, UBI has already cleaned up. Then BL2 does not accept the table in its new place, or the fault is another one.
+6. If `table drop` refuses for any other reason, a header is damaged or the copies are not what `table add` made.
+
+In cases 5 and 6, and if step 4 fails, stop: write nothing more, do not run `attach`, and take it to Jakub and the reviewer with the output. The full dump from the start of the session is the last way back, and restoring it needs a procedure of its own, which does not exist.
+
+**What `table add` does.** It requires UBI to be detached, the right unit, both table blocks exactly once and equal, two sound loaders, `misc` once with a loader slot that is marked successful, and no way back in progress. It writes one block that UBI has marked as free and that is really blank, in front of or behind the block in use, the nearest one. The new copy has the header that Linux gives such a copy: copy flag, length and checksum of the data, and the highest sequence number on the NAND plus one. A torn copy has the same header and no data at all. That is the state right after Linux has written the header, and the hardest one for a reader that trusts the sequence number. The 17 records of the table all lie in its first page, so a copy with some of its pages would look whole to a reader that does not check the checksum. The tool reads the block back. It never erases or writes the block in use.
+
+**What `table drop` does.** It requires UBI to be detached, the right unit, the other table block exactly once, and exactly two copies of this one, both with a sound header. The older copy must be the same as the other table block, and the newer one must hold only what `table add` writes: the same pages from the start, then nothing. It then erases the block with the newer copy, checks that it is blank and that the older copy has not changed. UBI gives the blank block a new erase counter at the next attach.
+
+**What it does not cover:**
+
+- The newer copy has the same content as the old one. A real cut while the update marker is set leaves a newer copy that differs in that marker, and two table blocks that differ from each other.
+- A cut in the middle of a page can leave unstable bits that no tool can write.
+- A cut while the old copy is erased leaves the new copy and a half erased block.
+- `table add` erases the free block and writes its old erase counter back, so one erase of that block is not counted.
+
+A whole round moves the table block for good, so the table is not where the dump of step 6 in `buildroot.md` had it. Do step 6 before check 7, or compare with a dump taken after it.
 
 ## Slot records
 

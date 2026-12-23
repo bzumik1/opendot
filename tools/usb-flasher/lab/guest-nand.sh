@@ -864,6 +864,131 @@ raw_first() {
 	leave
 }
 
+table_look() {
+	run detach "" detach
+	run "table status" "" table status "$(unit)"
+	for each in 0 1; do
+		[ "$(busybox grep -c "volume table $each in block " /tmp/out)" -eq 1 ] || bad "volume table $each is not in one block"
+	done
+}
+
+table_block() {
+	busybox sed -n "s/.*volume table $1 in block \([0-9]*\),.*/\1/p" /tmp/out
+}
+
+table_free() {
+	busybox sed -n "s/.*next to volume table $1: \([0-9a-z]*\) in front of it, \([0-9a-z]*\) behind.*/\\$2/p" /tmp/out
+}
+
+table_newer() {
+	lnum=$1
+	kind=$2
+	live=$(table_block "$lnum")
+	case $3 in front) target=$(table_free "$lnum" 1) ;; behind) target=$(table_free "$lnum" 2) ;; esac
+	[ "$target" != none ] || bad "there is no free block $3 of block $live"
+	run "a newer $kind copy of volume table $lnum $3" "" table add "$(unit)" "$lnum" "$kind" "$3"
+	busybox grep -q "block in use $live, written to block $target\$" /tmp/out || bad "another block was taken"
+	table_only
+	refuse "a third copy" "is 2 times in the NAND, not once" table add "$(unit)" "$lnum" "$kind" "$3"
+}
+
+table_only() {
+	busybox awk -v peb="$target" '$1 == "erase" { n++ } $1 != "read" && $2 != peb { other = 1 } END { exit other || n != 1 }' "$LOG" ||
+		bad "another block was touched"
+}
+
+table_round() {
+	table_newer "$@"
+	attach
+	outside
+	run "the pair is still there" "" verify-pair $PAIR
+	table_look
+	now=$(table_block "$lnum")
+	case $kind in
+	whole) [ "$now" = "$target" ] || bad "UBI has block $now instead of the newer whole copy" ;;
+	torn) [ "$now" = "$live" ] || bad "UBI has block $now instead of the old copy" ;;
+	esac
+	echo "OK UBI took the right copy of volume table $lnum"
+}
+
+table_back() {
+	table_newer "$@"
+	refuse "drop a copy of the other table block" "is 2 times in the NAND, not once" table drop "$(unit)" $((1 - lnum))
+	run "drop the newer $kind copy" "" table drop "$(unit)" "$lnum"
+	table_only
+	refuse "drop the only copy" "has no second copy" table drop "$(unit)" "$lnum"
+	run "table status" "" table status "$(unit)"
+	[ "$(table_block "$lnum")" = "$live" ] || bad "the old copy is not there"
+	attach
+	outside
+	run "the pair is still there" "" verify-pair $PAIR
+	busybox sleep 10
+	table_look
+	[ "$(table_block "$lnum")" = "$live" ] || bad "UBI has another block than the old copy"
+	case $3 in front) again=$(table_free "$lnum" 1) ;; behind) again=$(table_free "$lnum" 2) ;; esac
+	[ "$again" = "$target" ] || bad "block $target did not get its header back"
+	echo "OK the old copy of volume table $lnum is back"
+}
+
+raw_table() {
+	attach
+	state
+	pair pair-a pair-b
+	refuse "the volume table while UBI is attached" "ubi0 is attached" table status "$(unit)"
+	run detach "" detach
+	refuse "the volume table of another unit" "this is another unit" table add "$(sum "$KIT/tiny")" 0 whole behind
+	attach
+	table_look
+	table_round 0 whole behind
+	table_round 0 torn front
+	table_round 1 whole front
+	table_round 1 torn behind
+	table_back 0 whole front
+	table_back 1 torn behind
+	refuse "drop in another unit" "this is another unit" table drop "$(sum "$KIT/tiny")" 0
+	quiet
+	echo "arm fail ec 1 none 1 -1" > "$CTL" || bad arm
+	fails "a write error in the volume table" "do not attach UBI, run first: opendot-flash table drop" table add "$(unit)" 0 whole front
+	refuse "drop after the write error" "has no second copy" table drop "$(unit)" 0
+	attach
+	table_look
+	live=$(table_block 0)
+	target=$(table_free 0 2)
+	quiet
+	echo "arm fail data 3 none 1 -1" > "$CTL" || bad arm
+	fails "a write error in the data of the volume table" "do not attach UBI, run first: opendot-flash table drop" table add "$(unit)" 0 whole behind
+	run "drop the half written copy" "" table drop "$(unit)" 0
+	table_only
+	attach
+	table_look
+	[ "$(table_block 0)" = "$live" ] || bad "the old copy is not there after the write error"
+	table_newer 0 torn behind
+	busybox dd if=/dev/zero of=/dev/mtd7 bs=4096 seek=$((target * 64 + 1)) count=1 conv=notrunc 2> /dev/null || bad "changing the table of the newer copy"
+	refuse "drop a copy with another table" "was not made by table add" table drop "$(unit)" 0
+	attach
+	table_look
+	[ "$(table_block 0)" = "$live" ] || bad "UBI took a copy with a wrong checksum"
+	table_newer 0 whole behind
+	busybox dd if=/dev/zero of=/dev/mtd7 bs=4096 seek=$((target * 64 + 10)) count=1 conv=notrunc 2> /dev/null || bad "changing the newer copy"
+	refuse "drop a copy with other data" "was not made by table add" table drop "$(unit)" 0
+	attach
+	busybox cat "$(node misc)" > /tmp/misc.kept
+	busybox cp /tmp/misc.kept /tmp/unsettled
+	put /tmp/unsettled 869 8e1f
+	ubiupdatevol "$(node misc)" /tmp/unsettled || bad "leaving a slot that is not successful"
+	run detach "" detach
+	refuse "a volume table with a record that is not settled" "misc starts slot b, which is not marked successful" table add "$(unit)" 0 whole behind
+	attach
+	ubiupdatevol "$(node misc)" /tmp/misc.kept || bad "restoring misc"
+	table_look
+	attach
+	run "rollback begin" "" rollback begin
+	run detach "" detach
+	refuse "a volume table in a rollback" "a rollback is in progress" table add "$(unit)" 0 whole behind
+	refuse "drop in a rollback" "a rollback is in progress" table drop "$(unit)" 0
+	finish "PHASE PASSED"
+}
+
 rollback_cut() {
 	attach
 	run "rollback begin" "" rollback begin
@@ -1026,7 +1151,7 @@ slot_b)
 	;;
 provision_early | provision_late | cut_cache | record_b | forward_a | uboot_first | uboot_cut | uboot_second | \
 	pair_cut | pair_undo | pair_again | pair_torn | pair_back | pair_write | \
-	bench_save | raw_add | raw_copy | raw_break | raw_restore | raw_first | \
+	bench_save | raw_add | raw_copy | raw_break | raw_restore | raw_first | raw_table | \
 	rollback_cut | rollback_cache | rollback_swap | rollback_end | no_files | no_files_end | rollback_again) "$phase" ;;
 *) bad "unknown phase $phase" ;;
 esac

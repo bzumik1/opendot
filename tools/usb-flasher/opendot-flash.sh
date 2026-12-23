@@ -20,6 +20,8 @@ HALF=2048
 STAMP="OpenDot U-Boot 1"
 STEP_LIMIT=1000
 LOADER_LIMIT=921600
+TABLE=0x7fffefff
+TABLE_BYTES=24576
 RAW=/dev/mtd7
 RECORD_BYTES=$((2 * LEB))
 CACHE_BYTES=$((20 * LEB))
@@ -63,6 +65,9 @@ bench checks only:
        opendot-flash block status UNIT_SHA256
        opendot-flash block save UNIT_SHA256 BLOCK NEW_FILE
        opendot-flash block write UNIT_SHA256 BLOCK FILE SHA256 SAVED_DIR SUMS_SHA256
+       opendot-flash table status UNIT_SHA256
+       opendot-flash table add UNIT_SHA256 0|1 whole|torn front|behind
+       opendot-flash table drop UNIT_SHA256 0|1
 EOF
 	exit 2
 }
@@ -1331,7 +1336,9 @@ leb_name() {
 only_block() {
 	# shellcheck disable=SC2046
 	set -- "$1" "$2" $(busybox awk -v leb="$(leb_name "$1" "$2")" '$2 == leb { print $1 }' "$BLOCKS")
-	[ $# -eq 3 ] || die "block $2 of volume $1 is $(($# - 2)) times in the NAND, not once; attach lets UBI clean up"
+	advice="attach lets UBI clean up"
+	[ "$1" != "$TABLE" ] || advice="attach lets UBI clean up, but after a failed start in check 7 run table drop first"
+	[ $# -eq 3 ] || die "block $2 of volume $1 is $(($# - 2)) times in the NAND, not once; $advice"
 	header_ok "$HEADS" $(($3 * 64)) || die "the UBI header of block $3 is damaged"
 	peb=$3
 }
@@ -1518,6 +1525,7 @@ block_write() {
 		[ "$(part "$RUN/target" 24 4 | hex)" = "$(part "$file" 24 4 | hex)" ] || die "block $target belongs to another UBI image"
 	fi
 	say "volume $volume, change $change, copy flag $copy, sequence number +$ahead, block in use $live, written to block $target"
+	hint="attach UBI and run: opendot-flash bench restore"
 	program "$target" "$file"
 	say "VERIFIED block $target $4"
 	say "do not attach UBI now, it would clean up; next: reboot -f, then cut the power for 10 s"
@@ -1533,13 +1541,156 @@ program() {
 		part "$2" $((n * PAGE)) "$PAGE" > "$RUN/page"
 		if ! blank < "$RUN/page"; then
 			busybox dd if="$RUN/page" of="$RAW" bs="$PAGE" seek=$(($1 * 64 + n)) count=1 conv=notrunc 2> /dev/null ||
-				broken "writing page $n of block $1; attach UBI and run: opendot-flash bench restore"
+				broken "writing page $n of block $1; $hint"
 		fi
 		n=$((n + 1))
 	done
 	busybox sync
 	raw_block "$1" "$RUN/target"
-	busybox cmp -s "$2" "$RUN/target" || broken "the readback of block $1 differs; attach UBI and run: opendot-flash bench restore"
+	busybox cmp -s "$2" "$RUN/target" || broken "the readback of block $1 differs; $hint"
+}
+
+table_find() {
+	raw_unit "$1"
+	for lnum in 0 1; do
+		busybox awk -v leb="$(leb_name "$TABLE" "$lnum")" -v name="volume table $lnum" \
+			'$2 == leb { print "opendot-flash: " name " in block " $1 ", sequence 0x" $3 ", copy flag " $4 }' "$BLOCKS"
+	done
+	for lnum in 0 1; do
+		only_block "$TABLE" "$lnum"
+		raw_block "$peb" "$RUN/table$lnum"
+		part "$RUN/table$lnum" "$PAGE" "$TABLE_BYTES" > "$RUN/data$lnum"
+		! blank < "$RUN/data$lnum" && part "$RUN/table$lnum" $((PAGE + TABLE_BYTES)) "$PEB" | blank ||
+			die "block $peb does not hold a volume table of $TABLE_BYTES bytes"
+	done
+	busybox cmp -s "$RUN/data0" "$RUN/data1" || die "the two copies of the volume table differ; attach lets UBI repair them"
+	for entry in uboot_a:0 uboot_b:1; do
+		raw_sound "${entry#*:}" || die "${entry%:*} is not a sound loader"
+	done
+	only_block 6 0
+	raw_data "$peb" > "$RUN/misc"
+	settled_record "$RUN/misc" misc
+}
+
+newest() {
+	for n in $(busybox awk '$3 != "" { print $3, $1 }' "$BLOCKS" | busybox sort -r | busybox awk '{ print $2 }'); do
+		if header_ok "$HEADS" $((n * 64)); then
+			busybox awk -v peb="$n" '$1 == peb { print $3 }' "$BLOCKS"
+			return
+		fi
+	done
+}
+
+table_status() {
+	[ $# -eq 1 ] || usage
+	table_find "$1"
+	for lnum in 0 1; do
+		only_block "$TABLE" "$lnum"
+		say "free blocks next to volume table $lnum: $(nearest "$peb" 0) in front of it, $(nearest "$peb" 1) behind it"
+	done
+	say "the volume table is whole, both loaders are sound, misc starts slot $record_top"
+}
+
+table_add() {
+	[ $# -eq 4 ] || usage
+	case $2 in 0 | 1) ;; *) usage ;; esac
+	case $3 in whole | torn) ;; *) usage ;; esac
+	case $4 in front) up=0 ;; behind) up=1 ;; *) usage ;; esac
+	[ ! -e "$STATE" ] || die "a rollback is in progress"
+	table_find "$1"
+	only_block "$TABLE" "$2"
+	live=$peb
+	target=$(nearest "$live" "$up")
+	[ "$target" != none ] || die "there is no free block $4 of block $live"
+	unused "$target" || die "block $target is not free"
+	[ "$(part "$RUN/target" 24 4 | hex)" = "$(part "$RUN/table$2" 24 4 | hex)" ] || die "block $target belongs to another UBI image"
+	old=$(part "$RUN/table$2" "$HALF" 64 | hex)
+	[ "$(header_word "$old" 0 6)$(header_word "$old" 7 1)" = 55424921010105 ] || die "block $live has another UBI volume header than a volume table"
+	last=$(newest)
+	[ -n "$last" ] || die "no block has a sound UBI volume header"
+	sum=$(ubi_crc < "$RUN/data$2")
+	new="$(header_word "$old" 0 6)01$(header_word "$old" 7 13)$(printf '%08x' "$TABLE_BYTES")0000000000000000$sum"
+	new="$new$(header_word "$old" 36 4)$(printf '%016x' $((0x$last + 1)))$(header_word "$old" 48 12)"
+	binary "$new" > "$RUN/header"
+	[ "$(size_of "$RUN/header")" -eq 60 ] || broken "making the new header"
+	new=$new$(ubi_crc < "$RUN/header")
+	{
+		part "$RUN/target" 0 "$HALF"
+		binary "$new"
+		part "$RUN/table$2" $((HALF + 64)) $((PAGE - HALF - 64))
+		written=0
+		if [ "$3" = whole ]; then
+			part "$RUN/data$2" 0 "$TABLE_BYTES"
+			written=$TABLE_BYTES
+		fi
+		busybox head -c $((LEB - written)) /dev/zero | busybox tr '\0' '\377'
+	} > "$RUN/added"
+	[ "$(size_of "$RUN/added")" -eq "$PEB" ] && header_ok "$RUN/added" "$HALF" || broken "making the new block"
+	same=no
+	[ "$(part "$RUN/added" "$PAGE" "$TABLE_BYTES" | ubi_crc)" != "$sum" ] || same=yes
+	case $3$same in wholeyes | tornno) ;; *) broken "making a $3 volume table" ;; esac
+	say "volume table $2, $3 copy, sequence number 0x$(printf '%016x' $((0x$last + 1))), block in use $live, written to block $target"
+	hint="do not attach UBI, run first: opendot-flash table drop $1 $2"
+	program "$target" "$RUN/added"
+	say "VERIFIED block $target, block $live was not touched"
+	say "do not attach UBI and do not reboot, the next start would clean up; next: cut the power for 10 s, then watch the console from the first start"
+	say "if BL2 does not load U-Boot, the way back is: opendot-flash table drop $1 $2"
+}
+
+table_drop() {
+	[ $# -eq 2 ] || usage
+	case $2 in 0) twin=1 ;; 1) twin=0 ;; *) usage ;; esac
+	[ ! -e "$STATE" ] || die "a rollback is in progress"
+	raw_unit "$1"
+	only_block "$TABLE" "$twin"
+	raw_block "$peb" "$RUN/twin"
+	leb=$(leb_name "$TABLE" "$2")
+	# shellcheck disable=SC2046
+	set -- "$1" "$2" $(busybox awk -v leb="$leb" '$2 == leb { print $3, $1 }' "$BLOCKS" | busybox sort | busybox awk '{ print $2 }')
+	[ $# -ne 3 ] || die "volume table $2 has no second copy, there is nothing to drop"
+	[ $# -eq 4 ] || die "volume table $2 is $(($# - 2)) times in the NAND, not twice"
+	for n in "$3" "$4"; do
+		header_ok "$HEADS" $((n * 64)) || die "the UBI header of block $n is damaged"
+	done
+	[ "$(busybox awk -v leb="$leb" '$2 == leb { print $3 }' "$BLOCKS" | busybox sort -u | busybox wc -l)" -eq 2 ] ||
+		die "both copies have the same sequence number"
+	raw_block "$3" "$RUN/kept"
+	part "$RUN/kept" "$PAGE" "$LEB" > "$RUN/old"
+	! blank < "$RUN/old" && part "$RUN/twin" "$PAGE" "$LEB" | busybox cmp -s - "$RUN/old" ||
+		die "the older copy in block $3 is not the same as volume table $twin, nothing is dropped"
+	raw_block "$4" "$RUN/target"
+	at=0
+	while [ "$at" -lt "$TABLE_BYTES" ] && ! part "$RUN/target" $((PAGE + at)) "$PAGE" | blank; do
+		part "$RUN/target" $((PAGE + at)) "$PAGE" > "$RUN/page"
+		part "$RUN/old" "$at" "$PAGE" | busybox cmp -s - "$RUN/page" || die "the newer copy in block $4 was not made by table add, nothing is dropped"
+		at=$((at + PAGE))
+	done
+	part "$RUN/target" $((PAGE + at)) "$PEB" | blank || die "the newer copy in block $4 was not made by table add, nothing is dropped"
+	say "volume table $2, block $3 stays, the newer copy in block $4 is erased"
+	flash_erase "$RAW" $(($4 * PEB)) 1 > "$RUN/notes" 2>&1 || broken "flash_erase of block $4"
+	! busybox grep -qiE 'bad|fail' "$RUN/notes" || broken "block $4 cannot be erased"
+	raw_block "$4" "$RUN/target"
+	blank < "$RUN/target" || broken "block $4 is not blank after it was erased"
+	raw_block "$3" "$RUN/target"
+	busybox cmp -s "$RUN/kept" "$RUN/target" || broken "block $3 changed"
+	say "DROPPED block $4, block $3 was not touched"
+	say "next: attach, wait 10 s, detach, so that UBI prepares the blank block again; table status must then list block $4 as free"
+}
+
+binary() {
+	# shellcheck disable=SC2059
+	printf "$(echo "$1" | busybox sed 's/../\\x&/g')"
+}
+
+do_table() {
+	action=${1:-}
+	[ $# -eq 0 ] || shift
+	case $action in
+	status) table_status "$@" ;;
+	add) table_add "$@" ;;
+	drop) table_drop "$@" ;;
+	*) usage ;;
+	esac
 }
 
 do_block() {
@@ -1568,5 +1719,6 @@ baseline) do_baseline "$@" ;;
 detach) [ $# -eq 0 ] || usage; do_detach ;;
 bench) do_bench "$@" ;;
 block) do_block "$@" ;;
+table) do_table "$@" ;;
 *) usage ;;
 esac
