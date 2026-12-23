@@ -5,6 +5,8 @@
 
 #[cfg(all(feature = "satellite", feature = "simulated-peripherals", opendot_ul9))]
 compile_error!("the satellite build takes no simulated peripherals");
+#[cfg(all(feature = "satellite", feature = "simulated-ultrasound", opendot_ul9))]
+compile_error!("the satellite build takes no simulated ultrasound");
 #[cfg(not(test))]
 #[macro_use]
 mod log;
@@ -76,6 +78,7 @@ mod output;
 mod panel;
 #[cfg(feature = "media-output")]
 mod pcm;
+mod presence;
 mod proto;
 #[cfg(any(
     all(feature = "panel-ring", opendot_ul9),
@@ -243,6 +246,16 @@ const OPTIONS: &[(&str, &str)] = &[
         "--acoustic-report FILE",
         "Report the noise floor from this file of the offline acoustic check for a day after the capture. Needs --diagnostics.",
     ),
+    #[cfg(not(feature = "simulated-ultrasound"))]
+    (
+        "--ultrasound-presence hardware",
+        "Report occupancy from ultrasound. Off without this option. In this version the hardware is only checked, no sound is played and the occupancy stays unknown. Needs --sensors.",
+    ),
+    #[cfg(feature = "simulated-ultrasound")]
+    (
+        "--ultrasound-presence hardware|simulated:FILE",
+        "Report occupancy from ultrasound. Off without this option. In this version the hardware is only checked, no sound is played and the occupancy stays unknown. The simulated room follows the scene in FILE, no speaker and no microphone. Needs --sensors.",
+    ),
     #[cfg(not(any(
         feature = "simulated-voice-input",
         all(feature = "satellite", opendot_ul9)
@@ -283,6 +296,10 @@ const OPTIONS: &[(&str, &str)] = &[
     (
         "--wake-word MODEL",
         "Detect this wake word model in the simulated input or the UL9 microphone. Needs --voice ul9. Without it only the Action button starts Assist.",
+    ),
+    (
+        "--playback-disabled",
+        "Play nothing: no announcement, answer, timer sound or ultrasound reaches the output. Takes no value and wins over --announce-source and --ultrasound-presence.",
     ),
     #[cfg(all(feature = "simulated-output", not(feature = "announce")))]
     (
@@ -389,7 +406,7 @@ Exits with 0 when all of them succeed and 1 otherwise. Never falls back to plain
 
 fn usage() -> String {
     let mut text = String::from(
-        "Usage: opendot-agent status\n       opendot-agent serve [OPTION VALUE]...\n       opendot-agent check\n\nUse -h or --help alone or after a command.\n\nServe options in this build",
+        "Usage: opendot-agent status\n       opendot-agent serve [OPTION [VALUE]]...\n       opendot-agent check\n\nUse -h or --help alone or after a command.\n\nServe options in this build",
     );
     for (option, meaning) in OPTIONS {
         text.push_str(&format!("\n  {option}\n      {meaning}"));
@@ -783,6 +800,8 @@ fn serve(args: &[OsString]) -> Result<(), String> {
     let mut proc = None;
     let mut diagnostics = None;
     let mut acoustic_report = None;
+    let mut ultrasound = None;
+    let mut playback_disabled = false;
     let mut options = Options::default();
     #[cfg(any(
         feature = "simulated-voice-input",
@@ -819,6 +838,10 @@ fn serve(args: &[OsString]) -> Result<(), String> {
     let mut args = args.iter();
     while let Some(flag) = args.next() {
         let flag = flag.to_str().ok_or("arguments must be UTF-8")?;
+        if flag == "--playback-disabled" {
+            playback_disabled = true;
+            continue;
+        }
         let value = args
             .next()
             .and_then(|v| v.to_str())
@@ -849,6 +872,7 @@ fn serve(args: &[OsString]) -> Result<(), String> {
             "--proc" => proc = Some(PathBuf::from(value)),
             "--diagnostics" => diagnostics = Some(PathBuf::from(value)),
             "--acoustic-report" => acoustic_report = Some(PathBuf::from(value)),
+            "--ultrasound-presence" => ultrasound = Some(presence::Mode::parse(&value)?),
             "--wake-word" => options.wake_word = Some(PathBuf::from(value)),
             "--simulated-speech" => options.speech.push(PathBuf::from(value)),
             #[cfg(feature = "simulated-peripherals")]
@@ -910,6 +934,9 @@ fn serve(args: &[OsString]) -> Result<(), String> {
     }
     let watched = interface.as_deref().unwrap_or(api::DEFAULT_INTERFACE);
     let watched = Interface::new(watched);
+    if sensors.is_none() && ultrasound.is_some() {
+        return Err("--ultrasound-presence needs --sensors".into());
+    }
     #[cfg(feature = "announce-https")]
     announce_sources.extend(secure.sources()?);
     let voice = match voice.as_deref() {
@@ -993,6 +1020,9 @@ fn serve(args: &[OsString]) -> Result<(), String> {
     if let Some(voice) = voice {
         config.enable_voice(voice)?;
     }
+    if playback_disabled {
+        eprintln!("playback is disabled, nothing is played");
+    }
     #[cfg(feature = "media-output")]
     {
         config.output = output.clone();
@@ -1029,18 +1059,20 @@ fn serve(args: &[OsString]) -> Result<(), String> {
         if config.encryption.is_none() {
             return Err(api::OUTPUT_NEEDS_KEY.into());
         }
-        let player = announcer(
-            announce_sources,
-            media_sources,
-            capture,
-            output,
-            config.voice.clone(),
-            route,
-            #[cfg(feature = "speaker-output")]
-            speaker_ceiling,
-        )?;
-        announcing = Some(Arc::clone(&player));
-        config.player = Some(player);
+        if !playback_disabled {
+            let player = announcer(
+                announce_sources,
+                media_sources,
+                capture,
+                output,
+                config.voice.clone(),
+                route,
+                #[cfg(feature = "speaker-output")]
+                speaker_ceiling,
+            )?;
+            announcing = Some(Arc::clone(&player));
+            config.player = Some(player);
+        }
     }
     let proc = proc.unwrap_or_else(|| "/proc".into());
     if let Some(root) = diagnostics {
@@ -1054,6 +1086,14 @@ fn serve(args: &[OsString]) -> Result<(), String> {
         config.telemetry = Some(telemetry::Telemetry::start(sources, timing)?);
     }
     if let Some(root) = sensors {
+        if let Some(mode) = ultrasound {
+            let sources = presence::Sources {
+                sys: root.clone(),
+                proc: proc.clone(),
+                playback_disabled,
+            };
+            config.presence = Some(presence::Presence::start(mode, sources, presence::TIMING)?);
+        }
         let sources = ambient::Sources {
             sys: root.clone(),
             proc,
@@ -1374,9 +1414,11 @@ mod tests {
             ("--proc", true),
             ("--diagnostics", true),
             ("--acoustic-report", true),
+            ("--ultrasound-presence", true),
             ("--voice", true),
             ("--wake-word", wake),
             ("--simulated-speech", voice_input),
+            ("--playback-disabled", true),
             ("--output", output),
             ("--speaker-ceiling-dbfs", speaker),
             ("--announce-source", announce),
@@ -1394,7 +1436,10 @@ mod tests {
             .collect();
         assert_eq!(listed, supported);
         for (flag, supported) in options {
-            let refused = refusal(&[flag, "x", "--end", "x"]);
+            let refused = match flag {
+                "--playback-disabled" => refusal(&[flag, "--end", "x"]),
+                _ => refusal(&[flag, "x", "--end", "x"]),
+            };
             let known = refused != format!("unknown option {flag}");
             let unusable = !voice_input
                 && !(wake && flag == "--wake-word")
@@ -1409,7 +1454,7 @@ mod tests {
         }
         let text = usage();
         assert!(text.starts_with(
-            "Usage: opendot-agent status\n       opendot-agent serve [OPTION VALUE]...\n       opendot-agent check\n"
+            "Usage: opendot-agent status\n       opendot-agent serve [OPTION [VALUE]]...\n       opendot-agent check\n"
         ));
         for (option, meaning) in OPTIONS {
             assert!(text.contains(&format!("\n  {option}\n      {meaning}")));
@@ -1503,6 +1548,9 @@ mod tests {
             ("--room-temperature", "needs --sensors"),
             ("--proc", "needs --sensors or --diagnostics"),
             ("--acoustic-report", "needs --diagnostics"),
+            ("--ultrasound-presence", "needs --sensors"),
+            ("--ultrasound-presence", "off without this option"),
+            ("--playback-disabled", "takes no value"),
         ] {
             if let Some((_, text)) = meaning(flag) {
                 assert!(
@@ -1512,6 +1560,33 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn the_playback_switch_takes_no_value() {
+        assert_eq!(
+            refusal(&["--playback-disabled", "yes", "x"]),
+            "unknown option yes"
+        );
+    }
+
+    #[test]
+    fn the_ultrasound_needs_the_sensors_and_a_known_source() {
+        assert_eq!(
+            refusal(&["--ultrasound-presence", "hardware"]),
+            "--ultrasound-presence needs --sensors"
+        );
+        assert!(
+            refusal(&["--ultrasound-presence", "on", "--sensors", "/nonexistent"])
+                .contains("use hardware")
+        );
+        assert_eq!(
+            meaning("--ultrasound-presence")
+                .unwrap()
+                .0
+                .contains("simulated"),
+            cfg!(feature = "simulated-ultrasound")
+        );
     }
 
     #[test]

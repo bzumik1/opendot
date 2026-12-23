@@ -94,6 +94,7 @@ Lab binaries that never leave the machine are not distributed, so they are not a
 | `agent` | `MIT OR Apache-2.0` | `bootctl` and `bootctl-ubi`, only with `weekly-lab` and in tests | `ring` and the wake word, by feature |
 | `peripherals` | `MIT OR Apache-2.0` | no | `ring`, only with `improv-store` |
 | `improv-ble` | `MIT OR Apache-2.0` | no | `ring` |
+| `ultrasound-presence` | `MIT OR Apache-2.0` | no | no |
 | `voice-input` | `MIT OR Apache-2.0` | no | no |
 | `mic-ipc` | `MIT OR Apache-2.0` | no: it starts `echo-micd` as a separate program | no |
 | `speaker-dsp`, `tools/speaker-cal` | `MIT OR Apache-2.0` | no | no |

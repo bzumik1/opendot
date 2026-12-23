@@ -506,7 +506,7 @@ The canceller itself is later work. With the reference in the same stream, WallV
 
 ### Ultrasonic presence, later and optional
 
-Passive first: the wideband tap and `micprobe`'s probes show whether anything above 20 kHz reaches the converter at all (the MEMS microphones' response there is unknown). An active detector would need a tone from the speaker; that is out of scope here, would be its own issue, and would need the playback conditions of #26 and Jakub. Its tests would be: the voice branch is bit-identical with the tap on and off; the tap shares the gate; a detector on the tap never sees audio the gate held back; CPU of the tap at 96 kHz × 3 channels.
+Passive first: the wideband tap and `micprobe`'s probes show whether anything above 20 kHz reaches the converter at all (the MEMS microphones' response there is unknown). An active detector would need a tone from the speaker; that is out of scope here, would be its own issue, and would need the playback conditions of #26 and Jakub. [ultrasound-presence.md](ultrasound-presence.md) has a feasibility study, a detector tested on synthetic sound and a bench plan; it changes nothing here. Tests of the tap would be: the voice branch is bit-identical with the tap on and off; the tap shares the gate; a detector on the tap never sees audio the gate held back; CPU of the tap at 96 kHz × 3 channels.
 
 ## Before any device step
 

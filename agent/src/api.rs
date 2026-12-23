@@ -6,6 +6,7 @@ use crate::session_time::{self, Clock};
 use crate::{
     ambient::{self, Ambient},
     noise::{NoiseKey, Session, Step},
+    presence::{self, Presence},
     proto::{Frame, MAX_PAYLOAD, Message, encode_frame, parse_frame},
     sensors::{self, Sensors},
     telemetry::{self, Telemetry},
@@ -150,6 +151,7 @@ pub struct Config {
     pub sensors: Option<Arc<Sensors>>,
     pub ambient: Option<Arc<Ambient>>,
     pub telemetry: Option<Arc<Telemetry>>,
+    pub presence: Option<Arc<Presence>>,
     #[cfg(feature = "media-output")]
     pub output: Option<Arc<Output>>,
     #[cfg(feature = "media-output")]
@@ -177,6 +179,7 @@ impl Config {
             sensors: None,
             ambient: None,
             telemetry: None,
+            presence: None,
             #[cfg(feature = "media-output")]
             output: None,
             #[cfg(feature = "media-output")]
@@ -360,6 +363,7 @@ struct Connection<'a> {
     sensors: Option<sensors::Link<'a>>,
     ambient: Option<ambient::Link<'a>>,
     telemetry: Option<telemetry::Link<'a>>,
+    presence: Option<presence::Link<'a>>,
     accepted: Instant,
     last_received: Instant,
     ping_sent: bool,
@@ -388,6 +392,7 @@ impl<'a> Connection<'a> {
             sensors: config.sensors.as_deref().map(Sensors::attach),
             ambient: None,
             telemetry: config.telemetry.as_deref().map(Telemetry::attach),
+            presence: None,
             accepted,
             last_received: accepted,
             ping_sent: false,
@@ -426,6 +431,9 @@ impl<'a> Connection<'a> {
         }
         if let Some(ambient) = self.config.ambient.as_deref() {
             self.ambient = Some(ambient.attach()?);
+        }
+        if let Some(presence) = self.config.presence.as_deref() {
+            self.presence = Some(presence.attach()?);
         }
         let mut chunk = [0u8; 1024];
         loop {
@@ -476,6 +484,9 @@ impl<'a> Connection<'a> {
                 wait = wait.min(due - now);
             }
             if let Some(due) = self.report_telemetry(now)? {
+                wait = wait.min(due - now);
+            }
+            if let Some(due) = self.report_presence(now)? {
                 wait = wait.min(due - now);
             }
             #[cfg(feature = "announce-https")]
@@ -552,6 +563,7 @@ impl<'a> Connection<'a> {
         voice
             .chain(self.diagnostics.iter().map(|link| &link.wake))
             .chain(self.ambient.iter().map(|link| &link.wake))
+            .chain(self.presence.iter().map(|link| &link.wake))
     }
 
     fn report_sensors(&mut self, now: Instant) -> io::Result<Option<Instant>> {
@@ -599,6 +611,23 @@ impl<'a> Connection<'a> {
             }
         }
         Ok(self.telemetry.as_mut().and_then(|link| link.next_look(now)))
+    }
+
+    fn report_presence(&mut self, now: Instant) -> io::Result<Option<Instant>> {
+        while let Some(pending) = self
+            .presence
+            .as_ref()
+            .and_then(|link| link.pending(now, fnv1_hash))
+        {
+            if !self.writable()? {
+                break;
+            }
+            self.send(pending.kind, &pending.payload)?;
+            if let Some(link) = &mut self.presence {
+                link.reported(&pending);
+            }
+        }
+        Ok(self.presence.as_ref().and_then(|link| link.next_look(now)))
     }
 
     #[cfg(feature = "announce-https")]
@@ -796,6 +825,11 @@ impl<'a> Connection<'a> {
                         self.send(kind, &entity)?;
                     }
                 }
+                if self.presence.is_some() {
+                    for (kind, entity) in presence::entities(fnv1_hash) {
+                        self.send(kind, &entity)?;
+                    }
+                }
                 #[cfg(feature = "media-output")]
                 if self.output.is_some() {
                     let plays = self.config.player.is_some();
@@ -841,6 +875,9 @@ impl<'a> Connection<'a> {
                     link.subscribe();
                 }
                 if let Some(link) = &mut self.telemetry {
+                    link.subscribe();
+                }
+                if let Some(link) = &mut self.presence {
                     link.subscribe();
                 }
             }

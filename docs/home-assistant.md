@@ -30,6 +30,8 @@ These are the default build's service options.
 | `--proc` | `/proc` | where the room temperature gets the uptime and the playback state from, and `--diagnostics` the memory and the Wi-Fi signal (tests); needs `--sensors` or `--diagnostics` |
 | `--diagnostics` | off | sysfs root to read six diagnostic values from, `/sys` on an Echo; reads only ([power-thermal-diagnostics.md](power-thermal-diagnostics.md#entities-in-home-assistant)) |
 | `--acoustic-report` | none | file with the noise floor of a capture, for a day after it ([power-thermal-diagnostics.md](power-thermal-diagnostics.md#noise-floor-in-home-assistant)); needs `--diagnostics` |
+| `--ultrasound-presence` | off | `hardware` adds an occupancy entity that stays unknown in this version, with the reason ([ultrasound-presence.md](ultrasound-presence.md#in-home-assistant)); needs `--sensors` |
+| `--playback-disabled` | off | no value; no announcement, answer, timer sound or ultrasound is played |
 
 The agent logs one line per connection event to stderr and runs until it is killed. `opendot-agent status` is unchanged and still opens no sockets. On the Echo, `S60opendot-agent` starts `serve` ([The service on the Echo](#the-service-on-the-echo)).
 
@@ -184,7 +186,7 @@ This shows one encrypted session from the Echo's Wi-Fi to the owner's Home Assis
 | `AuthenticationRequest` | ignored, as current ESPHome firmware does; `uses_password` is false |
 | `NoiseEncryptionSetKeyRequest` | ignored; the key comes only from the key file |
 | `DeviceInfoRequest` | name and friendly name, MAC address (upper case, `AA:BB:…`), manufacturer `OpenDot`, model `Echo Dot (5th Gen)`, project `opendot.agent` at the agent version; `esphome_version` is empty because this is not ESPHome firmware; `api_encryption_supported` false |
-| `ListEntitiesRequest` | one sensor (`--sensors` adds four sensors, three binary sensors and an event, `--diagnostics` four sensors and two binary sensors), then `ListEntitiesDoneResponse` |
+| `ListEntitiesRequest` | one sensor (`--sensors` adds four sensors, three binary sensors and an event, `--diagnostics` four sensors and two binary sensors, `--ultrasound-presence` two binary sensors and a text sensor), then `ListEntitiesDoneResponse` |
 | `SubscribeStatesRequest` | the sensor state at once, then every 60 s |
 | `PingRequest` | `PingResponse` |
 | `DisconnectRequest` | `DisconnectResponse`, then close |

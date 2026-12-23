@@ -40,6 +40,7 @@ on:
       - improv-ble/**
       - mic-ipc/**
       - datastore/**
+      - ultrasound-presence/**
       - bootctl/**
       - bootctl-ubi/src/**
       - bootctl-ubi/tests/**

@@ -1,6 +1,6 @@
 # Notices for the ARM64 agent
 
-At `00353e9a` the Cannoli image installs the agent's third-party notices under `/usr/share/licenses/opendot-agent/` in both profiles. The satellite profile (`OPENDOT_SATELLITE=1`, [satellite.md](satellite.md)) adds `satellite-crates.txt` and the wake word model notices. Its binary has the features `satellite`, `announce-https` and `speaker-output`, so it lists the 36 registry packages of the HTTPS profile and the [wake-word NOTICE](../wake-word/NOTICE). Keep this directory with the binary when copying it out of an image. For profile selection see [the HTTPS build](agent-image-https.md).
+At `00353e9a` the Cannoli image installs the agent's third-party notices under `/usr/share/licenses/opendot-agent/` in both profiles. The satellite profile (`OPENDOT_SATELLITE=1`, [satellite.md](satellite.md)) adds `satellite-crates.txt` and the wake word model notices. Its binary has the features `satellite`, `announce-https` and `speaker-output`, so it has the local package `opendot-speaker-dsp` more than the UL9 profiles and lists the 36 registry packages of the HTTPS profile and the [wake-word NOTICE](../wake-word/NOTICE). Keep this directory with the binary when copying it out of an image. For profile selection see [the HTTPS build](agent-image-https.md).
 
 | File | Contents |
 | --- | --- |
@@ -13,7 +13,7 @@ At `00353e9a` the Cannoli image installs the agent's third-party notices under `
 
 ## How the list is built
 
-The same Cargo invocation that produces the executable writes JSON diagnostics to the agent build directory. [The generator](../tools/agent-notices.py) reads compiler artifacts including cached units, checks the selected feature against the requested profile, and compares the set of registry packages with the reviewed versions. This includes build dependencies to avoid omitting a notice on account of host and target classification. The list is deliberately broader than the linked code. The default and HTTPS profiles expect only the local agent and peripherals packages.
+The same Cargo invocation that produces the executable writes JSON diagnostics to the agent build directory. [The generator](../tools/agent-notices.py) reads compiler artifacts including cached units, checks the selected feature against the requested profile, and compares the set of registry packages with the reviewed versions. This includes build dependencies to avoid omitting a notice on account of host and target classification. The list is deliberately broader than the linked code. The default and HTTPS profiles expect only the local agent, peripherals and ultrasound presence packages.
 
 The [optional boot observer](bootctl.md#optional-read-only-cannoli-observer) has a separate Cargo workspace. Its `observer` profile uses `bootctl-ubi/Cargo.lock`, the `opendot-bootctl` and `opendot-bootctl-ubi` packages in the build tree and exactly the `cannoli-read-only` feature on the binary. The generator checks 17 registry packages including build dependencies and 33 notice files. The Rust distribution and musl notices are shared with the agent. Keep the whole directory when distributing either executable. The observer log and generated text in the build directory are `observer-cargo.json` and `observer-crates.txt` respectively.
 
@@ -25,7 +25,7 @@ The Rust toolchain contributes code outside Cargo's package list. Link maps for 
 
 ## Standalone UL9 ring build
 
-The tested `ul9-ring` profile uses the workspace `Cargo.lock` and the Cargo JSON log for the standalone `opendot-agent` build. The checked log records 31 crates.io packages including build dependencies and five local packages (`opendot-agent`, `opendot-peripherals`, `voice-input`, `micprobe`, and `wake-word`). The binary targets `aarch64-unknown-linux-musl` with exactly `ul9-button`, `ul9-improv`, `ul9-input`, and `ul9-ring`.
+The tested `ul9-ring` profile uses the workspace `Cargo.lock` and the Cargo JSON log for the standalone `opendot-agent` build. The checked log records 31 crates.io packages including build dependencies and five local packages (`opendot-agent`, `opendot-peripherals`, `voice-input`, `micprobe`, and `wake-word`); since then `opendot-ultrasound-presence` has become the sixth. No image has been built with it yet. The binary targets `aarch64-unknown-linux-musl` with exactly `ul9-button`, `ul9-improv`, `ul9-input`, and `ul9-ring`.
 
 From the repository root, use the build log and its unpacked Cargo sources to generate the notice file.
 
@@ -39,7 +39,7 @@ Review the Rust toolchain notices and the runtime components separately from the
 
 ## Standalone UL9 button build
 
-The `ul9-button` profile checks the 25 crates.io packages of the default agent and the same five local packages as `ul9-ring`, and adds the same wake-word notices. The binary must list exactly `ul9-button` and `ul9-input`. The `ul9-improv` feature adds the Improv writer and with it the `ring` crate and its build dependencies, so a log that enables `ul9-improv` or `ul9-ring` or lacks either required feature is refused. The ring profile likewise refuses a button log, and either profile refuses a package set that differs from its reviewed one.
+The `ul9-button` profile checks the 25 crates.io packages of the default agent and the same local packages as `ul9-ring`, and adds the same wake-word notices. The binary must list exactly `ul9-button` and `ul9-input`. The `ul9-improv` feature adds the Improv writer and with it the `ring` crate and its build dependencies, so a log that enables `ul9-improv` or `ul9-ring` or lacks either required feature is refused. The ring profile likewise refuses a button log, and either profile refuses a package set that differs from its reviewed one.
 
 ```sh
 python3 -I -B tools/agent-notices.py ul9-button /path/to/build.json /path/to/crates.txt

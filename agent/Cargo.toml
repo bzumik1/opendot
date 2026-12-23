@@ -21,6 +21,7 @@ announce = ["media-output"]
 speaker-output = ["announce", "dep:opendot-speaker-dsp"]
 announce-https = ["announce", "dep:rustls"]
 simulated-peripherals = ["simulated-output"]
+simulated-ultrasound = []
 
 [dependencies]
 opendot-bootctl = { path = "../bootctl", optional = true }
@@ -33,6 +34,7 @@ micprobe = { path = "../tools/micprobe", optional = true }
 voice-input = { path = "../voice-input", optional = true }
 opendot-speaker-dsp = { path = "../speaker-dsp", optional = true }
 opendot-peripherals = { path = "../peripherals", features = ["improv-read"] }
+opendot-ultrasound-presence = { path = "../ultrasound-presence" }
 wake-word = { path = "../wake-word", optional = true }
 
 [lints.rust]

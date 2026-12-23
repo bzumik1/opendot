@@ -11,7 +11,11 @@ import unicodedata
 import urllib.parse
 
 CRATES_IO = "registry+https://github.com/rust-lang/crates.io-index"
-LOCAL = {"opendot-agent": "agent", "opendot-peripherals": "peripherals"}
+LOCAL = {
+    "opendot-agent": "agent",
+    "opendot-peripherals": "peripherals",
+    "opendot-ultrasound-presence": "ultrasound-presence",
+}
 OBSERVER_LOCAL = {"opendot-bootctl": "bootctl", "opendot-bootctl-ubi": "bootctl-ubi"}
 IMPROV_LOCAL = {"opendot-peripherals": "peripherals"}
 DATASTORE_LOCAL = {"opendot-datastore": "datastore"}
@@ -192,6 +196,7 @@ UL9_RING_BUILD = {
 UL9_BUTTON_BUILD = {**UL9_RING_BUILD, "features": ["ul9-button", "ul9-input"]}
 SATELLITE_BUILD = {
     **UL9_RING_BUILD,
+    "local": {**UL9_RING_BUILD["local"], "opendot-speaker-dsp": "speaker-dsp"},
     "features": ["announce", "announce-https", "media-output", "panel-ring", "satellite", "satellite-ring", "speaker-output", "ul9-button", "ul9-input"],
 }
 BUILDS = {

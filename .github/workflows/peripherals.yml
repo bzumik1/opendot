@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths: &paths
       - "peripherals/**"
+      - "ultrasound-presence/**"
       - "agent/**"
       - "voice-input/**"
       - "tools/micprobe/**"
@@ -47,6 +48,8 @@ jobs:
           cargo test --locked -p opendot-peripherals
           cargo test --locked -p opendot-agent --features simulated-output
           cargo test --locked -p opendot-agent --features simulated-peripherals
+          cargo clippy --locked --all-targets -p opendot-agent --features simulated-ultrasound -- -D warnings
+          cargo test --locked -p opendot-agent --features simulated-ultrasound presence
           cargo build --locked -p opendot-agent
           cp target/debug/opendot-agent default-agent
           cargo build --locked -p opendot-agent --all-features
