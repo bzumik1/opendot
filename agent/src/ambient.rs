@@ -2,6 +2,7 @@ use crate::{
     api::{ENTITY_CATEGORY_DIAGNOSTIC, STATE_CLASS_MEASUREMENT},
     proto::Message,
     sensors::Log,
+    telemetry::Telemetry,
     uptime_secs,
 };
 use opendot_peripherals::{
@@ -67,6 +68,7 @@ pub struct Sources {
     pub sys: PathBuf,
     pub proc: PathBuf,
     pub calibration: Option<Calibration>,
+    pub telemetry: Option<Arc<Telemetry>>,
 }
 
 pub fn calibration(path: &std::path::Path) -> Option<Calibration> {
@@ -129,11 +131,12 @@ impl Ambient {
             sys,
             proc,
             calibration,
+            telemetry,
         } = sources;
         if let Some(calibration) = calibration {
             let sys = sys.clone();
             ambient.spawn("room temperature", move |ambient| {
-                ambient.follow_room(&Tree::new(sys), &Tree::new(proc), calibration)
+                ambient.follow_room(&Tree::new(sys), &Tree::new(proc), calibration, telemetry)
             })?;
         }
         ambient.spawn("accelerometer", move |ambient| {
@@ -159,7 +162,13 @@ impl Ambient {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn follow_room(&self, sys: &Tree, proc: &Tree, calibration: Calibration) {
+    fn follow_room(
+        &self,
+        sys: &Tree,
+        proc: &Tree,
+        calibration: Calibration,
+        telemetry: Option<Arc<Telemetry>>,
+    ) {
         let sensors: Vec<_> = calibration.terms.iter().map(|t| t.sensor).collect();
         let mut estimator = Estimator::new(calibration);
         let mut history = load::History::default();
@@ -168,7 +177,12 @@ impl Ambient {
         let mut logged: Option<State> = None;
         loop {
             let now = Instant::now();
-            history.look(now, load::playback(proc), load::ring_output(sys));
+            let playing = load::playback(proc);
+            let loaded = match &telemetry {
+                Some(telemetry) => load::worse(playing, telemetry.heat(now)),
+                None => playing,
+            };
+            history.look(now, loaded, load::ring_output(sys));
             if previous.is_none_or(|at| now.saturating_duration_since(at) >= self.timing.estimate) {
                 let uptime = proc.read("uptime").ok().and_then(|t| uptime_secs(&t));
                 let estimate = estimator.update(&Input {
@@ -574,12 +588,21 @@ mod tests {
         }
 
         fn start(&self, calibration: Option<&str>) -> Arc<Ambient> {
+            self.start_with(calibration, None)
+        }
+
+        fn start_with(
+            &self,
+            calibration: Option<&str>,
+            telemetry: Option<Arc<Telemetry>>,
+        ) -> Arc<Ambient> {
             let calibration =
                 calibration.and_then(|text| super::calibration(&self.file("room.conf", text)));
             let sources = Sources {
                 sys: self.0.join("sys"),
                 proc: self.0.join("proc"),
                 calibration,
+                telemetry,
             };
             Ambient::start(sources, FAST).unwrap()
         }
@@ -693,6 +716,31 @@ mod tests {
         holds(&ambient, NOTHING);
         bench.put(PLAYBACK, "closed");
         until(&ambient, states(Some(21.5), Some(false), None));
+    }
+
+    #[test]
+    fn heat_takes_the_room_temperature_away_only_with_the_diagnostics() {
+        let bench = Bench::quiet();
+        let good = states(Some(21.5), Some(false), None);
+        let telemetry = Telemetry::simulated();
+        let ambient = bench.start_with(Some(CALIBRATION), Some(Arc::clone(&telemetry)));
+        let without = bench.start(Some(CALIBRATION));
+        until(&without, good);
+        until(&ambient, NOTHING);
+        holds(&ambient, NOTHING);
+        for hot in [
+            [Some(true), Some(false)],
+            [Some(false), Some(true)],
+            [None, Some(false)],
+            [Some(false), None],
+        ] {
+            telemetry.simulate([Some(false), Some(false)]);
+            until(&ambient, good);
+            telemetry.simulate(hot);
+            until(&ambient, NOTHING);
+            holds(&ambient, NOTHING);
+        }
+        until(&without, good);
     }
 
     #[test]

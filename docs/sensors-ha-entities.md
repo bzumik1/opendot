@@ -28,7 +28,7 @@ A state is sent after `SubscribeStatesRequest` and then when it changes. A tap g
 | `--room-temperature FILE` | none | calibration of this unit; without it the room temperature stays unknown and the thermistors are never read |
 | `--proc PROCFS` | `/proc` | where the uptime and the playback state come from (tests) |
 
-The last two need `--sensors`.
+`--room-temperature` needs `--sensors`, `--proc` needs `--sensors` or `--diagnostics`.
 
 **`--sensors` is no longer read-only.** When the agent finds the accelerometer it writes `100` to its `sampling_frequency`, unless that is already the value. The driver starts the sensor at 1 Hz, which is useless for taps. The value is lost at a reboot. Nothing else is written.
 
@@ -75,7 +75,9 @@ Load means playback or a bright ring, because both heat the Echo for a long time
 | Playback | `/proc/asound/card*/pcm*p/sub*/status` | any playback stream is `RUNNING` or `DRAINING` |
 | Ring | brightness and colours of the twelve LED modules in sysfs | at least 10 % of full white in two looks in a row |
 
-If either cannot be read, the load is unknown, and unknown counts as load. The estimate then has to wait for a full `load_settle` again. The same goes for a start of the agent, since it cannot know what happened before: **with the defaults the first value comes about 100 minutes after every start of the agent.** A short sound costs the same 100 minutes if one of the looks falls into it, and goes unseen if not.
+With `--diagnostics`, throttling and heat soak count as load too, see [the diagnostics](power-thermal-diagnostics.md#effect-on-the-room-temperature).
+
+If any of them cannot be read, the load is unknown, and unknown counts as load. The estimate then has to wait for a full `load_settle` again. The same goes for a start of the agent, since it cannot know what happened before: **with the defaults the first value comes about 100 minutes after every start of the agent.** A short sound costs the same 100 minutes if one of the looks falls into it, and goes unseen if not.
 
 Limits of this:
 

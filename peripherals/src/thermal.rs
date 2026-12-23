@@ -6,7 +6,7 @@ use std::ops::RangeInclusive;
 
 const WHAT: &str = "cpu-thermal zone";
 const KIND: &str = "cpu-thermal";
-const DRIVER_RANGE: RangeInclusive<i32> = -20_000..=150_000;
+pub(crate) const DRIVER_RANGE: RangeInclusive<i32> = -20_000..=150_000;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Temperature {
@@ -59,13 +59,18 @@ impl Reader {
     }
 }
 
-fn maximum(text: &str) -> Option<i32> {
+fn canonical(number: &str) -> bool {
+    let digits = number.strip_prefix('-').unwrap_or(number);
+    number == "0" || digits.starts_with(|c: char| matches!(c, '1'..='9'))
+}
+
+pub(crate) fn maximum(text: &str) -> Option<i32> {
     let mut fields = text.strip_suffix('\n')?.split(' ');
     let mut hottest = i32::MIN;
     for _ in 0..6 {
         let field = fields.next()?;
         let value: i32 = field.parse().ok()?;
-        if !DRIVER_RANGE.contains(&value) || field != value.to_string() {
+        if !DRIVER_RANGE.contains(&value) || !canonical(field) {
             return None;
         }
         hottest = hottest.max(value);

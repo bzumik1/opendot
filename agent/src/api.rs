@@ -8,6 +8,7 @@ use crate::{
     noise::{NoiseKey, Session, Step},
     proto::{Frame, MAX_PAYLOAD, Message, encode_frame, parse_frame},
     sensors::{self, Sensors},
+    telemetry::{self, Telemetry},
     voice::{self, Outlet, Voice, Wait},
 };
 use std::{
@@ -148,6 +149,7 @@ pub struct Config {
     pub voice: Option<Arc<Voice>>,
     pub sensors: Option<Arc<Sensors>>,
     pub ambient: Option<Arc<Ambient>>,
+    pub telemetry: Option<Arc<Telemetry>>,
     #[cfg(feature = "media-output")]
     pub output: Option<Arc<Output>>,
     #[cfg(feature = "media-output")]
@@ -174,6 +176,7 @@ impl Config {
             voice: None,
             sensors: None,
             ambient: None,
+            telemetry: None,
             #[cfg(feature = "media-output")]
             output: None,
             #[cfg(feature = "media-output")]
@@ -356,6 +359,7 @@ struct Connection<'a> {
     next_state: Option<Instant>,
     sensors: Option<sensors::Link<'a>>,
     ambient: Option<ambient::Link<'a>>,
+    telemetry: Option<telemetry::Link<'a>>,
     accepted: Instant,
     last_received: Instant,
     ping_sent: bool,
@@ -383,6 +387,7 @@ impl<'a> Connection<'a> {
             next_state: None,
             sensors: config.sensors.as_deref().map(Sensors::attach),
             ambient: None,
+            telemetry: config.telemetry.as_deref().map(Telemetry::attach),
             accepted,
             last_received: accepted,
             ping_sent: false,
@@ -468,6 +473,9 @@ impl<'a> Connection<'a> {
                 wait = wait.min(due - now);
             }
             if let Some(due) = self.report_ambient(now)? {
+                wait = wait.min(due - now);
+            }
+            if let Some(due) = self.report_telemetry(now)? {
                 wait = wait.min(due - now);
             }
             #[cfg(feature = "announce-https")]
@@ -574,6 +582,23 @@ impl<'a> Connection<'a> {
             }
         }
         Ok(self.ambient.as_ref().and_then(|link| link.next_look(now)))
+    }
+
+    fn report_telemetry(&mut self, now: Instant) -> io::Result<Option<Instant>> {
+        while let Some(pending) = self
+            .telemetry
+            .as_ref()
+            .and_then(|link| link.pending(now, fnv1_hash))
+        {
+            if !self.writable()? {
+                break;
+            }
+            self.send(pending.kind, &pending.payload)?;
+            if let Some(link) = &mut self.telemetry {
+                link.reported(now, &pending);
+            }
+        }
+        Ok(self.telemetry.as_mut().and_then(|link| link.next_look(now)))
     }
 
     #[cfg(feature = "announce-https")]
@@ -766,6 +791,11 @@ impl<'a> Connection<'a> {
                         self.send(kind, &entity)?;
                     }
                 }
+                if self.telemetry.is_some() {
+                    for (kind, entity) in telemetry::entities(fnv1_hash) {
+                        self.send(kind, &entity)?;
+                    }
+                }
                 #[cfg(feature = "media-output")]
                 if self.output.is_some() {
                     let plays = self.config.player.is_some();
@@ -808,6 +838,9 @@ impl<'a> Connection<'a> {
                     link.subscribe();
                 }
                 if let Some(link) = &mut self.ambient {
+                    link.subscribe();
+                }
+                if let Some(link) = &mut self.telemetry {
                     link.subscribe();
                 }
             }

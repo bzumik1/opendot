@@ -119,6 +119,7 @@ mod stop;
     all(feature = "ul9-input", opendot_ul9)
 ))]
 mod tap_voice;
+mod telemetry;
 mod voice;
 #[cfg(feature = "simulated-voice-input")]
 mod voice_input;
@@ -134,6 +135,7 @@ mod weekly;
 
 #[cfg(feature = "simulated-peripherals")]
 use opendot_peripherals::health::Health;
+use opendot_peripherals::telemetry::Interface;
 #[cfg(feature = "simulated-peripherals")]
 use std::time::Instant;
 use std::{
@@ -231,7 +233,15 @@ const OPTIONS: &[(&str, &str)] = &[
     ),
     (
         "--proc PROCFS",
-        "Where to read the uptime and the sound playback for the room temperature, default /proc. Needs --sensors.",
+        "Where to read the uptime, the sound playback, the memory and the Wi-Fi signal, default /proc. Needs --sensors or --diagnostics.",
+    ),
+    (
+        "--diagnostics SYSFS",
+        "Report the SoC temperature, thermal throttling, heat soak, Wi-Fi signal and available memory found under this sysfs root, such as /sys. Reads only. Heat then also takes the room temperature away.",
+    ),
+    (
+        "--acoustic-report FILE",
+        "Report the noise floor from this file of the offline acoustic check for a day after the capture. Needs --diagnostics.",
     ),
     #[cfg(not(any(
         feature = "simulated-voice-input",
@@ -771,6 +781,8 @@ fn serve(args: &[OsString]) -> Result<(), String> {
     let mut sensors = None;
     let mut room_temperature = None;
     let mut proc = None;
+    let mut diagnostics = None;
+    let mut acoustic_report = None;
     let mut options = Options::default();
     #[cfg(any(
         feature = "simulated-voice-input",
@@ -835,6 +847,8 @@ fn serve(args: &[OsString]) -> Result<(), String> {
             "--sensors" => sensors = Some(PathBuf::from(value)),
             "--room-temperature" => room_temperature = Some(PathBuf::from(value)),
             "--proc" => proc = Some(PathBuf::from(value)),
+            "--diagnostics" => diagnostics = Some(PathBuf::from(value)),
+            "--acoustic-report" => acoustic_report = Some(PathBuf::from(value)),
             "--wake-word" => options.wake_word = Some(PathBuf::from(value)),
             "--simulated-speech" => options.speech.push(PathBuf::from(value)),
             #[cfg(feature = "simulated-peripherals")]
@@ -885,9 +899,17 @@ fn serve(args: &[OsString]) -> Result<(), String> {
             _ => return Err(format!("unknown option {flag}")),
         }
     }
-    if sensors.is_none() && (room_temperature.is_some() || proc.is_some()) {
-        return Err("--room-temperature and --proc need --sensors".into());
+    if sensors.is_none() && room_temperature.is_some() {
+        return Err("--room-temperature needs --sensors".into());
     }
+    if sensors.is_none() && diagnostics.is_none() && proc.is_some() {
+        return Err("--proc needs --sensors or --diagnostics".into());
+    }
+    if diagnostics.is_none() && acoustic_report.is_some() {
+        return Err("--acoustic-report needs --diagnostics".into());
+    }
+    let watched = interface.as_deref().unwrap_or(api::DEFAULT_INTERFACE);
+    let watched = Interface::new(watched);
     #[cfg(feature = "announce-https")]
     announce_sources.extend(secure.sources()?);
     let voice = match voice.as_deref() {
@@ -1020,11 +1042,23 @@ fn serve(args: &[OsString]) -> Result<(), String> {
         announcing = Some(Arc::clone(&player));
         config.player = Some(player);
     }
+    let proc = proc.unwrap_or_else(|| "/proc".into());
+    if let Some(root) = diagnostics {
+        let sources = telemetry::Sources {
+            sys: root,
+            proc: proc.clone(),
+            interface: watched.ok_or("--diagnostics needs a valid interface name")?,
+            acoustic_report,
+        };
+        let timing = telemetry::Timing::default();
+        config.telemetry = Some(telemetry::Telemetry::start(sources, timing)?);
+    }
     if let Some(root) = sensors {
         let sources = ambient::Sources {
             sys: root.clone(),
-            proc: proc.unwrap_or_else(|| "/proc".into()),
+            proc,
             calibration: room_temperature.as_deref().and_then(ambient::calibration),
+            telemetry: config.telemetry.clone(),
         };
         config.sensors = Some(sensors::Sensors::start(root, sensors::TIMING)?);
         config.ambient = Some(ambient::Ambient::start(sources, ambient::TIMING)?);
@@ -1278,12 +1312,27 @@ mod tests {
     }
 
     #[test]
-    fn the_room_temperature_options_need_the_sensors() {
-        for option in ["--room-temperature", "--proc"] {
-            assert_eq!(
-                refusal(&[option, "/nonexistent"]),
-                "--room-temperature and --proc need --sensors"
-            );
+    fn the_sensor_options_need_their_sensors() {
+        for (args, reason) in [
+            (
+                &["--room-temperature", "x"][..],
+                "--room-temperature needs --sensors",
+            ),
+            (
+                &["--room-temperature", "x", "--diagnostics", "x"],
+                "--room-temperature needs --sensors",
+            ),
+            (&["--proc", "x"], "--proc needs --sensors or --diagnostics"),
+            (
+                &["--acoustic-report", "x"],
+                "--acoustic-report needs --diagnostics",
+            ),
+            (
+                &["--acoustic-report", "x", "--sensors", "x"],
+                "--acoustic-report needs --diagnostics",
+            ),
+        ] {
+            assert_eq!(refusal(args), reason);
         }
     }
 
@@ -1323,6 +1372,8 @@ mod tests {
             ("--sensors", true),
             ("--room-temperature", true),
             ("--proc", true),
+            ("--diagnostics", true),
+            ("--acoustic-report", true),
             ("--voice", true),
             ("--wake-word", wake),
             ("--simulated-speech", voice_input),
@@ -1450,7 +1501,8 @@ mod tests {
             ("--peripherals", "needs --voice and --ring-history"),
             ("--ring-history", "needs --peripherals"),
             ("--room-temperature", "needs --sensors"),
-            ("--proc", "needs --sensors"),
+            ("--proc", "needs --sensors or --diagnostics"),
+            ("--acoustic-report", "needs --diagnostics"),
         ] {
             if let Some((_, text)) = meaning(flag) {
                 assert!(

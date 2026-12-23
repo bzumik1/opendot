@@ -1,4 +1,5 @@
 mod mute_ring;
+mod telemetry_json;
 
 use opendot_peripherals::{
     Error, Result,
@@ -9,7 +10,7 @@ use opendot_peripherals::{
     light, ring,
     scene::{Capture, Mute, Order, State, Voice, Volume},
     simulate::SimulatedLeds,
-    thermal,
+    telemetry, thermal,
 };
 use std::{
     env,
@@ -22,12 +23,15 @@ use std::{
 };
 
 const USAGE: &str = "Usage: opendot-peripherals inventory [--sysfs DIR]
+       opendot-peripherals telemetry [--sysfs DIR] [--proc DIR] [--interface NAME]
        opendot-peripherals mute-ring
        opendot-peripherals inputs [--seconds N]
        opendot-peripherals simulate --ceiling 1-255 [--mute on|off|unknown] [--voice PHASE] [--volume 0-100] [--sysfs DIR]";
 
 struct Options {
     sysfs: String,
+    proc: String,
+    interface: telemetry::Interface,
     seconds: u64,
     ceiling: Option<NonZeroU8>,
     state: State,
@@ -36,6 +40,8 @@ struct Options {
 fn options(command: &str, args: &[String]) -> Option<Options> {
     let mut options = Options {
         sysfs: "/sys".into(),
+        proc: "/proc".into(),
+        interface: telemetry::Interface::new("wlan0")?,
         seconds: 60,
         ceiling: None,
         state: State::default(),
@@ -45,7 +51,11 @@ fn options(command: &str, args: &[String]) -> Option<Options> {
             return None;
         };
         match (command, flag.as_str()) {
-            ("inventory" | "simulate", "--sysfs") => options.sysfs = value.clone(),
+            ("inventory" | "simulate" | "telemetry", "--sysfs") => options.sysfs = value.clone(),
+            ("telemetry", "--proc") => options.proc = value.clone(),
+            ("telemetry", "--interface") => {
+                options.interface = telemetry::Interface::new(value)?;
+            }
             ("inputs", "--seconds") => {
                 options.seconds = value.parse().ok().filter(|s| *s <= 3600)?;
             }
@@ -175,6 +185,17 @@ fn inventory(sysfs: &str) -> Result<ExitCode> {
     })
 }
 
+fn telemetry(options: &Options) -> Result<ExitCode> {
+    let mut reader = telemetry::Reader::new(Path::new(&options.sysfs), Path::new(&options.proc));
+    let (text, complete) = telemetry_json::render(&reader.snapshot(&options.interface));
+    say(&text)?;
+    Ok(if complete {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    })
+}
+
 fn open_inputs() -> Result<(String, input::Inputs<Evdev>)> {
     let info = input::discover(&Tree::new("/sys"))?;
     let path = format!("/dev/input/{}", info.event);
@@ -237,6 +258,7 @@ fn main() -> ExitCode {
     let parsed = options(command, args.get(1..).unwrap_or_default());
     let done = match (command, parsed) {
         ("inventory", Some(o)) => inventory(&o.sysfs),
+        ("telemetry", Some(o)) => telemetry(&o),
         ("mute-ring", Some(_)) => mute_ring::run().map(|()| ExitCode::SUCCESS),
         ("inputs", Some(o)) => inputs(o.seconds).map(|()| ExitCode::SUCCESS),
         (

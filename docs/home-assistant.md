@@ -27,7 +27,9 @@ These are the default build's service options.
 | `--voice` | off | `synthetic` turns on the voice satellite with generated test audio; needs `--encryption-key-file` ([voice-satellite.md](voice-satellite.md)) |
 | `--sensors` | off | sysfs root to read the CPU temperature, the light channels, the thermistors and the accelerometer from, `/sys` on an Echo ([Sensors](#sensors)); sets the accelerometer to 100 Hz |
 | `--room-temperature` | none | calibration of the room temperature for this unit ([sensors-ha-entities.md](sensors-ha-entities.md#options)); needs `--sensors` |
-| `--proc` | `/proc` | where the room temperature gets the uptime and the playback state from (tests); needs `--sensors` |
+| `--proc` | `/proc` | where the room temperature gets the uptime and the playback state from, and `--diagnostics` the memory and the Wi-Fi signal (tests); needs `--sensors` or `--diagnostics` |
+| `--diagnostics` | off | sysfs root to read six diagnostic values from, `/sys` on an Echo; reads only ([power-thermal-diagnostics.md](power-thermal-diagnostics.md#entities-in-home-assistant)) |
+| `--acoustic-report` | none | file with the noise floor of a capture, for a day after it ([power-thermal-diagnostics.md](power-thermal-diagnostics.md#noise-floor-in-home-assistant)); needs `--diagnostics` |
 
 The agent logs one line per connection event to stderr and runs until it is killed. `opendot-agent status` is unchanged and still opens no sockets. On the Echo, `S60opendot-agent` starts `serve` ([The service on the Echo](#the-service-on-the-echo)).
 
@@ -182,7 +184,7 @@ This shows one encrypted session from the Echo's Wi-Fi to the owner's Home Assis
 | `AuthenticationRequest` | ignored, as current ESPHome firmware does; `uses_password` is false |
 | `NoiseEncryptionSetKeyRequest` | ignored; the key comes only from the key file |
 | `DeviceInfoRequest` | name and friendly name, MAC address (upper case, `AA:BB:…`), manufacturer `OpenDot`, model `Echo Dot (5th Gen)`, project `opendot.agent` at the agent version; `esphome_version` is empty because this is not ESPHome firmware; `api_encryption_supported` false |
-| `ListEntitiesRequest` | one sensor (with `--sensors` five sensors, three binary sensors and an event), then `ListEntitiesDoneResponse` |
+| `ListEntitiesRequest` | one sensor (`--sensors` adds four sensors, three binary sensors and an event, `--diagnostics` four sensors and two binary sensors), then `ListEntitiesDoneResponse` |
 | `SubscribeStatesRequest` | the sensor state at once, then every 60 s |
 | `PingRequest` | `PingResponse` |
 | `DisconnectRequest` | `DisconnectResponse`, then close |
