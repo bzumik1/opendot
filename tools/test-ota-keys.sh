@@ -76,9 +76,10 @@ printf 'e75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a\n' > "$
 check 'refused bundle "$WORK/rfc" "$WORK/ap/approver.pub" "$WORK/en" "$WORK/rfc.tar" && grep -q "does not belong" "$WORK/err" && [ ! -e "$WORK/rfc.tar" ]' "a device.pub that does not belong to the seed is refused"
 
 check 'keys bundle "$WORK/dev" "$WORK/ap/approver.pub" "$WORK/en" "$WORK/ota.tar"' "bundle makes a tar"
-check 'tar -tvf "$WORK/ota.tar" > "$WORK/list" && [ "$(wc -l < "$WORK/list")" = 6 ]' "the tar has the directory and five files"
-check 'grep -q "^drwx------ 0/0 .* opendot/ota/$" "$WORK/list" && [ "$(grep -c "^-rw------- 0/0 " "$WORK/list")" = 5 ]' "directory 0700, files 0600, owner root"
-check '! grep -q " opendot/$" "$WORK/list" && ! grep -q "[^a]/\.\./\|^/" "$WORK/list"' "no entry for opendot itself and no unsafe path"
+check 'tar -tvf "$WORK/ota.tar" > "$WORK/list" && [ "$(wc -l < "$WORK/list")" = 7 ]' "the tar has two directories and five files"
+check '(umask 022 && mkdir "$WORK/unpacked" && tar -xf "$WORK/ota.tar" -C "$WORK/unpacked") && [ "$(stat -c %a "$WORK/unpacked/opendot")" = 700 ] && [ "$(stat -c %a "$WORK/unpacked/opendot/ota")" = 700 ]' "both directories are private after unpacking"
+check 'grep -q "^drwx------ 0/0 .* opendot/$" "$WORK/list" && grep -q "^drwx------ 0/0 .* opendot/ota/$" "$WORK/list" && [ "$(grep -c "^-rw------- 0/0 " "$WORK/list")" = 5 ]' "directories 0700, files 0600, owner root"
+check '! grep -q "[^a]/\.\./\|^/" "$WORK/list"' "no unsafe path"
 check '[ "$(tar -xOf "$WORK/ota.tar" opendot/ota/device.seed | cmp - "$WORK/dev/device.seed"; echo $?)" = 0 ] && [ "$(tar -xOf "$WORK/ota.tar" opendot/ota/approver.pub)" = "$(cat "$WORK/ap/approver.pub")" ] && [ "$(tar -xOf "$WORK/ota.tar" opendot/ota/controller.pub)" = "$HEX" ]' "the contents are the inputs"
 check 'keys bundle "$WORK/dev" "$WORK/ap/approver.pub" "$WORK/en" "$WORK/ota2.tar" && cmp "$WORK/ota.tar" "$WORK/ota2.tar"' "the tar is deterministic"
 check '! grep -q "$(od -An -v -tx1 "$WORK/dev/device.seed" | tr -d " \n")" "$WORK/out"' "bundle prints no seed"

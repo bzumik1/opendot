@@ -27,7 +27,7 @@ Use a private directory outside every repository. Placeholders are in capitals.
 3. Read the Echo's SSH host key (public part) and save it as `HOSTKEY_FILE`.
 4. `mkdir -m 700 STATE_DIR OUT_DIR`, then `opendot-ota-controller init STATE_DIR`. It makes the controller key, once for all units, and prints its public half. Neither `init` nor `enrol` creates a directory.
 5. `opendot-ota-controller enrol STATE_DIR ID IPV4 PORT HOSTKEY_FILE DEVICE_PUB_HEX OUT_DIR` creates the keys of this unit in `STATE_DIR` and writes `install.pub`, `control.pub` and `controller.pub` to `OUT_DIR`. It prints a `device` line. Complete it and add it to `STATE_DIR/registry` ([registry format](ota-controller-placement.md)).
-6. `tools/ota-keys.sh bundle DEVICE_DIR APPROVER_PUB OUT_DIR OUT_TAR` checks everything and writes a deterministic tar with `opendot/ota/` and the five files.
+6. `tools/ota-keys.sh bundle DEVICE_DIR APPROVER_PUB OUT_DIR OUT_TAR` checks everything and writes a deterministic tar with `opendot/`, `opendot/ota/` (both 0700, root) and the five files.
 7. Unpack the tar into the userdata volume (see below) and reboot the Echo.
 8. Approve packages with `tools/approve-package.sh` and the approver key.
 
@@ -38,7 +38,7 @@ Never paste a seed or a private key into a chat, an issue or a log. The scripts 
 The kernel guard of a default image refuses writes to `userdata`. There the tar can be written only under TECHO5 or at the USB flash. An image built with [`OPENDOT_WRITABLE_DATA=1`](writable-userdata.md) can write it itself:
 
 1. Check that `/run/opendot/data-state` says `persistent`. In any other state `/data` is not the volume, and what is written there is lost at the next restart.
-2. Over SSH, unpack the tar to `/data/opendot/ota/` (root, folder 0700, files 0600) and run `sync`.
+2. Over SSH, unpack the tar in `/data`, which makes `/data/opendot/ota/` (root, folder 0700, files 0600), and run `sync`. The tar also sets `/data/opendot` to root and 0700: [`opendot-data-save --prepare`](writable-userdata.md) keeps `/data` read-only when that folder has another owner or mode.
 3. Check the listing and restart the Echo. `S45opendot-ota` reads the keys from the mounted `/data`.
 
 This is also the way to enrol a unit again after its `userdata` was wiped. It has been tested on no Echo.

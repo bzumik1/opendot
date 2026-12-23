@@ -7,7 +7,7 @@ usage() {
 	echo "       $0 bundle DEVICE_DIR APPROVER_PUB ENROL_DIR OUT_TAR" >&2
 	echo "approver writes approver.pem (mode 0600, for tools/approve-package.sh) and approver.pub in DIR." >&2
 	echo "device writes device.seed (mode 0600) and device.pub in DIR." >&2
-	echo "bundle writes a tar of opendot/ota/ for the userdata volume; ENROL_DIR holds controller.pub, install.pub and control.pub." >&2
+	echo "bundle writes a tar of opendot/ (0700) and opendot/ota/ for the userdata volume; ENROL_DIR holds controller.pub, install.pub and control.pub." >&2
 	echo "DIR and OUT_TAR must lie outside any git work tree; nothing is overwritten." >&2
 	exit 2
 }
@@ -140,13 +140,13 @@ bundle() {
 	cp "$enrol/controller.pub" "$stage/opendot/ota/controller.pub"
 	cp "$enrol/install.pub" "$stage/opendot/ota/install.pub"
 	cp "$enrol/control.pub" "$stage/opendot/ota/control.pub"
-	chmod 0700 "$stage/opendot/ota"
+	chmod 0700 "$stage/opendot" "$stage/opendot/ota"
 	chmod 0600 "$stage/opendot/ota"/*
 	tar --format=ustar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner --no-recursion \
-		-cf "$work/ota.tar" -C "$stage" opendot/ota \
+		-cf "$work/ota.tar" -C "$stage" opendot opendot/ota \
 		opendot/ota/approver.pub opendot/ota/control.pub opendot/ota/controller.pub \
 		opendot/ota/device.seed opendot/ota/install.pub
-	[ "$(tar -tf "$work/ota.tar" | wc -l)" = 6 ] || fail "the tar has the wrong number of entries"
+	[ "$(tar -tf "$work/ota.tar" | wc -l)" = 7 ] || fail "the tar has the wrong number of entries"
 	mv -n "$work/ota.tar" "$out"
 	[ ! -e "$work/ota.tar" ] || fail "$out appeared meanwhile, not overwriting"
 	echo "$out"
