@@ -8,7 +8,8 @@
   "integration_type": "hub",
   "iot_class": "local_polling",
   "issue_tracker": "https://github.com/bzumik1/opendot/issues",
+  "loggers": ["custom_components.opendot_ota"],
   "requirements": [],
   "single_config_entry": true,
-  "version": "0.2.0"
+  "version": "0.3.0"
 }

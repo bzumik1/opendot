@@ -1,5 +1,6 @@
 import asyncio
 from typing import Any, override
+from uuid import uuid4
 
 from homeassistant.components.homeassistant.exposed_entities import async_should_expose
 from homeassistant.components.update import (
@@ -7,19 +8,29 @@ from homeassistant.components.update import (
     UpdateEntity,
     UpdateEntityFeature,
 )
-from homeassistant.core import HomeAssistant
+from homeassistant.const import EVENT_HOMEASSISTANT_STOP
+from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from . import reports
-from .client import OutcomeUnknown, Refused, Unavailable
+from .client import (
+    DeviceStatus,
+    Last,
+    NotAsked,
+    OutcomeUnknown,
+    Refused,
+    UbootStatus,
+    Unavailable,
+)
 from .const import DOMAIN, JOB_LIMIT, UBOOT_JOB_LIMIT
 from .coordinator import OtaConfigEntry, OtaCoordinator, device_info, uboot_unique_id
 from .services import is_direct_operator
 
 PARALLEL_UPDATES = 0
 SUMMARY_LIMIT = 255
+OPERATIONS = ("install", "rollback")
 
 ASSISTANTS = ("conversation", "cloud.alexa", "cloud.google_assistant")
 REFUSALS = {
@@ -67,7 +78,7 @@ async def async_setup_entry(
         lambda devices: async_add_entities(
             UbootUpdateEntity(coordinator, device) for device in devices
         ),
-        lambda device: device.get("uboot") is not None,
+        lambda device: device["uboot"] is not None,
     )
 
 
@@ -96,6 +107,10 @@ class ControllerUpdateEntity(CoordinatorEntity[OtaCoordinator], UpdateEntity):
         self._attr_device_info = device_info(device)
 
     @property
+    def _status(self) -> DeviceStatus | UbootStatus:
+        raise NotImplementedError
+
+    @property
     @override
     def available(self) -> bool:
         return super().available and self._device in self.coordinator.data
@@ -114,42 +129,64 @@ class ControllerUpdateEntity(CoordinatorEntity[OtaCoordinator], UpdateEntity):
     def in_progress(self) -> bool:
         return self.available and self._status["job"] is not None
 
+    def _message(self, key: str, **placeholders: str) -> str:
+        return self.coordinator.messages.get(key, key).format(**placeholders)
+
     def _require_operator(self) -> None:
         if not is_direct_operator(self._context):
-            raise ServiceValidationError(
-                translation_domain=DOMAIN, translation_key="operator_only"
-            )
+            raise ServiceValidationError(translation_domain=DOMAIN, translation_key="operator_only")
         if any(async_should_expose(self.hass, name, self.entity_id) for name in ASSISTANTS):
             raise ServiceValidationError(
                 translation_domain=DOMAIN, translation_key="exposed_to_assistant"
             )
 
     async def _request(self, operation: str, *fields: str, version: str) -> str:
+        request = uuid4().hex
+        if self.hass.is_stopping:
+            raise self._not_sent(operation, version, request)
+
+        @callback
+        def unanswered(_: Event) -> None:
+            self._unknown(operation, version, request)
+
+        earlier = reports.async_not_sent(self.hass, self._device)
+        forget = self.hass.bus.async_listen(EVENT_HOMEASSISTANT_STOP, unanswered)
         try:
-            request = await self.coordinator.client.send(operation, self._device, *fields)
+            await self.coordinator.client.send(operation, self._device, *fields, request=request)
+        except asyncio.CancelledError:
+            self._unknown(operation, version, request)
+            raise
+        except NotAsked as err:
+            raise ServiceValidationError(
+                translation_domain=DOMAIN, translation_key="malformed"
+            ) from err
         except Refused as err:
-            reports.async_answered(self.hass, self._device)
+            reports.async_answered(self.hass, self._device, request, earlier)
             code = err.code
             if operation == "rollback" and code == "malformed":
                 code = "rollback_guard_unsupported"
             raise _failure(code, version) from err
         except OutcomeUnknown as err:
-            raise self._unknown(operation, version, err.request) from err
+            raise self._unknown(operation, version, request) from err
         except Unavailable as err:
-            reports.async_report_not_sent(
-                self.hass,
-                self.coordinator.config_entry.entry_id,
-                self._device,
-                operation,
-                version,
-            )
-            raise HomeAssistantError(
-                translation_domain=DOMAIN, translation_key=reports.NOT_SENT
-            ) from err
+            raise self._not_sent(operation, version, request) from err
+        else:
+            reports.async_answered(self.hass, self._device, request, earlier)
         finally:
+            forget()
             await self.coordinator.async_refresh()
-        reports.async_answered(self.hass, self._device)
         return request
+
+    def _not_sent(self, operation: str, version: str, request: str) -> HomeAssistantError:
+        reports.async_report_not_sent(
+            self.hass,
+            self.coordinator.config_entry.entry_id,
+            self._device,
+            operation,
+            version,
+            request,
+        )
+        return HomeAssistantError(translation_domain=DOMAIN, translation_key=reports.NOT_SENT)
 
     def _unknown(self, operation: str, version: str, request: str) -> HomeAssistantError:
         reports.async_report_unknown(
@@ -193,7 +230,8 @@ class OtaUpdateEntity(ControllerUpdateEntity):
         self._attr_title = "OpenDot"
 
     @property
-    def _status(self) -> dict[str, Any]:
+    @override
+    def _status(self) -> DeviceStatus:
         return self.coordinator.data[self._device]
 
     @property
@@ -209,19 +247,30 @@ class OtaUpdateEntity(ControllerUpdateEntity):
         if running is None or not self._status["reachable"]:
             return None
         return not running["committed"] and running["reason"] in {
-            "fallback", "both-failing", "no-record"
+            "fallback",
+            "both-failing",
+            "no-record",
         }
 
-    def _abandoned_summary(self, last: dict[str, Any]) -> str:
+    def _outcome(self, outcome: str, last: Last, **placeholders: str) -> str:
+        operation = last["op"] if last["op"] in OPERATIONS else "request"
+        return self._message(
+            f"{operation}_{outcome}",
+            operation=last["op"],
+            version=last["version"],
+            **placeholders,
+        )
+
+    def _abandoned_summary(self, last: Last) -> str:
         status = self._status
         running = status["running"]
-        outcome = f"Last {last['op']} of {last['version']} was abandoned."
+        outcome = self._outcome("abandoned", last)
         if status["job"] or running is None or not status["reachable"]:
             return outcome
         if not running["committed"]:
-            return f"{outcome} The last verified report did not confirm a committed build."
+            return f"{outcome} {self._message('report_not_committed')}"
         if running["version"] == last["version"]:
-            return f"{outcome} The last verified report showed this version committed."
+            return f"{outcome} {self._message('report_committed')}"
         return outcome
 
     @property
@@ -232,39 +281,30 @@ class OtaUpdateEntity(ControllerUpdateEntity):
         status = self._status
         parts = []
         if status["evidence"] == "simulated":
-            parts.append("Simulated device.")
+            parts.append(self._message("simulated_device"))
         if self._recovery_required:
-            parts.append("This device needs manual recovery before another update.")
+            parts.append(self._message("recovery_required"))
         if status["job"] and status["note"] == "approval_not_available":
-            parts.append(
-                "Trial approval is unavailable. The controller is withholding confirmation. "
-                "Check the signed build list before the trial expires."
-            )
+            parts.append(self._message("trial_approval_unavailable"))
         elif status["job"] and status["job"]["trial"] and status["note"] == "commit_unreachable":
-            parts.append(
-                "The controller could not verify reachability for this trial boot. "
-                "It is withholding confirmation. Check the device connection before the trial expires."
-            )
+            parts.append(self._message("trial_unreachable"))
         elif status["reverted"]:
-            parts.append("The last installed build fell back after its commit.")
+            parts.append(self._message("reverted"))
         elif (last := status["last"]) and last["error"]:
             if last["error"] == "approval_not_available":
-                parts.append(
-                    f"The controller could not verify approval for {last['version']}. "
-                    "Check the signed build list before retrying."
-                )
+                parts.append(self._message("approval_unverified", version=last["version"]))
             elif last["error"] == "abandoned":
                 parts.append(self._abandoned_summary(last))
             elif last["op"] == "install" and last["error"] == "transfer_unknown":
-                parts.append(
-                    f"The controller could not confirm the transfer of {last['version']}. "
-                    "It did not request a trial boot or retry the transfer."
-                )
+                parts.append(self._message("transfer_unknown", version=last["version"]))
             else:
-                parts.append(f"Last {last['op']} of {last['version']} failed: {last['error']}.")
-        offline = [] if status["reachable"] else ["The device does not answer."]
+                parts.append(self._outcome("failed", last, code=last["error"]))
+        offline = [] if status["reachable"] else [self._message("device_silent")]
         if status["offer"] in status["blocked"]:
-            for blocked in (f"{status['offer']} is blocked on all devices.", "Offer blocked."):
+            for blocked in (
+                self._message("offer_blocked", version=status["offer"]),
+                self._message("offer_blocked_short"),
+            ):
                 if len(" ".join([*parts, blocked, *offline])) <= SUMMARY_LIMIT:
                     parts.append(blocked)
                     break
@@ -276,26 +316,26 @@ class OtaUpdateEntity(ControllerUpdateEntity):
         if not self.available:
             return None
         status = self._status
-        running = status["running"] or {}
+        running = status["running"]
         job = status["job"]
-        last = status["last"] or {}
+        last = status["last"]
         return {
             "evidence": status["evidence"],
             "reachable": status["reachable"],
-            "slot": running.get("slot"),
-            "boot_reason": running.get("reason"),
-            "committed": running.get("committed"),
-            "record_undecided": running.get("undecided"),
+            "slot": running and running["slot"],
+            "boot_reason": running and running["reason"],
+            "committed": running and running["committed"],
+            "record_undecided": running and running["undecided"],
             "job": job and job["op"],
             "job_version": job and job["version"],
             "job_phase": job and ("trial" if job["trial"] else "preparing"),
             "rollback_version": status["previous"],
             "versions": status["versions"],
             "blocked_versions": status["blocked"],
-            "last_operation": last.get("op"),
-            "last_version": last.get("version"),
-            "last_error": last.get("error"),
-            "last_trial_refusal": status.get("last_trial_refusal"),
+            "last_operation": last and last["op"],
+            "last_version": last and last["version"],
+            "last_error": last and last["error"],
+            "last_trial_refusal": status["last_trial_refusal"],
             "reverted": status["reverted"],
             "recovery_required": self._recovery_required,
             "note": status["note"],
@@ -333,13 +373,16 @@ class UbootUpdateEntity(ControllerUpdateEntity):
         self._attr_title = "OpenDot U-Boot"
 
     @property
-    def _status(self) -> dict[str, Any]:
-        return self.coordinator.data[self._device]["uboot"]
+    @override
+    def _status(self) -> UbootStatus:
+        if (status := self.coordinator.data[self._device]["uboot"]) is None:
+            raise _failure("unknown_device", "-")
+        return status
 
     @property
     @override
     def available(self) -> bool:
-        return super().available and self.coordinator.data[self._device].get("uboot") is not None
+        return super().available and self.coordinator.data[self._device]["uboot"] is not None
 
     @property
     @override
@@ -354,19 +397,13 @@ class UbootUpdateEntity(ControllerUpdateEntity):
         status = self._status
         parts = []
         if (job := status["job"]) and job["trial"] and status["note"] == "commit_unreachable":
-            parts.append(
-                "The controller could not verify reachability for this trial. "
-                "It is withholding confirmation, so the device returns to its proven U-Boot by itself."
-            )
+            parts.append(self._message("uboot_trial_unreachable"))
         elif not job and (last := status["last"]) and last["error"]:
-            parts.append(f"Last U-Boot update to {last['version']} failed: {last['error']}.")
+            parts.append(self._message("uboot_failed", version=last["version"], code=last["error"]))
         if status["note"] == "running_loader_unknown":
-            parts.append(
-                "The controller has no bundle of the U-Boot that runs, so it cannot update it. "
-                "Add a signed bundle of that build."
-            )
-        if status["offer"] in status["blocked"]:
-            parts.append(f"{status['offer']} is blocked on all devices.")
+            parts.append(self._message("uboot_bundle_missing"))
+        if (offer := status["offer"]) and offer in status["blocked"]:
+            parts.append(self._message("offer_blocked", version=offer))
         return " ".join(parts)[:SUMMARY_LIMIT] or None
 
     @property
@@ -376,7 +413,7 @@ class UbootUpdateEntity(ControllerUpdateEntity):
             return None
         status = self._status
         job = status["job"]
-        last = status["last"] or {}
+        last = status["last"]
         return {
             "slot": status["slot"],
             "loader_state": status["state"],
@@ -384,14 +421,15 @@ class UbootUpdateEntity(ControllerUpdateEntity):
             "job_phase": job and ("trial" if job["trial"] else "preparing"),
             "versions": status["versions"],
             "blocked_versions": status["blocked"],
-            "last_version": last.get("version"),
-            "last_error": last.get("error"),
+            "last_version": last and last["version"],
+            "last_error": last and last["error"],
             "note": status["note"],
         }
 
     @override
     async def async_install(self, version: str | None, backup: bool, **kwargs: Any) -> None:
-        version = version or self._status["offer"]
+        if (version := version or self._status["offer"]) is None:
+            raise _failure("unknown_build", "-")
         await self._run("uboot-install", version, version=version)
 
     async def async_allow_retry(self, version: str) -> None:

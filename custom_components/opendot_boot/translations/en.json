@@ -12,6 +12,16 @@
           "name": "Name of the controller socket without .sock: a lowercase letter, then up to 31 lowercase letters, digits or underscores.",
           "public_key": "The pinned ed25519 public key of the device, 64 lowercase hexadecimal digits."
         }
+      },
+      "reconfigure": {
+        "title": "OpenDot Boot",
+        "description": "Change which controller socket serves this device. The device and its public key stay the same: a device with another key is a new entry.",
+        "data": {
+          "name": "Name"
+        },
+        "data_description": {
+          "name": "Name of the controller socket without .sock: a lowercase letter, then up to 31 lowercase letters, digits or underscores."
+        }
       }
     },
     "error": {

@@ -433,6 +433,30 @@ Use the independent `opendot_boot` integration for read-only lab observations. I
 5. The sensor reports `committed`, `other-slot` or `undecided`. Its attributes include both sequences, slot, boot reason, failure count, boot ID and build identity. A failed refresh makes the sensor unavailable and hides the previous attributes. A split record can yield a fresh `undecided` sample. A consistent record with a mismatched running build can also yield `undecided` with a known sequence. Never use sensor state to authorize a write.
 6. Stop the adapter after the session. Stop the observer if still running, remove the disposable lab seed and remove only the unused socket. The adapter can reclaim a stale socket on restart. If a bounded observer chooses another port, restart the adapter with the new port. A continuous observer can reuse the configured port.
 
+**Reconfigure** in the menu of the entry changes the name of the socket, for example after the adapter moved from `bench.sock` to `kitchen.sock`. The new socket is probed with the pinned key of the entry, and the name must not belong to another entry. The key cannot be changed: another key is another device and another entry. The entity and its history stay. The title follows the name unless the operator has changed it.
+
+**Example.** An automation that tells the administrator when a session stays without a decision. It only informs; no automation may write because of this sensor.
+
+```yaml
+triggers:
+  - trigger: state
+    entity_id: sensor.opendot_bench_boot
+    to: undecided
+    for: "00:05:00"
+actions:
+  - action: persistent_notification.create
+    data:
+      message: The boot record of bench is still undecided.
+```
+
+**Diagnostics** hold the state of the entry and the last observation. The public key, the boot ID, the name, the title and the unique ID are replaced by `**REDACTED**`. The slot, the sequences and the two build hashes stay.
+
+**Remove** the integration by deleting the entry in Settings, Devices & services, then `custom_components/opendot_boot`, and restart Core. Nothing on the device changes. Each entry is one device, so nothing is left over.
+
+**If the sensor is unavailable** or the form reports an error: `cannot_connect` means no fresh observation (the adapter is down, the socket has another name or user, the observer has ended or the device is unreachable), `invalid_answer` an answer outside the protocol, usually another version of the adapter, and `wrong_device` an answer for another public key. The state recovers with the next good answer.
+
+The state of both integrations against Home Assistant's quality scale, and their tests, are in [ha-integrations-quality.md](ha-integrations-quality.md).
+
 The `boot` mode of `tools/ha-ota-check.sh` exercises Core and the real Rust adapter against a loopback test peer with a disposable key. The test stops the TCP peer while leaving the adapter and entity running, then restores the same port. A sample signed with a different key must leave the sensor unavailable. The scheduled poll must restore the sensor from a fresh statement signed by the original key without restarting the adapter. The OTA lab includes this mode in `all`. Separately, the ARM64 health guest uses the same adapter and the real observer across a split commit and repair. Neither test runs Core against physical NAND or establishes device reachability through a router.
 
 The [linked update series](ota-rounds.md#home-assistant-controlling-the-ubi-guest) uses the separate `opendot_ota` integration and the pair guest. It adds no write operation to the boot sensor.

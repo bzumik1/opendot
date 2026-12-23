@@ -1,7 +1,8 @@
 import asyncio
-import contextlib
+from collections.abc import Callable
+from contextlib import suppress
 import json
-from typing import Any
+from typing import Any, TypedDict
 from uuid import uuid4
 
 from .const import (
@@ -13,51 +14,6 @@ from .const import (
     SEND_PAUSE,
     SILENCE_LIMIT,
 )
-
-
-def _text(value: Any) -> bool:
-    return isinstance(value, str)
-
-
-def _maybe_text(value: Any) -> bool:
-    return value is None or isinstance(value, str)
-
-
-def _flag(value: Any) -> bool:
-    return isinstance(value, bool)
-
-
-def _texts(value: Any) -> bool:
-    return isinstance(value, list) and all(isinstance(item, str) for item in value)
-
-
-def _fits(value: Any, shape: dict[str, Any]) -> bool:
-    return isinstance(value, dict) and all(
-        key in value and check(value[key]) for key, check in shape.items()
-    )
-
-
-def _optional(shape: dict[str, Any]) -> Any:
-    return lambda value: value is None or _fits(value, shape)
-
-
-_RUNNING = {"version": _maybe_text, "fit_sha256": _text, "committed": _flag, "reason": _text}
-_JOB = {"request": _text, "op": _text, "version": _text, "trial": _flag}
-_LAST = {"version": _text, "op": _text, "error": _maybe_text}
-_DEVICE = {
-    "id": lambda value: _text(value) and bool(value),
-    "evidence": lambda value: _text(value) and value in EVIDENCE,
-    "reachable": _flag,
-    "running": _optional(_RUNNING),
-    "offer": _text,
-    "versions": _texts,
-    "blocked": _texts,
-    "previous": _maybe_text,
-    "job": _optional(_JOB),
-    "last": _optional(_LAST),
-    "reverted": _flag,
-    "note": _maybe_text,
-}
 
 
 class Unavailable(Exception):
@@ -80,6 +36,199 @@ class Refused(Exception):
         self.code = code
 
 
+class NotAsked(Refused):
+    pass
+
+
+class Running(TypedDict):
+    version: str | None
+    fit_sha256: str
+    slot: str
+    reason: str
+    committed: bool
+    undecided: bool
+
+
+class Job(TypedDict):
+    request: str
+    op: str
+    version: str
+    trial: bool
+
+
+class Last(TypedDict):
+    request: str
+    op: str
+    version: str
+    error: str | None
+
+
+class UbootJob(TypedDict):
+    request: str
+    version: str
+    trial: bool
+
+
+class UbootLast(TypedDict):
+    request: str
+    version: str
+    error: str | None
+
+
+class UbootStatus(TypedDict):
+    running: str | None
+    slot: str | None
+    state: str | None
+    offer: str | None
+    versions: list[str]
+    blocked: list[str]
+    job: UbootJob | None
+    last: UbootLast | None
+    note: str | None
+
+
+class DeviceStatus(TypedDict):
+    id: str
+    evidence: str
+    reachable: bool
+    running: Running | None
+    offer: str
+    versions: list[str]
+    blocked: list[str]
+    previous: str | None
+    job: Job | None
+    last: Last | None
+    reverted: bool
+    last_trial_refusal: str | None
+    note: str | None
+    uboot: UbootStatus | None
+
+
+def _text(value: Any) -> str:
+    if not isinstance(value, str):
+        raise ValueError("not a text")
+    return value
+
+
+def _name(value: Any) -> str:
+    if not (name := _text(value)):
+        raise ValueError("an empty name")
+    return name
+
+
+def _flag(value: Any) -> bool:
+    if not isinstance(value, bool):
+        raise ValueError("not a flag")
+    return value
+
+
+def _names(value: Any) -> list[str]:
+    if not isinstance(value, list):
+        raise ValueError("not a list")
+    return [_name(item) for item in value]
+
+
+def _optional[T](value: Any, read: Callable[[Any], T]) -> T | None:
+    return None if value is None else read(value)
+
+
+def _evidence(value: Any) -> str:
+    if (evidence := _text(value)) not in EVIDENCE:
+        raise ValueError("unknown evidence")
+    return evidence
+
+
+def _running(value: Any) -> Running:
+    return Running(
+        version=_optional(value["version"], _name),
+        fit_sha256=_name(value["fit_sha256"]),
+        slot=_name(value["slot"]),
+        reason=_name(value["reason"]),
+        committed=_flag(value["committed"]),
+        undecided=_flag(value["undecided"]),
+    )
+
+
+def _job(value: Any) -> Job:
+    return Job(
+        request=_name(value["request"]),
+        op=_name(value["op"]),
+        version=_name(value["version"]),
+        trial=_flag(value["trial"]),
+    )
+
+
+def _last(value: Any) -> Last:
+    return Last(
+        request=_name(value["request"]),
+        op=_name(value["op"]),
+        version=_name(value["version"]),
+        error=_optional(value["error"], _name),
+    )
+
+
+def _uboot_job(value: Any) -> UbootJob:
+    return UbootJob(
+        request=_name(value["request"]),
+        version=_name(value["version"]),
+        trial=_flag(value["trial"]),
+    )
+
+
+def _uboot_last(value: Any) -> UbootLast:
+    return UbootLast(
+        request=_name(value["request"]),
+        version=_name(value["version"]),
+        error=_optional(value["error"], _name),
+    )
+
+
+def _uboot(value: Any) -> UbootStatus:
+    return UbootStatus(
+        running=_optional(value["running"], _name),
+        slot=_optional(value["slot"], _name),
+        state=_optional(value["state"], _name),
+        offer=_optional(value["offer"], _name),
+        versions=_names(value["versions"]),
+        blocked=_names(value["blocked"]),
+        job=_optional(value["job"], _uboot_job),
+        last=_optional(value["last"], _uboot_last),
+        note=_optional(value["note"], _name),
+    )
+
+
+def _device(value: Any) -> DeviceStatus:
+    return DeviceStatus(
+        id=_name(value["id"]),
+        evidence=_evidence(value["evidence"]),
+        reachable=_flag(value["reachable"]),
+        running=_optional(value["running"], _running),
+        offer=_name(value["offer"]),
+        versions=_names(value["versions"]),
+        blocked=_names(value["blocked"]),
+        previous=_optional(value["previous"], _name),
+        job=_optional(value["job"], _job),
+        last=_optional(value["last"], _last),
+        reverted=_flag(value["reverted"]),
+        last_trial_refusal=_optional(value.get("last_trial_refusal"), _name),
+        note=_optional(value["note"], _name),
+        uboot=_optional(value.get("uboot"), _uboot),
+    )
+
+
+def parse_devices(answer: dict[str, Any]) -> dict[str, DeviceStatus]:
+    try:
+        if not isinstance(answer["devices"], list):
+            raise ValueError("not a list")
+        listed = [_device(value) for value in answer["devices"]]
+    except (AttributeError, KeyError, TypeError, ValueError) as err:
+        raise Unavailable("unreadable answer") from err
+    devices = {device["id"]: device for device in listed}
+    if len(devices) != len(listed):
+        raise Unavailable("unreadable answer")
+    return devices
+
+
 class ControllerClient:
     def __init__(self, socket: str) -> None:
         self._socket = socket
@@ -94,13 +243,17 @@ class ControllerClient:
             await writer.drain()
             return await reader.readline()
         finally:
+            if writer.transport.get_write_buffer_size():
+                writer.transport.abort()
             writer.close()
-            with contextlib.suppress(OSError):
+            with suppress(OSError):
                 await writer.wait_closed()
 
     async def ask(self, *fields: str) -> dict[str, Any]:
-        if any(not field or not field.isascii() or any(c.isspace() for c in field) for field in fields):
-            raise Refused("malformed")
+        if any(
+            not field or not field.isascii() or any(c.isspace() for c in field) for field in fields
+        ):
+            raise NotAsked("malformed")
         try:
             async with asyncio.timeout(ANSWER_TIMEOUT):
                 answer = await self._exchange(" ".join(fields))
@@ -112,7 +265,7 @@ class ControllerClient:
             parsed = json.loads(answer)
             accepted = parsed["ok"]
             error = None if accepted else parsed["error"]
-        except (ValueError, KeyError, TypeError) as err:
+        except (ValueError, KeyError, TypeError, RecursionError) as err:
             raise Unavailable("unreadable answer") from err
         if accepted is not True and not (accepted is False and isinstance(error, str) and error):
             raise Unavailable("unreadable answer")
@@ -120,20 +273,13 @@ class ControllerClient:
             raise Unavailable("the controller is stopping")
         if error is not None:
             raise Refused(error)
-        return parsed
+        return dict(parsed)
 
-    async def devices(self) -> dict[str, dict[str, Any]]:
-        answer = await self.ask("status")
-        listed = answer.get("devices")
-        if not isinstance(listed, list) or not all(_fits(device, _DEVICE) for device in listed):
-            raise Unavailable("unreadable answer")
-        devices = {device["id"]: device for device in listed}
-        if len(devices) != len(listed):
-            raise Unavailable("unreadable answer")
-        return devices
+    async def devices(self) -> dict[str, DeviceStatus]:
+        return parse_devices(await self.ask("status"))
 
-    async def send(self, operation: str, *fields: str) -> str:
-        request = uuid4().hex
+    async def send(self, operation: str, *fields: str, request: str | None = None) -> str:
+        request = request or uuid4().hex
         for attempt in range(SEND_ATTEMPTS):
             if attempt:
                 await asyncio.sleep(SEND_PAUSE)

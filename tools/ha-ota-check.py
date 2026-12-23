@@ -563,7 +563,7 @@ async def background(coroutine):
 async def selection(home):
     lab = home.lab
     for version in ["9.9", "../1.1", "/etc/passwd", "1.1;reboot", "1.1 1.2", "1.1\nstatus"]:
-        key = "job_failed" if any(c.isspace() for c in version) else "unknown_build"
+        key = "malformed" if any(c.isspace() for c in version) else "unknown_build"
         await home.refused(key, "install", version=version)
     await home.refused("already_running", "install", version="1.0")
     await home.refused("nothing_to_roll_back_to", "rollback")
@@ -842,7 +842,7 @@ async def failures(home):
     await home.call("allow_retry", version="1.1")
 
 
-def last_report_summary():
+def last_report_summary(messages):
     from custom_components.opendot_ota.update import OtaUpdateEntity
 
     simulated = "Simulated device. "
@@ -867,7 +867,7 @@ def last_report_summary():
             "reverted": False, "last": {"op": op, "version": version, "error": error},
             "offer": None, "blocked": [], "previous": None, "versions": [],
         } | fields
-        coordinator = SimpleNamespace(data={"one": status}, last_update_success=True)
+        coordinator = SimpleNamespace(data={"one": status}, last_update_success=True, messages=messages)
         return OtaUpdateEntity(coordinator, "one").release_summary
 
     for op in ("install", "rollback"):
@@ -937,7 +937,8 @@ def last_report_summary():
 
 
 async def unclear(home):
-    last_report_summary()
+    texts = json.loads(await asyncio.to_thread(pathlib.Path("/integration/opendot_ota/translations/en.json").read_text))
+    last_report_summary(texts["entity"]["update"]["release_notes_messages"])
     lab = home.lab
 
     async def opened(target):

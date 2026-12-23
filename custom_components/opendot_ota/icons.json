@@ -2,6 +2,9 @@
   "entity": {
     "sensor": {
       "request": { "default": "mdi:message-check-outline" }
+    },
+    "update": {
+      "uboot": { "default": "mdi:chip" }
     }
   },
   "services": {

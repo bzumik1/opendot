@@ -1,4 +1,5 @@
 import asyncio
+from contextlib import suppress
 from dataclasses import dataclass
 import json
 import re
@@ -163,7 +164,11 @@ class ObservationClient:
         except asyncio.IncompleteReadError as err:
             return err.partial
         finally:
+            if writer.transport.get_write_buffer_size():
+                writer.transport.abort()
             writer.close()
+            with suppress(OSError):
+                await writer.wait_closed()
 
     async def observe(self) -> Observation:
         try:

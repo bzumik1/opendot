@@ -487,7 +487,8 @@ class StatusTest(Isolated):
         last = {"request": JOB, "op": "install", "version": "1.1", "error": "abandoned"}
         running = self.device()["running"]
         for fields in (
-            {"running": None, "offer": ""},
+            {"running": None},
+            {"uboot": None},
             {"running": running | {"version": None}},
             {"job": job, "last": last, "previous": "1.0", "reverted": True, "note": "commit_unreachable"},
             {"last": last | {"error": None}, "last_trial_refusal": "no_space"},
@@ -508,11 +509,9 @@ class StatusTest(Isolated):
             with self.subTest(missing=name):
                 with self.assertRaises(client.Unavailable):
                     await self.devices(line({"ok": True, "devices": [device]}))
-        nested = {"running": self.device()["running"], "job": {"request": JOB, "op": "install", "version": "1.1", "trial": True}, "last": {"op": "install", "version": "1.1", "error": None}}
+        nested = {"running": self.device()["running"], "job": {"request": JOB, "op": "install", "version": "1.1", "trial": True}, "last": {"request": JOB, "op": "install", "version": "1.1", "error": None}}
         for name, value in nested.items():
             for key in value:
-                if name == "running" and key not in ("version", "fit_sha256", "committed", "reason"):
-                    continue
                 with self.subTest(missing=f"{name}.{key}"):
                     broken = {k: v for k, v in value.items() if k != key}
                     with self.assertRaises(client.Unavailable):
@@ -525,7 +524,7 @@ class StatusTest(Isolated):
             "id": ("", 1, None, ["a"]),
             "reachable": ("true", 1, None),
             "running": ("x", [], running | {"committed": 1}, running | {"fit_sha256": None}, running | {"reason": 3}, running | {"version": 1}),
-            "offer": (None, 1, ["1.1"]),
+            "offer": ("", None, 1, ["1.1"]),
             "versions": (None, "1.0", [1], {"a": "b"}),
             "blocked": (None, "1.1", [None]),
             "previous": (1, ["1.0"]),

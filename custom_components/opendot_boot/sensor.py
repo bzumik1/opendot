@@ -10,7 +10,7 @@ from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .client import STANDINGS
 from .const import CONF_PUBLIC_KEY, DOMAIN
-from .coordinator import BootConfigEntry, BootCoordinator
+from .coordinator import BootConfigEntry, BootCoordinator, entry_title
 
 PARALLEL_UPDATES = 0
 
@@ -35,7 +35,7 @@ class BootSensor(CoordinatorEntity[BootCoordinator], SensorEntity):
         self._attr_device_info = DeviceInfo(
             identifiers={(DOMAIN, data[CONF_PUBLIC_KEY])},
             manufacturer="OpenDot",
-            name=f"OpenDot {data[CONF_NAME]}",
+            name=entry_title(data[CONF_NAME]),
         )
 
     @property

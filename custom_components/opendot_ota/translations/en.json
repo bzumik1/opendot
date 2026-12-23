@@ -4,6 +4,10 @@
       "user": {
         "title": "OpenDot OTA",
         "description": "Connect to the OpenDot OTA controller that runs next to Home Assistant. Devices and builds come from the controller's registry."
+      },
+      "reconfigure": {
+        "title": "OpenDot OTA",
+        "description": "Checks the connection to the OpenDot OTA controller again and reloads its devices. There is nothing to enter. The controller always listens on opendot_ota/control.sock in the configuration directory."
       }
     },
     "error": {
@@ -24,6 +28,29 @@
     "update": {
       "uboot": {
         "name": "U-Boot"
+      },
+      "release_notes_messages": {
+        "simulated_device": "Simulated device.",
+        "recovery_required": "This device needs manual recovery before another update.",
+        "trial_approval_unavailable": "Trial approval is unavailable. The controller is withholding confirmation. Check the signed build list before the trial expires.",
+        "trial_unreachable": "The controller could not verify reachability for this trial boot. It is withholding confirmation. Check the device connection before the trial expires.",
+        "reverted": "The last installed build fell back after its commit.",
+        "approval_unverified": "The controller could not verify approval for {version}. Check the signed build list before retrying.",
+        "transfer_unknown": "The controller could not confirm the transfer of {version}. It did not request a trial boot or retry the transfer.",
+        "install_failed": "Last install of {version} failed: {code}.",
+        "rollback_failed": "Last rollback of {version} failed: {code}.",
+        "request_failed": "Last {operation} of {version} failed: {code}.",
+        "install_abandoned": "Last install of {version} was abandoned.",
+        "rollback_abandoned": "Last rollback of {version} was abandoned.",
+        "request_abandoned": "Last {operation} of {version} was abandoned.",
+        "report_not_committed": "The last verified report did not confirm a committed build.",
+        "report_committed": "The last verified report showed this version committed.",
+        "offer_blocked": "{version} is blocked on all devices.",
+        "offer_blocked_short": "Offer blocked.",
+        "device_silent": "The device does not answer.",
+        "uboot_trial_unreachable": "The controller could not verify reachability for this trial. It is withholding confirmation, so the device returns to its proven U-Boot by itself.",
+        "uboot_failed": "Last U-Boot update to {version} failed: {code}.",
+        "uboot_bundle_missing": "The controller has no bundle of the U-Boot that runs, so it cannot update it. Add a signed bundle of that build."
       }
     }
   },
@@ -85,6 +112,7 @@
     "device_silent": { "message": "The device does not answer. {version} was not tried." },
     "device_undecided": { "message": "The device could not verify both copies of its boot record. The update to {version} did not start. Check the record and available recovery options before restarting the device." },
     "exposed_to_assistant": { "message": "This entity is exposed to a voice assistant. Stop exposing it before you update the device." },
+    "malformed": { "message": "The request contains a space or another character that the controller does not accept. Nothing was sent." },
     "job_failed": { "message": "The request for {version} failed: {code}." },
     "not_failed": { "message": "{version} is not blocked." },
     "not_in_trial": { "message": "The device has no open trial." },
@@ -105,6 +133,7 @@
     "trial_unknown": { "message": "The controller did not learn how the U-Boot trial of {version} ended. An unconfirmed trial ends by itself and the device returns to its proven build. {version} is blocked until a retry is allowed." },
     "uboot_unsupported": { "message": "A U-Boot update cannot be rolled back or abandoned by hand. An unconfirmed trial ends by itself, and an older build is never installed again." },
     "unknown_build": { "message": "{version} is not a build registered for this device." },
+    "unknown_target": { "message": "The request must name only update entities of OpenDot OTA. Select the update entity itself, not its device or area. Nothing was sent." },
     "unknown_device": { "message": "The controller does not know this device." }
   }
 }
