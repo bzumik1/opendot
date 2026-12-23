@@ -26,6 +26,8 @@ pub mod alsa_device;
 pub mod alsa_identity;
 #[path = "../../../agent/src/announce.rs"]
 pub mod announce;
+#[path = "../../../agent/src/chime.rs"]
+pub mod chime;
 #[path = "../../../agent/src/console.rs"]
 pub mod console;
 #[path = "../../../agent/src/dl2.rs"]
@@ -42,6 +44,10 @@ pub mod pcm;
 pub mod proto;
 #[path = "../../../agent/src/speech.rs"]
 pub mod speech;
+#[path = "../../../agent/src/timer_state.rs"]
+pub mod timer_state;
+#[path = "../../../agent/src/timers.rs"]
+pub mod timers;
 #[path = "../../../agent/src/wav.rs"]
 pub mod wav;
 
