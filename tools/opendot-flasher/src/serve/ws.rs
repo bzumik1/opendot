@@ -218,16 +218,18 @@ pub(super) fn session(shared: &Arc<Shared>, stream: TcpStream) {
         let _ = ws.get_mut().shutdown(Shutdown::Both);
         return;
     }
-    let slot = Arc::new(Slot {
-        kicked: std::sync::atomic::AtomicBool::new(false),
-    });
+    let slot = Slot::new();
     if let Ok(mut current) = shared.client.lock()
         && let Some(old) = current.replace(Arc::clone(&slot))
     {
-        old.kicked.store(true, Ordering::SeqCst);
+        old.end();
     }
     let (tx, rx): (Sender<Out>, Receiver<Out>) = mpsc::channel();
-    run(shared, &mut ws, &slot, &tx, &rx);
+    let page = json!({ "type": "page", "id": slot.page }).to_string();
+    if ws.send(Message::text(page)).is_ok() {
+        run(shared, &mut ws, &slot, &tx, &rx);
+    }
+    slot.end();
     if let Ok(mut current) = shared.client.lock()
         && current
             .as_ref()
@@ -257,8 +259,13 @@ fn run(
             return close(ws, 4409, "Another page took over the session.");
         }
         match ws.read() {
-            Ok(Message::Text(_)) if slot.kicked.load(Ordering::SeqCst) => continue,
-            Ok(Message::Text(text)) => handle(shared, tx, text.as_str()),
+            Ok(Message::Text(text)) => {
+                let _held = slot.uploads.read();
+                if slot.kicked.load(Ordering::SeqCst) {
+                    continue;
+                }
+                handle(shared, tx, text.as_str());
+            }
             Ok(Message::Binary(_)) => return close(ws, 1003, "Only text messages are accepted."),
             Ok(Message::Close(_)) => {
                 let _ = ws.flush();

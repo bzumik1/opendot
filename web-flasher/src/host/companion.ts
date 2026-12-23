@@ -76,6 +76,7 @@ export const openCompanionSession = async (env: CompanionEnvironment, code: stri
     const gone = new Set<(text: string) => void>()
     const pending = new Map<number, Pending>()
     let current: Snapshot | null = null
+    let page: string | null = null
     let next = 1
     let ended = false
     const sock = new env.WebSocket(`ws://127.0.0.1:${env.location.port}/api/session`)
@@ -104,7 +105,9 @@ export const openCompanionSession = async (env: CompanionEnvironment, code: stri
       }
       sock.onmessage = (event) => {
         const message = parse(event.data)
+        if (message?.type === 'page' && typeof message.id === 'string' && CODE.test(message.id)) page = message.id
         if (message?.type === 'snapshot') {
+          if (page === null) return done(() => reject(new Stop('E_COMPANION', 'The companion gave an unusable answer.')))
           current = message.snapshot as Snapshot
           done(resolve)
         }
@@ -162,13 +165,14 @@ export const openCompanionSession = async (env: CompanionEnvironment, code: stri
         const parts: Uint8Array[] = []
         for (let at = 0; at < source.size; at += BLOCK) parts.push(await source.read(at, Math.min(BLOCK, source.size - at)))
         const body = new Blob(parts as BlobPart[])
+        if (ended) throw new LinkLost('The file could not be sent to the companion.')
         busy = true
         try {
           let answer
           try {
             answer = await env.fetch(`${base}/api/file`, {
               method: 'POST',
-              headers: { Authorization: `Bearer ${secret}`, 'X-Opendot-Role': role, 'Content-Type': 'application/octet-stream' },
+              headers: { Authorization: `Bearer ${secret}`, 'X-Opendot-Page': page as string, 'X-Opendot-Role': role, 'Content-Type': 'application/octet-stream' },
               body,
             })
           } catch {

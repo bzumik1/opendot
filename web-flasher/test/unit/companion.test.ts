@@ -6,6 +6,7 @@ import { bytesSource } from '../../src/core/store'
 
 const CODE = 'A'.repeat(43)
 const TOKEN = 'B'.repeat(43)
+const PAGE = 'C'.repeat(43)
 
 class FakeSocket implements SocketLike {
   static last: FakeSocket
@@ -60,6 +61,7 @@ const connect = async (env = environment()) => {
   await new Promise((resolve) => setTimeout(resolve, 5))
   const socket = FakeSocket.last
   socket.open()
+  socket.push({ type: 'page', id: PAGE })
   socket.push(snap())
   return { session: await opening, socket }
 }
@@ -122,9 +124,26 @@ describe('companion client', () => {
     await session.client.putFile('fit', bytesSource(new Uint8Array(10).fill(3)))
     const call = calls.find((entry) => entry.input.endsWith('/api/file'))
     expect(call?.input).toBe('http://127.0.0.1:8123/api/file')
-    expect(call?.init.headers).toEqual({ Authorization: `Bearer ${TOKEN}`, 'X-Opendot-Role': 'fit', 'Content-Type': 'application/octet-stream' })
+    expect(call?.init.headers).toEqual({ Authorization: `Bearer ${TOKEN}`, 'X-Opendot-Page': PAGE, 'X-Opendot-Role': 'fit', 'Content-Type': 'application/octet-stream' })
     expect((call?.init.body as Blob).size).toBe(10)
     await session.close()
+  })
+
+  test('a page that lost the session sends no file', async () => {
+    const calls: Call[] = []
+    const { session, socket } = await connect(environment({}, calls, 204))
+    socket.onclose?.({ code: 4409 })
+    await expect(session.client.putFile('fit', bytesSource(new Uint8Array(1)))).rejects.toBeInstanceOf(LinkLost)
+    expect(calls.some((entry) => entry.input.endsWith('/api/file'))).toBe(false)
+    await session.close()
+  })
+
+  test('a companion that names no page is refused', async () => {
+    const opening = openCompanionSession(environment(), CODE)
+    await new Promise((resolve) => setTimeout(resolve, 5))
+    FakeSocket.last.open()
+    FakeSocket.last.push(snap())
+    await expect(opening).rejects.toMatchObject({ code: 'E_COMPANION' })
   })
 
   test('a refused file shows the companion error', async () => {

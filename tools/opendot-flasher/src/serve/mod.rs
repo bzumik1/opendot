@@ -14,7 +14,7 @@ use std::io::{self, Read};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -70,7 +70,28 @@ pub(crate) struct Job {
 }
 
 pub(crate) struct Slot {
+    pub page: String,
     pub kicked: AtomicBool,
+    pub uploads: RwLock<()>,
+}
+
+impl Slot {
+    pub fn new() -> Arc<Slot> {
+        Arc::new(Slot {
+            page: random_secret(),
+            kicked: AtomicBool::new(false),
+            uploads: RwLock::new(()),
+        })
+    }
+
+    pub fn end(&self) {
+        self.kicked.store(true, Ordering::SeqCst);
+        drop(self.uploads.write());
+    }
+
+    fn ended(&self) -> bool {
+        self.kicked.load(Ordering::SeqCst)
+    }
 }
 
 pub(crate) struct Shared {
@@ -368,6 +389,29 @@ struct Body<'a> {
     first: io::Cursor<Vec<u8>>,
     left: u64,
     idle: Duration,
+    page: Option<(&'a Slot, Duration)>,
+}
+
+impl Body<'_> {
+    fn receive(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let Some((slot, poll)) = self.page else {
+            self.stream.set_read_timeout(Some(self.idle))?;
+            return self.stream.read(out);
+        };
+        self.stream.set_read_timeout(Some(poll))?;
+        let until = Instant::now() + self.idle;
+        loop {
+            match self.stream.read(out) {
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) && !slot.ended()
+                        && Instant::now() < until => {}
+                other => return other,
+            }
+        }
+    }
 }
 
 impl Read for Body<'_> {
@@ -379,12 +423,15 @@ impl Read for Body<'_> {
             .len()
             .min(usize::try_from(self.left).unwrap_or(usize::MAX));
         let count = match self.first.read(&mut out[..wanted])? {
-            0 => {
-                self.stream.set_read_timeout(Some(self.idle))?;
-                self.stream.read(&mut out[..wanted])?
-            }
+            0 => self.receive(&mut out[..wanted])?,
             count => count,
         };
+        if self.page.is_some_and(|(slot, _)| slot.ended()) {
+            return Err(io::Error::new(
+                io::ErrorKind::ConnectionAborted,
+                "another page took over the session",
+            ));
+        }
         if count == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -433,6 +480,7 @@ fn token_route(shared: &Shared, stream: &mut TcpStream, request: &Request, rest:
         first: io::Cursor::new(rest),
         left: length,
         idle: shared.limits.body_idle,
+        page: None,
     };
     if body.read_to_end(&mut data).is_err() {
         return fail(shared, stream, 408, "E_REQUEST", "The body did not arrive.");
@@ -541,6 +589,14 @@ fn status_for(code: &str) -> u16 {
     }
 }
 
+fn holder(shared: &Shared, request: &Request) -> Option<Arc<Slot>> {
+    let page = request.header("x-opendot-page")?;
+    let current = shared.client.lock().ok()?;
+    let slot = current.as_ref()?;
+    (request.count("x-opendot-page") == 1 && constant_eq(page.as_bytes(), slot.page.as_bytes()))
+        .then(|| Arc::clone(slot))
+}
+
 fn file_route(shared: &Shared, stream: &mut TcpStream, request: &Request, rest: Vec<u8>) {
     if let Err((status, text)) = authorized(shared, request) {
         return fail(shared, stream, status, "E_AUTH", text);
@@ -598,13 +654,25 @@ fn file_route(shared: &Shared, stream: &mut TcpStream, request: &Request, rest: 
             "The file is larger than this role allows.",
         );
     }
-    let mut body = Body {
-        stream,
-        first: io::Cursor::new(rest),
-        left: length,
-        idle: shared.limits.body_idle,
+    let slot = holder(shared, request);
+    let upload = slot.as_ref().map(|slot| (slot, slot.uploads.read()));
+    let outcome = match &upload {
+        Some((slot, Ok(_))) if !slot.ended() => {
+            let mut body = Body {
+                stream,
+                first: io::Cursor::new(rest),
+                left: length,
+                idle: shared.limits.body_idle,
+                page: Some((slot, shared.limits.poll)),
+            };
+            shared.backend.put_file(&role, length, &mut body)
+        }
+        _ => Err(Stop::new(
+            "E_STATE",
+            "This page does not hold the session any more.",
+        )),
     };
-    let outcome = shared.backend.put_file(&role, length, &mut body);
+    drop(upload);
     match outcome {
         Ok(()) => send(shared, stream, &Reply::empty(204)),
         Err(stop) => fail(

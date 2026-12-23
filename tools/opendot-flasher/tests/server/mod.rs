@@ -52,6 +52,8 @@ pub struct Mock {
     pub acts: Mutex<Vec<String>>,
     pub files: Mutex<Vec<(String, Vec<u8>)>>,
     pub act_delay: Mutex<Duration>,
+    pub file_delay: Mutex<Duration>,
+    pub receiving: AtomicBool,
     pub refuse_files: AtomicBool,
     pub started: AtomicBool,
 }
@@ -64,6 +66,8 @@ impl Mock {
             acts: Mutex::new(Vec::new()),
             files: Mutex::new(Vec::new()),
             act_delay: Mutex::new(Duration::ZERO),
+            file_delay: Mutex::new(Duration::ZERO),
+            receiving: AtomicBool::new(false),
             refuse_files: AtomicBool::new(false),
             started: AtomicBool::new(false),
         })
@@ -110,9 +114,11 @@ impl Backend for Mock {
         if self.refuse_files.load(Ordering::SeqCst) {
             return Err(Stop::new("E_STATE", "A write is running."));
         }
+        self.receiving.store(true, Ordering::SeqCst);
         let mut data = Vec::new();
         body.read_to_end(&mut data)
             .map_err(|error| Stop::new("E_FILE", error.to_string()))?;
+        std::thread::sleep(*self.file_delay.lock().unwrap());
         assert_eq!(data.len() as u64, size);
         self.files.lock().unwrap().push((role.to_owned(), data));
         Ok(())
@@ -297,11 +303,17 @@ pub fn redeem(fixture: &Fixture) -> String {
     answer.json()["token"].as_str().unwrap().to_owned()
 }
 
-pub fn file_headers(port: u16, token: &str, role: &str, length: usize) -> Vec<(String, String)> {
+pub fn file_headers(
+    port: u16,
+    (token, page): (&str, &str),
+    role: &str,
+    length: usize,
+) -> Vec<(String, String)> {
     vec![
         host(port),
         origin(port),
         pair("Authorization", &format!("Bearer {token}")),
+        pair("X-Opendot-Page", page),
         pair("X-Opendot-Role", role),
         pair("Content-Type", "application/octet-stream"),
         pair("Content-Length", &length.to_string()),
@@ -381,7 +393,13 @@ pub fn next(client: &mut Client, limit: Duration) -> Got {
                     error.kind(),
                     std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
                 ) => {}
-            Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => {
+            Err(
+                tungstenite::Error::ConnectionClosed
+                | tungstenite::Error::AlreadyClosed
+                | tungstenite::Error::Protocol(
+                    tungstenite::error::ProtocolError::ResetWithoutClosingHandshake,
+                ),
+            ) => {
                 return Got::Closed(1006);
             }
             Err(tungstenite::Error::Io(_)) => return Got::Closed(1006),
@@ -411,6 +429,22 @@ pub fn authed(fixture: &Fixture) -> Client {
         serde_json::json!({ "type": "auth", "token": token }),
     );
     client
+}
+
+pub fn paged(fixture: &Fixture) -> (Client, String, String) {
+    let token = redeem(fixture);
+    let mut client = connect(fixture.server.port());
+    say(
+        &mut client,
+        serde_json::json!({ "type": "auth", "token": token }),
+    );
+    let Got::Json(first) = next(&mut client, Duration::from_secs(5)) else {
+        panic!("no first message arrived");
+    };
+    assert_eq!(first["type"], "page");
+    let page = first["id"].as_str().unwrap().to_owned();
+    next_of(&mut client, "snapshot", Duration::from_secs(5));
+    (client, token, page)
 }
 
 pub fn closed(stream: &mut TcpStream) {
