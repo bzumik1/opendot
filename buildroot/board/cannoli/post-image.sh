@@ -118,12 +118,14 @@ done
 
 "$HOST_DIR/bin/dtc" -q -I dts -O dtb -i "$ECHO64/dts" -i "$BOARD_DIR" -o "$RAM_DTB_OUT" "$BOARD_DIR/mt8519-amazon-$BOARD-ram.dts"
 PATH="$HOST_DIR/bin:$PATH" sh "$BOARD_DIR/check-chosen.sh" "$RAM_DTB_OUT"
-"$BOARD_DIR/check-sound-dtb.sh" "$HOST_DIR/bin/dtc" "$RAM_DTB_OUT" || fail "$RAM_DTB_OUT /sound does not carry the OpenDot amplifier limits"
+"$BOARD_DIR/check-sound-dtb.sh" "$HOST_DIR/bin/dtc" "$RAM_DTB_OUT" --playback-disabled ||
+	fail "$RAM_DTB_OUT /sound does not carry the OpenDot amplifier limits or enables playback"
 ram_writable=$("$HOST_DIR/bin/dtc" -q -I dtb -O dts "$RAM_DTB_OUT" | writable_partitions)
 [ -z "$ram_writable" ] || fail "$RAM_DTB_OUT has writable MTD partitions: $ram_writable"
-ro_sorted=$("$HOST_DIR/bin/dtc" -q -I dtb -O dts -s "$DTB_OUT" | grep -vx '[[:space:]]*read-only;')
+ro_sorted=$("$HOST_DIR/bin/dtc" -q -I dtb -O dts -s "$DTB_OUT" |
+	grep -vx -e '[[:space:]]*read-only;' -e '[[:space:]]*opendot,playback-enabled;')
 ram_sorted=$("$HOST_DIR/bin/dtc" -q -I dtb -O dts -s "$RAM_DTB_OUT" | grep -vx '[[:space:]]*read-only;')
-[ "$ro_sorted" = "$ram_sorted" ] || fail "$DTB_OUT and $RAM_DTB_OUT differ in more than the read-only property"
+[ "$ro_sorted" = "$ram_sorted" ] || fail "$DTB_OUT and $RAM_DTB_OUT differ in more than read-only and the playback property"
 
 image_bytes=$(stat -c %s "$IMAGE_OUT")
 dtb_bytes=$(stat -c %s "$DTB_OUT")

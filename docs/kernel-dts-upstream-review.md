@@ -60,10 +60,11 @@ Two branches use or proposed `0018`, and the accelerometer and room temperature 
 | this branch alone | `186221c5efcd8dde6411362f845a74ca51334217bd0ed6e40d4bd66b10c768c0` | no such file |
 | with `ota-nand-write` | `ff1a61c521f58178ac3db5466fe00c9d6dd7d9b821c99d009f53697d6f4b94b5` | `186221c5efcd8dde6411362f845a74ca51334217bd0ed6e40d4bd66b10c768c0` |
 | with `ota-nand-write` and the DTS of `integrated-v1-candidate` | `bceaa6a0ca13c06b2c5106ebfc50dbda139c63f41a6ac7d9a2461c395ef135dc` | `839225848c06c6525a0b6f6b3c170fd2870a6469a363aba00057056d9aa16e5a` |
+| and with `speaker-output`, whose property the RAM device tree deletes | `1737f7d832d74c4ae5b36549cf95d61a985962a1de8b81c4e3a7ce161d3ac117` | the same |
 
 - `accelerometer/0002` has the line `fixedregulator@6 { };` as context. It is now `regulator-led-power { };`. The patch is regenerated on this tree as `accelerometer/dts-mt8519-amazon-cannoli-add-the-accelerometer.patch` and goes after the one of the room temperature.
 - `room-temp/0002` applies as it is. It is now `room-temp/dts-mt8519-amazon-cannoli-add-board-thermistors.patch` and goes first.
-- `mt8519-amazon-cannoli-ram.dts` needs a first line `// SPDX-License-Identifier: GPL-2.0-only`. A comment does not change the hash.
+- `mt8519-amazon-cannoli-ram.dts` now has the first line `// SPDX-License-Identifier: GPL-2.0-only`. A comment does not change the hash.
 
 ## Categories
 
@@ -154,7 +155,7 @@ Their authors are the echo64 contributors, so a submission needs them or their a
 | `mt8519-amazon-cannoli-ro.dts` | C | Read-only flash, speaker limits, boot state |
 | `ota-nand-write`: `-ram.dts`, writable `ubi0` in `-ro.dts` | C | Slot policy; SPDX line missing |
 | `speaker-output`: `adi,dmon-*` on `&max98396` | B | Documented properties with valid values. Needs 0022, otherwise the magnitude is not set and the stuck threshold becomes 15 bits; goes with the board |
-| `speaker-output` `653141b`: `opendot,playback-enabled` | C | OpenDot policy. Not taken here, waits for Jakub's decision |
+| `speaker-output` `653141b`: `opendot,playback-enabled` | C | OpenDot policy. Not taken by this branch; the integrated tree has it in the installed device tree only, and flashing waits for Jakub's [decision](audio.md#decision-for-jakub) |
 | `mt8519-hifi4-adsp`: `mt8519-adsp-experimental.dtsi` | B | Validates against 0031 and 0033. In no image, and must not go into one before the audio front end holds `ADSP_TOP` or the measurement [below](#adsp_top-and-audio-capture) shows that it need not; the partial guard alone is not enough. Then a run on hardware |
 | `accelerometer/0002`: `i2c2`, two sensors at `0x19` | B | Both sensors are documented. Upstream only one node can stay, or the hardware prober chooses; the `accel-*` handles in `cannoli-board` are C |
 | `room-temp/0002`: multiplexer and five thermistors | B | All compatibles are documented and validate. Pin macros in place of numbers; goes with the board |

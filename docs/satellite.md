@@ -79,10 +79,10 @@ tools/opendot-device-name.sh install-ram NAME root@ECHO
 
 ## Speaker
 
-The satellite binary contains [the speaker output](announcements.md#the-speaker-output) and HTTPS sources, because a Home Assistant on another machine is reached only over HTTPS. **Nothing plays by default**, for two independent reasons:
+The satellite binary contains [the speaker output](announcements.md#the-speaker-output) and HTTPS sources, because a Home Assistant on another machine is reached only over HTTPS. **Nothing plays by default:**
 
 - The service passes no `--output`, so the agent offers no media player and opens no playback device. Without extra arguments it behaves like a build with `satellite` alone.
-- The device tree has no `opendot,playback-enabled`, so the kernel refuses speaker PCM, and `check-sound-dtb.sh` stops a build that has it. [Whether an image may have it](audio.md#decision-for-jakub) is Jakub's decision.
+- On a system started from RAM the device tree has no `opendot,playback-enabled`, so the kernel refuses speaker PCM. The device tree of the installed system has the property. [Whether an image with it may go to an Echo](audio.md#decision-for-jakub) is Jakub's decision.
 
 After that decision the speaker is turned on for each device with [extra arguments](#extra-arguments), one per line:
 

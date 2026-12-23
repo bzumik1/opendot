@@ -1,4 +1,9 @@
+// SPDX-License-Identifier: GPL-2.0-only
 /include/ "mt8519-amazon-cannoli-ro.dts"
+
+&sound {
+	/delete-property/ opendot,playback-enabled;
+};
 
 &snfi {
 	flash@0 {

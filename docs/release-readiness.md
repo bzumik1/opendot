@@ -96,7 +96,7 @@ These need Docker images, a built kernel or signed fixtures that CI does not hav
 
 ### 9. MAX98396 volume
 
-- **Evidence.** Physical, read-only: the bench reported revision 0x41. Offline and simulated: the [amplifier patch tests](amp-probe.md). Speaker playback is disabled, and the new patches have not run on the Echo ([audio](audio.md)).
+- **Evidence.** Physical, read-only: the bench reported revision 0x41. Offline and simulated: the [amplifier patch tests](amp-probe.md). The device tree of the installed system enables speaker playback, pending the decision below, and the new patches have not run on the Echo ([audio](audio.md)).
 - **Missing.** Jakub's [decision](audio.md#decision-for-jakub) on the unknown speaker data, and everything that needs the unit: the measured supply, the effect of the reset line and the transitions, in the [first quiet test](speaker-first-test.md). Silence on every stop path and the calculated caps are done offline ([conditions](audio.md#conditions-for-enabling-speaker-playback)). Volume limits have no hardware evidence. Session A is "not cleared for hardware".
 
 ### 10. AK5704 and TLV320ADC5140

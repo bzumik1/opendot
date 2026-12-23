@@ -1,6 +1,6 @@
 # Audio output
 
-This covers speaker output on the Cannoli bench unit with the MAX98396 amplifier for #21. Speaker playback needs the device tree property `opendot,playback-enabled`. **Without it every speaker PCM is refused.** The property is added by one separate commit, so an image can be built with or without it. Nothing in this document has been played on an Echo under OpenDot.
+This covers speaker output on the Cannoli bench unit with the MAX98396 amplifier for #21. Speaker playback needs the device tree property `opendot,playback-enabled`. **Without it every speaker PCM is refused.** The device tree of the installed system has it, and the one for systems started from RAM does not. It comes from one separate commit, which stays in only if Jakub accepts the [decision](#decision-for-jakub); reverting it turns playback off again. Nothing in this document has been played on an Echo under OpenDot.
 
 Where to look:
 - what is known, with its source: [Evidence](#evidence);
@@ -45,13 +45,13 @@ Playback would go `hw:0,1` (front end `DL2`) → AFE inputs `I40`/`I41` → outp
 4. Every control is then read **from the chip** with `regmap_read_bypassed()` (under the regmap lock, cache untouched) and must equal both the cached value and its initial value.
 5. Each `opendot,amp-registers` triplet (register, mask, value) is read from the chip the same way and must match. The DTS asks for the revision R21FF `0x41` (the bench unit's), `AMP_EN` 0 and `GLOBAL_EN` 0.
 6. [Patch 0011](../buildroot/patches/linux/0011-asoc-mt8519-lock-speaker-switches.patch) requires each control to have a single active element with read and write access before setup. After the checks above, it clears ALSA write access for Safe Mode, Ramp Up and Ramp Down before card registration. Even a write of the existing value returns `EPERM`. Both volume controls retain their caps and write access. Internal kernel callbacks and direct chip access can still change the registers.
-7. `opendot,playback-enabled` is read (absent in the OpenDot DTS). One line reports the result: `OpenDot limits verified on 2-0038, speaker playback disabled`.
+7. `opendot,playback-enabled` is read. One line reports the result: `OpenDot limits verified on 2-0038, speaker playback enabled`, or `disabled` without the property.
 
 **Back end `ETDM2_OUT`** (`startup` and `prepare`, every front end that can reach the speaker goes through it):
 - without `opendot,playback-enabled`, both return `EPERM`: no PCM reaches the amplifier, and `Amp Enable` is never powered;
-- with it (a future change), `prepare` reads every limited control from the chip again and refuses with `EIO` on a read error, on a chip value that differs from the cache, on a value above its cap, or if Safe Mode or either ramp is off, before DAPM can power the output stage.
+- with it, `prepare` reads every limited control from the chip again and refuses with `EIO` on a read error, on a chip value that differs from the cache, on a value above its cap, or if Safe Mode or either ramp is off, before DAPM can power the output stage.
 
-What this does not cover, and why playback stays off:
+What this does not cover:
 - the full comparison with the register cache runs at boot and at each `prepare`. A volume change within the caps can pass the periodic check even if the cached value differs.
 - [Patches 0006 and 0007](amp-probe.md) check initialization, configuration and global enable errors, and [patch 0009](amp-probe.md#i²c-shutdown-and-removal) requests reset on orderly shutdown and I²C removal. [Patch 0010](amp-probe.md#card-removal) checks global disable when the sound card alone is removed. The electrical cutoff and actual silence remain unverified.
 - [Patches 0020 to 0022](amp-probe.md#speaker-faults-and-manual-silence) add the fault and silence files, switch the amplifier off when its stream closes and enable the amplifier's own data monitor.
@@ -70,12 +70,12 @@ What this does not cover, and why playback stays off:
 | `Ramp Up Switch` | R2092 bit 3 | 0..1 | 0 | 1 | none |
 | `Ramp Down Switch` | R2092 bit 4 | 0..1 | 0 | 1 | none |
 
-`opendot,amp-registers = <0x21ff 0xff 0x41 0x20af 0x01 0x00 0x210f 0x01 0x00>`, and no `opendot,playback-enabled`.
+`opendot,amp-registers = <0x21ff 0xff 0x41 0x20af 0x01 0x00 0x210f 0x01 0x00>`, and an empty `opendot,playback-enabled`.
 - `snd_soc_limit_volume()` refuses a cap of 0, so `Speaker Volume` cannot be pinned to its lowest step; one step above it is the tightest cap the API allows.
 - The caps are a ceiling, not a calibration. With Safe Mode on, the datasheet says the amplifier ignores the volume control, so these two caps cannot be counted on as the limit ([Levels](#levels-for-the-first-quiet-test)).
 - `amixer cset` clamps a value above the range to the maximum before it writes, so `amixer` cannot show that a cap refuses a value; `tools/od-alsactl` writes through the raw ALSA ioctl without clamping.
 
-`buildroot/board/cannoli/check-sound-dtb.sh` checks the four properties with exactly these values and the absence of `opendot,playback-enabled` (for both `dtc` 1.7 and 1.8 output); `post-image.sh` runs it on the built DTB and fails the build otherwise.
+`buildroot/board/cannoli/check-sound-dtb.sh` checks the four properties with exactly these values and one empty `opendot,playback-enabled` in `/sound` and nowhere else (for both `dtc` 1.7 and 1.8 output); `post-image.sh` runs it on the built DTB and fails the build otherwise. With `--playback-disabled` as the third argument it requires that the property is absent; `post-image.sh` checks the RAM DTB that way. The checker of the [read-only session](#ram-only-checks-on-the-bench-unit-no-pcm-no-nand-write) uses it that way, so that session still refuses a DTB that allows playback.
 
 ### Root filesystem
 
@@ -90,7 +90,7 @@ The Session A build uses `-DOD_READ_ONLY`. Its only command is `get NAME` for th
 ### Tests
 
 `tools/test-audio.sh` (Linux, needs `dtc`, `fdtget`, `fdtput` and a C compiler with the kernel headers; `OPENDOT_OUT` moves its output, `out/audio-test/` by default):
-- DTB cases through `check-sound-dtb.sh`: the current DTS passes; no `/sound` limits, `opendot,playback-enabled` added, `Digital Volume` cap 68, initial 1, no `opendot,amp-registers` and revision `0x40` all fail;
+- DTB cases through `check-sound-dtb.sh`: the current DTS passes, and with `--playback-disabled` it passes only without the property; `opendot,playback-enabled` missing, with a value, in another node, in a child node of `/sound` or in two nodes, no `/sound` limits, `Digital Volume` cap 68, initial 1, no `opendot,amp-registers` and revision `0x40` all fail;
 - absence of `S45audio` and shell syntax of `check-sound-dtb.sh`;
 - `od-alsactl` builds static with `-Wall -Wextra -Werror`, and its usage, number parsing, missing device, non-ALSA device and over-long name paths exit as expected. Its behaviour against a real card is only checked on the bench.
 
@@ -206,7 +206,7 @@ Voltages are RMS. A square wave or a constant value of the same peak doubles the
 
 ## Conditions for enabling speaker playback
 
-`opendot,playback-enabled` goes into `/sound` (and `check-sound-dtb.sh` changes with it) only when all of these are documented, reviewed and accepted by Jakub.
+`opendot,playback-enabled` stays in `/sound` (and `check-sound-dtb.sh` requires it) only when all of these are documented, reviewed and accepted by Jakub. **They are not accepted yet.** The commit that adds the property is prepared for the decision below and must not be flashed without it.
 
 | # | Condition | State on 21 December 2026 |
 |---|---|---|
@@ -227,27 +227,30 @@ Amazon's speaker tuning stays out in every case, and so does echo64's `dsp/` unt
 
 **Question: may the image include the commit that enables playback, for the [first quiet test](speaker-first-test.md) and for answers at the −31 dBFS ceiling?**
 
+**A yes applies to more than one test.** There is one installed device tree, so every image and update package built with the commit allows playback, on every unit that gets it. Only systems started from RAM stay silent. Nothing in the image enforces that the quiet test comes before the first answer; only the procedure does. The kernel limits hold in both cases, and the agent plays nothing unless it is started with `--output speaker`.
+
 Saying yes accepts these points:
 1. **The driver's data stay unknown** (conditions 1 and 7). The evidence instead is a calculation: at most 2.9 mW at the ceiling, in the worst case the amplifier allows. It holds as long as sound comes only from the agent or the test files.
 2. **Supply, transitions and the reset line are first checked on the unit** (conditions 2, 4 and 6). The reset line is tried with the amplifier off. That it also ends a sounding tone is tried only in the last audible step. The first stream is digital silence and stops itself on a fault or a supply outside the limits.
 3. **A root process can still play louder** than the ceiling: up to 1.5 W for a sine and 2.9 W for a square wave into 3.2 Ω in the worst case. A search of the board files and the agent found no other program that opens the speaker PCM.
 4. **Answers will be very quiet**, a whisper next to the Echo. `--speaker-ceiling-dbfs -12` adds 18 dB. With the gain that fits the evidence best, even full scale in Safe Mode is only about as loud as speech (66 dB at 1 m, estimated). Normal loudness therefore needs a second decision after the test: Safe Mode off with new caps, a limiter against loud bass, and a new review.
 
-Saying no costs only the sound: leave the commit out. The image then refuses speaker PCM, and an agent started with `--output speaker` does not start its speaker.
+Saying no costs only the sound: revert the commit `Allow speaker playback`. The image then refuses speaker PCM, and an agent started with `--output speaker` does not start its speaker.
 
-### Adding the commit to this tree
+### How the commit is built into this tree
 
-The commit is `653141b` "Allow speaker playback" on `t3-hp/speaker-output`. This tree has everything before it and not the commit itself. A trial cherry-pick on 22 December 2026 onto the integrated tree gave:
+The commit is `653141b` "Allow speaker playback" from `t3-hp/speaker-output`. The integrated tree contains it with one addition for its second device tree:
 
-- **No conflict in code.** `check-sound-dtb.sh`, `mt8519-amazon-cannoli-ro.dts`, `tools/check-ram-audio-fit.py` and `tools/test-audio.sh` apply as they are, and `tools/test-audio.sh` passes 54 of 54 (46 without the commit).
-- **Three conflicts in text**, all because this tree has two device trees. In `.github/workflows/image.yml` the Session A tests take a copy without the property, but of `mt8519-amazon-cannoli-ram.dtb`. In `docs/audio.md` the Session A artifact is that same copy. In `docs/buildroot.md` the Audio row comes from the commit and the Flash row from this tree.
-- **Both device trees get the property**, because `-ram.dts` includes `-ro.dts`, so a RAM boot would allow playback too. A `/delete-property/ opendot,playback-enabled;` in the `/sound` node of `-ram.dts`, with `--playback-disabled` in the second `check-sound-dtb.sh` call of `post-image.sh`, would keep the RAM device tree silent and make the copy in the workflow unnecessary. That is a change to the commit and needs its own review.
-- **The agent needs no change.** The installed satellite already has the speaker output and stays silent without `--output speaker` in `/etc/opendot/satellite.args`. With the commit in the image, that one option starts playback.
-- The hashes of both device trees change, so `tools/test-check-chosen.sh` and [buildroot.md](buildroot.md) need the new ones.
+- **The installed device tree** (`mt8519-amazon-cannoli-ro.dts`) has the property, and `post-image.sh` stops the build when it is missing or in a second place.
+- **The RAM device tree** (`mt8519-amazon-cannoli-ram.dts`) includes the installed one and deletes the property again with `/delete-property/`. `post-image.sh` checks it with `--playback-disabled`, so a system started from RAM refuses every speaker PCM. The comparison of the two device trees takes exactly that one line out of the installed side, so any other difference still stops the build.
+- **The agent needs no change.** The installed satellite has the speaker output and stays silent without `--output speaker`. No file of the image sets that option: `/etc/opendot/satellite.args` is not in the image, and `post-build.sh` deletes a left-over one. With this device tree that one option, stored in `userdata` as `opendot/satellite.args`, starts playback at the −31 dBFS ceiling. Look at that file on a unit before it gets an image with the commit.
+- Having the commit in the tree is not the yes above. An image with it goes to an Echo only after Jakub has answered the question.
 
 ## RAM-only checks on the bench unit (no PCM, no NAND write)
 
 **Not cleared for hardware.** These are proposed checks only. The previous RAM test image did not establish NAND write protection before shell access, watchdog handoff or silence during power transitions. A new review of the exact RAM image is still required.
+
+Session A needs a DTB without `opendot,playback-enabled`. That is `mt8519-amazon-cannoli-ram.dtb`, which the Image workflow uses too. The checker refuses the installed DTB, which has the property, and the init refuses to start its protocol on it.
 
 Session A uses a separate [PID 1](../tools/ram-audio-init.sh). It exposes no shell, accepts one report request and one read request and has no deadline override. The kernel still initializes the chip and programs the mixer during probe. Only the diagnostic helper is read-only. There is no PCM open. Session B requires a separate image and review before any operator mixer writes. Both sessions require Jakub's go and an independent review of the exact artifacts. These sessions need restored and tested USB recovery on the bench unit.
 
@@ -335,7 +338,7 @@ A RAM session starts the new kernel and DTB without touching `boot_*`, `system_*
 
 Any precondition not met means no session.
 1. **Artifacts with origin and SHA-256**, listed in a manifest kept outside the repository with the session's notes:
-   - `cannoli-612-Image` and `mt8519-amazon-cannoli-ram.dtb` from a clean local build of the reviewed commit (commit in the manifest; CI uploads no binaries), checked against the `SHA256SUMS` of that build; `check-sound-dtb.sh` passes on the DTB;
+   - `cannoli-612-Image` and `mt8519-amazon-cannoli-ram.dtb` from a clean local build of the reviewed commit (commit in the manifest; CI uploads no binaries), checked against the `SHA256SUMS` of that build; `check-sound-dtb.sh dtc DTB --playback-disabled` passes on the DTB;
    - `od-alsactl-ro` built by `tools/test-audio.sh` from the same commit on arm64 Linux (static; compiler and its version in the manifest);
    - `audio-ram.itb` from `tools/make-ram-linux-fit.sh --image cannoli-612-Image --dtb mt8519-amazon-cannoli-ram.dtb --out audio-ram.itb --audio-read-only od-alsactl-ro` (`mkimage` and `dtc` versions in the manifest); two runs give the same SHA-256;
    - the RAM U-Boot the later bench sessions used: the BL2 download image `uboot-phase4b-ram-bl2.img` (`c7cf1a31305a6662a1c30c1c752e01e78ec150366d96b2ca7baef6a2ccaf832a`) of `u-boot-phase3-ram-linux.bin` `1703c46201365eae4e7abd45632fca7ec458efd85be5e56ea865448f7b2c2a21` (PR #17), loaded by the Phase 1 USB loader as in those sessions.

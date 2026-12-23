@@ -27,9 +27,10 @@ dtb_case() {
 	name=$1
 	want=$2
 	script=$3
+	shift 3
 	sed "$script" "$board/mt8519-amazon-cannoli-ro.dts" > "$out/$name.dts"
 	"$dtc" -q -I dts -O dtb -i "$board/echo64/dts" -i "$board" -o "$out/$name.dtb" "$out/$name.dts"
-	if "$board/check-sound-dtb.sh" "$dtc" "$out/$name.dtb" 2> "$out/$name.err"; then
+	if "$board/check-sound-dtb.sh" "$dtc" "$out/$name.dtb" "$@" 2> "$out/$name.err"; then
 		got=pass
 	else
 		got=fail
@@ -43,7 +44,15 @@ dtb_case() {
 
 dtb_case current pass 's/^//'
 dtb_case no-limits fail '/^&sound {$/,/^};$/d'
-dtb_case playback-enabled fail 's/^\topendot,amp-registers/\topendot,playback-enabled;\n&/'
+dtb_case no-playback fail '/opendot,playback-enabled/d'
+dtb_case playback-with-data fail 's/opendot,playback-enabled;/opendot,playback-enabled = <1>;/'
+dtb_case playback-in-another-node fail '/opendot,playback-enabled/d; s/^\tadi,dmon-stuck-enable/\topendot,playback-enabled;\n&/'
+dtb_case playback-in-two-nodes fail 's/^\tadi,dmon-stuck-enable/\topendot,playback-enabled;\n&/'
+dtb_case playback-in-a-child-node fail '/opendot,playback-enabled/d; /^&sound {$/,/^};$/s/^};$/\tchild { opendot,playback-enabled; };\n&/'
+dtb_case diagnostic pass '/opendot,playback-enabled/d' --playback-disabled
+dtb_case diagnostic-with-playback fail 's/^//' --playback-disabled
+dtb_case diagnostic-higher-cap fail '/opendot,playback-enabled/d; s/<67 1 1 1 1>/<68 1 1 1 1>/' --playback-disabled
+dtb_case unknown-option fail 's/^//' --playback
 dtb_case higher-digital-cap fail 's/<67 1 1 1 1>/<68 1 1 1 1>/'
 dtb_case higher-initial fail 's/<0 0 1 1 1>/<1 0 1 1 1>/'
 dtb_case no-amp-registers fail '/opendot,amp-registers/d'

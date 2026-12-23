@@ -98,7 +98,7 @@ def check_helper(path, data):
 def check_board(dtb):
     board = TOOLS.parent / "buildroot/board/cannoli"
     run("sh", board / "check-chosen.sh", dtb)
-    run("sh", board / "check-sound-dtb.sh", "dtc", dtb)
+    run("sh", board / "check-sound-dtb.sh", "dtc", dtb, "--playback-disabled")
     require(run("fdtget", "-t", "r", dtb, "/", "compatible") == b"amazon,cannoli\0mediatek,mt8519\0\n",
             "expected the Cannoli board")
     base = "/soc/spi@11018000/flash@0/partitions"
