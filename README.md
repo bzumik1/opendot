@@ -44,11 +44,31 @@ As of 23 December 2026. **Bench** means seen on a real Echo with a development b
 | Buttons | Single taps of Volume, Action and Mute | Long press, lost events | |
 | Microphones | A few captures of about a second; silent while muted, once | Gate, resampling, voice sessions | Speech, delay and polarity of Mute; the hardware path refuses to start |
 | Wake word | Three recorded phrases, given to the Echo as data | Detection in recorded and generated speech | Any use with a real microphone |
-| Speaker | Amplifier detected | Announcements and answers without sound | Any sound; playback is disabled |
-| LED ring | Controller detected | States and animations | Any light; no safe current is approved |
+| Speaker | Amplifier detected | Announcements, answers and [media](docs/media-player.md) without sound; the [limiter chain](docs/rust-speaker-dsp.md) on test signals | Any sound. Nothing plays by default, and a build that can play [waits for a decision](docs/audio.md#decision-for-jakub) |
+| LED ring | Controller detected | States and animations | Any light. The ceiling for the LP5036 (26 of 255) is approved but calculated, not measured; the IS31FL3246 stays dark |
+| Timers and alarms | | [Local timers](docs/timers-alarms.md) with ring and sounds, optional | Everything on hardware |
+| Other sensors | Light level, temperature of the chip | [Presence, tap, power and thermal diagnostics](docs/sensors-ha-entities.md), all optional | Room temperature and movement need a bench check of their kernel patches, which are not in the image |
 | Wi-Fi setup over Bluetooth | | [Improv](docs/improv-ble.md), optional; one unexplained missing notification | Everything on hardware |
 
 The evidence for each line is in the [release checklist](docs/release-readiness.md) and the [boot history](docs/mainline-uboot.md). Open work is in [issue #21](https://github.com/bzumik1/opendot/issues/21).
+
+## Post-v1.0 roadmap
+
+Ideas for after version 1.0. No work on them has started, and none of them is a promise.
+
+**Larger projects**
+
+- **Neural accelerator.** An open driver for the two accelerator cores of the MT8519 (AZ2 Neural Edge, `IP0` and `IP1`). The [research](docs/az2-neural-edge-nna.md) shows that they can probably be powered, but their instruction format is published nowhere.
+- **Wi-Fi extender.** An optional OpenWrt image that turns the Echo into a repeater, off by default: first a WDS bridge (option A), then an 802.11s mesh (option B).
+
+**Features, in the suggested order**
+
+1. **Bluetooth proxy for Home Assistant** over the ESPHome native API, at first only passive reception of Bluetooth Low Energy.
+2. **Bluetooth speaker** as an A2DP sink, behind the same limiter as every other sound.
+3. **Motion from Wi-Fi signals** (CSI). Kernel patch `0021` of echo64 and a policy for the `7663mp` firmware come first; then a comparison or a fusion with the [ultrasonic presence study](docs/ultrasound-presence.md).
+4. **Direction of the speaker on the LED ring.** It needs a map from the three microphone holes to the ALSA channels.
+5. **Intercom between Echos**, encrypted, with echo cancellation at both ends. Mute always wins, and a clear light or sound tells everyone in the room that a call is open.
+6. **Local detection of sound events**, only with models and data under permissive licences, perhaps on the neural accelerator. **It would never be a smoke, fire or burglar alarm.**
 
 ## Try it on a PC
 
@@ -125,13 +145,16 @@ These guides are a preview. There is no supported installation yet.
 | Path | Content |
 |---|---|
 | [agent/](agent) | The agent |
-| [voice-input/](voice-input), [wake-word/](wake-word), [tools/micprobe/](tools/micprobe) | Microphone pipeline, wake word, Mute gate |
-| [peripherals/](peripherals) | LED ring, buttons, light sensor, temperature |
+| [voice-input/](voice-input), [wake-word/](wake-word), [mic-ipc/](mic-ipc), [tools/micprobe/](tools/micprobe) | Microphone pipeline, wake word, link to an optional echo canceller, Mute gate |
+| [speaker-dsp/](speaker-dsp) | Limiter and filters in front of the speaker |
+| [peripherals/](peripherals), [ultrasound-presence/](ultrasound-presence) | LED ring, buttons, light sensor, temperature; optional presence sensing |
+| [improv-ble/](improv-ble), [datastore/](datastore) | Optional Wi-Fi setup over Bluetooth, small files that survive a power cut |
 | [bootctl/](bootctl), [bootctl-ubi/](bootctl-ubi) | Slot record, its NAND storage and the lab for it |
 | [ota/](ota), [ota-sim/](ota-sim) | Update controller and a simulated device |
 | [custom_components/](custom_components) | Home Assistant integrations for updates and the boot sensor |
 | [bootloader/u-boot/](bootloader/u-boot) | U-Boot board code, patches and tests |
 | [buildroot/](buildroot) | Image, kernel patches, device tree, stage 1 |
+| [security-fuzz/](security-fuzz) | Fuzzing of every parser of untrusted input |
 | [tools/](tools) | Builds, signing, tests and labs |
 | [docs/](docs) | Everything that code comments would say; the code has none |
 
@@ -140,7 +163,8 @@ Good places to start in the documentation:
 - **Safety:** [recovery limits](docs/recovery-limits.md), [release checklist](docs/release-readiness.md), [security policy](SECURITY.md), [fuzzing](docs/security-fuzzing.md)
 - **Boot and updates:** [U-Boot](docs/mainline-uboot.md), [signatures](docs/fit-signatures.md), [key policy](docs/fit-key-lifecycle.md), [slot record](docs/bootctl.md), [updates from Home Assistant](docs/ota-home-assistant.md), [repeated updates](docs/ota-rounds.md), [NAND tests](docs/ubi-current-results.md), [updates on an Echo](docs/ota-device.md), its [lab](docs/ota-device-lab.md), [keys](docs/ota-keys.md) and [controller](docs/ota-controller-placement.md), [quality of the Home Assistant integrations](docs/ha-integrations-quality.md), [slot writes](docs/ota-ebch-hardening.md), [U-Boot updates](docs/uboot-wifi-ota.md), [safety audit](docs/ota-safety-audit.md), [watchdog](docs/watchdog-restart.md), [Wi-Fi recovery](docs/wifi-recovery.md)
 - **Image:** [Buildroot](docs/buildroot.md), [writable data](docs/writable-userdata.md), [integration record](docs/cannoli-integration-20261219.md), [HTTPS profile](docs/agent-image-https.md), [notices](docs/agent-notices.md)
-- **Voice and sound:** [satellite](docs/satellite.md), [microphones](docs/mic.md), [Mute evidence](docs/mute-evidence.md), [voice input](docs/voice-input.md), [wake word training](docs/wake-word-training.md), [media player](docs/media-player.md), [timers](docs/timers-alarms.md), [audio output](docs/audio.md), [first speaker test](docs/speaker-first-test.md), [virtual player](docs/player-loop.md), [LED ring and sensors](docs/peripherals.md), [room temperature and tap in Home Assistant](docs/sensors-ha-entities.md), [power, thermal and noise diagnostics](docs/power-thermal-diagnostics.md), [presence from ultrasound](docs/ultrasound-presence.md)
+- **Voice and sound:** [satellite](docs/satellite.md), [microphones](docs/mic.md), [Mute evidence](docs/mute-evidence.md), [voice input](docs/voice-input.md), [wake word training](docs/wake-word-training.md), [media player](docs/media-player.md), [timers](docs/timers-alarms.md), [audio output](docs/audio.md), [first speaker test](docs/speaker-first-test.md), [virtual player](docs/player-loop.md), [LED ring and sensors](docs/peripherals.md), [room temperature and tap in Home Assistant](docs/sensors-ha-entities.md), [power, thermal and noise diagnostics](docs/power-thermal-diagnostics.md), [presence from ultrasound](docs/ultrasound-presence.md), [speaker limiter](docs/rust-speaker-dsp.md), [echo canceller link](docs/mic-ipc.md)
+- **Hardware research:** [neural accelerator](docs/az2-neural-edge-nna.md), [room temperature](docs/room-temperature.md), [accelerometer](docs/accelerometer.md), [device tree review](docs/kernel-dts-upstream-review.md)
 - **Project:** [contributing](CONTRIBUTING.md), [licensing](docs/licensing.md), [upstream register](docs/upstream.md), [repository checks](docs/repo-checks.md), [audit of December 2026](docs/opensource-audit.md)
 
 ## Licence
