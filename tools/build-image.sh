@@ -216,24 +216,22 @@ docker run --rm \
 			exit 1
 		}
 		make -s -C "$src" O=/out/build BR2_EXTERNAL=/opendot/buildroot opendot_cannoli_defconfig
+		set --
 		if [ "$OPENDOT_MUTE_DIAG" = 1 ]; then
-			fragment=/opendot/tools/micprobe/kernel/mute-diag.fragment
-			test -f "$fragment"
-			sed -i "/^BR2_LINUX_KERNEL_CONFIG_FRAGMENT_FILES=/s|\"$| $fragment\"|" /out/build/.config
-			make -s -C "$src" O=/out/build olddefconfig
-			grep -q "^BR2_LINUX_KERNEL_CONFIG_FRAGMENT_FILES=.* $fragment\"$" /out/build/.config
+			set -- "$@" /opendot/tools/micprobe/kernel/mute-diag.fragment
 		fi
 		if [ "$OPENDOT_UBOOT_UPDATES" = 1 ]; then
-			fragment=/opendot/buildroot/board/cannoli/uboot-updates/linux.fragment
-			set -- "$@" "$fragment"
+			set -- "$@" /opendot/buildroot/board/cannoli/uboot-updates/linux.fragment
 		fi
 		if [ "$OPENDOT_WRITABLE_DATA" = 1 ]; then
-			fragment=/opendot/buildroot/board/cannoli/writable-data/linux.fragment
+			set -- "$@" /opendot/buildroot/board/cannoli/writable-data/linux.fragment
+		fi
+		for fragment; do
 			test -f "$fragment"
 			sed -i "/^BR2_LINUX_KERNEL_CONFIG_FRAGMENT_FILES=/s|\"$| $fragment\"|" /out/build/.config
 			make -s -C "$src" O=/out/build olddefconfig
 			grep -q "^BR2_LINUX_KERNEL_CONFIG_FRAGMENT_FILES=.* $fragment\"$" /out/build/.config
-		fi
+		done
 		if [ "$STOCK_LOADER" = 1 ]; then
 			echo BR2_PACKAGE_OPENDOT_STAGE1_STOCK_LOADER=y >> /out/build/.config
 			make -s -C "$src" O=/out/build olddefconfig
