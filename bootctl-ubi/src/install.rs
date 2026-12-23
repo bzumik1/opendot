@@ -166,6 +166,11 @@ impl UbiStore {
         let prefix = start(&mut input)?;
         let mut input = prefix.as_slice().chain(input);
         preflight(self)?;
+        #[cfg(feature = "cannoli-install")]
+        {
+            crate::data::stop_before_update();
+            preflight(self)?;
+        }
         let lease =
             txn::begin_verified_update(self, running, slot, &measured_active).map_err(refused)?;
         let check = |store: &mut Self| {

@@ -6,6 +6,8 @@ compile_error!("lab-install and cannoli-install exclude each other");
 #[cfg(feature = "cannoli-install")]
 pub mod control;
 #[cfg(feature = "cannoli-install")]
+pub mod data;
+#[cfg(feature = "cannoli-install")]
 pub mod guard;
 pub mod install;
 pub mod maintenance;
