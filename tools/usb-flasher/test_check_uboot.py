@@ -9,7 +9,7 @@ import unittest
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / "lab"))
-from make_fixtures import container, containers, packed
+from make_fixtures import container, containers, packed, pairs, stamped
 
 REASONS = {
     "uboot-v1": "has the bytes 0 0 0 1",
@@ -27,16 +27,47 @@ REASONS = {
     "uboot-behind": "data behind the FIT",
     "uboot-cut": "cut, its FIT has",
     "uboot-structure": "damaged FIT structure",
+    "uboot-hash": "damaged, /images/kernel-1/hash-1 is wrong",
     "uboot-noise": "cut, its FIT has",
+}
+STAMPS = {
+    "stamp-v3": "has the bytes 0 0 0 3",
+    "stamp-letter": "without a slot",
+    "stamp-zero": "without a sequence",
+    "stamp-label": "damaged label",
+    "stamp-no-label": "damaged label",
+    "stamp-id": "wrong id",
+    "stamp-twice": "more than one slot stamp",
+    "stamp-hash": "damaged, /images/kernel-1/hash-1 is wrong",
+    "stamp-broken": "damaged, /images/kernel-1/hash-1 is wrong",
+    "stamp-no-hash": "no hash of the loader",
+    "stamp-outside": "slot stamp",
+    "stamp-second": "foreign node /configurations/conf-2",
+    "stamp-fdt": "foreign properties in /configurations/conf-1",
+    "stamp-image": "without its ARM64 header",
+    "stamp-offset": "foreign properties in /images/kernel-1",
+    "stamp-position": "foreign properties in /images/kernel-1",
+    "stamp-size": "foreign properties in /images/kernel-1",
+    "stamp-elsewhere": "foreign properties in /images/kernel-1",
+    "stamp-md5": "another kind of hash in /images/kernel-1/hash-2",
+    "stamp-nested": "foreign node /images/kernel-1/hash-0/inner",
+    "stamp-same-node": "/images/kernel-1/hash-1 is there twice",
+    "stamp-same-property": "/images/kernel-1 has a property twice",
+    "stamp-no-branch": "without its entry branch",
+    "stamp-near-branch": "without its entry branch",
+    "stamp-far-branch": "without its entry branch",
+    "stamp-back-branch": "without its entry branch",
 }
 
 
 class CheckUbootTest(unittest.TestCase):
-    def check(self, data):
+    def check(self, *images):
         with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "container"
-            path.write_bytes(data)
-            return subprocess.run([HERE / "check_uboot.py", path], check=False, capture_output=True, text=True)
+            paths = [Path(directory) / f"container-{number}" for number in range(len(images))]
+            for path, data in zip(paths, images):
+                path.write_bytes(data)
+            option = ["--pair"] if len(images) == 2 else []
+            return subprocess.run([HERE / "check_uboot.py", *option, *paths], check=False, capture_output=True, text=True)
 
     def test_accepts_version_two_everywhere(self):
         for data in (packed(container("good")), packed(container("two", (("conf-1", 2), ("conf-2", 2)))),
@@ -46,14 +77,32 @@ class CheckUbootTest(unittest.TestCase):
             self.assertTrue(result.stdout.startswith(hashlib.sha256(data).hexdigest()))
 
     def test_refuses_every_bad_container(self):
-        fixtures = containers()
-        self.assertEqual(set(fixtures), set(REASONS))
-        for name, data in fixtures.items():
-            with self.subTest(name):
-                result = self.check(data)
-                self.assertEqual(result.returncode, 1)
-                self.assertIn("REFUSED", result.stderr)
-                self.assertIn(REASONS[name], result.stderr)
+        for fixtures, reasons in ((containers(), REASONS), (stamped(), STAMPS)):
+            self.assertEqual(set(fixtures), set(reasons))
+            for name, data in fixtures.items():
+                with self.subTest(name):
+                    result = self.check(data)
+                    self.assertEqual(result.returncode, 1)
+                    self.assertIn("REFUSED", result.stderr)
+                    self.assertIn(reasons[name], result.stderr)
+
+    def test_accepts_a_stamped_pair(self):
+        halves = pairs()
+        for name in ("pair", "older"):
+            result = self.check(halves[f"{name}-a"], halves[f"{name}-b"])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("for both slots", result.stdout)
+
+    def test_refuses_two_loaders_that_are_no_pair(self):
+        halves = pairs()
+        same = halves["pair-a"]
+        for other, reason in ((same, "stamped for slot a, not for slot b"), (halves["other-b"], "differ in more than"),
+                              (halves["later-b"], "two different builds"), (halves["label-b"], "two different builds"),
+                              (packed(container("plain")), "no slot stamp for slot b")):
+            result = self.check(same, other)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn(reason, result.stderr)
+        self.assertIn("stamped for slot b, not for slot a", self.check(halves["pair-b"], same).stderr)
 
     def test_refuses_an_unpacked_container(self):
         self.assertIn("bytes instead of", self.check(container("bare")).stderr)

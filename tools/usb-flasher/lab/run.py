@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 import argparse
 import base64
+import hashlib
+import json
 import os
 from pathlib import Path
 import runpy
@@ -9,6 +11,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import time
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
@@ -17,7 +20,10 @@ RAM = 0x40000000
 RAMOOPS, RAMOOPS_SIZE = 0x44410000, 0xE0000
 CONSOLE, CONSOLE_SIZE = 0x4449F000, 0x40000
 NAND_MEMORY = 1088
+PHASE_LIMIT = 1200
+AGAIN = 75
 PHASES = """prepare provision_early provision_late slot_b cut_cache record_b forward_a uboot_first uboot_cut uboot_second
+pair_cut pair_undo pair_again pair_torn pair_back pair_write bench_save raw_add raw_copy raw_break raw_restore raw_first
 rollback_cut rollback_cache rollback_swap rollback_end no_files no_files_end rollback_again""".split()
 SAVE_BEFORE, RESTORE_BEFORE = "rollback_cache", "rollback_again"
 
@@ -118,31 +124,73 @@ def real(work):
         print(f"PASSED every tool runs on the flasher's kernel; reboot_arg {word} restarts with '{word}'")
 
 
-def nand(work, sqfs, oracle):
+def resume(work, digest):
+    new = {"digest": digest, "passed": [], "memory": None}
+    try:
+        old = json.loads((work / "nand.json").read_text())
+        same = old["digest"] == digest and old["passed"] == PHASES[:len(old["passed"])] and (work / old["memory"]).exists()
+        return {key: old[key] for key in new} if same and (work / "saved").is_dir() else new
+    except (OSError, ValueError, KeyError, TypeError):
+        return new
+
+
+def keep(path, value):
+    fresh = path.with_suffix(".new")
+    fresh.write_text(json.dumps(value))
+    os.replace(fresh, path)
+
+
+def times(path):
+    try:
+        return {phase: float(value) for phase, value in json.loads(path.read_text()).items()}
+    except (OSError, ValueError, TypeError, AttributeError):
+        return {}
+
+
+def nand(work, sqfs, oracle, budget):
+    started = time.monotonic()
     kit, saved = work / "kit", work / "saved"
-    for directory in (kit, saved):
-        shutil.rmtree(directory, ignore_errors=True)
-    saved.mkdir()
+    shutil.rmtree(kit, ignore_errors=True)
     subprocess.run([HERE / "make_fixtures.py", sqfs, kit], check=True)
     shutil.copy(oracle, kit / "oracle")
     fixtures = tree(kit, "kit")
     init = (HERE / "guest-nand.sh").read_bytes()
     base = b"".join((work / "parts" / name).read_bytes() for name in ("base.cpio", "overlay.cpio"))
-    memory, copy = work / "nand.mem", work / "nand.copy"
-    memory.unlink(missing_ok=True)
-    for phase in PHASES:
+    kernel = work / "kernel/out/arch/arm64/boot/Image"
+    trial, copy = work / "nand.trial", work / "nand.copy"
+    digest = hashlib.sha256(b"".join(hashlib.sha256(part).digest() for part in (
+        kernel.read_bytes(), base, archive(init, fixtures), Path(__file__).read_bytes()))).hexdigest()
+    state = resume(work, digest)
+    passed = state["passed"]
+    took = times(work / "nand-times.json")
+    if passed:
+        print(f"CONTINUES after {passed[-1]}, {len(passed)} of {len(PHASES)} phases passed before with the same files")
+    else:
+        for path in (*work.glob("nand-*.mem"), trial, copy, work / "nand.json"):
+            path.unlink(missing_ok=True)
+        shutil.rmtree(saved, ignore_errors=True)
+        saved.mkdir()
+    first = len(passed)
+    for phase in PHASES[first:]:
+        begun = time.monotonic()
+        expected = took.get(phase, max(took.values(), default=0))
+        if budget and len(passed) > first and begun - started + 1.25 * expected + 60 > budget:
+            print(f"lab: {len(passed)} of {len(PHASES)} phases passed, the time is used up; run the same command again")
+            sys.exit(AGAIN)
+        old = work / state["memory"] if passed else None
         if phase == SAVE_BEFORE:
-            shutil.copyfile(memory, copy)
-        if phase == RESTORE_BEFORE:
-            os.replace(copy, memory)
+            shutil.copyfile(old, copy)
+        trial.unlink(missing_ok=True)
+        if old:
+            shutil.copyfile(copy if phase == RESTORE_BEFORE else old, trial)
         initrd = work / "nand.cpio"
         initrd.write_bytes(base + archive(init, {**fixtures, **tree(saved, "kit/saved")}))
         log = work / f"nand-{phase}.txt"
-        ended = qemu(memory, NAND_MEMORY,
+        ended = qemu(trial, NAND_MEMORY,
                      ["-M", "virt,gic-version=3,memory-backend=ram", "-serial", "stdio",
-                      "-kernel", str(work / "kernel/out/arch/arm64/boot/Image"), "-initrd", str(initrd), "-append",
+                      "-kernel", str(kernel), "-initrd", str(initrd), "-append",
                       f"console=ttyAMA0 loglevel=4 panic=1 mem=512M synthnand.phys=0x60000000 kit.phase={phase}"],
-                     log, 1200)
+                     log, PHASE_LIMIT)
         text = log.read_text(errors="replace").replace("\r", "")
         log.write_text(text)
         lines = text.splitlines()
@@ -159,9 +207,19 @@ def nand(work, sqfs, oracle):
             elif name:
                 body.append(line)
         counts = [sum(line.startswith(word) for line in lines) for word in ("RUN ", "REFUSE ", "FAIL ", "CUT ")]
-        print(f"PASSED {phase}: {counts[0]} commands, {counts[1]} refusals, {counts[2]} expected failures, {counts[3]} power cuts")
-    for name in (memory, work / "nand.cpio"):
-        os.unlink(name)
+        print(f"PASSED {phase}: {counts[0]} commands, {counts[1]} refusals, {counts[2]} expected failures, {counts[3]} power cuts, "
+              f"{time.monotonic() - begun:.0f} s", flush=True)
+        state["memory"] = f"nand-{phase}.mem"
+        os.replace(trial, work / state["memory"])
+        passed.append(phase)
+        keep(work / "nand.json", state)
+        took[phase] = round(time.monotonic() - begun)
+        keep(work / "nand-times.json", took)
+        if old:
+            old.unlink()
+    print(f"PASSED all {len(PHASES)} phases")
+    for path in (work / state["memory"], copy, work / "nand.json", work / "nand.cpio"):
+        path.unlink()
 
 
 def main():
@@ -170,11 +228,12 @@ def main():
     parser.add_argument("sqfs", type=Path)
     parser.add_argument("oracle", type=Path)
     parser.add_argument("--only", choices=("real", "nand"))
+    parser.add_argument("--seconds", type=int, default=0)
     args = parser.parse_args()
     if args.only != "nand":
         real(args.work)
     if args.only != "real":
-        nand(args.work, args.sqfs, args.oracle)
+        nand(args.work, args.sqfs, args.oracle, args.seconds)
 
 
 if __name__ == "__main__":

@@ -19,7 +19,8 @@ class CheckFitTest(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
         self.work = Path(self.directory.name)
         tools = BUILD / "target/usr/sbin"
-        self.extras = {f"/usr/sbin/{name}": tools / name for name in ("ubiupdatevol", "ubidetach", "ubinfo", "nanddump")}
+        self.extras = {f"/usr/sbin/{name}": tools / name for name in (
+            "ubiupdatevol", "ubidetach", "ubinfo", "nanddump", "nandwrite", "flash_erase")}
         self.extras.update({"/usr/sbin/sha256sum": HERE / "sha256sum.sh", "/usr/sbin/reboot_arg": KIT / "reboot_arg",
                             "/usr/sbin/opendot-flash": HERE / "opendot-flash.sh"})
         self.dtb = KIT / "mt8519-amazon-cannoli-flasher.dtb"
@@ -63,7 +64,7 @@ class CheckFitTest(unittest.TestCase):
         self.assertEqual((self.work / "test.itb").read_bytes(), (KIT / "opendot-usb-flasher.itb").read_bytes())
 
     def test_missing_tool(self):
-        for name in ("nanddump", "ubiupdatevol", "reboot_arg", "opendot-flash"):
+        for name in ("nanddump", "nandwrite", "flash_erase", "ubiupdatevol", "reboot_arg", "opendot-flash"):
             with self.subTest(name):
                 self.setUp()
                 del self.extras["/usr/sbin/" + name]

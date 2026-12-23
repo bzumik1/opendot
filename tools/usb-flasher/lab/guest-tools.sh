@@ -37,10 +37,10 @@ expect() {
 }
 
 say "START $(cat /kit/word)"
-for tool in ubiattach ubidetach ubinfo ubiupdatevol nanddump sha256sum reboot_arg opendot-flash; do
+for tool in ubiattach ubidetach ubinfo ubiupdatevol nanddump nandwrite flash_erase sha256sum reboot_arg opendot-flash; do
 	[ "$(command -v "$tool")" = "/usr/sbin/$tool" ] || bad "$tool is not the first in the path"
 done
-for tool in ubiattach ubidetach ubinfo ubiupdatevol nanddump; do
+for tool in ubiattach ubidetach ubinfo ubiupdatevol nanddump nandwrite flash_erase; do
 	expect 0 "2.2.1" "$tool" --version
 done
 printf abc > /tmp/abc
@@ -50,6 +50,8 @@ expect 0 ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad sha256
 busybox grep -q ubifs /proc/filesystems || bad "the kernel has no UBIFS"
 expect 2 "usage: opendot-flash attach" opendot-flash
 expect 1 "REFUSED: 0 MTD devices instead of 8" opendot-flash attach
+expect 2 "bench checks only" opendot-flash bench
+expect 2 "bench checks only" opendot-flash block
 usage="usage: reboot_arg try-a|try-b|bootloader"
 expect 2 "$usage" reboot_arg
 expect 2 "$usage" reboot_arg normal

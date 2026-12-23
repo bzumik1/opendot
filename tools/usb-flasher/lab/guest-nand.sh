@@ -257,7 +257,7 @@ prepare() {
 	released
 	echo "format cache 11 20 1 0 1 0 -1 2048" > "$CTL" || bad format
 	ubiattach -m 7 -d 0 > /dev/null || bad ubiattach
-	for pair in uboot_a:uboot-old uboot_b:uboot-old boot_a:fit-old boot_b:fit-old \
+	for pair in uboot_a:uboot-old uboot_b:uboot-old misc:misc-settled boot_a:fit-old boot_b:fit-old \
 		system_a:system-old-a system_b:system-old-b cache:cache-old; do
 		ubiupdatevol "$(node "${pair%:*}")" "$KIT/${pair#*:}" || bad "preparing ${pair%:*}"
 	done
@@ -349,7 +349,10 @@ checks() {
 	no_container uboot-behind uboot_a "has data behind its FIT"
 	no_container uboot-cut uboot_a "is cut, its FIT has"
 	no_container uboot-structure uboot_a "has a damaged FIT structure"
+	no_container uboot-hash uboot_a "is damaged, /images/kernel-1/hash-1 is wrong"
 	no_container uboot-noise uboot_a "REFUSED"
+	no_container pair-a uboot_a "is half of a stamped pair, use: opendot-flash write-pair"
+	no_container pair-b uboot_b "is half of a stamped pair, use: opendot-flash write-pair"
 	refuse "uboot_b first" "uboot_a does not hold this file yet" write uboot_b "$KIT/uboot-new" "$(sum "$KIT/uboot-new")"
 	for volume in $OUTSIDE userdata; do
 		refuse "volume $volume" "REFUSED" write "$volume" "$KIT/tiny" "$(sum "$KIT/tiny")"
@@ -459,8 +462,7 @@ uboot_cut() {
 uboot_second() {
 	attach
 	busybox grep -q "volume 1 uboot_b upd_marker 1" /tmp/out || bad "uboot_b has no update marker after the cut"
-	refuse "uboot_a while uboot_b is torn" "uboot_a is the only copy" write uboot_a "$KIT/uboot-old" "$(sum "$KIT/uboot-old")"
-	refuse "rollback while uboot_b is torn" "uboot_a is the only copy" rollback begin
+	refuse "uboot_a while uboot_b is torn" "uboot_a is the only sound loader, first write uboot_b" write uboot_a "$KIT/uboot-old" "$(sum "$KIT/uboot-old")"
 	refuse "uboot_b with another file" "uboot_a does not hold this file yet" write uboot_b "$KIT/uboot-old" "$(sum "$KIT/uboot-old")"
 	echo "DAMAGE block 2 of uboot_a while uboot_b is torn"
 	echo "mark $(cat "$KIT/saved/uboot-a-peb") 9 127" > "$CTL" || bad mark
@@ -468,6 +470,397 @@ uboot_second() {
 	fill uboot_a uboot-new 0
 	fill uboot_b uboot-new 1
 	outside
+	leave
+}
+
+pair() {
+	PAIR="$KIT/$1 $(sum "$KIT/$1") $KIT/$2 $(sum "$KIT/$2")"
+}
+
+no_pair() {
+	refuse "the pair $1 $2" "$3" write-pair "$KIT/$1" "$(sum "$KIT/$1")" "$KIT/$2" "$(sum "$KIT/$2")"
+}
+
+holding() {
+	for entry; do
+		run "${entry%:*} holds ${entry#*:}" "" verify "${entry%:*}" 1032192 "$(sum "$KIT/${entry#*:}")"
+	done
+}
+
+pair_cut() {
+	attach
+	no_pair pair-b pair-a "is stamped for slot b, not for slot a"
+	no_pair pair-a pair-a "is stamped for slot a, not for slot b"
+	no_pair pair-a other-b "differ in more than the slot"
+	no_pair pair-a later-b "are different builds"
+	no_pair pair-a label-b "are different builds"
+	no_pair pair-a uboot-new "uboot-new has no slot stamp"
+	no_pair uboot-new uboot-new "uboot-new has no slot stamp"
+	no_pair stamp-v3 pair-b "declares anti-rollback-version 3"
+	no_pair stamp-letter pair-b "without a slot"
+	no_pair stamp-zero pair-b "without a sequence"
+	no_pair stamp-label pair-b "damaged label"
+	no_pair stamp-id pair-b "whose id does not belong to this loader"
+	no_pair stamp-twice pair-b "more than one slot stamp"
+	no_pair stamp-hash pair-b "is damaged, /images/kernel-1/hash-1 is wrong"
+	no_pair stamp-broken pair-b "is damaged, /images/kernel-1/hash-1 is wrong"
+	no_pair stamp-no-hash pair-b "has no hash of its loader"
+	no_pair stamp-outside pair-b "has a slot stamp outside its loader"
+	no_pair stamp-second pair-b "foreign node /configurations/conf-2"
+	no_pair stamp-fdt pair-b "foreign property /configurations/conf-1:fdt"
+	no_pair stamp-image pair-b "not an ARM64 image"
+	no_pair stamp-offset pair-b "foreign property /images/kernel-1:data-offset"
+	no_pair stamp-md5 pair-b "a hash that is not sha256, sha1 or crc32"
+	no_pair stamp-far-branch pair-b "does not begin with a branch into itself"
+	refuse "a pair with a wrong hash" "does not have the expected SHA-256" write-pair \
+		"$KIT/pair-a" "$(sum "$KIT/pair-a")" "$KIT/pair-b" "$(sum "$KIT/pair-a")"
+	between
+}
+
+between() {
+	pair pair-a pair-b
+	cut_power "vid 5 none" 2147479551 write-pair $PAIR
+	busybox grep -q "VERIFIED uboot_a" /tmp/out && ! busybox grep -q "VERIFIED uboot_b" /tmp/out || bad "the cut is not between the loaders"
+	finish "PHASE PASSED"
+}
+
+pair_undo() {
+	attach
+	busybox grep -q "volume 1 uboot_b upd_marker 0" /tmp/out || bad "the cut came after the start of uboot_b"
+	holding uboot_a:pair-a uboot_b:uboot-new
+	pair pair-a pair-b
+	fails "half a pair" "uboot_b does not hold this file" verify-pair $PAIR
+	run "rollback begin" "" rollback begin
+	busybox grep -q "order: uboot_a, uboot_b, slot a" /tmp/out || bad "the rollback has another order"
+	undo uboot_a uboot-new 0
+	undo uboot_b uboot-new ""
+	busybox grep -q "next rollback step: system_a" /tmp/out || bad "the loaders are not rolled back"
+	outside
+	leave
+}
+
+pair_again() {
+	attach
+	between
+}
+
+pair_torn() {
+	attach
+	holding uboot_a:pair-a uboot_b:uboot-new
+	pair pair-a pair-b
+	cut_power "data 100 part" 1 write-pair $PAIR
+	busybox grep -q "uboot_a already holds this file" /tmp/out || bad "uboot_a was written again"
+	finish "PHASE PASSED"
+}
+
+pair_back() {
+	attach
+	busybox grep -q "volume 1 uboot_b upd_marker 1" /tmp/out || bad "uboot_b has no update marker after the cut"
+	pair pair-a pair-b
+	fails "a torn half" "uboot_b does not hold this file" verify-pair $PAIR
+	pair older-a pair-b
+	refuse "a pair whose uboot_b is another build" "are different builds" write-pair $PAIR
+	run "rollback begin" "" rollback begin
+	busybox grep -q "order: uboot_b, uboot_a, slot a" /tmp/out || bad "the rollback has another order"
+	refuse "the only sound loader first" "the next rollback step is uboot_b" rollback uboot_a "$KIT/uboot-new" "$(sum "$KIT/uboot-new")"
+	undo uboot_b uboot-new 1
+	undo uboot_a uboot-new 0
+	outside
+	leave
+}
+
+pair_write() {
+	attach
+	pair pair-a pair-b
+	run "write the pair" "0 1" write-pair $PAIR
+	busybox grep -q "VERIFIED PAIR" /tmp/out || bad "the pair was not verified"
+	pair pair-a pair-b
+	run "verify the pair" "" verify-pair $PAIR
+	pair pair-a pair-b
+	run "write the pair again" "" write-pair $PAIR
+	pair older-a older-b
+	run "write another pair" "0 1" write-pair $PAIR
+	refuse "one half alone" "use: opendot-flash write-pair" write uboot_b "$KIT/pair-b" "$(sum "$KIT/pair-b")"
+	run "rollback begin" "" rollback begin
+	pair pair-a pair-b
+	refuse "a pair in a rollback" "a rollback is in progress" write-pair $PAIR
+	refuse "the wrong half" "is stamped for slot b, not for slot a" rollback uboot_a "$KIT/pair-b" "$(sum "$KIT/pair-b")"
+	undo uboot_a pair-a 0
+	refuse "the half of another pair" "uboot_a does not hold the other half of this pair, the two loaders are different builds" \
+		rollback uboot_b "$KIT/older-b" "$(sum "$KIT/older-b")"
+	refuse "a loader without a stamp" "uboot_a does not hold this file yet" rollback uboot_b "$KIT/uboot-old" "$(sum "$KIT/uboot-old")"
+	undo uboot_b pair-b 1
+	pair pair-a pair-b
+	run "verify the pair after the rollback" "" verify-pair $PAIR
+	outside
+	leave
+}
+
+put() {
+	printf "$(echo "$3" | busybox sed 's/../\\x&/g')" | busybox dd of="$1" bs=1 seek="$2" conv=notrunc 2> /dev/null
+}
+
+get() {
+	busybox tail -c "+$(($2 + 1))" "$1" | busybox head -c "$3" | busybox hexdump -v -e '1/1 "%02x"'
+}
+
+crc() {
+	printf '%08x' $((0x$(busybox crc32) ^ 0xffffffff))
+}
+
+craft() {
+	busybox cp "$1" "$2"
+	ahead=$4
+	if [ "$3" = none ]; then
+		put "$2" 4960 00000000
+	elif [ "$3" != keep ]; then
+		put "$2" 4965 "$3"
+	fi
+	if [ "${5:-}" = copy ] || [ "$(get "$1" 2054 1)" = 01 ]; then
+		busybox tail -c +4097 "$2" > /tmp/data
+		busybox head -c 258048 /dev/zero | busybox tr '\0' '\377' > /tmp/erased
+		used=$(busybox cmp -l /tmp/data /tmp/erased | busybox tail -n 1 | busybox awk '{ print $1 }')
+		used=$(((used + 2047) / 2048 * 2048))
+		put "$2" 2054 01
+		put "$2" 2068 "$(printf '%08x' "$used")0000000000000000$(busybox head -c "$used" /tmp/data | crc)"
+	fi
+	if [ "${6:-}" = blank ]; then
+		busybox head -c 4096 "$2" > /tmp/head
+		busybox head -c 258048 /dev/zero | busybox tr '\0' '\377' | busybox cat /tmp/head - > "$2"
+	fi
+	put "$2" 2088 "$(printf '%016x' $((0x$(get "$2" 2088 8) + ahead)))"
+	seal "$2"
+}
+
+seal() {
+	put "$1" 2108 "$(busybox tail -c +2049 "$1" | busybox head -c 60 | crc)"
+}
+
+state() {
+	mkdir -p /tmp/state
+	busybox cp "$KIT/pair-a" /tmp/state/uboot_a
+	busybox cp "$KIT/pair-b" /tmp/state/uboot_b
+	busybox cp "$KIT/misc-settled" /tmp/state/misc
+	busybox cp "$KIT/saved/state" /tmp/state/SHA256SUMS
+	STATE="/tmp/state $(sum "$KIT/saved/state")"
+}
+
+restore() {
+	run "bench restore" "$1" bench restore $STATE
+	pair pair-a pair-b
+	run "the pair is back" "" verify-pair $PAIR
+	outside
+}
+
+raw_state() {
+	run detach "" detach
+	raw_look
+}
+
+raw_look() {
+	run "block status" "" block status "$(unit)"
+	[ "$(busybox grep -c ' misc 0 in block ' /tmp/out)" -eq 1 ] || bad "misc is not in one block"
+	misc=$(busybox sed -n 's/.* misc 0 in block \([0-9]*\),.*/\1/p' /tmp/out)
+	loader_b=$(busybox sed -n 's/.* uboot_b 0 in block \([0-9]*\),.*/\1/p' /tmp/out)
+	front=$(busybox sed -n 's/.*next to misc: \([0-9]*\) in front.*/\1/p' /tmp/out)
+	behind=$(busybox sed -n 's/.*in front of it, \([0-9]*\) behind.*/\1/p' /tmp/out)
+	[ -n "$loader_b" ] && [ "$front" -lt "$misc" ] && [ "$misc" -lt "$behind" ] || bad "block status is not complete"
+	rm -f /tmp/misc.raw
+	run "save block $misc" "" block save "$(unit)" "$misc" /tmp/misc.raw
+}
+
+raw_write() {
+	run "$1" "$2" block write "$(unit)" "$3" "$4" "$(sum "$4")" $STATE
+	busybox awk -v peb="$3" '$1 == "erase" { n++ } $1 != "read" && $2 != peb { other = 1 } END { exit other || n != 1 }' "$LOG" ||
+		bad "$1 touched another block"
+}
+
+no_block() {
+	refuse "$1" "$2" block write "$(unit)" "$3" "$4" "$(sum "$4")" $STATE
+}
+
+record_is() {
+	[ "$(get "$(node misc)" 864 8)" = "$1" ] || bad "misc has the record $(get "$(node misc)" 864 8), not $1"
+	echo "OK UBI took the record $1"
+}
+
+bench_save() {
+	attach
+	refuse "a saved state that is not there" "is not a directory" bench break uboot_b "$KIT/pair-b-broken" "$(sum "$KIT/pair-b-broken")" /tmp/none "$(sum "$KIT/tiny")"
+	run "bench save" "" bench save /tmp/state
+	export_file state /tmp/state/SHA256SUMS
+	for entry in uboot_a:pair-a uboot_b:pair-b misc:misc-settled; do
+		busybox cmp "/tmp/state/${entry%:*}" "$KIT/${entry#*:}" || bad "the saved ${entry%:*} differs"
+	done
+	STATE="/tmp/state $(sum /tmp/state/SHA256SUMS)"
+	refuse "bench save again" "already exists" bench save /tmp/state
+	broken="$KIT/pair-b-broken $(sum "$KIT/pair-b-broken")"
+	refuse "break the started loader" "misc starts slot a, only the other loader can be broken" \
+		bench break uboot_a "$KIT/pair-a-broken" "$(sum "$KIT/pair-a-broken")" $STATE
+	refuse "break with another build" "in exactly one byte" bench break uboot_b "$KIT/other-b" "$(sum "$KIT/other-b")" $STATE
+	refuse "break misc" "only uboot_a or uboot_b" bench break misc $broken $STATE
+	refuse "break with a wrong saved state" "is not the state that was saved" bench break uboot_b $broken /tmp/state "$(sum "$KIT/tiny")"
+	busybox cp /tmp/state/misc /tmp/misc
+	put /tmp/state/misc 9000 00
+	refuse "a damaged saved state" "misc is damaged" bench restore $STATE
+	busybox cp /tmp/misc /tmp/state/misc
+	busybox sed 's/^.* idme_nand$/'"$(sum "$KIT/tiny")"'  idme_nand/' /tmp/state/SHA256SUMS > /tmp/sums
+	busybox cp /tmp/state/SHA256SUMS /tmp/right
+	busybox cp /tmp/sums /tmp/state/SHA256SUMS
+	refuse "the saved state of another unit" "was saved on another unit" bench restore /tmp/state "$(sum /tmp/sums)"
+	busybox cp /tmp/right /tmp/state/SHA256SUMS
+	refuse "raw blocks while UBI is attached" "ubi0 is attached" block status "$(unit)"
+	busybox head -c 262144 /dev/zero > /tmp/dump
+	refuse "a raw write while UBI is attached" "ubi0 is attached" block write "$(unit)" 5 /tmp/dump "$(sum /tmp/dump)" $STATE
+	run "rollback begin" "" rollback begin
+	refuse "a bench check in a rollback" "a rollback is in progress" bench restore $STATE
+	leave
+}
+
+raw_add() {
+	attach
+	state
+	raw_state
+	refuse "raw blocks of another unit" "this is another unit" block status "$(sum "$KIT/tiny")"
+	craft /tmp/misc.raw /tmp/new.raw 8e1f 1
+	craft /tmp/misc.raw /tmp/same.raw 8e1f 0
+	craft /tmp/misc.raw /tmp/record.raw 9f9e 1
+	craft /tmp/misc.raw /tmp/far.raw 8e1f 1001
+	busybox cp /tmp/new.raw /tmp/outside.raw
+	put /tmp/outside.raw 9000 00
+	busybox cp /tmp/new.raw /tmp/header.raw
+	put /tmp/header.raw 2108 00000000
+	busybox cp /tmp/new.raw /tmp/volume.raw
+	put /tmp/volume.raw 2056 00000004
+	seal /tmp/volume.raw
+	no_block "a record that is no bench check" "the record 9f9e is not one of the bench checks" "$behind" /tmp/record.raw
+	no_block "a change outside the record" "changes misc outside the record" "$behind" /tmp/outside.raw
+	no_block "a damaged header" "has no valid UBI volume header" "$behind" /tmp/header.raw
+	no_block "a block of idme_nand" "does not belong to misc, uboot_a or uboot_b" "$behind" /tmp/volume.raw
+	no_block "a far sequence number" "the sequence number must be 0 to 1000" "$behind" /tmp/far.raw
+	no_block "the same sequence number twice" "an added block needs a higher sequence number" "$behind" /tmp/same.raw
+	no_block "a block in use" "is not free" "$loader_b" /tmp/new.raw
+	refuse "save another volume" "does not belong to misc" block save "$(unit)" "$front" /tmp/none.raw
+	raw_write "a newer misc behind the old one" 6 "$behind" /tmp/new.raw
+	refuse "a third misc" "is 2 times in the NAND, not once" block write "$(unit)" "$front" /tmp/new.raw "$(sum /tmp/new.raw)" $STATE
+	attach
+	record_is 00414242018e1f00
+	restore 6
+	raw_state
+	craft /tmp/misc.raw /tmp/new.raw 8e1f 1
+	raw_write "a newer misc in front of the old one" 6 "$front" /tmp/new.raw
+	attach
+	record_is 00414242018e1f00
+	restore 6
+	leave
+}
+
+raw_copy() {
+	attach
+	state
+	raw_state
+	craft /tmp/misc.raw /tmp/blank.raw keep 1 copy blank
+	raw_write "a newer blank misc with the copy flag in front" "" "$front" /tmp/blank.raw
+	attach
+	outside
+	raw_state
+	craft /tmp/misc.raw /tmp/copied.raw keep 0 copy
+	busybox cp /tmp/copied.raw /tmp/checksum.raw
+	put /tmp/checksum.raw 2080 00000000
+	seal /tmp/checksum.raw
+	no_block "a wrong data checksum" "has a wrong checksum of its data" "$misc" /tmp/checksum.raw
+	raw_write "misc with the copy flag" 6 "$misc" /tmp/copied.raw
+	run "save a block of uboot_b" "" block save "$(unit)" "$loader_b" /tmp/loader.raw
+	craft /tmp/loader.raw /tmp/copied-b.raw keep 0 copy
+	busybox cp /tmp/loader.raw /tmp/data-b.raw
+	put /tmp/data-b.raw 90000 00
+	no_block "other data in a loader" "the data of a loader block must stay as it is" "$loader_b" /tmp/data-b.raw
+	craft /tmp/loader.raw /tmp/later-b.raw keep 1
+	no_block "a second block of a loader" "can only be replaced in place" "$behind" /tmp/later-b.raw
+	raw_write "uboot_b with the copy flag" 1 "$loader_b" /tmp/copied-b.raw
+	run "block status" "" block status "$(unit)"
+	[ "$(busybox grep -c 'copy flag 01' /tmp/out)" -eq 2 ] && busybox grep -q "uboot_b is sound" /tmp/out || bad "the copy flags are not there"
+	attach
+	outside
+	restore ""
+	leave
+}
+
+raw_break() {
+	attach
+	state
+	run "break uboot_b" 1 bench break uboot_b "$KIT/pair-b-broken" "$(sum "$KIT/pair-b-broken")" $STATE
+	run "break uboot_b again" "" bench break uboot_b "$KIT/pair-b-broken" "$(sum "$KIT/pair-b-broken")" $STATE
+	raw_state
+	busybox grep -q "SAVED block" /tmp/out || bad "misc was not saved"
+	craft /tmp/misc.raw /tmp/new.raw 1f8e 1
+	no_block "arm slot a without a way back" "needs a sound uboot_b as the way back" "$misc" /tmp/new.raw
+	craft /tmp/misc.raw /tmp/new.raw 0000 1
+	no_block "no priorities with a broken loader" "needs two sound loaders" "$misc" /tmp/new.raw
+	craft /tmp/misc.raw /tmp/new.raw 8e1f 1
+	raw_write "arm the broken slot b" 6 "$misc" /tmp/new.raw
+	attach
+	record_is 00414242018e1f00
+	refuse "save an armed state" "uboot_b is not a sound loader" bench save /tmp/armed
+	restore "1 6"
+	run "break uboot_b for the cut" 1 bench break uboot_b "$KIT/pair-b-broken" "$(sum "$KIT/pair-b-broken")" $STATE
+	raw_state
+	craft /tmp/misc.raw /tmp/new.raw 8e1f 1
+	cut_power "data 1 none" 6 block write "$(unit)" "$misc" /tmp/new.raw "$(sum /tmp/new.raw)" $STATE
+	finish "PHASE PASSED"
+}
+
+raw_restore() {
+	attach
+	state
+	refuse "save a torn state" "uboot_b is not a sound loader" bench save /tmp/torn
+	restore "1 6"
+	raw_state
+	craft /tmp/misc.raw /tmp/new.raw 8e1f 1
+	quiet
+	echo "arm fail erase 1 none 1 -1" > "$CTL" || bad arm
+	fails "an erase error in misc" "block $misc cannot be erased" block write "$(unit)" "$misc" /tmp/new.raw "$(sum /tmp/new.raw)" $STATE
+	busybox awk '$1 != "read" && $1 != "erase" { exit 1 }' "$LOG" || bad "something was written after the failed erase"
+	quiet
+	echo "arm fail ec 1 none 1 -1" > "$CTL" || bad arm
+	fails "a write error in misc" "writing page 0 of block $misc" block write "$(unit)" "$misc" /tmp/new.raw "$(sum /tmp/new.raw)" $STATE
+	busybox awk -v peb="$misc" '$1 != "read" && $2 != peb { exit 1 }' "$LOG" || bad "the failed write touched another block"
+	run "status without misc" "" attach "$(unit)"
+	restore 6
+	raw_state
+	craft /tmp/misc.raw /tmp/new.raw none 1
+	raw_write "misc without a record" 6 "$misc" /tmp/new.raw
+	attach
+	record_is 00000000018f8e00
+	restore 6
+	leave
+}
+
+raw_first() {
+	attach
+	state
+	busybox cp "$KIT/misc-settled" /tmp/committed
+	put /tmp/committed 869 8e8f
+	ubiupdatevol "$(node misc)" /tmp/committed || bad "committing slot b"
+	run "bench save with slot b committed" "" bench save /tmp/second
+	STATE="/tmp/second $(sum /tmp/second/SHA256SUMS)"
+	refuse "break the committed loader" "misc starts slot b" bench break uboot_b "$KIT/pair-b-broken" "$(sum "$KIT/pair-b-broken")" $STATE
+	run "break uboot_a" 0 bench break uboot_a "$KIT/pair-a-broken" "$(sum "$KIT/pair-a-broken")" $STATE
+	raw_state
+	craft /tmp/misc.raw /tmp/new.raw 8e1f 1
+	no_block "arm slot b without a way back" "needs a sound uboot_a as the way back" "$misc" /tmp/new.raw
+	craft /tmp/misc.raw /tmp/new.raw 1f8e 1
+	raw_write "arm the broken slot a" 6 "$misc" /tmp/new.raw
+	attach
+	record_is 00414242011f8e00
+	run "bench restore" "0 6" bench restore $STATE
+	record_is 00414242018e8f00
+	raw_state
+	craft /tmp/misc.raw /tmp/new.raw 0000 1
+	raw_write "two empty slots in the record" 6 "$misc" /tmp/new.raw
+	attach
+	state
+	restore 6
 	leave
 }
 
@@ -632,6 +1025,8 @@ slot_b)
 	leave
 	;;
 provision_early | provision_late | cut_cache | record_b | forward_a | uboot_first | uboot_cut | uboot_second | \
+	pair_cut | pair_undo | pair_again | pair_torn | pair_back | pair_write | \
+	bench_save | raw_add | raw_copy | raw_break | raw_restore | raw_first | \
 	rollback_cut | rollback_cache | rollback_swap | rollback_end | no_files | no_files_end | rollback_again) "$phase" ;;
 *) bad "unknown phase $phase" ;;
 esac

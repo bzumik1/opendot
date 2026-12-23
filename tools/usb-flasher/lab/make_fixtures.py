@@ -7,11 +7,15 @@ from pathlib import Path
 import struct
 import sys
 import tarfile
+import zlib
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from make_record import LEB, build_id, image, record
 
 UBOOT = 4 * LEB
+LOAD = 0x44E00000
+STAMP = b"OpenDot U-Boot 1"
+STAMP_AT = 2048
 
 
 def noise(name, size):
@@ -54,10 +58,19 @@ def fit(name, size):
                 ("configurations", [("default", b"conf-1\0"), ("conf-1", [("kernel", b"kernel-1\0")])])], size)
 
 
-def container(name, configurations=(("conf-1", 2),), image=(), length=4, extra=()):
-    kernel = [("description", b"fixture\0"), ("data", noise(name, 700001)), ("arch", b"arm64\0"),
-              ("compression", b"none\0"), ("load", u32(0x44E00000)), ("entry", u32(0x44E00000)), *image,
-              ("hash-1", [("algo", b"sha256\0"), ("value", noise(name + " hash", 32))])]
+def digest(kind, data):
+    if kind == "crc32":
+        return u32(zlib.crc32(data))
+    return hashlib.new(kind, data).digest()
+
+
+def container(name, configurations=(("conf-1", 2),), image=(), length=4, extra=(), data=None, hashes=("sha256",), spoilt=0):
+    data = noise(name, 700001) if data is None else data
+    values = [bytes([value[0] ^ spoilt]) + value[1:] for value in (digest(kind, data) for kind in hashes)]
+    kernel = [("description", b"fixture\0"), ("data", data), ("arch", b"arm64\0"),
+              ("compression", b"none\0"), ("load", u32(LOAD)), ("entry", u32(LOAD)), *image,
+              *((f"hash-{number}", [("value", value), ("algo", kind.encode() + b"\0")])
+                for number, (kind, value) in enumerate(zip(hashes, values), 1))]
     parts = [("default", b"conf-1\0")]
     for label, version in configurations:
         declared = [] if version is None else [("anti-rollback-version", u32(version).rjust(length, b"\0"))]
@@ -67,6 +80,78 @@ def container(name, configurations=(("conf-1", 2),), image=(), length=4, extra=(
 
 def packed(data):
     return data.ljust(UBOOT, b"\0")
+
+
+def loader(build, slot, sequence=5, label=b"0.5.0", change=b"", number=None, magic=b"ARM\x64", branch=0x14000400):
+    data = bytearray(noise(build, 700004))
+    data[:4] = struct.pack("<I", branch)
+    data[56:60] = magic
+    data[64:72] = struct.pack("<Q", LOAD)
+    data[STAMP_AT:STAMP_AT + 64] = struct.pack("<16sI", STAMP, sequence) + slot + label.ljust(11, b"\0") + bytes(32)
+    if change:
+        data[4096:4096 + len(change)] = change
+    data[STAMP_AT + 32:STAMP_AT + 64] = number or hashlib.sha256(data).digest()
+    return bytes(data)
+
+
+def half(build, slot, configurations=(("conf-1", 2),), image=(), extra=(), hashes=("sha256",), spoilt=0, **stamp):
+    return packed(container(build, configurations, image, extra=extra, hashes=hashes, spoilt=spoilt,
+                            data=loader(build, slot, **stamp)))
+
+
+def broken(data):
+    changed = bytearray(data)
+    changed[data.index(STAMP) - 1] ^= 1
+    return bytes(changed)
+
+
+def pairs():
+    three = ("sha256", "sha1", "crc32")
+    return {
+        "pair-a": half("pair", b"a"), "pair-b": half("pair", b"b"),
+        "older-a": half("older", b"a", sequence=4, label=b"0123456789a", hashes=three),
+        "older-b": half("older", b"b", sequence=4, label=b"0123456789a", hashes=three),
+        "other-b": half("other", b"b"), "later-b": half("pair", b"b", sequence=6), "label-b": half("pair", b"b", label=b"0.5.1"),
+    }
+
+
+def stamped():
+    nested = [("value", digest("sha256", loader("pair", b"a"))), ("algo", b"sha256\0"), ("inner", [("note", b"x\0")])]
+    return {
+        "stamp-v3": half("pair", b"a", (("conf-1", 3),)),
+        "stamp-letter": half("pair", b"c"),
+        "stamp-zero": half("pair", b"a", sequence=0),
+        "stamp-label": half("pair", b"a", label=b"0.5\0x"),
+        "stamp-no-label": half("pair", b"a", label=b""),
+        "stamp-id": half("pair", b"a", number=noise("id", 32)),
+        "stamp-twice": half("pair", b"a", change=STAMP),
+        "stamp-hash": half("pair", b"a", spoilt=1),
+        "stamp-broken": broken(half("pair", b"a")),
+        "stamp-no-hash": half("pair", b"a", hashes=()),
+        "stamp-outside": packed(container("outside", image=[("note", b"x" + STAMP + b"\0")],
+                                          data=loader("outside", b"a").replace(STAMP, bytes(16)))),
+        "stamp-second": half("pair", b"a", (("conf-1", 2), ("conf-2", 2))),
+        "stamp-fdt": half("pair", b"a", extra=[("fdt", b"fdt-1\0")]),
+        "stamp-image": half("pair", b"a", magic=b"ARMx"),
+        "stamp-offset": half("pair", b"a", image=[("data-offset", u32(0))]),
+        "stamp-position": half("pair", b"a", image=[("data-position", u32(0))]),
+        "stamp-size": half("pair", b"a", image=[("data-size", u32(700004))]),
+        "stamp-elsewhere": half("pair", b"a", image=[("anti-rollback-version", u32(2))]),
+        "stamp-md5": half("pair", b"a", hashes=("sha256", "md5")),
+        "stamp-nested": half("pair", b"a", image=[("hash-0", nested)]),
+        "stamp-same-node": half("pair", b"a", image=[("hash-1", nested[:2])]),
+        "stamp-same-property": half("pair", b"a", image=[("description", b"other\0")]),
+        "stamp-no-branch": half("pair", b"a", branch=0xD503201F),
+        "stamp-near-branch": half("pair", b"a", branch=0x14000011),
+        "stamp-far-branch": half("pair", b"a", branch=0x14000000 | 700004 // 4),
+        "stamp-back-branch": half("pair", b"a", branch=0x17FFFFFF),
+    }
+
+
+def misc():
+    data = bytearray(noise("misc", 8192))
+    data[0x360:0x368] = bytes.fromhex("0041424201") + bytes((0x8F, 0x8E, 0))
+    return bytes(data).ljust(LEB, b"\xff")
 
 
 def containers():
@@ -88,6 +173,7 @@ def containers():
         "uboot-behind": good.ljust(UBOOT - 1, b"\0") + b"x",
         "uboot-cut": good[:4] + u32(UBOOT + 4) + packed(good)[8:],
         "uboot-structure": packed(good[:36] + u32(struct.unpack_from(">I", good, 36)[0] - 4) + good[40:]),
+        "uboot-hash": packed(container("hash", spoilt=1)),
         "uboot-noise": bytes.fromhex("d00dfeed") + noise("noise", UBOOT - 4),
     }
 
@@ -151,6 +237,8 @@ def main():
     files = {
         "uboot-old": packed(container("uboot-old")), "uboot-new": packed(container("uboot-new")),
         "uboot-bare": container("uboot-bare"), **containers(),
+        **pairs(), **stamped(), "pair-a-broken": broken(half("pair", b"a")), "pair-b-broken": broken(half("pair", b"b")),
+        "misc-settled": misc(),
         "fit-old": fit("fit-old", 5697536), "fit-a": fit("fit-a", 6100000), "fit-b": fit("fit-b", 6200001),
         "system-old-a": system("system-old-a", 5 * LEB), "system-old-b": system("system-old-b", 3 * LEB + 4096),
         "system-a": real, "system-b": system("system-b", 9 * LEB + 8192), "tiny": b"tiny",
