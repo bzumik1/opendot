@@ -106,9 +106,9 @@ The verifier reads the files that Git tracks or would track, so an untracked fil
 | `workflow-trigger` | `pull_request_target` or `workflow_run`: they run a pull request's code with the repository's token. |
 | `artifact-upload` | An `actions/upload-artifact` path that does not end in one of `artifact_suffixes` (`.log`, `.config`, `.manifest`, `SHA256SUMS`: `E8-01`), an upload without a path, another action whose name says that it uploads, releases, publishes or deploys, or `gh release create` and `gh release upload` in a script. |
 | `image-not-pinned` | A job container, a service, a `docker://` action, a `FROM` line, a `docker pull` or `podman pull`, or the name of an image on a public registry in a script, without `@sha256:` and 64 digits. A pulled variable passes when every value assigned to it in the file has a digest. |
-| `download-unverified` | A `curl` or `wget` whose file no later line of the same file or job checks: `sha256sum`, `sha512sum`, `shasum -a 256` or `openssl dgst -sha256` that names the downloaded file, together with a comparison (`-c`, `--check`, `--status`, `=`, `grep`, `cmp`, `diff`) on that line, or on a later line that uses the variable which took the hash. A download to standard output is checked in its own line. Also an `ADD` of an address without `--checksum=sha256:` in a container file. |
+| `download-unverified` | A `curl` or `wget` whose file no later line of the same file or job checks: `sha256sum`, `sha512sum`, `shasum -a 256` or `openssl dgst -sha256` that names the downloaded file, together with a comparison on that line, or on a later line that uses the variable which took the hash. A comparison is `-c`, `--check` or `--status` of the hash command, `=`, `==` or `!=` inside `[`, `[[` or `test`, a `grep` for a variable or a hash, `cmp` or `diff`; what `echo` or `printf` prints is none. A download to standard output is checked in its own line. Also an `ADD` of an address without `--checksum=sha256:` in a container file. |
 | `download-piped` | A download piped into a shell or an interpreter. It cannot be accepted. |
-| `clone-unpinned` | A `git clone` of a remote address, given directly or through a variable, with no later `rev-parse` comparison and no `checkout` of a 40-digit commit that names the cloned directory or follows a `cd`, `pushd` or `-C` into it. |
+| `clone-unpinned` | A `git clone` of a remote address, given directly or through a variable, with no later `rev-parse` comparison and no `checkout` of a 40-digit commit in the cloned directory: named by `-C`, `--git-dir` or `--work-tree` on that line, or entered by the last `cd` or `pushd` before it. |
 | `pip-unhashed` | `pip install` without `--require-hashes`. |
 | `cargo-not-locked` | A cargo command that resolves dependencies without `--locked`, `--frozen` or `--offline`, also behind `env`, `nice`, `timeout`, variable assignments or `mise exec ... --`. |
 | `toolchain-unpinned` | `rustup toolchain install`, `default` or `update` with `stable`, `beta` or an undated `nightly` instead of a version. |
@@ -150,7 +150,7 @@ At `42cc947` the verifier reports 0 open and 48 accepted findings: 14 `action-no
 
 ### Limits
 
-The script rules read shell text, they do not run it. A check is tied to its download or clone by the name of the file or directory, as text: a check of a file with the same name in another directory passes, and so does one that a condition skips. A list of checksums (`sha256sum -c SHA256SUMS`) names no downloaded file, so such a download is reported and needs an `accepted` entry with the line of the check as `evidence`. Two findings of one subject on the same line count once. A command behind a wrapper with a valued option (`sudo -u user curl`), inside a quoted string or built from variables is not seen. The verifier does not check that a job selects a Rust version (`D8`) or that apt packages are pinned (`E7-02`). A crate without a usable checksum is reported under `lock-checksum` and again under `license-table`, and an OpenDot crate with a non-commercial licence under `license-non-commercial` and `disclosure-unlisted`. Licences come from the checked-in table and from `legal-info`; the verifier does not read licence texts.
+The script rules read shell text, they do not run it. A check is tied to its download or clone by the name of the file or directory, as text: a check of a file with the same name in another directory passes, and so does one that a condition skips. A list of checksums (`sha256sum -c SHA256SUMS`) names no downloaded file, so such a download is reported and needs an `accepted` entry with the line of the check as `evidence`. The directory of a clone check is followed through `cd`, `pushd` and `popd` as they are written, not through the end of a subshell or a function, and a `popd` always counts as leaving. Two findings of one subject on the same line count once. A command behind a wrapper with a valued option (`sudo -u user curl`), inside a quoted string or built from variables is not seen. The verifier does not check that a job selects a Rust version (`D8`) or that apt packages are pinned (`E7-02`). A crate without a usable checksum is reported under `lock-checksum` and again under `license-table`, and an OpenDot crate with a non-commercial licence under `license-non-commercial` and `disclosure-unlisted`. Licences come from the checked-in table and from `legal-info`; the verifier does not read licence texts.
 
 ## CI
 
@@ -161,7 +161,7 @@ The script rules read shell text, they do not run it. A check is tied to its dow
 | Command | Checks |
 | --- | --- |
 | `python3 -IB tools/generate_sbom_test.py` | 77 tests on fixture trees: lock files, licence normalisation, the use of a crate from fixture dependency graphs and a stand-in cargo, the component table and its evidence, `legal-info` rows, the file listing with and without Git, both document formats, equal output on repeated runs and with files created in another order, and the repository's own tables |
-| `python3 -IB tools/check_supply_chain_test.py` | 163 tests: the YAML reader, every rule with a passing and a failing case, the policy file, accepted and stale entries, the command line, and the repository itself (0 open findings, every rule named in this document, the upload paths of the workflow above) |
+| `python3 -IB tools/check_supply_chain_test.py` | 166 tests: the YAML reader, every rule with a passing and a failing case, the policy file, accepted and stale entries, the command line, and the repository itself (0 open findings, every rule named in this document, the upload paths of the workflow above) |
 | `sh tools/test-build-image-pin.sh` | 11 checks of the Buildroot pin in `tools/build-image.sh` with stand-ins for docker, git and make |
 
 ## Integration 2/2
@@ -183,7 +183,7 @@ Test merges with `git merge-tree`, 23 December 2026. No conflict comes from this
 
 | Branch | Conflicts | Verifier on the merged tree |
 | --- | --- | --- |
-| `t3-hp/integrated-v1-complete` at `60954742` | none | 38 open, all expected; 0 open after the steps below |
+| `t3-hp/integrated-v1-complete` at `434747ce` | none | 38 open, all expected; 0 open after the steps below |
 | `t3-hp/usb-flasher-kit` | none | 0 open |
 | `t3-hp/mega-audit-perfection` | none | 2 `disclosure-unlisted` in `docs/mega-audit-report.md` |
 | `t3-hp/repo-opensource-polish` | `README.md`, `.github/workflows/image.yml` (the base's, with that branch) | after the conflicts are resolved; contained in `t3-hp/integrated-v1-complete` |

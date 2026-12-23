@@ -48,11 +48,17 @@ RELEASE = re.compile(COMMAND + r"gh\s+release\s+(create|upload)\b")
 LOCKED = re.compile(r"(?:^|\s)--(?:locked|frozen|offline)(?:\s|$)")
 PIPED = re.compile(r"\s*\|\s*(?:sudo\s+)?(?:sh|bash|dash|zsh|ash|python3?|perl|ruby|node)\b")
 HASH = re.compile(r"\bsha(?:256|512)sum\b|\bshasum\s+-a\s*(?:256|512)\b|\bopenssl\s+(?:dgst\s+-sha256|sha256)\b")
-COMPARE = re.compile(r"(?:^|[\s\"'(])(?:-c|--check|--status|=|==|!=|grep|cmp|diff)(?:[\s\"')]|$)")
-COMMIT_CHECK = re.compile(r"\brev-parse\b.*(?:=|grep|cmp|test)|\bcheckout\b.*\b[0-9a-f]{40}\b")
+CHECK_FLAG = re.compile(r"\b(?:sha(?:256|512)sum|shasum)\b[^|;&]*?\s(?:-c|--check|--status)(?=[\s\"')]|$)")
+TEST = re.compile(r"(?:^|[\s;&|(!])(?:\[\[?\s[^\]]*?|test\s[^;]*?)\s(?:=|==|!=)\s")
+MATCH = re.compile(r"(?:^|[\s;&|(])grep\s[^|;&]*(?:\$|\b[0-9a-fA-F]{40,}\b)")
+DIFFER = re.compile(r"(?:^|[\s;&|(])(?:cmp|diff)\s")
+PRINTED = re.compile(r"(?:^|(?<=[\s;&|(]))(?:echo|printf)\s[^|;&]*")
+PINNED_CHECKOUT = re.compile(r"\bcheckout\b.*\b[0-9a-f]{40}\b")
+REVISION = re.compile(r"\brev-parse\b")
+MOVE = re.compile(r"(?:^|[\s;&|(])(cd|pushd|popd)(?:[ \t]+([^\s;&|()]+))?")
+INSIDE = re.compile(r"(?:\s-C\s+|--git-dir[=\s]+|--work-tree[=\s]+)([^\s;&|()]+)")
 CAPTURE = re.compile(r"^\s*(?:(?:local|readonly|export)\s+)?([A-Za-z_][A-Za-z0-9_]*)=")
 REDIRECT = re.compile(r"(?<![0-9&>])>{1,2}\s*([^\s;&|<>()]+)")
-ENTER = re.compile(r"(?:^|[\s;&|(])(?:cd|pushd)\s|\s-C\s")
 FROM = re.compile(r"^\s*FROM\s+((?:--\S+\s+)*)(\S+)(?:\s+AS\s+(\S+))?\s*$", re.IGNORECASE)
 ADD = re.compile(r"^\s*ADD\s+(.*\bhttps?://\S+.*)$", re.IGNORECASE)
 REGISTRY = re.compile(
@@ -622,8 +628,17 @@ def later(lines, index, offset):
     return [lines[index][1][offset:]] + [body for _, body in lines[index + 1 :]]
 
 
-def checksum_check(body):
-    return bool(HASH.search(body) and COMPARE.search(body))
+def compares(body):
+    rest = PRINTED.sub(" ", body)
+    return bool(CHECK_FLAG.search(body) or TEST.search(rest) or MATCH.search(rest) or DIFFER.search(rest))
+
+
+def commit_check(body):
+    pinned = PINNED_CHECKOUT.search(body)
+    if pinned:
+        return pinned.start()
+    revision = REVISION.search(body)
+    return revision.start() if revision and compares(body) else None
 
 
 def download_target(tool, found, command):
@@ -652,17 +667,17 @@ def download_target(tool, found, command):
     return None if target in ("-", "/dev/null", "/dev/stdout") else target
 
 
-def download_checked(texts, target):
+def download_checked(texts, target, whole):
     if target is None:
-        return checksum_check(texts[0])
+        return bool(HASH.search(texts[0]) and compares(whole))
     wanted = names(target)
     for position, body in enumerate(texts):
         if not HASH.search(body) or not mentions(body, wanted):
             continue
-        if COMPARE.search(body):
+        if compares(body):
             return True
         capture = CAPTURE.match(body)
-        if capture and any(COMPARE.search(other) and mentions(other, {"$" + capture.group(1)}) for other in texts[position + 1 :]):
+        if capture and any(compares(other) and mentions(other, {"$" + capture.group(1)}) for other in texts[position + 1 :]):
             return True
     return False
 
@@ -680,9 +695,18 @@ def clone_checked(texts, target):
         return False
     wanted, entered = names(target), False
     for body in texts:
-        entered = entered or bool(ENTER.search(body) and mentions(body, wanted))
-        if COMMIT_CHECK.search(body) and (entered or mentions(body, wanted)):
-            return True
+        position = commit_check(body)
+        moves = [(move.start(), move.group(1) != "popd" and mentions(move.group(2) or "", wanted)) for move in MOVE.finditer(body)]
+        for start, inside in moves:
+            if position is None or start < position:
+                entered = inside
+        if position is not None:
+            named = [mentions(word, wanted) for word in INSIDE.findall(body)]
+            if any(named) or (not named and entered):
+                return True
+        for start, inside in moves:
+            if position is not None and start > position:
+                entered = inside
     return False
 
 
@@ -701,7 +725,7 @@ def scan_commands(report, relative, lines, context):
             command = body[match.end() :][: command_end(body[match.end() :])]
             if PIPED.match(rest):
                 report.add("download-piped", relative, subject, f"{match.group(1)} output runs as a program", line)
-            elif not download_checked(later(lines, index, match.end()), download_target(match.group(1), found, command)):
+            elif not download_checked(later(lines, index, match.end()), download_target(match.group(1), found, command), body):
                 report.add("download-unverified", relative, subject, f"no checksum check follows this {match.group(1)}", line)
         for match in CLONE.finditer(body):
             found, _ = command_words(body, match.end())

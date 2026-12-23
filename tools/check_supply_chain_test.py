@@ -489,6 +489,30 @@ class Downloads(Case):
         self.assertEqual(self.script(f'[ "$(curl -fsSL {URL} | sha256sum | cut -c1-64)" = "{SUM}" ]\n'), [])
         self.assertEqual(self.script(f'curl -fsSL {URL} | tar -xz\necho "{SUM}  tool" | sha256sum -c -\n'), [("download-unverified", "tools/fetch.sh", URL)])
 
+    def test_a_printed_or_logged_hash_is_no_check(self):
+        for check_line in (
+            'sum=$(sha256sum tool.tar.gz | cut -d" " -f1)\necho "tool sha256 = $sum"',
+            'sum=$(sha256sum tool.tar.gz | cut -d" " -f1)\nprintf "%s = %s\\n" tool "$sum"',
+            "sha256sum tool.tar.gz | tee -a build.log | grep -q .",
+            'echo "sha256 = $(sha256sum tool.tar.gz)"',
+            "sha256sum tool.tar.gz >sums\nsh -c 'cat sums'",
+            "kind=sha256sum\nsha256sum tool.tar.gz",
+            f'curl -fsSL {URL} | sha256sum | tee sums; echo "sum = ok"',
+        ):
+            self.assertEqual(self.script(f"curl -fsSLo tool.tar.gz {URL}\n{check_line}\n")[:1], [("download-unverified", "tools/fetch.sh", URL)], check_line)
+
+    def test_a_hash_is_compared_in_a_test_or_by_a_tool(self):
+        for check_line in (
+            f'sha256sum tool.tar.gz | grep -q "^{SUM} "',
+            'sha256sum tool.tar.gz | grep -qF "$expected"',
+            'sha256sum tool.tar.gz | cut -d" " -f1 | cmp - expected.sum',
+            'diff <(sha256sum tool.tar.gz) expected.sum',
+            f'if [[ $(sha256sum tool.tar.gz) != "{SUM}  tool.tar.gz" ]]; then exit 1; fi',
+            f'sum=$(sha256sum tool.tar.gz | cut -d" " -f1)\nif ! test "$sum" == "{SUM}"; then exit 1; fi',
+            f'sum=$(sha256sum tool.tar.gz | cut -d" " -f1)\necho "$sum" | grep -q {SUM}',
+        ):
+            self.assertEqual(self.script(f"curl -fsSLo tool.tar.gz {URL}\n{check_line}\n"), [], check_line)
+
     def test_check_on_the_same_line(self):
         self.assertEqual(self.script(f'curl -fsSLo t {URL} && echo "{SUM}  t" | sha256sum -c -\n'), [])
 
@@ -571,6 +595,21 @@ class Clones(Case):
         self.assertEqual(self.script(f"git clone {remote} src\ngit checkout {COMMIT}\n"), [("clone-unpinned", "tools/fetch.sh", remote)])
         self.assertEqual(self.script(f"git clone {remote} src\ncd srcs\ngit checkout {COMMIT}\n"), [("clone-unpinned", "tools/fetch.sh", remote)])
         self.assertEqual(self.script(f'remote={remote}\ngit clone "$remote" "$out/src"\ngit -C "$out/src" checkout {COMMIT}\n'), [])
+
+    def test_the_check_runs_in_the_cloned_directory(self):
+        remote, other = "https://example.org/tool.git", "https://example.org/other.git"
+        first = ("clone-unpinned", "tools/fetch.sh", remote)
+        self.assertEqual(self.script(f"git clone {remote} a\ncd a\nmake\ncd ..\ngit clone {other} b\ncd b\ngit checkout {COMMIT}\n"), [first])
+        self.assertEqual(self.script(f"git clone {remote} a\nmake -C a\ngit clone {other} b\ngit -C b checkout {COMMIT}\n"), [first])
+        self.assertEqual(self.script(f'git clone {remote} a\ncd a\n[ "$(git -C /other rev-parse HEAD)" = "{COMMIT}" ]\n'), [first])
+        self.assertEqual(self.script(f"git clone {remote} a\npushd a\npopd\ngit checkout {COMMIT}\n"), [first])
+        self.assertEqual(self.script(f"git clone {remote} a\ncd a\ncd\ngit checkout {COMMIT}\n"), [first])
+        self.assertEqual(self.script(f"git clone {remote} a\n(cd b && git checkout {COMMIT})\n"), [first])
+        self.assertEqual(self.script(f'git clone {remote} a\ncd a\necho "head = $(git rev-parse HEAD)"\n'), [first])
+        self.assertEqual(self.script(f"git clone {remote} a\ncd a\nmake\ngit checkout {COMMIT} && cd ..\n"), [])
+        self.assertEqual(self.script(f"git clone {remote} a\npushd a\ngit checkout {COMMIT}\npopd\n"), [])
+        self.assertEqual(self.script(f'git clone {remote} a\n[ "$(git --git-dir=a/.git rev-parse HEAD)" = "{COMMIT}" ]\n'), [])
+        self.assertEqual(self.script(f'git clone {remote} a\ncd a\ngit rev-parse HEAD | grep -q "$PIN"\n'), [])
 
     def test_branch_checkout_is_no_check(self):
         self.assertEqual(self.script("git clone https://example.org/tool.git src\ngit -C src checkout v1.2\ngit -C src rev-parse HEAD\n"), [("clone-unpinned", "tools/fetch.sh", "https://example.org/tool.git")])
