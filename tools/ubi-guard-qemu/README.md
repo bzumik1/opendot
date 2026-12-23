@@ -6,7 +6,7 @@ Boots Linux 6.12.120 with patch 0018 (`CONFIG_MTD_UBI_OPENDOT_GUARD=y`) on an AR
 
     tools/ubi-guard-qemu/run.sh [-j N] [--only REGEX] [--list]
 
-`run.sh` builds both kernels (cross image, `--network none`, one build at a time under the lock file `GUARD_LOCK`, from the kernel tarball `GUARD_TARBALL`, by default `out/dl/linux/linux-6.12.120.tar.xz`) into `out/ubi-guard/`, then runs `guard_test.py` (`python3 -IB`, standard library only). It builds the guest `/init` (`guest.c`, static) and one DTB per set of `/chosen` properties in the tools image, and runs every QEMU boot in a container with no network, read-only root, no capabilities and 1800m. 98 boots, 81 cases (seed plus 80), about 1.5 to 2 minutes with `-j 3` on a loaded 14-core host. The last line is `RESULT PASS|FAIL cases=… failed=… checks=… time=…`; the exit status is non-zero on any failure, missing case (80 expected without `--only`) or unexpected console output. Logs of every boot: `out/ubi-guard/run/logs/`. After a change of the patch or of `synthnand.c` `build-kernel.sh` rebuilds the kernel tree.
+`run.sh` builds both kernels (cross image, `--network none`, one build at a time under the lock file `GUARD_LOCK`, from the kernel tarball `GUARD_TARBALL`, by default `out/dl/linux/linux-6.12.120.tar.xz`) into `out/ubi-guard/`, then runs `guard_test.py` (`python3 -IB`, standard library only). It builds the guest `/init` (`guest.c`, static) and one DTB per set of `/chosen` properties in the tools image, and runs every QEMU boot in a container with no network, read-only root, no capabilities and 1800m. 98 boots, 81 cases (seed plus 80), about 1.5 to 2 minutes with `-j 3` on a loaded 14-core host. The last line is `RESULT PASS|FAIL cases=… failed=… checks=… time=…`; the exit status is non-zero on any failure, missing case (80 expected without `--only`) or unexpected console output. Logs of every boot: `out/ubi-guard/run/logs/`. After a change of the patch or of `synthnand.c` `build-kernel.sh` rebuilds the kernel tree. `build-kernel.sh userdata` builds the kernel with `CONFIG_MTD_UBI_OPENDOT_GUARD_USERDATA=y` for [`tools/userdata-guard-qemu`](../userdata-guard-qemu/README.md); this lab covers the option off.
 
 ## Proven (guarded kernel)
 
@@ -26,6 +26,10 @@ Boots Linux 6.12.120 with patch 0018 (`CONFIG_MTD_UBI_OPENDOT_GUARD=y`) on an AR
 ## Not covered
 
 Real NAND (bad blocks, bit-flip rates beyond the model), fastmap, UBI on another MTD or with a different PEB size, the real device tree and the stage 1 init, concurrency stress between user space and WL, kernels other than 6.12.120, power cuts during volume table updates, a volume table block that already shows bit flips at the attach, long wear levelling with the volume table held in place, `mtdblock`/`ubiblock` as a writer to a different layer, and the userspace tools (`bootctl`, the updater).
+
+## Known false alarm
+
+On a busy host a case can fail with `flash=2`, `66`, `68`, `130` or `132` instead of `0` on a refused operation on `cache`, with `res=EPERM` and `digest=same`. The guest counts every flash operation between two moments, and the wear-levelling thread sometimes finishes a move or an erase from an earlier, allowed operation in between. With `-j 6` this hit 4 of 210 case runs, and equally often on the kernel before the option `CONFIG_MTD_UBI_OPENDOT_GUARD_USERDATA` existed. Repeat the case; any other difference is real.
 
 ## Stock answers that differ from EPERM
 

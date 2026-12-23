@@ -54,6 +54,17 @@ case "$uboot_updates" in
 	;;
 *) fail "OPENDOT_UBOOT_UPDATES must be 0 or 1" ;;
 esac
+writable=${OPENDOT_WRITABLE_DATA-0}
+case "$writable" in
+0) ;;
+1)
+	fragment=$root/$board/writable-data/linux.fragment
+	expected="$expected $fragment"
+	[ -f "$fragment" ] || fail "missing writable data fragment"
+	set -- "$@" "$fragment"
+	;;
+*) fail "OPENDOT_WRITABLE_DATA must be 0 or 1" ;;
+esac
 [ "$fragments" = "$expected" ] || fail "unexpected Linux configuration fragments"
 
 find "$@" ! -type d ! -type f -print >"$work/unsupported"
@@ -61,7 +72,7 @@ find "$@" ! -type d ! -type f -print >"$work/unsupported"
 find "$@" -type f -print0 >"$work/files"
 [ -s "$work/files" ] || fail "no inputs found"
 sort -z "$work/files" >"$work/sorted"
-printf 'OPENDOT_MUTE_DIAG=%s\nOPENDOT_UBOOT_UPDATES=%s\n' "$diag" "$uboot_updates" >"$work/current"
+printf 'OPENDOT_MUTE_DIAG=%s\nOPENDOT_WRITABLE_DATA=%s\nOPENDOT_UBOOT_UPDATES=%s\n' "$diag" "$writable" "$uboot_updates" >"$work/current"
 xargs -0 -r sha256sum -- <"$work/sorted" >>"$work/current"
 if [ "$mode" = record ]; then
 	mv -T "$work/current" "$stamp"

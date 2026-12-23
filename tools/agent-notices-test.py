@@ -28,6 +28,7 @@ LOCAL_MANIFESTS = {
 HTTPS_FEATURES = ["announce", "announce-https", "simulated-output"]
 IMPROV_FEATURES = ["improv-read", "improv-store"]
 IMPROV_EXECUTABLE = "/out/aarch64-unknown-linux-musl/release/opendot-improv"
+DATASTORE_EXECUTABLE = "/out/aarch64-unknown-linux-musl/release/opendot-data-save"
 MIT_TERMS = """Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
 documentation files (the "Software"), to deal in the
@@ -270,6 +271,25 @@ class ImprovFixture(ObserverFixture):
         ]
 
 
+class DatastoreFixture(ObserverFixture):
+    lock_name = "Cargo.lock"
+    local_names = ("opendot-datastore",)
+
+    def default_entries(self):
+        binary = self.local_artifact(
+            "datastore",
+            "opendot-datastore",
+            kind=["bin"],
+            executable=DATASTORE_EXECUTABLE,
+        )
+        binary["target"]["name"] = "opendot-data-save"
+        return self.registry_entries() + [
+            self.local_artifact("datastore", "opendot-datastore"),
+            binary,
+            {"reason": "build-finished", "success": True},
+        ]
+
+
 class Ul9RingFixture(ObserverFixture):
     lock_name = "Cargo.lock"
     features = ["ul9-button", "ul9-improv", "ul9-input", "ul9-ring"]
@@ -324,6 +344,7 @@ FIXTURES = {
     "observer": ObserverFixture,
     "ota": OtaFixture,
     "improv": ImprovFixture,
+    "datastore": DatastoreFixture,
     "ul9-ring": Ul9RingFixture,
     "ul9-button": Ul9ButtonFixture,
     "satellite": SatelliteFixture,
@@ -1215,6 +1236,83 @@ class Improv(Base):
             self.refuse(fixture, f"{name} {version} notice files")
 
 
+class Datastore(Base):
+    def test_only_libc_is_rendered(self):
+        text = self.fixture("datastore").generate()
+        self.assertTrue(text.startswith("OpenDot data store third-party notices, profile datastore\n1 crates.io packages\n"))
+        self.assertEqual(list(notices.DATASTORE), ["libc 0.2.191"])
+        body = section(text, "libc")
+        self.assertIn(f"Checksum: {checksum_of('libc', '0.2.191')}", body)
+        for relative in notices.DUAL:
+            self.assertIn(f"Notice of libc 0.2.191 from {relative}", body)
+        self.assertEqual(text.count("\nFile: "), 2)
+        self.assertNotIn("Source copyright lines", text)
+        self.assertNotIn(str(self.base), text)
+
+    def test_the_reviewed_notices_match_the_agent_profiles(self):
+        self.assertEqual(notices.DATASTORE["libc 0.2.191"], notices.BASE["libc 0.2.191"])
+
+    def test_logs_of_other_profiles_are_not_interchangeable(self):
+        for profile in ("0", "1", "observer", "improv"):
+            self.refuse(self.fixture("datastore"), "exactly one|cannot read", profile)
+            other = self.fixture(profile)
+            with self.assertRaisesRegex(notices.Failure, "exactly one opendot-data-save executable"):
+                notices.collect(other.entries, "datastore")
+
+    def test_the_features_must_be_empty(self):
+        for features in (["default"], ["improv-store"], None):
+            fixture = self.fixture("datastore")
+            fixture.bin_entry()["features"] = features
+            self.refuse(fixture, "features")
+
+    def test_the_binary_must_be_exact(self):
+        fixture = self.fixture("datastore")
+        fixture.bin_entry()["target"]["name"] = "opendot-datastore"
+        self.refuse(fixture, "binary target is not opendot-data-save")
+        for executable in (None, "/out/aarch64-unknown-linux-musl/release/opendot-datastore"):
+            fixture = self.fixture("datastore")
+            fixture.bin_entry()["executable"] = executable
+            self.refuse(fixture, "exactly one opendot-data-save executable|no opendot-data-save executable")
+
+    def test_the_target_and_release_profile_must_be_exact(self):
+        for executable in (
+            "/out/x86_64-unknown-linux-gnu/release/opendot-data-save",
+            "/out/aarch64-unknown-linux-musl/debug/opendot-data-save",
+            "/out/release/opendot-data-save",
+            "opendot-data-save",
+        ):
+            fixture = self.fixture("datastore")
+            fixture.bin_entry()["executable"] = executable
+            self.refuse(fixture, "not a aarch64-unknown-linux-musl release build")
+
+    def test_the_package_must_come_from_this_repository(self):
+        for field in ("package_id", "manifest_path"):
+            fixture = self.fixture("datastore")
+            for entry in fixture.entries:
+                if "#opendot-datastore@" in entry.get("package_id", ""):
+                    entry[field] = entry[field].replace(str(fixture.root), "/elsewhere")
+            self.refuse(fixture, "local package opendot-datastore is not built from .*/datastore$")
+
+    def test_the_third_party_set_must_be_exact(self):
+        fixture = self.fixture("datastore")
+        fixture.drop("libc 0.2.191")
+        self.refuse(fixture, "differs from profile datastore: missing")
+        for name, version in (("libc", "0.2.192"), ("sha2", "0.11.3")):
+            fixture = self.fixture("datastore")
+            fixture.make_crate(name, version, notices.DUAL)
+            fixture.lock_entries[(name, version)] = checksum_of(name, version)
+            fixture.entries.insert(0, fixture.artifact(f"{REGISTRY}#{name}@{version}", str(fixture.crate(name, version) / "Cargo.toml")))
+            self.refuse(fixture, rf"extra \[\('{name}', '{version}'\)\]")
+
+    def test_the_notice_files_must_be_exact(self):
+        fixture = self.fixture("datastore")
+        (fixture.crate("libc", "0.2.191") / "LICENSE-MIT").unlink()
+        self.refuse(fixture, "libc 0.2.191 notice files")
+        fixture = self.fixture("datastore")
+        (fixture.crate("libc", "0.2.191") / "NOTICE").write_text("x\n")
+        self.refuse(fixture, "libc 0.2.191 notice files")
+
+
 class Ul9Ring(Base):
     def test_includes_reviewed_notices_without_model_files(self):
         fixture = self.fixture("ul9-ring")
@@ -1402,6 +1500,13 @@ class Command(Base):
         fixture = self.fixture("improv")
         output = fixture.base / "NOTICES.txt"
         result = self.run_cli(fixture, "improv", str(fixture.log()), str(output))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(output.read_text(encoding="utf-8"), fixture.generate())
+
+    def test_the_command_supports_the_datastore(self):
+        fixture = self.fixture("datastore")
+        output = fixture.base / "NOTICES.txt"
+        result = self.run_cli(fixture, "datastore", str(fixture.log()), str(output))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(output.read_text(encoding="utf-8"), fixture.generate())
 

@@ -5,6 +5,8 @@ umask 077
 exe=/usr/bin/opendot-improv
 dir=/run/opendot-improv
 chosen=/sys/firmware/devicetree/base/chosen
+state=/run/opendot/data-state
+data_init=/etc/init.d/S42opendot-data
 
 normal() {
 	printf 'normal\000' | cmp -s - "$chosen/opendot,boot-reason" &&
@@ -38,6 +40,7 @@ stop() {
 start() {
 	if running; then ready; return; fi
 	normal || return 0
+	[ ! -e "$data_init" ] || [ "$(cat "$state" 2>/dev/null)" = persistent ] || return 0
 	"$exe" --check-store || return 0
 	rm -f "$dir/ready" "$dir/stop"
 	"$exe" --managed 9>&- </dev/null &

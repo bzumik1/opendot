@@ -18,6 +18,7 @@ ul9_button=${OPENDOT_UL9_BUTTON-0}
 mute_diag=${OPENDOT_MUTE_DIAG-0}
 satellite=${OPENDOT_SATELLITE-0}
 uboot_updates=${OPENDOT_UBOOT_UPDATES-0}
+writable_data=${OPENDOT_WRITABLE_DATA-0}
 targets=${*:-all}
 
 case "$improv" in
@@ -126,6 +127,25 @@ if [ "$uboot_updates" = 1 ] && [ "${OPENDOT_OTA-0}" != 1 ]; then
 	echo "OPENDOT_UBOOT_UPDATES requires OPENDOT_OTA=1, whose programs write the loader" >&2
 	exit 1
 fi
+case "$writable_data" in
+0 | 1) ;;
+*)
+	echo "OPENDOT_WRITABLE_DATA must be 0 or 1" >&2
+	exit 1
+	;;
+esac
+if [ "$writable_data" = 1 ]; then
+	if [ "$stock_loader" = 1 ]; then
+		echo "OPENDOT_WRITABLE_DATA requires OpenDot U-Boot, incompatible with OPENDOT_STOCK_LOADER=1" >&2
+		exit 1
+	fi
+	for file in wpa_supplicant.conf authorized_keys; do
+		if [ ! -s "$local_dir/$file" ]; then
+			echo "OPENDOT_WRITABLE_DATA needs $local_dir/$file, so that the unit stays reachable without userdata" >&2
+			exit 1
+		fi
+	done
+fi
 
 set --
 if [ -d "$local_dir" ]; then
@@ -164,6 +184,7 @@ docker run --rm \
 	-e OPENDOT_MUTE_DIAG="$mute_diag" \
 	-e OPENDOT_SATELLITE="$satellite" \
 	-e OPENDOT_UBOOT_UPDATES="$uboot_updates" \
+	-e OPENDOT_WRITABLE_DATA="$writable_data" \
 	"$IMAGE" sh -euc '
 		src=/out/buildroot-$BUILDROOT_VERSION
 		if [ ! -d "$src/.git" ]; then
@@ -183,6 +204,10 @@ docker run --rm \
 		fi
 		if [ "$OPENDOT_UBOOT_UPDATES" = 1 ]; then
 			fragment=/opendot/buildroot/board/cannoli/uboot-updates/linux.fragment
+			set -- "$@" "$fragment"
+		fi
+		if [ "$OPENDOT_WRITABLE_DATA" = 1 ]; then
+			fragment=/opendot/buildroot/board/cannoli/writable-data/linux.fragment
 			test -f "$fragment"
 			sed -i "/^BR2_LINUX_KERNEL_CONFIG_FRAGMENT_FILES=/s|\"$| $fragment\"|" /out/build/.config
 			make -s -C "$src" O=/out/build olddefconfig

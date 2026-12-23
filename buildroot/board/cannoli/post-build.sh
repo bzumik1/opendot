@@ -75,6 +75,28 @@ if [ "$OTA" = 1 ]; then
 	fi
 fi
 
+WRITABLE_DATA=${OPENDOT_WRITABLE_DATA-0}
+case "$WRITABLE_DATA" in
+0 | 1) ;;
+*)
+	echo "post-build: OPENDOT_WRITABLE_DATA must be 0 or 1" >&2
+	exit 1
+	;;
+esac
+if [ "$WRITABLE_DATA" = 1 ]; then
+	[ -r "$BR2_CONFIG" ] || exit 1
+	if grep -qx BR2_PACKAGE_OPENDOT_STAGE1_STOCK_LOADER=y "$BR2_CONFIG"; then
+		echo "post-build: OPENDOT_WRITABLE_DATA requires OpenDot U-Boot, incompatible with the stock loader" >&2
+		exit 1
+	fi
+	for file in wpa_supplicant.conf authorized_keys; do
+		if [ ! -s "$LOCAL/$file" ]; then
+			echo "post-build: OPENDOT_WRITABLE_DATA needs $LOCAL/$file, so that the unit stays reachable without userdata" >&2
+			exit 1
+		fi
+	done
+fi
+
 UL9_RING=${OPENDOT_UL9_RING-0}
 case "$UL9_RING" in
 0 | 1) ;;
@@ -243,6 +265,13 @@ for f in $OTA_BINS; do
 	rm -f "$TARGET/$f"
 done
 rm -f "$OTA_INIT" "$OTA_LOG" "$OTA_TXT"
+DATA_BIN=$TARGET/usr/bin/opendot-data-save
+DATA_INIT=$TARGET/etc/init.d/S42opendot-data
+DATA_MARKER=$TARGET/etc/opendot/writable-data
+DATA_LOG=$AGENT_BUILD/datastore-cargo.json
+DATA_TXT=$AGENT_BUILD/datastore-crates.txt
+install -d "$AGENT_BUILD"
+rm -f "$DATA_BIN" "$DATA_INIT" "$DATA_MARKER" "$DATA_LOG" "$DATA_TXT"
 rm -f "$IMPROV_BIN" "$IMPROV_INIT" "$IMPROV_LOG" "$IMPROV_TXT"
 rm -f "$OBSERVER_BIN" "$OBSERVER_LOG" "$OBSERVER_TXT"
 if [ "$BOOT_OBSERVER" = 1 ]; then
@@ -272,6 +301,15 @@ if [ "$IMPROV" = 1 ]; then
 			--manifest-path peripherals/Cargo.toml --features improv-store \
 			--bin opendot-improv --message-format=json-render-diagnostics > "$IMPROV_LOG"
 		python3 -I tools/agent-notices.py improv "$IMPROV_LOG" "$IMPROV_TXT"
+	)
+fi
+if [ "$WRITABLE_DATA" = 1 ]; then
+	(
+		cd "$OPENDOT"
+		env -i "$@" cargo build --release --locked --target "$RUST_TARGET" \
+			--manifest-path datastore/Cargo.toml \
+			--bin opendot-data-save --message-format=json-render-diagnostics > "$DATA_LOG"
+		python3 -I tools/agent-notices.py datastore "$DATA_LOG" "$DATA_TXT"
 	)
 fi
 if [ -n "$UL9_PROFILE" ]; then
@@ -360,6 +398,16 @@ if [ "$IMPROV" = 1 ]; then
 	install -T -m 0644 "$IMPROV_TXT" "$NOTICES/improv-crates.txt"
 	install -T -m 0755 "$AGENT_BUILD/$RUST_TARGET/release/opendot-improv" "$IMPROV_BIN"
 	install -T -m 0755 "$OPENDOT/buildroot/board/cannoli/S43opendot-improv" "$IMPROV_INIT"
+fi
+if [ "$WRITABLE_DATA" = 1 ]; then
+	notice_input "$DATA_TXT"
+	notice_input "$OPENDOT/buildroot/board/cannoli/writable-data/S42opendot-data"
+	install -T -m 0644 "$DATA_TXT" "$NOTICES/datastore-crates.txt"
+	install -T -m 0755 "$AGENT_BUILD/$RUST_TARGET/release/opendot-data-save" "$DATA_BIN"
+	install -T -m 0755 "$OPENDOT/buildroot/board/cannoli/writable-data/S42opendot-data" "$DATA_INIT"
+	install -d -m 0755 "$TARGET/etc/opendot"
+	echo 1 > "$DATA_MARKER"
+	chmod 0644 "$DATA_MARKER"
 fi
 if [ -n "$UL9_PROFILE" ]; then
 	notice_input "$UL9_TXT"

@@ -34,7 +34,15 @@ Never paste a seed or a private key into a chat, an issue or a log. The scripts 
 
 ## Writing userdata
 
-The OpenDot kernel guard refuses writes to userdata. The tar can be written only under TECHO5 or at the USB flash. `echo1` has no USB, so there only the TECHO5 path exists, and it needs Jakub's approval in the thread and the Echo lock. A mistake here must leave a booting system, so write the tar to the volume first and reboot only after checking the listing.
+The kernel guard of a default image refuses writes to `userdata`. There the tar can be written only under TECHO5 or at the USB flash. An image built with [`OPENDOT_WRITABLE_DATA=1`](writable-userdata.md) can write it itself:
+
+1. Check that `/run/opendot/data-state` says `persistent`. In any other state `/data` is not the volume, and what is written there is lost at the next restart.
+2. Over SSH, unpack the tar to `/data/opendot/ota/` (root, folder 0700, files 0600) and run `sync`.
+3. Check the listing and restart the Echo. `S45opendot-ota` reads the keys from the mounted `/data`.
+
+This is also the way to enrol a unit again after its `userdata` was wiped. It has been tested on no Echo.
+
+Without that option, `echo1` has no USB, so there only the TECHO5 path exists, and it needs Jakub's approval in the thread and the Echo lock. A mistake here must leave a booting system, so write the tar to the volume first and reboot only after checking the listing.
 
 ## Revocation and rotation
 

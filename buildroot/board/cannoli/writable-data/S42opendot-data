@@ -1,0 +1,268 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+
+DATA=/data
+RUN=/run/opendot
+STATE=$RUN/data-state
+EXPIRED=$RUN/data-expired
+PROBE=$RUN/data-probe
+PROBING=$RUN/data-probing
+PROBED=$RUN/data-probed
+CHOSEN=/sys/firmware/devicetree/base/chosen
+UBI=/sys/class/ubi
+SKIPPED=/etc/opendot/data-skipped
+SAVE=/usr/bin/opendot-data-save
+FLAGS=nosuid,nodev,noexec,nosymfollow,noatime
+FLOOR_KIB=16384
+WAIT_TENTHS=100
+WIPE_TENTHS=3000
+STOP_TENTHS=50
+FREEZE_TRIES=30
+LATE="the mount took too long"
+
+log() {
+	echo "opendot-data: $*" > /dev/kmsg
+}
+
+publish() {
+	echo "$1" > "$STATE.$$" && mv "$STATE.$$" "$STATE"
+	log "$1"
+}
+
+state() {
+	cat "$STATE" 2> /dev/null || echo pending
+}
+
+wait_state() {
+	tenths=0
+	while [ "$(state)" = pending ]; do
+		[ "$tenths" -lt "$1" ] || return 1
+		usleep 100000
+		tenths=$((tenths + 1))
+	done
+}
+
+empty() {
+	mount -t tmpfs -o "ro,size=4k,mode=0755,$FLAGS" tmpfs "$DATA" ||
+		log "the empty $DATA did not mount"
+	publish "unavailable: $1"
+}
+
+volume_ready() {
+	found=
+	for volume in "$UBI"/ubi0/ubi0_*; do
+		[ "$(cat "$volume/name" 2> /dev/null)" = userdata ] || continue
+		[ -z "$found" ] || return 1
+		found=$volume
+	done
+	[ -n "$found" ] &&
+		[ "$(cat "$found/upd_marker")" = 0 ] &&
+		[ "$(cat "$found/corrupted")" = 0 ] &&
+		[ "$(cat "$found/type")" = dynamic ]
+}
+
+obstacle() {
+	case "$(cat "$UBI/opendot_guard" 2> /dev/null)" in
+	"cache boot_"[ab]" system_"[ab]" userdata") ;;
+	*)
+		echo "this is not a committed boot of a kernel that allows writes"
+		return
+		;;
+	esac
+	if ! printf '\000\000\000\000' | cmp -s - "$CHOSEN/opendot,fail-count"; then
+		echo "the last boot ended abnormally"
+	elif [ "$(cat "$UBI/ubi0/ro_mode" 2> /dev/null)" != 0 ]; then
+		echo "ubi0 is read-only"
+	elif ! volume_ready; then
+		echo "the volume is damaged"
+	else
+		free=$(df -k "$DATA" 2> /dev/null | awk 'END { print $(NF - 2) }')
+		case "$free" in '' | *[!0-9]*) free=0 ;; esac
+		[ "$free" -ge "$FLOOR_KIB" ] || echo "only $free KiB are free"
+	fi
+}
+
+freeze() {
+	tries=0
+	until mount -t ubifs -o "remount,ro,$FLAGS" ubi0:userdata "$DATA" 2> /dev/null; do
+		if grep -q "^[^ ]* $DATA ubifs ro," /proc/mounts; then
+			publish "read-only: a write failed"
+			return
+		fi
+		if [ "$tries" -ge "$FREEZE_TRIES" ]; then
+			publish "persistent: did not stop"
+			return
+		fi
+		usleep 100000
+		tries=$((tries + 1))
+	done
+	publish "read-only: $1"
+}
+
+probe() {
+	result=kept
+	if ! "$SAVE" --skip-marker set > /dev/null; then
+		log "the skip marker was not written; userdata is not tried"
+	elif [ "$1" = wipe ] && ! "$SAVE" --wipe-userdata > /dev/null; then
+		log "userdata was not erased completely; '$0 wipe userdata' can be repeated"
+	elif ! mkdir -p "$PROBE" || ! mount -t ubifs -o "$2" ubi0:userdata "$PROBE"; then
+		log "userdata did not mount; it stays skipped until '$0 retry' succeeds"
+	elif ! umount "$PROBE"; then
+		log "userdata did not unmount; it stays skipped until '$0 retry' succeeds"
+	elif ! "$SAVE" --skip-marker clear > /dev/null; then
+		log "userdata mounts, but the skip marker was not cleared"
+	else
+		result=cleared
+		log "userdata mounts; the next boot uses it again"
+	fi
+	echo "$result" > "$PROBED.$$" && mv "$PROBED.$$" "$PROBED"
+	rmdir "$PROBING"
+}
+
+attempt() {
+	if ! mkdir "$PROBING" 2> /dev/null; then
+		echo "opendot-data: a try is still running"
+		return 1
+	fi
+	rm -f "$PROBED"
+	probe "$1" "$2" < /dev/null > /dev/kmsg 2>&1 &
+	tenths=0
+	while [ ! -e "$PROBED" ]; do
+		if [ "$tenths" -ge "$3" ]; then
+			echo "opendot-data: userdata did not answer in time; it stays skipped"
+			return 1
+		fi
+		usleep 100000
+		tenths=$((tenths + 1))
+	done
+	[ "$(cat "$PROBED")" = cleared ]
+}
+
+work() {
+	if [ -e "$SKIPPED" ]; then
+		case "$(cat "$SKIPPED")" in
+		marked)
+			empty "userdata is marked as not mounting"
+			;;
+		failing)
+			probing=0
+			! mkdir "$PROBING" 2> /dev/null || probing=1
+			empty "stage 1 left userdata alone"
+			[ "$probing" = 0 ] || probe try "ro,$FLAGS"
+			;;
+		*)
+			empty "stage 1 left userdata alone"
+			;;
+		esac
+		return
+	fi
+	if [ -e "$EXPIRED" ]; then
+		empty "stopped before the mount"
+		return
+	fi
+	if ! mount -t ubifs -o "ro,$FLAGS" ubi0:userdata "$DATA"; then
+		empty "userdata did not mount"
+		return
+	fi
+	reason=$(obstacle)
+	[ -n "$reason" ] || [ ! -e "$EXPIRED" ] || reason=$LATE
+	if [ -n "$reason" ]; then
+		publish "read-only: $reason"
+	elif ! mount -t ubifs -o "remount,rw,$FLAGS" ubi0:userdata "$DATA"; then
+		publish "read-only: the change to read-write failed"
+	elif ! "$SAVE" --prepare; then
+		freeze "$DATA/opendot is not usable"
+	elif [ -e "$EXPIRED" ]; then
+		freeze "$LATE"
+	else
+		publish persistent
+		[ ! -e "$EXPIRED" ] || freeze "$LATE"
+	fi
+}
+
+start() {
+	if [ -e "$STATE" ]; then
+		echo "opendot-data: already started in this boot: $(state)"
+		return 0
+	fi
+	mkdir -p "$RUN" "$DATA"
+	rm -f "$EXPIRED"
+	echo pending > "$STATE"
+	work < /dev/null > /dev/kmsg 2>&1 &
+	if ! wait_state "$WAIT_TENTHS"; then
+		: > "$EXPIRED"
+		log "userdata is not ready yet; the boot goes on without it"
+	fi
+	echo "opendot-data: $(state)"
+}
+
+stop() {
+	[ -e "$STATE" ] || return 0
+	: > "$EXPIRED"
+	wait_state "$STOP_TENTHS" || return 1
+	case "$(state)" in
+	persistent*) ;;
+	*) return 0 ;;
+	esac
+	publish pending
+	freeze stopped < /dev/null > /dev/kmsg 2>&1 &
+	wait_state "$STOP_TENTHS" || return 1
+	case "$(state)" in
+	read-only:*) return 0 ;;
+	*) return 1 ;;
+	esac
+}
+
+retry() {
+	case "$(cat "$SKIPPED" 2> /dev/null)" in
+	marked | failing) ;;
+	*)
+		echo "opendot-data: this boot did not skip userdata for the marker or for failing slots"
+		return 1
+		;;
+	esac
+	if attempt try "ro,$FLAGS" "$WAIT_TENTHS"; then
+		echo "opendot-data: userdata mounts; the next boot uses it again"
+	else
+		echo "opendot-data: userdata did not mount; it stays skipped"
+		return 1
+	fi
+}
+
+wipe() {
+	if [ "$(cat "$SKIPPED" 2> /dev/null)" != marked ]; then
+		echo "opendot-data: userdata is erased only in a boot that skipped it for the marker"
+		return 1
+	fi
+	if [ "$(cat "$PROBED" 2> /dev/null)" = cleared ]; then
+		echo "opendot-data: userdata mounted in this boot and is no longer marked; it is not erased"
+		return 1
+	fi
+	case "$(cat "$UBI/opendot_guard" 2> /dev/null)" in
+	"cache boot_"[ab]" system_"[ab]" userdata") ;;
+	*)
+		echo "opendot-data: this boot does not allow writes to userdata"
+		return 1
+		;;
+	esac
+	if attempt wipe "$FLAGS" "$WIPE_TENTHS"; then
+		echo "opendot-data: userdata is empty; the next boot uses it again"
+	else
+		echo "opendot-data: userdata was not erased and formatted; it stays skipped"
+		return 1
+	fi
+}
+
+umask 022
+case "$*" in
+start) start ;;
+stop) stop ;;
+status) state ;;
+retry) retry ;;
+"wipe userdata") wipe ;;
+*)
+	echo "Usage: $0 {start|stop|status|retry|wipe userdata}" >&2
+	exit 2
+	;;
+esac

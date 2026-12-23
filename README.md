@@ -71,9 +71,10 @@ The default [Buildroot image](docs/buildroot.md) mounts its file systems
 read-only, lets the kernel write only the inactive slot and the A/B record
 ([write guard](docs/buildroot.md#writes-to-nand)) and has no updater
 unless it is built with `OPENDOT_OTA=1`, which is
-[tested only in QEMU](docs/ota-device.md). It also
-runs no weekly maintenance service. The `weekly-lab` agent feature is for a
-synthetic NAND guest, and the default builds omit it
+[tested only in QEMU](docs/ota-device.md). An opt-in
+build can save settings in [`userdata`](docs/writable-userdata.md). The default
+image also runs no weekly maintenance service. The `weekly-lab` agent feature is
+for a synthetic NAND guest, and the default builds omit it
 ([docs/weekly-boot-reads.md](docs/weekly-boot-reads.md)). See the [integration
 record](docs/cannoli-integration-20261219.md) for the offline build and
 [optional HTTPS profile](docs/agent-image-https.md).

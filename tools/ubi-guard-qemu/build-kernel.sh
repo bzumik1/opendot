@@ -26,7 +26,7 @@ done < "$lab/kernel.config" > "$merged"
 cat "$here/kernel.config" >> "$merged"
 for v in $variants; do
 	case $v in
-	guarded | unguarded | uboot) ;;
+	guarded | unguarded | uboot | userdata) ;;
 	*)
 		echo "unknown variant $v" >&2
 		exit 2
@@ -63,6 +63,9 @@ for v in $variants; do
 	if [ "$v" = uboot ]; then
 		echo CONFIG_MTD_UBI_OPENDOT_GUARD_UBOOT=y >> "$dir/fragment.config"
 	fi
+	if [ "$v" = userdata ]; then
+		echo CONFIG_MTD_UBI_OPENDOT_GUARD_USERDATA=y >> "$dir/fragment.config"
+	fi
 	flock "$lock" docker run --rm --name "guard-kernel-$v" --pull=never --network none \
 		--cpus "$jobs" --memory 3g --cap-drop ALL --security-opt no-new-privileges --user 0 \
 		-v "$dir:/w" --entrypoint nice "$image" -n 19 sh -euc '
@@ -89,6 +92,12 @@ for v in $variants; do
 	fi
 	if [ "$v" != unguarded ]; then
 		grep -qx CONFIG_MTD_UBI_OPENDOT_GUARD=y "$dir/out/.config"
+		if [ "$v" = userdata ]; then
+			grep -qx CONFIG_MTD_UBI_OPENDOT_GUARD_USERDATA=y "$dir/out/.config"
+		elif grep -q '^CONFIG_MTD_UBI_OPENDOT_GUARD_USERDATA=' "$dir/out/.config"; then
+			echo "$v: writes to userdata are enabled" >&2
+			exit 1
+		fi
 	elif grep -q '^CONFIG_MTD_UBI_OPENDOT_GUARD=' "$dir/out/.config"; then
 		echo "$v: the write guard is enabled" >&2
 		exit 1

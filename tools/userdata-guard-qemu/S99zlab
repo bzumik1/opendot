@@ -1,0 +1,125 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+[ "$1" = start ] || exit 0
+exec 2> /dev/null
+export PATH=/bin:/sbin:/usr/bin:/usr/sbin
+service=/etc/init.d/S42opendot-data
+count=0
+
+rec() {
+	echo "<2>OG $*" > /dev/kmsg
+	count=$((count + 1))
+}
+
+arg() {
+	tr ' ' '\n' < /proc/cmdline | sed -n "s/^og.$1=//p"
+}
+
+data_state() {
+	if [ -x "$service" ]; then "$service" status; else echo none; fi
+}
+
+data_mount() {
+	awk '$2 == "/data" { split($4, o, ","); r = $3; for (i = 1; i in o; i++) if (o[i] ~ /^(ro|rw|no.*)$/) r = r " " o[i]; print r; n++ } END { if (!n) print "none" }' /proc/mounts
+}
+
+save() {
+	[ -x /usr/bin/opendot-data-save ] || { echo none; return; }
+	printf '%s\n' "$1" | opendot-data-save satellite.args > /dev/null
+	echo $?
+}
+
+marker() {
+	[ -x /usr/bin/opendot-data-save ] || { echo none; return; }
+	opendot-data-save --skip-marker show || echo unreadable
+}
+
+node() {
+	for v in /sys/class/ubi/ubi0/ubi0_*; do
+		[ "$(cat "$v/name")" = "$1" ] && echo "/dev/${v##*/}"
+	done
+}
+
+update() {
+	before=$(head -c 1048576 "$1" | sha256sum)
+	dd if=/dev/urandom of=/run/lab-update bs=65536 count=16
+	if ubiupdatevol "$1" /run/lab-update; then
+		echo written
+	elif [ "$(cat "/sys/class/ubi/ubi0/${1##*/}/upd_marker")" != 0 ]; then
+		echo marked
+	elif [ "$(head -c 1048576 "$1" | sha256sum)" != "$before" ]; then
+		echo changed
+	else
+		echo refused
+	fi
+}
+
+tenths=0
+while [ -d /run/opendot/data-probing ] && [ "$tenths" -lt 100 ]; do
+	usleep 100000
+	tenths=$((tenths + 1))
+done
+rec state "$(data_state)"
+rec mount "$(data_mount | tr '\n' ';')"
+rec skipped "$(cat /etc/opendot/data-skipped || echo no)"
+rec probe "$(cat /run/opendot/data-probed || echo none)"
+rec marker "$(marker)"
+rec expired "$([ -e /run/opendot/data-expired ] && echo yes || echo no)"
+rec guard "$(cat /sys/class/ubi/opendot_guard)"
+rec name "$(head -c 40 /etc/opendot/name || echo none)"
+rec args "$(head -c 40 /etc/opendot/satellite.args || echo none)"
+rec room "$(head -c 40 /etc/opendot/room-temp.conf || echo none)"
+rec ca "$([ -e /etc/opendot/ha-ca.pem ] && echo yes || echo no)"
+rec key "$([ -e /etc/opendot/api.key ] && echo yes || echo no)"
+rec wifi "$(grep -o 'lab-[a-z]*' /etc/wpa_supplicant/wpa_supplicant.conf | tr '\n' ' ')"
+rec keys "$(grep -o 'lab-[a-z]*' /root/.ssh/authorized_keys | tr '\n' ' ')"
+rec passwd "$(grep -c '^root:' /etc/wpa_supplicant/wpa_supplicant.conf /root/.ssh/authorized_keys | tr '\n' ' ')"
+rec ssh "$(lab-probe)"
+[ -z "$(arg late)" ] || echo "arm $(arg late | tr , ' ')" > /proc/synthnand
+rec save "$(save "$(arg token)")"
+rec saved "$(head -c 40 /data/opendot/satellite.args || echo none)"
+if [ -n "$(arg stop)" ]; then
+	if [ -n "$(arg hold)" ]; then
+		(
+			exec 3> /data/opendot/lab-hold
+			sleep "$(arg hold)"
+		) &
+		usleep 500000
+		rec stop.held "$(for f in /proc/[0-9]*/fd/3; do readlink "$f"; done | grep -q lab-hold && echo yes || echo no)"
+	fi
+	"$service" stop > /dev/null
+	rec stop $?
+	rec stop.state "$(data_state)"
+	rec stop.mount "$(data_mount | tr '\n' ';')"
+	rec stop.save "$(save late)"
+fi
+target=$(node "$(arg update)")
+rec update "$(update "$target")"
+rec change "$(lab-change "$target" /run/lab-update)"
+rec ro_mode "$(cat /sys/class/ubi/ubi0/ro_mode)"
+if [ -n "$(arg retry)" ]; then
+	"$service" retry > /dev/null
+	rec retry $?
+	rec retry.marker "$(marker)"
+	rec retry.probe "$(cat /run/opendot/data-probed || echo none)"
+fi
+if [ -n "$(arg wipe)" ]; then
+	"$service" wipe userdata > /dev/null
+	rec wipe $?
+	rec wipe.marker "$(marker)"
+fi
+if [ -n "$(arg release)" ]; then
+	echo release > /proc/synthnand
+	sleep 5
+	rec release.state "$(data_state)"
+	rec release.mount "$(data_mount | tr '\n' ';')"
+	rec release.save "$(save late)"
+fi
+rec seconds "$(cut -d. -f1 /proc/uptime)"
+rec fired "$(grep -o 'fired [0-9]*' /proc/synthnand)"
+echo "<2>OG DONE $count" > /dev/kmsg
+if [ -n "$(arg clean)" ]; then
+	poweroff
+else
+	poweroff -n -f
+fi

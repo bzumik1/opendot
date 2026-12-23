@@ -6,6 +6,7 @@ At `00353e9a` the Cannoli image installs the agent's third-party notices under `
 | --- | --- |
 | `crates.txt` | Package names, versions, declared licence expressions, Cargo.lock checksums, licence texts and additional attributions |
 | `observer-crates.txt` | Separate dependency notices for the optional read-only boot observer, present only in images that include it |
+| `datastore-crates.txt` | The same for `opendot-data-save` (profile `datastore`), present only in images built with [`OPENDOT_WRITABLE_DATA=1`](writable-userdata.md) |
 | `COPYRIGHT-library.html` | Standard library copyright document from the Rust sysroot used for the build |
 | `licenses/*.txt` | Companion Rust distribution texts, including the LLVM and GCC exceptions |
 | `musl-COPYRIGHT` | musl 1.2.5 COPYRIGHT and the Arm and Sun notices for linked string and math objects. See [the upstream register](upstream.md). |

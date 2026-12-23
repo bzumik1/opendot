@@ -1,0 +1,12 @@
+diff --git a/bootctl-ubi/src/uboot.rs b/bootctl-ubi/src/uboot.rs
+index d73f117..14b6ded 100644
+--- a/bootctl-ubi/src/uboot.rs
++++ b/bootctl-ubi/src/uboot.rs
+@@ -283,6 +283,7 @@ pub fn receive(
+     if input.read(&mut [0])? != 0 {
+         return Err(invalid("trailing U-Boot data"));
+     }
++    crate::data::stop_before_update();
+     uboot_ota::stage(flash, &manifest, &image).map_err(io::Error::other)?;
+     output.write_all(receipt(&manifest.b.sha256).as_bytes())?;
+     output.flush()

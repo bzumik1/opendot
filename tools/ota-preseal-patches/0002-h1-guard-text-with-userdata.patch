@@ -1,0 +1,283 @@
+diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
+index 4317bdd..a1bee61 100644
+--- a/.github/workflows/ci.yml
++++ b/.github/workflows/ci.yml
+@@ -53,6 +53,7 @@ jobs:
+           sh tools/test-ota-keys.sh
+           sh tools/test-check-image-ota.sh
+           python3 -I -B tools/test-bench-status.py
++          python3 -I -B tools/test-lab-guard-texts.py
+           python3 -I -B tools/test-bench-systems.py
+       - name: Check approval inputs before loading the pinned handover tools
+         run: sh tools/test-approval-inputs.sh
+diff --git a/bootctl-ubi/lab/cannoli/ota.py b/bootctl-ubi/lab/cannoli/ota.py
+index 884bcc6..a1806ef 100644
+--- a/bootctl-ubi/lab/cannoli/ota.py
++++ b/bootctl-ubi/lab/cannoli/ota.py
+@@ -31,6 +31,8 @@ VOLUMES = [
+     "uboot_a", "uboot_b", "tee1", "tee2", "idme_nand", "persist", "misc", "boot_a", "boot_b",
+     "system_a", "system_b", "cache", "userdata", "mcupm_a", "mcupm_b", "scp_a", "scp_b",
+ ]
++GUARD_SLOTS = ("cache boot_a system_a", "cache boot_b system_b")
++GUARD_WORDS = ("none", "cache") + GUARD_SLOTS
+ PREFIX = f"ubilab-cannoli-{os.getpid()}-"
+ T0 = time.time()
+ 
+@@ -832,9 +834,16 @@ def s1_update(lab):
+     return f"A->B committed trial={hist[-1]} then normal slot=b changed={','.join(moved)}"
+ 
+ 
++def guard_texts(want):
++    need(want in GUARD_WORDS, f"no guard text {want!r}")
++    if want in GUARD_SLOTS:
++        return (want + "\n", want + " userdata\n")
++    return (want + "\n",)
++
++
+ def guard(b, want):
+     code, out = b.exec("cat /sys/class/ubi/opendot_guard")
+-    need(code == 0 and out == want + "\n", f"{b.name}: guard file {code} {out!r}, not {want!r}")
++    need(code == 0 and out in guard_texts(want), f"{b.name}: guard file {code} {out!r}, not {want!r}")
+     return want
+ 
+ 
+diff --git a/bootctl-ubi/src/guard.rs b/bootctl-ubi/src/guard.rs
+index 37872f7..29b4072 100644
+--- a/bootctl-ubi/src/guard.rs
++++ b/bootctl-ubi/src/guard.rs
+@@ -28,8 +28,12 @@ pub fn installer_text(slot: Slot) -> String {
+     format!("cache boot_{slot} system_{slot}\n")
+ }
+ 
++pub fn installer_text_with_data(slot: Slot) -> String {
++    format!("cache boot_{slot} system_{slot} userdata\n")
++}
++
+ pub fn installer_allows(text: &str, slot: Slot) -> bool {
+-    text == installer_text(slot)
++    text == installer_text(slot) || text == installer_text_with_data(slot)
+ }
+ 
+ fn refuse(path: &Path, found: &str, want: &str) -> UbiError {
+@@ -107,6 +111,8 @@ mod tests {
+             ("cache", true),
+             ("cache boot_a system_a\n", true),
+             ("cache boot_b system_b\n", true),
++            ("cache boot_a system_a userdata\n", true),
++            ("cache boot_b system_b userdata\n", true),
+             ("none\n", false),
+             ("none", false),
+             ("", false),
+@@ -135,11 +141,15 @@ mod tests {
+     }
+ 
+     #[test]
+-    fn the_installer_needs_exactly_the_target_slot_pair() {
++    fn the_installer_needs_exactly_the_target_slot_pair_with_or_without_userdata() {
+         for slot in Slot::ALL {
+             let other = slot.other();
+             let good = format!("cache boot_{slot} system_{slot}\n");
++            let good_with_data = format!("cache boot_{slot} system_{slot} userdata\n");
+             assert!(installer_allows(&good, slot));
++            assert!(installer_allows(&good_with_data, slot));
++            assert_eq!(installer_text(slot), good);
++            assert_eq!(installer_text_with_data(slot), good_with_data);
+             for bad in [
+                 format!("cache boot_{other} system_{other}\n"),
+                 format!("cache boot_{slot} system_{other}\n"),
+@@ -152,6 +162,29 @@ mod tests {
+                 format!("cache boot_{slot}\n"),
+                 format!("cache boot_{slot} system_{slot} tee1\n"),
+                 format!("boot_{slot} system_{slot}\n"),
++                format!("cache boot_{other} system_{other} userdata\n"),
++                format!("cache boot_{slot} system_{other} userdata\n"),
++                format!("cache boot_{other} system_{slot} userdata\n"),
++                format!("cache boot_{slot} system_{slot} userdata"),
++                format!("cache boot_{slot} system_{slot} userdata\n\n"),
++                format!("cache boot_{slot} system_{slot} userdata \n"),
++                format!("cache boot_{slot} system_{slot}  userdata\n"),
++                format!("cache boot_{slot} system_{slot}\tuserdata\n"),
++                format!("cache boot_{slot} system_{slot} userdata userdata\n"),
++                format!("cache boot_{slot} system_{slot} userdata tee1\n"),
++                format!("cache boot_{slot} system_{slot} tee1 userdata\n"),
++                format!("cache boot_{slot} system_{slot} Userdata\n"),
++                format!("cache boot_{slot} system_{slot} userdata2\n"),
++                format!("cache boot_{slot} system_{slot} user\n"),
++                format!("cache boot_{slot} system_{slot} cache\n"),
++                format!("cache boot_{slot} system_{slot} uboot_{other}\n"),
++                format!("cache boot_{slot} userdata system_{slot}\n"),
++                format!("cache userdata boot_{slot} system_{slot}\n"),
++                format!("userdata cache boot_{slot} system_{slot}\n"),
++                format!("cache boot_{slot} userdata\n"),
++                format!("cache boot_{slot} system_{slot} userdata\0\n"),
++                "cache userdata\n".into(),
++                "userdata\n".into(),
+                 "cache\n".into(),
+                 "none\n".into(),
+                 String::new(),
+@@ -160,11 +193,18 @@ mod tests {
+             }
+             let path = file(&format!("installer-{slot}"), None);
+             assert!(installer_at(&path, slot).is_err());
+-            fs::write(&path, &good).unwrap();
+-            assert!(installer_at(&path, slot).is_ok());
+-            assert!(installer_at(&path, other).is_err());
+-            fs::write(&path, "cache\n").unwrap();
+-            assert!(installer_at(&path, slot).is_err());
++            for text in [&good, &good_with_data] {
++                fs::write(&path, text).unwrap();
++                assert!(installer_at(&path, slot).is_ok());
++                assert!(installer_at(&path, other).is_err());
++            }
++            for text in ["cache\n", "cache userdata\n"] {
++                fs::write(&path, text).unwrap();
++                assert!(installer_at(&path, slot).is_err());
++            }
++            fs::write(&path, format!("cache boot_{slot} system_{slot} tee1\n")).unwrap();
++            let refusal = installer_at(&path, slot).unwrap_err().to_string();
++            assert!(refusal.contains(good.trim_end()), "{refusal}");
+         }
+     }
+ 
+diff --git a/tools/bench-status.py b/tools/bench-status.py
+index 5943315..e5bc934 100644
+--- a/tools/bench-status.py
++++ b/tools/bench-status.py
+@@ -58,6 +58,7 @@ ATTACHED = """attached() {
+     slot=$(busybox tr -d '\\000' < /sys/firmware/devicetree/base/chosen/opendot,slot)
+     case "$slot:$guard" in
+         a:cache|b:cache|"a:cache boot_b system_b"|"b:cache boot_a system_a") ;;
++        "a:cache boot_b system_b userdata"|"b:cache boot_a system_a userdata") ;;
+         *) exit 1 ;;
+     esac
+ }"""
+diff --git a/tools/ota-ebch-qemu/lab.py b/tools/ota-ebch-qemu/lab.py
+index 5c1f469..a9c231e 100644
+--- a/tools/ota-ebch-qemu/lab.py
++++ b/tools/ota-ebch-qemu/lab.py
+@@ -189,8 +189,8 @@ def observe(b, slot, known):
+ 
+ 
+ def prepare(b, slot):
+-    want = f"cache boot_{slot} system_{slot}\n"
+-    poll(lambda: b.exec("cat /sys/class/ubi/opendot_guard")[1] == want, 90, f"{b.name}: the guard opens slot {slot}", 2.0)
++    want = ota.guard_texts(f"cache boot_{slot} system_{slot}")
++    poll(lambda: b.exec("cat /sys/class/ubi/opendot_guard")[1] in want, 90, f"{b.name}: the guard opens slot {slot}", 2.0)
+     listing = (b.state / "approved").read_bytes()
+     poll(
+         lambda: ota.rssh(b, "control", f"approve {len(listing)}\n".encode() + listing)[1].startswith("ok"),
+diff --git a/tools/test-bench-status.py b/tools/test-bench-status.py
+index 54deb80..d584be6 100644
+--- a/tools/test-bench-status.py
++++ b/tools/test-bench-status.py
+@@ -446,8 +446,19 @@ class Status(unittest.TestCase):
+         for slot, other in (("a", "b"), ("b", "a")):
+             self.assertTrue(run("0", slot + "\0", "cache\n"))
+             self.assertTrue(run("0", slot + "\0", f"cache boot_{other} system_{other}\n"))
++            self.assertTrue(run("0", slot + "\0", f"cache boot_{other} system_{other} userdata\n"))
+             for guard in ("", "\n", f"cache boot_{slot} system_{slot}\n", f"cache boot_{other}\n",
+-                          f"boot_{other} system_{other}\n", "cache userdata\n"):
++                          f"boot_{other} system_{other}\n", "cache userdata\n",
++                          f"cache boot_{slot} system_{slot} userdata\n",
++                          f"cache boot_{other} userdata\n",
++                          f"boot_{other} system_{other} userdata\n",
++                          f"cache boot_{other} system_{other} tee1\n",
++                          f"cache boot_{other} system_{other} userdata tee1\n",
++                          f"cache boot_{other} system_{other} userdata userdata\n",
++                          f"cache boot_{other} system_{other}  userdata\n",
++                          f"cache boot_{other} system_{other} userdata2\n",
++                          f"cache boot_{other} userdata system_{other}\n",
++                          f"cache boot_{other} system_{other} userdata \n", "userdata\n"):
+                 self.assertFalse(run("0", slot + "\0", guard), guard)
+         self.assertFalse(run("0", "c\0", "cache\n"))
+ 
+diff --git a/tools/test-lab-guard-texts.py b/tools/test-lab-guard-texts.py
+new file mode 100644
+index 0000000..a043b04
+--- /dev/null
++++ b/tools/test-lab-guard-texts.py
+@@ -0,0 +1,84 @@
++import importlib.util
++import inspect
++import sys
++import unittest
++from pathlib import Path
++
++REPO = Path(__file__).resolve().parents[1]
++
++
++def load(name, path):
++    spec = importlib.util.spec_from_file_location(name, path)
++    module = importlib.util.module_from_spec(spec)
++    sys.modules[name] = module
++    spec.loader.exec_module(module)
++    return module
++
++
++ota = load("ota", REPO / "bootctl-ubi/lab/cannoli/ota.py")
++ebch = load("ebch_lab", REPO / "tools/ota-ebch-qemu/lab.py")
++
++
++class Board:
++    name = "board"
++
++    def __init__(self, text, code=0):
++        self.text = text
++        self.code = code
++
++    def exec(self, command):
++        assert command == "cat /sys/class/ubi/opendot_guard", command
++        return self.code, self.text
++
++
++class GuardTexts(unittest.TestCase):
++    def test_a_slot_text_is_accepted_with_and_without_userdata(self):
++        for slot in "ab":
++            want = f"cache boot_{slot} system_{slot}"
++            self.assertEqual(ota.guard_texts(want), (want + "\n", want + " userdata\n"))
++            for text in (want + "\n", want + " userdata\n"):
++                self.assertEqual(ota.guard(Board(text), want), want)
++
++    def test_the_other_texts_have_one_form(self):
++        for want in ("none", "cache"):
++            self.assertEqual(ota.guard_texts(want), (want + "\n",))
++            self.assertEqual(ota.guard(Board(want + "\n"), want), want)
++            for text in (want + " userdata\n", want, want + "\n\n", ""):
++                with self.assertRaises(ota.LabError, msg=repr(text)):
++                    ota.guard(Board(text), want)
++
++    def test_any_other_token_is_refused(self):
++        for slot, other in (("a", "b"), ("b", "a")):
++            want = f"cache boot_{slot} system_{slot}"
++            for text in (
++                "", "\n", want, want + " userdata", want + "\n\n", want + " userdata\n\n",
++                want + " \n", want + " userdata \n", want + "  userdata\n", want + "\tuserdata\n",
++                want + " tee1\n", want + " userdata tee1\n", want + " tee1 userdata\n",
++                want + " userdata userdata\n", want + " Userdata\n", want + " userdata2\n",
++                want + " user\n", want + " cache\n", f"cache boot_{slot} userdata system_{slot}\n",
++                f"cache userdata boot_{slot} system_{slot}\n", f"userdata cache boot_{slot} system_{slot}\n",
++                f"cache boot_{slot} userdata\n", f"cache boot_{other} system_{other}\n",
++                f"cache boot_{other} system_{other} userdata\n", f"cache boot_{slot} system_{other} userdata\n",
++                f"boot_{slot} system_{slot} userdata\n", "cache\n", "cache userdata\n", "userdata\n", "none\n",
++            ):
++                self.assertNotIn(text, ota.guard_texts(want), repr(text))
++                with self.assertRaises(ota.LabError, msg=repr(text)):
++                    ota.guard(Board(text), want)
++            with self.assertRaises(ota.LabError):
++                ota.guard(Board(want + "\n", code=1), want)
++
++    def test_a_text_that_is_no_guard_text_is_not_a_wish(self):
++        for want in ("", "cache boot_a", "cache boot_a system_b", "cache boot_a system_a userdata", "cache userdata",
++                     "cache boot_c system_c", "cache boot_a system_a\n"):
++            with self.assertRaises(ota.LabError, msg=repr(want)):
++                ota.guard_texts(want)
++
++    def test_the_ebch_lab_waits_for_either_slot_text(self):
++        source = inspect.getsource(ebch.prepare)
++        self.assertIn('ota.guard_texts(f"cache boot_{slot} system_{slot}")', source)
++        self.assertIn("in want", source)
++        self.assertNotIn("== want", source)
++
++
++if __name__ == "__main__":
++    unittest.main()

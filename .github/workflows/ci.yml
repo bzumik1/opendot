@@ -117,6 +117,12 @@ jobs:
           SHELL_UNDER_TEST=dash sh tools/test-wifi-recover.sh
           SHELL_UNDER_TEST="busybox ash" sh tools/test-wifi-recover.sh
           SHELL_UNDER_TEST=bash sh tools/test-wifi-recover.sh
+          sh -n tools/test-wifi-fallback.sh
+          busybox ash -n tools/test-wifi-fallback.sh
+          shellcheck -S warning tools/test-wifi-fallback.sh buildroot/board/cannoli/S43opendot-improv
+          SHELL_UNDER_TEST=dash sh tools/test-wifi-fallback.sh
+          SHELL_UNDER_TEST="busybox ash" sh tools/test-wifi-fallback.sh
+          SHELL_UNDER_TEST=bash sh tools/test-wifi-fallback.sh
   rootfs-binding:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -151,10 +157,10 @@ jobs:
           sudo apt-get install -y --no-install-recommends device-tree-compiler shellcheck
       - run: |
           set -e
-          for f in buildroot/board/cannoli/*.sh tools/test-check-chosen.sh tools/test-audio.sh tools/speaker-first-test.sh tools/test-linux-inputs.sh; do
+          for f in buildroot/board/cannoli/*.sh buildroot/board/cannoli/writable-data/S42opendot-data tools/userdata-guard-qemu/*.sh tools/userdata-guard-qemu/S41zlab tools/userdata-guard-qemu/S99zlab tools/test-check-chosen.sh tools/test-audio.sh tools/speaker-first-test.sh tools/test-linux-inputs.sh; do
             sh -n "$f"
           done
-          shellcheck -S warning buildroot/board/cannoli/*.sh tools/test-check-chosen.sh tools/test-audio.sh tools/speaker-first-test.sh tools/test-linux-inputs.sh
+          shellcheck -S warning buildroot/board/cannoli/*.sh buildroot/board/cannoli/writable-data/S42opendot-data tools/userdata-guard-qemu/*.sh tools/userdata-guard-qemu/S41zlab tools/userdata-guard-qemu/S99zlab tools/test-check-chosen.sh tools/test-audio.sh tools/speaker-first-test.sh tools/test-linux-inputs.sh
           sh tools/test-check-chosen.sh
           sh tools/test-linux-inputs.sh
           sh tools/test-audio.sh

@@ -9,10 +9,11 @@ cd "$tmp"
 board=board/cannoli
 echo64=$board/echo64/patches/mt8519-612
 mkdir -p baseline/linux
-(cd "$src" && cp -R --parents "$board/linux-inputs.sh" "$board/linux.fragment" "$board/uboot-updates" "$board/echo64/configs" "$echo64" patches/linux "$tmp/baseline")
+(cd "$src" && cp -R --parents "$board/linux-inputs.sh" "$board/linux.fragment" "$board/uboot-updates" "$board/writable-data/linux.fragment" "$board/echo64/configs" "$echo64" patches/linux "$tmp/baseline")
 guard=$board/linux-inputs.sh
 image_guard=$src/$board/check-mute-diag.sh
-unset OPENDOT_MUTE_DIAG OPENDOT_UBOOT_UPDATES
+data_guard=$src/$board/check-writable-data.sh
+unset OPENDOT_MUTE_DIAG OPENDOT_UBOOT_UPDATES OPENDOT_WRITABLE_DATA
 list=linux/.applied_patches_list
 stamp=linux/.opendot-linux-inputs
 mkdir fixture
@@ -95,6 +96,21 @@ reject sh "$guard" check linux "$both"
 export OPENDOT_UBOOT_UPDATES=yes
 reject sh "$guard" record linux "$both"
 export OPENDOT_UBOOT_UPDATES=0
+fragment=$PWD/$board/writable-data/linux.fragment
+both="$base $fragment"
+reject sh "$guard" record linux "$both"
+export OPENDOT_WRITABLE_DATA=1
+reject sh "$guard" record linux "$base"
+reject sh "$guard" check linux "$both"
+sh "$guard" record linux "$both"
+sh "$guard" check linux "$both"
+printf x >>"$fragment"
+reject sh "$guard" check linux "$both"
+rm "$fragment"
+reject sh "$guard" check linux "$both"
+export OPENDOT_WRITABLE_DATA=2
+reject sh "$guard" check linux "$base"
+export OPENDOT_WRITABLE_DATA=0
 reject sh "$guard" check linux "$base"
 sh "$guard" record linux "$base"
 sh "$guard" check linux "$base"
@@ -168,4 +184,35 @@ cp off linux-fixture/.config
 reject sh "$src/$board/post-image.sh"
 grep -q 'unexpected mute_diag state' log
 [ ! -e cannoli-612-Image ]
+
+: >"$BR2_CONFIG"
+symbol=CONFIG_MTD_UBI_OPENDOT_GUARD_USERDATA
+echo "# $symbol is not set" >off
+echo "$symbol=y" >on
+: >absent
+cat on off >duplicate
+printf '%s\000' "cache boot_a system_a" "cache boot_b system_b" >plain
+printf '%s\000' "cache boot_a system_a userdata" "cache boot_b system_b userdata" >full
+printf '%s\000' "cache boot_a system_a userdata" "cache boot_b system_b" >mixed
+printf 'kernel\000' >none
+sh "$data_guard" off plain
+for image in full mixed none missing-image; do
+	reject sh "$data_guard" off "$image"
+done
+for config in on absent duplicate; do
+	reject sh "$data_guard" "$config" plain
+done
+export OPENDOT_WRITABLE_DATA=1
+sh "$data_guard" on full
+for image in plain mixed none missing-image; do
+	reject sh "$data_guard" on "$image"
+done
+for config in off absent duplicate; do
+	reject sh "$data_guard" "$config" full
+done
+echo BR2_PACKAGE_OPENDOT_STAGE1_STOCK_LOADER=y >"$BR2_CONFIG"
+reject sh "$data_guard" on full
+export OPENDOT_WRITABLE_DATA=2
+: >"$BR2_CONFIG"
+reject sh "$data_guard" on full
 echo 'Linux input checks passed'

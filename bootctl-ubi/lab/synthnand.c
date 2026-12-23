@@ -212,8 +212,16 @@ static int rd(struct mtd_info *mtd, loff_t from, struct mtd_oob_ops *ops)
 		size_t n = min_t(size_t, PG - col, ops->len - ops->retlen);
 		int h, m = M_NONE;
 
-		if (page && is_record(peb))
+		if (page && is_record(peb)) {
 			m = hit(C_READ, CACHE);
+		} else if (page && mode == M_PARK && fclass == C_READ) {
+			int vol, lnum;
+
+			owner(peb, NULL, &vol, &lnum);
+			m = hit(C_READ, vol);
+		}
+		if (m == M_PARK)
+			park();
 		if (m == M_CUT)
 			dead = true;
 		if (dead || m == M_FAIL) {
