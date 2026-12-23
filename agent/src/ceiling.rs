@@ -87,6 +87,10 @@ impl<S: Sink> Sink for Ceiling<S> {
     fn healthy(&self) -> bool {
         !self.broken && self.sink.healthy()
     }
+
+    fn owns_volume(&self) -> bool {
+        self.sink.owns_volume()
+    }
 }
 
 #[cfg(test)]

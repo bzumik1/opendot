@@ -198,6 +198,10 @@ impl<S: Sink> Sink for Capture<S> {
     fn healthy(&self) -> bool {
         self.sink.healthy()
     }
+
+    fn owns_volume(&self) -> bool {
+        self.sink.owns_volume()
+    }
 }
 
 pub fn cue() -> &'static [u8] {

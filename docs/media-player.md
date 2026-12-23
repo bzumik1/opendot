@@ -156,16 +156,16 @@ The design budget for all of it is 1 MiB. The checks measured 184 to 200 KiB mor
 
 - `simulated-speaker` ends in a fixed ceiling of −31 dBFS: gain 1847/65536 (−31.0 dB) after everything else, so the largest sample is 923. There is no option, variable or command to change it. A sample above it would latch the output as failed, silence it and set `Output problem`.
 - It is the last stage on purpose: a mistake in the volume, the fade or the conversion before it cannot get past it.
-- No option of this branch selects an amplifier or an ALSA device. Speaker playback stays off until its calibration is approved ([audio.md](audio.md)).
+- `--output speaker` ends in the [speaker DSP](rust-speaker-dsp.md), which without a valid profile is flat and at most −31 dBFS, whatever `--speaker-ceiling-dbfs` asks for. No image selects it, and an Echo plays nothing before [Jakub's decision](audio.md#decision-for-jakub).
 
-### Joining the speaker output and the speaker DSP
+### The speaker output and the speaker DSP
 
-`pcm::Sink` (`begin`, `write`, `drain`, `discard`, `healthy`) is the boundary. The branches `t3-hp/speaker-output` and `t3-hp/rust-speaker-dsp` attach there. When they are joined:
+`pcm::Sink` (`begin`, `write`, `drain`, `discard`, `healthy`) is the boundary where the speaker output and its DSP attach:
 
 1. Order: fade → `Attenuated` → DSP engine (volume ramp, equaliser, 100 Hz high-pass, limiters, ceiling) → ALSA. The engine takes 48 or 96 kHz and adds 7 ms.
-2. **One volume.** The DSP branch adds `Sink::owns_volume`, which tells `Attenuated` to stop scaling. The wrappers of this branch (`Capture`, `Dl2`, `Ceiling` and the `Box` that holds them) must forward it. A wrapper that does not makes the output quieter, not louder.
-3. **Keep −31 dBFS for media.** `speaker-output` alone allows up to −12 dBFS and has no such stage. Media must not be selectable on the hardware route before the DSP's safe ceiling or `Ceiling` is in front of it. Without a valid profile the DSP itself is flat and at most −31 dBFS.
-4. The fade must stay in front of the volume and `drain` must play the DSP's tail, because the microphone opens after `drain`.
+2. **One volume.** The DSP owns the volume: `Sink::owns_volume` tells `Attenuated` to stop scaling. The wrappers (`Capture`, `Dl2`, `Ceiling` and the `Box` that holds them) forward it. A wrapper that does not makes the output quieter, not louder.
+3. **−31 dBFS for media.** The DSP is always in front of the hardware route. Only a valid profile lets `--speaker-ceiling-dbfs` go above −31 dBFS, up to −12; the DSP then keeps every sample 3 dB below the ceiling and the agent checks it once more.
+4. The fade stays in front of the volume and `drain` plays the DSP's tail, because the microphone opens after `drain`.
 5. A real output needs a measured lead and an underrun report; then a new wait after an underrun becomes possible.
 6. One engine per process, `begin` when the queue has played or was dropped, and the volume of the engine starts at 0.
 

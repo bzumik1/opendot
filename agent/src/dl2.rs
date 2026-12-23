@@ -313,6 +313,10 @@ impl<S: Sink> Sink for Dl2<S> {
     fn healthy(&self) -> bool {
         self.sink.healthy()
     }
+
+    fn owns_volume(&self) -> bool {
+        self.sink.owns_volume()
+    }
 }
 
 #[cfg(test)]

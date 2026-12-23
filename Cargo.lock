@@ -435,6 +435,7 @@ dependencies = [
  "opendot-bootctl",
  "opendot-bootctl-ubi",
  "opendot-peripherals",
+ "opendot-speaker-dsp",
  "rustls",
  "snow",
  "voice-input",
@@ -494,6 +495,14 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "ring",
+ "sha2",
+]
+
+[[package]]
+name = "opendot-speaker-dsp"
+version = "0.1.0"
+dependencies = [
+ "libc",
  "sha2",
 ]
 

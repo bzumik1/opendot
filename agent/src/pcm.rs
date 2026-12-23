@@ -36,6 +36,9 @@ pub trait Sink {
     fn healthy(&self) -> bool {
         true
     }
+    fn owns_volume(&self) -> bool {
+        false
+    }
 }
 
 #[cfg(feature = "announce")]
@@ -58,6 +61,10 @@ impl<S: Sink + ?Sized> Sink for Box<S> {
 
     fn healthy(&self) -> bool {
         (**self).healthy()
+    }
+
+    fn owns_volume(&self) -> bool {
+        (**self).owns_volume()
     }
 }
 
@@ -162,11 +169,13 @@ impl<S: Sink> Sink for Attenuated<S> {
             if bytes.is_empty() {
                 return true;
             }
-            stream.ramp.follow(self.output.level());
-            for frame in bytes.chunks_exact_mut(frame) {
-                let gain = stream.ramp.next();
-                for sample in frame.as_chunks_mut::<SAMPLE_BYTES>().0 {
-                    *sample = scale(i16::from_le_bytes(*sample), gain).to_le_bytes();
+            if !self.sink.owns_volume() {
+                stream.ramp.follow(self.output.level());
+                for frame in bytes.chunks_exact_mut(frame) {
+                    let gain = stream.ramp.next();
+                    for sample in frame.as_chunks_mut::<SAMPLE_BYTES>().0 {
+                        *sample = scale(i16::from_le_bytes(*sample), gain).to_le_bytes();
+                    }
                 }
             }
             if !self.sink.write(&bytes, cancel) {

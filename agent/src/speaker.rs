@@ -2,6 +2,7 @@ use crate::{
     alsa::{AlsaSink, Fault, Pcm},
     dl2,
     pcm::{Format, Sink},
+    speaker_tone::Voicing,
 };
 use std::{
     fs,
@@ -66,10 +67,12 @@ impl Ceiling {
         self.dbfs
     }
 
+    #[cfg(test)]
     pub fn scale(self, sample: i16) -> i16 {
         (i64::from(sample) * self.gain / GAIN_ONE) as i16
     }
 
+    #[cfg(test)]
     pub fn apply(self, pcm: &[u8]) -> Vec<u8> {
         pcm.as_chunks::<2>()
             .0
@@ -102,9 +105,9 @@ struct Stream<P> {
     sink: AlsaSink<P>,
 }
 
-pub struct Speaker<B: Board> {
+pub struct Speaker<B: Board, V: Voicing> {
     board: B,
-    ceiling: Ceiling,
+    voicing: V,
     stream: Option<Stream<B::Pcm>>,
     pending: Option<Format>,
     latched: bool,
@@ -112,13 +115,13 @@ pub struct Speaker<B: Board> {
     restarts: u32,
 }
 
-impl<B: Board> Speaker<B> {
-    pub fn new(mut board: B, ceiling: Ceiling) -> Result<Self, String> {
+impl<B: Board, V: Voicing> Speaker<B, V> {
+    pub fn new(mut board: B, voicing: V) -> Result<Self, String> {
         board.disarm()?;
         board.verify()?;
         Ok(Self {
             board,
-            ceiling,
+            voicing,
             stream: None,
             pending: None,
             latched: false,
@@ -241,6 +244,15 @@ impl<B: Board> Speaker<B> {
         self.restarts as usize
     }
 
+    fn shaped(&mut self, mut pcm: Vec<u8>, cancel: &AtomicBool) -> bool {
+        if !self.voicing.shape(&mut pcm) {
+            self.latch("the speaker engine failed or passed its ceiling");
+            self.finish();
+            return false;
+        }
+        self.feed(&pcm, cancel, true)
+    }
+
     fn feed(&mut self, pcm: &[u8], cancel: &AtomicBool, restart: bool) -> bool {
         loop {
             if self.board.fault() {
@@ -286,10 +298,11 @@ impl<B: Board> Speaker<B> {
     }
 }
 
-impl<B: Board> Sink for Speaker<B> {
+impl<B: Board, V: Voicing> Sink for Speaker<B, V> {
     fn begin(&mut self, format: Format) {
         self.pending = Some(format);
         self.restarts = 0;
+        self.voicing.begin();
         if let Some(stream) = self.stream.as_mut() {
             stream.sink.begin(format);
             if stream.sink.fault().is_some() {
@@ -317,8 +330,7 @@ impl<B: Board> Sink for Speaker<B> {
                 return false;
             }
         }
-        let scaled = self.ceiling.apply(pcm);
-        self.feed(&scaled, cancel, true)
+        self.shaped(pcm.to_vec(), cancel)
     }
 
     fn drain(&mut self, cancel: &AtomicBool) -> bool {
@@ -327,6 +339,11 @@ impl<B: Board> Sink for Speaker<B> {
         }
         if self.stream.is_none() {
             return true;
+        }
+        let ringing = self.voicing.tail_frames() * dl2::FORMAT.frame_bytes();
+        if ringing > 0 && !self.shaped(vec![0; ringing], cancel) {
+            self.finish();
+            return false;
         }
         let tail = vec![0u8; BUFFER_FRAMES as usize * dl2::FORMAT.frame_bytes()];
         let drained = self.feed(&tail, cancel, false)
@@ -345,9 +362,13 @@ impl<B: Board> Sink for Speaker<B> {
     fn healthy(&self) -> bool {
         !self.latched
     }
+
+    fn owns_volume(&self) -> bool {
+        V::OWNS_VOLUME
+    }
 }
 
-impl<B: Board> Drop for Speaker<B> {
+impl<B: Board, V: Voicing> Drop for Speaker<B, V> {
     fn drop(&mut self) {
         self.finish();
     }
@@ -795,7 +816,7 @@ pub(crate) mod tests {
         }
     }
 
-    pub(crate) fn fixture(ceiling: i32) -> (Speaker<FakeBoard>, Handle) {
+    pub(crate) fn fixture(ceiling: i32) -> (Speaker<FakeBoard, Ceiling>, Handle) {
         let handle = Handle::default();
         let speaker = Speaker::new(
             FakeBoard(Arc::clone(&handle)),
@@ -840,7 +861,11 @@ pub(crate) mod tests {
         }
     }
 
-    fn stream(speaker: &mut Speaker<FakeBoard>, frames: usize, cancel: &AtomicBool) -> bool {
+    fn stream(
+        speaker: &mut Speaker<FakeBoard, Ceiling>,
+        frames: usize,
+        cancel: &AtomicBool,
+    ) -> bool {
         speaker.begin(dl2::FORMAT);
         speaker.write(&data(frames, 1000), cancel) && speaker.drain(cancel)
     }
@@ -1018,7 +1043,7 @@ pub(crate) mod tests {
         assert!(speaker.healthy());
     }
 
-    fn latched(speaker: &mut Speaker<FakeBoard>, handle: &Handle, reason: &str) {
+    fn latched(speaker: &mut Speaker<FakeBoard, Ceiling>, handle: &Handle, reason: &str) {
         assert_eq!(count(handle, "silence"), 1, "{reason}");
         assert!(!speaker.healthy(), "{reason}");
         let opens = lock(handle).opens;
@@ -1075,7 +1100,7 @@ pub(crate) mod tests {
         latched(&mut speaker, &handle, "disarm");
     }
 
-    fn has(speaker: &Speaker<FakeBoard>, reason: &str) -> bool {
+    fn has(speaker: &Speaker<FakeBoard, Ceiling>, reason: &str) -> bool {
         speaker.reasons().iter().any(|known| known.contains(reason))
     }
 
@@ -1149,7 +1174,7 @@ pub(crate) mod tests {
         assert_eq!(lock(&handle).off_calls, 2);
     }
 
-    fn mid_answer(speaker: &mut Speaker<FakeBoard>, cancel: &AtomicBool) -> (bool, bool) {
+    fn mid_answer(speaker: &mut Speaker<FakeBoard, Ceiling>, cancel: &AtomicBool) -> (bool, bool) {
         speaker.begin(dl2::FORMAT);
         let first = speaker.write(&data(500, 1000), cancel);
         (first, speaker.write(&data(500, 2000), cancel))

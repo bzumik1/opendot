@@ -97,6 +97,8 @@ https://HOST[:PORT]/api/tts_proxy/
 /etc/opendot/ha-ca.pem
 ```
 
+The volume of the speaker is 0 after every start of the agent until Home Assistant sets it, and without a [speaker profile](rust-speaker-dsp.md#profile-format) the ceiling stays at −31 dBFS.
+
 With these arguments on an image that does not allow playback, or while the amplifier reports a fault, `serve` exits and names the reason. The supervisor drops the arguments after three such starts and the satellite runs without spoken answers. The dedicated button-only mode of `serve-ul9`, which the installed service does not use, refuses all speaker options before it opens a device. The installed `serve` accepts them with and without a wake word, so only the empty default of `satellite.args` and the device tree keep it silent.
 
 ## Extra arguments

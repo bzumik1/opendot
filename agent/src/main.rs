@@ -103,6 +103,8 @@ mod speaker_board;
 mod speaker_cli;
 #[cfg(all(test, feature = "speaker-output", opendot_aloop))]
 mod speaker_guest;
+#[cfg(feature = "speaker-output")]
+mod speaker_tone;
 #[cfg(feature = "announce")]
 mod speech;
 #[cfg(all(
@@ -566,7 +568,7 @@ fn announcer(
                 Some(ceiling) => ceiling,
                 None => speaker::Ceiling::new(speaker::DEFAULT_CEILING)?,
             };
-            speaker_cli::build(sources, media, ceiling, output, voice)
+            speaker_cli::build(sources, media, ceiling, speaker_cli::flat(), output, voice)
                 .map_err(speaker_cli::Failure::into_message)
         }
         #[cfg(any(feature = "simulated-output", not(feature = "speaker-output")))]

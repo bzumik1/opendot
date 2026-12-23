@@ -36,6 +36,7 @@ on:
       - tools/micprobe/**
       - wake-word/**
       - peripherals/**
+      - speaker-dsp/**
       - improv-ble/**
       - datastore/**
       - bootctl/**

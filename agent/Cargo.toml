@@ -18,7 +18,7 @@ ul9-input = ["dep:micprobe", "dep:voice-input", "dep:wake-word"]
 media-output = []
 simulated-output = ["media-output"]
 announce = ["media-output"]
-speaker-output = ["announce"]
+speaker-output = ["announce", "dep:opendot-speaker-dsp"]
 announce-https = ["announce", "dep:rustls"]
 simulated-peripherals = ["simulated-output"]
 
@@ -31,6 +31,7 @@ rustls = { version = "0.23.49", default-features = false, features = ["std", "ri
 snow = { version = "0.10.3", default-features = false, features = ["std", "use-chacha20poly1305", "use-sha2", "use-curve25519", "use-getrandom"] }
 micprobe = { path = "../tools/micprobe", optional = true }
 voice-input = { path = "../voice-input", optional = true }
+opendot-speaker-dsp = { path = "../speaker-dsp", optional = true }
 opendot-peripherals = { path = "../peripherals", features = ["improv-read"] }
 wake-word = { path = "../wake-word", optional = true }
 

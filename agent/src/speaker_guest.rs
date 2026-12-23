@@ -235,7 +235,7 @@ impl Fixture {
         }
     }
 
-    fn speaker(&self, dbfs: i32) -> Speaker<Guest> {
+    fn speaker(&self, dbfs: i32) -> Speaker<Guest, Ceiling> {
         Speaker::new(self.board(), Ceiling::new(dbfs).unwrap()).unwrap()
     }
 
@@ -340,7 +340,7 @@ fn first_sound(data: &[u8]) -> usize {
 }
 
 fn pace(
-    speaker: &mut Speaker<Guest>,
+    speaker: &mut Speaker<Guest, Ceiling>,
     cancel: &AtomicBool,
     chunks: usize,
     each: impl Fn(usize),
@@ -505,7 +505,7 @@ fn speaker_refuses_a_digital_volume_with_the_wrong_maximum() {
 }
 
 struct Recording {
-    inner: Speaker<Guest>,
+    inner: Speaker<Guest, Ceiling>,
     seen: Arc<Mutex<Vec<u8>>>,
 }
 

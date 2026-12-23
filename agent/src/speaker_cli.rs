@@ -8,14 +8,18 @@ use crate::{
     stop::Closing,
     voice::Voice,
 };
+use opendot_speaker_dsp::{Rate, Refusal, Tuning, store::Marker};
 use std::{
     ffi::OsString,
-    sync::Arc,
+    path::Path,
+    sync::{Arc, Mutex, PoisonError},
     time::{Duration, Instant},
 };
 
 pub const OUTPUT_FLAG: &str = "--output";
 pub const CEILING_FLAG: &str = "--speaker-ceiling-dbfs";
+const PROFILE: &str = "/data/opendot/speaker/profile";
+const MARKER: &str = "/run/opendot-speaker-profile-in-use";
 const SETTLE: Duration = Duration::from_millis(3500);
 
 pub struct Setup {
@@ -28,6 +32,38 @@ pub struct Installed {
     pub playback: Arc<dyn Playback>,
     pub player: Option<Arc<Player>>,
     pub output: Arc<Output>,
+    in_use: InUse,
+}
+
+type InUse = Arc<Mutex<Option<Marker>>>;
+
+pub fn flat() -> Tuning {
+    Tuning::flat(Rate::Hz96000, Refusal::Missing)
+}
+
+fn load() -> (Tuning, InUse) {
+    let owner = unsafe { libc::geteuid() };
+    let (bytes, marker) =
+        opendot_speaker_dsp::store::open(Path::new(PROFILE), Path::new(MARKER), owner);
+    (
+        Tuning::load(bytes, Rate::Hz96000),
+        Arc::new(Mutex::new(marker)),
+    )
+}
+
+fn stopped_cleanly(in_use: &InUse) {
+    let marker = in_use.lock().unwrap_or_else(PoisonError::into_inner).take();
+    if let Some(Err(error)) = marker.map(Marker::stopped_cleanly) {
+        eprintln!("output: the next start plays flat: {error}");
+    }
+}
+
+fn closed_cleanly(in_use: &InUse, output: &Output) {
+    if output.failed() {
+        eprintln!("output: the speaker failed, the next start plays flat");
+    } else {
+        stopped_cleanly(in_use);
+    }
 }
 
 pub enum Failure {
@@ -129,14 +165,19 @@ pub fn build(
     sources: Vec<Origin>,
     media: Vec<MediaOrigin>,
     ceiling: Ceiling,
+    tuning: Tuning,
     output: Arc<Output>,
     voice: Option<Arc<Voice>>,
 ) -> Result<Arc<Player>, Failure> {
-    use crate::{speaker::Speaker, speaker_board::Hardware};
-    let speaker = Hardware::production()
-        .and_then(|board| Speaker::new(board, ceiling))
+    use crate::{
+        speaker::Speaker,
+        speaker_board::Hardware,
+        speaker_tone::{Tone, processor},
+    };
+    output.set_percent(0, "the speaker start");
+    let speaker = Tone::new(tuning, ceiling, Arc::clone(&output), processor())
+        .and_then(|tone| Speaker::new(Hardware::production()?, tone))
         .map_err(Failure::Unavailable)?;
-    eprintln!("output: speaker, ceiling {} dBFS", ceiling.dbfs());
     crate::player_with_sink(sources, media, Box::new(speaker), output, voice, true)
         .map_err(Failure::Unbuildable)
 }
@@ -146,6 +187,7 @@ pub fn build(
     _sources: Vec<Origin>,
     _media: Vec<MediaOrigin>,
     _ceiling: Ceiling,
+    _tuning: Tuning,
     _output: Arc<Output>,
     _voice: Option<Arc<Voice>>,
 ) -> Result<Arc<Player>, Failure> {
@@ -156,34 +198,40 @@ pub fn build(
 
 pub fn install(setup: Setup, voice: &Arc<Voice>) -> Result<Installed, String> {
     let output = Arc::new(Output::default());
+    let (tuning, in_use) = load();
     let built = build(
         setup.sources,
         setup.media,
         setup.ceiling,
+        tuning,
         Arc::clone(&output),
         Some(Arc::clone(voice)),
     );
-    installed(built, output)
+    installed(built, output, in_use)
 }
 
 fn installed(
     built: Result<Arc<Player>, Failure>,
     output: Arc<Output>,
+    in_use: InUse,
 ) -> Result<Installed, String> {
     match built {
         Ok(player) => Ok(Installed {
             playback: player.clone(),
             player: Some(player),
             output,
+            in_use,
         }),
         Err(Failure::Unbuildable(reason)) => Err(reason),
         Err(Failure::Unavailable(reason)) => {
             eprintln!("output: speaker unavailable, continuing without playback: {reason}");
             output.fail();
+            stopped_cleanly(&in_use);
             Ok(Installed {
                 playback: Arc::new(Unavailable),
                 player: None,
                 output,
+                in_use,
             })
         }
     }
@@ -193,14 +241,19 @@ impl Drop for Installed {
     fn drop(&mut self) {
         if let Some(player) = &self.player {
             player.close();
-            player.wait_closed(Instant::now() + SETTLE);
+            if !player.wait_closed(Instant::now() + SETTLE) {
+                return;
+            }
         }
+        closed_cleanly(&self.in_use, &self.output);
     }
 }
 
 pub struct Both {
     player: Arc<Player>,
     other: Arc<dyn Closing>,
+    output: Arc<Output>,
+    in_use: InUse,
 }
 
 impl Closing for Both {
@@ -211,15 +264,21 @@ impl Closing for Both {
 
     fn wait_closed(&self, deadline: Instant) -> bool {
         let player = self.player.wait_closed(deadline);
-        self.other.wait_closed(deadline) && player
+        let closed = self.other.wait_closed(deadline) && player;
+        if closed {
+            closed_cleanly(&self.in_use, &self.output);
+        }
+        closed
     }
 }
 
 pub fn closing(other: Arc<dyn Closing>, installed: Option<&Installed>) -> Arc<dyn Closing> {
-    match installed.and_then(|installed| installed.player.as_ref()) {
-        Some(player) => Arc::new(Both {
+    match installed.and_then(|installed| Some((installed.player.as_ref()?, installed))) {
+        Some((player, installed)) => Arc::new(Both {
             player: Arc::clone(player),
             other,
+            output: Arc::clone(&installed.output),
+            in_use: Arc::clone(&installed.in_use),
         }),
         None => other,
     }
@@ -396,7 +455,7 @@ mod tests {
         let output = Arc::new(Output::default());
         let built = Err(Failure::Unbuildable("no backend".into()));
         assert_eq!(
-            installed(built, output).err().as_deref(),
+            installed(built, output, InUse::default()).err().as_deref(),
             Some("no backend")
         );
     }
@@ -438,7 +497,7 @@ mod tests {
         link.problem_reported(false);
         let voice = Arc::new(Voice::synthetic());
         let built = Err(Failure::Unavailable("no amplifier".into()));
-        let installed = installed(built, Arc::clone(&output)).unwrap();
+        let installed = installed(built, Arc::clone(&output), InUse::default()).unwrap();
         assert!(installed.player.is_none());
         let refusal = Err("the speaker is unavailable".to_string());
         assert_eq!(installed.playback.announce("u", Order::now()), refusal);
@@ -453,5 +512,23 @@ mod tests {
         closing.close();
         assert!(closing.wait_closed(Instant::now()));
         drop(installed);
+    }
+
+    #[test]
+    fn a_failed_speaker_keeps_its_marker_and_a_clean_stop_removes_it() {
+        let base = std::env::temp_dir().join(format!("opendot-marker-{}", std::process::id()));
+        std::fs::create_dir(&base).unwrap();
+        let path = base.join("in-use");
+        for failed in [true, false] {
+            let (_, marker) = opendot_speaker_dsp::store::open(&base.join("none"), &path, 0);
+            let in_use = Arc::new(Mutex::new(marker));
+            let output = Output::default();
+            if failed {
+                output.fail();
+            }
+            closed_cleanly(&in_use, &output);
+            assert_eq!(path.exists(), failed);
+        }
+        std::fs::remove_dir(&base).unwrap();
     }
 }

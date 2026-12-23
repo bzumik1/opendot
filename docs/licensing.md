@@ -95,6 +95,7 @@ Lab binaries that never leave the machine are not distributed, so they are not a
 | `peripherals` | `MIT OR Apache-2.0` | no | `ring`, only with `improv-store` |
 | `improv-ble` | `MIT OR Apache-2.0` | no | `ring` |
 | `voice-input` | `MIT OR Apache-2.0` | no | no |
+| `speaker-dsp`, `tools/speaker-cal` | `MIT OR Apache-2.0` | no | no |
 | `tools/micprobe` | `MIT OR Apache-2.0` | no | no |
 | `tools/accel` | `MIT OR Apache-2.0` | no | no |
 | `tools/room-temp` | `MIT OR Apache-2.0` | no | no |

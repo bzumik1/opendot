@@ -219,6 +219,11 @@ impl Output {
         self.observer.set(Box::new(observer)).is_ok()
     }
 
+    #[cfg(feature = "speaker-output")]
+    pub fn failed(&self) -> bool {
+        self.lock().failed
+    }
+
     pub fn level(&self) -> Level {
         self.lock().level
     }
