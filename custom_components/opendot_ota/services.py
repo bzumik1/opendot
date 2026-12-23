@@ -27,6 +27,7 @@ from homeassistant.helpers.script import script_stack_cv
 
 from . import reports
 from .const import DOMAIN
+from .coordinator import reported_as
 
 DIRECT_ACTION = "websocket_api."
 SERVICES = {
@@ -87,7 +88,10 @@ async def _async_report_skipped_install(hass: HomeAssistant, event: Event) -> No
         return
     for entry in skipped:
         reports.async_report_not_sent(
-            hass, entry.config_entry_id, entry.unique_id, "install", data.get("version")
+            hass,
+            entry.config_entry_id,
+            *reported_as(entry.unique_id, "install"),
+            data.get("version"),
         )
 
 
@@ -97,7 +101,10 @@ async def _async_handle(hass: HomeAssistant, call: ServiceCall) -> None:
     if skipped := _unavailable_targets(hass, call.data):
         for entry in skipped:
             reports.async_report_not_sent(
-                hass, entry.config_entry_id, entry.unique_id, call.service, call.data.get("version")
+                hass,
+                entry.config_entry_id,
+                *reported_as(entry.unique_id, call.service),
+                call.data.get("version"),
             )
         raise HomeAssistantError(
             translation_domain=DOMAIN, translation_key=reports.NOT_SENT

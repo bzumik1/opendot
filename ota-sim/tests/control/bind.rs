@@ -17,6 +17,7 @@ fn open(b: &Bench) -> Result<Service, StartError> {
         step: Duration::from_millis(15),
         link_timeout: Duration::from_secs(20),
         prepare_limit: Duration::from_secs(5),
+        ..Settings::default()
     };
     Service::open(&b.dir, registry, SigningKey::from_bytes(&[7; 32]), settings)
 }

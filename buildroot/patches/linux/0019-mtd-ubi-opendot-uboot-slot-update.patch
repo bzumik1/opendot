@@ -1,0 +1,1121 @@
+Subject: [PATCH] mtd: ubi: allow the update of the inactive U-Boot slot
+
+The OpenDot write guard keeps uboot_a, uboot_b and misc closed. Once the
+USB port of the device is sealed, U-Boot can only be replaced from Linux.
+CONFIG_MTD_UBI_OPENDOT_GUARD_UBOOT opens exactly the changes that such an
+update needs. It is off by default, and without it the guard behaves as
+before.
+
+BL2 chooses the U-Boot slot from a record in misc and falls back on its
+own as long as the chosen slot is not marked successful. BL2 never writes
+misc; it counts the tries in a copy in reserve_0..2, and a copy there wins
+over misc. The kernel therefore keeps a small state machine:
+
+  stable X    misc names the running slot X as top and successful
+  armed Y     this boot armed the other slot
+  trial Y     misc has Y armed and Y is running
+  failed Y    misc has Y armed and X is running
+  unproven Y  misc has Y armed and the running slot is not known, because
+              U-Boot passed no build id or none of the two images has it
+  repaired X  a repair followed trial or unproven, a reboot is due
+  none        anything else, nothing is writable
+
+The running slot is the one whose image carries the build id that U-Boot
+put into /chosen/opendot,uboot-build. BL2 passes no slot, and the record
+that it wrote into a reserve is no evidence, because an older one may be
+left there. Every image has its slot letter in the stamp that the id
+covers, so the images of the two slots never share an id, and one match is
+enough even if the other slot cannot be read.
+
+In stable X, on a committed boot of Linux, the volume uboot_Y accepts the
+atomic LEB change and the LEB erase. LEB 1 to 3 can only be changed or
+erased while LEB 0 is unmapped, and LEB 0 is only written when the whole
+image that results passes the check below. BL2 cannot load an image without
+LEB 0, so whatever it finds in the slot was checked. misc accepts only the
+atomic change of LEB 0, only with every byte outside of the two slot
+entries unchanged, and only these pairs:
+
+  arm     Y 0x1f, X 0x8e  from stable, on a committed boot of Linux, after
+                          the reserves were erased in this boot
+  commit  Y 0x8f, X 0x8e  from trial, on a committed boot of Linux
+  repair  X 0x8f, Y 0x0e  from armed, trial, failed and unproven
+
+Before LEB 0 is written, and again on the volume before the arm, the
+kernel refuses an image whose only anti-rollback-version is not 2, because
+BL2 burns a higher one into the eFuse, and an image without exactly one
+stamp for slot Y. It does not check the hashes; user space does. Slot A is
+only accepted as the copy of the running build in slot B: everything but
+the slot letter, the id and the hash values has to be equal. BL2 starts
+slot A when it can not read its record, so slot A must never hold a build
+that did not run before.
+
+A boot in trial or unproven that is not decided within 900 s ends in an
+emergency restart, and BL2 then starts the old slot.
+
+After a power cut in a change of misc, BL2 may read another copy of the
+record than UBI and start slot Y while UBI reads X as successful. The
+state is then none. If UBI found two copies of misc, that boot also ends
+after 900 s. UBI erases the copy that it rejects, so this happens only
+once unless that erase fails.
+
+The reserves are read-only MTD partitions, and no MTD character device can
+be opened for writing. Writing "erase" to opendot_uboot_reserve erases the
+three of them through the master device at fixed offsets, after the name,
+offset and size of the partitions were checked. A bad block makes it fail;
+no block is marked bad. In stable X each reserve is also programmed once
+with a pattern that is no record, read back and erased again, so that an
+update does not start on a reserve that BL2 could not use to count.
+
+One mutex covers the check, the write and the change of the state. The
+wear-levelling queue is flushed before the arm and after each change of
+misc, so that no older copy of the record stays on the flash.
+
+A power cut can leave a second copy of a LEB whose data are right and
+whose ECC is not. UBI compares the CRC of the data only, takes such a copy
+and erases the older one, after which every read of the LEB fails. That
+would close misc to all later updates, so with this option a copy with an
+ECC error counts as corrupted and the older one stays.
+---
+--- a/drivers/mtd/ubi/Kconfig
++++ b/drivers/mtd/ubi/Kconfig
+@@ -146,4 +146,26 @@ config MTD_UBI_OPENDOT_GUARD
+ 
+ 	  If in doubt, say "N".
+ 
++config MTD_UBI_OPENDOT_GUARD_UBOOT
++	bool "Allow the update of the inactive U-Boot slot"
++	depends on MTD_UBI_OPENDOT_GUARD && OF_EARLY_FLATTREE
++	select LIBFDT
++	default n
++	help
++	  Let user space replace the U-Boot slot that is not running and start
++	  it once on trial, through the boot record that the loader before
++	  U-Boot reads. The running slot comes from the build id that U-Boot
++	  puts into /chosen, compared with the stamp in uboot_a and uboot_b.
++
++	  Only atomic changes and erases of the volume of the other slot, and
++	  the atomic changes of the volume "misc" that arm, commit or repair a
++	  trial, are allowed. A trial that is not committed 900 s after the
++	  boot ends in a restart.
++
++	  Writing "erase" to /sys/class/ubi/opendot_uboot_reserve erases the
++	  MTD partitions reserve_0, reserve_1 and reserve_2. The state is in
++	  /sys/class/ubi/opendot_uboot.
++
++	  If in doubt, say "N".
++
+ endif # MTD_UBI
+--- a/drivers/mtd/ubi/Makefile
++++ b/drivers/mtd/ubi/Makefile
+@@ -6,6 +6,7 @@ ubi-y += misc.o debug.o
+ ubi-$(CONFIG_MTD_UBI_FASTMAP) += fastmap.o
+ ubi-$(CONFIG_MTD_UBI_BLOCK) += block.o
+ ubi-$(CONFIG_MTD_UBI_OPENDOT_GUARD) += opendot_guard.o
++ubi-$(CONFIG_MTD_UBI_OPENDOT_GUARD_UBOOT) += opendot_uboot.o
+ 
+ obj-$(CONFIG_MTD_UBI_GLUEBI) += gluebi.o
+ obj-$(CONFIG_MTD_UBI_NVMEM) += nvmem.o
+--- a/drivers/mtd/ubi/attach.c
++++ b/drivers/mtd/ubi/attach.c
+@@ -443,6 +443,8 @@ int ubi_compare_lebs(struct ubi_device *ubi, const struct ubi_ainf_peb *aeb,
+ 	struct ubi_vid_io_buf *vidb = NULL;
+ 	unsigned long long sqnum2 = be64_to_cpu(vid_hdr->sqnum);
+ 
++	ubi_opendot_uboot_two_copies(ubi, be32_to_cpu(vid_hdr->vol_id));
++
+ 	if (sqnum2 == aeb->sqnum) {
+ 		/*
+ 		 * This must be a really ancient UBI image which has been
+@@ -516,7 +518,9 @@ int ubi_compare_lebs(struct ubi_device *ubi, const struct ubi_ainf_peb *aeb,
+ 
+ 	data_crc = be32_to_cpu(vid_hdr->data_crc);
+ 	crc = crc32(UBI_CRC32_INIT, ubi->peb_buf, len);
+-	if (crc != data_crc) {
++	if (crc != data_crc ||
++	    (IS_ENABLED(CONFIG_MTD_UBI_OPENDOT_GUARD_UBOOT) &&
++	     mtd_is_eccerr(err))) {
+ 		dbg_bld("PEB %d CRC error: calculated %#08x, must be %#08x",
+ 			pnum, crc, data_crc);
+ 		corrupted = 1;
+--- a/drivers/mtd/ubi/build.c
++++ b/drivers/mtd/ubi/build.c
+@@ -107,6 +107,7 @@ static CLASS_ATTR_RO(version);
+ 
+ static struct attribute *ubi_class_attrs[] = {
+ 	&class_attr_version.attr,
++	UBI_OPENDOT_UBOOT_CLASS_ATTRS
+ 	UBI_OPENDOT_GUARD_CLASS_ATTR,
+ 	NULL,
+ };
+@@ -1069,6 +1070,7 @@ int ubi_attach_mtd_dev(struct mtd_info *mtd, int ubi_num,
+ 	wake_up_process(ubi->bgt_thread);
+ 	spin_unlock(&ubi->wl_lock);
+ 
++	ubi_opendot_uboot_attach(ubi);
+ 	ubi_devices[ubi_num] = ubi;
+ 	ubi_notify_all(ubi, UBI_VOLUME_ADDED, NULL);
+ 	return ubi_num;
+--- a/drivers/mtd/ubi/eba.c
++++ b/drivers/mtd/ubi/eba.c
+@@ -435,7 +435,7 @@ bool ubi_eba_is_mapped(struct ubi_volume *vol, int lnum)
+ }
+ 
+ /**
+- * ubi_eba_unmap_leb - un-map logical eraseblock.
++ * unmap_leb - un-map logical eraseblock.
+  * @ubi: UBI device description object
+  * @vol: volume description object
+  * @lnum: logical eraseblock number
+@@ -444,14 +444,13 @@ bool ubi_eba_is_mapped(struct ubi_volume *vol, int lnum)
+  * physical eraseblock for erasure. Returns zero in case of success and a
+  * negative error code in case of failure.
+  */
+-int ubi_eba_unmap_leb(struct ubi_device *ubi, struct ubi_volume *vol,
+-		      int lnum)
++static int unmap_leb(struct ubi_device *ubi, struct ubi_volume *vol, int lnum)
+ {
+ 	int err, pnum, vol_id = vol->vol_id;
+ 
+ 	if (ubi->ro_mode)
+ 		return -EROFS;
+-	if (!ubi_opendot_guard_allows(vol))
++	if (!ubi_opendot_guard_allows(vol) && !ubi_opendot_uboot_may_unmap(vol))
+ 		return -EPERM;
+ 
+ 	err = leb_write_lock(ubi, vol_id, lnum);
+@@ -475,6 +474,14 @@ out_unlock:
+ 	return err;
+ }
+ 
++int ubi_eba_unmap_leb(struct ubi_device *ubi, struct ubi_volume *vol,
++		      int lnum)
++{
++	if (ubi_opendot_uboot_owns(vol))
++		return ubi_opendot_uboot_unmap(ubi, vol, lnum, unmap_leb);
++	return unmap_leb(ubi, vol, lnum);
++}
++
+ #ifdef CONFIG_MTD_UBI_FASTMAP
+ /**
+  * check_mapping - check and fixup a mapping
+@@ -1181,7 +1188,7 @@ out:
+ }
+ 
+ /*
+- * ubi_eba_atomic_leb_change - change logical eraseblock atomically.
++ * atomic_leb_change - change logical eraseblock atomically.
+  * @ubi: UBI device description object
+  * @vol: volume description object
+  * @lnum: logical eraseblock number
+@@ -1197,8 +1204,8 @@ out:
+  * UBI reserves one LEB for the "atomic LEB change" operation, so only one
+  * LEB change may be done at a time. This is ensured by @ubi->alc_mutex.
+  */
+-int ubi_eba_atomic_leb_change(struct ubi_device *ubi, struct ubi_volume *vol,
+-			      int lnum, const void *buf, int len)
++static int atomic_leb_change(struct ubi_device *ubi, struct ubi_volume *vol,
++			     int lnum, const void *buf, int len)
+ {
+ 	int err, tries, vol_id = vol->vol_id;
+ 	struct ubi_vid_io_buf *vidb;
+@@ -1271,6 +1278,15 @@ out_mutex:
+ 	return err;
+ }
+ 
++int ubi_eba_atomic_leb_change(struct ubi_device *ubi, struct ubi_volume *vol,
++			      int lnum, const void *buf, int len)
++{
++	if (ubi_opendot_uboot_owns(vol))
++		return ubi_opendot_uboot_change(ubi, vol, lnum, buf, len,
++						atomic_leb_change);
++	return atomic_leb_change(ubi, vol, lnum, buf, len);
++}
++
+ /**
+  * is_error_sane - check whether a read error is sane.
+  * @err: code of the error happened during reading
+--- a/drivers/mtd/ubi/opendot_guard.c
++++ b/drivers/mtd/ubi/opendot_guard.c
+@@ -85,6 +85,24 @@ static bool chosen_boot_committed(void)
+ 	return false;
+ }
+ 
++#ifdef CONFIG_MTD_UBI_OPENDOT_GUARD_UBOOT
++static bool boot_committed __ro_after_init;
++
++bool ubi_opendot_guard_committed(void)
++{
++	return boot_committed;
++}
++
++static void __init guard_note_commit(void)
++{
++	boot_committed = (chosen_string_is("opendot,slot", "a") ||
++			  chosen_string_is("opendot,slot", "b")) &&
++			 chosen_boot_committed();
++}
++#else
++static inline void guard_note_commit(void) { }
++#endif
++
+ void __init ubi_opendot_guard_init(void)
+ {
+ 	const struct guard_policy *p = &policy_none;
+@@ -94,6 +112,7 @@ void __init ubi_opendot_guard_init(void)
+ 	else if (chosen_string_is("opendot,slot", "b"))
+ 		p = chosen_boot_committed() ? &policy_b_inactive : &policy_cache;
+ 
++	guard_note_commit();
+ 	policy = p;
+ 	pr_info("ubi: opendot guard: writable volumes: %s\n", p->text);
+ }
+@@ -112,6 +131,8 @@ bool ubi_opendot_guard_allows_change(const struct ubi_volume *vol, int lnum)
+ {
+ 	if (policy->cache && !strcmp(vol->name, "cache"))
+ 		return lnum >= 0 && lnum < GUARD_CACHE_LEBS;
++	if (ubi_opendot_uboot_may_change(vol, lnum))
++		return true;
+ 	return ubi_opendot_guard_allows(vol);
+ }
+ 
+--- /dev/null
++++ b/drivers/mtd/ubi/opendot_uboot.c
+@@ -0,0 +1,762 @@
++// SPDX-License-Identifier: GPL-2.0-only
++#include <linux/ctype.h>
++#include <linux/hex.h>
++#include <linux/jiffies.h>
++#include <linux/ktime.h>
++#include <linux/libfdt.h>
++#include <linux/mtd/mtd.h>
++#include <linux/mtd/partitions.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/reboot.h>
++#include <linux/sizes.h>
++#include <linux/string.h>
++#include <linux/sysfs.h>
++#include <linux/timer.h>
++#include <linux/unaligned.h>
++#include <linux/vmalloc.h>
++#include "ubi.h"
++
++#define UBOOT_LEBS 4
++#define MISC_LEBS 1
++#define RECORD_OFFS 0x360
++#define RECORD_READ SZ_4K
++#define RECORD_MAGIC 0x42424100
++#define RECORD_VERSION 1
++#define RECORD_VERSION_OFFS (RECORD_OFFS + 4)
++#define RECORD_SLOT_OFFS (RECORD_OFFS + 5)
++#define ENTRY_PRIORITY 0x0f
++#define ENTRY_SUCCESSFUL 0x80
++#define COMMITTED_TOP 0x8f
++#define COMMITTED_SECOND 0x8e
++#define TRIAL_TOP 0x1f
++#define REJECTED_SECOND 0x0e
++#define ANTI_ROLLBACK 2
++#define MAX_HASHES 4
++#define TRIAL_SECONDS 900
++#define UBI_PARTITION_OFFS 0x340000
++#define RESERVE_SIZE 0xc0000
++#define PROBE_BYTE 0x5a
++
++#define STAMP_MAGIC "OpenDot U-Boot 1"
++#define STAMP_MAGIC_LEN 16
++#define STAMP_SLOT 20
++#define STAMP_ID 32
++#define STAMP_ID_LEN 32
++#define STAMP_LEN 64
++
++enum uboot_state {
++	UBOOT_NONE,
++	UBOOT_STABLE,
++	UBOOT_ARMED,
++	UBOOT_TRIAL,
++	UBOOT_FAILED,
++	UBOOT_UNPROVEN,
++	UBOOT_REPAIRED,
++};
++
++static const char * const state_names[] = {
++	[UBOOT_NONE] = "none",
++	[UBOOT_STABLE] = "stable",
++	[UBOOT_ARMED] = "armed",
++	[UBOOT_TRIAL] = "trial",
++	[UBOOT_FAILED] = "failed",
++	[UBOOT_UNPROVEN] = "unproven",
++	[UBOOT_REPAIRED] = "repaired",
++};
++
++struct uboot_range {
++	int offs;
++	int len;
++};
++
++struct uboot_image {
++	u8 *buf;
++	int stamp;
++	struct uboot_range data;
++	struct uboot_range hashes[MAX_HASHES];
++	int hash_count;
++};
++
++struct reserve {
++	const char *name;
++	u64 offs;
++};
++
++static const struct reserve reserves[] = {
++	{ "reserve_0", 0x40000 },
++	{ "reserve_1", 0x140000 },
++	{ "reserve_2", 0x240000 },
++};
++
++static DEFINE_MUTEX(uboot_mutex);
++static struct ubi_device *uboot_ubi;
++static struct ubi_volume *uboot_vols[2];
++static struct ubi_volume *misc_vol;
++static enum uboot_state uboot_state;
++static int uboot_slot;
++static const char *uboot_reason = "not-attached";
++static bool reserves_erased;
++static char running_id[2 * STAMP_ID_LEN + 1];
++
++static void uboot_deadline(struct timer_list *unused)
++{
++	pr_emerg("ubi: opendot uboot: the trial was not committed in %d s, restarting\n",
++		 TRIAL_SECONDS);
++	emergency_restart();
++}
++
++static DEFINE_TIMER(uboot_timer, uboot_deadline);
++
++static void uboot_set(enum uboot_state state, int slot)
++{
++	WRITE_ONCE(uboot_slot, slot);
++	WRITE_ONCE(uboot_state, state);
++	reserves_erased = false;
++	pr_info("ubi: opendot uboot: %s %c\n", state_names[state], 'a' + slot);
++}
++
++static void uboot_set_none(const char *reason)
++{
++	WRITE_ONCE(uboot_state, UBOOT_NONE);
++	uboot_reason = reason;
++	reserves_erased = false;
++	pr_info("ubi: opendot uboot: none %s\n", reason);
++}
++
++static void running_id_read(void)
++{
++	const char *val;
++	int len, i;
++
++	val = of_get_property(of_chosen, "opendot,uboot-build", &len);
++	if (!val || len != sizeof(running_id) || val[len - 1])
++		return;
++	for (i = 0; i < len - 1; i++)
++		if (!isdigit(val[i]) && !(val[i] >= 'a' && val[i] <= 'f'))
++			return;
++	memcpy(running_id, val, len);
++}
++
++static struct ubi_volume *volume_find(struct ubi_device *ubi, const char *name,
++				      int lebs)
++{
++	struct ubi_volume *vol, *found = NULL;
++	int i;
++
++	for (i = 0; i < ubi->vtbl_slots; i++) {
++		vol = ubi->volumes[i];
++		if (!vol || strcmp(vol->name, name))
++			continue;
++		if (found || vol->vol_type != UBI_DYNAMIC_VOLUME ||
++		    vol->reserved_pebs != lebs || vol->data_pad ||
++		    vol->upd_marker || vol->corrupted)
++			return NULL;
++		found = vol;
++	}
++	return found;
++}
++
++static int volume_read(struct ubi_volume *vol, u8 *buf)
++{
++	struct ubi_device *ubi = vol->ubi;
++	int err, lnum;
++
++	for (lnum = 0; lnum < vol->reserved_pebs; lnum++) {
++		err = ubi_eba_read_leb(ubi, vol, lnum,
++				       buf + lnum * ubi->leb_size, 0,
++				       ubi->leb_size, 0);
++		if (err)
++			return err;
++	}
++	return 0;
++}
++
++static int stamp_find(const u8 *buf, int size)
++{
++	const u8 *pos = buf, *end = buf + size;
++	int found = -1;
++
++	while ((pos = memchr(pos, STAMP_MAGIC[0], end - pos))) {
++		if (end - pos < STAMP_MAGIC_LEN)
++			break;
++		if (!memcmp(pos, STAMP_MAGIC, STAMP_MAGIC_LEN)) {
++			if (found >= 0 || end - pos < STAMP_LEN)
++				return -1;
++			found = pos - buf;
++		}
++		pos++;
++	}
++	return found;
++}
++
++static bool stamp_is_running(const u8 *buf, int stamp)
++{
++	char id[2 * STAMP_ID_LEN + 1];
++
++	if (stamp < 0)
++		return false;
++	*bin2hex(id, buf + stamp + STAMP_ID, STAMP_ID_LEN) = '\0';
++	return !strcmp(id, running_id);
++}
++
++static int slot_is_running(int slot, u8 *buf)
++{
++	int err;
++
++	if (!uboot_vols[slot])
++		return -ENODEV;
++	err = volume_read(uboot_vols[slot], buf);
++	if (err)
++		return err;
++	return stamp_is_running(buf, stamp_find(buf, UBOOT_LEBS *
++						uboot_ubi->leb_size));
++}
++
++static bool image_property(struct uboot_image *img, const char *name,
++			   const void *val, int len, const char * const path[],
++			   int depth, bool *has_version)
++{
++	struct uboot_range range = { (const u8 *)val - img->buf, len };
++	bool kernel;
++
++	if (!strcmp(name, "anti-rollback-version")) {
++		if (*has_version || depth != 2 ||
++		    strcmp(path[1], "configurations") ||
++		    strcmp(path[2], "conf-1") || len != sizeof(u32) ||
++		    get_unaligned_be32(val) != ANTI_ROLLBACK)
++			return false;
++		*has_version = true;
++		return true;
++	}
++
++	kernel = depth >= 2 && !strcmp(path[1], "images") &&
++		 !strcmp(path[2], "kernel-1");
++	if (kernel && depth == 2 && !strcmp(name, "data")) {
++		if (img->data.len)
++			return false;
++		img->data = range;
++	}
++	if (kernel && depth == 3 && !strncmp(path[3], "hash", 4) &&
++	    !strcmp(name, "value")) {
++		if (img->hash_count == MAX_HASHES)
++			return false;
++		img->hashes[img->hash_count++] = range;
++	}
++	return true;
++}
++
++static bool image_parse(struct uboot_image *img, int size)
++{
++	const char *path[4] = {};
++	bool has_version = false;
++	int offs, next, depth = -1;
++
++	if (fdt_magic(img->buf) != FDT_MAGIC || fdt_totalsize(img->buf) > size ||
++	    fdt_check_header(img->buf))
++		return false;
++
++	for (offs = 0; ; offs = next) {
++		const char *name;
++		const void *val;
++		int len;
++
++		switch (fdt_next_tag(img->buf, offs, &next)) {
++		case FDT_BEGIN_NODE:
++			if (++depth >= ARRAY_SIZE(path) || (!depth && offs))
++				return false;
++			path[depth] = fdt_get_name(img->buf, offs, NULL);
++			if (!path[depth])
++				return false;
++			break;
++		case FDT_END_NODE:
++			if (--depth < -1)
++				return false;
++			break;
++		case FDT_PROP:
++			val = fdt_getprop_by_offset(img->buf, offs, &name, &len);
++			if (!val || !name || depth < 0 ||
++			    !image_property(img, name, val, len, path, depth,
++					    &has_version))
++				return false;
++			break;
++		case FDT_NOP:
++			break;
++		case FDT_END:
++			if (depth != -1 || next < 0 || !has_version)
++				return false;
++			img->stamp = stamp_find(img->buf, size);
++			return img->stamp >= img->data.offs &&
++			       img->stamp + STAMP_LEN <=
++			       img->data.offs + img->data.len;
++		default:
++			return false;
++		}
++	}
++}
++
++static void image_mask(struct uboot_image *img)
++{
++	int i;
++
++	img->buf[img->stamp + STAMP_SLOT] = 0;
++	memset(img->buf + img->stamp + STAMP_ID, 0, STAMP_ID_LEN);
++	for (i = 0; i < img->hash_count; i++)
++		memset(img->buf + img->hashes[i].offs, 0, img->hashes[i].len);
++}
++
++static bool images_same_build(struct uboot_image *one, struct uboot_image *two,
++			      int size)
++{
++	if (!image_parse(two, size) || one->stamp != two->stamp ||
++	    one->data.offs != two->data.offs || one->data.len != two->data.len ||
++	    one->hash_count != two->hash_count ||
++	    memcmp(one->hashes, two->hashes, sizeof(one->hashes)))
++		return false;
++	image_mask(one);
++	image_mask(two);
++	return !memcmp(one->buf, two->buf, size);
++}
++
++static int trial_check(int trial, const void *first, int len)
++{
++	int err, size = UBOOT_LEBS * uboot_ubi->leb_size;
++	struct uboot_image next = {}, running = {};
++
++	next.buf = vmalloc(size);
++	running.buf = vmalloc(size);
++	if (!next.buf || !running.buf) {
++		err = -ENOMEM;
++		goto out;
++	}
++
++	err = volume_read(uboot_vols[trial], next.buf);
++	if (!err && first) {
++		memcpy(next.buf, first, len);
++		memset(next.buf + len, 0xff, uboot_ubi->leb_size - len);
++	}
++	if (!err)
++		err = volume_read(uboot_vols[!trial], running.buf);
++	if (err)
++		goto out;
++
++	err = -EPERM;
++	running.stamp = stamp_find(running.buf, size);
++	if (!stamp_is_running(running.buf, running.stamp))
++		goto out;
++	if (!image_parse(&next, size) ||
++	    next.buf[next.stamp + STAMP_SLOT] != 'a' + trial ||
++	    !memchr_inv(next.buf + next.stamp + STAMP_ID, 0, STAMP_ID_LEN) ||
++	    stamp_is_running(next.buf, next.stamp))
++		goto out;
++	if (trial == 0 && !images_same_build(&next, &running, size))
++		goto out;
++	err = 0;
++out:
++	vfree(running.buf);
++	vfree(next.buf);
++	return err;
++}
++
++static bool record_valid(const u8 *misc)
++{
++	return get_unaligned_le32(misc + RECORD_OFFS) == RECORD_MAGIC &&
++	       misc[RECORD_VERSION_OFFS] == RECORD_VERSION;
++}
++
++static bool pair_is(const u8 *slots, int top, u8 first, u8 second)
++{
++	return slots[top] == first && slots[!top] == second;
++}
++
++static int misc_check(const u8 *old, const u8 *new, enum uboot_state *state,
++		      int *slot)
++{
++	const u8 *slots = new + RECORD_SLOT_OFFS;
++	int leb_size = uboot_ubi->leb_size;
++	int trial, other, end = RECORD_SLOT_OFFS + 2;
++
++	if (!record_valid(old) || memcmp(old, new, RECORD_SLOT_OFFS) ||
++	    memcmp(old + end, new + end, leb_size - end))
++		return -EPERM;
++
++	if (uboot_state == UBOOT_STABLE) {
++		trial = !uboot_slot;
++		if (!pair_is(slots, trial, TRIAL_TOP, COMMITTED_SECOND) ||
++		    !reserves_erased || !ubi_opendot_guard_committed())
++			return -EPERM;
++		*state = UBOOT_ARMED;
++		*slot = trial;
++		return 0;
++	}
++
++	if (uboot_state != UBOOT_ARMED && uboot_state != UBOOT_TRIAL &&
++	    uboot_state != UBOOT_FAILED && uboot_state != UBOOT_UNPROVEN)
++		return -EPERM;
++	trial = uboot_slot;
++	other = !trial;
++	if (!pair_is(old + RECORD_SLOT_OFFS, trial, TRIAL_TOP, COMMITTED_SECOND))
++		return -EPERM;
++
++	if (pair_is(slots, other, COMMITTED_TOP, REJECTED_SECOND)) {
++		*state = uboot_state == UBOOT_ARMED ||
++			 uboot_state == UBOOT_FAILED ? UBOOT_STABLE :
++						       UBOOT_REPAIRED;
++		*slot = other;
++		return 0;
++	}
++	if (uboot_state == UBOOT_TRIAL &&
++	    pair_is(slots, trial, COMMITTED_TOP, COMMITTED_SECOND) &&
++	    ubi_opendot_guard_committed()) {
++		*state = UBOOT_STABLE;
++		*slot = trial;
++		return 0;
++	}
++	return -EPERM;
++}
++
++static int misc_change(const void *buf, int len, uboot_change_fn change)
++{
++	int err, slot, leb_size = uboot_ubi->leb_size;
++	enum uboot_state state;
++	u8 *old, *new;
++
++	old = vmalloc(leb_size);
++	new = vmalloc(leb_size);
++	if (!old || !new) {
++		err = -ENOMEM;
++		goto out;
++	}
++	memcpy(new, buf, len);
++	memset(new + len, 0xff, leb_size - len);
++	err = volume_read(misc_vol, old);
++	if (!err)
++		err = misc_check(old, new, &state, &slot);
++	if (!err && state == UBOOT_ARMED) {
++		err = ubi_wl_flush(uboot_ubi, UBI_ALL, UBI_ALL);
++		if (!err)
++			err = trial_check(slot, NULL, 0);
++	}
++	if (err)
++		goto out;
++
++	err = change(uboot_ubi, misc_vol, 0, buf, len);
++	if (err) {
++		uboot_set_none("write-failed");
++		goto out;
++	}
++	if (uboot_state == UBOOT_TRIAL && state == UBOOT_STABLE)
++		timer_delete_sync(&uboot_timer);
++	uboot_set(state, slot);
++	err = ubi_wl_flush(uboot_ubi, UBI_ALL, UBI_ALL);
++out:
++	vfree(new);
++	vfree(old);
++	return err;
++}
++
++static int loader_change(struct ubi_volume *vol, int lnum, const void *buf,
++			 int len, uboot_change_fn change)
++{
++	int err;
++
++	if (lnum && ubi_eba_is_mapped(vol, 0))
++		return -EPERM;
++	err = ubi_wl_flush(uboot_ubi, vol->vol_id, UBI_ALL);
++	if (!err && !lnum)
++		err = trial_check(!uboot_slot, buf, len);
++	return err ? err : change(uboot_ubi, vol, lnum, buf, len);
++}
++
++bool ubi_opendot_uboot_owns(const struct ubi_volume *vol)
++{
++	return !strcmp(vol->name, "uboot_a") || !strcmp(vol->name, "uboot_b") ||
++	       !strcmp(vol->name, "misc");
++}
++
++static bool uboot_may_write(const struct ubi_volume *vol)
++{
++	return READ_ONCE(uboot_state) == UBOOT_STABLE &&
++	       vol == uboot_vols[!READ_ONCE(uboot_slot)] &&
++	       ubi_opendot_guard_committed();
++}
++
++bool ubi_opendot_uboot_may_unmap(const struct ubi_volume *vol)
++{
++	return ubi_opendot_uboot_owns(vol) && uboot_may_write(vol);
++}
++
++bool ubi_opendot_uboot_may_change(const struct ubi_volume *vol, int lnum)
++{
++	enum uboot_state state = READ_ONCE(uboot_state);
++
++	if (!ubi_opendot_uboot_owns(vol))
++		return false;
++	if (vol == misc_vol)
++		return lnum == 0 && state != UBOOT_NONE &&
++		       state != UBOOT_REPAIRED;
++	return uboot_may_write(vol);
++}
++
++int ubi_opendot_uboot_change(struct ubi_device *ubi, struct ubi_volume *vol,
++			     int lnum, const void *buf, int len,
++			     uboot_change_fn change)
++{
++	int err = -EPERM;
++
++	if (ubi->ro_mode)
++		return -EROFS;
++
++	mutex_lock(&uboot_mutex);
++	if (ubi == uboot_ubi && len > 0 && len <= ubi->leb_size &&
++	    ubi_opendot_uboot_may_change(vol, lnum)) {
++		if (vol == misc_vol)
++			err = misc_change(buf, len, change);
++		else
++			err = loader_change(vol, lnum, buf, len, change);
++	}
++	mutex_unlock(&uboot_mutex);
++	return err;
++}
++
++int ubi_opendot_uboot_unmap(struct ubi_device *ubi, struct ubi_volume *vol,
++			    int lnum, uboot_unmap_fn unmap)
++{
++	int err = -EPERM;
++
++	if (ubi->ro_mode)
++		return -EROFS;
++
++	mutex_lock(&uboot_mutex);
++	if (ubi == uboot_ubi && ubi_opendot_uboot_may_unmap(vol) &&
++	    (!lnum || !ubi_eba_is_mapped(vol, 0)))
++		err = unmap(ubi, vol, lnum);
++	mutex_unlock(&uboot_mutex);
++	return err;
++}
++
++static int reserve_blank(struct mtd_info *master, u64 offs, u8 *page)
++{
++	u64 end = offs + RESERVE_SIZE;
++	size_t got;
++	int err;
++
++	for (; offs < end; offs += master->writesize) {
++		err = mtd_read(master, offs, master->writesize, &got, page);
++		if (err && !mtd_is_bitflip(err))
++			return err;
++		if (got != master->writesize ||
++		    memchr_inv(page, 0xff, master->writesize))
++			return -EIO;
++	}
++	return 0;
++}
++
++static int block_erase(struct mtd_info *master, u64 offs)
++{
++	struct erase_info instr = {
++		.addr = offs,
++		.len = master->erasesize,
++	};
++
++	return mtd_erase(master, &instr);
++}
++
++static int reserve_probe(struct mtd_info *master, u64 offs, u8 *page)
++{
++	size_t done;
++	int err;
++
++	memset(page, PROBE_BYTE, master->writesize);
++	err = mtd_write(master, offs, master->writesize, &done, page);
++	if (err)
++		return err;
++	if (done != master->writesize)
++		return -EIO;
++	memset(page, 0, master->writesize);
++	err = mtd_read(master, offs, master->writesize, &done, page);
++	if (err && !mtd_is_bitflip(err))
++		return err;
++	if (done != master->writesize ||
++	    memchr_inv(page, PROBE_BYTE, master->writesize))
++		return -EIO;
++	return block_erase(master, offs);
++}
++
++static bool reserves_match(const struct ubi_device *ubi)
++{
++	struct mtd_info *master, *mtd;
++	bool ok = ubi;
++	int i;
++
++	for (i = 0; ok && i < ARRAY_SIZE(reserves); i++) {
++		master = mtd_get_master(ubi->mtd);
++		mtd = get_mtd_device_nm(reserves[i].name);
++		if (IS_ERR(mtd))
++			return false;
++		ok = mtd_is_partition(mtd) && mtd->parent == master &&
++		     mtd->part.offset == reserves[i].offs &&
++		     mtd->size == RESERVE_SIZE &&
++		     !(mtd->flags & MTD_WRITEABLE);
++		put_mtd_device(mtd);
++	}
++	return ok;
++}
++
++static int reserves_erase(void)
++{
++	struct mtd_info *master = mtd_get_master(uboot_ubi->mtd);
++	bool probe = uboot_state == UBOOT_STABLE;
++	u64 offs;
++	int i, err;
++	u8 *page;
++
++	if (uboot_ubi->ro_mode)
++		return -EROFS;
++	if (!mtd_is_partition(uboot_ubi->mtd) ||
++	    uboot_ubi->mtd->parent != master ||
++	    uboot_ubi->mtd->part.offset != UBI_PARTITION_OFFS ||
++	    master->erasesize != SZ_256K || master->writesize != SZ_4K)
++		return -ENODEV;
++	for (i = 0; i < ARRAY_SIZE(reserves); i++)
++		for (offs = 0; offs < RESERVE_SIZE; offs += master->erasesize)
++			if (mtd_block_isbad(master, reserves[i].offs + offs))
++				return -EIO;
++
++	page = kmalloc(master->writesize, GFP_KERNEL);
++	if (!page)
++		return -ENOMEM;
++	err = 0;
++	for (i = 0; !err && i < ARRAY_SIZE(reserves); i++) {
++		for (offs = 0; !err && offs < RESERVE_SIZE;
++		     offs += master->erasesize)
++			err = block_erase(master, reserves[i].offs + offs);
++		if (!err)
++			err = reserve_blank(master, reserves[i].offs, page);
++		if (!err && probe)
++			err = reserve_probe(master, reserves[i].offs, page);
++		if (!err && probe)
++			err = reserve_blank(master, reserves[i].offs, page);
++	}
++	kfree(page);
++	return err;
++}
++
++static ssize_t opendot_uboot_reserve_store(const struct class *class,
++					   const struct class_attribute *attr,
++					   const char *buf, size_t count)
++{
++	int err = -EPERM;
++	bool match;
++
++	if (count != 6 || memcmp(buf, "erase\n", 6))
++		return -EINVAL;
++
++	match = reserves_match(READ_ONCE(uboot_ubi));
++	mutex_lock(&uboot_mutex);
++	if (uboot_state == UBOOT_STABLE || uboot_state == UBOOT_REPAIRED) {
++		reserves_erased = false;
++		err = match ? reserves_erase() : -ENODEV;
++		reserves_erased = !err;
++	}
++	mutex_unlock(&uboot_mutex);
++	return err ? err : count;
++}
++
++struct class_attribute class_attr_opendot_uboot_reserve =
++	__ATTR(opendot_uboot_reserve, 0200, NULL, opendot_uboot_reserve_store);
++
++static ssize_t opendot_uboot_show(const struct class *class,
++				  const struct class_attribute *attr, char *buf)
++{
++	ssize_t len;
++
++	mutex_lock(&uboot_mutex);
++	if (uboot_state == UBOOT_NONE)
++		len = sysfs_emit(buf, "none %s\n", uboot_reason);
++	else
++		len = sysfs_emit(buf, "%s %c%s\n", state_names[uboot_state],
++				 'a' + uboot_slot,
++				 reserves_erased ? " erased" : "");
++	mutex_unlock(&uboot_mutex);
++	return len;
++}
++
++CLASS_ATTR_RO(opendot_uboot);
++
++static void uboot_classify(u8 *buf)
++{
++	int a, b, top;
++	const u8 *slots;
++	u8 pair[2];
++
++	if (ubi_eba_read_leb(misc_vol->ubi, misc_vol, 0, buf, 0, RECORD_READ, 0))
++		return uboot_set_none("misc-read");
++	slots = buf + RECORD_SLOT_OFFS;
++	if (!record_valid(buf) ||
++	    (slots[0] & ENTRY_PRIORITY) == (slots[1] & ENTRY_PRIORITY))
++		return uboot_set_none("misc-record");
++	memcpy(pair, slots, sizeof(pair));
++	top = (pair[1] & ENTRY_PRIORITY) > (pair[0] & ENTRY_PRIORITY);
++
++	if (pair[top] & ENTRY_SUCCESSFUL) {
++		if (!running_id[0])
++			return uboot_set_none("no-build-id");
++		if (!uboot_vols[0] || !uboot_vols[1])
++			return uboot_set_none("volumes");
++		if (slot_is_running(top, buf) != 1)
++			return uboot_set_none("top-not-running");
++		return uboot_set(UBOOT_STABLE, top);
++	}
++	if (!pair_is(pair, top, TRIAL_TOP, COMMITTED_SECOND))
++		return uboot_set_none("misc-record");
++
++	a = slot_is_running(top, buf);
++	b = slot_is_running(!top, buf);
++	if (a == 1 && b != 1)
++		uboot_set(UBOOT_TRIAL, top);
++	else if (a != 1 && b == 1)
++		uboot_set(UBOOT_FAILED, top);
++	else
++		uboot_set(UBOOT_UNPROVEN, top);
++}
++
++static void uboot_timer_start(void)
++{
++	time64_t up = ktime_get_boottime_seconds();
++	unsigned long left = up < TRIAL_SECONDS ? TRIAL_SECONDS - up : 1;
++
++	mod_timer(&uboot_timer, jiffies + left * HZ);
++}
++
++void ubi_opendot_uboot_attach(struct ubi_device *ubi)
++{
++	u8 *buf;
++
++	mutex_lock(&uboot_mutex);
++	if (uboot_ubi)
++		goto out;
++	WRITE_ONCE(uboot_ubi, ubi);
++	running_id_read();
++	uboot_vols[0] = volume_find(ubi, "uboot_a", UBOOT_LEBS);
++	uboot_vols[1] = volume_find(ubi, "uboot_b", UBOOT_LEBS);
++	misc_vol = volume_find(ubi, "misc", MISC_LEBS);
++	if (!misc_vol) {
++		uboot_set_none("volumes");
++		goto out;
++	}
++	buf = vmalloc(UBOOT_LEBS * ubi->leb_size);
++	if (!buf) {
++		uboot_set_none("no-memory");
++		uboot_timer_start();
++		goto out;
++	}
++	uboot_classify(buf);
++	vfree(buf);
++	if (uboot_state == UBOOT_TRIAL || uboot_state == UBOOT_UNPROVEN ||
++	    (uboot_state == UBOOT_NONE &&
++	     test_bit(misc_vol->vol_id, ubi->opendot_two_copies)))
++		uboot_timer_start();
++out:
++	mutex_unlock(&uboot_mutex);
++}
+--- a/drivers/mtd/ubi/ubi.h
++++ b/drivers/mtd/ubi/ubi.h
+@@ -551,6 +551,7 @@ struct ubi_debug_info {
+  * @ckvol_mutex: serializes static volume checking when opening
+  *
+  * @dbg: debugging information for this UBI device
++ * @opendot_two_copies: volumes of which the attach found two copies of a LEB
+  */
+ struct ubi_device {
+ 	struct cdev cdev;
+@@ -653,6 +654,9 @@ struct ubi_device {
+ 	struct mutex ckvol_mutex;
+ 
+ 	struct ubi_debug_info dbg;
++#ifdef CONFIG_MTD_UBI_OPENDOT_GUARD_UBOOT
++	DECLARE_BITMAP(opendot_two_copies, UBI_MAX_VOLUMES);
++#endif
+ };
+ 
+ /**
+@@ -976,6 +980,55 @@ static inline bool ubi_opendot_guard_enabled(void)
+ 	return IS_ENABLED(CONFIG_MTD_UBI_OPENDOT_GUARD);
+ }
+ 
++typedef int (*uboot_change_fn)(struct ubi_device *ubi, struct ubi_volume *vol,
++			       int lnum, const void *buf, int len);
++typedef int (*uboot_unmap_fn)(struct ubi_device *ubi, struct ubi_volume *vol,
++			      int lnum);
++
++#ifdef CONFIG_MTD_UBI_OPENDOT_GUARD_UBOOT
++extern struct class_attribute class_attr_opendot_uboot;
++extern struct class_attribute class_attr_opendot_uboot_reserve;
++#define UBI_OPENDOT_UBOOT_CLASS_ATTRS &class_attr_opendot_uboot.attr, \
++				      &class_attr_opendot_uboot_reserve.attr,
++static inline void ubi_opendot_uboot_two_copies(struct ubi_device *ubi, u32 vol_id)
++{
++	if (vol_id < UBI_MAX_VOLUMES)
++		set_bit(vol_id, ubi->opendot_two_copies);
++}
++
++bool ubi_opendot_guard_committed(void);
++void ubi_opendot_uboot_attach(struct ubi_device *ubi);
++bool ubi_opendot_uboot_owns(const struct ubi_volume *vol);
++bool ubi_opendot_uboot_may_change(const struct ubi_volume *vol, int lnum);
++bool ubi_opendot_uboot_may_unmap(const struct ubi_volume *vol);
++int ubi_opendot_uboot_change(struct ubi_device *ubi, struct ubi_volume *vol,
++			     int lnum, const void *buf, int len,
++			     uboot_change_fn change);
++int ubi_opendot_uboot_unmap(struct ubi_device *ubi, struct ubi_volume *vol,
++			    int lnum, uboot_unmap_fn unmap);
++#else
++#define UBI_OPENDOT_UBOOT_CLASS_ATTRS
++static inline void ubi_opendot_uboot_two_copies(struct ubi_device *ubi, u32 vol_id) { }
++static inline void ubi_opendot_uboot_attach(struct ubi_device *ubi) { }
++static inline bool ubi_opendot_uboot_owns(const struct ubi_volume *vol) { return false; }
++static inline bool ubi_opendot_uboot_may_change(const struct ubi_volume *vol, int lnum)
++{
++	return false;
++}
++static inline bool ubi_opendot_uboot_may_unmap(const struct ubi_volume *vol) { return false; }
++static inline int ubi_opendot_uboot_change(struct ubi_device *ubi, struct ubi_volume *vol,
++					   int lnum, const void *buf, int len,
++					   uboot_change_fn change)
++{
++	return -EPERM;
++}
++static inline int ubi_opendot_uboot_unmap(struct ubi_device *ubi, struct ubi_volume *vol,
++					  int lnum, uboot_unmap_fn unmap)
++{
++	return -EPERM;
++}
++#endif
++
+ /* kapi.c */
+ void ubi_do_get_device_info(struct ubi_device *ubi, struct ubi_device_info *di);
+ void ubi_do_get_volume_info(struct ubi_device *ubi, struct ubi_volume *vol,

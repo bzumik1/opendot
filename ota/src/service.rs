@@ -17,8 +17,15 @@ use crate::files::{is_name, is_request};
 use crate::install_stream::Prepared;
 use crate::journal::{Done, Entries, Job, Journal, Op};
 use crate::link::{InstallError, Link, LinkError};
+use crate::loader::Bundles;
+use crate::loader_journal::{self, LoaderJournal};
 use crate::measure::Sources;
 use crate::registry::{Device, Registry, Transport};
+
+mod loaders;
+
+pub use loaders::LoaderStatus;
+use loaders::{Heard, Run};
 
 const DISPATCH_WAIT: Duration = Duration::from_secs(2);
 
@@ -28,6 +35,10 @@ pub struct Settings {
     pub step: Duration,
     pub link_timeout: Duration,
     pub prepare_limit: Duration,
+    pub loader_step: Duration,
+    pub loader_limit: Duration,
+    pub loader_refresh: Duration,
+    pub loader_retry: Duration,
 }
 
 impl Default for Settings {
@@ -37,6 +48,10 @@ impl Default for Settings {
             step: Duration::from_secs(1),
             link_timeout: Duration::from_secs(30),
             prepare_limit: Duration::from_secs(300),
+            loader_step: Duration::from_secs(10),
+            loader_limit: Duration::from_secs(1800),
+            loader_refresh: Duration::from_secs(86400),
+            loader_retry: Duration::from_secs(600),
         }
     }
 }
@@ -101,6 +116,7 @@ pub struct DeviceStatus {
     pub note: Option<String>,
     pub last: Option<Done>,
     pub reverted: bool,
+    pub loader: Option<LoaderStatus>,
 }
 
 #[derive(Debug)]
@@ -119,12 +135,14 @@ struct Live {
     reachable: bool,
     seen: Option<Seen>,
     note: Option<String>,
+    loader: Heard,
 }
 
 #[derive(Debug)]
 struct Inner {
     control: Controller,
     journal: Journal,
+    loaders: LoaderJournal,
     live: BTreeMap<String, Live>,
     fatal: Option<String>,
     started: bool,
@@ -173,6 +191,7 @@ pub struct Pair {
 pub struct Service {
     ssh: Option<SshInstall>,
     real: Option<Roster>,
+    loaders: Bundles,
     registry: Registry,
     builds: PathBuf,
     approved: PathBuf,
@@ -225,6 +244,12 @@ impl Drop for Panicked<'_> {
                 format!("the worker of {} panicked", self.device),
             );
         }
+    }
+}
+
+impl Inner {
+    fn busy(&self, device: &str) -> bool {
+        self.journal.entries().job(device).is_some() || self.loaders.entries().job(device).is_some()
     }
 }
 
@@ -370,6 +395,8 @@ impl Service {
             Ledger::open(&state.join("ledger")).map_err(|e| StartError(format!("ledger: {e}")))?;
         let journal =
             Journal::open(&state.join("journal")).map_err(|e| StartError(e.to_string()))?;
+        let loaders = LoaderJournal::open(state)
+            .map_err(|e| StartError(format!("{}: {e}", crate::loader_journal::FILE)))?;
         bound(&registry, &journal.entries().jobs)?;
         recorded(&ledger, &journal.entries().jobs)?;
         let live = registry
@@ -380,6 +407,7 @@ impl Service {
         Ok(Service {
             ssh: None,
             real: None,
+            loaders: Bundles::default(),
             registry,
             builds: state.join("builds"),
             approved: state.join("approved"),
@@ -387,6 +415,7 @@ impl Service {
             inner: Mutex::new(Inner {
                 control: Controller::new(key, ledger),
                 journal,
+                loaders,
                 live,
                 fatal: None,
                 started: false,
@@ -563,15 +592,17 @@ impl Service {
             .cloned()
             .map(|device| {
                 let service = Arc::clone(self);
-                thread::spawn(move || {
-                    let _panicked = Panicked {
-                        service: &service,
-                        device: &device.id,
-                    };
-                    service.work(&device);
-                })
+                thread::spawn(move || service.watched(&device.id, || service.work(&device)))
             })
             .collect()
+    }
+
+    fn watched(&self, device: &str, work: impl FnOnce()) {
+        let _panicked = Panicked {
+            service: self,
+            device,
+        };
+        work();
     }
 
     pub fn stop(&self) {
@@ -607,20 +638,34 @@ impl Service {
     fn repeated(
         inner: &Inner,
         request: &str,
-        op: Op,
+        op: &str,
         device: &str,
         version: Option<&str>,
     ) -> Result<bool, Denied> {
         let entries = inner.journal.entries();
+        let loaders = inner.loaders.entries();
+        let opened = loader_journal::Op::Install.name();
         let earlier = entries
             .jobs
             .iter()
-            .map(|j| (&j.request, j.op, &j.device, &j.version))
+            .map(|j| (&j.request, j.op.name(), &j.device, &j.version))
             .chain(
                 entries
                     .done
                     .iter()
-                    .map(|d| (&d.request, d.op, &d.device, &d.version)),
+                    .map(|d| (&d.request, d.op.name(), &d.device, &d.version)),
+            )
+            .chain(
+                loaders
+                    .jobs
+                    .iter()
+                    .map(|j| (&j.request, opened, &j.device, &j.version)),
+            )
+            .chain(
+                loaders
+                    .done
+                    .iter()
+                    .map(|d| (&d.request, d.op.name(), &d.device, &d.version)),
             )
             .find(|(r, ..)| *r == request);
         match earlier {
@@ -635,7 +680,7 @@ impl Service {
     fn admit(
         &self,
         request: &str,
-        op: Op,
+        op: &str,
         device: &str,
         version: Option<&str>,
     ) -> Result<(MutexGuard<'_, Inner>, &Device, bool), Denied> {
@@ -663,7 +708,7 @@ impl Service {
             .registry
             .build(device, version)
             .ok_or(Denied::UnknownBuild)?;
-        if inner.journal.entries().job(&device.id).is_some() {
+        if inner.busy(&device.id) {
             return Err(Denied::Busy);
         }
         if let Err(e) = inner
@@ -693,7 +738,8 @@ impl Service {
     }
 
     pub fn install(&self, request: &str, device: &str, version: &str) -> Result<(), Denied> {
-        let (inner, device, repeated) = self.admit(request, Op::Install, device, Some(version))?;
+        let (inner, device, repeated) =
+            self.admit(request, Op::Install.name(), device, Some(version))?;
         if repeated {
             return Ok(());
         }
@@ -717,11 +763,12 @@ impl Service {
     }
 
     fn roll_back(&self, request: &str, device: &str, expected: Option<&str>) -> Result<(), Denied> {
-        let (inner, device, repeated) = self.admit(request, Op::Rollback, device, expected)?;
+        let (inner, device, repeated) =
+            self.admit(request, Op::Rollback.name(), device, expected)?;
         if repeated {
             return Ok(());
         }
-        if inner.journal.entries().job(&device.id).is_some() {
+        if inner.busy(&device.id) {
             return Err(Denied::Busy);
         }
         let version = self
@@ -739,7 +786,8 @@ impl Service {
         }
         let deadline = Instant::now() + DISPATCH_WAIT;
         let (mut inner, device) = loop {
-            let (inner, device, repeated) = self.admit(request, Op::Abandon, device, Some(job))?;
+            let (inner, device, repeated) =
+                self.admit(request, Op::Abandon.name(), device, Some(job))?;
             if repeated {
                 return Ok(());
             }
@@ -773,7 +821,7 @@ impl Service {
 
     pub fn allow_retry(&self, request: &str, device: &str, version: &str) -> Result<(), Denied> {
         let (mut inner, device, repeated) =
-            self.admit(request, Op::AllowRetry, device, Some(version))?;
+            self.admit(request, Op::AllowRetry.name(), device, Some(version))?;
         if repeated {
             return Ok(());
         }
@@ -818,7 +866,14 @@ impl Service {
         if entries.jobs.iter().any(|j| j.request == request) {
             return Some(Progress::Open);
         }
-        let done = entries.done.iter().find(|d| d.request == request)?;
+        if let Some(done) = entries.done.iter().find(|d| d.request == request) {
+            return Some(Progress::Finished(done.error.clone()));
+        }
+        let loaders = inner.loaders.entries();
+        if loaders.jobs.iter().any(|j| j.request == request) {
+            return Some(Progress::Open);
+        }
+        let done = loaders.done.iter().find(|d| d.request == request)?;
         Some(Progress::Finished(done.error.clone()))
     }
 
@@ -890,6 +945,7 @@ impl Service {
                     note: live.note.clone(),
                     reverted: trials.reverted(last.as_ref(), job),
                     last,
+                    loader: self.loader_status(&inner, d),
                 }
             })
             .collect()
@@ -909,20 +965,30 @@ impl Service {
             return;
         };
         let mut current: Option<(String, Instant)> = None;
+        let mut run: Option<Run> = None;
         loop {
-            let job = {
+            let (job, loader) = {
                 let inner = self.lock();
                 if inner.stop || inner.fatal.is_some() {
                     return;
                 }
-                inner.journal.entries().job(&device.id).cloned()
+                (
+                    inner.journal.entries().job(&device.id).cloned(),
+                    inner.loaders.entries().job(&device.id).cloned(),
+                )
             };
-            let result = match &job {
-                None => {
-                    current = None;
-                    self.observe(device, &link, true).map(drop)
+            let result = match (&job, &loader) {
+                (None, None) => {
+                    (current, run) = (None, None);
+                    self.observe(device, &link, true)
+                        .and_then(|_| self.look_at_loader(device, &link))
                 }
-                Some(job) => {
+                (None, Some(loader)) => {
+                    current = None;
+                    let run = Run::follow(&mut run, loader);
+                    self.advance_loader(device, &link, loader, run)
+                }
+                (Some(job), _) => {
                     if current.as_ref().is_none_or(|(r, _)| *r != job.request) {
                         current = Some((job.request.clone(), Instant::now()));
                     }
@@ -938,14 +1004,23 @@ impl Service {
             let pause = match inner.journal.entries().job(&device.id) {
                 Some(next) if job.as_ref() == Some(next) => self.settings.step,
                 Some(_) => continue,
-                None => self.settings.idle,
+                None => match inner.loaders.entries().job(&device.id) {
+                    Some(next) if loader.as_ref() == Some(next) => self.settings.loader_step,
+                    Some(_) => continue,
+                    None => self.settings.idle,
+                },
             };
             let before = job.map(|j| j.request);
+            let loader = loader.map(|j| j.request);
             let _unused = self
                 .wake
                 .wait_timeout_while(inner, pause, |i| {
                     let open = i.journal.entries().job(&device.id).map(|j| &j.request);
-                    !i.stop && i.fatal.is_none() && (open.is_none() || open == before.as_ref())
+                    let started = i.loaders.entries().job(&device.id).map(|j| &j.request);
+                    !i.stop
+                        && i.fatal.is_none()
+                        && (open.is_none() || open == before.as_ref())
+                        && (started.is_none() || started == loader.as_ref())
                 })
                 .unwrap_or_else(PoisonError::into_inner);
         }
@@ -1916,13 +1991,7 @@ mod tests {
     fn a_panicking_worker_stops_the_service() {
         let f = Fixture::new();
         let service = Arc::clone(&f.service);
-        let worker = thread::spawn(move || {
-            let _panicked = Panicked {
-                service: &service,
-                device: "one",
-            };
-            panic!("the worker failed");
-        });
+        let worker = thread::spawn(move || service.watched("one", || panic!("the worker failed")));
         assert_eq!(
             f.service.wait_for_stop().as_deref(),
             Some("the worker of one panicked")

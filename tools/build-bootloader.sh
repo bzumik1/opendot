@@ -116,6 +116,10 @@ cc -std=c11 -O2 -Wall -Wextra -Werror -I "$bl/src/board/opendot/cannoli" \
 	-o "$work/test_opendot_fit" "$bl/tests/test_opendot_fit.c" \
 	"$bl/src/board/opendot/cannoli/opendot_fit.c"
 "$work/test_opendot_fit"
+cc -std=c11 -O2 -Wall -Wextra -Werror -I "$bl/src/board/opendot/cannoli" \
+	-o "$work/test_opendot_stamp" "$bl/tests/test_opendot_stamp.c" \
+	"$bl/src/board/opendot/cannoli/opendot_stamp.c"
+"$work/test_opendot_stamp"
 
 board="$bl/src/board/opendot/cannoli"
 {
@@ -228,6 +232,21 @@ gate_entry() {
 	magic=$(od -An -c -j56 -N4 "$ub/u-boot.bin" | tr -d ' ')
 	[ "$magic" = "ARMd" ] || fail "$ub: no arm64 Image magic"
 	echo "entry $entry, first word $word branches to _start + $(hex "$target"), past the Image header"
+}
+
+gate_stamp() {
+	python3 -I - "$1" <<'EOF' || fail "$1: the build stamp"
+import sys
+
+data = open(sys.argv[1], "rb").read()
+magic = b"OpenDot U-Boot 1"
+at = data.find(magic)
+if data.count(magic) != 1 or data[at : at + 64] != magic + bytes(48):
+    sys.exit("not exactly one empty stamp")
+if data.count(b"opendot,uboot-build\0") != 1:
+    sys.exit("the /chosen property is missing")
+print(f"one empty build stamp at {at:#x}, for opendot-uboot pack")
+EOF
 }
 
 gate_size() {
@@ -747,6 +766,7 @@ for v in main-a ram-bringup phase1-usb phase2-ro-ubi phase3-ram-linux; do
 done
 
 step "gates main-a I2C4, autoboot, telemetry and Linux DT"
+gate_stamp "$work/main-a/u-boot.bin"
 gate_main "$work/main-a"
 gate_telemetry "$work/main-a"
 "$repo/tools/check-uboot-fit-signature.sh" "$work/main-a/.config" "$work/main-a/u-boot-nodtb.bin"
@@ -787,6 +807,7 @@ if [ -n "$fit_pubkey" ]; then
 	make_signed "$work/main-a" "$fit_pubkey"
 	gate_dtb "$work/main-signed" ""
 	gate_signed "$work/main-a" "$work/main-signed" "$fit_pubkey"
+	gate_stamp "$work/main-signed/u-boot.bin"
 fi
 
 cp "$work/main-a/u-boot.bin" "$out/u-boot.bin"
@@ -812,7 +833,12 @@ if [ -n "$fit_pubkey" ]; then
 	cp "$work/main-signed/u-boot.dtb" "$prod/u-boot-signed.dtb"
 	printf 'key-name %s\nmodulus-sha256 %s\nrequired conf\nalgo %s\n' \
 		"$(basename "$fit_pubkey" .crt)" "$OPENDOT_FIT_PUBKEY_SHA256" "$FIT_ALGO" >"$prod/KEY"
-	(cd "$prod" && sha256sum u-boot-signed.bin u-boot-signed.dtb KEY >SHA256SUMS)
+	if [ -z "$trial_patches${UBOOT_FRAGMENT:-}" ]; then
+		"$repo/tools/uboot-source-id.sh" >"$prod/SOURCE"
+	else
+		echo "modified by UBOOT_TRIAL_PATCH or UBOOT_FRAGMENT" >"$prod/SOURCE"
+	fi
+	(cd "$prod" && sha256sum u-boot-signed.bin u-boot-signed.dtb KEY SOURCE >SHA256SUMS)
 	echo "production:"
 	cat "$prod/SHA256SUMS"
 fi

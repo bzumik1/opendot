@@ -1,6 +1,6 @@
 # UBI write guard test (QEMU)
 
-Boots Linux 6.12.120 with patch 0018 (`CONFIG_MTD_UBI_OPENDOT_GUARD=y`) on an ARM64 QEMU `virt` machine with the RAM-backed NAND model from `bootctl-ubi/lab/synthnand.c`, and checks what the guard allows and refuses. A second kernel without the patch (`unguarded`) serves as the negative control and as the way to read the flash back.
+Boots Linux 6.12.120 with patch 0018 (`CONFIG_MTD_UBI_OPENDOT_GUARD=y`) on an ARM64 QEMU `virt` machine with the RAM-backed NAND model from `bootctl-ubi/lab/synthnand.c`, and checks what the guard allows and refuses. `build-kernel.sh uboot` builds a third one with patch 0019 for [`tools/uboot-ota-qemu/`](../uboot-ota-qemu/README.md); this test does not use it. A second kernel without the patch (`unguarded`) serves as the negative control and as the way to read the flash back.
 
 ## Run
 
@@ -11,7 +11,7 @@ Boots Linux 6.12.120 with patch 0018 (`CONFIG_MTD_UBI_OPENDOT_GUARD=y`) on an AR
 ## Proven (guarded kernel)
 
 - Policy from `/chosen` for slot a/b x trial 0/1 x ten boot reasons (40 cases) and 20 malformed or missing property sets; `/sys/class/ubi/opendot_guard` is 0444, readable before attach, and holds the expected text.
-- For each of the 17 volumes: VOLUP (with data and with 0 bytes), EBCH on LEB 0, 1 and 2 and with 0 bytes, EBUNMAP, EBER, EBMAP and a direct write. Protected volume: `EPERM`, no flash write, no update marker, content unchanged. Inactive slot: everything but VOLUP works and reads back. `cache`: only EBCH with data on LEB 0 and 1 works, everything else is refused like on a protected volume.
+- For each of the 17 volumes: VOLUP (with data and with 0 bytes), EBCH on LEB 0, 1 and 2 and with 0 bytes, EBUNMAP, EBER, EBMAP and a direct write. Protected volume: `EPERM`, no flash write, no update marker, content unchanged. Inactive slot: everything but VOLUP works and reads back. `cache`: only EBCH with data on LEB 0 and 1 works, everything else is refused like on a protected volume. Before each operation that must not write, the guest waits until the flash has been quiet for 40 ms, because UBI also moves blocks on its own.
 - VOLUP is refused with `EPERM` on every volume in every boot, the inactive slot included, with no flash write and `upd_marker` 0, and neither copy of the volume table changes (`D.layout.guarded`; the unguarded kernel rewrites both).
 - Repair at attach (`D.table.set`, `D.table.clear`): the unguarded kernel loses power while it writes the second copy of the table, once when it sets an update marker and once when it clears it. A read-only attach of the guarded kernel then fails without a flash write. The writable attach of the guarded kernel restores the table, still refuses VOLUP on the volume, leaves a marker that was set in place, and an atomic change of the inactive slot and of the `cache` record works.
 - MKVOL, RMVOL, RSVOL, RNVOL (also an atomic swap), DET, a second ATT: EPERM, volume table and flash unchanged. `/dev/mtdN` open for writing: EACCES; changing ioctls on read-only descriptors: EPERM.

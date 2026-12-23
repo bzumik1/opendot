@@ -1,12 +1,14 @@
 #![forbid(unsafe_code)]
 
 pub mod approved;
+pub mod bl2;
 pub mod chosen;
 pub mod confirm;
 pub mod control;
 pub mod crc;
 #[cfg(target_os = "linux")]
 pub mod device;
+pub mod fdt;
 pub mod file;
 pub mod identity;
 pub mod install;
@@ -23,6 +25,9 @@ pub mod store;
 pub mod supervisor;
 pub mod txn;
 pub mod uboot;
+pub mod uboot_bundle;
+pub mod uboot_fit;
+pub mod uboot_ota;
 
 pub use chosen::{BootInfo, BootReason, ChosenError};
 pub use confirm::{ConfirmError, Confirmer, RemoteConfirmation};

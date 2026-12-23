@@ -1,7 +1,8 @@
 #[cfg(feature = "install")]
 mod input;
-#[cfg(not(feature = "volume-update-writer"))]
-mod leb;
+#[cfg(any(not(feature = "volume-update-writer"), feature = "cannoli-install"))]
+#[cfg_attr(feature = "volume-update-writer", allow(dead_code))]
+pub(crate) mod leb;
 #[cfg(feature = "install")]
 pub use input::install_stdin;
 

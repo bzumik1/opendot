@@ -9,10 +9,10 @@ cd "$tmp"
 board=board/cannoli
 echo64=$board/echo64/patches/mt8519-612
 mkdir -p baseline/linux
-(cd "$src" && cp -R --parents "$board/linux-inputs.sh" "$board/linux.fragment" "$board/echo64/configs" "$echo64" patches/linux "$tmp/baseline")
+(cd "$src" && cp -R --parents "$board/linux-inputs.sh" "$board/linux.fragment" "$board/uboot-updates" "$board/echo64/configs" "$echo64" patches/linux "$tmp/baseline")
 guard=$board/linux-inputs.sh
 image_guard=$src/$board/check-mute-diag.sh
-unset OPENDOT_MUTE_DIAG
+unset OPENDOT_MUTE_DIAG OPENDOT_UBOOT_UPDATES
 list=linux/.applied_patches_list
 stamp=linux/.opendot-linux-inputs
 mkdir fixture
@@ -82,6 +82,23 @@ reject sh "$guard" check linux "$base"
 sh "$guard" record linux "$base"
 sh "$guard" check linux "$base"
 
+loader=$PWD/$board/uboot-updates/linux.fragment
+both="$base $loader"
+reject sh "$guard" record linux "$both"
+export OPENDOT_UBOOT_UPDATES=1
+reject sh "$guard" record linux "$base"
+reject sh "$guard" check linux "$both"
+sh "$guard" record linux "$both"
+sh "$guard" check linux "$both"
+printf x >>"$loader"
+reject sh "$guard" check linux "$both"
+export OPENDOT_UBOOT_UPDATES=yes
+reject sh "$guard" record linux "$both"
+export OPENDOT_UBOOT_UPDATES=0
+reject sh "$guard" check linux "$base"
+sh "$guard" record linux "$base"
+sh "$guard" check linux "$base"
+
 export BR2_CONFIG=$PWD/br.config
 touch "$BR2_CONFIG"
 symbol=CONFIG_GPIO_AMZNCPLD_MUTE_DIAG
@@ -109,6 +126,32 @@ for attr in $attrs; do
 done
 echo BR2_PACKAGE_OPENDOT_STAGE1_STOCK_LOADER=y >"$BR2_CONFIG"
 reject sh "$image_guard" on full
+
+loader_guard=$src/$board/check-uboot-updates.sh
+symbol=CONFIG_MTD_UBI_OPENDOT_GUARD_UBOOT
+echo "# $symbol is not set" >loader-off
+echo "$symbol=y" >loader-on
+texts="opendot_uboot opendot_uboot_reserve opendot,uboot-build"
+printf '%s\000' $texts >loader-full
+: >"$BR2_CONFIG"
+sh "$loader_guard" loader-off plain
+reject sh "$loader_guard" loader-on plain
+reject sh "$loader_guard" loader-off loader-full
+reject sh "$loader_guard" /dev/null plain
+export OPENDOT_UBOOT_UPDATES=1
+sh "$loader_guard" loader-on loader-full
+reject sh "$loader_guard" loader-off loader-full
+reject sh "$loader_guard" loader-on plain
+for text in $texts; do
+	printf '%s\000' "$text" >stale
+	reject env OPENDOT_UBOOT_UPDATES=0 sh "$loader_guard" loader-off stale
+	reject sh "$loader_guard" loader-on stale
+done
+echo BR2_PACKAGE_OPENDOT_STAGE1_STOCK_LOADER=y >"$BR2_CONFIG"
+reject sh "$loader_guard" loader-on loader-full
+export OPENDOT_UBOOT_UPDATES=yes
+reject sh "$loader_guard" loader-off plain
+export OPENDOT_UBOOT_UPDATES=0
 
 echo 'BR2_LINUX_KERNEL_CUSTOM_VERSION_VALUE="fixture"' >"$BR2_CONFIG"
 export BUILD_DIR=$PWD BINARIES_DIR=$PWD

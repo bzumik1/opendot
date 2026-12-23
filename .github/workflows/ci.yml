@@ -59,6 +59,29 @@ jobs:
         run: sh tools/test-approval-inputs.sh
       - name: Stage 1 lab harness self-test
         run: python3 -IB tools/stage1-qemu/lab_test.py
+  uboot-update:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Bundle tools
+        run: |
+          cargo build --locked -p opendot-ota-controller --bin opendot-uboot
+          python3 -IB tools/test-uboot-bundle.py target/debug/opendot-uboot
+      - name: Tools for the hardware checks
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends busybox-static shellcheck
+          python3 -IB tools/test-uboot-presealing.py
+          shellcheck tools/uboot-presealing-probe.sh tools/make-uboot-bundle.sh tools/make-uboot-pair.sh tools/uboot-source-id.sh tools/ha-uboot-check.sh tools/uboot-ota-qemu/run.sh
+      - name: Emulated BL2 against the Rust model
+        run: |
+          rustup component add clippy rustfmt
+          cargo fmt --check --manifest-path tools/uboot-ota-qemu/guest/Cargo.toml
+          cargo clippy --locked --manifest-path tools/uboot-ota-qemu/guest/Cargo.toml --target-dir target/uboot-lab -- -D warnings
+          UBOOT_LAB_TARGET=$PWD/target/uboot-lab tools/uboot-ota-qemu/run.sh --host-only
   bench-tools:
     runs-on: ubuntu-24.04
     timeout-minutes: 10

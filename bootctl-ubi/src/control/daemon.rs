@@ -6,9 +6,11 @@ use bootctl::approved::{Approved, Package};
 use bootctl::confirm::{Confirmer, DeviceKey, SigningKey, VerifyingKey};
 use bootctl::identity::{BootId, BuildIdentity, hex};
 use bootctl::txn::{self, CommitLink, HealthCheck, LocalHealth, Proof, Refusal, TxnError};
+use bootctl::uboot_ota::{Flash, Witness};
 use bootctl::{BootReason, Order, RecordStore, RunningSystem, Slot, Snapshot, TrialRequest};
 
 use super::listfile;
+use super::loader::Loader;
 use super::wire::{Reply, Request, plain};
 use crate::UbiError;
 use crate::maintenance::Approvals;
@@ -16,6 +18,7 @@ use crate::maintenance::Approvals;
 const FIRST_RETRY: Duration = Duration::from_secs(5);
 const LAST_RETRY: Duration = Duration::from_secs(60);
 const RESTART_LIMIT: Duration = Duration::from_secs(90);
+const LOADER_UNDECIDED: &str = "a-uboot-update-is-undecided";
 
 pub trait Disk: RecordStore {
     fn verify(&self, slot: Slot, package: &Package, approvals: Approvals<'_>) -> io::Result<()>;
@@ -28,6 +31,9 @@ pub trait Disk: RecordStore {
         approvals: Approvals<'_>,
         rollback: bool,
     ) -> io::Result<TrialRequest>;
+
+    fn loaders<'a>(&'a mut self, running: &'a RunningSystem)
+    -> io::Result<Option<impl Flash + 'a>>;
 }
 
 pub trait World {
@@ -37,6 +43,7 @@ pub trait World {
     fn health(&mut self, running: &RunningSystem) -> Result<LocalHealth, HealthCheck>;
     fn link(&mut self) -> &mut dyn CommitLink;
     fn now(&mut self) -> Instant;
+    fn uptime(&mut self) -> Duration;
     fn restart(&mut self, argument: &'static str) -> io::Result<()>;
     fn reach(&mut self, id: &BootId) -> io::Result<()>;
 }
@@ -76,10 +83,11 @@ struct Held<D> {
 }
 
 pub struct Daemon<W: World> {
-    world: W,
-    running: RunningSystem,
+    pub(super) world: W,
+    pub(super) running: RunningSystem,
+    pub(super) approver: VerifyingKey,
+    pub(super) loader: Loader,
     key: SigningKey,
-    approver: VerifyingKey,
     confirmer: Confirmer,
     list: PathBuf,
     settled: bool,
@@ -104,6 +112,7 @@ impl<W: World> Daemon<W> {
             world,
             running,
             confirmer: Confirmer::new(key.clone(), controller),
+            loader: Loader::new(Witness::new(key.clone(), controller)),
             key,
             approver,
             list,
@@ -141,6 +150,17 @@ impl<W: World> Daemon<W> {
     pub(crate) fn pending(&self) -> bool {
         (!self.settled && !self.repair_failed)
             || (self.committed && self.trial_boot() && !self.trial_settled)
+            || self.loader.pending(false)
+    }
+
+    pub(super) fn settled_store(&mut self) -> Result<W::Disk, Reply> {
+        let mut store = self.open()?;
+        self.settle(&mut store);
+        if self.loader_restart() {
+            let _ = self.restart(store, "normal");
+            return Err(Reply::refused("restarting"));
+        }
+        Ok(store)
     }
 
     fn repair(&mut self, store: &mut W::Disk) {
@@ -186,6 +206,8 @@ impl<W: World> Daemon<W> {
     fn settle(&mut self, store: &mut W::Disk) {
         self.repair(store);
         self.settle_trial(store);
+        let overdue = self.trial_overdue();
+        self.settle_loader(store, overdue);
     }
 
     pub fn tick(&mut self) {
@@ -197,7 +219,7 @@ impl<W: World> Daemon<W> {
             }
             return;
         }
-        if !self.pending() {
+        if !self.pending() && !self.trial_overdue() {
             return;
         }
         let delay = match self.retry {
@@ -206,11 +228,7 @@ impl<W: World> Daemon<W> {
             None => FIRST_RETRY,
         };
         self.retry = Some((now + delay, delay));
-        let Ok(mut store) = self.world.open() else {
-            return;
-        };
-        self.settle(&mut store);
-        if !self.pending() {
+        if self.settled_store().is_ok() && !self.pending() && !self.trial_overdue() {
             self.retry = None;
         }
     }
@@ -233,10 +251,17 @@ impl<W: World> Daemon<W> {
                 rollback,
             } => self.trial(&from, slot, seq, build, rollback),
             Request::Reboot(from) => self.reboot(&from),
+            Request::LoaderStatement(nonce) => self.loader_statement(nonce),
+            Request::LoaderTry {
+                from,
+                slot,
+                manifest,
+            } => self.loader_trial(&from, slot, &manifest),
+            Request::LoaderConfirm(signature) => self.loader_confirm(&signature),
         }
     }
 
-    fn same_boot(&self, from: &BootId) -> Result<(), Reply> {
+    pub(super) fn same_boot(&self, from: &BootId) -> Result<(), Reply> {
         if from == self.running.boot_id() {
             Ok(())
         } else {
@@ -252,11 +277,10 @@ impl<W: World> Daemon<W> {
     }
 
     fn statement(&mut self, nonce: [u8; 32]) -> Reply {
-        let mut store = match self.open() {
+        let mut store = match self.settled_store() {
             Ok(store) => store,
             Err(reply) => return reply,
         };
-        self.settle(&mut store);
         let snap = Snapshot::load(&mut store);
         let now = self.world.now();
         match self.confirmer.statement(&self.running, &snap, nonce, now) {
@@ -266,11 +290,10 @@ impl<W: World> Daemon<W> {
     }
 
     fn confirm(&mut self, signature: &[u8; 64]) -> Reply {
-        let mut store = match self.open() {
+        let mut store = match self.settled_store() {
             Ok(store) => store,
             Err(reply) => return reply,
         };
-        self.settle(&mut store);
         let now = self.world.now();
         let remote = match self.confirmer.accept(signature, now) {
             Ok(remote) => remote,
@@ -402,11 +425,13 @@ impl<W: World> Daemon<W> {
         if let Err(reply) = self.same_boot(from) {
             return reply;
         }
-        let mut store = match self.open() {
+        let mut store = match self.settled_store() {
             Ok(store) => store,
             Err(reply) => return reply,
         };
-        self.settle(&mut store);
+        if self.loader_undecided(&mut store) {
+            return Reply::refused(LOADER_UNDECIDED);
+        }
         let boot = *self.running.boot();
         if slot == boot.slot {
             return failed(&TxnError::Refused(Refusal::TargetIsRunning));
@@ -446,11 +471,13 @@ impl<W: World> Daemon<W> {
         if let Err(reply) = self.same_boot(from) {
             return reply;
         }
-        let mut store = match self.open() {
+        let mut store = match self.settled_store() {
             Ok(store) => store,
             Err(reply) => return reply,
         };
-        self.settle(&mut store);
+        if self.loader_undecided(&mut store) {
+            return Reply::refused(LOADER_UNDECIDED);
+        }
         let device = self.key.verifying_key().to_bytes();
         let order = Order {
             device,
@@ -483,20 +510,29 @@ impl<W: World> Daemon<W> {
     fn restart(&mut self, store: W::Disk, argument: &'static str) -> Reply {
         match self.world.restart(argument) {
             Ok(()) => {
-                self.held = Some(Held {
-                    _store: store,
-                    argument,
-                    again: self.world.now() + RESTART_LIMIT,
-                });
+                self.hold(store, argument);
                 Reply::ok()
             }
             Err(_) => Reply::uncertain("restart-not-started"),
         }
     }
+
+    pub(super) fn hold(&mut self, store: W::Disk, argument: &'static str) {
+        self.held = Some(Held {
+            _store: store,
+            argument,
+            again: self.world.now() + RESTART_LIMIT,
+        });
+    }
 }
 
 #[cfg(test)]
+#[path = "loader_tests.rs"]
+mod loader_tests;
+
+#[cfg(test)]
 mod tests {
+    use super::loader_tests::{Board, Chip};
     use super::*;
     use bootctl::Record;
     use bootctl::approved::{Builds, body, signed_message, with_signature};
@@ -509,7 +545,7 @@ mod tests {
     use std::fs;
     use std::rc::Rc;
 
-    const ID: BootId = [7; 16];
+    pub(super) const ID: BootId = [7; 16];
 
     type Verified = Rc<RefCell<Vec<(Slot, [u8; 32])>>>;
 
@@ -562,7 +598,8 @@ mod tests {
         .unwrap()
     }
 
-    struct Disc {
+    pub(super) struct Disc {
+        board: Option<Rc<RefCell<Board>>>,
         store: Rc<RefCell<MemStore>>,
         verified: Verified,
         slot_b: u8,
@@ -607,9 +644,16 @@ mod tests {
             txn::authorize_trial(self, running.boot(), order.slot, &order.build)
                 .map_err(|_| io::Error::other("refused"))
         }
+
+        fn loaders<'a>(&'a mut self, _: &'a RunningSystem) -> io::Result<Option<impl Flash + 'a>> {
+            Ok(self.board.clone().map(Chip))
+        }
     }
 
-    struct Quiet;
+    #[derive(Default)]
+    struct Quiet {
+        healthy: bool,
+    }
 
     impl SupervisorLink for Quiet {
         fn now(&mut self) -> Result<Moment, SupervisorCheck> {
@@ -627,21 +671,27 @@ mod tests {
 
     impl CommitLink for Quiet {
         fn check_local(&mut self, _: &RunningSystem) -> Result<(), HealthCheck> {
-            Err(HealthCheck::Unavailable)
+            if self.healthy {
+                Ok(())
+            } else {
+                Err(HealthCheck::Unavailable)
+            }
         }
     }
 
     #[derive(Default)]
-    struct Log {
+    pub(super) struct Log {
         opens: Cell<u32>,
         busy: Cell<bool>,
-        restarts: RefCell<Vec<&'static str>>,
-        no_restart: Cell<bool>,
-        ahead: Cell<Duration>,
+        pub(super) restarts: RefCell<Vec<&'static str>>,
+        pub(super) no_restart: Cell<bool>,
+        pub(super) ahead: Cell<Duration>,
+        pub(super) uptime: Cell<Duration>,
         reaches: Cell<u32>,
     }
 
-    struct Fake {
+    pub(super) struct Fake {
+        board: Option<Rc<RefCell<Board>>>,
         log: Rc<Log>,
         store: Rc<RefCell<MemStore>>,
         verified: Verified,
@@ -660,6 +710,7 @@ mod tests {
                 store: self.store.clone(),
                 verified: self.verified.clone(),
                 slot_b: 2,
+                board: self.board.clone(),
             })
         }
 
@@ -673,6 +724,10 @@ mod tests {
 
         fn now(&mut self) -> Instant {
             Instant::now() + self.log.ahead.get()
+        }
+
+        fn uptime(&mut self) -> Duration {
+            self.log.uptime.get()
         }
 
         fn restart(&mut self, argument: &'static str) -> io::Result<()> {
@@ -689,27 +744,27 @@ mod tests {
         }
     }
 
-    struct Bench {
-        daemon: Daemon<Fake>,
-        log: Rc<Log>,
+    pub(super) struct Bench {
+        pub(super) daemon: Daemon<Fake>,
+        pub(super) log: Rc<Log>,
         store: Rc<RefCell<MemStore>>,
         verified: Verified,
         dir: std::path::PathBuf,
     }
 
-    fn approver() -> SigningKey {
+    pub(super) fn approver() -> SigningKey {
         SigningKey::from_bytes(&[3; 32])
     }
 
-    fn controller() -> SigningKey {
+    pub(super) fn controller() -> SigningKey {
         SigningKey::from_bytes(&[0xc0; 32])
     }
 
-    fn device() -> SigningKey {
+    pub(super) fn device() -> SigningKey {
         SigningKey::from_bytes(&[9; 32])
     }
 
-    fn list(sequence: u64, versions: &[u8]) -> Vec<u8> {
+    pub(super) fn list(sequence: u64, versions: &[u8]) -> Vec<u8> {
         let mut builds = Builds::default();
         for n in versions {
             builds
@@ -727,6 +782,15 @@ mod tests {
     }
 
     fn bench(name: &str, reason: &str, held: Option<Vec<u8>>) -> Bench {
+        with_loaders(name, reason, held, None)
+    }
+
+    pub(super) fn with_loaders(
+        name: &str,
+        reason: &str,
+        held: Option<Vec<u8>>,
+        board: Option<Rc<RefCell<Board>>>,
+    ) -> Bench {
         let dir = std::env::temp_dir().join(format!("daemon-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir(&dir).unwrap();
@@ -742,7 +806,10 @@ mod tests {
             log: log.clone(),
             store: store.clone(),
             verified: verified.clone(),
-            link: Quiet,
+            link: Quiet {
+                healthy: board.is_some(),
+            },
+            board,
         };
         let daemon = Daemon::new(
             world,
@@ -762,7 +829,7 @@ mod tests {
     }
 
     impl Bench {
-        fn ask(&mut self, request: Request, payload: &[u8]) -> String {
+        pub(super) fn ask(&mut self, request: Request, payload: &[u8]) -> String {
             self.daemon.handle(request, payload).line()
         }
 
@@ -785,7 +852,7 @@ mod tests {
         bench.ask(Request::Approve(list.len()), list)
     }
 
-    fn trial(slot: Slot, seq: u32, n: u8, rollback: bool) -> Request {
+    pub(super) fn trial(slot: Slot, seq: u32, n: u8, rollback: bool) -> Request {
         Request::Try {
             from: ID,
             slot,

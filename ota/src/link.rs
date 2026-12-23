@@ -15,7 +15,7 @@ use crate::boot_ssh::Endpoint;
 use crate::measure::Sources;
 use crate::registry::Transport;
 
-pub const MAX_LINE: u64 = 1024;
+pub const MAX_LINE: u64 = 5120;
 pub const READY: &str = "ready";
 pub const DEVICE_HASH_TIMEOUT: Duration = Duration::from_secs(290);
 
@@ -68,6 +68,17 @@ fn build_text(build: &BuildIdentity) -> String {
     )
 }
 
+pub(crate) fn bytes(text: &str) -> Option<Vec<u8>> {
+    let (pairs, rest) = text.as_bytes().as_chunks::<2>();
+    if !rest.is_empty() {
+        return None;
+    }
+    pairs
+        .iter()
+        .map(|pair| Some(unhex::<1>(std::str::from_utf8(pair).ok()?)?[0]))
+        .collect()
+}
+
 pub(crate) fn plain(text: &str) -> String {
     text.chars()
         .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | ':'))
@@ -101,7 +112,7 @@ impl Link {
     }
 
     fn hold(&self, request: &[u8]) -> Duration {
-        let slow = [&b"try "[..], b"try-retained ", b"retained "];
+        let slow = [&b"try "[..], b"try-retained ", b"retained ", b"uboot-"];
         if slow.iter().any(|verb| request.starts_with(verb)) {
             DEVICE_HASH_TIMEOUT
         } else {
@@ -245,6 +256,21 @@ impl Link {
 
     pub fn reboot(&self, from: &BootId) -> Result<(), LinkError> {
         self.call(&format!("reboot {}", hex(from))).map(drop)
+    }
+
+    pub fn loader_statement(&self, nonce: &Nonce) -> Result<Vec<u8>, LinkError> {
+        let answer = self.call(&format!("uboot-statement {}", hex(nonce)))?;
+        bytes(&answer).ok_or(LinkError::Silent)
+    }
+
+    pub fn try_loader(&self, from: &BootId, slot: Slot, signed: &[u8]) -> Result<(), LinkError> {
+        self.call(&format!("uboot-try {} {slot} {}", hex(from), hex(signed)))
+            .map(drop)
+    }
+
+    pub fn confirm_loader(&self, confirmation: &[u8; SIGNATURE_BYTES]) -> Result<(), LinkError> {
+        self.call(&format!("uboot-confirm {}", hex(confirmation)))
+            .map(drop)
     }
 
     pub fn reach(&self, boot_id: &BootId) -> bool {

@@ -105,7 +105,7 @@ export FAKE_DIR=$WORK
 
 run_build_image() {
 	rm -f "$WORK/docker.log"
-	env -u OPENDOT_AGENT_HTTPS -u OPENDOT_BOOT_OBSERVER -u OPENDOT_IMPROV -u OPENDOT_UL9_RING -u OPENDOT_UL9_BUTTON -u OPENDOT_MUTE_DIAG -u OPENDOT_SATELLITE PATH="$WORK/bin:$PATH" OPENDOT_OUT="$WORK/out" OPENDOT_LOCAL_DIR="$WORK/none" \
+	env -u OPENDOT_AGENT_HTTPS -u OPENDOT_BOOT_OBSERVER -u OPENDOT_IMPROV -u OPENDOT_UL9_RING -u OPENDOT_UL9_BUTTON -u OPENDOT_MUTE_DIAG -u OPENDOT_SATELLITE -u OPENDOT_UBOOT_UPDATES -u OPENDOT_OTA PATH="$WORK/bin:$PATH" OPENDOT_OUT="$WORK/out" OPENDOT_LOCAL_DIR="$WORK/none" \
 		OPENDOT_JOBS=3 OPENDOT_STOCK_LOADER=0 "$@" > "$WORK/image.out" 2>&1
 }
 
@@ -152,6 +152,8 @@ OPENDOT_UL9_BUTTON=${7:-0}
 OPENDOT_MUTE_DIAG=${8:-0}
 -e
 OPENDOT_SATELLITE=${9:-0}
+-e
+OPENDOT_UBOOT_UPDATES=${10:-0}
 opendot-buildroot
 sh
 -euc
@@ -406,6 +408,29 @@ for other in OPENDOT_UL9_RING OPENDOT_UL9_BUTTON; do
 	run_build_image env OPENDOT_SATELLITE=1 "$other=1" "$SHELL_UNDER_TEST" "$BUILD_IMAGE"
 	status=$?
 	check 'status_nonzero && [ ! -e "$WORK/docker.log" ] && grep -q "OPENDOT_SATELLITE is incompatible with OPENDOT_UL9_RING=1 and OPENDOT_UL9_BUTTON=1" "$WORK/image.out"' "build-image refuses the satellite together with $other=1"
+done
+
+for updates in 0 1; do
+	run_build_image env OPENDOT_UBOOT_UPDATES="$updates" OPENDOT_OTA=1 "$SHELL_UNDER_TEST" "$BUILD_IMAGE" all
+	status=$?
+	expected_run all 0 0 0 0 0 0 0 0 "$updates" | sed "s#^$WORK/out:/out\$#&\n-e\nOPENDOT_OTA=1#" > "$WORK/expected"
+	run_logged > "$WORK/actual"
+	check 'status_zero && cmp -s "$WORK/expected" "$WORK/actual"' "build-image passes OPENDOT_UBOOT_UPDATES=$updates"
+done
+for value in "" 2 yes 01 "1 "; do
+	run_build_image env OPENDOT_UBOOT_UPDATES="$value" OPENDOT_OTA=1 "$SHELL_UNDER_TEST" "$BUILD_IMAGE"
+	status=$?
+	check 'status_nonzero && [ ! -e "$WORK/docker.log" ] && grep -q "OPENDOT_UBOOT_UPDATES must be 0 or 1" "$WORK/image.out"' "build-image refuses OPENDOT_UBOOT_UPDATES='$value' before any docker call"
+done
+run_build_image env OPENDOT_UBOOT_UPDATES=1 OPENDOT_OTA=1 OPENDOT_STOCK_LOADER=1 "$SHELL_UNDER_TEST" "$BUILD_IMAGE"
+status=$?
+check 'status_nonzero && [ ! -e "$WORK/docker.log" ] && grep -q "OPENDOT_UBOOT_UPDATES requires OpenDot U-Boot" "$WORK/image.out"' "build-image refuses loader updates with the stock loader"
+for ota in unset 0; do
+	set -- env OPENDOT_UBOOT_UPDATES=1
+	[ "$ota" = unset ] || set -- "$@" OPENDOT_OTA="$ota"
+	run_build_image "$@" "$SHELL_UNDER_TEST" "$BUILD_IMAGE"
+	status=$?
+	check 'status_nonzero && [ ! -e "$WORK/docker.log" ] && grep -q "OPENDOT_UBOOT_UPDATES requires OPENDOT_OTA=1" "$WORK/image.out"' "build-image refuses loader updates with OPENDOT_OTA $ota"
 done
 
 mkdir -p "$WORK/host/bin" "$WORK/staging/usr/lib/pkgconfig" "$WORK/gcc" "$WORK/target" "$WORK/opendot/buildroot" "$WORK/emptylocal"

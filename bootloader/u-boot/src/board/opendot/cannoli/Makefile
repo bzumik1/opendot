@@ -8,6 +8,7 @@ obj-y += cannoli.o
 obj-y += opendot_ab.o
 obj-y += opendot_diag.o
 obj-y += opendot_fit.o
+obj-y += opendot_stamp.o
 obj-$(CONFIG_MTD_UBI) += fit_boot.o
 obj-y += telemetry.o
 

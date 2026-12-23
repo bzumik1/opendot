@@ -1,0 +1,23 @@
+[workspace]
+
+[package]
+name = "opendot-uboot-ota-lab"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "GPL-2.0-or-later"
+
+[[bin]]
+name = "uboot-ota-lab"
+path = "src/main.rs"
+
+[dependencies]
+libc = "0.2.191"
+opendot-bootctl = { path = "../../../bootctl" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+opendot-bootctl-ubi = { path = "../../../bootctl-ubi", features = ["cannoli-install"] }
+
+[profile.dev]
+opt-level = 2
+debug = false

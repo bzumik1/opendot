@@ -13,11 +13,23 @@ from .const import DOMAIN, IDLE_INTERVAL, JOB_INTERVAL
 
 _LOGGER = logging.getLogger(__name__)
 
+UBOOT = "/uboot"
+
 type OtaConfigEntry = ConfigEntry[OtaCoordinator]
 
 
 def device_info(device: str) -> DeviceInfo:
     return DeviceInfo(identifiers={(DOMAIN, device)}, manufacturer="OpenDot", name=device)
+
+
+def uboot_unique_id(device: str) -> str:
+    return f"{device}{UBOOT}"
+
+
+def reported_as(unique_id: str, operation: str) -> tuple[str, str]:
+    if unique_id.endswith(UBOOT):
+        return unique_id.removesuffix(UBOOT), f"uboot-{operation}"
+    return unique_id, operation
 
 
 class OtaCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
@@ -30,12 +42,17 @@ class OtaCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         self.client = client
 
     @callback
-    def async_add_for_each_device(self, add: Callable[[list[str]], None]) -> None:
+    def async_add_for_each_device(
+        self,
+        add: Callable[[list[str]], None],
+        wanted: Callable[[dict[str, Any]], bool] = lambda _: True,
+    ) -> None:
         known: set[str] = set()
 
         @callback
         def add_new() -> None:
-            if new := sorted(set(self.data) - known):
+            have = {name for name, device in self.data.items() if wanted(device)}
+            if new := sorted(have - known):
                 known.update(new)
                 add(new)
 
@@ -50,6 +67,8 @@ class OtaCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                 translation_domain=DOMAIN, translation_key="controller_unavailable"
             ) from err
         await reports.async_resolve(self.hass, self.client)
-        busy = any(device["job"] for device in devices.values())
+        busy = any(
+            device["job"] or (device.get("uboot") or {}).get("job") for device in devices.values()
+        )
         self.update_interval = JOB_INTERVAL if busy else IDLE_INTERVAL
         return devices

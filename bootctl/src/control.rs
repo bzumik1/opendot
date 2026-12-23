@@ -12,6 +12,7 @@ use crate::confirm::{
 };
 use crate::identity::{BootId, BuildIdentity, RunningSystem, SystemId, hex, unhex};
 use crate::slot::Slot;
+use crate::uboot_ota;
 
 const HEADER: &str = "opendot-trial-ledger 1";
 
@@ -328,6 +329,10 @@ impl Controller {
 
     pub fn ledger(&self) -> &Ledger {
         &self.ledger
+    }
+
+    pub fn confirm_loader(&self, seen: &uboot_ota::Statement) -> [u8; SIGNATURE_BYTES] {
+        seen.confirm(&self.key)
     }
 
     pub fn build_failed(&self, build: &BuildIdentity) -> bool {

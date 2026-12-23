@@ -43,6 +43,17 @@ case "$diag" in
 	;;
 *) fail "OPENDOT_MUTE_DIAG must be 0 or 1" ;;
 esac
+uboot_updates=${OPENDOT_UBOOT_UPDATES-0}
+case "$uboot_updates" in
+0) ;;
+1)
+	fragment=$root/$board/uboot-updates/linux.fragment
+	expected="$expected $fragment"
+	[ -f "$fragment" ] || fail "missing U-Boot update fragment"
+	set -- "$@" "$fragment"
+	;;
+*) fail "OPENDOT_UBOOT_UPDATES must be 0 or 1" ;;
+esac
 [ "$fragments" = "$expected" ] || fail "unexpected Linux configuration fragments"
 
 find "$@" ! -type d ! -type f -print >"$work/unsupported"
@@ -50,7 +61,7 @@ find "$@" ! -type d ! -type f -print >"$work/unsupported"
 find "$@" -type f -print0 >"$work/files"
 [ -s "$work/files" ] || fail "no inputs found"
 sort -z "$work/files" >"$work/sorted"
-printf 'OPENDOT_MUTE_DIAG=%s\n' "$diag" >"$work/current"
+printf 'OPENDOT_MUTE_DIAG=%s\nOPENDOT_UBOOT_UPDATES=%s\n' "$diag" "$uboot_updates" >"$work/current"
 xargs -0 -r sha256sum -- <"$work/sorted" >>"$work/current"
 if [ "$mode" = record ]; then
 	mv -T "$work/current" "$stamp"

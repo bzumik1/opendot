@@ -20,7 +20,7 @@ pub struct Target {
     pub read_only: bool,
 }
 
-fn attribute(dir: &Path, name: &str) -> Result<String, UbiError> {
+pub(crate) fn attribute(dir: &Path, name: &str) -> Result<String, UbiError> {
     let path = dir.join(name);
     let text = fs::read_to_string(&path).map_err(|error| UbiError::Unreadable {
         path: path.clone(),
@@ -29,7 +29,7 @@ fn attribute(dir: &Path, name: &str) -> Result<String, UbiError> {
     Ok(text.strip_suffix('\n').unwrap_or(&text).to_owned())
 }
 
-fn expect(dir: &Path, name: &str, want: &str) -> Result<(), UbiError> {
+pub(crate) fn expect(dir: &Path, name: &str, want: &str) -> Result<(), UbiError> {
     let found = attribute(dir, name)?;
     if found == want {
         return Ok(());
@@ -322,6 +322,37 @@ pub(crate) fn cannoli_writable(
     let target = cannoli_board(compatible, ubi, mtd, "0x400", false)?;
     cannoli_volumes(ubi, target.major)?;
     Ok(target)
+}
+
+#[cfg(feature = "cannoli-install")]
+pub(crate) fn cannoli_volume(
+    name: &str,
+    major: u32,
+    writable: bool,
+) -> std::io::Result<(fs::File, usize)> {
+    use std::io;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
+    let id = CANNOLI_VOLUMES
+        .iter()
+        .position(|(known, _)| *known == name)
+        .ok_or(io::ErrorKind::NotFound)?;
+    let class = Path::new(UBI_CLASS).join(format!("ubi0_{id}"));
+    let node = format!("/dev/ubi0_{id}");
+    let rdev = libc::makedev(major, id as u32 + 1);
+    let validate = |meta: fs::Metadata| {
+        if !meta.file_type().is_char_device() || meta.rdev() != rdev {
+            return Err(io::Error::other(UbiError::WrongNode(node.clone().into())));
+        }
+        expect(&class, "upd_marker", "0").map_err(io::Error::other)
+    };
+    validate(fs::symlink_metadata(&node)?)?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(writable)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(&node)?;
+    validate(file.metadata()?)?;
+    Ok((file, CANNOLI_VOLUMES[id].1 as usize))
 }
 
 #[cfg(all(test, feature = "cannoli-install"))]

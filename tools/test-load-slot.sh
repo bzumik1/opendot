@@ -110,7 +110,7 @@ load_slot_make
 
 echo "# the code under test"
 same=1
-for f in cannoli.c opendot_ab.c opendot_fit.c fit_boot.c; do
+for f in cannoli.c opendot_ab.c opendot_fit.c opendot_stamp.c fit_boot.c; do
 	cmp -s "$board/$f" "$sb/cmd/$f" || same=0
 	echo "# $(sha256sum "$board/$f" | cut -c1-64) $f"
 done
@@ -230,6 +230,10 @@ print("/dts-v1/;\n/ {\n\tcompatible = \"amazon,cannoli\";\n\tmodel = \"OpenDot S
 ' $len | dtc -q -I dts -O dtb -o "$t/stale$len.dtb" -
 	variant stale$len a stale$len
 done
+stale_build=$(printf '5a%.0s' $(seq 32))
+printf '/dts-v1/;\n/ {\n\tcompatible = "amazon,cannoli";\n\tmodel = "OpenDot STALE";\n\tchosen {\n\t\topendot,uboot-build = "%s";\n\t};\n};\n' "$stale_build" |
+	dtc -q -I dts -O dtb -o "$t/stale-build.dtb" -
+variant stale-build a stale-build
 (cd "$t" && "$tools/mkimage" -E -f a.its external.itb >external.log 2>&1) || fail "mkimage external failed: $(cat "$t/external.log")"
 python3 -I -c '
 import sys
@@ -270,7 +274,7 @@ run() {
 	run_no=$((run_no + 1))
 	log=$t/runs/$run_no.log
 	echo "$2" >"$t/runs/$run_no.cmd"
-	sandbox_run "$log" 300 "$sb/u-boot" "$t/$1.dtb" "$2"
+	sandbox_run "$log" 300 "${uboot:-$sb/u-boot}" "$t/$1.dtb" "$2"
 }
 
 defects() {
@@ -536,7 +540,7 @@ linux_reads() {
 }
 
 late() {
-	run prod "$2 od_nand seal && od_late $1; printenv bootcmd bootargs; opendot_boot; $(kept boot); fdt addr 46000000; fdt print / model; fdt print /chosen opendot,slot; fdt print /chosen opendot,boot-reason; echo FINISHED=yes"
+	run prod "$2 od_nand seal && od_late $1; printenv bootcmd; printenv bootdelay; printenv bootargs; opendot_boot; $(kept boot); fdt addr 46000000; fdt print / model; fdt print /chosen opendot,slot; fdt print /chosen opendot,boot-reason; echo FINISHED=yes"
 }
 
 booted() {
@@ -547,7 +551,7 @@ booted() {
 }
 
 stopped() {
-	check "$1" "LATE=0" "OpenDot: action 4 " "OpenDot: kernel not started: -2" "!androidboot.slot_suffix" "!bootm loaded verified" "!opendot,fit-sha256"
+	check "$1; the prompt resets after 30 s" "LATE=0" "bootcmd=reset" "bootdelay=30" "OpenDot: action 4 " "OpenDot: kernel not started: -2" "!androidboot.slot_suffix" "!bootm loaded verified" "!opendot,fit-sha256"
 }
 
 echo "# board_late_init(): the slot, the fallback and the boot of what was loaded"
@@ -632,6 +636,53 @@ for len in 32 40; do
 	check "a DTB that brings a $len B opendot,fit-sha256: boots" "LATE=0" "OpenDot: bootm loaded verified conf-a"
 	identity "a DTB that brings a $len B opendot,fit-sha256" "$(handed boot)" "$t/stale$len.itb"
 done
+
+echo "# /chosen/opendot,uboot-build: the stamp of the running loader, or nothing"
+build_is() {
+	got=$(fdtget -t s "$2" /chosen opendot,uboot-build 2>/dev/null) || got=absent
+	count=$(fdtget -p "$2" /chosen 2>/dev/null | grep -cx opendot,uboot-build) || true
+	plain=$(fdtget -t s "$2" /chosen opendot,uboot 2>/dev/null) || plain=absent
+	plain=${plain%-dirty}
+	if [ "$got" = "$3" ] && [ "$count" = "$([ "$3" = absent ] && echo 0 || echo 1)" ] && [ "$plain" = 2026.10 ]; then
+		ok "$1: opendot,uboot-build is $3 and opendot,uboot is 2026.10"
+	else
+		not_ok "$1: opendot,uboot-build is $3 and opendot,uboot is 2026.10" "got $got, properties $count, opendot,uboot $plain"
+	fi
+}
+stamped() {
+	python3 -I -c '
+import sys
+data = bytearray(open(sys.argv[1], "rb").read())
+magic = b"OpenDot U-Boot 1"
+at = data.find(magic)
+assert data.count(magic) == 1 and data[at : at + 64] == magic + bytes(48)
+data[at + 32 : at + 64] = bytes.fromhex(sys.argv[3])
+open(sys.argv[2], "wb").write(data)
+' "$sb/u-boot" "$1" "$2" || fail "cannot stamp the sandbox"
+	chmod +x "$1"
+}
+id_a=$(printf 'one build, slot a' | sha256sum | cut -c1-64)
+id_b=$(printf 'one build, slot b' | sha256sum | cut -c1-64)
+stamped "$sb/u-boot-a" "$id_a"
+stamped "$sb/u-boot-b" "$id_b"
+for image in a stale-build; do
+	for loader in none a b; do
+		uboot=
+		stamp=absent
+		case $loader in
+		a) uboot=$sb/u-boot-a stamp=$id_a ;;
+		b) uboot=$sb/u-boot-b stamp=$id_b ;;
+		esac
+		late 0 "$empty$(put boot_a "$t/$image.itb" $A)$(record rec-a)"
+		check "loader stamp $loader, $image.itb: boots" "LATE=0" "OpenDot: bootm loaded verified conf-a"
+		build_is "loader stamp $loader, $image.itb" "$(handed boot)" "$stamp"
+	done
+done
+uboot=$sb/u-boot-a
+run prod "$empty$(put boot_a "$t/a.itb" $A)$(record rec-a) od_nand seal && od_late 0; setenv od_test_setprop_fail opendot,uboot-build; opendot_boot; echo RETURNED=\$?; echo FINISHED=yes"
+check "the build property cannot be written: the boot stops before the handoff" "LATE=0" "board-specific fdt fixup failed: FDT_ERR_NOSPACE" "RETURNED=1" "!Transferring control"
+uboot=
+
 slot "$empty$(put boot_a "$t/external.itb" $A)" a
 check "a FIT with external data is refused" "SLOT=-61"
 late 0 "$empty$(put boot_a "$t/external.itb" $A)$(put boot_b "$t/b.itb" $B)$(record rec-a)"

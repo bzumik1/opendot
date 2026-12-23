@@ -11,7 +11,7 @@ use std::time::Duration;
 use bootctl::identity::hex;
 
 use crate::link::read_line;
-use crate::service::{Denied, DeviceStatus, Progress, Service};
+use crate::service::{Denied, DeviceStatus, LoaderStatus, Progress, Service};
 
 const CLIENTS: usize = 16;
 const CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -39,6 +39,42 @@ fn optional(text: Option<&str>) -> String {
 fn list(items: &[String]) -> String {
     let items: Vec<String> = items.iter().map(|i| quoted(i)).collect();
     format!("[{}]", items.join(","))
+}
+
+fn loader_json(s: &LoaderStatus) -> String {
+    let job = s.job.as_ref().map_or_else(
+        || "null".to_owned(),
+        |j| {
+            format!(
+                "{{\"request\":{},\"version\":{},\"trial\":{}}}",
+                quoted(&j.request),
+                quoted(&j.version),
+                j.sent.is_some()
+            )
+        },
+    );
+    let last = s.last.as_ref().map_or_else(
+        || "null".to_owned(),
+        |l| {
+            format!(
+                "{{\"request\":{},\"version\":{},\"error\":{}}}",
+                quoted(&l.request),
+                quoted(&l.version),
+                optional(l.error.as_deref())
+            )
+        },
+    );
+    let slot = s.slot.map(String::from);
+    format!(
+        "{{\"running\":{},\"slot\":{},\"state\":{},\"offer\":{},\"versions\":{},\"blocked\":{},\"job\":{job},\"last\":{last},\"note\":{}}}",
+        optional(s.running.as_deref()),
+        optional(slot.as_deref()),
+        optional(s.state.as_deref()),
+        optional(s.offer.as_deref()),
+        list(&s.versions),
+        list(&s.blocked),
+        optional(s.note.as_deref()),
+    )
 }
 
 fn device_json(d: &DeviceStatus) -> String {
@@ -81,8 +117,12 @@ fn device_json(d: &DeviceStatus) -> String {
             )
         },
     );
+    let loader = d
+        .loader
+        .as_ref()
+        .map_or_else(|| "null".to_owned(), loader_json);
     format!(
-        "{{\"id\":{},\"evidence\":{},\"reachable\":{},\"running\":{running},\"offer\":{},\"versions\":{},\"blocked\":{},\"previous\":{},\"job\":{job},\"last\":{last},\"reverted\":{},\"last_trial_refusal\":{},\"note\":{}}}",
+        "{{\"id\":{},\"evidence\":{},\"reachable\":{},\"running\":{running},\"offer\":{},\"versions\":{},\"blocked\":{},\"previous\":{},\"job\":{job},\"last\":{last},\"reverted\":{},\"last_trial_refusal\":{},\"note\":{},\"uboot\":{loader}}}",
         quoted(&d.id),
         quoted(d.evidence),
         d.reachable,
@@ -122,6 +162,12 @@ pub fn answer(service: &Service, line: &str) -> String {
         }
         ["abandon", request, device, job] => service.abandon(request, device, job),
         ["allow-retry", request, device, version] => service.allow_retry(request, device, version),
+        ["uboot-install", request, device, version] => {
+            service.install_loader(request, device, version)
+        }
+        ["uboot-allow-retry", request, device, version] => {
+            service.allow_loader_retry(request, device, version)
+        }
         _ => Err(Denied::Malformed),
     };
     match done {
@@ -191,6 +237,7 @@ mod evidence_tests {
             note: None,
             last: None,
             reverted: false,
+            loader: None,
         }
     }
 

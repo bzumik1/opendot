@@ -2,7 +2,7 @@
 
 use bootctl::{RunningSystem, confirm::VerifyingKey, identity::unhex};
 use bootctl_ubi::{UbiStore, maintenance::Approvals};
-use std::io::{self, Read};
+use std::io::{self, BufRead, Read};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -29,12 +29,29 @@ fn receive() -> Result<(), Box<dyn std::error::Error>> {
         approver: &approver,
         list: Path::new("/run/opendot/approved"),
     };
-    store.receive_install(
-        &running,
-        approvals,
-        bootctl_ubi::install::install_stdin()?,
-        io::stdout().lock(),
-    )?;
+    let input = bootctl_ubi::install::install_stdin()?;
+    receive_bundle(&mut store, &running, approvals, input)
+}
+
+#[cfg(feature = "cannoli-install")]
+fn receive_bundle(
+    store: &mut UbiStore,
+    running: &RunningSystem,
+    approvals: Approvals<'_>,
+    input: impl BufRead,
+) -> Result<(), Box<dyn std::error::Error>> {
+    bootctl_ubi::uboot::receive_any(store, running, approvals, input, io::stdout().lock())?;
+    Ok(())
+}
+
+#[cfg(not(feature = "cannoli-install"))]
+fn receive_bundle(
+    store: &mut UbiStore,
+    running: &RunningSystem,
+    approvals: Approvals<'_>,
+    input: impl BufRead,
+) -> Result<(), Box<dyn std::error::Error>> {
+    store.receive_install(running, approvals, input, io::stdout().lock())?;
     Ok(())
 }
 

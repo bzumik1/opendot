@@ -11,6 +11,7 @@ For the separate read-only [boot sensor](bootctl.md#home-assistant-boot-sensor),
 | Part | What it does |
 |---|---|
 | `custom_components/opendot_ota/` | Home Assistant integration: per registered device one update entity and the diagnostic sensor "Last request", and three services. It holds no update state of its own, only the reports of requests that did not arrive or whose result is unknown |
+| `update.py`, second entity | "U-Boot": offers a new boot loader when the controller holds a bundle for it. Separate from the system update, with its own journal; see [Updating U-Boot over Wi-Fi](uboot-wifi-ota.md) |
 | `ota/` (`opendot-ota-controller`) | The controller process: registry, journal of requests, local socket. Attempts, confirmations and blocked builds stay in `bootctl`'s `Controller` and `Ledger` |
 | `ota-sim/` (`opendot-ota-sim`) | Test devices, one process each: they receive a build into files that stand for the inactive slot, read it back and record it with `bootctl`'s transactions, `Confirmer` and model of U-Boot over `FileStore`, with faults. In a trial each runs the real `opendot-watchdogd` ([below](#health-in-the-simulator)) |
 | `tools/build-ota-sim-supervisor.sh` | Compiles `opendot-watchdogd.c` unchanged with the shim of `bootctl/tests/supervisor` for the simulator |

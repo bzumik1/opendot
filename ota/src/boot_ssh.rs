@@ -1,5 +1,7 @@
-use bootctl::confirm::{DeviceKey, SigningKey};
+use bootctl::confirm::{DeviceKey, SIGNATURE_BYTES, SigningKey};
 use bootctl::identity::{BootId, hex};
+use bootctl::uboot_bundle::{READY, receipt};
+use bootctl::uboot_ota::MAX_STATEMENT;
 use std::cell::Cell;
 use std::collections::VecDeque;
 use std::fmt;
@@ -24,6 +26,12 @@ const MAX_SAID: u64 = 4096;
 pub enum InstallFailure {
     NotStarted(Option<String>),
     Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StageFailure {
+    pub sent: bool,
+    pub reason: Option<String>,
 }
 
 impl fmt::Display for InstallFailure {
@@ -374,6 +382,30 @@ impl Endpoint {
         })
     }
 
+    pub fn install_loader(
+        &self,
+        signed: &[u8],
+        image: &[u8],
+        sha256: &[u8; 32],
+    ) -> Result<(), StageFailure> {
+        let started = Cell::new(false);
+        let mut said = Vec::new();
+        self.session_heard(
+            "/usr/bin/opendot-ubi-install --receive",
+            Instant::now() + Duration::from_secs(600),
+            Some(&mut said),
+            |stream| {
+                send_loader(stream, stream, signed, image, sha256, &started, || {
+                    stream.finish()
+                })
+            },
+        )
+        .map_err(|_| StageFailure {
+            sent: started.get(),
+            reason: installer_reason(&said),
+        })
+    }
+
     fn session<T>(
         &self,
         command: &str,
@@ -474,6 +506,35 @@ fn installer_reason(said: &[u8]) -> Option<String> {
     (!why.is_empty()).then_some(why)
 }
 
+fn send_loader(
+    mut output: impl Write,
+    mut input: impl Read,
+    signed: &[u8],
+    image: &[u8],
+    sha256: &[u8; 32],
+    started: &Cell<bool>,
+    finish: impl FnOnce() -> io::Result<()>,
+) -> io::Result<()> {
+    output.write_all(signed)?;
+    output.flush()?;
+    let mut ready = [0; READY.len()];
+    input.read_exact(&mut ready)?;
+    if ready != READY {
+        return Err(invalid());
+    }
+    started.set(true);
+    output.write_all(image)?;
+    output.flush()?;
+    finish()?;
+    let want = receipt(sha256);
+    let mut answer = Vec::new();
+    input.take(want.len() as u64 + 1).read_to_end(&mut answer)?;
+    if answer != want.as_bytes() {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 fn control_reply(verb: &[u8], answer: &[u8]) -> io::Result<String> {
     let line = answer.strip_suffix(b"\n").ok_or_else(invalid)?;
     if answer.len() > crate::link::MAX_LINE as usize
@@ -490,13 +551,17 @@ fn control_reply(verb: &[u8], answer: &[u8]) -> io::Result<String> {
                 bootctl::identity::unhex::<{ bootctl::confirm::SIGNED_STATEMENT_BYTES }>(body)
                     .is_some()
             }
+            b"uboot-statement" => crate::link::bytes(body)
+                .is_some_and(|raw| (SIGNATURE_BYTES + 1..=MAX_STATEMENT).contains(&raw.len())),
             b"retained" => body
                 .parse::<u32>()
                 .is_ok_and(|seq| seq != 0 && seq != u32::MAX && seq.to_string() == body),
             b"approve" => body
                 .parse::<u64>()
                 .is_ok_and(|seq| seq != 0 && seq.to_string() == body),
-            b"try" | b"try-retained" | b"confirm" | b"reboot" => body.is_empty(),
+            b"try" | b"try-retained" | b"confirm" | b"reboot" | b"uboot-try" | b"uboot-confirm" => {
+                body.is_empty()
+            }
             _ => false,
         },
         _ => false,
@@ -511,7 +576,15 @@ fn device_verb(request: &[u8]) -> io::Result<&[u8]> {
         || !line.iter().all(|b| matches!(b, b' '..=b'~'))
         || !matches!(
             verb,
-            b"statement" | b"try" | b"try-retained" | b"confirm" | b"reboot" | b"retained"
+            b"statement"
+                | b"try"
+                | b"try-retained"
+                | b"confirm"
+                | b"reboot"
+                | b"retained"
+                | b"uboot-statement"
+                | b"uboot-try"
+                | b"uboot-confirm"
         )
     {
         return Err(invalid());
@@ -595,7 +668,7 @@ mod tests {
     #[test]
     fn device_control_refuses_malformed_requests_before_any_connection() {
         let remote = endpoint("verbs");
-        let long = format!("statement {}\n", "a".repeat(1024));
+        let long = format!("statement {}\n", "a".repeat(crate::link::MAX_LINE as usize));
         for bad in [
             "statement\n".replace('\n', ""),
             "approve 5\nabcde\n".to_owned(),
@@ -699,6 +772,64 @@ mod tests {
         }
         let oversized = format!("refused {}\n", "a".repeat(crate::link::MAX_LINE as usize));
         assert!(control_reply(b"try", oversized.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn loader_replies_carry_a_bounded_statement_or_nothing() {
+        let reply = |body: &str| format!("ok {body}\n").into_bytes();
+        for bytes in [SIGNATURE_BYTES + 1, MAX_STATEMENT] {
+            assert!(control_reply(b"uboot-statement", &reply(&"ab".repeat(bytes))).is_ok());
+        }
+        for bad in [
+            "ab".repeat(SIGNATURE_BYTES),
+            "ab".repeat(MAX_STATEMENT + 1),
+            "ab".repeat(200) + "a",
+            "AB".repeat(200),
+            String::new(),
+        ] {
+            assert!(control_reply(b"uboot-statement", &reply(&bad)).is_err());
+        }
+        for verb in [&b"uboot-try"[..], b"uboot-confirm"] {
+            assert!(control_reply(verb, b"ok \n").is_ok());
+            assert!(control_reply(verb, b"ok 1\n").is_err());
+        }
+        for verb in ["uboot-statement", "uboot-try", "uboot-confirm"] {
+            assert!(device_verb(format!("{verb} a\n").as_bytes()).is_ok());
+        }
+        assert!(device_verb(b"uboot-erase a\n").is_err());
+    }
+
+    #[test]
+    fn a_loader_is_sent_only_after_ready_and_needs_its_own_receipt() {
+        let sha256 = [7; 32];
+        let send = |answers: Vec<u8>| {
+            let started = Cell::new(false);
+            let mut sent = Vec::new();
+            let done = send_loader(
+                &mut sent,
+                &answers[..],
+                b"manifest",
+                b"image",
+                &sha256,
+                &started,
+                || Ok(()),
+            );
+            (done.is_ok(), started.get(), sent)
+        };
+        let good = [READY, receipt(&sha256).as_bytes()].concat();
+        assert_eq!(send(good.clone()), (true, true, b"manifestimage".to_vec()));
+        assert_eq!(send(Vec::new()), (false, false, b"manifest".to_vec()));
+        assert_eq!(
+            send(vec![b'x'; READY.len()]),
+            (false, false, b"manifest".to_vec())
+        );
+        for answers in [
+            READY.to_vec(),
+            [READY, receipt(&[8; 32]).as_bytes()].concat(),
+            [&good[..], b"more"].concat(),
+        ] {
+            assert_eq!(send(answers), (false, true, b"manifestimage".to_vec()));
+        }
     }
 
     #[test]

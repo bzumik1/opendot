@@ -226,6 +226,17 @@ static int logcount(void)
 	return n;
 }
 
+static void logquiet(void)
+{
+	int i, calm = 0;
+
+	for (i = 0; i < 500 && calm < 2; i++) {
+		syn("logreset");
+		usleep(20000);
+		calm = logcount() ? 0 : calm + 1;
+	}
+}
+
 static int find_vid(int vol, int lnum, int *peb)
 {
 	char *l = logb, *e;
@@ -581,7 +592,7 @@ static void sweep_ops(struct vol *v)
 		snprintf(id, sizeof(id), "%s.%s", v->name, opn[op]);
 		if (refused) {
 			peekcrc(v, 8192, &c0);
-			syn("logreset");
+			logquiet();
 		}
 		r = op_run(v, op, &prop);
 		if (refused) {
@@ -679,7 +690,7 @@ static void devops(void)
 	char t[48], p[64];
 
 	voltable(vt0, sizeof(vt0));
-	syn("logreset");
+	logquiet();
 	fd = dev_open();
 	memset(&rs, 0, sizeof(rs));
 	rs.vol_id = cache->id;

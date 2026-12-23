@@ -143,6 +143,7 @@ impl Bench {
             step: Duration::from_millis(15),
             link_timeout: Duration::from_secs(20),
             prepare_limit: Duration::from_secs(5),
+            ..Settings::default()
         };
         let end = Instant::now() + Duration::from_secs(5);
         let service = loop {

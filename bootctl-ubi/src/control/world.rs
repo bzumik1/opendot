@@ -1,16 +1,19 @@
 use std::io;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use bootctl::approved::Package;
 use bootctl::confirm::DeviceKey;
 use bootctl::identity::BootId;
+use bootctl::supervisor::parse_uptime;
 use bootctl::txn::{CommitLink, HealthCheck, LocalHealth};
+use bootctl::uboot_ota::Flash;
 use bootctl::{DeviceLink, Order, RunningSystem, Slot, TrialRequest};
 
 use super::daemon::{Disk, World};
 use crate::maintenance::Approvals;
+use crate::uboot::{self, Loaders};
 use crate::{UbiError, UbiStore, reach, sys};
 
 pub const RESTART: &str = "/usr/sbin/opendot-ota-restart";
@@ -33,6 +36,13 @@ impl Disk for UbiStore {
         } else {
             self.authorize_trial(device, running, order, approvals)
         }
+    }
+
+    fn loaders<'a>(
+        &'a mut self,
+        running: &'a RunningSystem,
+    ) -> io::Result<Option<impl Flash + 'a>> {
+        Ok(uboot::supported()?.then(|| Loaders::new(self, running)))
     }
 }
 
@@ -59,6 +69,13 @@ impl World for Device {
 
     fn now(&mut self) -> Instant {
         Instant::now()
+    }
+
+    fn uptime(&mut self) -> Duration {
+        std::fs::read_to_string("/proc/uptime")
+            .ok()
+            .and_then(|text| parse_uptime(&text))
+            .unwrap_or(Duration::MAX)
     }
 
     fn restart(&mut self, argument: &'static str) -> io::Result<()> {

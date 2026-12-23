@@ -23,6 +23,7 @@ use otactl::enrol;
 use otactl::files;
 use otactl::first_record;
 use otactl::journal::Journal;
+use otactl::loader::Bundles;
 use otactl::real;
 use otactl::registry::Registry;
 use otactl::service::{Service, Settings};
@@ -164,13 +165,19 @@ fn serve(state: &Path, socket: &Path, options: &[String]) -> Result<(), Box<dyn 
     let real = if registry.has_ssh() {
         let state = state.canonicalize()?;
         let approver = real::approver(&state)?;
-        Some((approver, real::open(&state, &registry)?))
+        let loaders = Bundles::load(&state, &approver)?;
+        for skipped in loaders.skipped() {
+            eprintln!("opendot-ota-controller: {skipped}");
+        }
+        Some((approver, real::open(&state, &registry)?, loaders))
     } else {
         None
     };
     let mut service = Service::open(state, registry, key, settings)?;
-    if let Some((approver, pairs)) = real {
-        service = service.with_devices(&approver, pairs)?;
+    if let Some((approver, pairs, loaders)) = real {
+        service = service
+            .with_devices(&approver, pairs)?
+            .with_loaders(loaders);
     }
     if let Some((remote, key, sequence)) = ssh {
         service = service.with_lab_install_ssh(remote, key, sequence)?;

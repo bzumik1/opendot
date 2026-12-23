@@ -73,7 +73,7 @@ pub(crate) struct Statement {
     pub running: RunningSystem,
 }
 
-pub(crate) fn fresh_nonce() -> Result<Nonce, ConfirmError> {
+pub fn fresh_nonce() -> Result<Nonce, ConfirmError> {
     let mut nonce = [0; 32];
     getrandom::fill(&mut nonce).map_err(|_| ConfirmError::NoRandomness)?;
     Ok(nonce)
