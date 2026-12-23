@@ -498,6 +498,12 @@ class Downloads(Case):
             "sha256sum tool.tar.gz >sums\nsh -c 'cat sums'",
             "kind=sha256sum\nsha256sum tool.tar.gz",
             f'curl -fsSL {URL} | sha256sum | tee sums; echo "sum = ok"',
+            '[ "$CI" = true ] && sha256sum tool.tar.gz',
+            'if test "$V" = 1; then sha256sum tool.tar.gz; fi',
+            'sha256sum tool.tar.gz | grep -Eo "^[0-9a-f]+$" >tool.sum',
+            'sha256sum tool.tar.gz >tool.sum; grep -q "$CI" settings',
+            'sum=$(sha256sum tool.tar.gz | cut -d" " -f1)\n[ "$CI" = true ] && echo "$sum"',
+            f'test "$MODE" = fast && curl -fsSL {URL} | sha256sum',
         ):
             self.assertEqual(self.script(f"curl -fsSLo tool.tar.gz {URL}\n{check_line}\n")[:1], [("download-unverified", "tools/fetch.sh", URL)], check_line)
 
@@ -510,6 +516,10 @@ class Downloads(Case):
             f'if [[ $(sha256sum tool.tar.gz) != "{SUM}  tool.tar.gz" ]]; then exit 1; fi',
             f'sum=$(sha256sum tool.tar.gz | cut -d" " -f1)\nif ! test "$sum" == "{SUM}"; then exit 1; fi',
             f'sum=$(sha256sum tool.tar.gz | cut -d" " -f1)\necho "$sum" | grep -q {SUM}',
+            f'[ "$CI" = true ] && sha256sum tool.tar.gz | grep -q {SUM}',
+            'sum=$(sha256sum tool.tar.gz | cut -d" " -f1)\n[ -n "$CI" ] && [ "${sum}" != "$expected" ] && exit 1',
+            'grep -q "$(sha256sum tool.tar.gz | cut -d" " -f1)" sums',
+            f'test "$MODE" = fast && curl -fsSL {URL} | sha256sum | grep -q "$expected"',
         ):
             self.assertEqual(self.script(f"curl -fsSLo tool.tar.gz {URL}\n{check_line}\n"), [], check_line)
 
@@ -606,6 +616,12 @@ class Clones(Case):
         self.assertEqual(self.script(f"git clone {remote} a\ncd a\ncd\ngit checkout {COMMIT}\n"), [first])
         self.assertEqual(self.script(f"git clone {remote} a\n(cd b && git checkout {COMMIT})\n"), [first])
         self.assertEqual(self.script(f'git clone {remote} a\ncd a\necho "head = $(git rev-parse HEAD)"\n'), [first])
+        self.assertEqual(self.script(f'git clone {remote} a\n[ "$CI" = true ] && git -C a rev-parse HEAD\n'), [first])
+        self.assertEqual(self.script(f'git clone {remote} a\ncd a\nif [ "$V" = 1 ]; then git rev-parse HEAD; fi\n'), [first])
+        self.assertEqual(self.script(f'git clone {remote} a\ngit -C a log -1 && [ "$(git -C b rev-parse HEAD)" = "$PIN" ]\n'), [first])
+        self.assertEqual(self.script(f"git clone {remote} a\ngit -C a status && git -C b checkout {COMMIT}\n"), [first])
+        self.assertEqual(self.script(f'git clone {remote} a\ngit -C b log -1 && [ "$(git -C a rev-parse HEAD)" = "$PIN" ]\n'), [])
+        self.assertEqual(self.script(f"git clone {remote} a\ngit -C b status && git -C a checkout {COMMIT}\n"), [])
         self.assertEqual(self.script(f"git clone {remote} a\ncd a\nmake\ngit checkout {COMMIT} && cd ..\n"), [])
         self.assertEqual(self.script(f"git clone {remote} a\npushd a\ngit checkout {COMMIT}\npopd\n"), [])
         self.assertEqual(self.script(f'git clone {remote} a\n[ "$(git --git-dir=a/.git rev-parse HEAD)" = "{COMMIT}" ]\n'), [])

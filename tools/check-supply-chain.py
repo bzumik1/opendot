@@ -49,11 +49,12 @@ LOCKED = re.compile(r"(?:^|\s)--(?:locked|frozen|offline)(?:\s|$)")
 PIPED = re.compile(r"\s*\|\s*(?:sudo\s+)?(?:sh|bash|dash|zsh|ash|python3?|perl|ruby|node)\b")
 HASH = re.compile(r"\bsha(?:256|512)sum\b|\bshasum\s+-a\s*(?:256|512)\b|\bopenssl\s+(?:dgst\s+-sha256|sha256)\b")
 CHECK_FLAG = re.compile(r"\b(?:sha(?:256|512)sum|shasum)\b[^|;&]*?\s(?:-c|--check|--status)(?=[\s\"')]|$)")
-TEST = re.compile(r"(?:^|[\s;&|(!])(?:\[\[?\s[^\]]*?|test\s[^;]*?)\s(?:=|==|!=)\s")
-MATCH = re.compile(r"(?:^|[\s;&|(])grep\s[^|;&]*(?:\$|\b[0-9a-fA-F]{40,}\b)")
-DIFFER = re.compile(r"(?:^|[\s;&|(])(?:cmp|diff)\s")
+TEST = re.compile(r"(?:^|(?<=[\s;&|(!]))(?:\[\[?\s[^\]]*\]|test\s(?:(?!&&|\|\||;).)*)")
+OPERATOR = re.compile(r"\s(?:=|==|!=)\s")
+COMPARER = re.compile(r"(?:^|(?<=[\s;&|(]))(?:grep\s[^|;&]*(?:\$[{(\w]|\b[0-9a-fA-F]{40,}\b)[^|;&]*|(?:cmp|diff)\s[^|;&]*)")
 PRINTED = re.compile(r"(?:^|(?<=[\s;&|(]))(?:echo|printf)\s[^|;&]*")
-PINNED_CHECKOUT = re.compile(r"\bcheckout\b.*\b[0-9a-f]{40}\b")
+PINNED_CHECKOUT = re.compile(r"\bcheckout\b[^;&|]*?\b[0-9a-f]{40}\b")
+GIT = re.compile(r"(?:^|(?<=[\s;&|(`]))git\s")
 REVISION = re.compile(r"\brev-parse\b")
 MOVE = re.compile(r"(?:^|[\s;&|(])(cd|pushd|popd)(?:[ \t]+([^\s;&|()]+))?")
 INSIDE = re.compile(r"(?:\s-C\s+|--git-dir[=\s]+|--work-tree[=\s]+)([^\s;&|()]+)")
@@ -628,17 +629,21 @@ def later(lines, index, offset):
     return [lines[index][1][offset:]] + [body for _, body in lines[index + 1 :]]
 
 
-def compares(body):
-    rest = PRINTED.sub(" ", body)
-    return bool(CHECK_FLAG.search(body) or TEST.search(rest) or MATCH.search(rest) or DIFFER.search(rest))
+def tied(body, spots):
+    rest = PRINTED.sub(lambda match: " " * len(match.group()), body)
+    spans = [match.span() for match in TEST.finditer(rest) if OPERATOR.search(match.group())]
+    for match in COMPARER.finditer(rest):
+        head = re.split(r";|&&|\|\|", body[: match.start()])[-1]
+        spans.append((match.start() - (len(head) if head.rstrip().endswith("|") else 0), match.end()))
+    return any(start <= spot < end for spot in spots for start, end in spans)
 
 
-def commit_check(body):
-    pinned = PINNED_CHECKOUT.search(body)
-    if pinned:
-        return pinned.start()
-    revision = REVISION.search(body)
-    return revision.start() if revision and compares(body) else None
+def hash_checked(body, start=0):
+    return bool(CHECK_FLAG.search(body, start) or tied(body, [match.start() for match in HASH.finditer(body, start)]))
+
+
+def commit_checks(body):
+    return [match.start() for match in PINNED_CHECKOUT.finditer(body)] + [match.start() for match in REVISION.finditer(body) if tied(body, [match.start()])]
 
 
 def download_target(tool, found, command):
@@ -669,16 +674,19 @@ def download_target(tool, found, command):
 
 def download_checked(texts, target, whole):
     if target is None:
-        return bool(HASH.search(texts[0]) and compares(whole))
+        return hash_checked(whole, len(whole) - len(texts[0]))
     wanted = names(target)
     for position, body in enumerate(texts):
         if not HASH.search(body) or not mentions(body, wanted):
             continue
-        if compares(body):
+        if hash_checked(body):
             return True
         capture = CAPTURE.match(body)
-        if capture and any(compares(other) and mentions(other, {"$" + capture.group(1)}) for other in texts[position + 1 :]):
-            return True
+        used = re.compile(r"\$\{?" + capture.group(1) + r"\b") if capture else None
+        for other in texts[position + 1 :] if capture else []:
+            spots = [match.start() for match in used.finditer(other)]
+            if spots and (CHECK_FLAG.search(other) or tied(other, spots)):
+                return True
     return False
 
 
@@ -695,18 +703,15 @@ def clone_checked(texts, target):
         return False
     wanted, entered = names(target), False
     for body in texts:
-        position = commit_check(body)
-        moves = [(move.start(), move.group(1) != "popd" and mentions(move.group(2) or "", wanted)) for move in MOVE.finditer(body)]
-        for start, inside in moves:
-            if position is None or start < position:
-                entered = inside
-        if position is not None:
-            named = [mentions(word, wanted) for word in INSIDE.findall(body)]
+        events = [(move.start(), move) for move in MOVE.finditer(body)] + [(spot, None) for spot in commit_checks(body)]
+        for spot, move in sorted(events, key=lambda event: event[0]):
+            if move:
+                entered = move.group(1) != "popd" and mentions(move.group(2) or "", wanted)
+                continue
+            begin = max([match.start() for match in GIT.finditer(body, 0, spot)], default=0)
+            named = [mentions(word, wanted) for word in INSIDE.findall(body[begin:spot])]
             if any(named) or (not named and entered):
                 return True
-        for start, inside in moves:
-            if position is not None and start > position:
-                entered = inside
     return False
 
 
