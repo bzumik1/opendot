@@ -60,6 +60,7 @@ jobs:
           sh tools/test-agent-service.sh
           sh tools/test-agent-init.sh
           sh tools/test-ota-init.sh
+          sh tools/test-ota-cut-signal.sh
           sh tools/test-ota-keys.sh
           sh tools/test-check-image-ota.sh
           sh tools/test-check-slot-writer.sh

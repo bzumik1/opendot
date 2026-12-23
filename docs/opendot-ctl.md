@@ -160,7 +160,7 @@ With `--json` standard output holds exactly one object, also when the command fa
 
 - `tools/opendot-ctl/src/package.rs` follows the package format of [tools/make-ota-package.sh](../tools/make-ota-package.sh).
 - `tools/opendot-ctl/src/recovery.rs` follows section 3.6 of the [plan](non-usb-update-plan.md), and the speaker test in the guide follows the [first speaker test](speaker-first-test.md). No test compares them.
-- The session leaves the power cut in step 16 out until somebody defines a safe signal for it. The block writer keeps `upd_marker` at 0, so the old signal does not exist any more.
+- The power cut in step 16 takes its signal from `tools/ota-cut-signal.sh`, which reads the record in `cache`. The block writer keeps `upd_marker` at 0, so the old signal does not exist any more.
 - The sentence "There is no supported installation yet" stays until [release readiness](release-readiness.md) says otherwise.
 
 ## Decisions made here

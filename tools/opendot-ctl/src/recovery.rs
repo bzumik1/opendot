@@ -211,7 +211,7 @@ pub const SECTIONS: [Section; 6] = [
             ),
             gate(
                 "16",
-                "Cut Wi-Fi during a transfer. In another run cut the power while the installer writes system_ of the inactive slot. The installer of this repository writes single blocks, so leave the power cut out: upd_marker stays 0 and no safe signal is defined yet. Only an older volume-update installer shows a safe moment, while upd_marker of this volume is 1. After each cut the active slot must start and a new attempt must work.",
+                "Cut Wi-Fi during a transfer. In another run cut the power while the installer writes the inactive slot. Start tools/ota-cut-signal.sh over SSH before the update and cut only when it says CUT NOW. Do not go by upd_marker: it stays 0. After each cut the active slot must start and a new attempt must work.",
                 "the active slot does not start",
             ),
             step(
@@ -455,7 +455,7 @@ mod tests {
     fn every_step_before_the_boot_loader_can_stop_the_session() {
         let session = section("session");
         assert!(session.steps[..10].iter().all(|s| s.stop.is_some()));
-        assert!(session.steps[15].text.contains("leave the power cut out"));
+        assert!(session.steps[15].text.contains("only when it says CUT NOW"));
     }
 
     #[test]
