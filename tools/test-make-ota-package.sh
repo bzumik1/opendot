@@ -12,6 +12,7 @@ cache=$(realpath "$2")
 made=$(realpath "$3")
 image=$(sed -n 's/^FIT_IMAGE=//p' "$repo/tools/handover-tools.sh")
 name=opendot-ota-test
+phrase="open sesame 7"
 fit=cannoli-612.itb
 system="system-cannoli-base"
 commit_a=1111111111111111111111111111111111111111
@@ -45,8 +46,8 @@ here --mount "type=bind,src=$keys,dst=/keys" --mount "type=bind,src=$repo/tools,
 mkdir "$keys/locked"
 cp "$keys/own/$name.crt" "$keys/locked/"
 here --mount "type=bind,src=$keys,dst=/keys" --entrypoint openssl "$image" \
-	pkey -in "/keys/own/$name.key" -aes256 -passout pass:test -out "/keys/locked/$name.key"
-echo test >"$keys/pass"
+	pkey -in "/keys/own/$name.key" -aes256 -passout "pass:$phrase" -out "/keys/locked/$name.key"
+echo "$phrase" >"$keys/pass"
 mkdir "$keys/gitkeys"
 cp "$keys/own/$name.key" "$keys/own/$name.crt" "$keys/gitkeys/"
 git init -q "$keys/gitkeys"
@@ -74,6 +75,12 @@ make() {
 	out=$1
 	shift
 	"$repo/tools/make-ota-package.sh" "$repo" "$uboot" "$cache" "$keydir" "$name" "$out" "$@" >"$work/log" 2>&1
+}
+
+without_terminal() {
+	out=$1
+	shift
+	setsid -w "$repo/tools/make-ota-package.sh" "$repo" "$uboot" "$cache" "$keydir" "$name" "$out" "$@" >"$work/log" 2>&1
 }
 
 approve() {
@@ -176,7 +183,7 @@ refused make "a bad version name" "bad version name" "$work/out/r/y" "../x=$work
 refused make "a version without a directory" "is not VERSION=DIR" "$work/out/r/y" "$work/build0"
 ln -s "$work/build0" "$work/linked"
 refused make "a build directory that is a link" "is not a directory" "$work/out/r/y" "1.0=$work/linked"
-keydir=$keys/locked refused make "an encrypted key without PASS_FILE" "the key is encrypted and PASS_FILE is not set" "$work/out/r/y" "1.0=$work/build0"
+keydir=$keys/locked refused without_terminal "an encrypted key without PASS_FILE and without a terminal" "the key is encrypted and PASS_FILE is not set" "$work/out/r/y" "1.0=$work/build0"
 chmod 644 "$keys/own/$name.key"
 refused make "a key that others can read" "the key is open to others" "$work/out/r/y" "1.0=$work/build0"
 chmod 400 "$keys/own/$name.key"
@@ -203,8 +210,49 @@ refused make "a file that differs from SHA256SUMS" "FAILED|did NOT match|nothing
 keydir=$keys/locked PASS_FILE=$keys/pass must make "$work/p4" "1.0=$work/build0"
 OPENDOT_BUILD_COMMITS=$commit_a must approve "$work/p4" 1 "$work/out/a4"
 echo "ok: an encrypted key signs with PASS_FILE"
+typed() {
+	python3 -I - "$1" "$2" "$log" "$repo/tools/make-ota-package.sh" "$repo" "$uboot" "$cache" "$keys/locked" "$name" "$3" "1.0=$work/build0" <<'TYPED'
+import os
+import pty
+import sys
+
+phrase, want, log = sys.argv[1:4]
+os.environ.pop("PASS_FILE", None)
+child, terminal = pty.fork()
+if child == 0:
+    os.execv(sys.argv[4], sys.argv[4:])
+seen = b""
+sent = False
+while True:
+    try:
+        part = os.read(terminal, 4096)
+    except OSError:
+        break
+    if not part:
+        break
+    seen += part
+    if not sent and b"passphrase of " in seen:
+        os.write(terminal, phrase.encode() + b"\n")
+        sent = True
+code = os.waitstatus_to_exitcode(os.waitpid(child, 0)[1])
+with open(log, "wb") as out:
+    out.write(seen)
+if not sent or (code == 0) != (want == "0") or (phrase and phrase.encode() in seen):
+    sys.exit(f"FAIL: a typed passphrase: exit {code}, asked {sent}")
+TYPED
+}
+log=$work/typed
+typed "$phrase" 0 "$work/p5" || { cat "$log" >&2; exit 1; }
+cmp "$work/p4/1.0/$fit" "$work/p5/1.0/$fit"
+echo "ok: an encrypted key signs with a typed passphrase"
+typed wrong-phrase 1 "$work/out/r/y" || { cat "$log" >&2; exit 1; }
+grep -q "could not be decrypted" "$log"
+typed "" 1 "$work/out/r/y" || { cat "$log" >&2; exit 1; }
+grep -q "no passphrase was typed" "$log"
+[ -z "$(ls -A "$work/out/r")" ]
+echo "ok: a wrong or empty typed passphrase makes nothing"
 if grep -rq 'PRIVATE KEY' "$work/p1" "$work/p2" "$work/p4" "$work/log"; then
 	echo "FAIL: a private key was written out" >&2
 	exit 1
 fi
-echo "PASS: 3 packages made and approved, $count refusals"
+echo "PASS: 4 packages made and approved, $count refusals"

@@ -5,7 +5,7 @@ if [ $# -lt 7 ] || [ ! -d "$2" ] || [ ! -d "$3/linux/packaging" ]; then
 	echo "usage: $0 HANDOVER_REPO UBOOT_TOOLS_DIR FIT_INPUT_CACHE KEY_DIR KEY_NAME NEW_PACKAGE_DIR VERSION=DIR [VERSION=DIR...]" >&2
 	echo "DIR is a build directory of tools/build-image.sh (out/build/images) or a signed version directory of an earlier package." >&2
 	echo "A build directory without ORIGIN needs OPENDOT_BUILD_COMMIT, the 40 hex digits of the commit it was built from." >&2
-	echo "PASS_FILE names the passphrase file of an encrypted key. SOURCE_DATE_EPOCH overrides the FIT timestamp." >&2
+	echo "PASS_FILE names the passphrase file of an encrypted key; without it the terminal is asked. SOURCE_DATE_EPOCH overrides the FIT timestamp." >&2
 	exit 2
 fi
 repo=$(dirname "$(dirname "$(realpath "$0")")")
@@ -49,13 +49,16 @@ case $(stat -c %a "$keydir/$name.key") in
 *) fail "the key is open to others, its mode must be 400 or 600" ;;
 esac
 pass=
+ask=no
 if [ -n "${PASS_FILE:-}" ]; then
 	[ -f "$PASS_FILE" ] && [ ! -L "$PASS_FILE" ] || fail "PASS_FILE is not a file"
 	pass=$(realpath "$PASS_FILE")
 	plain "$pass"
 	in_git "$pass" && fail "PASS_FILE is in a git work tree"
 elif grep -q 'ENCRYPTED' "$keydir/$name.key"; then
-	fail "the key is encrypted and PASS_FILE is not set; there is no terminal to ask for the passphrase"
+	(: </dev/tty) 2>/dev/null ||
+		fail "the key is encrypted and PASS_FILE is not set; there is no terminal to ask for the passphrase"
+	ask=yes
 fi
 case ${SOURCE_DATE_EPOCH-0} in
 '' | *[!0-9]*) fail "SOURCE_DATE_EPOCH is not a whole number" ;;
@@ -76,7 +79,9 @@ plain "$cache"
 
 work=
 stage=
+terminal=
 cleanup() {
+	[ -z "$terminal" ] || stty "$terminal" </dev/tty
 	[ -z "$work" ] || rm -rf "$work"
 	[ -z "$stage" ] || rm -rf "$stage"
 }
@@ -152,15 +157,8 @@ set -- "$@" --mount "type=bind,src=$keydir/$name.key,dst=/keydir/$name.key,reado
 	--mount "type=bind,src=$keydir/$name.crt,dst=/keydir/$name.crt,readonly"
 [ -z "$pass" ] || set -- "$@" --mount "type=bind,src=$pass,dst=/passphrase,readonly" --env PASS_FILE=/passphrase
 
-docker run --rm -i --init --pull=never --network none --read-only \
-	--cap-drop ALL --security-opt no-new-privileges --ulimit core=1 \
-	--tmpfs /private:rw,exec,nosuid,nodev,mode=0700,size=256m \
-	--mount "type=bind,src=$work,dst=/handover,readonly" \
-	--mount "type=bind,src=$cache/linux/packaging,dst=/packaging,readonly" \
-	--mount "type=bind,src=$stage,dst=/out" \
-	"$@" \
-	--env "NAME=$name" --env PYTHONDONTWRITEBYTECODE=1 --env HOME=/private --env TMPDIR=/private/tmp \
-	--entrypoint nice "$FIT_IMAGE" -n 19 taskset -c "$cpu" sh -eu >"$work/report" <<'MAKE' || fail "nothing was made"
+cat >"$work/make" <<'MAKE'
+IFS= read -r secret || secret=
 umask 077
 PATH=/handover/uboot:$PATH
 image=cannoli-612-Image
@@ -196,8 +194,13 @@ while read -r version kind epoch; do
 		cp "$in/$file" "/out/$version/"
 	done
 	cp "/handover/origin/$version" "/out/$version/ORIGIN"
-	/handover/tools/sign-fit.sh --profile cannoli-612 --image "$in/$image" --dtb "$in/$dtb" --system "$in/$system" \
-		/handover/uboot /keydir "$NAME" /private/unsigned.itb "/out/$version/cannoli-612.itb" </dev/null >&2
+	set -- /handover/tools/sign-fit.sh --profile cannoli-612 --image "$in/$image" --dtb "$in/$dtb" --system "$in/$system" \
+		/handover/uboot /keydir "$NAME" /private/unsigned.itb "/out/$version/cannoli-612.itb"
+	if [ -n "$secret" ]; then
+		printf '%s\n' "$secret" | PASS_FILE=/dev/stdin "$@" >&2
+	else
+		"$@" </dev/null >&2
+	fi
 	rm /private/unsigned.itb
 done </handover/plan
 (cd /out && find . -type f ! -name SHA256SUMS | LC_ALL=C sort | xargs sha256sum >/private/sums && cp /private/sums SHA256SUMS)
@@ -206,6 +209,29 @@ if grep -rlE 'PRIVATE KEY' /out; then
 	exit 1
 fi
 MAKE
+
+unset secret
+secret=
+if [ "$ask" = yes ]; then
+	terminal=$(stty -g </dev/tty)
+	stty -echo </dev/tty
+	printf 'passphrase of %s.key: ' "$name" >/dev/tty
+	IFS= read -r secret </dev/tty || secret=
+	stty "$terminal" </dev/tty
+	terminal=
+	echo >/dev/tty
+	[ -n "$secret" ] || fail "no passphrase was typed"
+fi
+
+printf '%s\n' "$secret" | docker run --rm -i --init --pull=never --network none --read-only \
+	--cap-drop ALL --security-opt no-new-privileges --ulimit core=1 \
+	--tmpfs /private:rw,exec,nosuid,nodev,mode=0700,size=256m \
+	--mount "type=bind,src=$work,dst=/handover,readonly" \
+	--mount "type=bind,src=$cache/linux/packaging,dst=/packaging,readonly" \
+	--mount "type=bind,src=$stage,dst=/out" \
+	"$@" \
+	--env "NAME=$name" --env PYTHONDONTWRITEBYTECODE=1 --env HOME=/private --env TMPDIR=/private/tmp \
+	--entrypoint nice "$FIT_IMAGE" -n 19 taskset -c "$cpu" sh -eu /handover/make >"$work/report" || fail "nothing was made"
 
 chmod -R u+rwX,go+rX "$stage"
 sync "$stage"/* "$stage"
