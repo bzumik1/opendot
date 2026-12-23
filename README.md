@@ -86,7 +86,7 @@ tools/build-image.sh
 
 The result is in `out/build/images/`. What the files are is in [the Buildroot guide](docs/buildroot.md). Building an image is safe; there is no supported way to put it on an Echo.
 
-`bootctl-ubi`, `security-fuzz`, `tools/micprobe`, `tools/acoustic-emi-diag` and `tools/player-loop` are separate crates outside the workspace. Run Cargo in their directories.
+`bootctl-ubi`, `security-fuzz`, `tools/micprobe`, `tools/acoustic-emi-diag`, `tools/opendot-ctl` and `tools/player-loop` are separate crates outside the workspace. Run Cargo in their directories.
 
 ### Optional features
 
@@ -109,6 +109,16 @@ The default agent has no voice, sound or lights. Cargo features and build option
 | `OPENDOT_IMPROV=1` | Wi-Fi setup over Bluetooth | [Improv](docs/improv-ble.md) |
 
 The `OPENDOT_…` options are variables for `tools/build-image.sh`; all of them are off by default. [Buildroot](docs/buildroot.md) says which ones exclude each other.
+
+## Guides
+
+- [Getting started](docs/getting-started.md): what you need, the USB session, Wi-Fi, Home Assistant and the way back
+- [Troubleshooting](docs/troubleshooting.md): from the symptom to the fix
+- [Architecture](docs/architecture.md): boot, updates, sound and Home Assistant in diagrams
+- [Hardware variants](docs/hardware-variants.md): which chips exist and what is tested
+- [opendot-ctl](docs/opendot-ctl.md): the helper for your computer
+
+These guides are a preview. There is no supported installation yet.
 
 ## Repository
 

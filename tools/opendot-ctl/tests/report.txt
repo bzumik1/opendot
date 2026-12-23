@@ -1,0 +1,27 @@
+
+opendot-report 1
+kernel 6.12.120
+board amazon,cannoli mediatek,mt8519 
+boot.slot 6100
+boot.boot-reason 6e6f726d616c00
+boot.trial 00000000
+boot.fail-count 00000000
+boot.record-seq 00000007
+boot.uboot 323032362e303700
+boot.el 00000002
+boot.fit-sha256 1111111111111111111111111111111111111111111111111111111111111111
+system.slot a
+system.slot-policy uboot
+system.bytes 40960000
+system.sha256 2222222222222222222222222222222222222222222222222222222222222222
+guard cache boot_b system_b 
+i2c lp5036 max98396 tlv320adc5140 tsl2540 
+wifi up 
+key present
+reachable yes
+service encrypted
+agent {"version":"0.1.0","os":"Linux","arch":"aarch64","uptime_s":93784,"mem_total_kib":1000000,"mem_available_kib":800000}
+inventory {"ring":{"chip":"lp5036","physical_order":null,"synchronous_writes":true,"modules":[{"name":"lp5036:ledmod_0","multi_index":["green","red","blue"],"brightness":0,"multi_intensity":[0,0,0]}]},"light":{"device":"tsl2540","visible_raw":120,"infrared_raw":14,"calibscale":1,"integration_us":100000,"at_register_limit":false,"lux":null},"cpu":{"device":"thermal_zone0","millidegrees":41200,"six_readings":true},"input":{"event":"event0","dev":"13:64","name":"gpio-keys","phys":"gpio-keys/input0"}}
+log.microphone closed after the mute state became unknown
+log.ring off, unverified LED current limit
+end opendot-report

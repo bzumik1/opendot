@@ -284,10 +284,30 @@ jobs:
           python -I tools/ha-maintenance-time-check.py "$time_test"
       - name: Network changes in a private network namespace
         run: sudo unshare --net python3 -I tools/sim-network-change.py target/debug/opendot-agent
+  onboarding:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Select Rust
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal --component clippy,rustfmt
+          rustup default 1.100.0
+      - name: Check the host program
+        working-directory: tools/opendot-ctl
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+      - name: Check the guides and their commands
+        run: tools/test-onboarding-docs.sh
+
   result:
     name: CI result
     if: always()
-    needs: [check, uboot-update, bench-tools, wifi-recover, rootfs-binding, check-chosen, watchdog-handover, linux, home-assistant-api]
+    needs: [check, uboot-update, bench-tools, wifi-recover, rootfs-binding, check-chosen, watchdog-handover, linux, home-assistant-api, onboarding]
     runs-on: ubuntu-26.04
     timeout-minutes: 5
     permissions: {}

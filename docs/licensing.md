@@ -102,6 +102,7 @@ Lab binaries that never leave the machine are not distributed, so they are not a
 | `tools/accel` | `MIT OR Apache-2.0` | no | no |
 | `tools/room-temp` | `MIT OR Apache-2.0` | no | no |
 | `tools/acoustic-emi-diag` | `MIT OR Apache-2.0` | no | no |
+| `tools/opendot-ctl` | `MIT OR Apache-2.0` | no | no |
 | `tools/player-loop` | `MIT OR Apache-2.0` | no | no |
 | `datastore` | `MIT OR Apache-2.0` | no | no |
 | `tools/wake-word-train/harness` | `MIT OR Apache-2.0` | no | the wake word |
