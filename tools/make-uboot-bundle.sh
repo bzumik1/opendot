@@ -24,7 +24,9 @@ openssl=${OPENSSL:-openssl}
 for file in "$tool" "$fit" "$list" "$approver"; do
 	[ -f "$file" ] || fail "no such file: $file"
 done
-[ ! -e "$out" ] && [ ! -L "$out" ] || fail "$out exists"
+if [ -e "$out" ] || [ -L "$out" ]; then
+	fail "$out exists"
+fi
 case $(stat -c %a "$approver") in
 400 | 600) ;;
 *) fail "the approver's key is open to others, its mode must be 400 or 600" ;;
