@@ -346,6 +346,7 @@ if [ "$OTA" = 1 ]; then
 			exit 1
 		fi
 	done
+	sh "$OPENDOT/tools/check-slot-writer.sh" "$OTA_BUILD/$RUST_TARGET/release/opendot-ubi-install"
 	install -T -m 0644 "$OTA_TXT" "$NOTICES/ota-crates.txt"
 	for f in $OTA_BINS; do
 		install -D -T -m 0755 "$OTA_BUILD/$RUST_TARGET/release/$(basename "$f")" "$TARGET/$f"

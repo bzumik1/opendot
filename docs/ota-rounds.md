@@ -67,7 +67,7 @@ The separate `install` group exercises `UbiStore::install` on synthetic NAND. Th
 
 The input contains the system followed by the FIT, each at its signed length. The writer clears the old FIT first. It checks the digest before submitting each final chunk to UBI and requires EOF before finishing the FIT. It rechecks the records and approval bytes during the transfer and verifies both volumes by reading them back before marking the slot bootable. The signed list supplies the FIT-to-system binding. The writer does not parse the FIT or start a trial.
 
-After an interrupted volume update, a fresh request must use the current record sequence. Only an inactive slot already marked unbootable in both records can accept an outstanding UBI update marker. A retry rewrites the pair from the beginning. An inconsistent record pair requires separate recovery.
+This section describes the receiver built with `volume-update-writer`, which is how `lab/build-pair-guest.sh` builds it; the default writer sets no update marker and refuses a volume that has one ([slot writes without volume-table writes](ota-ebch-hardening.md)). After an interrupted volume update, a fresh request must use the current record sequence. Only an inactive slot already marked unbootable in both records can accept an outstanding UBI update marker. A retry rewrites the pair from the beginning. An inconsistent record pair requires separate recovery.
 
 ### Controller stream and lost replies
 

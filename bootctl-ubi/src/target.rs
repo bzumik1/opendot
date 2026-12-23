@@ -69,17 +69,18 @@ impl SlotVolume {
         (if self.system { 9 } else { 7 }) + u32::from(self.slot.index())
     }
 
+    pub fn lebs(self) -> usize {
+        if self.system { 508 } else { 53 }
+    }
+
     fn check_attributes(self, class: &Path) -> Result<(), UbiError> {
         self.attributes_for_update(class, false)
     }
 
     fn attributes_for_update(self, class: &Path, retry: bool) -> Result<(), UbiError> {
         let volume = class.join(format!("ubi0_{}", self.id()));
-        let (prefix, lebs) = if self.system {
-            ("system", 508)
-        } else {
-            ("boot", 53)
-        };
+        let prefix = if self.system { "system" } else { "boot" };
+        let lebs = self.lebs();
         expect(&volume, "name", &format!("{prefix}_{}", self.slot))?;
         expect(&volume, "type", "dynamic")?;
         expect(&volume, "reserved_ebs", &lebs.to_string())?;

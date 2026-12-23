@@ -10,6 +10,15 @@ case $(realpath -m "$work") in
 	;;
 esac
 source_root=${LAB_DROPBEAR_ROOT:?set LAB_DROPBEAR_ROOT}
+writer=${LAB_WRITER:-leb-change}
+case $writer in
+leb-change) more= ;;
+volume-update) more=,volume-update-writer ;;
+*)
+	echo "the slot writer is leb-change or volume-update" >&2
+	exit 2
+	;;
+esac
 board=$repo/bootloader/u-boot/src/board/opendot/cannoli
 stage1=$repo/buildroot/board/cannoli/stage1
 root=$work/root
@@ -35,13 +44,20 @@ build() {
 		--target aarch64-unknown-linux-musl "$@"
 }
 out=$bins/aarch64-unknown-linux-musl/debug
-build --features lab-install --bin opendot-ubi-install
+build --features "lab-install$more" --bin opendot-ubi-install
 aarch64-linux-gnu-strip -o "$root/lab/lab-install" "$out/opendot-ubi-install"
 out=$bins/aarch64-unknown-linux-musl/release
-build --release --features cannoli-install --bin opendot-ubi-install --bin opendot-ota-control --bin opendot-ota-restart
+build --release --features "cannoli-install$more" --bin opendot-ubi-install --bin opendot-ota-control --bin opendot-ota-restart
 aarch64-linux-gnu-strip -o "$root/usr/bin/opendot-ubi-install" "$out/opendot-ubi-install"
 aarch64-linux-gnu-strip -o "$root/usr/bin/opendot-ota-control" "$out/opendot-ota-control"
 aarch64-linux-gnu-strip -o "$root/usr/sbin/opendot-ota-restart" "$out/opendot-ota-restart"
+for program in "$root/lab/lab-install" "$root/usr/bin/opendot-ubi-install"; do
+	built=$(qemu-aarch64 "$program" --writer)
+	[ "$built" = "$writer" ] || {
+		echo "$program writes slots with $built, not $writer" >&2
+		exit 1
+	}
+done
 
 aarch64-linux-gnu-gcc -static -std=c11 -O2 -Wall -Wextra -Werror -I "$board" \
 	"$repo/bootctl/tests/oracle/driver.c" "$board/opendot_ab.c" -o "$root/oracle"

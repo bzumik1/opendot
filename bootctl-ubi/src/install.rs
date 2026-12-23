@@ -1,5 +1,7 @@
 #[cfg(feature = "install")]
 mod input;
+#[cfg(not(feature = "volume-update-writer"))]
+mod leb;
 #[cfg(feature = "install")]
 pub use input::install_stdin;
 
@@ -7,17 +9,26 @@ use std::io::{self, Read, Write};
 
 pub use bootctl::install::Install;
 use bootctl::{ImageEvidence, Record, RunningSystem, Snapshot, TxnError, txn};
+#[cfg(feature = "volume-update-writer")]
 use sha2::{Digest, Sha256};
 
 use crate::maintenance::Approvals;
+#[cfg(feature = "volume-update-writer")]
+use crate::sys;
 use crate::target::SlotVolume;
 use crate::verify::invalid;
-use crate::{UbiStore, current_target, require_platform, sys};
+use crate::{UbiStore, current_target, require_platform};
 
 fn refused(error: TxnError) -> io::Error {
     io::Error::other(format!("install refused: {error:?}"))
 }
 
+#[cfg(feature = "volume-update-writer")]
+pub const SLOT_WRITER: &str = "volume-update";
+#[cfg(not(feature = "volume-update-writer"))]
+pub const SLOT_WRITER: &str = "leb-change";
+
+#[cfg(feature = "volume-update-writer")]
 fn transfer(
     source: &mut impl Read,
     mut output: impl Write,
@@ -125,7 +136,7 @@ impl UbiStore {
         let measured_active = held.verify(active)?;
         let fit = SlotVolume::boot(slot, self.target.major);
         let system = SlotVolume::system(slot, self.target.major);
-        let retry = !record.is_bootable(slot);
+        let retry = cfg!(feature = "volume-update-writer") && !record.is_bootable(slot);
         let fit_file = fit.open_for_update(retry)?;
         let system_file = system.open_for_update(retry)?;
         let stable = |store: &Self| {
@@ -161,35 +172,80 @@ impl UbiStore {
             lease.recheck(store, boot).map_err(refused)?;
             Ok(())
         };
-        check(self)?;
-        sys::start_volume_update(&fit_file, 0)?;
-        fit_file.sync_all()?;
-        fit.check()?;
-
         let build = package.identity;
         check(self)?;
-        sys::start_volume_update(&system_file, build.system.bytes)?;
-        transfer(
-            &mut input,
-            &system_file,
-            build.system.bytes,
-            &build.system.sha256,
-            false,
-            || check(self),
-        )?;
-        system_file.sync_all()?;
-        system.check()?;
+        #[cfg(feature = "volume-update-writer")]
+        {
+            sys::start_volume_update(&fit_file, 0)?;
+            fit_file.sync_all()?;
+            fit.check()?;
 
-        check(self)?;
-        sys::start_volume_update(&fit_file, package.fit_bytes)?;
-        transfer(
-            &mut input,
-            &fit_file,
-            package.fit_bytes,
-            &build.fit_sha256,
-            true,
-            || check(self),
-        )?;
+            check(self)?;
+            sys::start_volume_update(&system_file, build.system.bytes)?;
+            transfer(
+                &mut input,
+                &system_file,
+                build.system.bytes,
+                &build.system.sha256,
+                false,
+                || check(self),
+            )?;
+            system_file.sync_all()?;
+            system.check()?;
+
+            check(self)?;
+            sys::start_volume_update(&fit_file, package.fit_bytes)?;
+            transfer(
+                &mut input,
+                &fit_file,
+                package.fit_bytes,
+                &build.fit_sha256,
+                true,
+                || check(self),
+            )?;
+        }
+        #[cfg(not(feature = "volume-update-writer"))]
+        {
+            let mut fit_lebs = leb::Volume {
+                file: &fit_file,
+                lebs: fit.lebs(),
+            };
+            let mut system_lebs = leb::Volume {
+                file: &system_file,
+                lebs: system.lebs(),
+            };
+            leb::wipe(&mut fit_lebs)?;
+            fit_file.sync_all()?;
+            fit.check()?;
+
+            check(self)?;
+            leb::wipe(&mut system_lebs)?;
+            system.check()?;
+            leb::fill(
+                &mut input,
+                &mut system_lebs,
+                build.system.bytes,
+                &build.system.sha256,
+                leb::Withheld::Last,
+                false,
+                || check(self),
+            )?;
+            system_file.sync_all()?;
+            system.check()?;
+
+            fit.check()?;
+            check(self)?;
+            leb::fill(
+                &mut input,
+                &mut fit_lebs,
+                package.fit_bytes,
+                &build.fit_sha256,
+                leb::Withheld::First,
+                true,
+                || check(self),
+            )?;
+            system.check()?;
+        }
         fit_file.sync_all()?;
         check(self)?;
         let installed = self.open_slot(slot)?;
@@ -209,7 +265,7 @@ impl UbiStore {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "volume-update-writer"))]
 mod tests {
     use super::*;
 

@@ -30,6 +30,10 @@ jobs:
           cargo test --locked --features lab-install --lib --bin opendot-ubi-install
           cargo clippy --locked --features cannoli-install --lib --bins -- -D warnings
           cargo test --locked --features cannoli-install --lib --bins
+          cargo clippy --locked --features lab-install,volume-update-writer --lib --bin opendot-ubi-install -- -D warnings
+          cargo test --locked --features lab-install,volume-update-writer --lib --bin opendot-ubi-install
+          cargo clippy --locked --features cannoli-install,volume-update-writer --lib --bins -- -D warnings
+          cargo test --locked --features cannoli-install,volume-update-writer --lib --bins
           sh lab/test-check-net-config.sh
           sh lab/test-run-net.sh
           sh lab/test-check-weekly.sh
@@ -48,6 +52,7 @@ jobs:
           sh tools/test-ota-init.sh
           sh tools/test-ota-keys.sh
           sh tools/test-check-image-ota.sh
+          sh tools/test-check-slot-writer.sh
           python3 -I -B tools/test-bench-status.py
           python3 -I -B tools/test-bench-systems.py
       - name: Check approval inputs before loading the pinned handover tools

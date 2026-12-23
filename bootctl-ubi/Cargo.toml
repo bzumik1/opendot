@@ -36,6 +36,7 @@ install = []
 lab-install = ["install"]
 cannoli-install = ["install", "trial-reach"]
 cannoli-read-only = []
+volume-update-writer = []
 
 [dependencies]
 sha2 = { version = "0.11.3", default-features = false }
