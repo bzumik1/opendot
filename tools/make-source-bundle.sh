@@ -31,7 +31,7 @@ revision=$(git -C "$repo" rev-parse HEAD)
 for part in manifest.csv host-manifest.csv buildroot.config; do
 	[ -s "$legal/$part" ] || fail "legal-info has no $part"
 done
-if grep -E '^"?opendot-' "$legal/manifest.csv" | grep -iE 'unknown|not saved'; then
+if grep -E '^"?opendot-' "$legal/manifest.csv" | sed 's/,"[^"]*"$//' | grep -iE 'unknown|not saved'; then
 	fail "an OpenDot package has no licence or licence file"
 fi
 set -- "$legal"/sources/linux-[0-9]*
