@@ -2,6 +2,8 @@
 /bootctl-ubi/target/
 __pycache__/
 /tools/wake-word-train/harness/target/
+/security-fuzz/target/
+/security-fuzz/fuzz/target/
 .DS_Store
 .env
 .env.*

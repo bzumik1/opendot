@@ -76,7 +76,8 @@ impl<R: Read> Decoder<R> {
                     let body = &mut body[..size as usize + (size as usize & 1)];
                     source.read_exact(body)?;
                     consumed += body.len() as u64;
-                    format = Some(parse_format(body).map_err(DecodeError::Wav)?);
+                    let format_body = &body[..size as usize];
+                    format = Some(parse_format(format_body).map_err(DecodeError::Wav)?);
                 }
                 b"data" => {
                     let format = format.ok_or(DecodeError::Wav(WavError::Unsupported))?;
@@ -303,6 +304,20 @@ pub mod tests {
         assert_eq!(decode(&bytes[..]).unwrap().1, [1, 2, 3, 4]);
         bytes[60] = 3;
         assert_eq!(decode(&bytes[..]).unwrap_err(), WavError::Unsupported);
+    }
+
+    #[test]
+    fn the_padding_of_a_short_format_is_not_part_of_it() {
+        let plain = header(22_050, 1, None);
+        let mut bytes = plain[..12].to_vec();
+        bytes.extend_from_slice(b"fmt ");
+        bytes.extend_from_slice(&39u32.to_le_bytes());
+        bytes.extend_from_slice(&FORMAT_EXTENSIBLE.to_le_bytes());
+        bytes.extend_from_slice(&plain[22..36]);
+        bytes.extend_from_slice(&[22, 0, 16, 0, 4, 0, 0, 0, 1, 0]);
+        bytes.extend_from_slice(&PCM_SUBFORMAT_TAIL);
+        bytes.extend_from_slice(&plain[36..]);
+        assert_eq!(open_error(&bytes), WavError::Unsupported);
     }
 
     #[test]

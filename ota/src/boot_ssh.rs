@@ -553,9 +553,7 @@ fn control_reply(verb: &[u8], answer: &[u8]) -> io::Result<String> {
             }
             b"uboot-statement" => crate::link::bytes(body)
                 .is_some_and(|raw| (SIGNATURE_BYTES + 1..=MAX_STATEMENT).contains(&raw.len())),
-            b"retained" => body
-                .parse::<u32>()
-                .is_ok_and(|seq| seq != 0 && seq != u32::MAX && seq.to_string() == body),
+            b"retained" => crate::link::sequence(body).is_some(),
             b"approve" => body
                 .parse::<u64>()
                 .is_ok_and(|seq| seq != 0 && seq.to_string() == body),

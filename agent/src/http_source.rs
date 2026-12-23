@@ -519,8 +519,7 @@ impl Read for Body {
                     let mut budget = MAX_CHUNK_LINE_BYTES * 2;
                     let line = self.wire.line(MAX_CHUNK_LINE_BYTES, &mut budget)?;
                     let size = line.split(';').next().unwrap_or_default().trim();
-                    let size =
-                        u64::from_str_radix(size, 16).map_err(|_| refusal(Refusal::BadResponse))?;
+                    let size = number(size, 16).ok_or_else(|| refusal(Refusal::BadResponse))?;
                     if size == 0 {
                         *done = true;
                         return Ok(0);
@@ -585,6 +584,18 @@ pub fn fetch(
     })
 }
 
+fn number(text: &str, radix: u32) -> Option<u64> {
+    let digits = text.chars().all(|c| c.is_digit(radix));
+    digits.then(|| u64::from_str_radix(text, radix).ok())?
+}
+
+fn header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
 fn read_head(wire: &mut Wire) -> io::Result<Framing> {
     let mut budget = MAX_HEAD_BYTES;
     let status = wire.line(MAX_HEAD_BYTES, &mut budget)?;
@@ -592,8 +603,9 @@ fn read_head(wire: &mut Wire) -> io::Result<Framing> {
     let version = parts.next().unwrap_or_default();
     let code: u16 = parts
         .next()
-        .and_then(|c| (c.len() == 3).then_some(c))
-        .and_then(|c| c.parse().ok())
+        .filter(|c| c.len() == 3)
+        .and_then(|c| number(c, 10))
+        .and_then(|c| c.try_into().ok())
         .ok_or_else(|| refusal(Refusal::BadResponse))?;
     if version != "HTTP/1.1" && version != "HTTP/1.0" {
         return Err(refusal(Refusal::BadResponse));
@@ -607,10 +619,11 @@ fn read_head(wire: &mut Wire) -> io::Result<Framing> {
         }
         let (name, value) = line
             .split_once(':')
+            .filter(|(name, _)| header_name(name))
             .ok_or_else(|| refusal(Refusal::BadResponse))?;
         let value = value.trim();
         if name.eq_ignore_ascii_case("content-length") {
-            let parsed: u64 = value.parse().map_err(|_| refusal(Refusal::BadResponse))?;
+            let parsed = number(value, 10).ok_or_else(|| refusal(Refusal::BadResponse))?;
             if length.is_some_and(|l| l != parsed) {
                 return Err(refusal(Refusal::BadResponse));
             }
@@ -971,7 +984,16 @@ pub mod tests {
                 Refusal::BadResponse,
             ),
         ];
-        for (response, expected) in cases {
+        let malformed: [&[u8]; 6] = [
+            b"HTTP/1.1 +20 OK\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nContent-Length: +3\r\n\r\nabc",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n+3\r\nabc\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding : chunked\r\n\r\n0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\nX: a\r\n Content-Length: 3\r\n\r\nabc",
+            b"HTTP/1.1 200 OK\r\n: empty\r\n\r\n",
+        ];
+        let malformed = malformed.map(|response| (response, Refusal::BadResponse));
+        for (response, expected) in cases.into_iter().chain(malformed) {
             let script = serve(move |mut s| s.write_all(response).unwrap());
             assert_eq!(body(script.addr, quick()), Err(expected));
         }

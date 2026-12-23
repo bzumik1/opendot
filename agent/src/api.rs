@@ -67,7 +67,7 @@ impl Mac {
         let mut parts = text.trim().split(':');
         for byte in &mut bytes {
             let part = parts.next()?;
-            if part.len() != 2 {
+            if part.len() != 2 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return None;
             }
             *byte = u8::from_str_radix(part, 16).ok()?;
@@ -437,6 +437,14 @@ impl<'a> Connection<'a> {
         }
         let mut chunk = [0u8; 1024];
         loop {
+            while !self.outbox.is_full()
+                && let Some(frame) = self.next_frame()?
+            {
+                if let Flow::Close(reason) = self.handle(frame)? {
+                    return Ok(reason);
+                }
+            }
+            let held = self.outbox.is_full();
             let now = Instant::now();
             let unauthenticated = self.noise.as_ref().is_some_and(|s| !s.ready());
             let (deadline, reason) = if self.greeted {
@@ -524,13 +532,16 @@ impl<'a> Connection<'a> {
                 }
                 step = step.or(Wait::writable(deadline));
             }
+            if held && !self.outbox.is_full() {
+                continue;
+            }
             if let Some(until) = step.until {
                 wait = wait.min(until.saturating_duration_since(Instant::now()));
             }
             if self.wakes().next().is_none() {
                 self.stream
                     .set_read_timeout(Some(wait.max(Duration::from_millis(1))))?;
-            } else if !self.poll(wait, step)? {
+            } else if !self.poll(wait, step)? || held {
                 continue;
             }
             match self.stream.read(&mut chunk) {
@@ -545,11 +556,6 @@ impl<'a> Connection<'a> {
                 }
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e),
-            }
-            while let Some(frame) = self.next_frame()? {
-                if let Flow::Close(reason) = self.handle(frame)? {
-                    return Ok(reason);
-                }
             }
         }
     }
@@ -1136,6 +1142,8 @@ pub(crate) mod tests {
             "02:00:00:ab:cd",
             "02-00-00-ab-cd-ef",
             "02:00:00:ab:cd:ef:01",
+            "+2:00:00:ab:cd:ef",
+            "02:00:00:ab:cd:-0",
         ] {
             assert_eq!(Mac::parse(bad), None, "{bad}");
         }
@@ -2305,6 +2313,117 @@ pub(crate) mod tests {
         let mut wanted: Vec<_> = (100..=started).collect();
         wanted.extend([STOP, started + 1, started + 2]);
         assert_eq!(reader.join().unwrap(), wanted);
+    }
+
+    fn slow_connection(work: impl FnOnce(TcpStream) + Send + 'static) {
+        let mut config = Config::new(identity(), Arc::new(|| None));
+        config.voice = Some(Arc::new(Voice::synthetic()));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = thread::spawn(move || {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            stream.write_all(&encode_frame(HELLO_REQUEST, &[])).unwrap();
+            work(stream);
+        });
+        let (stream, _) = listener.accept().unwrap();
+        let mut connection = Connection::new(stream, &config, Instant::now());
+        let end = connection.serve();
+        client.join().unwrap();
+        let held = connection.buffer.capacity();
+        assert!(held <= 4096, "{held} bytes held, {end:?}");
+        let waiting = connection.outbox.waiting.capacity();
+        assert!(waiting <= 256, "{waiting} replies held, {end:?}");
+    }
+
+    #[test]
+    fn frames_held_for_a_full_outbox_are_answered_without_new_input() {
+        const ASKED: usize = 1000;
+        for pause in [0, 20] {
+            slow_connection(move |mut stream| {
+                let mut sent = encode_frame(DEVICE_INFO_REQUEST, &[]).repeat(ASKED);
+                sent.extend(encode_frame(PING_REQUEST, &[]));
+                stream.write_all(&sent).unwrap();
+                let mut heard = Vec::new();
+                let mut answered = 0;
+                loop {
+                    while let Some((frame, used)) = parse_frame(&heard).unwrap() {
+                        heard.drain(..used);
+                        match frame.kind {
+                            DEVICE_INFO_RESPONSE => answered += 1,
+                            PING_RESPONSE => {
+                                assert_eq!(answered, ASKED);
+                                return;
+                            }
+                            _ => {}
+                        }
+                    }
+                    thread::sleep(Duration::from_millis(pause));
+                    let mut chunk = [0; 65536];
+                    let read = stream.read(&mut chunk).expect("an answer in time");
+                    assert_ne!(read, 0);
+                    heard.extend_from_slice(&chunk[..read]);
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn a_held_frame_is_answered_as_soon_as_the_outbox_empties() {
+        const FILLER: u32 = 100;
+        let mut config = Config::new(identity(), Arc::new(|| None));
+        config.voice = Some(Arc::new(Voice::synthetic()));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let (stream, _) = listener.accept().unwrap();
+        limit_send_buffer(&stream).unwrap();
+        let mut connection = Connection::new(stream, &config, Instant::now());
+        connection.voice = Some(config.voice.as_deref().unwrap().attach().unwrap());
+        connection.greeted = true;
+        while !connection.outbox.is_full() {
+            connection.send(FILLER, &[0; 1000]).unwrap();
+        }
+        connection.buffer = encode_frame(PING_REQUEST, &[]);
+        let reader = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            let mut heard = Vec::new();
+            let mut chunk = vec![0; 1 << 20];
+            loop {
+                while let Some((frame, used)) = parse_frame(&heard).unwrap() {
+                    heard.drain(..used);
+                    if frame.kind == PING_RESPONSE {
+                        return;
+                    }
+                }
+                let read = client.read(&mut chunk).expect("an answer in time");
+                assert_ne!(read, 0);
+                heard.extend_from_slice(&chunk[..read]);
+            }
+        });
+        let _ = connection.serve();
+        reader.join().unwrap();
+    }
+
+    #[test]
+    fn a_slow_reader_that_keeps_asking_does_not_grow_the_receive_buffer() {
+        slow_connection(|mut stream| {
+            let requests = encode_frame(LIST_ENTITIES_REQUEST, &[]).repeat(1000);
+            let mut writer = stream.try_clone().unwrap();
+            let writer = thread::spawn(move || while writer.write_all(&requests).is_ok() {});
+            let mut chunk = [0; 4096];
+            let started = Instant::now();
+            while started.elapsed() < Duration::from_secs(1) {
+                assert_ne!(stream.read(&mut chunk).unwrap(), 0);
+                thread::sleep(Duration::from_millis(1));
+            }
+            stream.shutdown(std::net::Shutdown::Both).unwrap();
+            writer.join().unwrap();
+        });
     }
 
     #[test]

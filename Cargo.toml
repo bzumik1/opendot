@@ -1,6 +1,6 @@
 [workspace]
 members = ["agent", "bootctl", "datastore", "improv-ble", "mic-ipc", "ota", "ota-sim", "peripherals", "speaker-dsp", "ultrasound-presence", "voice-input", "wake-word"]
-exclude = ["tools/micprobe", "bootctl-ubi"]
+exclude = ["tools/micprobe", "bootctl-ubi", "security-fuzz"]
 resolver = "3"
 
 [profile.dev.package.micprobe]

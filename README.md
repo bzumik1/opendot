@@ -86,7 +86,7 @@ tools/build-image.sh
 
 The result is in `out/build/images/`. What the files are is in [the Buildroot guide](docs/buildroot.md). Building an image is safe; there is no supported way to put it on an Echo.
 
-`bootctl-ubi`, `tools/micprobe`, `tools/acoustic-emi-diag` and `tools/player-loop` are separate crates outside the workspace. Run Cargo in their directories.
+`bootctl-ubi`, `security-fuzz`, `tools/micprobe`, `tools/acoustic-emi-diag` and `tools/player-loop` are separate crates outside the workspace. Run Cargo in their directories.
 
 ### Optional features
 
@@ -127,7 +127,7 @@ The `OPENDOT_…` options are variables for `tools/build-image.sh`; all of them 
 
 Good places to start in the documentation:
 
-- **Safety:** [recovery limits](docs/recovery-limits.md), [release checklist](docs/release-readiness.md), [security policy](SECURITY.md)
+- **Safety:** [recovery limits](docs/recovery-limits.md), [release checklist](docs/release-readiness.md), [security policy](SECURITY.md), [fuzzing](docs/security-fuzzing.md)
 - **Boot and updates:** [U-Boot](docs/mainline-uboot.md), [signatures](docs/fit-signatures.md), [key policy](docs/fit-key-lifecycle.md), [slot record](docs/bootctl.md), [updates from Home Assistant](docs/ota-home-assistant.md), [repeated updates](docs/ota-rounds.md), [NAND tests](docs/ubi-current-results.md), [updates on an Echo](docs/ota-device.md), its [lab](docs/ota-device-lab.md), [keys](docs/ota-keys.md) and [controller](docs/ota-controller-placement.md), [quality of the Home Assistant integrations](docs/ha-integrations-quality.md), [slot writes](docs/ota-ebch-hardening.md), [U-Boot updates](docs/uboot-wifi-ota.md), [safety audit](docs/ota-safety-audit.md), [watchdog](docs/watchdog-restart.md), [Wi-Fi recovery](docs/wifi-recovery.md)
 - **Image:** [Buildroot](docs/buildroot.md), [writable data](docs/writable-userdata.md), [integration record](docs/cannoli-integration-20261219.md), [HTTPS profile](docs/agent-image-https.md), [notices](docs/agent-notices.md)
 - **Voice and sound:** [satellite](docs/satellite.md), [microphones](docs/mic.md), [Mute evidence](docs/mute-evidence.md), [voice input](docs/voice-input.md), [wake word training](docs/wake-word-training.md), [media player](docs/media-player.md), [timers](docs/timers-alarms.md), [audio output](docs/audio.md), [first speaker test](docs/speaker-first-test.md), [virtual player](docs/player-loop.md), [LED ring and sensors](docs/peripherals.md), [room temperature and tap in Home Assistant](docs/sensors-ha-entities.md), [power, thermal and noise diagnostics](docs/power-thermal-diagnostics.md), [presence from ultrasound](docs/ultrasound-presence.md)

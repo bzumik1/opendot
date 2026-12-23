@@ -1,0 +1,27 @@
+[workspace]
+
+[package]
+name = "opendot-security-fuzz-libfuzzer"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "GPL-2.0-or-later"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = { version = "0.4.13", default-features = false, features = ["link_libfuzzer"] }
+security_fuzz = { package = "opendot-security-fuzz", path = ".." }
+
+[[bin]]
+name = "any"
+path = "fuzz_targets/any.rs"
+test = false
+doc = false
+bench = false
+
+[profile.release]
+debug = "line-tables-only"
+debug-assertions = true
+overflow-checks = true

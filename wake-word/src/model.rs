@@ -11,6 +11,8 @@ const RESOURCE: i8 = 13;
 const INT32: i8 = 2;
 const MAX_TENSOR: usize = 64 * 1024;
 const MAX_TENSORS: usize = 1024;
+const MAX_RANK: usize = 8;
+const MAX_MEMORY: usize = 8 * 1024 * 1024;
 
 enum Step {
     Copy {
@@ -117,6 +119,7 @@ impl Model {
             steps: Vec::new(),
             initial: Vec::new(),
             arena: 0,
+            left: MAX_MEMORY,
         };
         let mut tensors = builder.tensors(main, &buffers)?;
         let input = one(&main.ints(1))?;
@@ -134,11 +137,19 @@ impl Model {
             }
         }
         let input = tensor(&tensors, input)?;
-        if input.kind != INT8 || input.shape.len() != 3 || input.shape[2] != CHANNELS {
+        if input.kind != INT8
+            || !input.data.is_empty()
+            || input.shape.len() != 3
+            || input.shape[2] != CHANNELS
+        {
             return Err("the model input is not a block of 40 features".into());
         }
         let output = tensor(&tensors, output)?;
-        if output.kind != UINT8 || output.len() != 1 || output.quantization()? != (1.0 / 256.0, 0) {
+        if output.kind != UINT8
+            || !output.data.is_empty()
+            || output.len() != 1
+            || output.quantization()? != (1.0 / 256.0, 0)
+        {
             return Err("the model output is not one probability".into());
         }
         if builder.initial.len() != builder.variables.len() {
@@ -283,6 +294,7 @@ struct Builder {
     steps: Vec<Step>,
     initial: Vec<(usize, Vec<i8>)>,
     arena: usize,
+    left: usize,
 }
 
 impl Builder {
@@ -291,6 +303,14 @@ impl Builder {
             .ok()
             .and_then(|index| self.codes.get(index).copied())
             .ok_or_else(|| "an operator has no code".into())
+    }
+
+    fn spend(&mut self, bytes: usize) -> Result<(), String> {
+        self.left = self
+            .left
+            .checked_sub(bytes)
+            .ok_or("the model needs too much memory")?;
+        Ok(())
     }
 
     fn reserve(&mut self, length: usize) -> usize {
@@ -308,11 +328,23 @@ impl Builder {
         if tables.len() > MAX_TENSORS {
             return Err("the model has too many tensors".into());
         }
+        self.spend((tables.len() + 1) * size_of::<Tensor>())?;
         tables
             .iter()
             .map(|table| {
-                let shape = table
-                    .ints(0)
+                let quantization = table.table(4);
+                let vector = |index, width| {
+                    quantization
+                        .and_then(|table| table.vector(index, width))
+                        .unwrap_or(&[])
+                };
+                let (scales, zeros) = (vector(2, 4), vector(3, 8));
+                self.spend(scales.len() + zeros.len())?;
+                let shape = table.ints(0);
+                if shape.len() > MAX_RANK {
+                    return Err("a tensor has too many axes".into());
+                }
+                let shape = shape
                     .into_iter()
                     .map(|size| usize::try_from(size).ok().filter(|&size| size > 0))
                     .collect::<Option<Vec<usize>>>()
@@ -337,33 +369,19 @@ impl Builder {
                 if !data.is_empty() && data.len() != length * width {
                     return Err("a constant has a wrong length".into());
                 }
-                let quantization = table.table(4);
-                let scales = quantization
-                    .and_then(|table| table.vector(2, 4))
-                    .map_or_else(Vec::new, |data| {
-                        data.as_chunks::<4>()
-                            .0
-                            .iter()
-                            .map(|chunk| f32::from_le_bytes(*chunk))
-                            .collect()
-                    });
-                let zeros = quantization
-                    .and_then(|table| table.vector(3, 8))
-                    .map_or_else(Vec::new, |data| {
-                        data.as_chunks::<8>()
-                            .0
-                            .iter()
-                            .map(|chunk| i64::from_le_bytes(*chunk))
-                            .collect()
-                    });
+                let scales = scales.as_chunks::<4>().0;
+                let zeros = zeros.as_chunks::<8>().0;
                 let held = data.is_empty() && matches!(kind, INT8 | UINT8);
+                if held {
+                    self.spend(length)?;
+                }
                 Ok(Tensor {
                     at: if held { self.reserve(length) } else { 0 },
                     shape,
                     kind,
                     data,
-                    scales,
-                    zeros,
+                    scales: scales.iter().copied().map(f32::from_le_bytes).collect(),
+                    zeros: zeros.iter().copied().map(i64::from_le_bytes).collect(),
                     axis: quantization.map_or(0, |table| table.int(6)),
                 })
             })
@@ -378,7 +396,9 @@ impl Builder {
         for operator in graph.tables(3) {
             match self.code(&operator)? {
                 142 => {
-                    names.insert(one(&operator.ints(2))?, name(&operator)?);
+                    let name = name(&operator)?;
+                    self.spend(name.len() + 64)?;
+                    names.insert(one(&operator.ints(2))?, name);
                 }
                 144 => {
                     let [handle, value] = operator.ints(1)[..] else {
@@ -392,6 +412,7 @@ impl Builder {
                     if self.variables.contains_key(name) {
                         return Err("a variable has two initial values".into());
                     }
+                    self.spend(name.len() + 2 * value.len())?;
                     let at = self.reserve(value.len());
                     self.variables.insert(name.clone(), (at, value.len()));
                     self.initial.push((at, signed(value.data)));
@@ -441,6 +462,7 @@ impl Builder {
                 index(*outputs.get(at).ok_or("an output is missing")?)?,
             )
         };
+        self.spend(size_of::<Step>() + 256)?;
         let held = |tensor: &Tensor| {
             if matches!(tensor.kind, INT8 | UINT8) && tensor.data.is_empty() {
                 Ok(())
@@ -450,18 +472,22 @@ impl Builder {
         };
         match code {
             142 => {
-                self.handles.insert(one(&outputs)?, name(operator)?);
+                let name = name(operator)?;
+                self.spend(name.len())?;
+                self.handles.insert(one(&outputs)?, name);
             }
             143 => {
                 let to = output(0)?;
                 held(to)?;
-                let from = self.variable(inputs[0], to.len())?;
+                let handle = *inputs.first().ok_or("an input is missing")?;
+                let from = self.variable(handle, to.len())?;
                 self.copy(from, to.at, to.len());
             }
             144 => {
                 let from = input(1)?;
                 held(from)?;
-                let to = self.variable(inputs[0], from.len())?;
+                let handle = *inputs.first().ok_or("an input is missing")?;
+                let to = self.variable(handle, from.len())?;
                 self.copy(from.at, to, from.len());
             }
             22 => {
@@ -480,6 +506,7 @@ impl Builder {
                 if flag(1) != 0 {
                     return Err("a concatenation has an activation".into());
                 }
+                self.spend(inputs.len() * size_of::<Step>())?;
                 let mut at = 0;
                 for i in 0..inputs.len() {
                     let from = input(i)?;
@@ -500,6 +527,7 @@ impl Builder {
                 let from = input(0)?;
                 held(from)?;
                 let axis = axis(*constants(input(2)?)?.first().ok_or("no axis")?, from)?;
+                self.spend(outputs.len() * size_of::<Step>())?;
                 let mut at = 0;
                 for i in 0..outputs.len() {
                     let to = output(i)?;
@@ -559,6 +587,7 @@ impl Builder {
                 let (from, weights, bias, to) = (input(0)?, input(1)?, input(2)?, output(0)?);
                 held(from)?;
                 held(to)?;
+                self.spend(weights.data.len() + to.len() * 12)?;
                 let step = match code {
                     9 => {
                         if flag(1) != 0 || weights.shape != [to.len(), from.len()] {
