@@ -283,6 +283,7 @@ pub fn receive(
     if input.read(&mut [0])? != 0 {
         return Err(invalid("trailing U-Boot data"));
     }
+    crate::data::stop_before_update();
     uboot_ota::stage(flash, &manifest, &image).map_err(io::Error::other)?;
     output.write_all(receipt(&manifest.b.sha256).as_bytes())?;
     output.flush()
