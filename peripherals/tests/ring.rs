@@ -219,7 +219,7 @@ fn mute_returns_every_module_to_its_first_state() {
 #[test]
 fn the_product_never_passes_the_ceiling() {
     for (_sysfs, ring) in both() {
-        for limit in [1, 7, 100, 255] {
+        for limit in [1, 7, 26, 100, 255] {
             let mut indicator = simulated(&ring, limit);
             for state in [READY, volume(100), volume(1), volume(0), READY] {
                 indicator.show(&state).unwrap();

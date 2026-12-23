@@ -22,6 +22,7 @@ ADDRESS_SET=${OPENDOT_ADDRESS_SET:-/run/wifi/address-set}
 PIDFILE=${OPENDOT_PIDFILE:-/run/opendot-agent.pid}
 CHILDFILE=${OPENDOT_CHILDFILE:-/run/opendot-agent.child}
 STOPFILE=$PIDFILE.stopping
+LEDS=${OPENDOT_LEDS:-/sys/class/leds}
 PORT=${OPENDOT_PORT:-6053}
 MAX_DELAY=60
 STABLE_SECONDS=60
@@ -133,7 +134,37 @@ probe() {
 	ready && [ "$pid:$running_child" = "$before" ]
 }
 
+write_led() {
+	[ "$(cat "$2")" != "$1" ] || return 0
+	echo "$1" > "$2" || echo "$1" > "$2" || echo "$1" > "$2"
+}
+
+darken_module() (
+	[ -r "$1/brightness" ] && [ -r "$1/multi_intensity" ] || exit 0
+	driver=$(readlink -f "$1/device/driver") || exit 0
+	[ "${driver##*/}" = lp50xx ] || exit 0
+	if [ -e "$1/trigger" ]; then
+		grep -Fq '[none]' "$1/trigger" || exit 0
+	fi
+	exec 7< "$1/brightness" 8< "$1/multi_intensity"
+	flock -n 7 && flock -n 8 || exit 0
+	dark=0
+	write_led 0 "$1/brightness" || dark=1
+	write_led "0 0 0" "$1/multi_intensity" || dark=1
+	exit "$dark"
+)
+
+darken() {
+	[ "$AGENT" = "$AGENT_SATELLITE" ] || return 0
+	unlit=1
+	for module in "$LEDS"/*; do
+		darken_module "$module" 2> /dev/null || unlit=
+	done
+	[ -n "$unlit" ] || say "the LED ring did not confirm that it is dark"
+}
+
 finish() {
+	darken
 	if [ "$(cat "$PIDFILE" 2> /dev/null)" = "$$" ]; then
 		rm -f "$PIDFILE" "$CHILDFILE" "$STOPFILE"
 	fi
@@ -249,8 +280,10 @@ while :; do
 		set -- serve --interface "$INTERFACE" --listen "127.0.0.1:$PORT" --name-file "$NAME_FILE"
 		say "starting without a key ($KEY is missing), plaintext on loopback only"
 	fi
+	darken
 	started=$(now)
 	run_child "$AGENT" "$@"
+	darken
 	ran=$(($(now) - started))
 	[ "$ran" -lt "$STABLE_SECONDS" ] || delay=1
 	say "agent exited with status $status after $ran s; starting again in $delay s"

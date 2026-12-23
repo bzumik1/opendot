@@ -329,7 +329,9 @@ SATELLITE_FEATURES = [
     "announce",
     "announce-https",
     "media-output",
+    "panel-ring",
     "satellite",
+    "satellite-ring",
     "speaker-output",
     "ul9-button",
     "ul9-input",
@@ -1441,7 +1443,7 @@ class Satellite(Base):
             [name for name in SATELLITE_FEATURES if name != "speaker-output"],
             [name for name in SATELLITE_FEATURES if name != "announce-https"],
             sorted([*SATELLITE_FEATURES, "simulated-output"]),
-            sorted([*SATELLITE_FEATURES, "panel-ring", "satellite-ring"]),
+            [name for name in SATELLITE_FEATURES if name not in ("panel-ring", "satellite-ring")],
             sorted([*SATELLITE_FEATURES, "ul9-improv", "ul9-ring"]),
             [],
         ):

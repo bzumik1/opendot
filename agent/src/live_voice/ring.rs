@@ -102,9 +102,13 @@ mod tests {
     }
 
     #[test]
-    fn both_boards_still_require_physical_evidence() {
+    fn only_the_lp5036_has_an_approved_ceiling_of_26() {
         for chip in Chip::ALL {
-            assert!(approved(chip).is_none());
+            let expected = match chip {
+                Chip::Lp5036 => Some(26),
+                Chip::Is31fl3246 => None,
+            };
+            assert_eq!(approved(chip).map(|ceiling| ceiling.get()), expected);
         }
     }
 

@@ -10,7 +10,8 @@ use std::num::NonZeroU8;
 
 pub(crate) fn approved(chip: Chip) -> Option<NonZeroU8> {
     match chip {
-        Chip::Lp5036 | Chip::Is31fl3246 => None,
+        Chip::Lp5036 => NonZeroU8::new(26),
+        Chip::Is31fl3246 => None,
     }
 }
 

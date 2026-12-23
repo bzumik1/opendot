@@ -195,12 +195,13 @@ AGENT
 chmod 755 "$WORK/satellite" "$WORK/listener"
 SAT_PORT=$((20000 + $$ % 20000))
 SAT_DEFAULT_ARGS="--interface wlan0"
+LEDS=$WORK/leds
 
 env_satellite() {
 	exec env -u OPENDOT_AGENT FAKE_DIR="$WORK" OPENDOT_AGENT_SATELLITE="${SAT_BIN:-$WORK/satellite}" OPENDOT_API_KEY="$WORK/api.key" \
 		OPENDOT_ADDRESS_SET="$WORK/address-set" OPENDOT_PIDFILE="$WORK/supervise.pid" OPENDOT_CHILDFILE="$WORK/supervise.child" \
 		OPENDOT_NAME_FILE="$WORK/name" OPENDOT_SATELLITE_ARGS="$WORK/satellite.args" OPENDOT_WAKE_MODEL="$WORK/model.tflite" \
-		OPENDOT_PORT="$SAT_PORT" "$@"
+		OPENDOT_PORT="$SAT_PORT" OPENDOT_LEDS="$LEDS" "$@"
 }
 
 start_satellite() {
@@ -338,6 +339,74 @@ check '[ "$(calls | sed -n 4p)" = "$SAT_KEYED --wake-word $WORK/model.tflite" ] 
 stop_supervisor
 SAT_BIN=
 rm -f "$WORK/satellite.args"
+
+mkdir -p "$WORK/drivers/lp50xx" "$WORK/drivers/other" "$WORK/chip" "$WORK/foreign"
+ln -s "$WORK/drivers/lp50xx" "$WORK/chip/driver"
+ln -s "$WORK/drivers/other" "$WORK/foreign/driver"
+led() {
+	mkdir -p "$LEDS/$1"
+	[ -L "$LEDS/$1/device" ] || ln -s "$2" "$LEDS/$1/device"
+	echo 255 > "$LEDS/$1/brightness"
+	echo "0 26 26" > "$LEDS/$1/multi_intensity"
+	echo "$3" > "$LEDS/$1/trigger"
+}
+light_ring() {
+	for index in 0 1 2 3 4 5 6 7 8 9 10 11; do
+		led "lp5036:ledmod_$index" "$WORK/chip" "[none] timer"
+	done
+}
+ring_is() {
+	[ "$(cat "$LEDS"/lp5036:ledmod_*/brightness | sort -u)" = "$1" ] && [ "$(cat "$LEDS"/lp5036:ledmod_*/multi_intensity | sort -u)" = "$2" ]
+}
+cat > "$WORK/satellite.ring" <<'AGENT'
+#!/bin/sh
+echo "$*" >> "$FAKE_DIR/calls"
+cat "$OPENDOT_LEDS"/lp5036:ledmod_*/brightness "$OPENDOT_LEDS"/lp5036:ledmod_*/multi_intensity | sort -u | tr '\n' , >> "$FAKE_DIR/seen"
+echo >> "$FAKE_DIR/seen"
+for module in "$OPENDOT_LEDS"/lp5036:ledmod_*; do
+	echo 255 > "$module/brightness"
+	echo "0 26 26" > "$module/multi_intensity"
+done
+echo $$ >> "$FAKE_DIR/pids"
+while :; do
+	sleep 1
+done
+AGENT
+chmod 755 "$WORK/satellite.ring"
+SAT_BIN=$WORK/satellite.ring
+light_ring
+led other "$WORK/foreign" "[none] timer"
+led triggered "$WORK/chip" "none [timer]"
+led owned "$WORK/chip" "[none] timer"
+flock "$LEDS/owned/brightness" sleep 600 &
+owner=$!
+wait_for '! flock -n "$LEDS/owned/brightness" true' 50
+rm -f "$WORK/seen"
+start_satellite
+check '[ "$(cat "$WORK/seen")" = "0,0 0 0," ]' "ring: a ring that was left lit is dark before the agent starts"
+check 'ring_is 255 "0 26 26"' "ring: the running agent lights it and the supervisor leaves it alone"
+kill -9 "$(tail -n 1 "$WORK/pids")"
+check 'wait_for "[ \$(wc -l < \"$WORK/seen\") -ge 2 ]" 50 && [ "$(tail -n 1 "$WORK/seen")" = "0,0 0 0," ]' "ring: after a killed agent it is dark again before the next start"
+wait_for 'ring_is 255 "0 26 26"' 20
+stop_supervisor
+check 'ring_is 0 "0 0 0"' "ring: stopping the service leaves it dark"
+for name in other triggered owned; do
+	check '[ "$(cat "$LEDS/$name/brightness")" = 255 ] && [ "$(cat "$LEDS/$name/multi_intensity")" = "0 26 26" ]' "ring: the LED \"$name\" (other driver, trigger or owner) is not touched"
+done
+check '! grep -q "LED ring" "$WORK/log"' "ring: a ring that goes dark is not reported"
+light_ring
+chmod 444 "$LEDS/lp5036:ledmod_3/brightness"
+if [ -w "$LEDS/lp5036:ledmod_3/brightness" ]; then
+	echo "skip ring: a read-only attribute is still writable (running as root)"
+else
+	start_satellite
+	stop_supervisor
+	check 'grep -q "the LED ring did not confirm that it is dark" "$WORK/log"' "ring: a failed write is reported and the agent still starts"
+fi
+pkill -P "$owner" 2> /dev/null
+kill "$owner" 2> /dev/null
+wait "$owner" 2> /dev/null
+rm -rf "$LEDS"
 
 printf 'synthetic\n' > "$WORK/api.key"
 SAT_BIN=$WORK/listener

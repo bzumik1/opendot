@@ -192,7 +192,7 @@ UL9_RING_BUILD = {
 UL9_BUTTON_BUILD = {**UL9_RING_BUILD, "features": ["ul9-button", "ul9-input"]}
 SATELLITE_BUILD = {
     **UL9_RING_BUILD,
-    "features": ["announce", "announce-https", "media-output", "satellite", "speaker-output", "ul9-button", "ul9-input"],
+    "features": ["announce", "announce-https", "media-output", "panel-ring", "satellite", "satellite-ring", "speaker-output", "ul9-button", "ul9-input"],
 }
 BUILDS = {
     "0": AGENT_BUILD,

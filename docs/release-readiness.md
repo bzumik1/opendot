@@ -107,7 +107,7 @@ These need Docker images, a built kernel or signed fixtures that CI does not hav
 ### 11. IS31FL3246 and LP5036
 
 - **Evidence.** Physical, read-only: a passive listing on the bench shows the LP5036. Simulated and offline: observer and driver tests ([peripherals](peripherals.md)). The IS31FL3246 side comes from driver source only.
-- **Missing.** [Measurements 1, 5 and 6](peripherals.md#measurements-still-needed): an inventory of each controller on real boards, a physical current ceiling and a tested ring writer. Neither controller has a verified ceiling.
+- **Missing.** [Measurements 1, 5 and 6](peripherals.md#measurements-still-needed): an inventory of each controller on real boards, a measured current ceiling and a ring writer tried on a unit. The LP5036 ceiling of 26 of 255 is approved on a calculation, and the satellite image uses it. The IS31FL3246 has no ceiling and stays dark.
 
 ### 12. Buttons, light sensor and thermal
 

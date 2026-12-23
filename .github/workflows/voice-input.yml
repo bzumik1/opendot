@@ -323,8 +323,8 @@ jobs:
           cargo test --locked -p opendot-agent --features satellite --bin opendot-agent
           cargo clippy --locked -p opendot-agent --features satellite-ring --all-targets -- -D warnings
           cargo test --locked -p opendot-agent --features satellite-ring --bin opendot-agent
-          cargo clippy --locked -p opendot-agent --features satellite,announce-https,speaker-output --all-targets -- -D warnings
-          cargo test --locked -p opendot-agent --features satellite,announce-https,speaker-output --bin opendot-agent
+          cargo clippy --locked -p opendot-agent --features satellite-ring,announce-https,speaker-output --all-targets -- -D warnings
+          cargo test --locked -p opendot-agent --features satellite-ring,announce-https,speaker-output --bin opendot-agent
           if cargo check --locked -p opendot-agent --features satellite,simulated-peripherals 2>satellite-guard.log; then
             exit 1
           fi

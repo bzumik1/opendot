@@ -67,7 +67,7 @@ for arg in "$@"; do
 	[ "$arg" != opendot-data-save ] || { kind=datastore; binary=opendot-data-save; }
 	[ "$arg" != ul9-ring ] || { kind=ul9; content=opendot-agent-ul9; }
 	[ "$arg" != ul9-button ] || { kind=ul9; content=opendot-agent-ul9; }
-	[ "$arg" != satellite,announce-https,speaker-output ] || { kind=ul9; content=opendot-agent-satellite; }
+	[ "$arg" != satellite-ring,announce-https,speaker-output ] || { kind=ul9; content=opendot-agent-satellite; }
 done
 : "${content:=$binary}"
 echo "$kind" >> "@WORK@/cargo.order"
@@ -1873,7 +1873,7 @@ satellite_config_restore() {
 }
 
 satellite_args() {
-	ul9_args | sed 's/^ul9-ring$/satellite,announce-https,speaker-output/'
+	ul9_args | sed 's/^ul9-ring$/satellite-ring,announce-https,speaker-output/'
 }
 
 rm -f "$WORK/wake.calls"

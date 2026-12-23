@@ -216,10 +216,14 @@ mod tests {
 
     #[cfg(feature = "satellite-ring")]
     #[test]
-    fn nothing_is_approved_so_the_shipped_service_has_no_ring() {
-        assert!(matches!(
-            hardware_ring::ceiling().ok(),
-            None | Some(Ceiling::Unverified)
-        ));
+    fn the_shipped_service_has_a_ring_on_the_lp5036_only() {
+        for chip in Chip::ALL {
+            let (sink, _) = sink();
+            let ceiling = match hardware_ring::approved(chip) {
+                Some(ceiling) => Ceiling::Approved(chip, ceiling),
+                None => Ceiling::Unverified,
+            };
+            assert_eq!(lights(Ok(ceiling), &sink).is_some(), chip == Chip::Lp5036);
+        }
     }
 }
