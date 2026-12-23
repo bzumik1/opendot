@@ -1,0 +1,10 @@
+target-version = "py312"
+src = ["."]
+
+[lint]
+select = ["E", "F", "W", "B", "I", "UP", "C4", "SIM"]
+ignore = ["SIM115"]
+
+[lint.per-file-ignores]
+"run.py" = ["E402"]
+"tests/*" = ["E402"]

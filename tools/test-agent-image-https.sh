@@ -107,7 +107,7 @@ export FAKE_DIR=$WORK
 
 run_build_image() {
 	rm -f "$WORK/docker.log"
-	env -u OPENDOT_AGENT_HTTPS -u OPENDOT_BOOT_OBSERVER -u OPENDOT_IMPROV -u OPENDOT_UL9_RING -u OPENDOT_UL9_BUTTON -u OPENDOT_MUTE_DIAG -u OPENDOT_SATELLITE -u OPENDOT_UBOOT_UPDATES -u OPENDOT_WRITABLE_DATA -u OPENDOT_OTA PATH="$WORK/bin:$PATH" OPENDOT_OUT="$WORK/out" OPENDOT_LOCAL_DIR="$WORK/none" \
+	env -u OPENDOT_AGENT_HTTPS -u OPENDOT_BOOT_OBSERVER -u OPENDOT_IMPROV -u OPENDOT_UL9_RING -u OPENDOT_UL9_BUTTON -u OPENDOT_MUTE_DIAG -u OPENDOT_SATELLITE -u OPENDOT_UBOOT_UPDATES -u OPENDOT_WRITABLE_DATA -u OPENDOT_WAKE_WORD -u OPENDOT_OTA PATH="$WORK/bin:$PATH" OPENDOT_OUT="$WORK/out" OPENDOT_LOCAL_DIR="$WORK/none" \
 		OPENDOT_JOBS=3 OPENDOT_STOCK_LOADER=0 "$@" > "$WORK/image.out" 2>&1
 }
 
@@ -158,6 +158,8 @@ OPENDOT_SATELLITE=${9:-0}
 OPENDOT_UBOOT_UPDATES=${10:-0}
 -e
 OPENDOT_WRITABLE_DATA=${11:-0}
+-e
+OPENDOT_WAKE_WORD=${12:-stock}
 -e
 OPENDOT_REVISION=$REVISION
 opendot-buildroot
@@ -1284,6 +1286,8 @@ SAT_TXT=$NOTICE_DIR/satellite-crates.txt
 SAT_MODEL=usr/share/opendot/wake-word/okay_nabu.tflite
 SAT_NOTICE=$NOTICE_DIR/okay_nabu-NOTICE
 SAT_LICENSE=$NOTICE_DIR/okay_nabu-LICENSE
+SAT_PROVENANCE=$NOTICE_DIR/okay_nabu-PROVENANCE.json
+LOCAL_MODEL=usr/share/opendot/wake-word/local.tflite
 UL9_DIR=$WORK/cargo-build/opendot-agent-ul9
 UL9_FLAGS="--remap-path-prefix=$WORK/opendot=/opendot --remap-path-prefix=$WORK/home/.cargo=/cargo --cfg opendot_ul9 -Ctarget-feature=-crt-static -Lnative=$WORK/staging/usr/lib -Lnative=$WORK/staging/lib -Lnative=$WORK/gcc -Clink-arg=$WORK/gcc/Scrt1.o -Clink-arg=$WORK/gcc/crti.o -Clink-arg=$WORK/gcc/crtn.o -Clink-arg=--sysroot=$WORK/staging -Clink-arg=--dynamic-linker=/lib/ld-musl-aarch64.so.1"
 AGENT_FLAGS="--remap-path-prefix=$WORK/opendot=/opendot --remap-path-prefix=$WORK/home/.cargo=/cargo"
@@ -1331,7 +1335,7 @@ ul9_not_run() {
 }
 
 ul9_not_installed() {
-	for item in "$UL9_BIN" "$UL9_TXT" "$BUTTON_TXT" "$SAT_BIN" "$SAT_TXT" "$SAT_MODEL" "$SAT_NOTICE" "$SAT_LICENSE"; do
+	for item in "$UL9_BIN" "$UL9_TXT" "$BUTTON_TXT" "$SAT_BIN" "$SAT_TXT" "$SAT_MODEL" "$SAT_NOTICE" "$SAT_LICENSE" "$SAT_PROVENANCE" "$LOCAL_MODEL" "$NOTICE_DIR/local-LICENSE" "$NOTICE_DIR/local-NOTICE" "$NOTICE_DIR/local-PROVENANCE.json"; do
 		if [ -e "$WORK/target/$item" ] || [ -L "$WORK/target/$item" ]; then
 			return 1
 		fi
@@ -1845,13 +1849,24 @@ cat > "$WORK/opendot/tools/wake-word-models.sh" <<'STUB'
 set -eu
 echo "$*" >> "@WORK@/wake.calls"
 [ ! -e "@WORK@/wake.fail" ] || { echo "wake stub failure" >&2; exit 1; }
-[ "$1" = --okay-nabu ] || exit 2
+name=okay_nabu
+case "$1" in
+--okay-nabu) ;;
+--local)
+	name=local
+	shift
+	mkdir -p "$2"
+	[ -e "@WORK@/wake.nopin" ] || printf 'sha256=%064d\nname=okay_nabu_open\nphrase=Okay Nabu\ncutoff=230\n' 7 > "$2/PIN"
+	;;
+*) exit 2 ;;
+esac
 mkdir -p "$2"
-[ -e "@WORK@/wake.nomodel" ] || echo "model bytes" > "$2/okay_nabu.tflite"
+[ -e "@WORK@/wake.nomodel" ] || echo "model bytes" > "$2/$name.tflite"
 [ -e "@WORK@/wake.nolicense" ] || echo "licence bytes" > "$2/LICENSE"
+[ -e "@WORK@/wake.nonotice" ] || echo "notice bytes" > "$2/NOTICE"
+[ -e "@WORK@/wake.noprovenance" ] || echo "provenance bytes" > "$2/PROVENANCE.json"
 STUB
 sed -i "s#@WORK@#$WORK#g" "$WORK/opendot/tools/wake-word-models.sh"
-printf 'commit=40ff33f57f8fc6ad71a75ef085abbf742495b225\n' >> "$WORK/opendot/tools/wake-word-models.sh"
 mkdir -p "$WORK/opendot/tools/micprobe/kernel"
 printf 'CONFIG_GPIO_AMZNCPLD_MUTE_DIAG=y\n' > "$WORK/opendot/tools/micprobe/kernel/mute-diag.fragment"
 FRAGMENT=$WORK/opendot/tools/micprobe/kernel/mute-diag.fragment
@@ -1900,7 +1915,9 @@ check 'grep -qx "stub notices profile satellite, 3 log lines" "$WORK/target/$SAT
 check '[ "$(cat "$WORK/wake.calls")" = "--okay-nabu $WORK/cargo-build/opendot-satellite/wake-word" ]' "satellite: the model is fetched once, only okay_nabu, into the build directory"
 check '[ "$(cat "$WORK/target/$SAT_MODEL")" = "model bytes" ] && [ "$(stat -c %a "$WORK/target/$SAT_MODEL")" = 644 ] && [ ! -L "$WORK/target/$SAT_MODEL" ]' "satellite: the model is installed as 0644"
 check '[ "$(cat "$WORK/target/$SAT_LICENSE")" = "licence bytes" ] && [ "$(stat -c %a "$WORK/target/$SAT_LICENSE")" = 644 ]' "satellite: the model licence is installed with the notices"
-check 'grep -q "Open Home Foundation" "$WORK/target/$SAT_NOTICE" && grep -q "github.com/esphome/micro-wake-word-models" "$WORK/target/$SAT_NOTICE" && grep -q "commit 40ff33f57f8fc6ad71a75ef085abbf742495b225" "$WORK/target/$SAT_NOTICE" && grep -q "SHA-256: $(sha256sum < "$WORK/target/$SAT_MODEL" | cut -d" " -f1)" "$WORK/target/$SAT_NOTICE" && grep -q Apache-2.0 "$WORK/target/$SAT_NOTICE" && grep -q unmodified "$WORK/target/$SAT_NOTICE" && [ "$(stat -c %a "$WORK/target/$SAT_NOTICE")" = 644 ]' "satellite: the model notice names the holder, the source, the hash, the licence and that it is unmodified"
+check '[ "$(cat "$WORK/target/$SAT_NOTICE")" = "notice bytes" ] && [ "$(stat -c %a "$WORK/target/$SAT_NOTICE")" = 644 ]' "satellite: the upstream notice is installed unmodified"
+check '[ "$(cat "$WORK/target/$SAT_PROVENANCE")" = "provenance bytes" ] && [ "$(stat -c %a "$WORK/target/$SAT_PROVENANCE")" = 644 ]' "satellite: the provenance is installed beside the notice"
+check '! grep -q OPENDOT_WAKE_WORD_PIN "$WORK/ul9.env"' "satellite: the stock model adds no pin to the build"
 check '[ ! -e "$WORK/target/etc/opendot/name" ] && [ ! -e "$WORK/target/etc/opendot/satellite.args" ] && [ ! -e "$WORK/target/etc/opendot/api.key" ] && [ -f "$WORK/target/etc/opendot/keep.conf" ]' "satellite: stray name and options files are removed from the target like the key"
 check '[ "$(find "$WORK/target/usr/share/opendot" -type f | wc -l)" -eq 1 ]' "satellite: the model is the only file under usr/share/opendot"
 
@@ -1961,12 +1978,12 @@ check 'ul9_refused' "satellite: the stock loader configuration is refused before
 satellite_config_restore
 
 satellite_config
-for marker in fail nomodel nolicense; do
+for marker in fail nomodel nolicense nonotice noprovenance; do
 	: > "$WORK/wake.$marker"
 	post_satellite_toolchain 1
 	status=$?
 	check 'status_nonzero && [ ! -e "$WORK/target/$SAT_MODEL" ] && [ ! -e "$WORK/target/$SAT_NOTICE" ]' "satellite: the build stops without installing the model when the fetch is $marker"
-	rm -f "$WORK/wake.fail" "$WORK/wake.nomodel" "$WORK/wake.nolicense"
+	rm -f "${WORK:?}/wake.${marker:?}"
 done
 post_satellite_toolchain 1
 status=$?
@@ -1974,7 +1991,55 @@ check 'status_zero && [ -f "$WORK/target/$SAT_MODEL" ]' "satellite: the build pa
 post_satellite_toolchain 1 OPENDOT_IMPROV=1 OPENDOT_BOOT_OBSERVER=1 OPENDOT_AGENT_HTTPS=1
 status=$?
 check 'status_zero && [ -f "$WORK/target/$SAT_BIN" ] && [ -f "$WORK/target/$SAT_MODEL" ] && [ -f "$WORK/target/$IMPROV_BIN" ] && [ -f "$WORK/target/$OBSERVER_BIN" ]' "satellite: it builds together with Improv, the observer and HTTPS"
+
+: > "$WORK/wake.calls"
+post_satellite_toolchain 1 OPENDOT_WAKE_WORD=local
+status=$?
+check 'status_zero && [ "$(cat "$WORK/target/$LOCAL_MODEL")" = "model bytes" ] && [ "$(stat -c %a "$WORK/target/$LOCAL_MODEL")" = 644 ] && [ ! -e "$WORK/target/$SAT_MODEL" ] && [ ! -e "$WORK/target/$SAT_NOTICE" ]' "satellite: a local model replaces the stock one"
+check 'grep -q "^--local $WORK/emptylocal/wake-word-local $WORK/cargo-build/opendot-satellite/wake-word-local$" "$WORK/wake.calls" && [ "$(wc -l < "$WORK/wake.calls")" -eq 1 ]' "satellite: a local model comes only from the local directory"
+check '[ "$(cat "$WORK/target/$NOTICE_DIR/local-NOTICE")" = "notice bytes" ] && [ "$(cat "$WORK/target/$NOTICE_DIR/local-LICENSE")" = "licence bytes" ] && [ "$(cat "$WORK/target/$NOTICE_DIR/local-PROVENANCE.json")" = "provenance bytes" ]' "satellite: a local model brings its own notices"
+check '[ "$(ul9_env OPENDOT_WAKE_WORD_PIN_SHA256)" = "$(printf %064d 7)" ] && [ "$(ul9_env OPENDOT_WAKE_WORD_PIN_NAME)" = okay_nabu_open ] && [ "$(ul9_env OPENDOT_WAKE_WORD_PIN_PHRASE)" = "Okay Nabu" ] && [ "$(ul9_env OPENDOT_WAKE_WORD_PIN_CUTOFF)" = 230 ]' "satellite: the agent is built with the pin of the local model"
+check '! grep -q OPENDOT_WAKE_WORD_PIN "$WORK/cargo.env"' "satellite: the default agent gets no pin"
+KEEP_TARGET=1
+post_satellite_toolchain 1
+status=$?
+KEEP_TARGET=
+check 'status_zero && [ -f "$WORK/target/$SAT_MODEL" ] && [ ! -e "$WORK/target/$LOCAL_MODEL" ] && [ ! -e "$WORK/target/$NOTICE_DIR/local-NOTICE" ]' "satellite: going back to the stock model removes the local one"
+for marker in fail nomodel nolicense nonotice noprovenance nopin; do
+	: > "$WORK/wake.$marker"
+	post_satellite_toolchain 1 OPENDOT_WAKE_WORD=local
+	status=$?
+	check 'status_nonzero && [ ! -e "$WORK/target/$LOCAL_MODEL" ] && [ ! -e "$WORK/target/$SAT_MODEL" ]' "satellite: a local model that is $marker stops the build and nothing falls back to the stock one"
+	rm -f "${WORK:?}/wake.${marker:?}"
+done
+post_satellite_toolchain 0 OPENDOT_WAKE_WORD=local
+status=$?
+expect_missing="OPENDOT_WAKE_WORD=local needs OPENDOT_SATELLITE=1"
+check 'ul9_refused' "satellite: a local model without the satellite is refused"
+for value in "" 1 okay_nabu "local "; do
+	post_satellite_toolchain 1 OPENDOT_WAKE_WORD="$value"
+	status=$?
+	expect_missing="OPENDOT_WAKE_WORD must be stock or local"
+	check 'ul9_refused' "satellite: post-build refuses OPENDOT_WAKE_WORD='$value' before cargo"
+done
 satellite_config_restore
+
+for value in "" 1 okay_nabu "local "; do
+	run_build_image env OPENDOT_SATELLITE=1 OPENDOT_WAKE_WORD="$value" "$SHELL_UNDER_TEST" "$BUILD_IMAGE" all
+	status=$?
+	check 'status_nonzero && [ ! -e "$WORK/docker.log" ] && grep -q "OPENDOT_WAKE_WORD must be stock or local" "$WORK/image.out"' "build-image refuses OPENDOT_WAKE_WORD='$value' before any docker call"
+done
+run_build_image env OPENDOT_WAKE_WORD=local "$SHELL_UNDER_TEST" "$BUILD_IMAGE" all
+status=$?
+check 'status_nonzero && [ ! -e "$WORK/docker.log" ] && grep -q "OPENDOT_WAKE_WORD=local needs OPENDOT_SATELLITE=1" "$WORK/image.out"' "build-image refuses a local model without the satellite"
+run_build_image env OPENDOT_SATELLITE=1 OPENDOT_WAKE_WORD=local "$SHELL_UNDER_TEST" "$BUILD_IMAGE" all
+status=$?
+check 'status_nonzero && [ ! -e "$WORK/docker.log" ] && grep -q "needs a trained model in $WORK/none/wake-word-local" "$WORK/image.out"' "build-image refuses a local model that is not there"
+mkdir -p "$WORK/with-local/wake-word-local"
+echo '{}' > "$WORK/with-local/wake-word-local/provenance.json"
+run_build_image env OPENDOT_SATELLITE=1 OPENDOT_WAKE_WORD=local OPENDOT_LOCAL_DIR="$WORK/with-local" "$SHELL_UNDER_TEST" "$BUILD_IMAGE" all
+status=$?
+check 'status_zero && run_logged | grep -qx OPENDOT_WAKE_WORD=local && run_logged | grep -qx "$WORK/with-local:/local:ro"' "build-image passes OPENDOT_WAKE_WORD=local with the read-only local directory"
 
 mkdir "$WORK/wake-stub"
 cat > "$WORK/wake-stub/curl" <<'STUB'
@@ -1995,14 +2060,31 @@ sed -i "s#@WORK@#$WORK#g" "$WORK/wake-stub/curl"
 chmod 755 "$WORK/wake-stub/curl" "$WORK/wake-stub/sha256sum"
 REAL_WAKE=$ROOT/tools/wake-word-models.sh
 rm -f "$WORK/curl.urls"
-PATH=$WORK/wake-stub:$PATH "$SHELL_UNDER_TEST" "$REAL_WAKE" --okay-nabu "$WORK/wake-out" > /dev/null 2>&1
+PATH=$WORK/wake-stub:$PATH "$SHELL_UNDER_TEST" "$REAL_WAKE" --okay-nabu "$WORK/wake-out" > "$WORK/wake.log" 2>&1
 status=$?
-check 'status_zero && [ "$(sed "s#.*/##" "$WORK/curl.urls" | tr "\n" " ")" = "LICENSE okay_nabu.tflite " ]' "wake-word-models: --okay-nabu fetches only the licence and okay_nabu"
+check 'status_zero && [ "$(sed "s#.*/##" "$WORK/curl.urls" | tr "\n" " ")" = "LICENSE NOTICE okay_nabu.tflite " ]' "wake-word-models: --okay-nabu fetches only the licence, the notice and okay_nabu"
+check '! grep -v "^https://raw.githubusercontent.com/esphome/micro-wake-word-models/40ff33f57f8fc6ad71a75ef085abbf742495b225/" "$WORK/curl.urls"' "wake-word-models: every file comes from the pinned commit"
+cat > "$WORK/provenance.py" <<'PYTHON'
+import json
+import sys
+
+data = json.load(open(sys.argv[1]))
+corpus = data["training_corpus"]
+assert data["kind"] == "stock"
+assert [model["name"] for model in data["models"]] == sys.argv[2:]
+for model in data["models"]:
+    assert model["license"] == "Apache-2.0" and model["url"].startswith("https://") and len(model["sha256"]) == 64
+assert corpus["documented_non_commercial"] is True
+assert {"name": "WHAM!", "license": "CC-BY-NC-4.0", "documented_non_commercial": True} in corpus["corpora"]
+PYTHON
+check 'python3 -I "$WORK/provenance.py" "$WORK/wake-out/PROVENANCE.json" okay_nabu' "wake-word-models: the provenance names the model, its source, licence and hash and the WHAM! terms"
+check 'grep -q "WHAM! (CC BY-NC 4.0)" "$WORK/wake.log"' "wake-word-models: it says on stderr that WHAM! is among the training data"
 rm -f "$WORK/curl.urls"
 rm -rf "$WORK/wake-out"
 PATH=$WORK/wake-stub:$PATH "$SHELL_UNDER_TEST" "$REAL_WAKE" "$WORK/wake-out" > /dev/null 2>&1
 status=$?
-check 'status_zero && [ "$(sed "s#.*/##" "$WORK/curl.urls" | tr "\n" " ")" = "LICENSE okay_nabu.tflite hey_jarvis.tflite hey_mycroft.tflite " ]' "wake-word-models: without the option it still fetches all models"
+check 'status_zero && [ "$(sed "s#.*/##" "$WORK/curl.urls" | tr "\n" " ")" = "LICENSE NOTICE okay_nabu.tflite hey_jarvis.tflite hey_mycroft.tflite " ]' "wake-word-models: without the option it still fetches all models"
+check 'python3 -I "$WORK/provenance.py" "$WORK/wake-out/PROVENANCE.json" okay_nabu hey_jarvis hey_mycroft' "wake-word-models: the provenance lists all three models"
 rm -rf "$WORK/wake-out"
 PATH=$WORK/wake-stub:$PATH "$SHELL_UNDER_TEST" "$REAL_WAKE" > /dev/null 2>&1
 status=$?
@@ -2020,6 +2102,19 @@ chmod 755 "$WORK/wake-bad/curl"
 PATH=$WORK/wake-bad:$PATH "$SHELL_UNDER_TEST" "$REAL_WAKE" --okay-nabu "$WORK/wake-out2" > /dev/null 2>&1
 status=$?
 check 'status_nonzero' "wake-word-models: a download that does not match its hash fails"
+check '[ -z "$(ls -A "$WORK/wake-out2")" ]' "wake-word-models: a refused download leaves nothing behind"
+mkdir "$WORK/wake-out3"
+echo target > "$WORK/wake-target"
+ln -s "$WORK/wake-target" "$WORK/wake-out3/NOTICE"
+PATH=$WORK/wake-stub:$PATH "$SHELL_UNDER_TEST" "$REAL_WAKE" --okay-nabu "$WORK/wake-out3" > /dev/null 2>&1
+status=$?
+check 'status_zero && [ ! -L "$WORK/wake-out3/NOTICE" ] && [ "$(cat "$WORK/wake-target")" = target ]' "wake-word-models: a planted link is replaced and never written through"
+for arguments in "--local" "--local x" "--other x" "--okay-nabu" "a b"; do
+	# shellcheck disable=SC2086
+	"$SHELL_UNDER_TEST" "$REAL_WAKE" $arguments > "$WORK/wake.log" 2>&1
+	status=$?
+	check '[ "$status" -eq 2 ] && grep -q Usage "$WORK/wake.log"' "wake-word-models: it refuses the arguments '$arguments'"
+done
 
 DATA_FILES="usr/bin/opendot-data-save etc/init.d/S42opendot-data etc/opendot/writable-data $NOTICE_DIR/datastore-crates.txt"
 

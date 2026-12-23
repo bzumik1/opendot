@@ -1,6 +1,7 @@
 /target/
 /bootctl-ubi/target/
 __pycache__/
+/tools/wake-word-train/harness/target/
 .DS_Store
 .env
 .env.*
@@ -34,6 +35,12 @@ id_rsa*
 .mypy_cache/
 .pytest_cache/
 .ruff_cache/
+*.flac
+*.h5
+*.keras
+*.npy
+*.npz
+*.onnx
 /local/
 /backups/
 /out/

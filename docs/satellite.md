@@ -15,6 +15,7 @@ OPENDOT_SATELLITE=1 tools/build-image.sh
 - It implies `OPENDOT_MUTE_DIAG=1` (the kernel diagnostic, see [mic.md](mic.md)). Use a separate `OPENDOT_OUT`, or run `tools/build-image.sh linux-dirclean`, when switching.
 - `post-build.sh` refuses to continue if the mute diagnostics fragment is not in the Buildroot configuration.
 - The Image workflow has the matching input `satellite`.
+- `OPENDOT_WAKE_WORD` chooses the model: `stock` (the default) or `local`, a model from [wake-word-training.md](wake-word-training.md#putting-the-model-into-an-image) in `local/wake-word-local`. `local` needs `OPENDOT_SATELLITE=1`. The shipped recipe does not give an installable model yet.
 
 ## What the image contains
 
@@ -23,10 +24,13 @@ OPENDOT_SATELLITE=1 tools/build-image.sh
 | `/usr/bin/opendot-agent` | the default static agent, as in every image |
 | `/usr/bin/opendot-agent-satellite` | the agent built with the cargo features `satellite`, `announce-https` and `speaker-output`, dynamically linked with libasound |
 | `/usr/share/opendot/wake-word/okay_nabu.tflite` | the wake word model (0644) |
-| `/usr/share/licenses/opendot-agent/okay_nabu-LICENSE`, `okay_nabu-NOTICE` | Apache-2.0 text and the notice: © 2024-2026 Open Home Foundation, source and commit, SHA-256, unmodified |
+| `/usr/share/licenses/opendot-agent/okay_nabu-LICENSE`, `okay_nabu-NOTICE` | the publisher's Apache-2.0 text and `NOTICE`, unmodified |
+| `/usr/share/licenses/opendot-agent/okay_nabu-PROVENANCE.json` | source and commit, SHA-256, licence, and the training data the publisher documents, WHAM! (CC BY-NC 4.0) among it |
 | `/usr/share/licenses/opendot-agent/satellite-crates.txt` | [agent notices](agent-notices.md) for the satellite profile |
 
-The model is never committed. The build fetches it with `tools/wake-word-models.sh --okay-nabu DIR`, which checks the SHA-256 of the model and of the licence, and caches it in the build directory. A hash mismatch or a missing file stops the build. See [wake-word.md](wake-word.md) for the model, its licence and the training data.
+The model is never committed. The build fetches it with `tools/wake-word-models.sh --okay-nabu DIR`, which checks the SHA-256 of the model, the licence and the notice, and caches them in the build directory. A hash mismatch or a missing file stops the build. See [wake-word.md](wake-word.md) for the model, its licence and the training data.
+
+With `OPENDOT_WAKE_WORD=local` the four files are called `local.tflite`, `local-LICENSE`, `local-NOTICE` and `local-PROVENANCE.json`, and the stock ones are absent. The build runs `tools/wake-word-models.sh --local`, which refuses a bundle with a source that is not on the allow-list, and compiles the SHA-256, name, phrase and cutoff of that model into the satellite agent. The agent loads no other file under that path. `tools/check-wake-word-image.sh ROOT stock|local|none` checks the files of an unpacked image; `tools/check-observer-image.sh` runs it on the SquashFS.
 
 An image without the option contains none of these files; the build removes stale ones.
 
@@ -37,6 +41,8 @@ An image without the option contains none of these files; the build removes stal
 ```
 opendot-agent serve --interface wlan0 --listen 0.0.0.0:6053 --encryption-key-file KEY --mdns wlan0 --name-file /etc/opendot/name --voice ul9 --wake-word /usr/share/opendot/wake-word/okay_nabu.tflite
 ```
+
+If the image has `local.tflite`, that path takes its place.
 
 Without a key the agent runs plaintext on loopback with no voice. Without a readable model, `--wake-word` is left out. A model that is readable but does not load does not stop the service: it logs `wake word: off, …; only the button starts Assist`. A missing or invalid name file falls back to the default name. `opendot-agent check` reads the same name file.
 

@@ -1,0 +1,69 @@
+{
+  "schema": 1,
+  "title": "microWakeWord",
+  "license": "Apache-2.0",
+  "url": "https://github.com/OHF-Voice/micro-wake-word",
+  "commit": "4665173cd35f1cff9a61e06fc427f124766c488e",
+  "files": [
+    {
+      "name": "LICENSE",
+      "url": "https://raw.githubusercontent.com/OHF-Voice/micro-wake-word/4665173cd35f1cff9a61e06fc427f124766c488e/LICENSE",
+      "size": 11357,
+      "sha256": "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"
+    },
+    {
+      "name": "microwakeword/__init__.py",
+      "url": "https://raw.githubusercontent.com/OHF-Voice/micro-wake-word/4665173cd35f1cff9a61e06fc427f124766c488e/microwakeword/__init__.py",
+      "size": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "name": "microwakeword/mixednet.py",
+      "url": "https://raw.githubusercontent.com/OHF-Voice/micro-wake-word/4665173cd35f1cff9a61e06fc427f124766c488e/microwakeword/mixednet.py",
+      "size": 12473,
+      "sha256": "64ba771d4e523170e85f9f5921c94c6a61c4609da714707582a8d631db2b595d"
+    },
+    {
+      "name": "microwakeword/utils.py",
+      "url": "https://raw.githubusercontent.com/OHF-Voice/micro-wake-word/4665173cd35f1cff9a61e06fc427f124766c488e/microwakeword/utils.py",
+      "size": 13897,
+      "sha256": "7d0c9200079772302a5320944c7d3b93ec4e7a83ee560e1734a3e8d8d2bb8717"
+    },
+    {
+      "name": "microwakeword/layers/average_pooling2d.py",
+      "url": "https://raw.githubusercontent.com/OHF-Voice/micro-wake-word/4665173cd35f1cff9a61e06fc427f124766c488e/microwakeword/layers/average_pooling2d.py",
+      "size": 3585,
+      "sha256": "eca2f31dce4e98bbe75f4662ba1b643bc29c32970d4c519b0bd8f227b4b16089"
+    },
+    {
+      "name": "microwakeword/layers/delay.py",
+      "url": "https://raw.githubusercontent.com/OHF-Voice/micro-wake-word/4665173cd35f1cff9a61e06fc427f124766c488e/microwakeword/layers/delay.py",
+      "size": 5646,
+      "sha256": "cbb8bf0bac7f7bfe95398677c49940c7f8600c98c2bdd48ab21a439dfeaad2c8"
+    },
+    {
+      "name": "microwakeword/layers/modes.py",
+      "url": "https://raw.githubusercontent.com/OHF-Voice/micro-wake-word/4665173cd35f1cff9a61e06fc427f124766c488e/microwakeword/layers/modes.py",
+      "size": 2199,
+      "sha256": "3d1788097cb16a4d9f6abb6c026e4183bd78d4f843e8b3b768cd70644c9b8bb0"
+    },
+    {
+      "name": "microwakeword/layers/stream.py",
+      "url": "https://raw.githubusercontent.com/OHF-Voice/micro-wake-word/4665173cd35f1cff9a61e06fc427f124766c488e/microwakeword/layers/stream.py",
+      "size": 30993,
+      "sha256": "6a1923da1297c3c23aaa48482f13d151eceb814a94274b2d01a50b9f9f62f7c7"
+    },
+    {
+      "name": "microwakeword/layers/strided_drop.py",
+      "url": "https://raw.githubusercontent.com/OHF-Voice/micro-wake-word/4665173cd35f1cff9a61e06fc427f124766c488e/microwakeword/layers/strided_drop.py",
+      "size": 3083,
+      "sha256": "43a53ffafc7201dc2b3fda5b7fa117029996d717c71c58a4f9c0aed2d957111a"
+    },
+    {
+      "name": "microwakeword/layers/sub_spectral_normalization.py",
+      "url": "https://raw.githubusercontent.com/OHF-Voice/micro-wake-word/4665173cd35f1cff9a61e06fc427f124766c488e/microwakeword/layers/sub_spectral_normalization.py",
+      "size": 2359,
+      "sha256": "711b512a320cdb9d39a39bae12cea0aabb733a9799f3e6a7371d757e5a6178fd"
+    }
+  ]
+}

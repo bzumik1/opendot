@@ -37,6 +37,107 @@ pub const KNOWN: [Known; 3] = [
     },
 ];
 
+const NAME_LIMIT: usize = 32;
+const PHRASE_LIMIT: usize = 40;
+
+pub static LOCAL: Option<Known> = pin(
+    option_env!("OPENDOT_WAKE_WORD_PIN_SHA256"),
+    option_env!("OPENDOT_WAKE_WORD_PIN_NAME"),
+    option_env!("OPENDOT_WAKE_WORD_PIN_PHRASE"),
+    option_env!("OPENDOT_WAKE_WORD_PIN_CUTOFF"),
+);
+
+const fn pin(
+    sha256: Option<&'static str>,
+    name: Option<&'static str>,
+    phrase: Option<&'static str>,
+    cutoff: Option<&'static str>,
+) -> Option<Known> {
+    match (sha256, name, phrase, cutoff) {
+        (None, None, None, None) => None,
+        (Some(sha256), Some(name), Some(phrase), Some(cutoff)) => {
+            assert!(
+                is_digest(sha256),
+                "the wake word pin needs a lowercase SHA-256"
+            );
+            assert!(
+                is_name(name),
+                "the wake word pin needs a name of a-z, 0-9 and _"
+            );
+            assert!(is_phrase(phrase), "the wake word pin needs a plain phrase");
+            Some(Known {
+                name,
+                phrase,
+                sha256,
+                cutoff: parse_cutoff(cutoff),
+            })
+        }
+        _ => panic!("the wake word pin needs the hash, the name, the phrase and the cutoff"),
+    }
+}
+
+const fn is_digest(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !matches!(bytes[i], b'0'..=b'9' | b'a'..=b'f') {
+            return false;
+        }
+        i += 1;
+    }
+    bytes.len() == 64
+}
+
+const fn is_name(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !matches!(bytes[i], b'0'..=b'9' | b'a'..=b'z' | b'_') {
+            return false;
+        }
+        i += 1;
+    }
+    !bytes.is_empty() && bytes.len() <= NAME_LIMIT && bytes[0].is_ascii_lowercase()
+}
+
+const fn is_phrase(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !matches!(bytes[i], b'0'..=b'9' | b'a'..=b'z' | b'A'..=b'Z' | b' ' | b'\'') {
+            return false;
+        }
+        i += 1;
+    }
+    !bytes.is_empty()
+        && bytes.len() <= PHRASE_LIMIT
+        && bytes[0] != b' '
+        && bytes[bytes.len() - 1] != b' '
+}
+
+const fn parse_cutoff(text: &str) -> u8 {
+    let bytes = text.as_bytes();
+    assert!(
+        !bytes.is_empty() && bytes.len() <= 3 && bytes[0] != b'0',
+        "the wake word pin needs a cutoff from 128 to 254"
+    );
+    let mut value = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        assert!(
+            bytes[i].is_ascii_digit(),
+            "the wake word pin needs a cutoff from 128 to 254"
+        );
+        value = value * 10 + (bytes[i] - b'0') as u16;
+        i += 1;
+    }
+    assert!(
+        value >= 128 && value <= 254,
+        "the wake word pin needs a cutoff from 128 to 254"
+    );
+    value as u8
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Detection {
     pub probability: u8,
@@ -56,6 +157,18 @@ pub struct Detector {
 
 impl Detector {
     pub fn load(data: &[u8]) -> Result<Detector, String> {
+        Detector::load_from(data, KNOWN.iter().chain(&LOCAL))
+    }
+
+    #[cfg(feature = "evaluate")]
+    pub fn evaluate(data: &[u8], known: &'static Known) -> Result<Detector, String> {
+        Detector::load_from(data, std::iter::once(known))
+    }
+
+    fn load_from(
+        data: &[u8],
+        mut pinned: impl Iterator<Item = &'static Known>,
+    ) -> Result<Detector, String> {
         if data.len() > MAX_MODEL {
             return Err("the wake word model is too large".into());
         }
@@ -63,8 +176,7 @@ impl Detector {
             .iter()
             .map(|byte| format!("{byte:02x}"))
             .collect();
-        let known = KNOWN
-            .iter()
+        let known = pinned
             .find(|known| known.sha256 == digest)
             .ok_or("the wake word model is not one of the pinned ones")?;
         let mut model = Model::parse(data)?;
@@ -148,5 +260,77 @@ mod tests {
         }
         let error = Detector::load(&vec![0; MAX_MODEL + 1]).err().unwrap();
         assert!(error.contains("too large"), "{error}");
+    }
+
+    const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn a_complete_pin_is_accepted() {
+        assert!(pin(None, None, None, None).is_none());
+        let known = pin(
+            Some(DIGEST),
+            Some("okay_nabu_open"),
+            Some("Okay Nabu"),
+            Some("247"),
+        )
+        .unwrap();
+        assert_eq!(known.sha256, DIGEST);
+        assert_eq!(known.name, "okay_nabu_open");
+        assert_eq!(known.phrase, "Okay Nabu");
+        assert_eq!(known.cutoff, 247);
+    }
+
+    #[test]
+    fn an_incomplete_or_malformed_pin_is_refused() {
+        let good = [Some(DIGEST), Some("a"), Some("A"), Some("200")];
+        let refused = |at: usize, value: Option<&'static str>| {
+            let mut pins = good;
+            pins[at] = value;
+            std::panic::catch_unwind(|| pin(pins[0], pins[1], pins[2], pins[3])).is_err()
+        };
+        for at in 0..good.len() {
+            assert!(refused(at, None), "missing {at}");
+            assert!(refused(at, Some("")), "empty {at}");
+        }
+        for digest in [
+            &DIGEST[1..],
+            "0123456789ABCDEF0123456789abcdef0123456789abcdef0123456789abcdef",
+        ] {
+            assert!(refused(0, Some(digest)), "{digest}");
+        }
+        for name in [
+            "Okay",
+            "1a",
+            "_a",
+            "a-b",
+            "a/b",
+            "abcdefghijklmnopqrstuvwxyz0123456",
+        ] {
+            assert!(refused(1, Some(name)), "{name}");
+        }
+        for phrase in [
+            " A",
+            "A ",
+            "A\n",
+            "A\"",
+            "Á",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        ] {
+            assert!(refused(2, Some(phrase)), "{phrase}");
+        }
+        for cutoff in ["0", "127", "255", "256", "0200", "20x", "-20", "9999"] {
+            assert!(refused(3, Some(cutoff)), "{cutoff}");
+        }
+    }
+
+    #[test]
+    fn a_pin_adds_exactly_its_own_model() {
+        assert_eq!(
+            LOCAL.is_some(),
+            option_env!("OPENDOT_WAKE_WORD_PIN_SHA256").is_some()
+        );
+        if let Some(local) = &LOCAL {
+            assert!(KNOWN.iter().all(|known| known.sha256 != local.sha256));
+        }
     }
 }

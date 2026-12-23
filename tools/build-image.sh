@@ -19,6 +19,7 @@ mute_diag=${OPENDOT_MUTE_DIAG-0}
 satellite=${OPENDOT_SATELLITE-0}
 uboot_updates=${OPENDOT_UBOOT_UPDATES-0}
 writable_data=${OPENDOT_WRITABLE_DATA-0}
+wake_word=${OPENDOT_WAKE_WORD-stock}
 targets=${*:-all}
 revision=$(git -C "$repo" describe --always --dirty --abbrev=40 --exclude='*' 2> /dev/null || true)
 
@@ -147,6 +148,23 @@ if [ "$writable_data" = 1 ]; then
 		fi
 	done
 fi
+case "$wake_word" in
+stock) ;;
+local)
+	if [ "$satellite" != 1 ]; then
+		echo "OPENDOT_WAKE_WORD=local needs OPENDOT_SATELLITE=1" >&2
+		exit 1
+	fi
+	if [ ! -f "$local_dir/wake-word-local/provenance.json" ]; then
+		echo "OPENDOT_WAKE_WORD=local needs a trained model in $local_dir/wake-word-local; see docs/wake-word-training.md" >&2
+		exit 1
+	fi
+	;;
+*)
+	echo "OPENDOT_WAKE_WORD must be stock or local" >&2
+	exit 1
+	;;
+esac
 
 set --
 if [ -d "$local_dir" ]; then
@@ -186,6 +204,7 @@ docker run --rm \
 	-e OPENDOT_SATELLITE="$satellite" \
 	-e OPENDOT_UBOOT_UPDATES="$uboot_updates" \
 	-e OPENDOT_WRITABLE_DATA="$writable_data" \
+	-e OPENDOT_WAKE_WORD="$wake_word" \
 	-e OPENDOT_REVISION="$revision" \
 	"$IMAGE" sh -euc '
 		src=/out/buildroot-$BUILDROOT_VERSION

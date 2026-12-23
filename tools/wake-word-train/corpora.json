@@ -1,0 +1,714 @@
+{
+  "schema": 1,
+  "corpora": [
+    {
+      "id": "librispeech",
+      "title": "LibriSpeech ASR corpus",
+      "kind": "speech",
+      "license": "CC-BY-4.0",
+      "evidence_url": "https://www.openslr.org/12/",
+      "attribution": "Vassil Panayotov, Guoguo Chen, Daniel Povey and Sanjeev Khudanpur, LibriSpeech: an ASR corpus based on public domain audio books, ICASSP 2015. Read by LibriVox volunteers.",
+      "derived_from": [],
+      "files": [
+        {
+          "name": "train-clean-100.tar.gz",
+          "url": "https://openslr.elda.org/resources/12/train-clean-100.tar.gz",
+          "size": 6387309499,
+          "sha256": "d4ddd1d5a6ab303066f14971d768ee43278a5f2a0aa43dc716b0e64ecbbbf6e2"
+        },
+        {
+          "name": "dev-clean.tar.gz",
+          "url": "https://openslr.elda.org/resources/12/dev-clean.tar.gz",
+          "size": 337926286,
+          "sha256": "76f87d090650617fca0cac8f88b9416e0ebf80350acb97b343a85fa903728ab3"
+        },
+        {
+          "name": "dev-other.tar.gz",
+          "url": "https://openslr.elda.org/resources/12/dev-other.tar.gz",
+          "size": 314305928,
+          "sha256": "12661c48e8c3fe1de2c1caa4c3e135193bfb1811584f11f569dd12645aa84365"
+        },
+        {
+          "name": "test-clean.tar.gz",
+          "url": "https://openslr.elda.org/resources/12/test-clean.tar.gz",
+          "size": 346663984,
+          "sha256": "39fde525e59672dc6d1551919b1478f724438a95aa55f874b576be21967e6c23"
+        },
+        {
+          "name": "test-other.tar.gz",
+          "url": "https://openslr.elda.org/resources/12/test-other.tar.gz",
+          "size": 328757843,
+          "sha256": "d09c181bba5cf717b3dee7d4d592af11a3ee3a09e08ae025c5506f6ebe961c29"
+        }
+      ]
+    },
+    {
+      "id": "speech-commands",
+      "title": "Speech Commands v0.02",
+      "kind": "speech",
+      "license": "CC-BY-4.0",
+      "evidence_url": "https://research.google/blog/launching-the-speech-commands-dataset/",
+      "attribution": "Pete Warden and the volunteers who recorded the words, Speech Commands: A Dataset for Limited-Vocabulary Speech Recognition, arXiv:1804.03209, 2018. Google.",
+      "derived_from": [],
+      "files": [
+        {
+          "name": "speech_commands_v0.02.tar.gz",
+          "url": "https://storage.googleapis.com/download.tensorflow.org/data/speech_commands_v0.02.tar.gz",
+          "size": 2428923189,
+          "sha256": "af14739ee7dc311471de98f5f9d2c9191b18aedfe957f4a6ff791c709868ff58"
+        }
+      ]
+    },
+    {
+      "id": "demand",
+      "title": "DEMAND: Diverse Environments Multichannel Acoustic Noise Database",
+      "kind": "noise",
+      "license": "CC-BY-4.0",
+      "evidence_url": "https://zenodo.org/records/1227121",
+      "attribution": "Joachim Thiemann, Nobutaka Ito and Emmanuel Vincent, DEMAND: a collection of multi-channel recordings of acoustic noise in diverse environments, 2013.",
+      "derived_from": [],
+      "files": [
+        {
+          "name": "DKITCHEN_16k.zip",
+          "url": "https://zenodo.org/records/1227121/files/DKITCHEN_16k.zip",
+          "size": 110501049,
+          "sha256": "9d68e46d2709847c59580770e2f8aa160607ebff7475788174aa1080332cc845"
+        },
+        {
+          "name": "DLIVING_16k.zip",
+          "url": "https://zenodo.org/records/1227121/files/DLIVING_16k.zip",
+          "size": 80170627,
+          "sha256": "2b1726fe06e41551ce2397f2aaf3e4fb692c912d81914b04708df0bbb5252338"
+        },
+        {
+          "name": "DWASHING_16k.zip",
+          "url": "https://zenodo.org/records/1227121/files/DWASHING_16k.zip",
+          "size": 102343250,
+          "sha256": "f687c0806b0e9731b71a9c01c6134a21330efc5fa4aa7ee97cf4df276ad1dae1"
+        },
+        {
+          "name": "NFIELD_16k.zip",
+          "url": "https://zenodo.org/records/1227121/files/NFIELD_16k.zip",
+          "size": 86536782,
+          "sha256": "b7ef25d2af0d9ff0b8b1e359aba3f928f59b966b87009c2aed53df93e57856e3"
+        },
+        {
+          "name": "NPARK_16k.zip",
+          "url": "https://zenodo.org/records/1227121/files/NPARK_16k.zip",
+          "size": 86029332,
+          "sha256": "80e12fa245eb7c035efc9add749620aa4efbf79ab4a8c0ead76d734cc7bc3f1b"
+        },
+        {
+          "name": "NRIVER_16k.zip",
+          "url": "https://zenodo.org/records/1227121/files/NRIVER_16k.zip",
+          "size": 98689565,
+          "sha256": "98e3a3f05a7234ea07619d965bafeea68a100bbce5c9269b7487393e3b559660"
+        },
+        {
+          "name": "OHALLWAY_16k.zip",
+          "url": "https://zenodo.org/records/1227121/files/OHALLWAY_16k.zip",
+          "size": 77941854,
+          "sha256": "4d5ef858a05954f03340048131f60a2004b7b28afc65f7bd2301636a7002d6cb"
+        },
+        {
+          "name": "OMEETING_16k.zip",
+          "url": "https://zenodo.org/records/1227121/files/OMEETING_16k.zip",
+          "size": 82703355,
+          "sha256": "512016cad3a42511a0fb7e3c74d6924e6efde4921a6101361f1306bf90bf2e5a"
+        },
+        {
+          "name": "OOFFICE_16k.zip",
+          "url": "https://zenodo.org/records/1227121/files/OOFFICE_16k.zip",
+          "size": 88995191,
+          "sha256": "7570c952f621990d0d71b8398107d9a78066254f883a5569abec9c233ffda358"
+        },
+        {
+          "name": "PCAFETER_16k.zip",
+          "url": "https://zenodo.org/records/1227121/files/PCAFETER_16k.zip",
+          "size": 107431494,
+          "sha256": "89be7194b83cd583c4b12f4bf7c19e9cf0e612b95312e9f4aedc968cd811bcd5"
+        },
+        {
+          "name": "PRESTO_16k.zip",
+          "url": "https://zenodo.org/records/1227121/files/PRESTO_16k.zip",
+          "size": 111292815,
+          "sha256": "cfd2e13998fac36aa5628070e08261deb7993dada302dc00a76aaf4e02ee4166"
+        },
+        {
+          "name": "PSTATION_16k.zip",
+          "url": "https://zenodo.org/records/1227121/files/PSTATION_16k.zip",
+          "size": 119441094,
+          "sha256": "f19565b7b1d089bd89cb0d7178af77b052b59a15502229424fe36ddc9d379f1b"
+        },
+        {
+          "name": "SPSQUARE_16k.zip",
+          "url": "https://zenodo.org/records/1227121/files/SPSQUARE_16k.zip",
+          "size": 110928528,
+          "sha256": "82e90754aff6720d3d0dfb5ad076b972750b5e79c797f945e242aaa1de259eec"
+        },
+        {
+          "name": "STRAFFIC_16k.zip",
+          "url": "https://zenodo.org/records/1227121/files/STRAFFIC_16k.zip",
+          "size": 118572691,
+          "sha256": "2df9b444afb3b789df92d96cb6f58a50653cdbbbe7e7e74fcd9de2af6385fbea"
+        },
+        {
+          "name": "TBUS_16k.zip",
+          "url": "https://zenodo.org/records/1227121/files/TBUS_16k.zip",
+          "size": 128916709,
+          "sha256": "82e79983c91c69acbabf76d56b3fc75ab06e0f1c539eadaaf21d297987a97a5a"
+        },
+        {
+          "name": "TCAR_16k.zip",
+          "url": "https://zenodo.org/records/1227121/files/TCAR_16k.zip",
+          "size": 130045975,
+          "sha256": "6b48e45f273ea8d401b5ec97d22c864169684b0ad231bef4a1758922aa5daedc"
+        },
+        {
+          "name": "TMETRO_16k.zip",
+          "url": "https://zenodo.org/records/1227121/files/TMETRO_16k.zip",
+          "size": 126589090,
+          "sha256": "62deb6b1fbc412139c6b1f021869988aa9fae81b2861c4b2a4f87baa5addb49a"
+        }
+      ]
+    },
+    {
+      "id": "fsd50k",
+      "title": "FSD50K evaluation set, only the clips under CC0-1.0",
+      "kind": "noise",
+      "license": "CC-BY-4.0",
+      "evidence_url": "https://zenodo.org/records/4060432",
+      "attribution": "Eduardo Fonseca, Xavier Favory, Jordi Pons, Frederic Font and Xavier Serra, FSD50K: an Open Dataset of Human-Labeled Sound Events, 2020. Clips from Freesound; only clips whose uploader chose CC0 are used.",
+      "derived_from": [],
+      "files": [
+        {
+          "name": "FSD50K.eval_audio.z01",
+          "url": "https://zenodo.org/records/4060432/files/FSD50K.eval_audio.z01",
+          "size": 3221225472,
+          "sha256": "a1b776a5a9466a0cf17d0cb9a2a98f641454084f0292f511718aacb48e6c401d"
+        },
+        {
+          "name": "FSD50K.eval_audio.zip",
+          "url": "https://zenodo.org/records/4060432/files/FSD50K.eval_audio.zip",
+          "size": 3037675767,
+          "sha256": "e3d78e77115ff8d8df1ff3dae7ca5cd5864924c054561f61ba836764254bf50e"
+        },
+        {
+          "name": "FSD50K.metadata.zip",
+          "url": "https://zenodo.org/records/4060432/files/FSD50K.metadata.zip",
+          "size": 6700838,
+          "sha256": "9a738e032546f9a2c6e3d04566928d04a65fb79b422cc9d78bb781723537bd19"
+        },
+        {
+          "name": "FSD50K.doc.zip",
+          "url": "https://zenodo.org/records/4060432/files/FSD50K.doc.zip",
+          "size": 6984,
+          "sha256": "a5c314ad2bf93d01b5921aa4270c70c90e28ac9a283ba9f08167490e728deb85"
+        }
+      ],
+      "per_item": {
+        "file": "FSD50K.metadata.zip",
+        "member": "FSD50K.metadata/eval_clips_info_FSD50K.json",
+        "field": "license",
+        "allow": {
+          "http://creativecommons.org/publicdomain/zero/1.0/": "CC0-1.0"
+        }
+      }
+    },
+    {
+      "id": "sim-rir",
+      "title": "Simulated Room Impulse Response Database",
+      "kind": "rir",
+      "license": "Apache-2.0",
+      "evidence_url": "https://www.openslr.org/26/",
+      "attribution": "Tom Ko, Vijayaditya Peddinti, Daniel Povey, Michael L. Seltzer and Sanjeev Khudanpur, A study on data augmentation of reverberant speech for robust speech recognition, ICASSP 2017.",
+      "derived_from": [],
+      "files": [
+        {
+          "name": "sim_rir_16k.zip",
+          "url": "https://openslr.elda.org/resources/26/sim_rir_16k.zip",
+          "size": 178818025,
+          "sha256": "7a2c2e78ce03302bc7dfc1bd5a8a737b21d0776e89b9015f6e2e42300212f731"
+        }
+      ]
+    },
+    {
+      "id": "en_US-libritts-high",
+      "title": "Piper voice LibriTTS, 904 speakers",
+      "kind": "voice",
+      "license": "CC-BY-4.0",
+      "evidence_url": "https://huggingface.co/rhasspy/piper-voices/blob/97f2183611472245675bc257b5849a85ad0e853e/en/en_US/libritts/high/MODEL_CARD",
+      "attribution": "Heiga Zen, Viet Dang, Rob Clark, Yu Zhang, Ron J. Weiss, Ye Jia, Zhifeng Chen and Yonghui Wu, LibriTTS: A Corpus Derived from LibriSpeech for Text-to-Speech, Interspeech 2019.",
+      "derived_from": [
+        {
+          "title": "LibriTTS train-clean-360",
+          "license": "CC-BY-4.0",
+          "url": "https://www.openslr.org/60/",
+          "attribution": "Heiga Zen, Viet Dang, Rob Clark, Yu Zhang, Ron J. Weiss, Ye Jia, Zhifeng Chen and Yonghui Wu, LibriTTS: A Corpus Derived from LibriSpeech for Text-to-Speech, Interspeech 2019."
+        }
+      ],
+      "base_voice": "none",
+      "files": [
+        {
+          "name": "en_US-libritts-high.onnx",
+          "url": "https://huggingface.co/rhasspy/piper-voices/resolve/97f2183611472245675bc257b5849a85ad0e853e/en/en_US/libritts/high/en_US-libritts-high.onnx",
+          "size": 136673811,
+          "sha256": "9127a559e11603f10b366d1a20ac7426826081dbc521de4c2420c57728d73f0f"
+        },
+        {
+          "name": "en_US-libritts-high.onnx.json",
+          "url": "https://huggingface.co/rhasspy/piper-voices/resolve/97f2183611472245675bc257b5849a85ad0e853e/en/en_US/libritts/high/en_US-libritts-high.onnx.json",
+          "size": 20163,
+          "sha256": "2efdc6d7f954588b8180132cbd9b8001933fdd00932c92bc92fd0d2028a9eb3d"
+        },
+        {
+          "name": "MODEL_CARD",
+          "url": "https://huggingface.co/rhasspy/piper-voices/resolve/97f2183611472245675bc257b5849a85ad0e853e/en/en_US/libritts/high/MODEL_CARD",
+          "size": 255,
+          "sha256": "c478d826aae8a6332f69509271a56083b9ece014a993e16fc79cb94968106a5f"
+        }
+      ]
+    },
+    {
+      "id": "en_GB-vctk-medium",
+      "title": "Piper voice VCTK, 109 speakers",
+      "kind": "voice",
+      "license": "CC-BY-4.0",
+      "evidence_url": "https://huggingface.co/rhasspy/piper-voices/blob/97f2183611472245675bc257b5849a85ad0e853e/en/en_GB/vctk/medium/MODEL_CARD",
+      "attribution": "Junichi Yamagishi, Christophe Veaux and Kirsten MacDonald, CSTR VCTK Corpus 0.92, University of Edinburgh, 2019.",
+      "derived_from": [
+        {
+          "title": "CSTR VCTK Corpus 0.92",
+          "license": "CC-BY-4.0",
+          "url": "https://datashare.ed.ac.uk/handle/10283/3443",
+          "attribution": "Junichi Yamagishi, Christophe Veaux and Kirsten MacDonald, CSTR VCTK Corpus 0.92, University of Edinburgh, 2019."
+        },
+        {
+          "title": "Hi-Fi Multi-Speaker English TTS Dataset, reader 92 (base voice hifi_tts_92)",
+          "license": "CC-BY-4.0",
+          "url": "https://www.openslr.org/109/",
+          "attribution": "Evelina Bakhturina, Vitaly Lavrukhin, Boris Ginsburg and Yang Zhang, Hi-Fi Multi-Speaker English TTS Dataset, Interspeech 2021. Read by Cori Samuel."
+        }
+      ],
+      "base_voice": "hifi_tts_92",
+      "files": [
+        {
+          "name": "en_GB-vctk-medium.onnx",
+          "url": "https://huggingface.co/rhasspy/piper-voices/resolve/97f2183611472245675bc257b5849a85ad0e853e/en/en_GB/vctk/medium/en_GB-vctk-medium.onnx",
+          "size": 76972979,
+          "sha256": "fc3d92d266b1a6c03af2a38215e0eee430ca7fb360f641d7c3dcb17c7670c0f3"
+        },
+        {
+          "name": "en_GB-vctk-medium.onnx.json",
+          "url": "https://huggingface.co/rhasspy/piper-voices/resolve/97f2183611472245675bc257b5849a85ad0e853e/en/en_GB/vctk/medium/en_GB-vctk-medium.onnx.json",
+          "size": 8061,
+          "sha256": "8cc5a7678bf893c35cb6fde5d0812fb7e2b63e1eef54db250afd525277471f2d"
+        },
+        {
+          "name": "MODEL_CARD",
+          "url": "https://huggingface.co/rhasspy/piper-voices/resolve/97f2183611472245675bc257b5849a85ad0e853e/en/en_GB/vctk/medium/MODEL_CARD",
+          "size": 581,
+          "sha256": "ab7216e9aba1f493781c47fabab1078eeae2ea2b1ec29e41653249b007b959c0"
+        }
+      ]
+    },
+    {
+      "id": "en_US-hifi_tts_92-medium",
+      "title": "Piper voice Hi-Fi TTS reader 92",
+      "kind": "voice",
+      "license": "CC-BY-4.0",
+      "evidence_url": "https://huggingface.co/rhasspy/piper-voices/blob/97f2183611472245675bc257b5849a85ad0e853e/en/en_US/hifi_tts_92/medium/MODEL_CARD",
+      "attribution": "Evelina Bakhturina, Vitaly Lavrukhin, Boris Ginsburg and Yang Zhang, Hi-Fi Multi-Speaker English TTS Dataset, Interspeech 2021. Read by Cori Samuel.",
+      "derived_from": [
+        {
+          "title": "Hi-Fi Multi-Speaker English TTS Dataset, reader 92 (base voice hifi_tts_92)",
+          "license": "CC-BY-4.0",
+          "url": "https://www.openslr.org/109/",
+          "attribution": "Evelina Bakhturina, Vitaly Lavrukhin, Boris Ginsburg and Yang Zhang, Hi-Fi Multi-Speaker English TTS Dataset, Interspeech 2021. Read by Cori Samuel."
+        }
+      ],
+      "base_voice": "none",
+      "files": [
+        {
+          "name": "en_US-hifi_tts_92-medium.onnx",
+          "url": "https://huggingface.co/rhasspy/piper-voices/resolve/97f2183611472245675bc257b5849a85ad0e853e/en/en_US/hifi_tts_92/medium/en_US-hifi_tts_92-medium.onnx",
+          "size": 63221984,
+          "sha256": "14d19c09e5b08c9416ef856fd669118f91813b0772714e3d989adbd70f05ff91"
+        },
+        {
+          "name": "en_US-hifi_tts_92-medium.onnx.json",
+          "url": "https://huggingface.co/rhasspy/piper-voices/resolve/97f2183611472245675bc257b5849a85ad0e853e/en/en_US/hifi_tts_92/medium/en_US-hifi_tts_92-medium.onnx.json",
+          "size": 6409,
+          "sha256": "e593b75cb2795f02e3094831754746d1a9a5abfeb1f05f948c8d1753874e288b"
+        },
+        {
+          "name": "MODEL_CARD",
+          "url": "https://huggingface.co/rhasspy/piper-voices/resolve/97f2183611472245675bc257b5849a85ad0e853e/en/en_US/hifi_tts_92/medium/MODEL_CARD",
+          "size": 1422,
+          "sha256": "62cafa98605100626d876aadcfd3dfa961cac263fa338b1fe17fe0989545e700"
+        }
+      ]
+    },
+    {
+      "id": "en_GB-cori-medium",
+      "title": "Piper voice Cori",
+      "kind": "voice",
+      "license": "CC-BY-4.0",
+      "evidence_url": "https://huggingface.co/rhasspy/piper-voices/blob/97f2183611472245675bc257b5849a85ad0e853e/en/en_GB/cori/medium/MODEL_CARD",
+      "attribution": "Evelina Bakhturina, Vitaly Lavrukhin, Boris Ginsburg and Yang Zhang, Hi-Fi Multi-Speaker English TTS Dataset, Interspeech 2021. Read by Cori Samuel.",
+      "derived_from": [
+        {
+          "title": "Hi-Fi Multi-Speaker English TTS Dataset, reader 92 (base voice hifi_tts_92)",
+          "license": "CC-BY-4.0",
+          "url": "https://www.openslr.org/109/",
+          "attribution": "Evelina Bakhturina, Vitaly Lavrukhin, Boris Ginsburg and Yang Zhang, Hi-Fi Multi-Speaker English TTS Dataset, Interspeech 2021. Read by Cori Samuel."
+        }
+      ],
+      "base_voice": "hifi_tts_92",
+      "files": [
+        {
+          "name": "en_GB-cori-medium.onnx",
+          "url": "https://huggingface.co/rhasspy/piper-voices/resolve/97f2183611472245675bc257b5849a85ad0e853e/en/en_GB/cori/medium/en_GB-cori-medium.onnx",
+          "size": 63221984,
+          "sha256": "2e0a55e140de672aa19b182602b407607bd2e6c35fc6020c0b1516053c02e995"
+        },
+        {
+          "name": "en_GB-cori-medium.onnx.json",
+          "url": "https://huggingface.co/rhasspy/piper-voices/resolve/97f2183611472245675bc257b5849a85ad0e853e/en/en_GB/cori/medium/en_GB-cori-medium.onnx.json",
+          "size": 6354,
+          "sha256": "7204f5ead17759278419129290e51ebb414f09f7ac6cd0e567532592956bbbac"
+        },
+        {
+          "name": "MODEL_CARD",
+          "url": "https://huggingface.co/rhasspy/piper-voices/resolve/97f2183611472245675bc257b5849a85ad0e853e/en/en_GB/cori/medium/MODEL_CARD",
+          "size": 1171,
+          "sha256": "b1cdf93d1b0586941518677eb69c4ebd2db65573c57daeb7e45d3a658aae6cb8"
+        }
+      ]
+    },
+    {
+      "id": "en_US-joe-medium",
+      "title": "Piper voice Joe",
+      "kind": "voice",
+      "license": "CC0-1.0",
+      "evidence_url": "https://huggingface.co/rhasspy/piper-voices/blob/97f2183611472245675bc257b5849a85ad0e853e/en/en_US/joe/medium/MODEL_CARD",
+      "attribution": "Open Home Foundation voice datasets.",
+      "derived_from": [
+        {
+          "title": "OHF voice datasets, joe",
+          "license": "CC0-1.0",
+          "url": "https://github.com/OHF-Voice/voice-datasets",
+          "attribution": "Open Home Foundation voice datasets."
+        },
+        {
+          "title": "rdh recordings (base voice nl_BE rdh)",
+          "license": "CC0-1.0",
+          "url": "https://huggingface.co/rhasspy/piper-voices/blob/97f2183611472245675bc257b5849a85ad0e853e/nl/nl_BE/rdh/medium/MODEL_CARD",
+          "attribution": "Recordings by rdh, as named by the model card of the Piper voice nl_BE rdh."
+        }
+      ],
+      "base_voice": "rdh",
+      "files": [
+        {
+          "name": "en_US-joe-medium.onnx",
+          "url": "https://huggingface.co/rhasspy/piper-voices/resolve/97f2183611472245675bc257b5849a85ad0e853e/en/en_US/joe/medium/en_US-joe-medium.onnx",
+          "size": 63221984,
+          "sha256": "abf4b998e34045cbd00eaf050de2de620f81ded6eb8b85a24b022a1c2b3f08d2"
+        },
+        {
+          "name": "en_US-joe-medium.onnx.json",
+          "url": "https://huggingface.co/rhasspy/piper-voices/resolve/97f2183611472245675bc257b5849a85ad0e853e/en/en_US/joe/medium/en_US-joe-medium.onnx.json",
+          "size": 6284,
+          "sha256": "9b91a652090ffa8a49e36569afa9acc8ead2b3a22a950e8e6ca11914f3e85d56"
+        },
+        {
+          "name": "MODEL_CARD",
+          "url": "https://huggingface.co/rhasspy/piper-voices/resolve/97f2183611472245675bc257b5849a85ad0e853e/en/en_US/joe/medium/MODEL_CARD",
+          "size": 423,
+          "sha256": "4b319248135916e8f5433ce7a9fe5271026b05cb598bab05807b22cb17fd129b"
+        }
+      ]
+    },
+    {
+      "id": "en_US-mike-medium",
+      "title": "Piper voice Mike",
+      "kind": "voice",
+      "license": "CC0-1.0",
+      "evidence_url": "https://huggingface.co/rhasspy/piper-voices/blob/97f2183611472245675bc257b5849a85ad0e853e/en/en_US/mike/medium/MODEL_CARD",
+      "attribution": "Open Home Foundation voice datasets.",
+      "derived_from": [
+        {
+          "title": "OHF voice datasets, mike",
+          "license": "CC0-1.0",
+          "url": "https://github.com/OHF-Voice/voice-datasets",
+          "attribution": "Open Home Foundation voice datasets."
+        },
+        {
+          "title": "rdh recordings (base voice nl_BE rdh)",
+          "license": "CC0-1.0",
+          "url": "https://huggingface.co/rhasspy/piper-voices/blob/97f2183611472245675bc257b5849a85ad0e853e/nl/nl_BE/rdh/medium/MODEL_CARD",
+          "attribution": "Recordings by rdh, as named by the model card of the Piper voice nl_BE rdh."
+        }
+      ],
+      "base_voice": "rdh",
+      "files": [
+        {
+          "name": "en_US-mike-medium.onnx",
+          "url": "https://huggingface.co/rhasspy/piper-voices/resolve/97f2183611472245675bc257b5849a85ad0e853e/en/en_US/mike/medium/en_US-mike-medium.onnx",
+          "size": 63221984,
+          "sha256": "6876866e3dfadc7f044bc5e4fbac16c47b5a1e79eaec04e3bb0c2c6e9da8a857"
+        },
+        {
+          "name": "en_US-mike-medium.onnx.json",
+          "url": "https://huggingface.co/rhasspy/piper-voices/resolve/97f2183611472245675bc257b5849a85ad0e853e/en/en_US/mike/medium/en_US-mike-medium.onnx.json",
+          "size": 6282,
+          "sha256": "8c6e040667a91624501e4b30c460ef389ad3c995164788c89dd9522151ecbc4c"
+        },
+        {
+          "name": "MODEL_CARD",
+          "url": "https://huggingface.co/rhasspy/piper-voices/resolve/97f2183611472245675bc257b5849a85ad0e853e/en/en_US/mike/medium/MODEL_CARD",
+          "size": 424,
+          "sha256": "ea592884aef014bdb262cd40f8dc1bbdfa34872de4c444b3c3a56c4cdaa8dcb2"
+        }
+      ]
+    },
+    {
+      "id": "en_US-kathleen-medium",
+      "title": "Piper voice Kathleen",
+      "kind": "voice",
+      "license": "CC0-1.0",
+      "evidence_url": "https://huggingface.co/rhasspy/piper-voices/blob/97f2183611472245675bc257b5849a85ad0e853e/en/en_US/kathleen/medium/MODEL_CARD",
+      "attribution": "Open Home Foundation voice datasets.",
+      "derived_from": [
+        {
+          "title": "OHF voice datasets, kathleen",
+          "license": "CC0-1.0",
+          "url": "https://github.com/OHF-Voice/voice-datasets",
+          "attribution": "Open Home Foundation voice datasets."
+        },
+        {
+          "title": "Hi-Fi Multi-Speaker English TTS Dataset, reader 92 (base voice hifi_tts_92)",
+          "license": "CC-BY-4.0",
+          "url": "https://www.openslr.org/109/",
+          "attribution": "Evelina Bakhturina, Vitaly Lavrukhin, Boris Ginsburg and Yang Zhang, Hi-Fi Multi-Speaker English TTS Dataset, Interspeech 2021. Read by Cori Samuel."
+        }
+      ],
+      "base_voice": "hifi_tts_92",
+      "files": [
+        {
+          "name": "en_US-kathleen-medium.onnx",
+          "url": "https://huggingface.co/rhasspy/piper-voices/resolve/97f2183611472245675bc257b5849a85ad0e853e/en/en_US/kathleen/medium/en_US-kathleen-medium.onnx",
+          "size": 63221984,
+          "sha256": "173115e17ff8efb7aa895a4957fb0bccf7c6d9048d82f8c5821902a68f959cc3"
+        },
+        {
+          "name": "en_US-kathleen-medium.onnx.json",
+          "url": "https://huggingface.co/rhasspy/piper-voices/resolve/97f2183611472245675bc257b5849a85ad0e853e/en/en_US/kathleen/medium/en_US-kathleen-medium.onnx.json",
+          "size": 6285,
+          "sha256": "9cb87b28715abfe6d73a70df52283fe29849950ecce74d2c36556db91d93c124"
+        },
+        {
+          "name": "MODEL_CARD",
+          "url": "https://huggingface.co/rhasspy/piper-voices/resolve/97f2183611472245675bc257b5849a85ad0e853e/en/en_US/kathleen/medium/MODEL_CARD",
+          "size": 463,
+          "sha256": "d3b55579642e55fede59e8ba0c5c6463d0ce09841fbffad4f657b77db8f11320"
+        }
+      ]
+    }
+  ],
+  "rejected": [
+    {
+      "title": "WHAM! and WHAMR!",
+      "license": "CC-BY-NC-4.0",
+      "reason": "Non-commercial. The noise corpus behind the disclosure for the stock models.",
+      "evidence_url": "http://wham.whisper.ai/",
+      "match": [
+        "wham",
+        "wsj0"
+      ]
+    },
+    {
+      "title": "kahrendt/microwakeword precomputed features",
+      "license": "CC-BY-NC-4.0",
+      "reason": "Non-commercial, and made from WHAM!, FMA, CHiME-6, DiPCo, FSD50K, LibriSpeech and VOiCES. The upstream training notebook downloads it.",
+      "evidence_url": "https://huggingface.co/datasets/kahrendt/microwakeword",
+      "match": [
+        "kahrendt microwakeword",
+        "kahrendt"
+      ]
+    },
+    {
+      "title": "FMA: Free Music Archive",
+      "license": "per track",
+      "reason": "Every track has its own licence, many of them non-commercial or without derivatives.",
+      "evidence_url": "https://github.com/mdeff/fma",
+      "match": [
+        "fma",
+        "free music archive"
+      ]
+    },
+    {
+      "title": "CHiME-5 and CHiME-6",
+      "license": "CC-BY-SA-4.0",
+      "reason": "Share-alike.",
+      "evidence_url": "https://www.openslr.org/150/",
+      "match": [
+        "chime"
+      ]
+    },
+    {
+      "title": "DiPCo: Dinner Party Corpus",
+      "license": "CDLA-Permissive-1.0",
+      "reason": "Permissive, but not one of the allowed licences.",
+      "evidence_url": "https://zenodo.org/records/8122551",
+      "match": [
+        "dipco",
+        "dinner party"
+      ]
+    },
+    {
+      "title": "AudioSet",
+      "license": "CC-BY-4.0 for the labels only",
+      "reason": "The sound belongs to YouTube videos under other terms.",
+      "evidence_url": "https://research.google.com/audioset/",
+      "match": [
+        "audioset"
+      ]
+    },
+    {
+      "title": "UrbanSound8K",
+      "license": "CC-BY-NC-4.0",
+      "reason": "Non-commercial.",
+      "evidence_url": "https://zenodo.org/records/1203745",
+      "match": [
+        "urbansound",
+        "urbansound8k"
+      ]
+    },
+    {
+      "title": "ESC-50",
+      "license": "CC-BY-NC-3.0",
+      "reason": "Non-commercial.",
+      "evidence_url": "https://github.com/karolpiczak/ESC-50",
+      "match": [
+        "esc 50"
+      ]
+    },
+    {
+      "title": "MUSAN",
+      "license": "CC-BY-4.0",
+      "reason": "The licences of its parts were not checked one by one.",
+      "evidence_url": "https://www.openslr.org/17/",
+      "match": [
+        "musan"
+      ]
+    },
+    {
+      "title": "MIT IR Survey",
+      "license": "unknown",
+      "reason": "No licence is stated.",
+      "evidence_url": "https://mcdermottlab.mit.edu/Reverb/IR_Survey.html",
+      "match": [
+        "mit environmental impulse",
+        "ir survey",
+        "mit ir"
+      ]
+    },
+    {
+      "title": "CMU L2-ARCTIC and the voices made from it",
+      "license": "CC-BY-NC-4.0",
+      "reason": "Non-commercial.",
+      "evidence_url": "https://huggingface.co/rhasspy/piper-voices/blob/97f2183611472245675bc257b5849a85ad0e853e/en/en_US/l2arctic/medium/MODEL_CARD",
+      "match": [
+        "l2 arctic",
+        "l2arctic"
+      ]
+    },
+    {
+      "title": "Blizzard Lessac recordings and the voices made from them",
+      "license": "proprietary",
+      "reason": "Research licence only. Many Piper voices were tuned from the lessac voice.",
+      "evidence_url": "https://www.cstr.ed.ac.uk/projects/blizzard/2013/lessac_blizzard2013/license.html",
+      "match": [
+        "lessac",
+        "libritts_r medium"
+      ]
+    },
+    {
+      "title": "ARU speech corpus and the Piper voice made from it",
+      "license": "CC-BY-3.0",
+      "reason": "The Piper card says CC BY 4.0, but the record of the corpus says CC BY 3.0, which is not one of the allowed licences.",
+      "evidence_url": "https://datacat.liverpool.ac.uk/681/",
+      "match": [
+        "en_GB aru",
+        "aru speech"
+      ]
+    },
+    {
+      "title": "Sam non-binary voice files and the Piper voice made from them",
+      "license": "Apache-2.0",
+      "reason": "The files are under Apache-2.0, but the repository also has audio of other speakers for average models, described only as publicly available, and the card of the Piper voice does not say which files it was trained on.",
+      "evidence_url": "https://github.com/Sam-Accenture-Non-Binary-Voice/non-binary-voice-files",
+      "match": [
+        "en_US sam",
+        "sam accenture",
+        "non binary voice"
+      ]
+    },
+    {
+      "title": "Alba speech corpus and the Piper voice made from it",
+      "license": "CC-BY-4.0 with an added condition",
+      "reason": "The record adds a condition to CC BY 4.0: \"Any use derogatory to the voice talent is prohibited.\"",
+      "evidence_url": "https://datashare.ed.ac.uk/handle/10283/3270",
+      "match": [
+        "en_GB alba",
+        "alba speech",
+        "10283 3270"
+      ]
+    },
+    {
+      "title": "Piper voice ryan",
+      "license": "CC-BY-NC-SA-4.0",
+      "reason": "Non-commercial.",
+      "evidence_url": "https://huggingface.co/rhasspy/piper-voices/blob/97f2183611472245675bc257b5849a85ad0e853e/en/en_US/ryan/medium/MODEL_CARD",
+      "match": [
+        "en_US ryan",
+        "ryanspeech"
+      ]
+    },
+    {
+      "title": "Piper voices hfc_male and hfc_female",
+      "license": "CC-BY-NC-SA-4.0",
+      "reason": "Non-commercial.",
+      "evidence_url": "https://huggingface.co/rhasspy/piper-voices/blob/97f2183611472245675bc257b5849a85ad0e853e/en/en_US/hfc_male/medium/MODEL_CARD",
+      "match": [
+        "hfc_male",
+        "hfc_female",
+        "hifi captain"
+      ]
+    },
+    {
+      "title": "Piper voices northern_english_male and southern_english_female",
+      "license": "CC-BY-SA-4.0",
+      "reason": "Share-alike.",
+      "evidence_url": "https://www.openslr.org/83/",
+      "match": [
+        "northern_english",
+        "southern_english"
+      ]
+    },
+    {
+      "title": "Piper voices amy, danny, kusal, jenny_dioco and alan",
+      "license": "unknown",
+      "reason": "The terms of the recordings are not stated, custom or all rights reserved.",
+      "evidence_url": "https://huggingface.co/rhasspy/piper-voices",
+      "match": [
+        "en_US amy",
+        "en_US danny",
+        "en_US kusal",
+        "en_GB jenny",
+        "en_GB alan"
+      ]
+    }
+  ]
+}

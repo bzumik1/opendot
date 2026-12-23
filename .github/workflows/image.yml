@@ -55,6 +55,7 @@ on:
       - bootloader/u-boot/src/board/opendot/cannoli/**
       - bootctl-ubi/Cargo.*
       - tools/check-observer-image.sh
+      - tools/check-wake-word-image.sh
       - tools/wake-word-models.sh
       - tools/test-ul9-startup.sh
       - tools/check-ram-audio-fit.py

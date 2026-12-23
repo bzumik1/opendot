@@ -47,7 +47,7 @@ CI uploads no image, kernel or U-Boot binary: a published artifact is a distribu
 1. The complete output of Buildroot's `make legal-info` for the exact build, with the corresponding source of every GPL and LGPL part: Linux with all patches, BusyBox, `mtd-utils`, alsa-lib, alsa-utils and the rest. U-Boot is built outside Buildroot, so its source with the patches is a separate archive. The build configuration and signing instructions belong to it; the private key does not.
 2. `LICENCE.mediatek` with the Wi-Fi firmware, after a check of its redistribution terms.
 3. The notices of the agent, of the other Rust programs and of the observer ([agent-notices.md](agent-notices.md)).
-4. No wake word model. The models are Apache-2.0, but [some training data has non-commercial terms](wake-word.md): the WHAM! noise recordings are CC BY-NC 4.0. An image with a model is for the person who built it, and CI uploads nothing from such a build.
+4. No wake word model. The stock wake word models are Apache-2.0, © Open Home Foundation. The training data their publisher documents includes [WHAM!](https://wham.whisper.ai/), which is licensed CC BY-NC 4.0 (non-commercial). Whether that term reaches the weights is not settled law, and OpenDot takes no position on it. `OPENDOT_WAKE_WORD=local` builds an image with a model you trained yourself, only from CC0, CC BY 4.0, MIT and Apache-2.0 data; the shipped recipe does not reach its own limits yet ([wake-word-training.md](wake-word-training.md)). An image with a model is for the person who built it, and CI uploads nothing from such a build.
 5. For a binary under GPL-3.0, look at section 6 (installation information). It matters when a device is sold or handed over with the image, because production images start only with OpenDot's signature.
 
 ## The GPL-2.0-only boundary
@@ -104,6 +104,7 @@ Lab binaries that never leave the machine are not distributed, so they are not a
 | `tools/acoustic-emi-diag` | `MIT OR Apache-2.0` | no | no |
 | `tools/player-loop` | `MIT OR Apache-2.0` | no | no |
 | `datastore` | `MIT OR Apache-2.0` | no | no |
+| `tools/wake-word-train/harness` | `MIT OR Apache-2.0` | no | the wake word |
 | `wake-word` | `Apache-2.0 AND BSD-3-Clause` | no | is itself |
 | `bootctl`, `ota`, `ota-sim` | `GPL-2.0-or-later` | is itself | no |
 | `bootctl-ubi`, `bootctl-ubi/pair` and its four members | `GPL-2.0-or-later` | is itself | no |
@@ -128,7 +129,8 @@ Outside the crates, `custom_components/`, the scripts in `tools/`, the init scri
 | mtk-openwrt/u-boot `99042fe2`, `mtk-snand` | `GPL-2.0 OR BSD-3-Clause` for five files, GPL-2.0 for the others | Patches; source fetched at build time | In the fetched files |
 | TensorFlow v2.19.0 microfrontend | Apache-2.0 | Rewritten in `wake-word/src/frontend.rs` | `wake-word/NOTICE` with the changes named, and the text; complete |
 | KISS FFT | BSD-3-Clause | Its fixed-point transform, rewritten in the same file | The same; complete |
-| micro-wake-word-models `40ff33f5` | Apache-2.0 | Nothing in Git; three models downloaded with SHA-256 checks | Needed as soon as an image contains a model |
+| micro-wake-word-models `40ff33f5` | Apache-2.0 | Nothing in Git; three models downloaded with SHA-256 checks. The training data the publisher documents includes WHAM! (CC BY-NC 4.0) | `LICENSE` and `NOTICE` are fetched with SHA-256 checks and installed unmodified beside the model, with `PROVENANCE.json` |
+| micro-wake-word `4665173c` | Apache-2.0 | Nothing in Git; nine files downloaded with SHA-256 checks when somebody trains a model | Not in an image |
 | musl 1.2.5 | MIT, with BSD parts | Linked into the static agent | `agent/licenses/musl-COPYRIGHT`; complete |
 | Rust 1.100.0 standard library | `MIT OR Apache-2.0`, LLVM parts with exception | Linked into every Rust binary | Installed by the image build |
 | alsa-lib and GCC's runtime | LGPL-2.1-or-later; GPL-3.0-or-later with the runtime library exception | Shared libraries of the UL9 agents; fetched or from the toolchain | Buildroot `legal-info`; check the toolchain's part by hand |

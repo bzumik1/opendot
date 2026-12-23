@@ -66,6 +66,10 @@ jobs:
           python3 -I -B tools/test-lab-guard-texts.py
           python3 -I -B tools/test-bench-status.py
           python3 -I -B tools/test-bench-systems.py
+      - name: No model weights or audio in Git, and the wake word files of an image
+        run: |
+          python3 -I tools/check-model-files.py
+          sh tools/test-wake-word-image.sh
       - name: Check approval inputs before loading the pinned handover tools
         run: sh tools/test-approval-inputs.sh
       - name: Stage 1 lab harness self-test

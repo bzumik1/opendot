@@ -16,7 +16,7 @@ UL9_BIN=$TARGET/usr/bin/opendot-agent-ul9
 SATELLITE_BIN=$TARGET/usr/bin/opendot-agent-satellite
 WAKE_BUILD=$BUILD_DIR/opendot-satellite/wake-word
 WAKE_DIR=$TARGET/usr/share/opendot/wake-word
-WAKE_MODEL=$WAKE_DIR/okay_nabu.tflite
+WAKE_LOCAL_BUILD=$BUILD_DIR/opendot-satellite/wake-word-local
 MUTE_FRAGMENT=$OPENDOT/tools/micprobe/kernel/mute-diag.fragment
 
 AGENT_HTTPS=${OPENDOT_AGENT_HTTPS-0}
@@ -141,6 +141,25 @@ case "$SATELLITE" in
 	exit 1
 	;;
 esac
+WAKE_WORD=${OPENDOT_WAKE_WORD-stock}
+case "$WAKE_WORD" in
+stock)
+	WAKE_NAME=okay_nabu
+	WAKE_FROM=$WAKE_BUILD
+	;;
+local)
+	WAKE_NAME=local
+	WAKE_FROM=$WAKE_LOCAL_BUILD
+	if [ "$SATELLITE" != 1 ]; then
+		echo "post-build: OPENDOT_WAKE_WORD=local needs OPENDOT_SATELLITE=1" >&2
+		exit 1
+	fi
+	;;
+*)
+	echo "post-build: OPENDOT_WAKE_WORD must be stock or local" >&2
+	exit 1
+	;;
+esac
 if [ "$SATELLITE" = 1 ]; then
 	if [ "$UL9_RING" = 1 ] || [ "$UL9_BUTTON" = 1 ]; then
 		echo "post-build: OPENDOT_SATELLITE is incompatible with OPENDOT_UL9_RING=1 and OPENDOT_UL9_BUTTON=1" >&2
@@ -195,7 +214,7 @@ ul9_present() {
 	[ -e "$1" ] || [ -L "$1" ]
 }
 
-rm -f "$TARGET/usr/bin/opendot-agent-ul9" "$SATELLITE_BIN" "$WAKE_MODEL" "$UL9_BUILD"/ul9-*-cargo.json "$UL9_BUILD"/ul9-*-crates.txt \
+rm -f "$TARGET/usr/bin/opendot-agent-ul9" "$SATELLITE_BIN" "$WAKE_DIR/okay_nabu.tflite" "$WAKE_DIR/local.tflite" "$UL9_BUILD"/ul9-*-cargo.json "$UL9_BUILD"/ul9-*-crates.txt \
 	"$UL9_BUILD"/satellite-cargo.json "$UL9_BUILD"/satellite-crates.txt
 rmdir "$WAKE_DIR" "$TARGET/usr/share/opendot" 2> /dev/null || :
 if [ -n "$UL9_PROFILE" ]; then
@@ -312,10 +331,35 @@ if [ "$WRITABLE_DATA" = 1 ]; then
 		python3 -I tools/agent-notices.py datastore "$DATA_LOG" "$DATA_TXT"
 	)
 fi
+wake_pin() {
+	wake_value=$(sed -n "s/^$1=//p" "$WAKE_FROM/PIN")
+	[ -n "$wake_value" ] || ul9_fail "$WAKE_FROM/PIN has no $1"
+	printf '%s\n' "$wake_value"
+}
+if [ "$SATELLITE" = 1 ]; then
+	if [ "$WAKE_WORD" = local ]; then
+		sh "$OPENDOT/tools/wake-word-models.sh" --local "$LOCAL/wake-word-local" "$WAKE_FROM" || ul9_fail "the wake word model in $LOCAL/wake-word-local was refused"
+	else
+		sh "$OPENDOT/tools/wake-word-models.sh" --okay-nabu "$WAKE_FROM" || ul9_fail "fetching the okay_nabu wake word model failed"
+	fi
+	for f in "$WAKE_NAME.tflite" LICENSE NOTICE PROVENANCE.json; do
+		if [ -L "$WAKE_FROM/$f" ] || [ ! -f "$WAKE_FROM/$f" ] || [ ! -s "$WAKE_FROM/$f" ]; then
+			ul9_fail "$WAKE_FROM/$f is missing, empty or a symlink; the satellite needs it"
+		fi
+	done
+fi
 if [ -n "$UL9_PROFILE" ]; then
 	install -d "$UL9_BUILD"
 	(
 		cd "$OPENDOT"
+		if [ "$WAKE_WORD" = local ]; then
+			WAKE_SHA256=$(wake_pin sha256)
+			WAKE_PIN_NAME=$(wake_pin name)
+			WAKE_PHRASE=$(wake_pin phrase)
+			WAKE_CUTOFF=$(wake_pin cutoff)
+			set -- "$@" OPENDOT_WAKE_WORD_PIN_SHA256="$WAKE_SHA256" OPENDOT_WAKE_WORD_PIN_NAME="$WAKE_PIN_NAME" \
+				OPENDOT_WAKE_WORD_PIN_PHRASE="$WAKE_PHRASE" OPENDOT_WAKE_WORD_PIN_CUTOFF="$WAKE_CUTOFF"
+		fi
 		env -i "$@" CARGO_TARGET_DIR="$UL9_BUILD" RUSTFLAGS="$UL9_RUSTFLAGS" \
 			CC_aarch64_unknown_linux_musl="$UL9_CC" AR_aarch64_unknown_linux_musl="$UL9_AR" \
 			CFLAGS_aarch64_unknown_linux_musl="--sysroot=$STAGING_DIR" \
@@ -423,27 +467,11 @@ if [ "$SATELLITE" = 1 ]; then
 			ul9_fail "$d is not a plain directory"
 		fi
 	done
-	sh "$OPENDOT/tools/wake-word-models.sh" --okay-nabu "$WAKE_BUILD" || ul9_fail "fetching the okay_nabu wake word model failed"
-	for f in okay_nabu.tflite LICENSE; do
-		if [ -L "$WAKE_BUILD/$f" ] || [ ! -f "$WAKE_BUILD/$f" ] || [ ! -s "$WAKE_BUILD/$f" ]; then
-			ul9_fail "$WAKE_BUILD/$f is missing, empty or a symlink; the satellite needs it"
-		fi
-	done
-	WAKE_COMMIT=$(sed -n 's/^commit=//p' "$OPENDOT/tools/wake-word-models.sh")
-	printf '%s\n' "$WAKE_COMMIT" | grep -Eq '^[0-9a-f]{40}$' || ul9_fail "tools/wake-word-models.sh names no source commit"
-	WAKE_SHA=$(sha256sum < "$WAKE_BUILD/okay_nabu.tflite" | cut -d' ' -f1)
 	install -d -m 0755 "$WAKE_DIR"
-	install -T -m 0644 "$WAKE_BUILD/okay_nabu.tflite" "$WAKE_MODEL"
-	install -T -m 0644 "$WAKE_BUILD/LICENSE" "$NOTICES/okay_nabu-LICENSE"
-	cat > "$NOTICES/okay_nabu-NOTICE" <<NOTICE
-okay_nabu.tflite (micro-wake-word model "Okay Nabu")
-Copyright (c) 2024-2026 Open Home Foundation
-Source: https://github.com/esphome/micro-wake-word-models, commit $WAKE_COMMIT, models/v2/okay_nabu.tflite
-SHA-256: $WAKE_SHA
-License: Apache-2.0 (okay_nabu-LICENSE in this directory)
-The model is installed unmodified at /usr/share/opendot/wake-word/okay_nabu.tflite.
-NOTICE
-	chmod 0644 "$NOTICES/okay_nabu-NOTICE"
+	install -T -m 0644 "$WAKE_FROM/$WAKE_NAME.tflite" "$WAKE_DIR/$WAKE_NAME.tflite"
+	for f in LICENSE NOTICE PROVENANCE.json; do
+		install -T -m 0644 "$WAKE_FROM/$f" "$NOTICES/$WAKE_NAME-$f"
+	done
 fi
 install -T -m 0644 "$CRATES_TXT" "$NOTICES/crates.txt"
 install -T -m 0644 "$RUST_DOC/COPYRIGHT-library.html" "$NOTICES/COPYRIGHT-library.html"
