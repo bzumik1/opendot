@@ -914,6 +914,7 @@ mod tests {
         let rig = rig(&options(Some(model), vec![speech]), plain());
         let _link = rig.subscribe();
         rig.until("a listening voice", |r| r.voice.listening().is_some());
+        thread::sleep(Duration::from_millis(1500));
         rig.actions.send(Action::Say(1)).unwrap();
         rig.until("a run", |r| r.voice.status().run == 1);
         rig.stop();

@@ -52,7 +52,7 @@ GATED = {
     "--announce-ca": "/nonexistent/ca.pem",
     "--announce-address": "ha.example=127.0.0.1",
 }
-SERVICE_OPTIONS = {"--interface", "--listen", "--encryption-key-file", "--mdns"}
+SERVICE_OPTIONS = {"--interface", "--listen", "--encryption-key-file", "--mdns", "--name-file"}
 
 
 class Agent(panels.Agent):
@@ -396,17 +396,22 @@ async def defaults(bench, default_binary):
           and "UL9_RING=${OPENDOT_UL9_RING-0}" in script
           and "UL9_BUTTON=${OPENDOT_UL9_BUTTON-0}" in script
           and re.findall(r"^\s*(UL9_PROFILE=\S+|UL9_FEATURE=\S+)$", script, re.M)
-          == ["UL9_PROFILE=ul9-ring", "UL9_FEATURE=ul9-ring", "UL9_PROFILE=ul9-button", "UL9_FEATURE=ul9-button"]
+          == ["UL9_PROFILE=ul9-ring", "UL9_FEATURE=ul9-ring", "UL9_PROFILE=ul9-button", "UL9_FEATURE=ul9-button",
+              "UL9_PROFILE=satellite", "UL9_FEATURE=satellite-ring,announce-https,speaker-output"]
+          and "SATELLITE=${OPENDOT_SATELLITE-0}" in script
           and any(ul9[0] in block and not re.search(r"^el(se|if)\b", block, re.M) for block in guarded),
-          "the UL9 agent is built only for OPENDOT_UL9_RING=1 with ul9-ring or OPENDOT_UL9_BUTTON=1 with ul9-button, apart from the default agent")
+          "a second agent is built only for OPENDOT_UL9_RING=1, OPENDOT_UL9_BUTTON=1 or OPENDOT_SATELLITE=1, each with its own features, apart from the default agent")
     manifest = (REPOSITORY / "agent/Cargo.toml").read_text()
     check(not re.search(r"^default\s*=", manifest, re.M), "no feature is on by default")
-    check(re.findall(r"^(ul9-[a-z]+) = (\[.*\])$", manifest, re.M)
+    check(re.findall(r"^((?:ul9|panel|satellite)[a-z-]*) = (\[.*\])$", manifest, re.M)
           == [("ul9-button", '["ul9-input"]'),
               ("ul9-improv", '["ul9-button", "opendot-peripherals/improv-store"]'),
-              ("ul9-ring", '["ul9-improv", "opendot-peripherals/ring-write"]'),
+              ("ul9-ring", '["ul9-improv", "panel-ring"]'),
+              ("panel-ring", '["opendot-peripherals/ring-write"]'),
+              ("satellite", '["ul9-button"]'),
+              ("satellite-ring", '["satellite", "panel-ring"]'),
               ("ul9-input", '["dep:micprobe", "dep:voice-input", "dep:wake-word"]')],
-          "the ul9 button feature adds only input, Improv adds the store and the ring adds the sysfs writer")
+          "the ul9 button feature and the satellite add only input, Improv adds the store and the ring adds the sysfs writer")
 
 
 async def main():
