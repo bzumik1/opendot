@@ -8,6 +8,7 @@ import os
 import pathlib
 import re
 import shutil
+import subprocess
 import tarfile
 import tempfile
 import unittest
@@ -25,7 +26,7 @@ SERIAL = re.compile(r"^urn:uuid:[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][
 PURL = re.compile(r"^pkg:[a-z]+/[A-Za-z0-9._~%/-]+(@[A-Za-z0-9._~%-]+)?(\?[^#\s]+)?(#\S+)?$")
 STAMP = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 PURPOSES = {"APPLICATION", "FRAMEWORK", "LIBRARY", "CONTAINER", "OPERATING_SYSTEM", "DEVICE", "FIRMWARE", "SOURCE", "ARCHIVE", "FILE", "INSTALL", "OTHER"}
-RELATIONS = {"DESCRIBES", "CONTAINS", "DEPENDS_ON", "BUILD_TOOL_OF", "TEST_DEPENDENCY_OF", "PATCH_FOR"}
+RELATIONS = {"DESCRIBES", "CONTAINS", "DEPENDS_ON", "BUILD_TOOL_OF", "TEST_DEPENDENCY_OF", "OPTIONAL_DEPENDENCY_OF", "PATCH_FOR"}
 TYPES = {"application", "container", "data", "firmware", "library", "machine-learning-model", "operating-system", "file"}
 SCOPES = {"required", "optional", "excluded"}
 CRATES = {
@@ -33,6 +34,12 @@ CRATES = {
     ("right", "2.0.0"): 'license = "MIT/Apache-2.0"',
     ("only-test", "0.3.0"): 'license = "Unlicense"',
     ("odd", "0.1.0"): 'license-file = "LICENSE"',
+}
+TARGET = "aarch64-unknown-linux-musl"
+VERSIONS = {"app": "0.1.0", "tool": "0.2.0", "probe": "0.1.0", **{name: version for name, version in CRATES}}
+GRAPHS = {
+    "Cargo.lock": {"app": ["left", "tool"], "left": ["right"], "right": [], "tool": ["odd"], "odd": []},
+    "tools/probe/Cargo.lock": {"probe": ["left", "only-test"], "left": [], "only-test": []},
 }
 KERNEL_SHA = "ab" * 32
 BUSYBOX_SHA = "1b" * 32
@@ -79,6 +86,36 @@ def checksum(name, version):
     return hashlib.sha256(crate_archive(name, version)).hexdigest()
 
 
+def metadata(graph, kinds=None, macros=()):
+    members = [name for name in graph if (name, VERSIONS[name]) not in CRATES]
+    return {
+        "packages": [
+            {
+                "id": f"id {name}",
+                "name": name,
+                "version": VERSIONS[name],
+                "source": None if name in members else INDEX,
+                "targets": [{"kind": ["proc-macro" if name in macros else "lib"]}],
+            }
+            for name in graph
+        ],
+        "resolve": {
+            "nodes": [
+                {
+                    "id": f"id {name}",
+                    "deps": [{"pkg": f"id {other}", "dep_kinds": [{"kind": kind, "target": None} for kind in (kinds or {}).get((name, other), [None])]} for other in depends],
+                }
+                for name, depends in graph.items()
+            ]
+        },
+        "workspace_members": [f"id {name}" for name in members],
+    }
+
+
+def resolved(root, relative, target, home):
+    return metadata(GRAPHS[relative])
+
+
 def package(name, version, depends=(), registry=True, digest=None, source=INDEX):
     lines = ["[[package]]", f'name = "{name}"', f'version = "{version}"']
     if registry:
@@ -101,6 +138,7 @@ def components():
     return {
         "project": {"name": "widget", "license": "MIT/Apache-2.0", "license_note": "Own code.", "namespace": "https://example.org/sbom/"},
         "rust_roles": {"probe": "test"},
+        "rust_target": {"triple": TARGET, "evidence": [{"path": "build.sh", "line": "TARGET=" + TARGET}]},
         "components": [
             {
                 "id": "kernel",
@@ -179,7 +217,7 @@ def tree(root, reverse=False):
         "tools/supply-chain/components.json": json.dumps(components()),
         "tools/one.py": "# SPDX-License-Identifier: GPL-2.0+\nimport sys\n",
         "tools/two.py": "import os\n",
-        "build.sh": "#!/bin/sh\nKERNEL=6.1.1\n  UBOOT=v2026.01\n",
+        "build.sh": "#!/bin/sh\nKERNEL=6.1.1\n  UBOOT=v2026.01\nTARGET=" + TARGET + "\n",
         "docs/upstream.md": "| drivers at `" + "c" * 40 + "` | all of it |\n",
         "board/kernel.config": "CONFIG_A=y\n",
         "board/NOTICE": "Notice.\n",
@@ -197,7 +235,9 @@ def tree(root, reverse=False):
     cargo = pathlib.Path(root, "cargo-home")
     for name, version in CRATES:
         write(cargo, f"registry/cache/index.crates.io-test/{name}-{version}.crate", crate_archive(name, version))
-    table = sbom.crate_license_table(sbom.load_locks(pathlib.Path(root), sbom.walk(pathlib.Path(root)))[0], cargo / "registry" / "cache")
+    with unittest.mock.patch.object(sbom, "cargo_metadata", resolved):
+        uses = sbom.crate_uses(pathlib.Path(root), sbom.walk(pathlib.Path(root)), {"probe": "test"}, TARGET, None)
+    table = sbom.crate_license_table(sbom.load_locks(pathlib.Path(root), sbom.walk(pathlib.Path(root)))[0], cargo / "registry" / "cache", TARGET, uses)
     shutil.rmtree(cargo)
     write(root, "tools/supply-chain/crate-licenses.json", table)
     return pathlib.Path(root)
@@ -250,7 +290,11 @@ class Case(unittest.TestCase):
 
     def run_main(self, *arguments, environment=None):
         errors = io.StringIO()
-        with unittest.mock.patch.dict(os.environ, environment or {}, clear=True), contextlib.redirect_stderr(errors):
+        with (
+            unittest.mock.patch.dict(os.environ, environment or {}, clear=True),
+            unittest.mock.patch.object(sbom, "cargo_metadata", resolved),
+            contextlib.redirect_stderr(errors),
+        ):
             status = sbom.main(["generate-sbom.py", "--repo", str(self.root), *arguments])
         return status, errors.getvalue()
 
@@ -460,6 +504,16 @@ class Rust(Case):
         self.change("Cargo.lock", lambda text: text.replace(checksum("odd", "0.1.0"), "G" * 64))
         self.refused("does not come from crates.io with a SHA-256")
 
+    def test_a_crate_says_how_the_device_target_uses_it(self):
+        spdx, cyclonedx = documents(self.root)
+        self.assertIn({"name": "opendot:use", "value": f"runtime on {TARGET}"}, by_ref(cyclonedx, "opendot:crate/left@1.0.0")["properties"])
+        self.assertIn({"name": "opendot:use", "value": f"test on {TARGET}"}, by_ref(cyclonedx, "opendot:crate/only-test@0.3.0")["properties"])
+        self.assertIn(f"opendot:use: test on {TARGET}", by_name(spdx["packages"], "only-test")["comment"])
+        for use, scope in (("build", "excluded"), ("unused", "excluded"), ("runtime", "required")):
+            self.change("tools/supply-chain/crate-licenses.json", lambda text: re.sub(r'("name": "right", "use": )"\w+"', rf'\1"{use}"', text))
+            _, cyclonedx = documents(self.root)
+            self.assertEqual(by_ref(cyclonedx, "opendot:crate/right@2.0.0")["scope"], scope)
+
     def test_a_locked_member_needs_a_manifest(self):
         os.unlink(self.root / "tools/probe/Cargo.toml")
         self.refused("no Cargo.toml in the tree declares the locked package probe 0.1.0")
@@ -481,7 +535,9 @@ class CrateLicences(Case):
     def test_the_table_is_read_from_archives_with_the_locked_checksum(self):
         table = json.loads((self.root / "tools/supply-chain/crate-licenses.json").read_text())
         self.assertEqual([entry["name"] for entry in table["crates"]], ["left", "odd", "only-test", "right"])
-        self.assertEqual(table["crates"][0], {"checksum": checksum("left", "1.0.0"), "license": "MIT OR Apache-2.0", "name": "left", "version": "1.0.0"})
+        self.assertEqual(table["crates"][0], {"checksum": checksum("left", "1.0.0"), "license": "MIT OR Apache-2.0", "name": "left", "use": "runtime", "version": "1.0.0"})
+        self.assertEqual(table["target"], TARGET)
+        self.assertEqual({entry["name"]: entry["use"] for entry in table["crates"]}, {"left": "runtime", "odd": "runtime", "only-test": "test", "right": "runtime"})
         self.assertEqual(table["crates"][1]["license_file"], "LICENSE")
         self.assertNotIn("license", table["crates"][1])
 
@@ -519,6 +575,96 @@ class CrateLicences(Case):
         self.refused("has no entry for odd 0.1.0 with the locked checksum")
         write(self.root, "tools/supply-chain/crate-licenses.json", "[]")
         self.refused("has no crates list")
+
+    def test_a_table_without_a_use_or_for_another_target_stops_the_documents(self):
+        original = (self.root / "tools/supply-chain/crate-licenses.json").read_text()
+        write(self.root, "tools/supply-chain/crate-licenses.json", original.replace('"use": "test"', '"use": "spare"'))
+        self.refused("does not say how only-test 0.3.0 is used")
+        write(self.root, "tools/supply-chain/crate-licenses.json", original.replace(', "use": "test"', ""))
+        self.refused("does not say how only-test 0.3.0 is used")
+        write(self.root, "tools/supply-chain/crate-licenses.json", original.replace(TARGET, "x86_64-unknown-linux-gnu"))
+        self.refused("was made for the target x86_64-unknown-linux-gnu")
+
+    def test_the_target_needs_its_evidence(self):
+        self.declare(lambda data: data.pop("rust_target"))
+        self.refused("has no rust_target with a triple and its evidence")
+        self.declare(lambda data: data["rust_target"].update(evidence=[]))
+        self.refused("has no rust_target with a triple and its evidence")
+        self.declare(lambda data: None)
+        self.change("build.sh", lambda text: text.replace("TARGET=" + TARGET, "TARGET=other"))
+        self.refused("which pins rust_target")
+        status, errors = self.run_main("--cargo-home", str(self.cache()), "--check-crate-licenses")
+        self.assertEqual(status, 1)
+        self.assertIn("which pins rust_target", errors)
+
+
+class Uses(Case):
+    def uses(self, graph, kinds=None, macros=(), roles=None, before=None):
+        found = dict(before or {})
+        sbom.resolved_uses(metadata(graph, kinds, macros), roles or {}, found)
+        return {name: sbom.USES[level] for (name, _), level in found.items()}
+
+    def test_the_kind_of_an_edge_sets_the_use(self):
+        graph = {"app": ["left", "right", "only-test"], "left": ["odd"], "right": [], "only-test": [], "odd": []}
+        kinds = {("app", "right"): ["build"], ("app", "only-test"): ["dev"]}
+        self.assertEqual(self.uses(graph, kinds), {"left": "runtime", "odd": "runtime", "right": "build", "only-test": "test"})
+
+    def test_what_a_build_or_test_dependency_needs_is_not_shipped(self):
+        graph = {"app": ["left", "only-test"], "left": ["right"], "right": [], "only-test": ["odd"], "odd": []}
+        kinds = {("app", "left"): ["build"], ("app", "only-test"): ["dev"]}
+        self.assertEqual(self.uses(graph, kinds), {"left": "build", "right": "build", "only-test": "test", "odd": "test"})
+
+    def test_the_most_shipped_use_wins(self):
+        graph = {"app": ["left", "right"], "left": ["odd"], "right": ["odd"], "odd": []}
+        self.assertEqual(self.uses(graph, {("app", "left"): ["dev"]})["odd"], "runtime")
+        self.assertEqual(self.uses(graph, {("app", "left"): ["dev", None], ("app", "right"): ["build"]})["left"], "runtime")
+        self.assertEqual(self.uses(graph, {("app", "left"): ["dev"], ("app", "right"): ["dev"]}, before={("odd", "0.1.0"): 1})["odd"], "build")
+
+    def test_a_procedural_macro_and_what_it_needs_run_at_build_time(self):
+        graph = {"app": ["left"], "left": ["right"], "right": []}
+        self.assertEqual(self.uses(graph, macros=("left",)), {"left": "build", "right": "build"})
+
+    def test_a_test_member_ships_nothing(self):
+        graph = {"probe": ["left"], "left": ["right"], "right": []}
+        self.assertEqual(self.uses(graph, roles={"probe": "test"}), {"left": "test", "right": "test"})
+
+    def test_a_crate_no_member_reaches_is_unused(self):
+        cargo = self.base / "cargo"
+        for name, version in CRATES:
+            write(cargo, f"registry/cache/index.crates.io-test/{name}-{version}.crate", crate_archive(name, version))
+
+        def partial(root, relative, target, home):
+            return metadata({"app": ["left"], "left": []} if relative == "Cargo.lock" else {"probe": []})
+
+        with unittest.mock.patch.object(sbom, "cargo_metadata", partial):
+            uses = sbom.crate_uses(self.root, sbom.walk(self.root), {"probe": "test"}, TARGET, None)
+        table = json.loads(sbom.crate_license_table(sbom.load_locks(self.root, sbom.walk(self.root))[0], cargo / "registry" / "cache", TARGET, uses))
+        self.assertEqual({entry["name"]: entry["use"] for entry in table["crates"]}, {"left": "runtime", "odd": "unused", "only-test": "unused", "right": "unused"})
+
+    def test_an_answer_with_another_shape_is_refused(self):
+        for broken in ({}, {"packages": [], "resolve": None, "workspace_members": []}, metadata({"app": ["left"], "left": []}, {("app", "left"): ["host"]})):
+            with unittest.mock.patch.object(sbom, "cargo_metadata", lambda *arguments: broken), self.assertRaises(sbom.Failure) as caught:
+                sbom.crate_uses(self.root, ["Cargo.lock"], {}, TARGET, None)
+            self.assertIn("cargo metadata for Cargo.lock has an unknown shape", str(caught.exception))
+
+    def test_cargo_is_asked_for_the_locked_graph_of_the_target(self):
+        script = self.base / "cargo"
+        write(self.base, "cargo", '#!/bin/sh\nprintf \'{"arguments": "%s", "home": "%s"}\' "$*" "$CARGO_HOME"\n')
+        os.chmod(script, 0o755)
+        with unittest.mock.patch.dict(os.environ, {"CARGO": str(script)}):
+            answer = sbom.cargo_metadata(self.root, "tools/probe/Cargo.lock", TARGET, "/cargo/home")
+        manifest = self.root / "tools/probe/Cargo.toml"
+        self.assertEqual(answer["arguments"], f"metadata --format-version 1 --locked --offline --all-features --filter-platform {TARGET} --manifest-path {manifest}")
+        self.assertEqual(answer["home"], "/cargo/home")
+
+    def test_a_cargo_that_fails_or_is_missing_is_reported(self):
+        script = self.base / "cargo"
+        write(self.base, "cargo", "#!/bin/sh\necho 'the lock file needs an update' >&2\nexit 101\n")
+        os.chmod(script, 0o755)
+        for program, text in ((str(script), "cargo metadata failed for Cargo.lock: the lock file needs an update"), (str(self.base / "none"), "cannot run cargo metadata for Cargo.lock"), ("/bin/true", "is not JSON")):
+            with unittest.mock.patch.dict(os.environ, {"CARGO": program}), self.assertRaises(sbom.Failure) as caught:
+                sbom.cargo_metadata(self.root, "Cargo.lock", TARGET, None)
+            self.assertIn(text, str(caught.exception))
 
 
 class Declared(Case):
@@ -820,6 +966,59 @@ class Walk(Case):
         self.check_spdx(documents(self.root)[0])
 
 
+class Listing(Case):
+    def git(self, *arguments):
+        environment = {"PATH": os.environ["PATH"], "HOME": str(self.base), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+        subprocess.run(["git", "-C", str(self.root), *arguments], check=True, capture_output=True, env=environment)
+
+    def python(self, use_git):
+        return [name for name in sbom.listing(self.root, use_git) if name.endswith(".py")]
+
+    def test_git_decides_what_belongs_to_the_tree(self):
+        write(self.root, ".gitignore", "scratch/\n*.generated.py\n")
+        write(self.root, "scratch/left.py", "x = 1\n")
+        write(self.root, "tools/three.generated.py", "x = 1\n")
+        write(self.root, "tools/new.py", "x = 1\n")
+        os.symlink(self.root / "tools/one.py", self.root / "tools/link.py")
+        everything = ["scratch/left.py", "tools/new.py", "tools/one.py", "tools/three.generated.py", "tools/two.py"]
+        self.assertEqual(self.python(True), everything)
+        self.git("init", "-q")
+        self.git("add", "tools/one.py", "tools/two.py")
+        self.assertEqual(self.python(True), ["tools/new.py", "tools/one.py", "tools/two.py"])
+        self.assertEqual(self.python(False), everything)
+        (self.root / "tools/two.py").unlink()
+        self.assertEqual(self.python(True), ["tools/new.py", "tools/one.py"])
+
+    def test_the_documents_follow_the_listing(self):
+        write(self.root, ".gitignore", "scratch/\n")
+        write(self.root, "scratch/left.py", "x = 1\n")
+        self.git("init", "-q")
+        with_git = sbom.generate(self.root, None, EPOCH, "1.0")[0]
+        without_git = sbom.generate(self.root, None, EPOCH, "1.0", False)[0]
+        self.assertNotIn("scratch/left.py", with_git)
+        self.assertIn("scratch/left.py", without_git)
+
+    def test_no_git_on_the_command_line(self):
+        write(self.root, ".gitignore", "scratch/\n")
+        write(self.root, "scratch/left.py", "x = 1\n")
+        self.git("init", "-q")
+        found = {}
+        for name, arguments in (("git", ()), ("walk", ("--no-git",))):
+            output = self.base / f"{name}.spdx.json"
+            status, errors = self.run_main("--spdx", str(output), *arguments, environment={"SOURCE_DATE_EPOCH": EPOCH, "PATH": os.environ["PATH"]})
+            self.assertEqual((status, errors), (0, ""))
+            found[name] = "scratch/left.py" in output.read_text()
+        self.assertEqual(found, {"git": False, "walk": True})
+
+    def test_a_failing_git_stops_the_listing(self):
+        write(self.root, ".git", "gitdir: /nowhere\n")
+        with self.assertRaisesRegex(sbom.Failure, "git ls-files failed"):
+            sbom.listing(self.root, True)
+        with unittest.mock.patch.dict(os.environ, {"PATH": str(self.base / "empty")}):
+            with self.assertRaisesRegex(sbom.Failure, "cannot list the files with git"):
+                sbom.listing(self.root, True)
+
+
 class Deterministic(Case):
     def test_repeated_runs_give_the_same_bytes(self):
         first = sbom.generate(self.root, self.legal, EPOCH, "1.0")
@@ -910,7 +1109,7 @@ class Repository(Case):
         spdx, cyclonedx = documents(REPO, version="test")
         self.check_spdx(spdx)
         self.check_cyclonedx(cyclonedx)
-        crates, _ = sbom.load_locks(REPO, sbom.walk(REPO))
+        crates, _ = sbom.load_locks(REPO, sbom.listing(REPO, True))
         listed = {item["bom-ref"]: item for item in cyclonedx["components"]}
         for (name, version), crate in crates.items():
             item = listed[f"opendot:crate/{name}@{version}"]

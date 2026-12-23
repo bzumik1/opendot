@@ -199,8 +199,18 @@ class Reader(unittest.TestCase):
         self.assertEqual(self.load("---\na: b\n"), {"a": "b"})
         self.assertIsNone(self.load("# nothing\n\n"))
 
+    def test_a_tab_inside_a_value_is_kept(self):
+        self.assertEqual(self.load("a: b\tc\nd: |\n  e:\tf\n  -\tg\n"), {"a": "b\tc", "d": "e:\tf\n-\tg"})
+
     def test_refuses_what_it_does_not_read(self):
         self.refuse("a:\n\tb: c\n", "tab in the indentation")
+        self.refuse("a:\n  -\tb: c\n", "tab after a dash")
+        self.refuse("on:\n  -\tpull_request_target\n", "tab after a dash")
+        self.refuse("a:\tb\n", "tab after a colon")
+        self.refuse("steps:\t[{uses: x/y@main}]\n", "tab after a colon")
+        self.refuse('"a":\tb\n', "tab after a colon")
+        self.refuse("a\tb: c\n", "tab in a key")
+        self.refuse("- run:\tmake\n", "tab after a colon")
         self.refuse("a: b\n  c\n", "multi-line scalar")
         self.refuse("a: &x\n  b: c\nd:\n  <<: *x\n", "repeated key '<<'")
         self.refuse("a: !!str b\n", "unsupported YAML")
@@ -261,6 +271,29 @@ class Actions(Case):
     def test_container_action(self):
         self.assertEqual(self.steps("      - uses: docker://alpine:3.22\n"), [("image-not-pinned", WORKFLOW, "docker://alpine:3.22")])
         self.assertEqual(self.steps(f"      - uses: docker://alpine@{DIGEST}\n"), [])
+
+    def test_steps_that_are_no_list_stop_the_check(self):
+        for steps in ("      first:\n        uses: evil/action@main\n", "      uses: evil/action@main\n"):
+            self.tree({WORKFLOW: workflow(steps)})
+            with self.assertRaisesRegex(check.Failure, "has steps that are not a list"):
+                self.found()
+        self.tree({WORKFLOW: workflow("").replace("    steps:\n", "    steps: evil/action@main\n")})
+        with self.assertRaisesRegex(check.Failure, "has steps that are not a list"):
+            self.found()
+
+    def test_a_job_without_steps_is_read(self):
+        text = workflow("").replace("    steps:\n", f"    uses: owner/repo/.github/workflows/build.yml@{COMMIT}\n")
+        self.assertNotIn("steps", text)
+        self.tree({WORKFLOW: text})
+        self.assertEqual(self.found(), [])
+
+    def test_an_action_whose_runs_is_no_mapping_stops_the_check(self):
+        self.tree({".github/actions/local/action.yml": "name: local\nruns: composite\n"})
+        with self.assertRaisesRegex(check.Failure, "runs is not a mapping"):
+            self.found()
+        self.tree({".github/actions/local/action.yml": "name: local\nruns:\n  using: composite\n  steps:\n    first:\n      uses: evil/action@main\n"})
+        with self.assertRaisesRegex(check.Failure, "has steps that are not a list"):
+            self.found()
 
     def test_composite_action(self):
         text = "name: local\nruns:\n  using: composite\n  steps:\n    - uses: actions/cache@v5\n    - run: cargo build\n      shell: sh\n"
@@ -358,6 +391,11 @@ class Uploads(Case):
 
 
 class Images(Case):
+    def test_services_that_are_no_mapping_stop_the_check(self):
+        self.tree({WORKFLOW: workflow("      - run: true\n", job="    services:\n      - image: postgres:17\n")})
+        with self.assertRaisesRegex(check.Failure, "the services of job build are not a mapping"):
+            self.found()
+
     def test_job_container_and_services(self):
         job = f"    container: ubuntu:24.04\n    services:\n      db:\n        image: postgres:17\n      cache:\n        image: redis@{DIGEST}\n"
         self.assertEqual(self.steps("      - run: true\n", job=job), [("image-not-pinned", WORKFLOW, "postgres:17"), ("image-not-pinned", WORKFLOW, "ubuntu:24.04")])
@@ -407,11 +445,49 @@ class Downloads(Case):
             f'echo "{SUM}  tool.tar.gz" | sha256sum -c -',
             f'echo "{SUM}  tool.tar.gz" | sha256sum --check --status',
             f'[ "$(sha256sum <tool.tar.gz | cut -d" " -f1)" = "{SUM}" ] || exit 1',
-            "sha512sum -c tool.sums",
             f'echo "{SUM}  tool.tar.gz" | shasum -a 256 -c',
             f'test "$(openssl dgst -sha256 -r tool.tar.gz | cut -c1-64)" = "{SUM}"',
+            f'actual=$(sha256sum tool.tar.gz | cut -d" " -f1)\necho ok\n[ "$actual" = "{SUM}" ] || exit 1',
+            f'local sum="$(sha512sum ./tool.tar.gz)"\ntest "${{sum}}" = "{SUM}"',
         ):
             self.assertEqual(self.script(f"curl -fsSLo tool.tar.gz {URL}\n{check_line}\n"), [], check_line)
+
+    def test_the_check_names_the_downloaded_file(self):
+        for fetch, name in (
+            (f"curl -fsSL -o out/tool.tar.gz {URL}", "out/tool.tar.gz"),
+            (f"curl -fsSL --output=out/tool.tar.gz {URL}", "tool.tar.gz"),
+            (f'curl -fsSL -o "${{out}}" {URL}', "$out"),
+            (f'curl -fsSL -o "$3" {URL}', "${3}"),
+            (f"curl -fsSLO {URL}", "tool.tar.gz"),
+            (f"curl -fsS --remote-name {URL}", "tool.tar.gz"),
+            (f"wget -q {URL}", "tool.tar.gz"),
+            (f"wget -qO archive {URL}", "archive"),
+            (f"wget --output-document=archive {URL}", "./archive"),
+            (f"curl -fsSL {URL} >archive", "archive"),
+            (f'curl -fsSL {URL} > "$work/archive" 2>/dev/null', "$work/archive"),
+            (f"wget -qO- {URL} >>archive", "archive"),
+        ):
+            self.assertEqual(self.script(f'{fetch}\necho "{SUM}  {name}" | sha256sum -c -\n'), [], fetch)
+            self.assertEqual(self.script(f'{fetch}\necho "{SUM}  other" | sha256sum -c -\n'), [("download-unverified", "tools/fetch.sh", URL)], fetch)
+
+    def test_a_check_of_another_file_is_no_check(self):
+        other = "https://example.org/files/other.tar.gz"
+        self.assertEqual(self.script(f'curl -fsSLo a {URL}\ncurl -fsSLo b {other}\necho "{SUM}  b" | sha256sum -c -\n'), [("download-unverified", "tools/fetch.sh", URL)])
+        for check_line in (
+            "sha512sum -c tool.sums",
+            "sha256sum my-c tool.tar.gz",
+            f'echo "{SUM}  tool.tar.gz.sig" | sha256sum -c -',
+            f'echo "{SUM}  xtool.tar.gz" | sha256sum -c -',
+            f'echo "{SUM}  $tool.tar.gz" | sha256sum -c -',
+            f'actual=$(sha256sum tool.tar.gz)\n[ "$actual2" = "{SUM}" ]',
+            f'actual=$(sha256sum other)\n[ "$actual" = "{SUM}" ]',
+        ):
+            self.assertEqual(self.script(f"curl -fsSLo tool.tar.gz {URL}\n{check_line}\n"), [("download-unverified", "tools/fetch.sh", URL)], check_line)
+        self.assertEqual(self.script(f'curl -fsSLo "$3" {URL}\necho "{SUM}  $30" | sha256sum -c -\n'), [("download-unverified", "tools/fetch.sh", URL)])
+
+    def test_a_download_to_a_pipe_is_checked_in_its_own_line(self):
+        self.assertEqual(self.script(f'[ "$(curl -fsSL {URL} | sha256sum | cut -c1-64)" = "{SUM}" ]\n'), [])
+        self.assertEqual(self.script(f'curl -fsSL {URL} | tar -xz\necho "{SUM}  tool" | sha256sum -c -\n'), [("download-unverified", "tools/fetch.sh", URL)])
 
     def test_check_on_the_same_line(self):
         self.assertEqual(self.script(f'curl -fsSLo t {URL} && echo "{SUM}  t" | sha256sum -c -\n'), [])
@@ -484,6 +560,17 @@ class Clones(Case):
     def test_checked_clone(self):
         self.assertEqual(self.script(f"git clone https://example.org/tool.git src\ngit -C src checkout --detach {COMMIT}\n"), [])
         self.assertEqual(self.script(f'git clone https://example.org/tool.git src\n[ "$(git -C src rev-parse HEAD)" = "{COMMIT}" ] || exit 1\n'), [])
+
+    def test_the_check_names_the_cloned_directory(self):
+        remote, other = "https://example.org/tool.git", "https://example.org/other.git"
+        check_line = f'[ "$(git -C b rev-parse HEAD)" = "{COMMIT}" ] || exit 1'
+        self.assertEqual(self.script(f"git clone {remote} a\ngit clone {other} b\n{check_line}\n"), [("clone-unpinned", "tools/fetch.sh", remote)])
+        self.assertEqual(self.script(f"git clone {remote}\ngit -C tool checkout {COMMIT}\n"), [])
+        self.assertEqual(self.script(f"git clone --depth 1 --branch v1 {remote} \"$src\"\ncd \"${{src}}\"\ngit checkout {COMMIT}\n"), [])
+        self.assertEqual(self.script(f"git clone {remote} src && (cd src && git checkout -q {COMMIT})\n"), [])
+        self.assertEqual(self.script(f"git clone {remote} src\ngit checkout {COMMIT}\n"), [("clone-unpinned", "tools/fetch.sh", remote)])
+        self.assertEqual(self.script(f"git clone {remote} src\ncd srcs\ngit checkout {COMMIT}\n"), [("clone-unpinned", "tools/fetch.sh", remote)])
+        self.assertEqual(self.script(f'remote={remote}\ngit clone "$remote" "$out/src"\ngit -C "$out/src" checkout {COMMIT}\n'), [])
 
     def test_branch_checkout_is_no_check(self):
         self.assertEqual(self.script("git clone https://example.org/tool.git src\ngit -C src checkout v1.2\ngit -C src rev-parse HEAD\n"), [("clone-unpinned", "tools/fetch.sh", "https://example.org/tool.git")])
@@ -906,8 +993,19 @@ class Policy(Case):
         self.refuse("has evidence without path and text", accepted=[{**entry, "evidence": "tools/fetch.sh"}])
 
     def test_rules_that_cannot_be_accepted(self):
-        for rule in ("download-piped", "accepted-stale", "accepted-evidence", "disclosure-missing"):
+        self.assertEqual(
+            sorted(check.UNACCEPTABLE),
+            ["accepted-evidence", "accepted-stale", "disclosure-missing", "download-piped", "forbidden-file", "license-no-derivatives", "license-non-commercial"],
+        )
+        for rule in sorted(check.UNACCEPTABLE):
             self.refuse(f"{rule} cannot be accepted", accepted=[{"rule": rule, "path": "a", "subject": "b", "reason": "c"}])
+
+    def test_count_of_an_accepted_entry(self):
+        entry = {"rule": "pip-unhashed", "path": "tools/fetch.sh", "subject": "x", "reason": "why"}
+        for count in (1, 0, -2, 2.0, "2", True, None, [2]):
+            self.refuse("has a count that is not a number above 1", accepted=[{**entry, "count": count}])
+        self.tree({"tools/fetch.sh": "pip install x\npip install x\n"}, accepted=[{**entry, "count": 2}])
+        self.assertEqual(self.found(), [])
 
     def test_rules_that_need_evidence(self):
         for rule in ("download-unverified", "clone-unpinned"):
@@ -931,6 +1029,34 @@ class Accepted(Case):
     def test_acceptance_covers_one_subject_in_one_file(self):
         self.tree({"tools/fetch.sh": "pip install x==1\npip install x==2\n", "tools/other.sh": "pip install x==1\n"}, accepted=[self.ENTRY])
         self.assertEqual(self.found(), [("pip-unhashed", "tools/fetch.sh", "x==2"), ("pip-unhashed", "tools/other.sh", "x==1")])
+
+    def test_acceptance_covers_one_occurrence(self):
+        self.tree({"tools/fetch.sh": "pip install x==1\nmake\npip install x==1\n"}, accepted=[self.ENTRY])
+        opened, accepted = self.records()
+        self.assertEqual(accepted, [])
+        self.assertEqual(
+            opened,
+            [{"rule": "pip-unhashed", "path": "tools/fetch.sh", "subject": "x==1", "detail": "installed without --require-hashes; occurs 2 times, the policy accepts 1", "lines": [1, 3]}],
+        )
+
+    def test_acceptance_counts_the_occurrences(self):
+        twice = {**self.ENTRY, "count": 2}
+        self.tree({"tools/fetch.sh": "pip install x==1\nmake\npip install x==1\n"}, accepted=[twice])
+        opened, accepted = self.records()
+        self.assertEqual(opened, [])
+        self.assertEqual([(record["lines"], record["reason"]) for record in accepted], [([1, 3], "tracked as E7-12")])
+        for text, times in (("pip install x==1\n", 1), ("pip install x==1\n" * 3, 3)):
+            self.tree({"tools/fetch.sh": text}, accepted=[twice])
+            opened, accepted = self.records()
+            self.assertEqual(accepted, [])
+            self.assertEqual([record["detail"] for record in opened], [f"installed without --require-hashes; occurs {times} times, the policy accepts 2"])
+
+    def test_a_finding_without_a_line_counts_once(self):
+        entry = {"rule": "license-undeclared", "path": "LICENSE", "subject": "project", "reason": "D1 is open"}
+        self.tree(accepted=[entry])
+        (self.root / "LICENSE").unlink()
+        self.assertEqual([record["lines"] for record in self.records()[1] if record["rule"] == "license-undeclared"], [[]])
+        self.assertEqual(self.found(), [])
 
     def test_stale_entry(self):
         self.tree({"tools/fetch.sh": "pip install --require-hashes -r requirements.txt\n"}, accepted=[self.ENTRY])

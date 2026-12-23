@@ -51,15 +51,30 @@ SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) python3 -IB tools/generate-sbom.py 
 
 | Input | What the documents get from it |
 | --- | --- |
-| Every `Cargo.lock` | One package per crate and version with the SHA-256 of the lock file, the crates.io download address and `pkg:cargo/...`; the dependency edges of the lock; OpenDot's own crates with the licence of their `Cargo.toml`. Crates that only test programs depend on are test dependencies (`rust_roles` in `components.json`). |
-| `tools/supply-chain/crate-licenses.json` | The licence expression of every locked crate, keyed by name, version and checksum. A crate's licence is not in the lock file, so the table is made once from the cargo cache and checked in. |
-| `tools/supply-chain/components.json` | What no package manager describes: Buildroot, Linux with its configuration files and patch directories, the echo64 patches, U-Boot with its configuration and patches, the mtk-snand driver, the Rust toolchain, the build container, the Wi-Fi firmware and the wake word model. Every entry names lines of the repository as evidence (a version, a commit, a hash), and the generator stops when such a line is gone, so the table cannot outlive a version change. |
+| Every `Cargo.lock` | One package per crate and version with the SHA-256 of the lock file, the crates.io download address and `pkg:cargo/...`; the dependency edges of the lock; OpenDot's own crates with the licence of their `Cargo.toml` and their role (`rust_roles` in `components.json`: a program of the image, or a test program). |
+| `tools/supply-chain/crate-licenses.json` | The licence expression of every locked crate, keyed by name, version and checksum, and its `use` on the device target (below). Neither is in the lock file, so the table is made from the cargo cache and `cargo metadata` and checked in. |
+| `tools/supply-chain/components.json` | What no package manager describes: Buildroot, Linux with its configuration files and patch directories, the echo64 patches, U-Boot with its configuration and patches, the mtk-snand driver, the Rust toolchain, the build container, the Wi-Fi firmware and the wake word model, and the Rust target of the device (`rust_target`). Every entry names lines of the repository as evidence (a version, a commit, a hash), and the generator stops when such a line is gone, so the table cannot outlive a version change. |
 | `--legal-info DIR` | The rows of `manifest.csv` and `host-manifest.csv` of Buildroot's `make legal-info`: name, version, licence, source archive, source site and dependencies, with the SHA-256 of the saved archive from `legal-info.sha256`. A row for Linux or another declared component must carry the pinned version. Without the option the documents hold no Buildroot package. |
 | Python files and `pip install` lines of the workflows | One component for OpenDot's Python tools with the SHA-256 of every file, and one test component per installed package and version. |
 
-Both documents are a function of the inputs, `--version` and `SOURCE_DATE_EPOCH`: keys are sorted, the creation time is `SOURCE_DATE_EPOCH`, the SPDX namespace and the CycloneDX serial number are UUIDs derived from the content, and files are written through a temporary file. The generator refuses to run without `SOURCE_DATE_EPOCH`. At `42cc947` without `--legal-info` the SPDX document holds 120 packages, 254 files and 262 relationships and the CycloneDX document 119 components.
+Like the verifier, the generator reads the files that Git tracks or would track, so the build output and the scratch files of a work tree stay out of the documents; `--no-git` walks the directory instead, and a tree without `.git` is always walked.
+
+Both documents are a function of the inputs, `--version` and `SOURCE_DATE_EPOCH`: keys are sorted, the creation time is `SOURCE_DATE_EPOCH`, the SPDX namespace and the CycloneDX serial number are UUIDs derived from the content, and files are written through a temporary file. The generator refuses to run without `SOURCE_DATE_EPOCH`. At `42cc947` without `--legal-info` the SPDX document holds 120 packages, 254 files and 262 relationships and the CycloneDX document 119 components, 76 of them `required` and 43 `excluded`.
 
 A licence that is no SPDX expression (the MediaTek firmware licence, a Buildroot `unknown`) becomes `NOASSERTION` in SPDX and a named licence in CycloneDX, with the original text in a comment or property, never a made-up identifier. The wake word model is in the documents with the note on its training data (`D10`), although no model is in the repository or in a default image.
+
+### How a crate is used
+
+A lock file lists every crate that any target and any feature could need: the agent's lock holds `windows-sys` and proc-macro crates that never reach an Echo. The table therefore records a `use` for every crate, for the target that `rust_target` names (`aarch64-unknown-linux-musl`, with `RUST_TARGET` of `buildroot/board/cannoli/post-build.sh` as its evidence):
+
+| `use` | Meaning | SPDX | CycloneDX |
+| --- | --- | --- | --- |
+| `runtime` | Linked into a program of the image | `opendot:use` in the package comment | `scope` `required` |
+| `build` | Runs on the build host only: a build dependency, a proc-macro, or a dependency of one | the same | `excluded` |
+| `test` | Reached only through a test program or a dev-dependency | the same | `excluded` |
+| `unused` | In the lock, but not in the dependency graph of this target | the same | `excluded` |
+
+The generator asks `cargo metadata --locked --offline --all-features --filter-platform` for the graph of every lock file and walks it from the workspace members. A crate reached in several ways gets the use nearest to the image. All features are on because the image is built from several feature sets, so a crate behind a feature that no image build enables still counts as `runtime`: the table errs towards shipping. At `42cc947` it holds 89 crates: 62 `runtime`, 7 `build` and 20 `unused`. The dependency edges in both documents stay those of the lock, whatever the use.
 
 ```sh
 cargo fetch --locked --manifest-path Cargo.toml
@@ -67,11 +82,13 @@ python3 -IB tools/generate-sbom.py --update-crate-licenses
 python3 -IB tools/generate-sbom.py --check-crate-licenses
 ```
 
-`--update-crate-licenses` reads `Cargo.toml` from the `.crate` archives in the cargo cache, after it has compared each archive with the checksum of the lock, and rewrites the table; run `cargo fetch --locked` for every lock file first. `--check-crate-licenses` does the same and fails when the table differs. The verifier needs no cache: it only requires one table row for every locked crate and checksum.
+`--update-crate-licenses` reads `Cargo.toml` from the `.crate` archives in the cargo cache, after it has compared each archive with the checksum of the lock, runs `cargo metadata`, and rewrites the table; run `cargo fetch --locked` for every lock file first. `--check-crate-licenses` does the same and fails when the table differs. Both need the pinned cargo on the path (`CARGO` names another one; on a machine with mise, `mise exec rust@1.100.0 -- python3 ...`). Writing the documents needs no cargo and no cache: the generator reads the table and stops when a row has no `use` or the table was made for another target. The verifier only requires one table row for every locked crate and checksum.
 
 `tools/agent-notices.py` ([agent-notices.md](agent-notices.md)) stays what it is: it writes the notice file that ships in the agent image. The SBOM describes the whole build and ships nowhere by itself.
 
-The documents were validated once against the published JSON schemas, outside the repository because the tools must work offline: `spdx-schema.json` of SPDX 2.3 (SHA-256 `239208b7ac287b3cf5d9a9af23f9d69863971102a5e1587a27a398b43490b89b`) and `bom-1.5.schema.json` of CycloneDX (`067f7824b08653839ea050ae9e09ca48375eadc2652b0e2a299476e7db90335b`) with its `spdx.schema.json` and `jsf-0.82.schema.json`, using `jsonschema` 4.26.0: no error in either document. The unit tests check the required fields, the identifier formats and the references themselves.
+The documents were validated once against the published JSON schemas, outside the repository because the tools must work offline: `spdx-schema.json` of SPDX 2.3 (SHA-256 `239208b7ac287b3cf5d9a9af23f9d69863971102a5e1587a27a398b43490b89b`) and `bom-1.5.schema.json` of CycloneDX (`067f7824b08653839ea050ae9e09ca48375eadc2652b0e2a299476e7db90335b`) with its `spdx.schema.json` and `jsf-0.82.schema.json`, using `jsonschema` 4.26.0: no error in either document. That was before the `use` column; the change adds no field and no value outside the schemas (a `scope`, a property, a comment line), and the validation was not repeated. The unit tests check the required fields, the identifier formats and the references themselves.
+
+The `--legal-info` input is tested with fixture files in the layout of Buildroot's manifest only. No `make legal-info` of the pinned Buildroot was run for this branch, so the first real run is also the first test against Buildroot's own output; the generator stops at a header or a row it does not know.
 
 ## Supply-chain policy
 
@@ -80,7 +97,7 @@ python3 -IB tools/check-supply-chain.py
 python3 -IB tools/check-supply-chain.py --legal-info out/build/legal-info --show-accepted
 ```
 
-The verifier reads the files that Git tracks or would track, so an untracked file counts before its first commit (`--no-git` walks the directory instead). It prints one `FAIL` line per open finding and ends with 1 when there is one, with 2 when it cannot read its input. `--report FILE` writes the findings as JSON. A workflow that the built-in YAML reader does not understand is an error, not a pass.
+The verifier reads the files that Git tracks or would track, so an untracked file counts before its first commit (`--no-git` walks the directory instead). It prints one `FAIL` line per open finding and ends with 1 when there is one, with 2 when it cannot read its input. `--report FILE` writes the findings as JSON. A workflow that the built-in YAML reader does not understand is an error, not a pass: this includes a tab after a dash or a colon, `steps` that are not a list and `services` that are not a mapping.
 
 | Rule | Reports |
 | --- | --- |
@@ -89,9 +106,9 @@ The verifier reads the files that Git tracks or would track, so an untracked fil
 | `workflow-trigger` | `pull_request_target` or `workflow_run`: they run a pull request's code with the repository's token. |
 | `artifact-upload` | An `actions/upload-artifact` path that does not end in one of `artifact_suffixes` (`.log`, `.config`, `.manifest`, `SHA256SUMS`: `E8-01`), an upload without a path, another action whose name says that it uploads, releases, publishes or deploys, or `gh release create` and `gh release upload` in a script. |
 | `image-not-pinned` | A job container, a service, a `docker://` action, a `FROM` line, a `docker pull` or `podman pull`, or the name of an image on a public registry in a script, without `@sha256:` and 64 digits. A pulled variable passes when every value assigned to it in the file has a digest. |
-| `download-unverified` | A `curl` or `wget` with no checksum check later in the same file or job: `sha256sum`, `sha512sum`, `shasum -a 256` or `openssl dgst -sha256` together with a comparison (`-c`, `--check`, `--status`, `=`, `grep`, `cmp`, `diff`). Also an `ADD` of an address without `--checksum=sha256:` in a container file. |
+| `download-unverified` | A `curl` or `wget` whose file no later line of the same file or job checks: `sha256sum`, `sha512sum`, `shasum -a 256` or `openssl dgst -sha256` that names the downloaded file, together with a comparison (`-c`, `--check`, `--status`, `=`, `grep`, `cmp`, `diff`) on that line, or on a later line that uses the variable which took the hash. A download to standard output is checked in its own line. Also an `ADD` of an address without `--checksum=sha256:` in a container file. |
 | `download-piped` | A download piped into a shell or an interpreter. It cannot be accepted. |
-| `clone-unpinned` | A `git clone` of a remote address, given directly or through a variable, with no `rev-parse` comparison and no `checkout` of a 40-digit commit later in the file. |
+| `clone-unpinned` | A `git clone` of a remote address, given directly or through a variable, with no later `rev-parse` comparison and no `checkout` of a 40-digit commit that names the cloned directory or follows a `cd`, `pushd` or `-C` into it. |
 | `pip-unhashed` | `pip install` without `--require-hashes`. |
 | `cargo-not-locked` | A cargo command that resolves dependencies without `--locked`, `--frozen` or `--offline`, also behind `env`, `nice`, `timeout`, variable assignments or `mise exec ... --`. |
 | `toolchain-unpinned` | `rustup toolchain install`, `default` or `update` with `stable`, `beta` or an undated `nightly` instead of a version. |
@@ -107,13 +124,13 @@ The verifier reads the files that Git tracks or would track, so an untracked fil
 | `lock-stale` | A `Cargo.toml` dependency that the lock entry of the package does not list. |
 | `license-table` | A locked crate without a row in `crate-licenses.json`, a row with another checksum, or a row that no lock needs. |
 | `license-unknown` | A licence that is empty, that is not a licence expression, or that is `unknown`, `NOASSERTION`, `NONE`, `UNLICENSED` or `proprietary`. |
-| `license-non-commercial` | An `NC` licence in an expression that has no alternative free of findings. |
+| `license-non-commercial` | An `NC` licence in an expression that has no alternative free of findings. It cannot be accepted: a statement about such terms is a `disclosures` entry, a component under them is not. |
 | `license-no-derivatives` | The same for an `ND` licence. |
 | `license-not-allowed` | A licence outside the allowlist in such an expression: `licenses.dependencies` for crates, `licenses.project` for OpenDot's own packages, `licenses.buildroot` for `legal-info` rows. |
 | `license-undeclared` | An OpenDot crate without `license`, or a repository without a `LICENSE`, `LICENCE` or `COPYING` file at its root (`D1`). |
 | `disclosure-unlisted` | A line that mentions a non-commercial or no-derivatives licence (`BY-NC`, `BY-ND`, "non-commercial", "no derivatives") and is not listed under `disclosures`. |
 | `disclosure-missing` | A listed disclosure whose text is no longer in its file. It cannot be accepted: the disclosure is the point. |
-| `forbidden-file` | A tracked file with one of `forbidden_suffixes`: models, images, dumps, device trees, kernel modules, keys. |
+| `forbidden-file` | A tracked file with one of `forbidden_suffixes`: models, images, dumps, device trees, kernel modules, keys. It cannot be accepted. |
 | `accepted-stale` | An `accepted` entry that matches no finding any more. It cannot be accepted, so the list only shrinks by hand and never hides a fixed problem's return. |
 | `accepted-evidence` | An `accepted` entry whose `evidence` line is gone from the file it names. It cannot be accepted. |
 
@@ -125,15 +142,15 @@ An `OR` in a licence expression is satisfied by one alternative without a findin
 
 | Key | Meaning |
 | --- | --- |
-| `accepted` | Findings that are known and stay open: `rule`, `path`, `subject` (as printed in the `FAIL` line) and a `reason`. `download-unverified` and `clone-unpinned` also need `evidence`: a `path` and the exact `text` of the line that does the check elsewhere, for example the script that a later step hands the archive to. |
+| `accepted` | Findings that are known and stay open: `rule`, `path`, `subject` (as printed in the `FAIL` line) and a `reason`. An entry covers one line; a subject on several lines of the file needs their number as `count`, and one line more or fewer opens the finding again. `download-unverified` and `clone-unpinned` also need `evidence`: a `path` and the exact `text` of the line that does the check elsewhere, for example the script that a later step hands the archive to. |
 | `disclosures` | Intended statements about non-commercial or no-derivatives terms: `path`, the `text` of the line and a `reason`. This is how the note on the WHAM! training data in `docs/wake-word.md` (`D10`) stays in the tree without failing the check, and how its removal is noticed. |
 | `disclosure_exempt` | Files that the mention scan skips whole: the two tools and their tests, which hold the patterns, and this document, which describes them. The policy file and the crate licence table are always skipped. A listed file that does not exist is a `disclosure-missing`. |
 
-At `42cc947` the verifier reports 0 open and 48 accepted findings: 14 `action-not-pinned`, 12 `artifact-upload`, 7 `pip-unhashed`, 6 `download-unverified` with evidence, 6 `license-undeclared` and 3 `image-not-pinned`.
+At `42cc947` the verifier reports 0 open and 48 accepted findings: 14 `action-not-pinned`, 12 `artifact-upload`, 7 `pip-unhashed`, 6 `download-unverified` with evidence, 6 `license-undeclared` and 3 `image-not-pinned`. Eight entries carry a `count`.
 
 ### Limits
 
-The script rules read shell text, they do not run it. A checksum check anywhere later in the same file, or in a later step of the same job, satisfies a download, whichever file it checks. A command behind a wrapper with a valued option (`sudo -u user curl`), inside a quoted string or built from variables is not seen. The verifier does not check that a job selects a Rust version (`D8`) or that apt packages are pinned (`E7-02`). A crate without a usable checksum is reported under `lock-checksum` and again under `license-table`, and an OpenDot crate with a non-commercial licence under `license-non-commercial` and `disclosure-unlisted`. Licences come from the checked-in table and from `legal-info`; the verifier does not read licence texts.
+The script rules read shell text, they do not run it. A check is tied to its download or clone by the name of the file or directory, as text: a check of a file with the same name in another directory passes, and so does one that a condition skips. A list of checksums (`sha256sum -c SHA256SUMS`) names no downloaded file, so such a download is reported and needs an `accepted` entry with the line of the check as `evidence`. Two findings of one subject on the same line count once. A command behind a wrapper with a valued option (`sudo -u user curl`), inside a quoted string or built from variables is not seen. The verifier does not check that a job selects a Rust version (`D8`) or that apt packages are pinned (`E7-02`). A crate without a usable checksum is reported under `lock-checksum` and again under `license-table`, and an OpenDot crate with a non-commercial licence under `license-non-commercial` and `disclosure-unlisted`. Licences come from the checked-in table and from `legal-info`; the verifier does not read licence texts.
 
 ## CI
 
@@ -143,8 +160,8 @@ The script rules read shell text, they do not run it. A checksum check anywhere 
 
 | Command | Checks |
 | --- | --- |
-| `python3 -IB tools/generate_sbom_test.py` | 61 tests on fixture trees: lock files, licence normalisation, the component table and its evidence, `legal-info` rows, both document formats, equal output on repeated runs and with files created in another order, and the repository's own tables |
-| `python3 -IB tools/check_supply_chain_test.py` | 150 tests: the YAML reader, every rule with a passing and a failing case, the policy file, accepted and stale entries, the command line, and the repository itself (0 open findings, every rule named in this document, the upload paths of the workflow above) |
+| `python3 -IB tools/generate_sbom_test.py` | 77 tests on fixture trees: lock files, licence normalisation, the use of a crate from fixture dependency graphs and a stand-in cargo, the component table and its evidence, `legal-info` rows, the file listing with and without Git, both document formats, equal output on repeated runs and with files created in another order, and the repository's own tables |
+| `python3 -IB tools/check_supply_chain_test.py` | 163 tests: the YAML reader, every rule with a passing and a failing case, the policy file, accepted and stale entries, the command line, and the repository itself (0 open findings, every rule named in this document, the upload paths of the workflow above) |
 | `sh tools/test-build-image-pin.sh` | 11 checks of the Buildroot pin in `tools/build-image.sh` with stand-ins for docker, git and make |
 
 ## Integration 2/2
@@ -171,7 +188,7 @@ Test merges with `git merge-tree`, 23 December 2026. No conflict comes from this
 | `t3-hp/mega-audit-perfection` | none | 2 `disclosure-unlisted` in `docs/mega-audit-report.md` |
 | `t3-hp/repo-opensource-polish` | `README.md`, `.github/workflows/image.yml` (the base's, with that branch) | after the conflicts are resolved; contained in `t3-hp/integrated-v1-complete` |
 | `t3-hp/security-fuzzing` | `.gitignore`, `README.md`, `ota/src/boot_ssh.rs` (the base's) | 1 `action-not-pinned`, 12 `license-table` |
-| `t3-hp/uboot-wifi-ota` | `docs/bootctl.md`, `ota/src/service.rs` (the base's) | 2 `license-table` |
+| `t3-hp/uboot-wifi-ota` | `docs/bootctl.md`, `ota/src/service.rs` (the base's) | 1 `action-not-pinned` (one use more than the `count` of its entry), 2 `license-table` |
 | `t3-hp/web-flasher` | `README.md` (the base's) | 2 `action-not-pinned`, 108 `license-table` |
 | `t3-hp/wake-word-open-dataset` | `.gitignore`, `tools/check-observer-image.sh` (the base's) | 2 `disclosure-missing`, 31 `disclosure-unlisted` |
 
@@ -179,11 +196,11 @@ What the merge into `t3-hp/integrated-v1-complete` needs, tried on the merged tr
 
 1. Drop the `accepted` entries that the verifier names as `accepted-stale`: 32 of 48, because that branch pins every action (14), uploads no binaries (12) and declares the licences (6). The other 16 stay.
 2. Add four `disclosures`: the section 3 line of the GPL text in `LICENSES/GPL-2.0-only.txt` and `LICENSES/GPL-2.0-or-later.txt`, and the wake word notes in `README.md` and `docs/licensing.md`.
-3. Run `cargo fetch --locked` for the new lock files and `tools/generate-sbom.py --update-crate-licenses`: two crates are new (`libc` 0.2.192, `sha1` 0.11.0).
+3. Run `cargo fetch --locked` for every lock file and `tools/generate-sbom.py --update-crate-licenses` with Rust `1.100.0` on the path: two crates are new (`libc` 0.2.192, `sha1` 0.11.0), both `runtime`, 91 in all.
 4. Set `project.license` in `tools/supply-chain/components.json` to `MIT OR Apache-2.0` and rewrite its `license_note`, now that `D1` is carried out. The workflow needs no list of lock files: it finds them with `git ls-files`.
 5. `tools/check-repo.py` of that branch accepts the workflow, the tools and this document as they are (0 problems on the merged tree). Its upload rule and `artifact_suffixes` of the policy hold the same four suffixes; change them together.
 
-Any later branch follows the same three rules. A new or changed `Cargo.lock` needs `--update-crate-licenses`. A new statement about non-commercial terms needs a `disclosures` entry, and a document that is about such terms throughout (the training notes of `t3-hp/wake-word-open-dataset`) goes into `disclosure_exempt`. A finding is fixed, or accepted with a reason that names the audit finding or the script that does the check.
+Any later branch follows the same three rules. A new or changed `Cargo.lock`, or a changed feature or dependency kind in a `Cargo.toml`, needs `--update-crate-licenses`. A new statement about non-commercial terms needs a `disclosures` entry, and a document that is about such terms throughout (the training notes of `t3-hp/wake-word-open-dataset`) goes into `disclosure_exempt`. A finding is fixed, or accepted with a reason that names the audit finding or the script that does the check, and with a `count` when it is on several lines.
 
 After the merge run:
 
@@ -194,3 +211,5 @@ python3 -IB tools/check_supply_chain_test.py
 python3 -IB tools/check-supply-chain.py
 python3 -IB tools/generate-sbom.py --check-crate-licenses
 ```
+
+The last command needs cargo `1.100.0` and the fetched crates, as above.

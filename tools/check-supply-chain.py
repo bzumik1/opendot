@@ -48,8 +48,11 @@ RELEASE = re.compile(COMMAND + r"gh\s+release\s+(create|upload)\b")
 LOCKED = re.compile(r"(?:^|\s)--(?:locked|frozen|offline)(?:\s|$)")
 PIPED = re.compile(r"\s*\|\s*(?:sudo\s+)?(?:sh|bash|dash|zsh|ash|python3?|perl|ruby|node)\b")
 HASH = re.compile(r"\bsha(?:256|512)sum\b|\bshasum\s+-a\s*(?:256|512)\b|\bopenssl\s+(?:dgst\s+-sha256|sha256)\b")
-COMPARE = re.compile(r"(?:^|\s)(?:-c|--check|--status|=|==|!=|grep|cmp|diff)(?:\s|$)|-c\b")
+COMPARE = re.compile(r"(?:^|[\s\"'(])(?:-c|--check|--status|=|==|!=|grep|cmp|diff)(?:[\s\"')]|$)")
 COMMIT_CHECK = re.compile(r"\brev-parse\b.*(?:=|grep|cmp|test)|\bcheckout\b.*\b[0-9a-f]{40}\b")
+CAPTURE = re.compile(r"^\s*(?:(?:local|readonly|export)\s+)?([A-Za-z_][A-Za-z0-9_]*)=")
+REDIRECT = re.compile(r"(?<![0-9&>])>{1,2}\s*([^\s;&|<>()]+)")
+ENTER = re.compile(r"(?:^|[\s;&|(])(?:cd|pushd)\s|\s-C\s")
 FROM = re.compile(r"^\s*FROM\s+((?:--\S+\s+)*)(\S+)(?:\s+AS\s+(\S+))?\s*$", re.IGNORECASE)
 ADD = re.compile(r"^\s*ADD\s+(.*\bhttps?://\S+.*)$", re.IGNORECASE)
 REGISTRY = re.compile(
@@ -102,7 +105,7 @@ RULES = {
     "accepted-stale": "an accepted finding no longer occurs",
     "accepted-evidence": "the evidence of an accepted finding is gone",
 }
-UNACCEPTABLE = frozenset({"accepted-stale", "accepted-evidence", "disclosure-missing", "download-piped"})
+UNACCEPTABLE = frozenset({"accepted-stale", "accepted-evidence", "disclosure-missing", "download-piped", "forbidden-file", "license-non-commercial", "license-no-derivatives"})
 
 
 class Failure(Exception):
@@ -299,17 +302,25 @@ class Yaml:
     def key(self, body):
         if body[:1] in ("'", '"'):
             name, rest = self.quoted(body)
+            if rest[:2] == ":\t":
+                self.error("tab after a colon")
             return (name, rest[1:]) if rest[:1] == ":" and rest[1:2] in ("", " ") else None
         if body[:1] in ("[", "{", "|", ">"):
             return None
         for index, char in enumerate(body):
             if char == "#" and index and body[index - 1] in " \t":
                 return None
+            if char == ":" and body[index + 1 : index + 2] == "\t":
+                self.error("tab after a colon")
             if char == ":" and body[index + 1 : index + 2] in ("", " "):
+                if "\t" in body[:index]:
+                    self.error("tab in a key")
                 return body[:index].rstrip(), body[index + 1 :]
         return None
 
     def item(self, body):
+        if body.startswith("-\t"):
+            self.error("tab after a dash")
         return body == "-" or body.startswith("- ")
 
     def block(self, header, indent):
@@ -593,13 +604,86 @@ def command_words(body, start):
     return words(rest[:end]), rest[end:]
 
 
-def later(lines, index, offset, check):
-    texts = [lines[index][1][offset:]] + [body for _, body in lines[index + 1 :]]
-    return any(check(body) for body in texts)
+def plain(text):
+    return re.sub(r"\$\{([A-Za-z_][A-Za-z0-9_]*|\d+)\}", r"$\1", text)
+
+
+def names(target):
+    target = plain(target).rstrip("/")
+    base = target.rsplit("/", 1)[-1]
+    return {name for name in (target, base if "$" not in base else "") if name}
+
+
+def mentions(body, wanted):
+    return any(re.search(r"(?<![\w$.-])" + re.escape(name) + r"(?![\w-]|\.\w)", plain(body)) for name in wanted)
+
+
+def later(lines, index, offset):
+    return [lines[index][1][offset:]] + [body for _, body in lines[index + 1 :]]
 
 
 def checksum_check(body):
     return bool(HASH.search(body) and COMPARE.search(body))
+
+
+def download_target(tool, found, command):
+    target, remote = None, False
+    for position, word in enumerate(found):
+        previous = found[position - 1] if position else ""
+        if tool == "curl":
+            if previous in ("-o", "--output") or re.match(r"^-[A-Za-z]+o$", previous):
+                target = word
+            elif word.startswith("--output="):
+                target = word.split("=", 1)[1]
+            elif word in ("--remote-name", "--remote-name-all") or re.match(r"^-[A-Za-z]*O[A-Za-z]*$", word):
+                remote = True
+        elif previous in ("-O", "--output-document") or re.match(r"^-[A-Za-z]+O$", previous):
+            target = word
+        elif word.startswith("--output-document="):
+            target = word.split("=", 1)[1]
+        elif re.match(r"^-[A-Za-z]*O-$", word):
+            target = "-"
+    redirect = REDIRECT.search(command)
+    if redirect and target in (None, "-") and not remote:
+        target = redirect.group(1).strip("\"'")
+    if target is None and (remote or tool == "wget"):
+        address = next((word for word in found if "://" in word), "")
+        target = re.split(r"[?#]", address)[0].rstrip("/").rsplit("/", 1)[-1] or None
+    return None if target in ("-", "/dev/null", "/dev/stdout") else target
+
+
+def download_checked(texts, target):
+    if target is None:
+        return checksum_check(texts[0])
+    wanted = names(target)
+    for position, body in enumerate(texts):
+        if not HASH.search(body) or not mentions(body, wanted):
+            continue
+        if COMPARE.search(body):
+            return True
+        capture = CAPTURE.match(body)
+        if capture and any(COMPARE.search(other) and mentions(other, {"$" + capture.group(1)}) for other in texts[position + 1 :]):
+            return True
+    return False
+
+
+def clone_target(found, remote):
+    operands = [word for position, word in enumerate(found) if not word.startswith("-") and found[position - 1 : position] not in (["--branch"], ["-b"], ["--depth"], ["--origin"], ["-o"], ["--reference"], ["-c"], ["--config"], ["--jobs"], ["-j"], ["--filter"])]
+    after = operands[operands.index(remote) + 1 :] if remote in operands else []
+    if after:
+        return after[0]
+    return re.sub(r"\.git$", "", remote.rstrip("/").rsplit("/", 1)[-1].rsplit(":", 1)[-1]) or None
+
+
+def clone_checked(texts, target):
+    if target is None:
+        return False
+    wanted, entered = names(target), False
+    for body in texts:
+        entered = entered or bool(ENTER.search(body) and mentions(body, wanted))
+        if COMMIT_CHECK.search(body) and (entered or mentions(body, wanted)):
+            return True
+    return False
 
 
 def assigned(context, name):
@@ -614,18 +698,20 @@ def scan_commands(report, relative, lines, context):
             if not operands:
                 continue
             subject = next((word for word in found if "://" in word), operands[-1])
+            command = body[match.end() :][: command_end(body[match.end() :])]
             if PIPED.match(rest):
                 report.add("download-piped", relative, subject, f"{match.group(1)} output runs as a program", line)
-            elif not later(lines, index, match.end(), checksum_check):
+            elif not download_checked(later(lines, index, match.end()), download_target(match.group(1), found, command)):
                 report.add("download-unverified", relative, subject, f"no checksum check follows this {match.group(1)}", line)
         for match in CLONE.finditer(body):
             found, _ = command_words(body, match.end())
-            sources = []
+            remote = written = None
             for word in found:
                 variable = VARIABLE.match(word)
-                sources.extend(assigned(context, variable.group(1)) if variable else [word])
-            remote = next((word for word in sources if re.match(r"(?:https?|git|ssh|ftp)://|[\w.-]+@[\w.-]+:", word)), None)
-            if remote and not later(lines, index, match.end(), lambda text: bool(COMMIT_CHECK.search(text))):
+                for source in assigned(context, variable.group(1)) if variable else [word]:
+                    if remote is None and re.match(r"(?:https?|git|ssh|ftp)://|[\w.-]+@[\w.-]+:", source):
+                        remote, written = source, word
+            if remote and not clone_checked(later(lines, index, match.end()), clone_target(found, written)):
                 report.add("clone-unpinned", relative, remote, "no commit check follows this clone", line)
         for match in PULL.finditer(body):
             found, _ = command_words(body, match.end())
@@ -730,8 +816,10 @@ def check_upload(report, relative, step, suffixes):
 
 def check_steps(report, relative, steps, suffixes):
     lines = []
-    if not isinstance(steps, list):
+    if steps is None:
         return lines
+    if not isinstance(steps, list):
+        fail(f"{relative} has steps that are not a list")
     for step in steps:
         if not isinstance(step, dict):
             fail(f"{relative} has a step that is not a mapping")
@@ -752,7 +840,9 @@ def check_workflow(report, relative, text, policy):
     if not isinstance(document, dict):
         fail(f"{relative} is not a mapping")
     if "runs" in document and "jobs" not in document:
-        runs = document["runs"] if isinstance(document["runs"], dict) else {}
+        runs = document["runs"]
+        if not isinstance(runs, dict):
+            fail(f"{relative}: runs is not a mapping")
         scan_commands(report, relative, check_steps(report, relative, runs.get("steps"), policy["artifact_suffixes"]), text)
         return
     triggers = document.get("on")
@@ -776,8 +866,10 @@ def check_workflow(report, relative, text, policy):
             check_uses(report, relative, job["uses"])
         if "container" in job:
             check_image(report, relative, job["container"], "job container")
-        services = job.get("services")
-        for service in services.values() if isinstance(services, dict) else []:
+        services = job.get("services", {})
+        if not isinstance(services, dict):
+            fail(f"{relative}: the services of job {name} are not a mapping")
+        for service in services.values():
             check_image(report, relative, service, "service")
         scan_commands(report, relative, check_steps(report, relative, job.get("steps"), policy["artifact_suffixes"]), text)
 
@@ -1008,7 +1100,7 @@ def load_policy(root, relative):
             fail(f"{relative}: a disclosure needs path, text and reason")
         policy["disclosures"].append(entry)
     for entry in data.get("accepted") if isinstance(data.get("accepted"), list) else fail(f"{relative}: accepted is not a list"):
-        if not isinstance(entry, dict) or not {"rule", "path", "subject", "reason"} <= set(entry) or set(entry) - {"rule", "path", "subject", "reason", "evidence"}:
+        if not isinstance(entry, dict) or not {"rule", "path", "subject", "reason"} <= set(entry) or set(entry) - {"rule", "path", "subject", "reason", "evidence", "count"}:
             fail(f"{relative}: an accepted finding needs rule, path, subject and reason")
         if not all(isinstance(entry[name], str) and entry[name].strip() for name in ("rule", "path", "subject", "reason")):
             fail(f"{relative}: an accepted finding has an empty field")
@@ -1017,6 +1109,9 @@ def load_policy(root, relative):
             fail(f"{relative}: {entry['rule']} cannot be accepted")
         if key in policy["accepted"]:
             fail(f"{relative}: {' | '.join(key)} is accepted twice")
+        count = entry.get("count", 1)
+        if type(count) is not int or count < 1 or entry.get("count") == 1:
+            fail(f"{relative}: {' | '.join(key)} has a count that is not a number above 1")
         evidence = entry.get("evidence")
         if evidence is None and entry["rule"] in NEEDS_EVIDENCE:
             fail(f"{relative}: {' | '.join(key)} needs evidence of the check made elsewhere")
@@ -1043,6 +1138,10 @@ def settle(root, files, report, policy, with_legal):
                 opened.append(record)
                 opened.append({"rule": "accepted-evidence", "path": evidence["path"], "subject": evidence["text"], "detail": f"accepted {' | '.join(key)} relies on it", "lines": []})
                 continue
+        times = max(len(finding["lines"]), 1)
+        if times != entry.get("count", 1):
+            opened.append({**record, "detail": f"{record['detail']}; occurs {times} times, the policy accepts {entry.get('count', 1)}"})
+            continue
         accepted.append({**record, "reason": entry["reason"]})
     for key in policy["accepted"]:
         if key not in report.found and (with_legal or not key[1].startswith(f"{LEGAL}/")):

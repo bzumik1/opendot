@@ -7,6 +7,7 @@ import json
 import os
 import pathlib
 import re
+import subprocess
 import sys
 import tarfile
 import tempfile
@@ -64,8 +65,12 @@ ROLES = {
     "runtime": ("CONTAINS", True, "required"),
     "build": ("BUILD_TOOL_OF", False, "excluded"),
     "test": ("TEST_DEPENDENCY_OF", False, "excluded"),
+    "unused": ("OPTIONAL_DEPENDENCY_OF", False, "excluded"),
     "patch": ("PATCH_FOR", False, "required"),
 }
+USES = ("runtime", "build", "test", "unused")
+MEMBER_ROLES = USES[:3]
+DEPENDENCY_KINDS = {None: 0, "normal": 0, "build": 1, "dev": 2}
 
 
 class Failure(Exception):
@@ -124,6 +129,28 @@ def walk(root):
             if not path.is_symlink() and path.is_file():
                 found.append(path.relative_to(root).as_posix())
     return sorted(found)
+
+
+def listing(root, use_git):
+    if not use_git or not (root / ".git").exists():
+        return walk(root)
+    try:
+        done = subprocess.run(
+            ["git", "-C", str(root), "ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            check=False,
+            timeout=120,
+        )
+    except (OSError, subprocess.SubprocessError) as error:
+        fail(f"cannot list the files with git: {error}")
+    if done.returncode != 0:
+        fail(f"git ls-files failed: {done.stderr.decode('utf-8', 'replace').strip()}")
+    try:
+        names = [name for name in done.stdout.decode("utf-8").split("\0") if name]
+    except UnicodeDecodeError as error:
+        fail(f"git lists a path that is not UTF-8: {error}")
+    return sorted({name for name in names if not (root / name).is_symlink() and (root / name).is_file()})
 
 
 def split_expression(text):
@@ -240,10 +267,13 @@ def lock_dependency(entry, by_name, relative):
     return matches[0]
 
 
+def lock_files(files):
+    return [name for name in files if pathlib.PurePosixPath(name).name == "Cargo.lock"]
+
+
 def load_locks(root, files):
     crates, members = {}, {}
-    locks = [name for name in files if pathlib.PurePosixPath(name).name == "Cargo.lock"]
-    for relative in locks:
+    for relative in lock_files(files):
         data = read_toml(root, relative)
         if data.get("version") not in (3, 4):
             fail(f"{relative} has lock version {data.get('version')}, not 3 or 4")
@@ -275,11 +305,13 @@ def load_locks(root, files):
     return crates, members
 
 
-def load_crate_licenses(root, crates):
+def load_crate_licenses(root, crates, target):
     table = read_json(root, CRATE_LICENSES)
     entries = table.get("crates") if isinstance(table, dict) else None
     if not isinstance(entries, list):
         fail(f"{CRATE_LICENSES} has no crates list")
+    if table.get("target") != target:
+        fail(f"{CRATE_LICENSES} was made for the target {table.get('target')}, not {target}; run --update-crate-licenses")
     known = {}
     for entry in entries:
         if not isinstance(entry, dict):
@@ -289,6 +321,9 @@ def load_crate_licenses(root, crates):
         entry = known.get((name, version))
         if entry is None or entry.get("checksum") != crate["checksum"]:
             fail(f"{CRATE_LICENSES} has no entry for {name} {version} with the locked checksum; run --update-crate-licenses")
+        if entry.get("use") not in USES:
+            fail(f"{CRATE_LICENSES} does not say how {name} {version} is used; run --update-crate-licenses")
+        crate["use"] = entry["use"]
         crate["license_text"] = entry.get("license") or (f"licence file {entry['license_file']}" if entry.get("license_file") else None)
     return known
 
@@ -314,18 +349,67 @@ def crate_manifest(cache, name, version, checksum):
     fail(f"no archive of {name} {version} with the locked checksum under {cache}; run cargo fetch --locked")
 
 
-def crate_license_table(crates, cache):
+def cargo_metadata(root, relative, target, home):
+    manifest = root / pathlib.PurePosixPath(relative).parent / "Cargo.toml"
+    command = [os.environ.get("CARGO") or "cargo", "metadata", "--format-version", "1", "--locked", "--offline", "--all-features"]
+    command += ["--filter-platform", target, "--manifest-path", str(manifest)]
+    environment = {**os.environ, "CARGO_HOME": str(home)} if home else None
+    try:
+        done = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, env=environment, check=False, timeout=600)
+    except (OSError, subprocess.SubprocessError) as error:
+        fail(f"cannot run cargo metadata for {relative}: {error}")
+    if done.returncode != 0:
+        fail(f"cargo metadata failed for {relative}: {done.stderr.decode('utf-8', 'replace').strip()[-400:]}")
+    try:
+        return json.loads(done.stdout.decode("utf-8"))
+    except ValueError as error:
+        fail(f"cargo metadata for {relative} is not JSON: {error}")
+
+
+def resolved_uses(data, roles, uses):
+    packages = {package["id"]: package for package in data["packages"]}
+    nodes = {node["id"]: node for node in data["resolve"]["nodes"]}
+    pending = [(identity, USES.index(roles.get(packages[identity]["name"], "runtime"))) for identity in data["workspace_members"]]
+    best = {}
+    while pending:
+        identity, level = pending.pop()
+        if any("proc-macro" in target["kind"] for target in packages[identity]["targets"]):
+            level = max(level, DEPENDENCY_KINDS["build"])
+        if best.get(identity, len(USES)) <= level:
+            continue
+        best[identity] = level
+        for edge in nodes[identity]["deps"]:
+            for kind in {entry["kind"] for entry in edge["dep_kinds"]}:
+                pending.append((edge["pkg"], max(level, DEPENDENCY_KINDS[kind])))
+    for identity, level in best.items():
+        if packages[identity]["source"] is not None:
+            key = (packages[identity]["name"], packages[identity]["version"])
+            uses[key] = min(uses.get(key, len(USES)), level)
+
+
+def crate_uses(root, files, roles, target, home):
+    uses = {}
+    for relative in lock_files(files):
+        data = cargo_metadata(root, relative, target, home)
+        try:
+            resolved_uses(data, roles, uses)
+        except (KeyError, TypeError, ValueError, AttributeError) as error:
+            fail(f"cargo metadata for {relative} has an unknown shape: {error!r}")
+    return uses
+
+
+def crate_license_table(crates, cache, target, uses):
     entries = []
     for (name, version), crate in sorted(crates.items()):
         package = crate_manifest(cache, name, version, crate["checksum"]).get("package", {})
-        entry = {"name": name, "version": version, "checksum": crate["checksum"]}
+        entry = {"name": name, "version": version, "checksum": crate["checksum"], "use": USES[uses.get((name, version), len(USES) - 1)]}
         if isinstance(package.get("license"), str):
             entry["license"] = package["license"]
         if isinstance(package.get("license-file"), str):
             entry["license_file"] = package["license-file"]
         entries.append(entry)
     lines = ",\n".join("  " + json.dumps(entry, sort_keys=True, ensure_ascii=False) for entry in entries)
-    return '{\n "crates": [\n' + lines + "\n ]\n}\n"
+    return '{\n "crates": [\n' + lines + '\n ],\n "target": ' + json.dumps(target) + "\n}\n"
 
 
 def member_manifests(root, files):
@@ -364,35 +448,26 @@ def set_license(record, text):
         record["license_text"] = text
 
 
-def shipped_crates(members, crates, roles):
-    pending = [("member", *key) for key in sorted(members) if roles.get(key[0], "runtime") == "runtime"]
-    reached = set(pending)
-    while pending:
-        kind, name, version = pending.pop()
-        for registry, other, wanted in (members if kind == "member" else crates)[(name, version)]["depends"]:
-            node = ("crate" if registry else "member", other, wanted)
-            if node not in reached:
-                reached.add(node)
-                pending.append(node)
-    return {(name, version) for kind, name, version in reached if kind == "crate"}
-
-
-def rust_components(root, files, project, roles):
-    crates, members = load_locks(root, files)
+def check_roles(roles, members):
     for name, role in sorted(roles.items()):
-        if role not in ROLES or name not in {member for member, _ in members}:
+        if role not in MEMBER_ROLES or name not in {member for member, _ in members}:
             fail(f"{COMPONENTS}: rust_roles names {name} with the role {role}, which no lock file or role list knows")
-    shipped = shipped_crates(members, crates, roles)
-    load_crate_licenses(root, crates)
+
+
+def rust_components(root, files, project, roles, target):
+    crates, members = load_locks(root, files)
+    check_roles(roles, members)
+    load_crate_licenses(root, crates, target)
     manifests = member_manifests(root, files)
     records = []
     for (name, version), crate in sorted(crates.items()):
         record = component(
             f"crate/{name}@{version}", "library", name, version=version, purl=purl("cargo", name, version),
             sha256=crate["checksum"], download=f"https://static.crates.io/crates/{name}/{name}-{version}.crate", parent=None,
-            role="runtime" if (name, version) in shipped else "test",
+            role=crate["use"],
         )
         set_license(record, crate.get("license_text"))
+        record["properties"]["opendot:use"] = f"{crate['use']} on {target}"
         record["properties"]["opendot:lockfiles"] = " ".join(sorted(crate["locks"]))
         record["depends"] = {f"crate/{n}@{v}" for registry, n, v in crate["depends"] if registry}
         records.append(record)
@@ -571,8 +646,7 @@ def python_components(root, files):
     return records
 
 
-def collect(root, legal_info):
-    files = walk(root)
+def load_components(root):
     data = read_json(root, COMPONENTS)
     project = data.get("project") if isinstance(data, dict) else None
     if not isinstance(project, dict) or not isinstance(project.get("name"), str) or not isinstance(data.get("components"), list):
@@ -580,8 +654,18 @@ def collect(root, legal_info):
     roles = data.get("rust_roles", {})
     if not isinstance(roles, dict):
         fail(f"{COMPONENTS} has rust_roles that are not an object")
+    target = data.get("rust_target")
+    if not isinstance(target, dict) or not isinstance(target.get("triple"), str) or not target.get("evidence"):
+        fail(f"{COMPONENTS} has no rust_target with a triple and its evidence")
+    check_evidence(root, {**target, "id": "rust_target"})
+    return data, project, roles, target["triple"]
+
+
+def collect(root, legal_info, use_git=True):
+    files = listing(root, use_git)
+    data, project, roles, target = load_components(root)
     declared = declared_components(root, files, data["components"])
-    records = declared + rust_components(root, files, project, roles) + python_components(root, files)
+    records = declared + rust_components(root, files, project, roles, target) + python_components(root, files)
     if legal_info is not None:
         records += buildroot_components(legal_info, declared)
     keys = {record["key"] for record in records}
@@ -797,8 +881,8 @@ def cargo_cache(option):
     return home / "registry" / "cache"
 
 
-def generate(root, legal_info, epoch, version):
-    project, records = collect(root, legal_info)
+def generate(root, legal_info, epoch, version, use_git=True):
+    project, records = collect(root, legal_info, use_git)
     created = timestamp(epoch)
     return render(spdx_document(project, records, created, version)), render(cyclonedx_document(project, records, created, version))
 
@@ -813,12 +897,17 @@ def main(argv):
     parser.add_argument("--cargo-home")
     parser.add_argument("--update-crate-licenses", action="store_true")
     parser.add_argument("--check-crate-licenses", action="store_true")
+    parser.add_argument("--no-git", action="store_true")
     options = parser.parse_args(argv[1:])
     root = pathlib.Path(options.repo).resolve()
     try:
         if options.update_crate_licenses or options.check_crate_licenses:
-            crates, _ = load_locks(root, walk(root))
-            text = crate_license_table(crates, cargo_cache(options.cargo_home))
+            files = listing(root, not options.no_git)
+            _, _, roles, target = load_components(root)
+            crates, members = load_locks(root, files)
+            check_roles(roles, members)
+            uses = crate_uses(root, files, roles, target, options.cargo_home)
+            text = crate_license_table(crates, cargo_cache(options.cargo_home), target, uses)
             if options.update_crate_licenses:
                 write_atomic(root / CRATE_LICENSES, text)
             elif read_text(root / CRATE_LICENSES, CRATE_LICENSES) != text:
@@ -829,7 +918,7 @@ def main(argv):
         if "SOURCE_DATE_EPOCH" not in os.environ:
             fail("SOURCE_DATE_EPOCH is not set; it fixes the creation time of the documents")
         legal_info = pathlib.Path(options.legal_info) if options.legal_info else None
-        spdx, cyclonedx = generate(root, legal_info, os.environ["SOURCE_DATE_EPOCH"], options.version)
+        spdx, cyclonedx = generate(root, legal_info, os.environ["SOURCE_DATE_EPOCH"], options.version, not options.no_git)
         if options.spdx:
             write_atomic(options.spdx, spdx)
         if options.cyclonedx:

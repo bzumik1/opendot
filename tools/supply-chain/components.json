@@ -15,6 +15,15 @@
     "opendot-pair-store": "test",
     "player-loop": "test"
   },
+  "rust_target": {
+    "triple": "aarch64-unknown-linux-musl",
+    "evidence": [
+      {
+        "path": "buildroot/board/cannoli/post-build.sh",
+        "line": "RUST_TARGET=aarch64-unknown-linux-musl"
+      }
+    ]
+  },
   "components": [
     {
       "id": "buildroot",
