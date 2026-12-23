@@ -15,6 +15,16 @@ fn rollback(engine: &opendot_flasher::core::engine::Engine, at: &str) -> Outcome
     })
 }
 
+fn order(engine: &opendot_flasher::core::engine::Engine) -> Vec<String> {
+    engine
+        .snapshot()
+        .verified
+        .iter()
+        .filter(|line| line.starts_with("Way back: "))
+        .map(|line| line.split(' ').nth(3).unwrap().to_owned())
+        .collect()
+}
+
 #[test]
 fn restores_every_volume_and_the_settings_uboot_first() {
     let bench = stages().from("adopt");
@@ -22,15 +32,8 @@ fn restores_every_volume_and_the_settings_uboot_first() {
     assert_eq!(code(rollback(&engine, "forward/adopt")), "E_CONFIRM");
     bench.power();
     bench.go_back(&engine).unwrap();
-    let steps: Vec<String> = engine
-        .snapshot()
-        .verified
-        .iter()
-        .filter(|line| line.starts_with("Way back: "))
-        .map(|line| line.split(' ').nth(3).unwrap().to_owned())
-        .collect();
     assert_eq!(
-        steps,
+        order(&engine),
         [
             "uboot_a",
             "uboot_b",
@@ -178,6 +181,12 @@ fn tear(volume: &str) {
     assert_eq!(again.snapshot().mode, Mode::Rollback);
     bench.go_back(&again).unwrap();
     assert_eq!(again.snapshot().rollback, Some(Back::Done));
+    let first = if volume == "uboot_b" {
+        ["uboot_b", "uboot_a"]
+    } else {
+        ["uboot_a", "uboot_b"]
+    };
+    assert_eq!(order(&again)[..2], first);
     bench.is_old();
 }
 
@@ -207,18 +216,20 @@ fn goes_on_after_a_power_cut_during_cache() {
 }
 
 #[test]
-fn both_uboot_copies_broken_is_told_as_a_case_for_help() {
+fn both_broken_uboot_copies_are_written_again_uboot_a_first() {
     let bench = stages().from("attach-5");
     bench.power();
     let engine = bench.engine().unwrap();
     for (name, torn) in [("uboot_a", false), ("uboot_b", true)] {
         let file = bench.base.join("vol").join(name);
         let mut data = fs::read(&file).unwrap();
-        data[5000] ^= 1;
+        data[0] ^= 1;
         fs::write(&file, data).unwrap();
         if torn {
             fs::write(bench.base.join("vol").join(format!("{name}.torn")), "").unwrap();
         }
     }
-    assert_eq!(code(bench.go_back(&engine)), "E_UBOOT");
+    bench.go_back(&engine).unwrap();
+    assert_eq!(order(&engine)[..2], ["uboot_a", "uboot_b"]);
+    bench.is_old();
 }

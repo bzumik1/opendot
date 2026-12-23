@@ -2275,7 +2275,7 @@ impl Work {
             self.must(
                 &words(&["detach"]),
                 "Closing the flash",
-                &["ubi0 is detached, now: reboot -f, then cut the power for 10 s".to_owned()],
+                &["ubi0 is detached; go on with block status for a bench check, or end the session with: reboot -f, then cut the power for 10 s".to_owned()],
                 true,
             )?;
         }
@@ -2488,62 +2488,24 @@ impl Work {
     }
 
     fn begin_rollback(&mut self) -> Outcome<String> {
-        let first = self.flash(
+        let begun = self.flash(
             &words(&["rollback", "begin"]),
             "Starting the way back",
             true,
         )?;
-        if first.code != Some(0) {
-            if !first
-                .lines
-                .iter()
-                .any(|line| line.contains("uboot_b is not complete"))
-            {
-                return Err(Stop::new(
-                    "E_FLASH",
-                    hide(first.lines.last().map_or("no answer", String::as_str))
-                        .replace(FLASH_LINE, ""),
-                ));
-            }
-            let mut held: Option<&str> = None;
-            for path in ["new/uboot", "old/uboot_a"] {
-                if let Some(entry) = self.journal.files.get(path).cloned()
-                    && self.holds("uboot_a", &entry.full)?
-                {
-                    held = Some(path);
-                    break;
-                }
-            }
-            let Some(held) = held else {
-                return Err(Stop::new(
-                    "E_UBOOT",
-                    "uboot_b is not complete and uboot_a holds an unknown U-Boot. Keep the power on and ask for help before you do anything else.",
-                ));
-            };
-            let (file, entry) = self.send(held, "Copying U-Boot to the memory of the Echo")?;
-            let args = vec![
-                "write".to_owned(),
-                "uboot_b".to_owned(),
-                file,
-                entry.sha256.clone(),
-            ];
-            let done = Self::proof("uboot_b", entry.bytes, &entry.sha256);
-            self.must(&args, "Repairing uboot_b", &[done], true)?;
-            self.link.serial()?.remove("image")?;
-            self.must(
-                &words(&["rollback", "begin"]),
-                "Starting the way back",
-                &[],
-                true,
-            )?;
-        }
-        let next = self.hello()?.rolling;
-        if next.as_deref() != Some("uboot_a") {
+        if begun.code != Some(0) {
             return Err(Stop::new(
                 "E_FLASH",
-                "The Echo did not begin the way back with uboot_a.",
+                hide(begun.lines.last().map_or("no answer", String::as_str))
+                    .replace(FLASH_LINE, ""),
             ));
         }
-        Ok("uboot_a".to_owned())
+        match self.hello()?.rolling {
+            Some(next) if next == "uboot_a" || next == "uboot_b" => Ok(next),
+            _ => Err(Stop::new(
+                "E_FLASH",
+                "The Echo did not begin the way back with U-Boot.",
+            )),
+        }
     }
 }

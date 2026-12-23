@@ -59,7 +59,7 @@ export const ErrorBox = (props: { problem: Problem | null; position: number; rol
   const { problem } = props
   if (!problem) return null
   const step = plan.forward[props.position]
-  const uboot = problem.code === 'E_UBOOT' || (props.started && problem.code !== 'E_CONFIRM' && (tornVolumes(step?.volume ?? '') || (props.rollback && /uboot/.test(problem.text))))
+  const uboot = props.started && problem.code !== 'E_CONFIRM' && (tornVolumes(step?.volume ?? '') || (props.rollback && /uboot/.test(problem.text)))
   const next = uboot ? t.error.torn : (t.error.byCode[problem.code] ?? t.error.default)
   return (
     <div class="error" role="alert">

@@ -23,6 +23,9 @@ const edit = (bench: Bench, change: (journal: Journal) => void): void => {
   writeFileSync(file, JSON.stringify(journal))
 }
 
+const order = (engine: Engine): (string | undefined)[] =>
+  engine.snapshot().verified.filter((line) => line.startsWith('Way back: ')).map((line) => line.split(' ')[3])
+
 const savedOther = (bench: Bench): void => {
   const other = utf8(OTHER)
   writeFileSync(join(bench.store.root, 'presave/opendot.tar'), other)
@@ -128,8 +131,7 @@ describe('the way back', () => {
     await expect(engine.act({ type: 'rollback', at: 'forward/adopt', input: {} })).rejects.toMatchObject({ code: 'E_CONFIRM' })
     bench.power()
     await bench.goBack(engine)
-    const steps = engine.snapshot().verified.filter((line) => line.startsWith('Way back: ')).map((line) => line.split(' ')[3])
-    expect(steps).toEqual(['uboot_a', 'uboot_b', 'system_a', 'boot_a', 'cache', 'system_b', 'boot_b', 'cache', 'userdata/opendot'])
+    expect(order(engine)).toEqual(['uboot_a', 'uboot_b', 'system_a', 'boot_a', 'cache', 'system_b', 'boot_b', 'cache', 'userdata/opendot'])
     isOld(bench)
     expect(bench.userdata()).toEqual(make().userdata())
     expect(existsSync(join(bench.base, BASELINE))).toBe(false)
@@ -148,21 +150,24 @@ describe('the way back', () => {
       expect(again.snapshot().mode).toBe('rollback')
       await bench.goBack(again)
       expect(again.snapshot().rollback).toBe('done')
+      expect(order(again).slice(0, 2)).toEqual(volume === 'uboot_b' ? ['uboot_b', 'uboot_a'] : ['uboot_a', 'uboot_b'])
       isOld(bench)
     })
   }
 
-  test('both U-Boot copies broken is told as a case for help', async () => {
+  test('both U-Boot copies broken are written again, uboot_a first', async () => {
     const bench = from('attach-5')
     bench.power()
     const engine = await bench.engine()
     for (const [name, torn] of [['uboot_a', false], ['uboot_b', true]] as const) {
       const file = join(bench.base, 'vol', name)
       const data = readFileSync(file)
-      data[5000] = (data[5000] as number) ^ 1
+      data[0] = (data[0] as number) ^ 1
       writeFileSync(file, data)
       if (torn) writeFileSync(`${file}.torn`, '')
     }
-    await expect(bench.goBack(engine)).rejects.toMatchObject({ code: 'E_UBOOT' })
+    await bench.goBack(engine)
+    expect(order(engine).slice(0, 2)).toEqual(['uboot_a', 'uboot_b'])
+    isOld(bench)
   })
 })

@@ -1125,7 +1125,7 @@ export class Engine implements Backend {
     const od = this.serial()
     const hello = await this.settle(od)
     if (hello.attached) await this.sameUnit(hello)
-    if (hello.attached) await this.must(['detach'], 'Closing the flash', ['ubi0 is detached, now: reboot -f, then cut the power for 10 s'])
+    if (hello.attached) await this.must(['detach'], 'Closing the flash', ['ubi0 is detached; go on with block status for a bench check, or end the session with: reboot -f, then cut the power for 10 s'])
     await od.reboot()
     await this.unlink()
   }
@@ -1248,28 +1248,10 @@ export class Engine implements Backend {
   }
 
   private async beginRollback(od: Od1): Promise<string> {
-    const first = await this.flash(['rollback', 'begin'], 'Starting the way back')
-    if (first.code !== 0) {
-      if (!first.lines.some((line) => line.includes('uboot_b is not complete'))) {
-        throw new Stop('E_FLASH', hide(first.lines.at(-1) ?? 'no answer').replace('opendot-flash: ', ''))
-      }
-      let held: string | null = null
-      for (const path of ['new/uboot', 'old/uboot_a']) {
-        if (this.journal.files[path] && (await this.holds('uboot_a', this.file(path).full))) {
-          held = path
-          break
-        }
-      }
-      if (!held) {
-        throw new Stop('E_UBOOT', 'uboot_b is not complete and uboot_a holds an unknown U-Boot. Keep the power on and ask for help before you do anything else.')
-      }
-      const { file, sum, bytes } = await this.send(od, held, 'Copying U-Boot to the memory of the Echo')
-      await this.must(['write', 'uboot_b', file, sum], 'Repairing uboot_b', [this.proof('uboot_b', bytes, sum)])
-      await od.remove('image')
-      await this.must(['rollback', 'begin'], 'Starting the way back', [])
-    }
+    const begun = await this.flash(['rollback', 'begin'], 'Starting the way back')
+    if (begun.code !== 0) throw new Stop('E_FLASH', hide(begun.lines.at(-1) ?? 'no answer').replace('opendot-flash: ', ''))
     const next = (await od.hello()).rolling
-    if (next !== 'uboot_a') throw new Stop('E_FLASH', 'The Echo did not begin the way back with uboot_a.')
+    if (next !== 'uboot_a' && next !== 'uboot_b') throw new Stop('E_FLASH', 'The Echo did not begin the way back with U-Boot.')
     return next
   }
 }

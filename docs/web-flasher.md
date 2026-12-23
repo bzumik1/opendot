@@ -171,11 +171,11 @@ After a successful installation this file stays on the Echo. It holds the old AP
 
 ### Going back
 
-The order is that of `opendot-flash rollback`: `rollback begin`, `uboot_a`, `uboot_b`, then the spare slot, its record, the other slot, the saved `cache` and at last `userdata`. Each step is read back. The Echo itself says which step is next and the page follows; after a restart the sequence begins again from the first step. To start it, type `GO BACK`. After the last step the page asks for a report of the old software. If the Echo does not start, type `GO BACK` again there: the whole sequence is written once more.
+The order is that of `opendot-flash rollback`: `rollback begin`, `uboot_a`, `uboot_b` (`uboot_b` first if only `uboot_a` is sound), then the spare slot, its record, the other slot, the saved `cache` and at last `userdata`. Each step is read back. The Echo itself says which step is next and the page follows; after a restart the sequence begins again from the first step. To start it, type `GO BACK`. After the last step the page asks for a report of the old software. If the Echo does not start, type `GO BACK` again there: the whole sequence is written once more.
 
 If a U-Boot copy is torn, the page says **keep the power on** and offers only the step that repairs it:
 
-- `uboot_b` torn, `uboot_a` whole: `uboot_b` is written with the file that `uboot_a` holds, then the session goes on.
+- `uboot_b` torn, `uboot_a` whole: the old file goes to `uboot_b` first, then to `uboot_a`, so one sound copy remains at every moment.
 - Both torn: the old file goes to `uboot_a` first, then to `uboot_b`. Cutting the power in this state can leave the Echo without a U-Boot that starts.
 
 ## Keys
@@ -241,7 +241,7 @@ After a power cut the flasher is gone. The host first checks which content the v
 | Transfer and device | `E_LINE` damaged line, `E_ARGS`, `E_OFFSET` wrong position, `E_SIZE`, `E_HASH`, `E_SPACE` not enough RAM, `E_NOFILE`, `E_READ`, `E_TOOL` tool missing, `E_BUSY`, `E_NOJOB`, `E_TIMEOUT`, `E_LINK` link lost, `E_SHELL` no shell |
 | Session | `E_STATE` not this step, `E_AGAIN` try the step again, `E_CONFIRM` confirmation missing, `E_SESSION`, `E_FILE`, `E_DISK`, `E_COPY` the second folder is missing or not of this session |
 | Safety gates | `E_BACKUP`, `E_BASELINE` this unit cannot be rolled back, `E_PACKAGE`, `E_KEYS`, `E_REPORT`, `E_DEVICE` another unit or content, `E_DRYRUN`, `E_FLASHSTATE` |
-| Flashing | `E_FLASH` `opendot-flash` failed, `E_UBOOT` a U-Boot copy is not whole: keep the power on, `E_POWER` |
+| Flashing | `E_FLASH` `opendot-flash` failed, `E_POWER` |
 | Other links | `E_USB`, `E_SERIAL`, `E_FASTBOOT`, `E_WIFI`, `E_COMPANION`, `E_CODE` |
 
 ## Fastboot
@@ -303,7 +303,7 @@ With `OPENDOT_KIT_DIR` set to the directory `tools/usb-flasher` of the flasher k
 
 ## Tie to the flasher kit
 
-`plan.json` pins SHA-256 values of the kit: `flasherFits`, `flashTools` and `rebootTools`. They belong to kit commit `408cd84`. A new kit build needs its new values there, in one commit with a run of all suites with `OPENDOT_KIT_DIR`; until then the tool refuses the new flasher.
+`plan.json` pins SHA-256 values of the kit: `flasherFits`, `flashTools` and `rebootTools`. They belong to kit commit `6d320f7`. A new kit build needs its new values there, in one commit with a run of all suites with `OPENDOT_KIT_DIR`; until then the tool refuses the new flasher.
 
 This is what the tool uses of that kit beyond plain writes and reads:
 
@@ -321,5 +321,5 @@ This tool accepts `uboot_b` only if `uboot_a` holds the same file: a release has
 To support the pair, these parts change together:
 
 - **`plan.json`.** Two roles in place of `uboot`, their entries in the signed list, and the new pins. The order stays: `uboot_a` alone, three cold starts with `fit-sha256`, then `uboot_b`.
-- **Both engines.** The check of a container also reads the stamp; `uboot-b` writes its own file, not that of `uboot-a`; the repair of a torn `uboot_b` in `rollback begin` picks the partner of what `uboot_a` holds.
+- **Both engines.** The check of a container also reads the stamp; `uboot-b` writes its own file, not that of `uboot-a`.
 - **`testkit/device.py` and the suites.** The same rules in the simulated script, and a power cut between the two writes, before and after the way back is started.

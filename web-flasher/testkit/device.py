@@ -116,7 +116,7 @@ def check_container(path, data):
                     break
                 if not found:
                     die(f"{path} has no /configurations/conf-1 with an anti-rollback-version")
-                say("container: anti-rollback-version 2 in every configuration")
+                say("container: anti-rollback-version 2 in every configuration, every hash is right")
                 return
         elif token == 3:
             size, name = struct.unpack(">II", data[at + 4:at + 12])
@@ -554,9 +554,17 @@ class Flash:
             if not self.fit(f"boot_{slot}") or self.build(slot) != found[slot]:
                 die(f"the record names build {found[slot]} for slot {slot}, the volume holds {self.build(slot)}")
 
-    def pair(self):
-        if not self.fit("uboot_b") and self.fit("uboot_a"):
-            die("uboot_b is not complete and uboot_a is the only copy, first write uboot_b with the file that uboot_a holds")
+    def loader_order(self):
+        return ("uboot_b", "uboot_a") if self.fit("uboot_a") and not self.fit("uboot_b") else ("uboot_a", "uboot_b")
+
+    def last_loader_gate(self, name, data):
+        other = "uboot_b" if name == "uboot_a" else "uboot_a"
+        if not self.holds(name, data) and not self.fit(other) and self.fit(name):
+            die(f"{name} is the only sound loader, first write {other}")
+
+    def partner_gate(self, other, data):
+        if not self.holds(other, data):
+            die(f"{other} does not hold this file yet, write and check it first")
 
     def check(self, name, path, digest):
         self.unit_gate()
@@ -596,10 +604,10 @@ class Flash:
             die(f"one copy of the record still names slot {slot}")
 
     def uboot_gate(self, name, data):
-        if name == "uboot_a" and not self.holds(name, data):
-            self.pair()
-        if name == "uboot_b" and not self.holds("uboot_a", data):
-            die("uboot_a does not hold this file yet, write and check it first")
+        if name == "uboot_a":
+            self.last_loader_gate(name, data)
+        if name == "uboot_b":
+            self.partner_gate("uboot_a", data)
 
     def store(self, name, data, digest):
         if name != "cache" and self.holds(name, data):
@@ -690,15 +698,15 @@ class Flash:
             if self.state.exists():
                 die(f"a rollback is already in progress, the next step is {self.state.read_text().splitlines()[0]}")
             self.unit_gate()
-            self.pair()
+            order = self.loader_order()
             found = self.cache()[1]
             self.describe("cache", found)
             named = found["active"] if found else "a"
             spare = "b" if named == "a" else "a"
             self.run.mkdir(parents=True, exist_ok=True)
-            steps = ["uboot_a", "uboot_b", f"system_{spare}", f"boot_{spare}", f"cache only {spare}", f"system_{named}", f"boot_{named}", "cache saved", "userdata"]
+            steps = [*order, f"system_{spare}", f"boot_{spare}", f"cache only {spare}", f"system_{named}", f"boot_{named}", "cache saved", "userdata"]
             self.state.write_text("".join(f"{step}\n" for step in steps))
-            say(f"rollback order: uboot_a, uboot_b, slot {spare}, a record for slot {spare} only, slot {named}, the saved cache, userdata")
+            say(f"rollback order: {', '.join(order)}, slot {spare}, a record for slot {spare} only, slot {named}, the saved cache, userdata")
             return
         if not self.state.exists():
             die("run first: opendot-flash rollback begin")
@@ -712,7 +720,12 @@ class Flash:
         else:
             data = self.check(name, path, digest)
             self.slot_gate(name, False)
-            self.uboot_gate(name, data)
+            if name.startswith("uboot_"):
+                other = "uboot_b" if name == "uboot_a" else "uboot_a"
+                if steps[1] == other:
+                    self.last_loader_gate(name, data)
+                else:
+                    self.partner_gate(other, data)
             if steps[0].startswith("cache only"):
                 slot = steps[0][-1]
                 copies, fresh = newest(data)
@@ -774,7 +787,7 @@ class Flash:
         elif command == "detach":
             self.sim.detach()
             self.unit.unlink(missing_ok=True)
-            say("ubi0 is detached, now: reboot -f, then cut the power for 10 s")
+            say("ubi0 is detached; go on with block status for a bench check, or end the session with: reboot -f, then cut the power for 10 s")
         elif not self.sim.attached():
             die("ubi0 is not attached, run: opendot-flash attach")
         else:
