@@ -230,7 +230,7 @@ jobs:
           rustup toolchain install 1.100.0 --profile minimal --target ${{ matrix.target }}
           rustup default 1.100.0
       - run: |
-          cargo build --locked --release --target ${{ matrix.target }}
+          cargo build --locked --release -p opendot-agent --target ${{ matrix.target }}
       - name: Run status under QEMU
         shell: bash
         run: |
