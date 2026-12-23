@@ -21,6 +21,7 @@ ROOT = WORK / "root"
 CANNOLI_IMAGE = Path(os.environ.get("LAB_CANNOLI_KERNEL") or WORK / "kernel/out/arch/arm64/boot/Image")
 NET_IMAGE = Path(os.environ.get("LAB_NET_IMAGE", ""))
 IMAGE = os.environ.get("LAB_QEMU_IMAGE", "")
+WRITABLE = os.environ.get("LAB_WRITABLE_DATA", "0") == "1"
 CONTROLLER = Path(os.environ.get("LAB_CONTROLLER") or WORK / "target-ota/debug/opendot-ota-controller")
 OTA_KEYS = REPO / "tools/ota-keys.sh"
 SIGN_PREFIX = b"opendot approved builds 1\0"
@@ -778,6 +779,8 @@ def running(c, dev):
 
 def check_fp(b, changed):
     now = nand_fingerprint(b)
+    if WRITABLE:
+        changed = set(changed) | {"userdata"}
     moved = sorted(v for v in now if now[v] != b.base_fp.get(v))
     need(set(moved) <= set(changed), f"{b.name}: volumes changed {moved}, allowed {sorted(changed)}")
     log(f"{b.name} volumes changed {moved}, allowed {sorted(changed)}")
@@ -1009,7 +1012,9 @@ def device_cases(lab, b, c):
     code, out = rssh(b, "install", header(lab.builds["1.3"], boot, seq=seq))
     need(code != 0 and "ready" not in out and "unapproved install" in out, f"unapproved build: {code} {out!r}")
     unapproved = out.strip().splitlines()[-1][:70]
-    need(nand_fingerprint(b) == before, "the unapproved build changed a volume")
+    after = nand_fingerprint(b)
+    moved = {v for v in after if after[v] != before[v]} - ({"userdata"} if WRITABLE else set())
+    need(not moved, f"the unapproved build changed {sorted(moved)}")
     bad = bytearray(good.system)
     bad[4096 * 3 + 7] ^= 1
     code, out = rssh(b, "install", header(good, boot, seq=seq) + bytes(bad) + good.fit)
@@ -1147,10 +1152,129 @@ def s8_sound(lab):
     return f"trial without its sound card ended by {how} after {lasted:.0f}s, slot=a, job {r['error']}, changed={','.join(moved)}"
 
 
+def data_state(b, want):
+    code, out = b.exec("/etc/init.d/S42opendot-data status")
+    need(code == 0 and out == want + "\n", f"{b.name}: /data is {code} {out!r}, not {want!r}")
+
+
+def saved_numbers(b):
+    return [int(m[1]) for m in (re.match(r"LAB saved (\d+)$", line) for line in list(b.con.lines)) if m]
+
+
+def stored(b, least):
+    code, out = b.exec("cat /data/opendot/room-temp.conf")
+    numbers = set(out.splitlines())
+    need(code == 0 and len(out.splitlines()) == 100 and len(numbers) == 1, f"{b.name}: the saved file is not whole: {code} {out[:80]!r}")
+    number = int(numbers.pop().removeprefix("value "))
+    need(number >= least, f"{b.name}: the saved file is {number}, but {least} was acknowledged")
+    return number
+
+
+def start_saver(b):
+    number = max(saved_numbers(b), default=0)
+    b.exec(f"setsid /lab/saver.sh {number} > /dev/null 2>&1 < /dev/null &")
+    poll(lambda: max(saved_numbers(b), default=0) >= number + 5, 60, "five saves", 0.05)
+
+
+def data_lines(b, since):
+    return [line.split("opendot-data: ", 1)[1] for line in list(b.con.lines)[since:] if line.startswith("LAB kmsg ")]
+
+
+def slot_blocks(b, slot):
+    wanted = {VOLUMES.index(v) for v in (*SYSTEM_VOLS[slot], "cache")}
+    found = {}
+    with open(b.dir / "ram", "rb", buffering=0) as f:
+        for block in range(UBI_FIRST_PEB, UBI_FIRST_PEB + 2027):
+            start = 0x20000000 + block * 262144
+            ec = os.pread(f.fileno(), 64, start).translate(INVERT)
+            if ec[:4] != b"UBI#":
+                continue
+            v = os.pread(f.fileno(), 64, start + int.from_bytes(ec[16:20], "big")).translate(INVERT)
+            volume = int.from_bytes(v[8:12], "big")
+            if v[:4] == b"UBI!" and volume in wanted:
+                found[block] = (volume, int.from_bytes(v[12:16], "big"), int.from_bytes(v[40:48], "big"))
+    return found
+
+
+def update_while_saving(b, c, slot, version, cut=False):
+    data_state(b, "persistent")
+    code, out = b.exec("cat /sys/class/ubi/opendot_guard")
+    need(out == f"cache boot_{slot} system_{slot} userdata\n", f"guard {out!r}")
+    start_saver(b)
+    before = slot_blocks(b, slot)
+    since = len(b.con.lines)
+    boots = b.boots
+    req = rid()
+    need(c.api(f"install {req} {b.name} {version}").get("ok"), "install refused")
+    while True:
+        if slot_blocks(b, slot) != before:
+            break
+        need(b.boots == boots and not b.guest.done.is_set(), "the unit restarted before a write was seen")
+    if cut:
+        b.cut_power()
+        b.guest.done.wait(30)
+    data = nand_fingerprint(b)["userdata"]
+    poll(lambda: len(data_lines(b, since)) >= 2 or b.boots != boots, 5, "the kernel log of the stop", 0.05)
+    lines = data_lines(b, since)[:2]
+    need(lines == ["pending", "read-only: stopped"], f"at the first write to the slot the kernel log said {lines}")
+    b.wait_up(600, boots)
+    acknowledged = max(saved_numbers(b))
+    if not cut:
+        need(nand_fingerprint(b)["userdata"] == data, "userdata changed after the first write to the slot")
+    return req, acknowledged
+
+
+def restart(b):
+    n = b.boots
+    b.exec("sync; reboot -f", nowait=True)
+    b.wait_up(300, n)
+
+
+def s9_data(lab):
+    b, c = start_board(lab, "s9")
+    req, least = update_while_saving(b, c, "b", "1.1")
+    data_state(b, "read-only: this is not a committed boot of a kernel that allows writes")
+    first = stored(b, least)
+    finish_ok(c, req, "s9", "1.1")
+    poll(lambda: running(c, "s9").get("version") == "1.1" and running(c, "s9").get("committed"), 600, "B committed", 2.0)
+    clear_fail(b)
+    restart(b)
+    need(b.history[-1]["slot"] == "b" and b.history[-1]["reason"] == "normal", f"after the update {b.history[-1]}")
+    need(stored(b, least) == first, "the saved file changed without a save")
+    poll(lambda: running(c, "s9").get("committed"), 120, "B normal committed", 2.0)
+    clear_fail(b)
+    req, least = update_while_saving(b, c, "a", "1.2", cut=True)
+    last = b.history[-1]
+    need(last["slot"] == "b" and last["reason"] == "normal", f"after the power cut {last}")
+    second = stored(b, least)
+    r = wait_result(c, req, 900)
+    need(r["state"] == "failed", f"job after the power cut {r}")
+    poll(lambda: running(c, "s9").get("committed"), 120, "B committed after the cut", 2.0)
+    clear_fail(b)
+    restart(b)
+    poll(lambda: running(c, "s9").get("committed"), 120, "B committed again", 2.0)
+    reply = c.api(f"allow-retry {rid()} s9 1.2")
+    log(f"s9 allow-retry {reply}")
+    req, least = update_while_saving(b, c, "a", "1.2")
+    finish_ok(c, req, "s9", "1.2")
+    third = stored(b, least)
+    poll(lambda: running(c, "s9").get("version") == "1.2" and running(c, "s9").get("committed"), 600, "A committed", 2.0)
+    clear_fail(b)
+    restart(b)
+    need(b.history[-1]["slot"] == "a" and b.history[-1]["reason"] == "normal", f"after the second update {b.history[-1]}")
+    data_state(b, "persistent")
+    need(stored(b, least) == third, "the saved file changed without a save")
+    moved = check_fp(b, {"boot_a", "system_a", "boot_b", "system_b", "cache"})
+    return f"1.1 into b, power cut in the write of 1.2 into a ({r['error']}), 1.2 into a, each during saves; stopped before the first write, whole files {first} {second} {third}, changed={','.join(moved)}"
+
+
 SCENARIOS = {"s1": s1_update, "s2": s2_rollback, "s2b": s2b_rollback, "s3": s3_cut, "s4": s4_images, "s5": s5_keys, "s6": s6_board, "s7": s7_busy, "s8": s8_sound}
 
 
 GROUPS = [["s1", "s3", "s4", "s5", "s6", "s7"], ["s2", "s2b"], ["s8"]]
+if WRITABLE:
+    SCENARIOS["s9"] = s9_data
+    GROUPS.append(["s9"])
 
 
 def run_one(lab, name, failed):

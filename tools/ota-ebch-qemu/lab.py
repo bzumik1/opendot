@@ -23,6 +23,7 @@ VERSIONS = tuple(f"1.{i}" for i in range(8))
 WRITERS = ("leb-change", "volume-update")
 VTBL_CHANGES = 6
 VTBL_PAGES = 6
+DATA = {"userdata"} if ota.WRITABLE else set()
 
 
 def other(slot):
@@ -38,7 +39,7 @@ def lebs(count):
 
 
 def names(slot):
-    return {f"boot_{slot}", f"system_{slot}", "cache"}
+    return {f"boot_{slot}", f"system_{slot}", "cache"} | DATA
 
 
 def volname(vol):
@@ -275,8 +276,8 @@ def calibrate(b, m, slot, old, new):
             (count("data", system), count("data", boot), count("data", CACHE)) == (pages(new.system), pages(new.fit), 4),
             f"data pages system={count('data', system)} boot={count('data', boot)} cache={count('data', CACHE)}",
         )
-        strangers = sorted({volname(v) for c, v, _ in rows if v not in (boot, system, CACHE) and not (v < 0 and c == "ec")})
-        need(not strangers, f"writes outside the slot and the record: {strangers}")
+        strangers = {volname(v) for c, v, _ in rows if v not in (boot, system, CACHE) and not (v < 0 and c == "ec")} - DATA
+        need(not strangers, f"writes outside the slot and the record: {sorted(strangers)}")
         text = m.step(names(slot))
     else:
         seen = (count("vid", LAYOUT), count("data", LAYOUT))

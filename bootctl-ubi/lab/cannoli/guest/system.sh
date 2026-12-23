@@ -37,6 +37,14 @@ mount -t ubifs -o ro ubi0:userdata /mnt/data || fail "userdata"
 cat /mnt/data/techo5-linux/dropbear/dropbear_ed25519_host_key > /etc/dropbear/dropbear_ed25519_host_key
 chmod 0600 /etc/dropbear/dropbear_ed25519_host_key
 umount /mnt/data
+if [ -x /etc/init.d/S42opendot-data ]; then
+	cat /dev/kmsg < /dev/null | while IFS= read -r line; do
+		case $line in
+		*"opendot-data: "*) echo "LAB kmsg $line" ;;
+		esac
+	done &
+	/etc/init.d/S42opendot-data start > /tmp/s42.out 2>&1
+fi
 sh /etc/init.d/S45opendot-ota start > /tmp/s45.out 2>&1
 dropbear -s -j -k -E -r /etc/dropbear/dropbear_ed25519_host_key -p 127.0.0.1:22 2> /run/dropbear.log
 setsid /lab/wpa_supplicant > /dev/null 2>&1 < /dev/null &

@@ -19,6 +19,14 @@ volume-update) more=,volume-update-writer ;;
 	exit 2
 	;;
 esac
+writable=${LAB_WRITABLE_DATA:-0}
+case $writable in
+0 | 1) ;;
+*)
+	echo "LAB_WRITABLE_DATA is 0 or 1" >&2
+	exit 2
+	;;
+esac
 board=$repo/bootloader/u-boot/src/board/opendot/cannoli
 stage1=$repo/buildroot/board/cannoli/stage1
 root=$work/root
@@ -75,6 +83,18 @@ for applet in $applets; do
 	[ -e "$root/bin/$applet" ] || ln -s busybox "$root/bin/$applet"
 done
 cp "$repo/buildroot/board/cannoli/S45opendot-ota" "$root/etc/init.d/S45opendot-ota"
+if [ "$writable" = 1 ]; then
+	(
+		cd "$repo"
+		CARGO_TARGET_DIR=$bins nice -n 19 cargo build --release --locked --target aarch64-unknown-linux-musl \
+			-p opendot-datastore --bin opendot-data-save
+	)
+	aarch64-linux-gnu-strip -o "$root/usr/bin/opendot-data-save" "$out/opendot-data-save"
+	install -m 0755 "$repo/buildroot/board/cannoli/writable-data/S42opendot-data" "$root/etc/init.d/S42opendot-data"
+	install -m 0755 "$here/guest/saver.sh" "$root/lab/saver.sh"
+	mkdir -p "$root/data"
+	sha256sum "$root/usr/bin/opendot-data-save" "$root/etc/init.d/S42opendot-data"
+fi
 printf '%s\n' "127.0.0.1 localhost" > "$root/etc/hosts"
 for f in boot.sh provision.sh provision-keys.sh loader.sh system.sh; do
 	install -m 0755 "$here/guest/$f" "$root/lab/$f"
