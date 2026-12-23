@@ -1,0 +1,41 @@
+name: USB flasher kit
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: &paths
+      - tools/usb-flasher/**
+      - tools/verify-option-b-kit.sh
+      - tools/make-ram-linux-fit.sh
+      - tools/check-ram-audio-fit.py
+      - bootctl/tests/oracle/driver.c
+      - bootloader/u-boot/src/board/opendot/cannoli/**
+      - docs/usb-flasher-kit.md
+      - docs/non-usb-update-plan.md
+      - .github/workflows/usb-flasher.yml
+  pull_request:
+    paths: *paths
+permissions:
+  contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  offline-tests:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Check that the kit holds no binaries and no private data
+        run: |
+          git ls-files -z -- tools/usb-flasher tools/verify-option-b-kit.sh docs/usb-flasher-kit.md docs/non-usb-update-plan.md .github/workflows/usb-flasher.yml |
+            xargs -0 python3 -IB tools/usb-flasher/scan.py
+      - name: Build the tools image
+        run: docker build -q -t opendot-usb-flasher-tools - < tools/usb-flasher/Dockerfile
+      - name: Run the offline tests
+        run: |
+          docker run --rm --init --network=none --cap-drop ALL --security-opt no-new-privileges \
+            -v "$PWD:/repo:ro" -w /repo opendot-usb-flasher-tools tools/usb-flasher/test-offline.sh /tmp/usb-flasher

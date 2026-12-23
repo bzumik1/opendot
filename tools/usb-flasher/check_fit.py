@@ -16,11 +16,11 @@ HERE = Path(__file__).resolve().parent
 RAM_FIT = runpy.run_path(str(HERE.parent / "check-ram-audio-fit.py"))
 require, read, payload = (RAM_FIT[name] for name in ("require", "read", "payload"))
 FIT_LIMIT, IMAGE_LIMIT = RAM_FIT["LIMIT"], RAM_FIT["MAX_IMAGE"]
-MTD_TOOLS = ("ubiupdatevol", "ubidetach", "ubinfo", "nanddump")
+MTD_TOOLS = ("ubiupdatevol", "ubidetach", "ubinfo", "nanddump", "nandwrite", "flash_erase")
 BASE_TOOLS = ("bin/busybox", "usr/sbin/ubiattach", "lib/ld-musl-aarch64.so.1")
-APPLETS = """awk basename cat chmod cmp cp cut date dd diff dirname dmesg du find grep head hexdump
-hostname kill ls md5sum mkdir mount mv od printf ps readlink rm sed setsid sh sha256sum sleep sort
-stty sync tail tar tee tr umount uname wc xxd""".split()
+APPLETS = """awk basename cat chmod cmp cp crc32 cut date dd diff dirname dmesg du find grep head hexdump
+hostname kill ls md5sum mkdir mount mv od printf ps readlink rm sed setsid sh sha1sum sha256sum sleep sort
+strings stty sync tail tar tee tr umount uname wc xxd""".split()
 PARTITIONS = 8
 NO_DEADMAN = b'log "no deadman, the watchdog is fed until a reset"\n'
 

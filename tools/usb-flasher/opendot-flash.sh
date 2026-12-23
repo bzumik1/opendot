@@ -10,8 +10,17 @@ RUN=/run/opendot-flash
 STATE=$RUN/rollback
 MNT=$RUN/userdata
 UNIT=$RUN/unit
+HEADS=$RUN/heads
+BLOCKS=$RUN/blocks
 BASELINE=$MNT/opendot.before.tar
 LEB=258048
+PAGE=4096
+PEB=262144
+HALF=2048
+STAMP="OpenDot U-Boot 1"
+STEP_LIMIT=1000
+LOADER_LIMIT=921600
+RAW=/dev/mtd7
 RECORD_BYTES=$((2 * LEB))
 CACHE_BYTES=$((20 * LEB))
 VOLUMES="uboot_a:0:4 uboot_b:1:4 tee1:2:3 tee2:3:3 idme_nand:4:1 persist:5:20 misc:6:1
@@ -39,12 +48,21 @@ usage: opendot-flash attach [UNIT_SHA256]
        opendot-flash status
        opendot-flash write VOLUME FILE SHA256
        opendot-flash verify VOLUME BYTES SHA256
+       opendot-flash write-pair UBOOT_A_FIT SHA256 UBOOT_B_FIT SHA256
+       opendot-flash verify-pair UBOOT_A_FIT SHA256 UBOOT_B_FIT SHA256
        opendot-flash rollback begin
        opendot-flash rollback VOLUME FILE SHA256
        opendot-flash rollback userdata BACKUP_TAR SHA256
        opendot-flash provision STAGE_DIR BACKUP_TAR
        opendot-flash baseline NEW_BACKUP_TAR
        opendot-flash detach
+bench checks only:
+       opendot-flash bench save NEW_DIR
+       opendot-flash bench break uboot_a|uboot_b BROKEN_FIT SHA256 SAVED_DIR SUMS_SHA256
+       opendot-flash bench restore SAVED_DIR SUMS_SHA256
+       opendot-flash block status UNIT_SHA256
+       opendot-flash block save UNIT_SHA256 BLOCK NEW_FILE
+       opendot-flash block write UNIT_SHA256 BLOCK FILE SHA256 SAVED_DIR SUMS_SHA256
 EOF
 	exit 2
 }
@@ -260,6 +278,14 @@ text_at() {
 	busybox dd if="$1" bs=1 skip="$2" count="$3" 2> /dev/null | busybox tr '\0\n' '\n?' | busybox head -n 1
 }
 
+part() {
+	busybox tail -c "+$(($2 + 1))" "$1" | busybox head -c "$3"
+}
+
+hex() {
+	busybox hexdump -v -e '1/1 "%02x"'
+}
+
 fdt_header() {
 	fdt=$1
 	fdt_bytes=$2
@@ -282,6 +308,7 @@ check_container() {
 	[ "$(busybox tail -c "+$((fdt_total + 1))" "$fdt" | busybox tr -d '\0' | busybox head -c 1 | busybox wc -c)" -eq 0 ] ||
 		die "$fdt has data behind its FIT"
 	fdt_path='' fdt_depth=0 fdt_steps=0 fdt_declared=0 fdt_found=0 fdt_closed=0
+	fdt_nodes='' fdt_facts='' fdt_ranges='' fdt_unknown='' fdt_data='' fdt_algo='' fdt_digest='' loader_at=0 loader_length=0
 	while :; do
 		fdt_steps=$((fdt_steps + 1))
 		[ "$fdt_steps" -le 500 ] && [ $((fdt_at + 4)) -le "$fdt_end" ] || die "$fdt has a damaged FIT structure"
@@ -295,7 +322,11 @@ check_container() {
 			[ "$fdt_depth" -eq 0 ] || fdt_path=$fdt_path/$fdt_name
 			fdt_depth=$((fdt_depth + 1))
 			fdt_closed=0
-			[ "$fdt_depth" -ne 3 ] || fdt_declared=0
+			fdt_nodes="$fdt_nodes ${fdt_path:-/}"
+			case $fdt_depth in
+			3) fdt_declared=0 fdt_data='' ;;
+			4) fdt_algo='' fdt_digest='' ;;
+			esac
 			;;
 		0x00000002)
 			if [ "$fdt_depth" -eq 3 ]; then
@@ -306,6 +337,7 @@ check_container() {
 					;;
 				esac
 			fi
+			case $fdt_depth:$fdt_path in 4:/images/*/hash*) check_hash ;; esac
 			fdt_path=${fdt_path%/*}
 			fdt_depth=$((fdt_depth - 1))
 			fdt_closed=1
@@ -315,7 +347,23 @@ check_container() {
 		0x00000003)
 			[ $# -eq 3 ] && [ "$fdt_depth" -gt 0 ] && [ "$fdt_closed" -eq 0 ] && [ $((fdt_at + 12 + $2)) -le "$fdt_end" ] &&
 				[ $((fdt_names + $3)) -lt "$fdt_names_end" ] || die "$fdt has a damaged FIT property"
-			if [ "$(text_at "$fdt" $((fdt_names + $3)) 22)" = anti-rollback-version ]; then
+			fdt_key=$(text_at "$fdt" $((fdt_names + $3)) 22)
+			if [ $(($2)) -le 16 ]; then
+				fdt_facts="$fdt_facts $fdt_path:$fdt_key=$(part "$fdt" $((fdt_at + 12)) $(($2)) | hex)"
+			else
+				fdt_facts="$fdt_facts $fdt_path:$fdt_key=long"
+			fi
+			case $fdt_depth:$fdt_path:$fdt_key in
+			3:/images/*:data)
+				[ -z "$fdt_data" ] || die "$fdt has two data properties in $fdt_path"
+				fdt_data=$((fdt_at + 12))
+				fdt_length=$(($2))
+				[ "$fdt_path" != /images/kernel-1 ] || loader_at=$fdt_data loader_length=$fdt_length
+				;;
+			4:/images/*:algo) fdt_algo=$(text_at "$fdt" $((fdt_at + 12)) 16) ;;
+			4:/images/*:value) fdt_digest=$((fdt_at + 12)):$(($2)) ;;
+			esac
+			if [ "$fdt_key" = anti-rollback-version ]; then
 				[ $(($2)) -eq 4 ] || die "$fdt has an anti-rollback-version of $(($2)) bytes in $fdt_path"
 				fdt_value=$(words "$fdt" $((fdt_at / 4 + 3)) 1)
 				[ "$fdt_value" = "0x00000002 " ] ||
@@ -330,7 +378,176 @@ check_container() {
 	done
 	[ $((fdt_at + 4)) -le "$fdt_end" ] && [ "$(words "$fdt" $((fdt_at / 4)) 1)" = "0x00000009 " ] || die "$fdt has a damaged FIT structure"
 	[ "$fdt_found" -eq 1 ] || die "$fdt has no /configurations/conf-1 with an anti-rollback-version"
-	say "container: anti-rollback-version 2 in every configuration"
+	[ -n "$fdt_ranges" ] || fdt_unknown="it has no hash of its loader"
+	say "container: anti-rollback-version 2 in every configuration, ${fdt_unknown:-every hash is right}"
+}
+
+check_hash() {
+	[ -n "$fdt_data" ] && [ -n "$fdt_digest" ] || die "$fdt has an incomplete hash in $fdt_path"
+	case $fdt_algo in
+	sha256 | sha1 | md5) fdt_have=$(part "$fdt" "$fdt_data" "$fdt_length" | busybox "${fdt_algo}sum" | busybox cut -d' ' -f1) ;;
+	crc32) fdt_have=$(part "$fdt" "$fdt_data" "$fdt_length" | busybox crc32) ;;
+	*)
+		fdt_unknown="a hash of the kind '$fdt_algo' is not checked"
+		fdt_ranges="$fdt_ranges $fdt_digest"
+		return 0
+		;;
+	esac
+	[ "$(part "$fdt" "${fdt_digest%:*}" "${fdt_digest#*:}" | hex)" = "$fdt_have" ] || die "$fdt is damaged, $fdt_path is wrong"
+	fdt_ranges="$fdt_ranges $fdt_digest"
+}
+
+fact() {
+	fact_count=0
+	for item in $fdt_facts; do
+		case $item in "$1="*) ;; *) continue ;; esac
+		fact_count=$((fact_count + 1))
+		[ "$item" = "$1=$2" ] || return 1
+	done
+	[ "$fact_count" -eq 1 ]
+}
+
+check_shape() {
+	[ -z "$fdt_unknown" ] || die "$fdt has a slot stamp, but $fdt_unknown"
+	shape_seen=' '
+	for item in $fdt_nodes; do
+		case $shape_seen in *" $item "*) die "$fdt has a slot stamp and $item twice" ;; esac
+		shape_seen="$shape_seen$item "
+		case $item in
+		/images/kernel-1/*/*) die "$fdt has a slot stamp and the foreign node $item" ;;
+		/ | /images | /images/kernel-1 | /images/kernel-1/hash* | /configurations | /configurations/conf-1) ;;
+		*) die "$fdt has a slot stamp and the foreign node $item" ;;
+		esac
+	done
+	for item in $fdt_facts; do
+		case $shape_seen in *" ${item%%=*} "*) die "$fdt has a slot stamp and ${item%%=*} twice" ;; esac
+		shape_seen="$shape_seen${item%%=*} "
+		case ${item%%=*} in
+		/configurations/conf-1:fdt | /configurations/conf-1:ramdisk | /configurations/conf-1:firmware | \
+			/configurations/conf-1:loadables | /configurations/conf-1:script | /configurations/conf-1:fpga | \
+			/images/kernel-1:data-offset | /images/kernel-1:data-position | /images/kernel-1:data-size)
+			die "$fdt has a slot stamp and the foreign property ${item%%=*}"
+			;;
+		/configurations/conf-1:anti-rollback-version) ;;
+		*:anti-rollback-version) die "$fdt has a slot stamp and the foreign property ${item%%=*}" ;;
+		esac
+		case $item in
+		/images/kernel-1/hash*:algo=73686132353600 | /images/kernel-1/hash*:algo=7368613100 | \
+			/images/kernel-1/hash*:algo=637263333200) ;;
+		/images/kernel-1/hash*:algo=*) die "$fdt has a slot stamp and a hash that is not sha256, sha1 or crc32" ;;
+		esac
+	done
+	fact /configurations:default 636f6e662d3100 && fact /configurations/conf-1:kernel 6b65726e656c2d3100 &&
+		fact /images/kernel-1:arch 61726d363400 && fact /images/kernel-1:compression 6e6f6e6500 &&
+		fact /images/kernel-1:load 44e00000 && fact /images/kernel-1:entry 44e00000 ||
+		die "$fdt has a slot stamp, but not the properties of an OpenDot loader"
+	[ "$loader_length" -le "$LOADER_LIMIT" ] || die "$fdt has a loader of $loader_length bytes, the limit is $LOADER_LIMIT"
+	[ "$(part "$fdt" $((loader_at + 56)) 4 | hex) $(part "$fdt" $((loader_at + 64)) 8 | hex)" = "41524d64 0000e04400000000" ] ||
+		die "$fdt has a slot stamp, but its loader is not an ARM64 image for 0x44e00000"
+	# shellcheck disable=SC2046
+	set -- $(part "$fdt" "$loader_at" 4 | busybox hexdump -v -e '1/1 "%u "')
+	shape_jump=$((($1 | $2 << 8 | $3 << 16) * 4))
+	[ "$4" -eq 20 ] && [ "$shape_jump" -ge 72 ] && [ "$shape_jump" -lt "$loader_length" ] ||
+		die "$fdt has a slot stamp, but its loader does not begin with a branch into itself"
+}
+
+stamp_places() {
+	busybox strings -n 16 -t d "$1" | busybox awk -v magic="$STAMP" '
+		match($0, /^ *[0-9]+ /) {
+			text = substr($0, RLENGTH + 1)
+			base = $1 - 1
+			while ((at = index(text, magic)) > 0) {
+				print base + at
+				base += at
+				text = substr(text, at + 1)
+			}
+		}'
+}
+
+check_stamp() {
+	stamp_slot='' stamp_build='' stamp_ranges=''
+	stamp_at=$(stamp_places "$fdt")
+	[ -n "$stamp_at" ] || return 0
+	set -f
+	check_shape
+	set +f
+	case $stamp_at in *[!0-9]*) die "$fdt has more than one slot stamp" ;; esac
+	[ "$stamp_at" -ge "$loader_at" ] && [ $((stamp_at + 64)) -le $((loader_at + loader_length)) ] ||
+		die "$fdt has a slot stamp outside its loader"
+	stamp_hex=$(part "$fdt" "$stamp_at" 64 | hex)
+	# shellcheck disable=SC2046
+	set -- $(part "$fdt" $((stamp_at + 16)) 5 | busybox hexdump -v -e '1/1 "%u "')
+	stamp_sequence=$(($1 | $2 << 8 | $3 << 16 | $4 << 24))
+	case $5 in
+	97) stamp_slot=a ;;
+	98) stamp_slot=b ;;
+	*) die "$fdt has a slot stamp without a slot" ;;
+	esac
+	stamp_label=$(text_at "$fdt" $((stamp_at + 21)) 11)
+	echo "$stamp_label" | busybox grep -qxE '[A-Za-z0-9._-]{1,11}' || die "$fdt has a slot stamp with a damaged label"
+	stamp_rest=$(part "$fdt" $((stamp_at + 21 + ${#stamp_label})) $((11 - ${#stamp_label})) | hex)
+	case $stamp_rest in *[!0]*) die "$fdt has a slot stamp with a damaged label" ;; esac
+	[ "$stamp_sequence" -ne 0 ] || die "$fdt has a slot stamp without a sequence"
+	stamp_id=$(echo "$stamp_hex" | busybox cut -c65-128)
+	stamp_have=$({
+		part "$fdt" "$loader_at" $((stamp_at + 32 - loader_at))
+		busybox head -c 32 /dev/zero
+		part "$fdt" $((stamp_at + 64)) $((loader_at + loader_length - stamp_at - 64))
+	} | digest)
+	[ "$stamp_id" = "$stamp_have" ] || die "$fdt has a slot stamp whose id does not belong to this loader"
+	stamp_build="sequence $stamp_sequence label $stamp_label"
+	stamp_ranges="$((stamp_at + 20)):1 $((stamp_at + 32)):32$fdt_ranges"
+}
+
+check_loader() {
+	check_container "$1" "$2"
+	check_stamp
+	if [ -z "$stamp_slot" ]; then
+		say "loader: no slot stamp"
+	else
+		[ "$stamp_slot" = "$3" ] || die "$1 is stamped for slot $stamp_slot, not for slot $3"
+		say "loader: slot $stamp_slot, $stamp_build, id $stamp_id"
+	fi
+}
+
+masked() {
+	mask_path=$1
+	mask_at=0
+	shift
+	for range; do
+		part "$mask_path" "$mask_at" $((${range%:*} - mask_at))
+		busybox head -c "${range#*:}" /dev/zero
+		mask_at=$((${range%:*} + ${range#*:}))
+	done
+	busybox tail -c "+$((mask_at + 1))" "$mask_path"
+}
+
+same_build() {
+	check_loader "$1" $((4 * LEB)) "$2"
+	[ -n "$stamp_slot" ] || die "$1 has no slot stamp"
+	pair_build=$stamp_build
+	pair_ranges=$stamp_ranges
+	pair_mask=$(masked "$1" $stamp_ranges | digest)
+	check_loader "$3" $((4 * LEB)) "$4"
+	[ -n "$stamp_slot" ] || die "$3 has no slot stamp"
+	[ "$pair_build" = "$stamp_build" ] || die "the two loaders are different builds, $pair_build and $stamp_build"
+	[ "$pair_ranges" = "$stamp_ranges" ] && [ "$pair_mask" = "$(masked "$3" $stamp_ranges | digest)" ] ||
+		die "the two loaders differ in more than the slot, the id and the hashes"
+	say "pair: one build for both slots, $stamp_build"
+}
+
+sound() {
+	locate "$1"
+	clean && [ "$(busybox wc -c < "$node" 2> /dev/null)" = "$capacity" ] &&
+		(check_loader "$node" "$capacity" "${1#uboot_}") > /dev/null 2>&1
+}
+
+loader_order() {
+	if ! sound uboot_b && sound uboot_a; then
+		order="uboot_b uboot_a"
+	else
+		order="uboot_a uboot_b"
+	fi
 }
 
 check_system() {
@@ -351,7 +568,7 @@ check_file() {
 	case $1 in
 	uboot_a | uboot_b)
 		[ "$bytes" -eq "$capacity" ] || die "$2 is not a packed container of $capacity bytes"
-		check_container "$2" "$bytes"
+		check_loader "$2" "$bytes" "${1#uboot_}"
 		;;
 	boot_a | boot_b)
 		[ "$bytes" -ne $((4 * LEB)) ] || die "$2 has the size of a U-Boot container, not of a kernel FIT"
@@ -369,10 +586,6 @@ check_file() {
 has_fit() {
 	locate "$1"
 	clean && [ "$(magic "$node")" = d00dfeed ]
-}
-
-has_whole_fit() {
-	has_fit "$1" && [ "$(busybox wc -c < "$node" 2> /dev/null)" = "$capacity" ]
 }
 
 check_bootable() {
@@ -404,16 +617,21 @@ slot_gate() {
 	fi
 }
 
-uboot_gate() {
-	case $1 in
-	uboot_a) holds uboot_a "$2" "$3" || uboot_pair_gate ;;
-	uboot_b) holds uboot_a "$2" "$3" || die "uboot_a does not hold this file yet, write and check it first" ;;
-	esac
+last_loader_gate() {
+	other_loader=uboot_$(other "${1#uboot_}")
+	holds "$1" "$2" "$3" || sound "$other_loader" || ! sound "$1" ||
+		die "$1 is the only sound loader, first write $other_loader"
 }
 
-uboot_pair_gate() {
-	has_whole_fit uboot_b || ! has_whole_fit uboot_a ||
-		die "uboot_b is not complete and uboot_a is the only copy, first write uboot_b with the file that uboot_a holds"
+partner_gate() {
+	if [ -z "$stamp_slot" ]; then
+		holds "$2" "$bytes" "$4" || die "$2 does not hold this file yet, write and check it first"
+		return
+	fi
+	sound "$2" || die "$2 does not hold a sound loader yet, write and check it first"
+	locate "$2"
+	reason=$( (same_build "$node" "${2#uboot_}" "$3" "${1#uboot_}") 2>&1) ||
+		die "$2 does not hold the other half of this pair, ${reason##*REFUSED: }"
 }
 
 update() {
@@ -488,6 +706,58 @@ do_status() {
 	describe "cache"
 }
 
+record_gate() {
+	read_cache
+	[ "$valid" -eq 1 ] && [ "$active $bootable" = "b ab" ] ||
+		die "the record must name slot b and make both slots bootable before uboot_a is written"
+	check_bootable
+}
+
+pair_files() {
+	[ $# -eq 4 ] || usage
+	check_file uboot_a "$1" "$2"
+	check_file uboot_b "$3" "$4"
+	same_build "$1" a "$3" b
+}
+
+do_write_pair() {
+	[ $# -eq 4 ] || usage
+	[ ! -e "$STATE" ] || die "a rollback is in progress, use: opendot-flash rollback"
+	ubi_gate
+	unit_gate
+	pair_files "$@"
+	record_gate
+	loader_order
+	say "order: $order"
+	for loader in $order; do
+		case $loader in
+		uboot_a) store_loader uboot_a "$1" "$2" ;;
+		uboot_b) store_loader uboot_b "$3" "$4" ;;
+		esac
+	done
+	pair_volumes "$2" "$4"
+}
+
+store_loader() {
+	bytes=$((4 * LEB))
+	last_loader_gate "$1" "$bytes" "$3"
+	store "$@"
+	sound "$1" || broken "$1 reads back, but is not a sound loader"
+}
+
+pair_volumes() {
+	holds uboot_a $((4 * LEB)) "$1" || broken "uboot_a does not hold this file, or its upd_marker is not 0"
+	holds uboot_b $((4 * LEB)) "$2" || broken "uboot_b does not hold this file, or its upd_marker is not 0"
+	reason=$( (same_build /dev/ubi0_0 a /dev/ubi0_1 b) 2>&1) || broken "the volumes do not hold one pair, ${reason##*REFUSED: }"
+	say "VERIFIED PAIR uboot_a $1 uboot_b $2, one build for both slots"
+}
+
+do_verify_pair() {
+	ubi_gate
+	pair_files "$@"
+	pair_volumes "$2" "$4"
+}
+
 do_write() {
 	[ $# -eq 3 ] || usage
 	[ ! -e "$STATE" ] || die "a rollback is in progress, use: opendot-flash rollback"
@@ -495,13 +765,16 @@ do_write() {
 	unit_gate
 	check_file "$@"
 	slot_gate "$1" strict
-	uboot_gate "$1" "$bytes" "$3"
+	case $1 in
+	uboot_?)
+		[ -z "$stamp_slot" ] || die "$2 is half of a stamped pair, use: opendot-flash write-pair"
+		[ "$1" = uboot_a ] || partner_gate uboot_b uboot_a "$2" "$3"
+		;;
+	esac
 	case $1 in
 	uboot_a)
-		read_cache
-		[ "$valid" -eq 1 ] && [ "$active $bootable" = "b ab" ] ||
-			die "the record must name slot b and make both slots bootable before uboot_a is written"
-		check_bootable
+		last_loader_gate uboot_a "$bytes" "$3"
+		record_gate
 		;;
 	cache)
 		read_cache
@@ -550,16 +823,16 @@ rollback_begin() {
 	[ ! -e "$STATE" ] || die "a rollback is already in progress, the next step is $(next_step)"
 	ubi_gate
 	unit_gate
-	uboot_pair_gate
+	loader_order
 	read_cache
 	describe "cache"
 	named=$(named_slot)
 	spare=$(other "$named")
 	mkdir -p "$RUN"
-	printf '%s\n' uboot_a uboot_b "system_$spare" "boot_$spare" "cache only $spare" \
+	printf '%s\n' $order "system_$spare" "boot_$spare" "cache only $spare" \
 		"system_$named" "boot_$named" "cache saved" userdata > "$STATE.new"
 	mv "$STATE.new" "$STATE"
-	say "rollback order: uboot_a, uboot_b, slot $spare, a record for slot $spare only, slot $named, the saved cache, userdata"
+	say "rollback order: ${order% *}, ${order#* }, slot $spare, a record for slot $spare only, slot $named, the saved cache, userdata"
 }
 
 do_rollback() {
@@ -582,7 +855,15 @@ do_rollback() {
 	fi
 	check_file "$@"
 	slot_gate "$1" newest
-	uboot_gate "$1" "$bytes" "$3"
+	case $1 in
+	uboot_?)
+		if [ "$(busybox sed -n 2p "$STATE")" = "uboot_$(other "${1#uboot_}")" ]; then
+			last_loader_gate "$1" "$bytes" "$3"
+		else
+			partner_gate "$1" "uboot_$(other "${1#uboot_}")" "$2" "$3"
+		fi
+		;;
+	esac
 	case $step in
 	"cache only "*)
 		read_records "$2"
@@ -875,7 +1156,401 @@ do_detach() {
 	rm -f "$UNIT"
 	[ ! -d "$UBI/ubi0" ] || broken "ubi0 is still attached"
 	busybox sync
-	say "ubi0 is detached, now: reboot -f, then cut the power for 10 s"
+	say "ubi0 is detached; go on with block status for a bench check, or end the session with: reboot -f, then cut the power for 10 s"
+}
+
+misc_record() {
+	record=$(part "$1" $((0x360)) 8 | hex)
+	case $record in
+	00414242????????) ;;
+	*) return 1 ;;
+	esac
+	record_a=$((0x$(echo "$record" | busybox cut -c11-12)))
+	record_b=$((0x$(echo "$record" | busybox cut -c13-14)))
+	if [ $((record_a & 15)) -ge $((record_b & 15)) ]; then
+		record_top=a record_byte=$record_a
+	else
+		record_top=b record_byte=$record_b
+	fi
+}
+
+settled_record() {
+	misc_record "$1" || die "$2 has no BL2 record"
+	[ $((record_byte & 0x80)) -ne 0 ] || die "$2 starts slot $record_top, which is not marked successful"
+}
+
+bench_gate() {
+	[ ! -e "$STATE" ] || die "a rollback is in progress"
+	ubi_gate
+	unit_gate
+}
+
+saved_state() {
+	saved=${1%/}
+	[ -d "$saved" ] && [ ! -L "$saved" ] || die "$saved is not a directory"
+	sha_ok "$2"
+	for name in uboot_a uboot_b misc SHA256SUMS; do
+		[ -f "$saved/$name" ] && [ ! -L "$saved/$name" ] || die "$saved has no $name"
+	done
+	[ "$(digest < "$saved/SHA256SUMS")" = "$2" ] || die "$saved is not the state that was saved, its SHA256SUMS differs"
+	for name in uboot_a uboot_b misc; do
+		[ "$(digest < "$saved/$name")  $name" = "$(busybox grep "  $name\$" "$saved/SHA256SUMS")" ] || die "$saved/$name is damaged"
+	done
+	busybox grep -qxF "$3  idme_nand" "$saved/SHA256SUMS" || die "$saved was saved on another unit"
+	for name in uboot_a uboot_b; do
+		[ "$(size_of "$saved/$name")" -eq $((4 * LEB)) ] || die "$saved/$name has another size"
+		check_loader "$saved/$name" $((4 * LEB)) "${name#uboot_}"
+	done
+	[ "$(size_of "$saved/misc")" -eq "$LEB" ] || die "$saved/misc has another size"
+	settled_record "$saved/misc" "$saved/misc"
+}
+
+bench_save() {
+	[ $# -eq 1 ] || usage
+	[ ! -e "$1" ] && [ ! -L "$1" ] || die "$1 already exists"
+	bench_gate
+	for name in uboot_a uboot_b; do
+		sound "$name" || die "$name is not a sound loader, this state is not worth saving"
+	done
+	locate misc
+	clean && [ "$(busybox wc -c < "$node" 2> /dev/null)" = "$capacity" ] || die "misc cannot be read in full"
+	settled_record "$node" misc
+	mkdir "$1" || broken "making $1"
+	for name in uboot_a uboot_b misc; do
+		locate "$name"
+		busybox cat "$node" > "$1/$name" && busybox cmp -s "$node" "$1/$name" || broken "copying $name to $1"
+		echo "$(digest < "$1/$name")  $name" >> "$1/SHA256SUMS"
+	done
+	echo "$(cat "$UNIT")  idme_nand" >> "$1/SHA256SUMS"
+	sums=$(digest < "$1/SHA256SUMS")
+	(saved_state "$1" "$sums" "$(cat "$UNIT")") || broken "the copy in $1 is not complete"
+	say "SAVED uboot_a, uboot_b and misc in $1, SHA-256 of its SHA256SUMS $sums"
+}
+
+bench_break() {
+	[ $# -eq 5 ] || usage
+	case $1 in uboot_a | uboot_b) ;; *) die "only uboot_a or uboot_b can be broken for a check" ;; esac
+	bench_gate
+	saved_state "$4" "$5" "$(cat "$UNIT")"
+	[ -f "$2" ] && [ ! -L "$2" ] || die "$2 is not a regular file"
+	sha_ok "$3"
+	bytes=$(size_of "$2")
+	[ "$bytes" -eq $((4 * LEB)) ] && [ "$(digest < "$2")" = "$3" ] || die "$2 does not have the expected size and SHA-256"
+	slot=${1#uboot_}
+	sound "uboot_$(other "$slot")" || die "uboot_$(other "$slot") is not a sound loader, $1 stays as it is"
+	locate misc
+	settled_record "$node" misc
+	[ "$record_top" != "$slot" ] || die "misc starts slot $slot, only the other loader can be broken"
+	if ! holds "$1" "$bytes" "$3"; then
+		sound "$1" || die "$1 is not a sound loader, first run: opendot-flash bench restore"
+		locate "$1"
+		check_loader "$node" "$capacity" "$slot"
+		# shellcheck disable=SC2046
+		set -- "$@" $(busybox cmp -l "$node" "$2" | busybox head -n 2)
+		[ $# -eq 8 ] || die "$2 must differ from $1 in exactly one byte"
+		[ "$6" -gt "$loader_at" ] && [ "$6" -le $((loader_at + loader_length)) ] || die "$2 is broken outside its loader"
+		flip=$((0$7 ^ 0$8))
+		[ $((flip & (flip - 1))) -eq 0 ] || die "$2 must differ from $1 in exactly one bit"
+		update "$1" "$2"
+	fi
+	holds "$1" "$bytes" "$3" || broken "the readback of $1 differs, or its upd_marker is not 0"
+	! sound "$1" || broken "$1 is still a sound loader"
+	say "BROKEN $1 $bytes bytes $3, on purpose; uboot_$(other "$slot") is sound"
+}
+
+bench_restore() {
+	[ $# -eq 2 ] || usage
+	bench_gate
+	saved_state "$1" "$2" "$(cat "$UNIT")"
+	loader_order
+	say "order: $order misc"
+	for loader in $order; do
+		store_loader "$loader" "$saved/$loader" "$(digest < "$saved/$loader")"
+	done
+	bytes=$LEB
+	store misc "$saved/misc" "$(digest < "$saved/misc")"
+	say "RESTORED uboot_a, uboot_b and misc"
+}
+
+do_bench() {
+	action=${1:-}
+	[ $# -eq 0 ] || shift
+	case $action in
+	save) bench_save "$@" ;;
+	break) bench_break "$@" ;;
+	restore) bench_restore "$@" ;;
+	*) usage ;;
+	esac
+}
+
+ubi_crc() {
+	printf '%08x\n' $((0x$(busybox crc32) ^ 0xffffffff))
+}
+
+header_ok() {
+	[ "$(part "$1" "$2" 60 | ubi_crc)" = "$(part "$1" $(($2 + 60)) 4 | hex)" ]
+}
+
+raw_data() {
+	busybox dd if="$RAW" bs="$PAGE" skip=$(($1 * 64 + 1)) count=63 2> /dev/null
+}
+
+raw_block() {
+	busybox dd if="$RAW" bs="$PAGE" skip=$(($1 * 64)) count=64 2> /dev/null > "$2" && [ "$(size_of "$2")" -eq "$PEB" ] ||
+		broken "reading block $1"
+}
+
+blank() {
+	[ "$(busybox tr -d '\377' | busybox head -c 1 | busybox wc -c)" -eq 0 ]
+}
+
+raw_scan() {
+	mtd_gate
+	[ ! -e "$UBI/ubi0" ] || die "ubi0 is attached, run first: opendot-flash detach"
+	[ "$(value "$MTD/mtd7/erasesize") $(value "$MTD/mtd7/writesize")" = "$PEB $PAGE" ] || die "mtd7 has another geometry"
+	pebs=$(($(value "$MTD/mtd7/size") / PEB))
+	[ "$pebs" -eq 2027 ] || die "mtd7 has $pebs blocks instead of 2027"
+	mkdir -p "$RUN"
+	n=0
+	while [ "$n" -lt "$pebs" ]; do
+		busybox dd if="$RAW" bs=64 skip=$((n * 4096 + 32)) count=1 2> /dev/null || broken "block $n of mtd7 cannot be read"
+		n=$((n + 1))
+	done > "$HEADS"
+	[ "$(size_of "$HEADS")" -eq $((pebs * 64)) ] || broken "mtd7 cannot be read in full"
+	busybox hexdump -v -e '64/1 "%02x" "\n"' "$HEADS" | busybox awk '
+		/^f+$/ { print NR - 1, "free"; next }
+		/^55424921/ { print NR - 1, substr($0, 17, 8) ":" substr($0, 25, 8), substr($0, 81, 16), substr($0, 13, 2); next }
+		{ print NR - 1, "other" }' > "$BLOCKS"
+	! busybox grep -q ' 7ffff00[01]:' "$BLOCKS" || die "mtd7 has a UBI fastmap, raw blocks are not touched"
+}
+
+leb_name() {
+	printf '%08x:%08x\n' "$1" "$2"
+}
+
+only_block() {
+	# shellcheck disable=SC2046
+	set -- "$1" "$2" $(busybox awk -v leb="$(leb_name "$1" "$2")" '$2 == leb { print $1 }' "$BLOCKS")
+	[ $# -eq 3 ] || die "block $2 of volume $1 is $(($# - 2)) times in the NAND, not once; attach lets UBI clean up"
+	header_ok "$HEADS" $(($3 * 64)) || die "the UBI header of block $3 is damaged"
+	peb=$3
+}
+
+raw_unit() {
+	sha_ok "$1"
+	raw_scan
+	only_block 4 0
+	raw_data "$peb" > "$RUN/idme"
+	[ "$(size_of "$RUN/idme")" -eq "$LEB" ] || broken "idme_nand cannot be read in full"
+	unit=$(digest < "$RUN/idme")
+	rm -f "$RUN/idme"
+	[ "$unit" = "$1" ] || die "this is another unit, its fingerprint is $unit"
+}
+
+raw_sound() {
+	: > "$RUN/loader"
+	for lnum in 0 1 2 3; do
+		(only_block "$1" "$lnum") > /dev/null 2>&1 || return 1
+		only_block "$1" "$lnum"
+		raw_data "$peb" >> "$RUN/loader"
+	done
+	[ "$1" -eq 0 ] && letter=a || letter=b
+	(check_loader "$RUN/loader" "$(size_of "$RUN/loader")" "$letter") > /dev/null 2>&1
+}
+
+unused() {
+	raw_block "$1" "$RUN/target"
+	[ "$(part "$RUN/target" 0 5 | hex)" = 5542492301 ] && header_ok "$RUN/target" 0 && part "$RUN/target" "$HALF" "$PEB" | blank
+}
+
+nearest() {
+	for n in $(busybox awk -v from="$1" -v up="$2" '$2 == "free" && (up ? $1 > from : $1 < from) { print $1 }' "$BLOCKS" |
+		if [ "$2" -eq 1 ]; then busybox sort -n; else busybox sort -rn; fi | busybox head -n 20); do
+		if unused "$n"; then
+			echo "$n"
+			return
+		fi
+	done
+	echo none
+}
+
+block_status() {
+	[ $# -eq 1 ] || usage
+	raw_unit "$1"
+	for entry in misc:6:1 uboot_a:0:4 uboot_b:1:4; do
+		rest=${entry#*:}
+		lnum=0
+		while [ "$lnum" -lt "${rest#*:}" ]; do
+			busybox awk -v leb="$(leb_name "${rest%:*}" "$lnum")" -v name="${entry%%:*} $lnum" \
+				'$2 == leb { print "opendot-flash: " name " in block " $1 ", sequence 0x" $3 ", copy flag " $4 }' "$BLOCKS"
+			lnum=$((lnum + 1))
+		done
+	done
+	for entry in uboot_a:0 uboot_b:1; do
+		if raw_sound "${entry#*:}"; then state=sound; else state="not sound"; fi
+		say "${entry%:*} is $state"
+	done
+	only_block 6 0
+	raw_data "$peb" > "$RUN/misc"
+	if misc_record "$RUN/misc"; then
+		say "misc has the record $record, BL2 looks at slot $record_top first"
+	else
+		say "misc has no BL2 record"
+	fi
+	say "free blocks next to misc: $(nearest "$peb" 0) in front of it, $(nearest "$peb" 1) behind it"
+}
+
+number_ok() {
+	case $1 in '' | 0?* | *[!0-9]* | ?????*) die "$1 is not a block number" ;; esac
+}
+
+block_save() {
+	[ $# -eq 3 ] || usage
+	number_ok "$2"
+	[ ! -e "$3" ] && [ ! -L "$3" ] || die "$3 already exists"
+	raw_unit "$1"
+	busybox grep -qE "^$2 0000000[016]:" "$BLOCKS" || die "block $2 does not belong to misc, uboot_a or uboot_b"
+	nanddump -s $(($2 * PEB)) -l "$PEB" -f "$3" "$RAW" 2> "$RUN/notes" || broken "nanddump of block $2"
+	! busybox grep -q uncorrectable "$RUN/notes" || broken "block $2 has uncorrectable bit errors"
+	raw_block "$2" "$RUN/target"
+	busybox cmp -s "$3" "$RUN/target" || broken "two reads of block $2 differ"
+	say "SAVED block $2, SHA-256 $(digest < "$3") $3"
+}
+
+header_word() {
+	echo "$1" | busybox cut -c"$(($2 * 2 + 1))-$((($2 + $3) * 2))"
+}
+
+data_change() {
+	if busybox cmp -s "$RUN/old" "$RUN/new"; then
+		change=same
+		return
+	fi
+	[ "$volume" -eq 6 ] || die "the data of a loader block must stay as it is"
+	if blank < "$RUN/new"; then
+		[ "$copy" = 01 ] || die "blank data needs the copy flag"
+		change=blank
+		return
+	fi
+	misc_record "$RUN/old" || die "misc has no BL2 record that could be changed"
+	places=$(busybox cmp -l "$RUN/old" "$RUN/new" | busybox awk '
+		$1 >= 865 && $1 <= 868 { magic = 1; next }
+		$1 == 870 || $1 == 871 { slots = 1; next }
+		{ print "other"; exit }
+		END { print magic + 0, slots + 0 }' | busybox head -n 1)
+	case $places in
+	"1 0")
+		[ "$(part "$RUN/new" 864 4 | hex)" = 00000000 ] || die "a removed record starts with four zero bytes"
+		change=none
+		;;
+	"0 1") change=$(part "$RUN/new" 869 2 | hex) ;;
+	*) die "the file changes misc outside the record" ;;
+	esac
+}
+
+loader_need() {
+	good=''
+	! raw_sound 0 || good=a
+	! raw_sound 1 || good=${good}b
+	case $change in
+	8e1f) case $good in a*) ;; *) die "this record needs a sound uboot_a as the way back" ;; esac ;;
+	1f8e) case $good in *b) ;; *) die "this record needs a sound uboot_b as the way back" ;; esac ;;
+	none) [ -n "$good" ] || die "without a record at least one loader must be sound" ;;
+	same | blank | 0000) [ "$good" = ab ] || die "this change needs two sound loaders" ;;
+	*) die "the record $change is not one of the bench checks" ;;
+	esac
+}
+
+block_write() {
+	[ $# -eq 6 ] || usage
+	number_ok "$2"
+	target=$2
+	file=$3
+	[ ! -e "$STATE" ] || die "a rollback is in progress"
+	[ -f "$file" ] && [ ! -L "$file" ] || die "$file is not a regular file"
+	sha_ok "$4"
+	[ "$(size_of "$file")" -eq "$PEB" ] && [ "$(digest < "$file")" = "$4" ] || die "$file does not have the expected size and SHA-256"
+	raw_unit "$1"
+	saved_state "$5" "$6" "$1"
+	new=$(part "$file" "$HALF" 64 | hex)
+	[ "$(header_word "$new" 0 6)" = 554249210101 ] && header_ok "$file" "$HALF" || die "$file has no valid UBI volume header"
+	copy=$(header_word "$new" 6 1)
+	case $(header_word "$new" 8 4) in
+	00000000) volume=0 ;;
+	00000001) volume=1 ;;
+	00000006) volume=6 ;;
+	*) die "$file does not belong to misc, uboot_a or uboot_b" ;;
+	esac
+	only_block "$volume" "0x$(header_word "$new" 12 4)"
+	live=$peb
+	raw_block "$live" "$RUN/live"
+	old=$(part "$RUN/live" "$HALF" 64 | hex)
+	part "$RUN/live" 0 "$HALF" > "$RUN/old"
+	part "$file" 0 "$HALF" | busybox cmp -s - "$RUN/old" || die "$file has another erase counter header than block $live"
+	part "$RUN/live" $((HALF + 64)) $((PAGE - HALF - 64)) > "$RUN/old"
+	part "$file" $((HALF + 64)) $((PAGE - HALF - 64)) | busybox cmp -s - "$RUN/old" || die "$file changes more than the header"
+	[ "$(header_word "$new" 7 1)$(header_word "$new" 16 4)$(header_word "$new" 36 4)$(header_word "$new" 48 12)" = \
+		"$(header_word "$old" 7 1)$(header_word "$old" 16 4)$(header_word "$old" 36 4)$(header_word "$old" 48 12)" ] ||
+		die "$file changes a field of the header that must stay"
+	part "$RUN/live" "$PAGE" "$LEB" > "$RUN/old"
+	part "$file" "$PAGE" "$LEB" > "$RUN/new"
+	data_change
+	length=$((0x$(header_word "$new" 20 4)))
+	case $copy in
+	00) [ "$(header_word "$new" 20 16)" = 00000000000000000000000000000000 ] || die "$file has a data length without the copy flag" ;;
+	01)
+		[ "$length" -gt 0 ] && [ "$length" -le "$LEB" ] && [ "$(header_word "$new" 24 8)" = 0000000000000000 ] ||
+			die "$file has a wrong data length"
+		source=$RUN/new
+		[ "$change" != blank ] || source=$RUN/old
+		[ "$(part "$source" 0 "$length" | ubi_crc)" = "$(header_word "$new" 32 4)" ] && part "$source" "$length" "$LEB" | blank ||
+			die "$file has a wrong checksum of its data, make it with --copy"
+		;;
+	*) die "$file has a wrong copy flag" ;;
+	esac
+	ahead=$((0x$(header_word "$new" 40 8) - 0x$(header_word "$old" 40 8)))
+	[ "$ahead" -ge 0 ] && [ "$ahead" -le "$STEP_LIMIT" ] || die "the sequence number must be 0 to $STEP_LIMIT above that of block $live"
+	loader_need
+	if [ "$target" -ne "$live" ]; then
+		[ "$volume" -eq 6 ] || die "a block of a loader can only be replaced in place, that is block $live"
+		[ "$ahead" -gt 0 ] || die "an added block needs a higher sequence number, UBI could not attach otherwise"
+		busybox grep -qx "$target free" "$BLOCKS" && unused "$target" || die "block $target is not free"
+		[ "$(part "$RUN/target" 24 4 | hex)" = "$(part "$file" 24 4 | hex)" ] || die "block $target belongs to another UBI image"
+	fi
+	say "volume $volume, change $change, copy flag $copy, sequence number +$ahead, block in use $live, written to block $target"
+	program "$target" "$file"
+	say "VERIFIED block $target $4"
+	say "do not attach UBI now, it would clean up; next: reboot -f, then cut the power for 10 s"
+}
+
+program() {
+	flash_erase "$RAW" $(($1 * PEB)) 1 > "$RUN/notes" 2>&1 || broken "flash_erase of block $1"
+	! busybox grep -qiE 'bad|fail' "$RUN/notes" || broken "block $1 cannot be erased"
+	raw_block "$1" "$RUN/target"
+	blank < "$RUN/target" || broken "block $1 is not blank after it was erased"
+	n=0
+	while [ "$n" -lt 64 ]; do
+		part "$2" $((n * PAGE)) "$PAGE" > "$RUN/page"
+		if ! blank < "$RUN/page"; then
+			busybox dd if="$RUN/page" of="$RAW" bs="$PAGE" seek=$(($1 * 64 + n)) count=1 conv=notrunc 2> /dev/null ||
+				broken "writing page $n of block $1; attach UBI and run: opendot-flash bench restore"
+		fi
+		n=$((n + 1))
+	done
+	busybox sync
+	raw_block "$1" "$RUN/target"
+	busybox cmp -s "$2" "$RUN/target" || broken "the readback of block $1 differs; attach UBI and run: opendot-flash bench restore"
+}
+
+do_block() {
+	action=${1:-}
+	[ $# -eq 0 ] || shift
+	case $action in
+	status) block_status "$@" ;;
+	save) block_save "$@" ;;
+	write) block_write "$@" ;;
+	*) usage ;;
+	esac
 }
 
 command=${1:-}
@@ -885,9 +1560,13 @@ attach) do_attach "$@" ;;
 status) [ $# -eq 0 ] || usage; do_status ;;
 write) do_write "$@" ;;
 verify) do_verify "$@" ;;
+write-pair) do_write_pair "$@" ;;
+verify-pair) do_verify_pair "$@" ;;
 rollback) do_rollback "$@" ;;
 provision) do_provision "$@" ;;
 baseline) do_baseline "$@" ;;
 detach) [ $# -eq 0 ] || usage; do_detach ;;
+bench) do_bench "$@" ;;
+block) do_block "$@" ;;
 *) usage ;;
 esac

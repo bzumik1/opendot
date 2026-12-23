@@ -1,6 +1,6 @@
 # The USB flasher kit
 
-Tools for the one USB session of [non-usb-update-plan.md](non-usb-update-plan.md), Option B. They build a Linux that starts from RAM and can write the UBI volumes, write only in the order of the plan, and check the whole session in QEMU beforehand.
+Tools for the one USB session of [non-usb-update-plan.md](non-usb-update-plan.md), Option B. They build a Linux that starts from RAM and can write the UBI volumes, write only in the order of the plan, make the raw blocks for the hardware checks H1 to H8 of [uboot-wifi-ota.md](uboot-wifi-ota.md#hardware-checks-before-the-port-is-closed), and check the whole session in QEMU beforehand.
 
 **Nothing here has run on an Echo.** The session itself still needs everything listed in the plan under "Before soldering".
 
@@ -14,19 +14,20 @@ Tools for the one USB session of [non-usb-update-plan.md](non-usb-update-plan.md
 | `tools/usb-flasher/opendot-flash.sh` | the only program that writes in the flasher, `/usr/sbin/opendot-flash` |
 | `tools/usb-flasher/reboot_arg.c` | static ARM64 program that restarts into `try-a`, `try-b` or `bootloader` |
 | `tools/usb-flasher/make_record.py` | writes slot records with build ids on the workstation |
-| `tools/usb-flasher/check_uboot.py` | checks on the workstation that every configuration of a U-Boot container declares `anti-rollback-version` 2 |
+| `tools/usb-flasher/check_uboot.py` | checks on the workstation that every configuration of a U-Boot container declares `anti-rollback-version` 2, its hashes and its slot stamp; with `--pair` also that two containers are one build |
 | `tools/usb-flasher/check_fit.py` | checks a finished FIT byte by byte |
 | `tools/usb-flasher/scan.py` | looks for binaries, addresses, serial numbers, keys and tokens in the kit's files |
+| `tools/usb-flasher/test-offline.sh` | the tests that need no Buildroot output; `.github/workflows/usb-flasher.yml` runs them |
 | `tools/usb-flasher/lab/` | QEMU guests, fixtures and the lab kernel configuration |
 
 `make_record.py` and `opendot-flash.sh` implement the record format of `bootctl/src/record.rs` again, because the flasher has no Rust program and the encoder has no command. The tests compare both with the golden record there and with U-Boot's own reader.
 
 ## Build and check
 
-The kit needs a finished Buildroot output **without** the slot write guard, and `build.sh` refuses a kernel with it. The image of this repository always has the guard, so the kernel comes from another commit: **`408cd84`**, the last commit of the flasher branch before it was merged. Its Buildroot files have no guard at all. The flasher itself, its scripts and its checks come from the present tree.
+The kit needs a finished Buildroot output **without** the slot write guard, and `build.sh` refuses a kernel with it. The image of this repository always has the guard, so the kernel comes from another commit: **`6d320f7`**, the last commit of the flasher branch before it was merged. Its Buildroot files have no guard at all and are the same as in `408cd84`, the commit that earlier texts name. The flasher itself, its scripts and its checks come from the present tree.
 
 ```sh
-git worktree add ../opendot-flasher-kernel 408cd84
+git worktree add ../opendot-flasher-kernel 6d320f7
 (cd ../opendot-flasher-kernel && tools/build-image.sh)
 K=../opendot-flasher-kernel/out
 tools/verify-option-b-kit.sh --build "$K/build" out/kit "$K/dl/linux/linux-6.12.120.tar.xz"
@@ -34,17 +35,26 @@ tools/verify-option-b-kit.sh --build "$K/build" out/kit "$K/dl/linux/linux-6.12.
 
 This kernel only ever runs from RAM. Do not install an image of that commit. Record the commit and the SHA-256 of the FIT that passed in the [plan](non-usb-update-plan.md#before-soldering).
 
-Without `--build` it checks the kit that is already in `out/kit`. Docker is needed; the checks run without network in an image made from `tools/usb-flasher/Dockerfile`. On a machine shared with other builds, start it under that machine's build lock. The results stay in `out/`, which git ignores.
+Without `--build` it checks the kit that is already in `out/kit`. The dry run on the synthetic NAND takes longest, and it can be split where a build lock may be held only for a limited time:
+
+```sh
+tools/verify-option-b-kit.sh --build --part kit BUILDROOT_OUTPUT KIT_DIR LINUX_TARBALL
+tools/verify-option-b-kit.sh --part nand --seconds 1200 BUILDROOT_OUTPUT KIT_DIR LINUX_TARBALL
+```
+
+`--part nand --seconds N` starts no phase that is unlikely to end within N seconds, judged by the time it took before, and exits with 75. In a new `KIT_DIR` no times are known yet, so a phase can then run about ten minutes past N; under a hard time limit choose N that much lower the first time. Every call runs at least one phase, however small N is. The slowest one, `raw_add`, took 556 and 676 s in two runs, because each raw command reads 2027 block headers under emulation. All phases together take about an hour, and the offline tests and, the first time, the lab kernel come on top of N. The next call goes on after the last phase that passed, also after a call that was killed. It starts over if the lab kernel, the tools in the FIT, a fixture or the lab itself changed. Both parts must pass for the same FIT; they print its SHA-256.
+
+Docker is needed; the checks run without network in an image made from `tools/usb-flasher/Dockerfile`. On a machine shared with other builds, start it under that machine's build lock. The results stay in `out/`, which git ignores.
 
 The flasher is reproducible: the same Buildroot output and sources give the same FIT. Any change to `opendot-flash.sh` changes it, so note the SHA-256 of the file that passed and take exactly that file to the session.
 
 What the script checks:
 
 1. **Files in git.** No binaries, MAC addresses, private IPv4 addresses, serial numbers, keys or tokens in the kit; no tracked images; `out/kit` is ignored.
-2. **Scripts.** `shellcheck -S warning`.
+2. **Scripts.** `shellcheck -S warning`, and BusyBox `ash` parses what runs in the flasher.
 3. **`reboot_arg`.** A new build gives the same bytes. It is a static ARM64 program without interpreter, dynamic section or a segment that is both writable and executable.
-4. **The FIT.** Its hashes, the kernel of the build without the guard, the device tree with `ubi0` as the only writable partition, no deadman, and exactly the expected files with their modes and contents. Ten altered kits must be rejected: missing, added or changed tools, a deadman, `ubi0` read-only, another partition writable, another device tree or kernel, a damaged FIT, and a guarded kernel.
-5. **U-Boot containers.** `check_uboot.py` accepts a good container and refuses sixteen bad ones: version 1, 3 or 258, no version, a version only in the image or in the wrong place, two different versions in one configuration, a second configuration with another version or none, and damaged or cut files. The same files go through `opendot-flash` in the dry run.
+4. **The FIT.** Its hashes, the kernel of the build without the guard, the device tree with `ubi0` as the only writable partition, no deadman, and exactly the expected files with their modes and contents. Altered kits are rejected: missing, added or changed tools, a deadman, `ubi0` read-only, another partition writable, another device tree or kernel, a damaged FIT, and a guarded kernel.
+5. **U-Boot containers.** `check_uboot.py` accepts a good container and refuses seventeen bad ones: version 1, 3 or 258, no version, a version only in the image or in the wrong place, two different versions in one configuration, a second configuration with another version or none, a wrong hash, and damaged or cut files. The same files go through `opendot-flash` in the dry run. For stamped containers both programs must also refuse a wrong hash, a stamp without a slot, sequence or valid label, with a wrong id, outside the loader or present twice, a second image or configuration, a node or property twice, a version outside `conf-1`, loader data outside the FIT, a hash other than sha256, sha1 or crc32, a loader without its entry branch or ARM64 header, and pairs with swapped halves or of different builds. These are the rules of `7e1c3c5:bootctl/src/uboot_fit.rs` except the order of the nodes and the public keys; run `opendot-uboot describe` on both files as well. `test_opendot_flash.py` runs these checks of `opendot-flash` under BusyBox with only the commands of the flasher.
 6. **Slot records.** Layout, build ids and refusals, and the values that U-Boot's code reads from them.
 7. **The flasher in QEMU.** The real kernel and initramfs start, say `no deadman` and still run after 60 s. Every tool runs on that kernel. `reboot_arg` refuses seven wrong calls, reports a restart that the kernel refuses, and restarts with each of its three words.
 8. **The session on a synthetic NAND**, described below.
@@ -58,13 +68,24 @@ The same initramfs runs on a lab kernel with `bootctl-ubi/lab/synthnand.c`, whic
 | `prepare` | | an attach that finds a wrong volume table fails and detaches; the state of the bench unit: old U-Boot twice, the same old FIT twice, two old systems, record 7 for slot A |
 | `provision_early` | 3 | a power cut while the first backup is written to `userdata` |
 | `provision_late` | 3 | no backup is there yet and `userdata/opendot` is unchanged; then a power cut after the first new file |
-| `slot_b` | 2, 3, 4 | refusals: another or an unconfirmed unit, sixteen bad U-Boot containers and an unpacked one, wrong files for `boot_*` and `system_*`, speaker arguments, another backup; `provision` twice, each time with the backup from before the first cut; `system_b` and `boot_b`; `cache` emptied, `upd_marker` 0, record 8 |
+| `slot_b` | 2, 3, 4 | refusals: another or an unconfirmed unit, seventeen bad U-Boot containers and an unpacked one, wrong files for `boot_*` and `system_*`, speaker arguments, another backup; `provision` twice, each time with the backup from before the first cut; `system_b` and `boot_b`; `cache` emptied, `upd_marker` 0, record 8 |
 | `cut_cache` | 6 | a power cut between emptying `cache` and the new record |
 | `record_b` | 6 | after the cut slot A is complete and U-Boot starts it; then record 9 |
 | `forward_a` | 7 | `system_a`, `boot_a`, record 10 |
 | `uboot_first` | 9 | `uboot_a` alone |
 | `uboot_cut` | 10 | a power cut inside `uboot_b` |
-| `uboot_second` | 10 | while `uboot_b` is torn, a change of `uboot_a` and a way back are refused; with a damaged `uboot_a` too it can be written again; then `uboot_b` |
+| `uboot_second` | 10 | while `uboot_b` is torn, a change of `uboot_a` is refused; with a damaged `uboot_a` too it can be written again; then `uboot_b` |
+| `pair_cut` | 9 | 24 wrong pairs are refused; then a power cut after `uboot_a` was read back and before anything of `uboot_b` was written |
+| `pair_undo` | way back | the volumes hold a new `uboot_a` and an old `uboot_b`: `rollback begin` accepts that and both old loaders come back |
+| `pair_again`, `pair_torn` | 9 | the same cut again; `write-pair` goes on with `uboot_b`, does not write `uboot_a` again, and is cut inside `uboot_b` |
+| `pair_back` | way back | with a torn `uboot_b` the order is `uboot_b`, `uboot_a`; an old pair without stamps comes back |
+| `pair_write` | 9, way back | a whole pair, the same pair again, a second pair over it, and back to the first stamped pair |
+| `bench_save` | H4 to H7 | the state to come back to is saved; damaged copies and those of another unit are refused |
+| `raw_add` | H4 | a newer `misc` block behind the old one, then one in front of it; eight wrong blocks are refused |
+| `raw_copy` | H4 | a newer blank `misc` in front; `misc` and a block of `uboot_b` with the copy flag |
+| `raw_break` | H6 | `uboot_b` broken on purpose and armed; then a power cut while the `misc` block is written |
+| `raw_restore` | H7 | restored after that cut; a failed erase of the `misc` block, after which nothing is written; a write error in `misc` restored; `misc` without a record |
+| `raw_first` | H7 | with slot B committed, `uboot_a` broken and armed; a record with two empty slots |
 | `rollback_cut` | way back | containers with another `anti-rollback-version` or none are refused here too; every other volume is refused before `uboot_a`; a damaged `uboot_a` blocks `uboot_b`; a power cut inside `boot_a` |
 | `rollback_cache` | way back | begun again, up to a power cut between emptying `cache` and the record for slot A |
 | `rollback_swap` | way back | U-Boot now starts slot A, so slot B comes first with its own record; a power cut while `userdata/opendot` is restored |
@@ -89,32 +110,78 @@ opendot-flash attach [UNIT_SHA256]
 opendot-flash status
 opendot-flash write VOLUME FILE SHA256
 opendot-flash verify VOLUME BYTES SHA256
+opendot-flash write-pair UBOOT_A_FIT SHA256 UBOOT_B_FIT SHA256
+opendot-flash verify-pair UBOOT_A_FIT SHA256 UBOOT_B_FIT SHA256
 opendot-flash provision STAGE_DIR BACKUP_TAR
 opendot-flash baseline NEW_BACKUP_TAR
 opendot-flash rollback begin
 opendot-flash rollback VOLUME FILE SHA256
 opendot-flash rollback userdata BACKUP_TAR SHA256
 opendot-flash detach
+
+opendot-flash bench save NEW_DIR
+opendot-flash bench break uboot_a|uboot_b BROKEN_FIT SHA256 SAVED_DIR SUMS_SHA256
+opendot-flash bench restore SAVED_DIR SUMS_SHA256
+opendot-flash block status UNIT_SHA256
+opendot-flash block save UNIT_SHA256 BLOCK NEW_FILE
+opendot-flash block write UNIT_SHA256 BLOCK FILE SHA256 SAVED_DIR SUMS_SHA256
 ```
+
+The second group is only for the hardware checks, see [below](#hardware-checks-h1-to-h8).
 
 A refusal prints `REFUSED` and has written nothing. `FAILED` means that a write or a check went wrong: stay in the flasher and repeat the command or go back. An `attach` that finds another unit or another volume table is `FAILED` too, because attaching writable UBI may already move or erase blocks; it detaches again. Only `VERIFIED` means that a volume was read back in full. Both errors exit with 1.
 
 - **Every command** first requires 8 MTD partitions of which only `mtd7` is writable, and no write guard. All except `attach` and `detach` also require the 17 volumes with their names, sizes and types beforehand; `attach` checks them as soon as it can.
 - **`attach UNIT_SHA256`** compares the fingerprint of the unit, the SHA-256 of the whole `idme_nand` volume. `write`, `provision` and `rollback` refuse until this has succeeded, and check it again every time. Without the argument it attaches for reading only: `status`, `verify` and `baseline` work. The fingerprint identifies the unit: never commit or post it.
 - **`write`** accepts `boot_*`, `system_*`, `uboot_*` and `cache`. It refuses the slot that U-Boot starts and a slot that one of the two record copies still names. `boot_X` is emptied before `system_X` is written, so a cut never leaves a new system behind an old FIT.
-- **Files** must be complete and of the right kind. `boot_*` takes a FIT that is not cut and does not have the size of a U-Boot container. `system_*` takes a SquashFS that is not cut. `uboot_*` takes a container of exactly 1,032,192 bytes in which every configuration declares `anti-rollback-version` 2, no node declares another value, `conf-1` exists, and only zeros follow the FIT. This holds for `rollback` too: there is no way to write a container with another version.
+- **Files** must be complete and of the right kind. `boot_*` takes a FIT that is not cut and does not have the size of a U-Boot container. `system_*` takes a SquashFS that is not cut. `uboot_*` takes a container of exactly 1,032,192 bytes in which every configuration declares `anti-rollback-version` 2, no node declares another value, `conf-1` exists, and only zeros follow the FIT. Every sha256, sha1, md5 and crc32 value in it must match. This holds for `rollback` too: there is no way to write a container with another version.
+- **`write-pair`** takes the two containers of one `tools/make-uboot-pair.sh`. Both must carry one valid slot stamp, A in the first and B in the second, have the shape that `opendot-uboot` accepts (one image, one configuration, sha256, sha1 or crc32 hashes, an ARM64 loader for 0x44e00000 of at most 921,600 bytes), and be equal apart from the slot byte, the id and the hashes. It needs the same record as `write uboot_a`, writes and reads back `uboot_a`, then `uboot_b`, then compares the two volumes once more. If only `uboot_a` is sound at the start, `uboot_b` comes first. After a power cut run the same command again, or go back with `rollback begin`. It does **not** check the public keys that the loader carries; `opendot-uboot describe` does that on the workstation.
+- **`write uboot_a`** and **`write uboot_b`** are for containers without a stamp, the same file in both. They refuse half of a stamped pair.
 - **`write uboot_a`** needs a record that names slot B and marks both slots bootable, and systems that match its build ids. **`write uboot_b`** needs `uboot_a` to read back as the same file. While `uboot_b` is torn, a `uboot_a` that can be read in full is not changed, also not by `rollback`: first write `uboot_b` with the file that `uboot_a` holds.
 - **`write cache`** needs two identical valid copies, a sequence above the present one, and for every bootable slot the system with the named build id and a FIT in `boot_X`. It does not know whether that FIT belongs to the system; steps 5, 7 and 8 show that. If there is a record now, slot A must also hold a FIT and a system, because U-Boot starts slot A while `cache` is empty. It runs `ubiupdatevol -t`, requires `upd_marker` 0, writes the record, and requires `upd_marker` 0 again.
-- **`rollback`** accepts the steps only in the order of the plan. `begin` reads which slot the record names. The progress is kept in RAM: after a restart begin again. If `uboot_b` becomes unreadable between `begin` and the `uboot_a` step, both commands refuse: start the flasher again and repair `uboot_b` first. Volumes that already hold their file are not written twice, except `cache`: it is emptied and written each time.
+- **`rollback`** accepts the steps only in the order of the plan. `begin` reads which loaders are sound and which slot the record names. The progress is kept in RAM: after a restart begin again. If `uboot_b` becomes unreadable between `begin` and the `uboot_a` step, the tool refuses `uboot_a`: start the flasher again and begin again. `uboot_a` and `uboot_b` may differ when it begins: between the two writes of a pair they always do. The first loader is accepted as such, the second must be the same file, or the other half of the same stamped pair. If only `uboot_a` is sound, `uboot_b` comes first. Volumes that already hold their file are not written twice, except `cache`: it is emptied and written each time.
 - **`provision`** changes only `userdata/opendot` and compares `techo5-linux` before and after. Before the first change it saves the previous content as `userdata/opendot.before.tar` and compares it. **This first backup is never replaced.** If it exists, `provision` writes the new files but makes no other backup: it copies the first one to `BACKUP_TAR`, or, if that file exists already, requires it to be the same. `baseline` only copies it out.
 - **`rollback userdata`** accepts only the first backup, restores and compares it, and removes it from `userdata` as the last action. Without a stored backup nothing was changed, or a way back has finished: then it only checks that `userdata/opendot` already matches the given tar, and removes an unfinished backup if a cut left one.
 - **`provision`** also refuses `satellite.args` with a line that starts with `--output`, or with the word `speaker` anywhere, while playback is on hold.
 
 **After a successful session `opendot.before.tar` stays on `userdata`**, readable by root only. It holds the previous API key and, if there was one, the previous OTA seed, so treat the old key as still on the unit and do not use it again. The installed guarded kernel cannot remove the file. The kit deliberately has no command for it: a later USB session that wants a new starting point needs a reviewed way to retire the old backup, because until then `provision` keeps the first one.
 
-`tee*`, `idme_nand`, `persist`, `misc`, `mcupm_*` and `scp_*` cannot be written at all.
+`tee*`, `idme_nand`, `persist`, `mcupm_*` and `scp_*` cannot be written at all. `misc` can be written only by the commands for the hardware checks.
 
 The shell of the flasher cut a pasted line at about 1024 characters in December. Send files, not long commands.
+
+## Hardware checks H1 to H8
+
+[uboot-wifi-ota.md](uboot-wifi-ota.md#hardware-checks-before-the-port-is-closed) describes the checks and `tools/uboot-presealing.py`, which makes and judges the files. The flasher needs three things for them that the plan itself does not: a stamped pair (H2), a loader that BL2 must refuse (H6, H7), and raw blocks of `misc` and `uboot_*` (H4, H6, H7). H3, H5 and H8 run in OpenDot.
+
+**These commands make the unit hard to start on purpose.** Use them only on the unit on the bench, with USB, after its RAM recovery has worked in the same session.
+
+One round, after a start of the flasher:
+
+1. `attach UNIT_SHA256`, then `bench save DIR`. It copies `uboot_a`, `uboot_b` and `misc` and prints the SHA-256 of `DIR/SHA256SUMS`. It refuses unless both loaders are sound and `misc` starts a slot marked successful. Fetch `DIR` to the workstation: the flasher's RAM is lost at every restart. Save again when another slot was committed, because `restore` brings back exactly this state.
+2. H6 and H7 with a broken loader: `uboot-presealing.py broken DIR/uboot_b NEW`, then `bench break uboot_b NEW ...`. The file must differ from the volume in one bit of the loader. The other loader must be sound, and `misc` must start the other slot.
+3. `detach`, then `block status`. It reads all of `mtd7`, names the blocks of `misc` and of the loaders, and the nearest free ones in front of and behind `misc`. `block save` copies one of them.
+4. `uboot-presealing.py block SAVED NEW ...` on the workstation, then `block write`.
+5. **Do not attach UBI again**, because it would clean up what was just made. Leave the flasher with a cold start and take the probe.
+6. Start the flasher, `attach`, `bench restore DIR`. If the blocks changed, repeat from step 3 with a new `block save`.
+
+| Check | `uboot-presealing.py block` | Written to |
+|---|---|---|
+| `h4-copied-misc`, `h4-copied-uboot` | `--copy` | the same block |
+| `h4-newer-behind`, `h4-newer-in-front` | `--record 8e1f --sqnum 1` | the free block behind, in front |
+| `h4-blank-newer` | `--sqnum 1 --copy --blank` | a free block |
+| `h6-unloadable`, after `bench break uboot_b` | `--record 8e1f --sqnum 1` | the same block |
+| `h7-failed-a`, after `bench break uboot_a` | `--record 1f8e --sqnum 1` | the same block |
+| `h7-default-record`, after `bench break uboot_a` | `--record none --sqnum 1` | the same block |
+| `h7-both-zero` | `--record 0000 --sqnum 1` | the same block |
+
+UBI sets the copy flag itself when it moves a block. If `block status` shows `copy flag 01` for the block that was saved, add `--copy` to every line of the table: without it `uboot-presealing.py` leaves the checksum of the old data in the header, and `block write` refuses the file.
+
+`block write` accepts nothing else. UBI must be detached, the unit's fingerprint is read from the raw NAND, and the file must be a whole block that equals the present one except for: the copy flag with its length and checksum, a sequence number up to 1000 higher, and for `misc` the two slot bytes, a removed record or blank data. A loader block keeps its data and is replaced only in place. A record that arms slot B needs a sound `uboot_a`, one that arms A a sound `uboot_b`, and the others two sound loaders, only a removed record one. A second block of `misc` needs a higher sequence number, since UBI cannot attach with two equal ones, and a free block that is really blank. Exactly one block is erased and written, page by page, and read back.
+
+**If `block write` fails or is cut,** `misc` may be missing. BL2 is then expected to start slot A; do not try that out, but `attach` and `bench restore`. The restore writes the loaders first and `misc` last, and it takes the state from `DIR` only if its hashes, its unit and the given SHA-256 of `SHA256SUMS` are right. During a way back all of these commands refuse. A session that is given up with a changed `misc` starts with `bench restore`, then `rollback begin`, because `rollback` does not touch `misc`.
+
+`nandwrite` and `flash_erase` are in the flasher too. `opendot-flash` uses `flash_erase` for its one block and reads it back, because `flash_erase` skips a bad block and still ends with 0. It does not use `nandwrite`: after a write error that program erases the block and goes on with the **next** one, which nobody checked and which it does not erase. Do not call either by hand.
 
 ## Slot records
 
@@ -132,6 +199,10 @@ $R --seq 1000 --active b --system-b OLD_B back-b
 Each command prints the SHA-256 that `opendot-flash` needs. The way back uses one of the last two and ends with the `cache` content saved in step 2. The sequence of these two does not have to be higher, because `cache` is emptied first. The commit time in the records is 0, because the flasher has no clock; nothing decides by it.
 
 If `cache` on the unit does not hold sequence 7 any more, choose numbers above the one that `opendot-flash status` shows.
+
+## Record of the session
+
+Note the commit of the kit, the SHA-256 of the flasher FIT that passed, and the SHA-256 of both U-Boot containers with the commit in the `ORIGIN` file of their pair. Before the session compare the FIT that U-Boot is about to load with that note.
 
 ## Transfer
 

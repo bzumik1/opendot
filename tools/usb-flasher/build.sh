@@ -21,7 +21,8 @@ out=$2
 image=$build/images/cannoli-612-Image
 installed=$build/images/mt8519-amazon-cannoli-ro.dtb
 target=$build/target/usr/sbin
-for file in "$image" "$installed" "$target/ubiupdatevol" "$target/ubidetach" "$target/ubinfo" "$target/nanddump"; do
+for file in "$image" "$installed" "$target/ubiupdatevol" "$target/ubidetach" "$target/ubinfo" "$target/nanddump" \
+	"$target/nandwrite" "$target/flash_erase"; do
 	[ -f "$file" ] || fail "$file is missing"
 done
 if LC_ALL=C grep -aFq opendot_guard "$image"; then
@@ -37,6 +38,8 @@ dtb=$out/mt8519-amazon-cannoli-flasher.dtb
 	--extra-bin "$target/ubidetach:/usr/sbin/ubidetach" \
 	--extra-bin "$target/ubinfo:/usr/sbin/ubinfo" \
 	--extra-bin "$target/nanddump:/usr/sbin/nanddump" \
+	--extra-bin "$target/nandwrite:/usr/sbin/nandwrite" \
+	--extra-bin "$target/flash_erase:/usr/sbin/flash_erase" \
 	--extra-bin "$here/sha256sum.sh:/usr/sbin/sha256sum" \
 	--extra-bin "$out/reboot_arg:/usr/sbin/reboot_arg" \
 	--extra-bin "$here/opendot-flash.sh:/usr/sbin/opendot-flash"

@@ -316,11 +316,10 @@ This is what the tool uses of that kit beyond plain writes and reads:
 
 ### Two different U-Boot files are not supported yet
 
-The kit accepts `uboot_b` only if `uboot_a` holds the same file, and so does this tool: a release has one `uboot` file, and both copies get it. The loader for U-Boot updates over Wi-Fi needs two files, each stamped with its slot. The kit has no command for such a pair at `408cd84`. A file that already carries the stamp of one slot (the text `OpenDot U-Boot 1` with a slot or a build number after it) is refused as the `uboot` of a release, because one of the two copies would then carry the wrong slot. An installation made with this tool therefore starts and updates its system as described, but updates of U-Boot over Wi-Fi cannot be switched on for it without a later step over USB.
+This tool accepts `uboot_b` only if `uboot_a` holds the same file: a release has one `uboot` file, and both copies get it. The kit does the same with a file without a stamp. The loader for U-Boot updates over Wi-Fi needs two files, each stamped with its slot. Since `6d320f7` the kit writes such a pair with `write-pair`, and its way back accepts one, but this tool does not use that command yet. A file that already carries the stamp of one slot (the text `OpenDot U-Boot 1` with a slot or a build number after it) is refused as the `uboot` of a release, because one of the two copies would then carry the wrong slot. An installation made with this tool therefore starts and updates its system as described, but updates of U-Boot over Wi-Fi cannot be switched on for it without a later step over USB.
 
-When the kit gets that command, these parts change together:
+To support the pair, these parts change together:
 
-- **Kit.** A command that takes the pair, or an `uboot_b` write that knows its partner: both containers whole, each stamped for its own slot, both from one build, equal apart from the stamp, and both read back. `rollback begin` must accept an Echo where only `uboot_a` was replaced by the new pair, and the way back must accept the two equal files without a stamp that a backup holds.
 - **`plan.json`.** Two roles in place of `uboot`, their entries in the signed list, and the new pins. The order stays: `uboot_a` alone, three cold starts with `fit-sha256`, then `uboot_b`.
 - **Both engines.** The check of a container also reads the stamp; `uboot-b` writes its own file, not that of `uboot-a`; the repair of a torn `uboot_b` in `rollback begin` picks the partner of what `uboot_a` holds.
 - **`testkit/device.py` and the suites.** The same rules in the simulated script, and a power cut between the two writes, before and after the way back is started.
