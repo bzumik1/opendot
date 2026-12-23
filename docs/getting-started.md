@@ -115,7 +115,7 @@ The session only writes files that are ready. Have all of these first:
 - [ ] **The signed and approved builds**: four good ones and one that fails on purpose.
 - [ ] **The slot records**, made in advance with `tools/usb-flasher/make_record.py` from the flasher kit.
 - [ ] **The update keys** and the update service next to Home Assistant, tried in the lab.
-- [ ] **A tested way to move large files** over the serial console, or the web flasher.
+- [ ] **A tested way to move large files** over the serial console: [`transfer.py check`](usb-flasher-kit.md#transfer) has passed on the computer of the session, or you use the web flasher.
 
 `opendot-ctl recovery-guide --section before` prints the complete list.
 
@@ -184,7 +184,7 @@ Both ran only against a simulated Echo. [Web flasher and local companion](web-fl
 
 ### Way 2: the command line
 
-**Not usable by a beginner yet:** there is no tool to move the files to the Echo and the backup back to the computer.
+**Not for a beginner yet:** you type every step yourself. [`tools/usb-flasher/transfer.py`](usb-flasher-kit.md#transfer) moves the files to the Echo and the backup back to the computer. It ran only against a simulated Echo and in QEMU.
 
 Here you start the flasher in RAM and work in its serial console. It has one tool, `opendot-flash`:
 
