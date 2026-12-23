@@ -45,6 +45,7 @@ cat > "$WORK/bin/mount" <<'STUB'
 #!/bin/sh
 echo "mount $*" >> "$FAKE/calls"
 [ ! -e "$FAKE/mount-fails" ] || exit 1
+[ ! -e "$FAKE/mount-slow" ] || sleep 2
 for last; do :; done
 [ ! -d "$FAKE/data" ] || cp -R "$FAKE/data/." "$last/"
 touch "$last/.mounted"
@@ -111,7 +112,7 @@ fresh() {
 	for f in "$FAKE"/*.pid; do
 		[ ! -f "$f" ] || kill "$(cat "$f")" 2> /dev/null
 	done
-	rm -rf "${WORK:?}/root" "$FAKE/calls" "$FAKE/log" "$FAKE/mount-fails" "$FAKE/umount-fails" "$FAKE/daemon.pid"
+	rm -rf "${WORK:?}/root" "$FAKE/calls" "$FAKE/log" "$FAKE/mount-fails" "$FAKE/mount-slow" "$FAKE/umount-fails" "$FAKE/daemon.pid"
 	mkdir -p "$WORK/root/run" "$WORK/root/etc" "$WORK/root/dev" "$WORK/root/root/.ssh"
 	: > "$WORK/root/dev/kmsg"
 	echo "$OTHER" > "$WORK/root/root/.ssh/authorized_keys"
@@ -215,6 +216,191 @@ fresh
 rm -rf "$WORK/root/root"
 service start
 check '[ "$(wc -l < "$keys")" = 2 ] && [ "$(stat -c %a "$keys")" = 600 ]' "a missing authorized_keys is created with only the two lines"
+
+data_root=$WORK/root/data
+state_file=$WORK/root/run/opendot/data-state
+with_data() {
+	fresh
+	mkdir -p "$WORK/root/proc" "$WORK/root/run/opendot" "$data_root"
+	printf '%s\n' "ubi0:system_a / squashfs ro,relatime 0 0" "$1" > "$WORK/root/proc/mounts"
+	[ -z "$2" ] || echo "$2" > "$state_file"
+}
+held_data() {
+	with_data "ubi0:userdata /data ubifs $1 0 0" "$2"
+	cp -R "$FAKE/data/." "$data_root/"
+}
+no_mount() {
+	! grep -q "^mount \|^umount " "$FAKE/calls" 2> /dev/null && [ ! -e "$WORK/root/run/opendot-ota-data" ]
+}
+enrolled() {
+	[ "$last" = 0 ] && [ "$(wc -c < "$etc/ota.seed")" = 32 ] && [ "$(cat "$etc/approver.pub")" = "$HEX1" ] && [ "$(cat "$etc/controller.pub")" = "$HEX2" ] && [ "$(wc -l < "$keys")" = 3 ] && grep -q "^ssd -S" "$FAKE/calls"
+}
+idle() {
+	[ "$last" = 0 ] && grep -q "not enrolled" "$WORK/out" && nothing_installed && ! grep -q "^ssd -S" "$FAKE/calls" 2> /dev/null
+}
+
+held_data rw,noatime persistent
+service start
+check 'enrolled && no_mount' "userdata held read-write on /data: the keys come from /data and nothing is mounted"
+check '[ "$(wc -c < "$data_root/opendot/ota/device.seed")" = 32 ] && [ "$(ls "$data_root/opendot/ota" | wc -l)" = 5 ]' "the files on /data are left as they were"
+check '! grep -q "$A$B\\|^[0-9a-f]\\{64\\}$\\|xxxxxxxx" "$FAKE/log"' "no key material is logged from /data"
+held_data ro,noatime "read-only: only 12 KiB are free"
+service start
+check 'enrolled && no_mount' "userdata held read-only on /data: the keys come from /data and nothing is mounted"
+held_data rw,noatime pending
+service start
+check 'enrolled && no_mount' "userdata on /data with a state still pending: the keys come from /data"
+held_data rw,noatime ""
+service start
+check 'enrolled && no_mount' "userdata on /data without a state file: the keys come from /data"
+held_data rw,noatime persistent
+rm -rf "$data_root/opendot"
+service start
+check 'idle && no_mount' "userdata on /data without opendot: not enrolled, exit 0, nothing mounted"
+held_data rw,noatime persistent
+rm -rf "$data_root/opendot/ota"
+service start
+check 'idle && no_mount' "userdata on /data without opendot/ota: not enrolled, exit 0, nothing mounted"
+held_data rw,noatime persistent
+echo "$HEX1" | tr 1 Z > "$data_root/opendot/ota/approver.pub"
+service start
+check '[ "$last" = 1 ] && grep -q "refusing: .*approver.pub" "$WORK/out" && nothing_installed && no_mount && ! grep -q "^ssd -S" "$FAKE/calls" 2> /dev/null' "a bad approver.pub on /data is refused and nothing is mounted"
+held_data rw,noatime persistent
+echo x > "$data_root/opendot/ota/extra"
+service start
+check '[ "$last" = 1 ] && grep -q "unexpected entry extra" "$WORK/out" && nothing_installed && no_mount' "an unexpected file in opendot/ota on /data is refused"
+held_data rw,noatime persistent
+mv "$data_root/opendot" "$data_root/real"
+ln -s real "$data_root/opendot"
+service start
+check '[ "$last" = 1 ] && grep -q "plain directory" "$WORK/out" && nothing_installed && no_mount' "a symlinked opendot directory on /data is refused"
+
+empty_data() {
+	with_data "tmpfs /data tmpfs ro,nosuid,nodev,noexec,noatime,size=4k,mode=755 0 0" "$1"
+	cp -R "$FAKE/data/." "$data_root/"
+	echo "/data is not userdata in this boot ($1)" > "$WORK/want"
+	service start
+	check 'idle && no_mount && grep -qFf "$WORK/want" "$WORK/out"' "$2"
+}
+empty_data "unavailable: userdata did not mount" "the empty /data after a failed mount: not enrolled, exit 0, userdata is not mounted"
+empty_data "unavailable: userdata is marked as not mounting" "the empty /data of a marked boot: not enrolled, exit 0, userdata is not mounted"
+empty_data "unavailable: stage 1 left userdata alone" "the empty /data after stage 1 skipped userdata: not enrolled, userdata is not mounted"
+empty_data "unavailable: stopped before the mount" "the empty /data after a late mount: not enrolled, userdata is not mounted"
+settled() {
+	tries=0
+	until eval "$1"; do
+		[ "$tries" -lt 50 ] || return 1
+		sleep 0.1
+		tries=$((tries + 1))
+	done
+}
+waits() {
+	find "$WORK/root/run" -maxdepth 1 -name "opendot-ota-wait.*" | wc -l
+}
+waiting() {
+	[ "$last" = 0 ] && grep -q "still being mounted" "$WORK/out" && ! grep -q "not enrolled" "$WORK/out" && nothing_installed && no_mount && ! grep -q "^ssd -S" "$FAKE/calls" 2> /dev/null && [ "$(waits)" = 1 ]
+}
+pending_data() {
+	with_data "ubi0:system_a /mnt squashfs ro 0 0" pending
+	cp -R "$FAKE/data/." "$data_root/"
+	service start
+}
+no_wait() {
+	[ "$(waits)" = 0 ]
+}
+pending_data
+check waiting "a mount of /data still pending: nothing is read yet and the service waits"
+echo "ubi0:userdata /data ubifs ro,noatime 0 0" >> "$WORK/root/proc/mounts"
+echo "read-only: the mount took too long" > "$state_file"
+check 'settled "grep -q \"^ssd -S\" \"$FAKE/calls\" 2> /dev/null" && enrolled && no_mount && no_wait' "a late mount of /data: the keys are read from it and the daemon starts"
+pending_data
+check waiting "a mount of /data still pending a second time"
+echo "unavailable: userdata did not mount" > "$state_file"
+check 'settled "grep -q \"not enrolled: /data is not userdata\" \"$WORK/root/dev/kmsg\"" && nothing_installed && no_mount && no_wait && ! grep -q "^ssd -S" "$FAKE/calls" 2> /dev/null' "a late state without userdata on /data: not enrolled, userdata is not mounted"
+pending_data
+service start
+check waiting "a second start while /data is pending leaves one wait"
+service stop
+check '[ "$last" = 0 ] && no_wait' "stop ends the wait"
+echo "ubi0:userdata /data ubifs ro,noatime 0 0" >> "$WORK/root/proc/mounts"
+echo "read-only: the mount took too long" > "$state_file"
+sleep 2
+check 'nothing_installed && no_mount && ! grep -q "^ssd -S" "$FAKE/calls" 2> /dev/null' "after stop a late mount of /data is not read"
+pending_data
+(
+	exec 9> "$WORK/root/run/opendot-ota.lock"
+	flock 9
+	exec sleep 60
+) &
+holder=$!
+sleep 0.5
+echo "ubi0:userdata /data ubifs ro,noatime 0 0" >> "$WORK/root/proc/mounts"
+echo "read-only: the mount took too long" > "$state_file"
+sleep 10
+check 'settled "grep -q \"another start or stop did not end\" \"$WORK/root/dev/kmsg\"" && no_wait && nothing_installed && ! grep -q "^ssd -S" "$FAKE/calls" 2> /dev/null' "a wait that does not get the lock gives up and leaves no file"
+kill "$holder"
+wait "$holder" 2> /dev/null
+
+behind() {
+	fresh
+	: > "$FAKE/mount-slow"
+	"$SHELL_UNDER_TEST" "$INIT" start > "$WORK/out.first" 2>&1 &
+	first=$!
+	sleep 0.5
+	service "$1"
+	wait "$first"
+}
+daemon_gone() {
+	[ ! -e "$WORK/root/run/opendot-ota-control.pid" ] && ! kill -0 "$(cat "$FAKE/daemon.pid")" 2> /dev/null
+}
+behind stop
+check '[ "$last" = 0 ] && grep -q "^ssd -S" "$FAKE/calls" && daemon_gone' "a stop during a start waits for it and ends the daemon"
+behind start
+check 'enrolled && [ "$(grep -c "^ssd -S" "$FAKE/calls")" = 1 ] && unmounted' "a start during a start waits for it: one daemon, every line once"
+fresh
+service start
+(
+	exec 9> "$WORK/root/run/opendot-ota.lock"
+	flock 9
+	exec sleep 60
+) &
+holder=$!
+sleep 0.5
+service start
+check '[ "$last" = 1 ] && grep -q "refusing: another start or stop" "$WORK/out" && [ "$(grep -c "^ssd -S" "$FAKE/calls")" = 1 ]' "a start while another one does not end is refused"
+service stop
+check '[ "$last" = 1 ] && grep -q "stopping without waiting" "$WORK/out" && daemon_gone' "a stop while a start does not end still ends the daemon and says so"
+kill "$holder"
+wait "$holder" 2> /dev/null
+service start
+check '[ "$last" = 0 ] && [ "$(grep -c "^ssd -S" "$FAKE/calls")" = 2 ]' "the daemon does not keep the lock: the next start runs"
+
+with_data "ubi0:userdata /data ubifs rw,noatime 0 0" "unavailable: userdata did not mount"
+echo "tmpfs /data tmpfs ro,size=4k 0 0" >> "$WORK/root/proc/mounts"
+cp -R "$FAKE/data/." "$data_root/"
+service start
+check 'idle && no_mount' "a tmpfs mounted over userdata on /data is not read"
+with_data "ubi0:persist /data ubifs rw,noatime 0 0" persistent
+cp -R "$FAKE/data/." "$data_root/"
+service start
+check 'idle && no_mount' "another volume on /data is not read"
+with_data "ubi0:userdata /data2 ubifs rw,noatime 0 0" persistent
+cp -R "$FAKE/data/." "$data_root/"
+service start
+check 'idle && no_mount' "userdata mounted elsewhere is not read through /data"
+with_data "ubi0:userdata /data ext4 rw,noatime 0 0" persistent
+cp -R "$FAKE/data/." "$data_root/"
+service start
+check 'idle && no_mount' "a /data of another filesystem type is not read"
+
+with_data "ubi0:system_a /mnt squashfs ro 0 0" ""
+service start
+check 'enrolled && grep -q "^mount -t ubifs -o ro,nosuid,nodev,noexec ubi0:userdata " "$FAKE/calls" && unmounted' "without the data service userdata is mounted read-only as before"
+with_data "ubi0:system_a /mnt squashfs ro 0 0" ""
+mkdir -p "$data_root/opendot/ota"
+echo x > "$data_root/opendot/ota/extra"
+service start
+check 'enrolled && unmounted' "without the data service a plain /data directory is not read"
 
 echo "$checks checks, $failures failures"
 [ "$failures" = 0 ]

@@ -8,6 +8,12 @@ EXE=/usr/bin/opendot-ota-control
 INSTALL_EXE=/usr/bin/opendot-ubi-install
 PIDFILE=$R/run/opendot-ota-control.pid
 MNT=$R/run/opendot-ota-data
+DATA=/data
+DATA_STATE=$R/run/opendot/data-state
+WAIT=$R/run/opendot-ota-wait
+WAIT_SECONDS=1800
+LOCK=$R/run/opendot-ota.lock
+MOUNTS=$R/proc/mounts
 STAGE=$R/run/opendot-ota-stage
 ETC=$R/etc/opendot
 KEYS=$R/root/.ssh/authorized_keys
@@ -16,6 +22,21 @@ SSH_RE='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}'
 log() {
 	echo "S45opendot-ota: $*" >&2
 	echo "$*" | logger -t opendot-ota -p daemon.info 2> /dev/null || true
+}
+
+locked() {
+	exec 9> "$LOCK"
+	tries=0
+	until flock -n 9; do
+		[ "$tries" -lt "$1" ] || return 1
+		sleep 0.1
+		tries=$((tries + 1))
+	done
+}
+
+busy() {
+	log "refusing: another start or stop is still running"
+	exit 1
 }
 
 mounted=0
@@ -63,10 +84,18 @@ present() {
 	[ -f "$KEYS" ] && grep -qxF -- "$1" "$KEYS"
 }
 
+held() {
+	last=
+	while read -r device place type rest; do
+		[ "$place" != "$DATA" ] || last="$device $type"
+	done < "$MOUNTS"
+	[ "$last" = "ubi0:userdata ubifs" ]
+}
+
 fetch() {
-	src=$MNT/opendot/ota
-	if [ ! -e "$MNT/opendot" ] && [ ! -L "$MNT/opendot" ]; then return 2; fi
-	[ ! -L "$MNT/opendot" ] && [ -d "$MNT/opendot" ] || bad "opendot is not a plain directory"
+	src=$1/opendot/ota
+	if [ ! -e "$1/opendot" ] && [ ! -L "$1/opendot" ]; then return 2; fi
+	[ ! -L "$1/opendot" ] && [ -d "$1/opendot" ] || bad "opendot is not a plain directory"
 	if [ ! -e "$src" ] && [ ! -L "$src" ]; then return 2; fi
 	[ ! -L "$src" ] && [ -d "$src" ] || bad "opendot/ota is not a plain directory"
 	for entry in "$src"/* "$src"/.[!.]* "$src"/..?*; do
@@ -134,7 +163,7 @@ running() {
 serve() {
 	mkdir -p "$R/run/opendot"
 	running && return 0
-	start-stop-daemon -S -m -p "$PIDFILE" -x "$EXE" -- --serve > "$R/dev/kmsg" 2>&1 < /dev/null &
+	start-stop-daemon -S -m -p "$PIDFILE" -x "$EXE" -- --serve > "$R/dev/kmsg" 2>&1 < /dev/null 9>&- &
 	i=0
 	while [ "$i" -lt 20 ]; do
 		running && return 0
@@ -145,26 +174,67 @@ serve() {
 	return 1
 }
 
+later() {
+	i=0
+	while [ "$(cat "$DATA_STATE" 2> /dev/null)" = pending ]; do
+		if [ ! -e "$1" ]; then return 0; fi
+		if [ "$i" -ge "$WAIT_SECONDS" ]; then
+			rm -f "$1"
+			log "not enrolled: userdata was not mounted after $WAIT_SECONDS s"
+			return 0
+		fi
+		sleep 1
+		i=$((i + 1))
+	done
+	if ! locked 100; then
+		rm -f "$1"
+		log "not enrolled: another start or stop did not end"
+		return 0
+	fi
+	[ -e "$1" ] || return 0
+	start
+}
+
 start() {
 	trap cleanup EXIT
+	rm -f "$WAIT".*
 	rm -rf "$STAGE" "$MNT"
-	mkdir -p "$STAGE" "$MNT" || bad "no private directory under /run"
-	if ! mount -t ubifs -o ro,nosuid,nodev,noexec ubi0:userdata "$MNT" > /dev/null 2>&1; then
-		bad "userdata did not mount"
+	mkdir -p "$STAGE" || bad "no private directory under /run"
+	if held 2> /dev/null; then
+		fetch "$R$DATA"
+		found=$?
+	elif [ "$(cat "$DATA_STATE" 2> /dev/null)" = pending ]; then
+		: > "$WAIT.$$" || bad "no file under /run"
+		log "userdata is still being mounted; the keys are read when it is there"
+		cleanup
+		(
+			exec 9>&-
+			later "$WAIT.$$"
+		) > "$R/dev/kmsg" 2>&1 < /dev/null &
+		return 0
+	elif [ -e "$DATA_STATE" ]; then
+		log "not enrolled: $DATA is not userdata in this boot ($(cat "$DATA_STATE"))"
+		cleanup
+		return 0
+	else
+		mkdir -p "$MNT" || bad "no private directory under /run"
+		if ! mount -t ubifs -o ro,nosuid,nodev,noexec ubi0:userdata "$MNT" > /dev/null 2>&1; then
+			bad "userdata did not mount"
+		fi
+		mounted=1
+		fetch "$MNT"
+		found=$?
+		if [ "$found" = 0 ]; then
+			umount "$MNT" || bad "userdata did not unmount"
+		else
+			umount "$MNT"
+		fi && mounted=0
 	fi
-	mounted=1
-	fetch
-	case $? in
-	0) ;;
-	*)
-		umount "$MNT" && mounted=0
+	if [ "$found" != 0 ]; then
 		log "not enrolled"
 		cleanup
 		return 0
-		;;
-	esac
-	umount "$MNT" || bad "userdata did not unmount"
-	mounted=0
+	fi
 	validate
 	place || bad "the files could not be installed"
 	cleanup
@@ -173,6 +243,7 @@ start() {
 }
 
 stop() {
+	rm -f "$WAIT".*
 	start-stop-daemon -K -p "$PIDFILE" -x "$EXE" > /dev/null 2>&1 || true
 	i=0
 	while running; do
@@ -184,9 +255,20 @@ stop() {
 }
 
 case ${1-} in
-start) start ;;
-stop) stop ;;
+start)
+	locked 100 || busy
+	start
+	;;
+stop)
+	if ! locked 50; then
+		log "a start is still running; stopping without waiting for it"
+		stop
+		exit 1
+	fi
+	stop
+	;;
 restart)
+	locked 100 || busy
 	stop
 	start
 	;;
