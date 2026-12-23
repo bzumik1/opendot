@@ -333,6 +333,38 @@ fn a_second_folder_that_is_gone_after_a_reload_stops_the_installation_before_the
 }
 
 #[test]
+fn a_second_folder_that_lost_files_gets_them_again_from_the_first() {
+    let (mut bench, second) = paired();
+    let [gone, cut, old] = ["backup/mtd7/0001", "backup/mtd0/0000", "old/uboot_a"];
+    fs::remove_file(second.join(gone)).unwrap();
+    let whole = fs::read(second.join(cut)).unwrap();
+    fs::write(second.join(cut), &whole[..1000]).unwrap();
+    fs::remove_file(second.join(old)).unwrap();
+    let sums = "backup/SHA256SUMS";
+    let list = fs::read(second.join(sums)).unwrap();
+    fs::write(second.join(sums), &list[..100]).unwrap();
+    bench.second = Some(second.clone());
+    let engine = bench.engine().unwrap();
+    assert_eq!(engine.snapshot().mirror, Mirror::Kept);
+    for path in [gone, cut, old, sums] {
+        assert!(equal(&bench, &second, path), "{path}");
+    }
+    let log = engine.snapshot().log.join("\n");
+    assert!(log.contains("3 files were missing"), "{log}");
+}
+
+#[test]
+fn a_second_folder_that_lost_a_file_the_first_has_no_whole_copy_of_is_not_taken() {
+    let (mut bench, second) = paired();
+    fs::remove_file(second.join("backup/mtd7/0001")).unwrap();
+    flip(&bench.session.join("backup/mtd7/0001"), 900);
+    bench.second = Some(second.clone());
+    let engine = bench.engine().unwrap();
+    assert_eq!(engine.snapshot().mirror, Mirror::Lost);
+    assert!(!second.join("backup/mtd7/0001").exists());
+}
+
+#[test]
 fn a_second_folder_is_taken_up_again_by_itself_when_the_program_starts_with_it() {
     let (mut bench, second) = paired();
     fs::remove_file(second.join("package/uboot")).unwrap();

@@ -61,6 +61,9 @@ fn runs_whole_in_the_fixed_order_with_short_lines_and_leaves_other_volumes_alone
     for secret in [key, seed_hex, bench.mac(), bench.mac().to_lowercase()] {
         assert!(!text.contains(&secret));
     }
+    let unit = opendot_flasher::core::bytes::sha(&bench.volume("idme_nand"));
+    assert!(!serde_json::to_string(&snap).unwrap().contains(&unit));
+    assert!(snap.log.join("\n").contains("unit (not shown)"));
     assert!(!bench.base.join("root/run/od1/files/stage").exists());
 }
 

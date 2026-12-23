@@ -1070,6 +1070,16 @@ pub fn rollback(backend: &dyn Backend, opts: &Options, io: &mut Io) -> Result<()
                     }
                 }
                 Some(Back::Done) | None => {
+                    if snap
+                        .verified
+                        .iter()
+                        .any(|line| line.ends_with(crate::core::engine::LEFT))
+                    {
+                        say(
+                            io,
+                            "The settings in userdata/opendot were not brought back: the Echo has no first backup any more, and its settings differ from the saved ones. Keep the session folder. The saved settings are in presave/first.tar, or in presave/opendot.tar if there is no such file.",
+                        );
+                    }
                     say(io, "The way back is finished.");
                     return Ok(());
                 }

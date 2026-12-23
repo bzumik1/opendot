@@ -20,3 +20,40 @@ export const build = (nest: number, value: number[] = be(2), tail = true): Uint8
   return Uint8Array.from([...header, ...structure, ...names])
 }
 
+export interface Node {
+  props?: Record<string, number[]>
+  children?: Record<string, Node>
+}
+
+export const tree = (root: Node, before: Record<string, number[]> = {}): Uint8Array => {
+  const names: number[] = []
+  const property = ([name, value]: [string, number[]]): number[] => {
+    const at = names.length
+    names.push(...text(name))
+    return [...be(3), ...be(value.length), ...be(at), ...pad(value)]
+  }
+  const node = (name: string, { props = {}, children = {} }: Node): number[] => [
+    ...be(1), ...pad(text(name)),
+    ...Object.entries(props).flatMap(property),
+    ...Object.entries(children).flatMap(([child, deeper]) => node(child, deeper)),
+    ...be(2),
+  ]
+  const structure = [...Object.entries(before).flatMap(property), ...node('', root), ...be(9)]
+  const strings = 40 + structure.length
+  const header = [0xd00dfeed, strings + names.length, 40, strings, 0, 17, 16, 0, names.length, structure.length].flatMap(be)
+  return Uint8Array.from([...header, ...structure, ...names])
+}
+
+export const uboot = (...versions: (number[] | null)[]): Uint8Array => tree({
+  props: { description: text('u-boot') },
+  children: {
+    images: { children: { uboot: { props: { data: [1, 2, 3] } } } },
+    configurations: {
+      props: { default: text('conf-1') },
+      children: Object.fromEntries(versions.map((value, i) => [`conf-${i + 1}`, {
+        props: { description: text('one'), ...(value && { 'anti-rollback-version': value }) },
+        children: { signature: { props: { algo: text('sha256,rsa2048') } } },
+      }])),
+    },
+  },
+})

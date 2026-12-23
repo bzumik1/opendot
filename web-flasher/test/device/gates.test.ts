@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, test } from 'vitest'
+import { utf8 } from '../../src/core/bytes'
 import { plan } from '../../src/core/plan'
 import { bytesSource } from '../../src/core/store'
 import { isOld, stages } from './stages'
@@ -57,6 +58,33 @@ describe('gates', () => {
     await engine.act({ type: 'link', link: 'serial' })
     await expect(engine.act({ type: 'step', at: 'forward/attach-2', input: {} })).rejects.toMatchObject({ code: 'E_DEVICE' })
     expect(existsSync(join(bench.base, 'root/sys/class/ubi/ubi0'))).toBe(false)
+  })
+
+  test('another Echo behind an equal flash image is refused by its fingerprint and closed again', async () => {
+    const bench = from('attach-1')
+    const file = join(bench.base, 'vol/idme_nand')
+    const data = readFileSync(file)
+    data[700] = (data[700] as number) ^ 1
+    writeFileSync(file, data)
+    const engine = await bench.engine()
+    await engine.act({ type: 'link', link: 'serial' })
+    await expect(engine.act({ type: 'step', at: 'forward/attach-1', input: {} })).rejects.toMatchObject({ code: 'E_DEVICE' })
+    expect(existsSync(join(bench.base, 'root/sys/class/ubi/ubi0'))).toBe(false)
+    expect(JSON.stringify(engine.snapshot())).not.toMatch(/(?:unit|fingerprint is) [0-9a-f]{64}/)
+  })
+
+  test('satellite.args that set an output are refused', async () => {
+    const early = make()
+    const engine = await early.engine()
+    await early.drive(engine, 'keys')
+    const put = (text: string): Promise<void> => engine.putFile('stage/satellite.args', bytesSource(utf8(text)))
+    for (const text of ['--output=x\n', '--volume=1\n\t --Output x\n', '--volume=1\n\r\v\f--output=x\n', '--mic=Speaker0\n']) {
+      await expect(put(text), text).rejects.toMatchObject({ code: 'E_KEYS' })
+      expect(existsSync(join(early.store.root, 'keys/stage/satellite.args'))).toBe(false)
+    }
+    await put('--gain=1\r--output=x\n')
+    await put('--gain=2\n')
+    expect(existsSync(join(early.store.root, 'keys/stage/satellite.args'))).toBe(true)
   })
 
   test('a flash changed behind the back of the session is refused', async () => {

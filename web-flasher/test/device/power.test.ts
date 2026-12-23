@@ -36,7 +36,7 @@ describe('power cuts', () => {
     })
   }
 
-  test.skipIf(process.env.OPENDOT_KIT_DIR !== undefined)('during provision the first saved settings stay the ones to go back to', async () => {
+  test('during provision the first saved settings stay the ones to go back to', async () => {
     const bench = from('attach-1')
     const before = bench.userdata()
     const saved = (): string => readFileSync(join(bench.store.root, 'presave/opendot.tar')).toString('hex')

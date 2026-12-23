@@ -1,6 +1,8 @@
 use crate::api::{Outcome, Stop};
 use crate::core::bytes::{hex, is_hex, text, unhex};
-use crate::core::fdt::{anti_rollback, fdt_size, is_fit, properties};
+use crate::core::fdt::{
+    anti_rollback, every_configuration_declares, fdt_header, is_fit, properties,
+};
 use crate::core::plan::{Plan, Slot};
 use crate::core::record::squashfs_length;
 use crate::core::store::{Digest, Store, digest_source, read_all};
@@ -17,6 +19,7 @@ pub const PACKAGE_FILES: [&str; 6] = [
 ];
 pub const FIT: &str = "cannoli-612.itb";
 pub const SYSTEM: &str = "system-cannoli-base.sqfs";
+const STAMP: &[u8] = b"OpenDot U-Boot 1";
 const CONTEXT: &str = "opendot approved builds 1\0";
 
 fn refuse<T>(message: impl Into<String>) -> Outcome<T> {
@@ -145,10 +148,11 @@ pub fn check_version(
         return refuse(format!("The boot image of {version} is too large."));
     }
     let image = store.load(&format!("package/{version}/{FIT}"), None)?;
-    if !is_fit(&image) || fdt_size(&image)? > image.len() {
-        return refuse(format!("The boot image of {version} is not a FIT."));
+    if !boot_fits(plan, &image)? {
+        return refuse(format!(
+            "The boot image of {version} is damaged or not a FIT."
+        ));
     }
-    properties(&image)?;
     let root = store.open(&format!("package/{version}/{SYSTEM}"))?;
     let cut = match root {
         None => true,
@@ -193,6 +197,42 @@ pub fn check_version(
     })
 }
 
+pub fn boot_fits(plan: &Plan, image: &[u8]) -> Outcome<bool> {
+    let other = plan.capacity("uboot_a")?;
+    Ok(image.len() != other && fdt_header(image).is_ok() && properties(image).is_ok())
+}
+
+pub fn inspect_uboot(plan: &Plan, data: &[u8]) -> Outcome<()> {
+    let size = plan.capacity("uboot_a")?;
+    if data.len() != size {
+        return refuse(format!("The U-Boot file must have exactly {size} bytes."));
+    }
+    if !is_fit(data) {
+        return refuse("The U-Boot file is not a FIT.");
+    }
+    let (Ok(versions), Ok(everywhere)) = (anti_rollback(data), every_configuration_declares(data))
+    else {
+        return refuse("The U-Boot file is damaged.");
+    };
+    if !everywhere || versions.iter().any(|v| *v != plan.anti_rollback_version) {
+        return refuse(format!(
+            "The U-Boot file must carry anti-rollback version {} in every configuration and no other. A higher one would burn a fuse.",
+            plan.anti_rollback_version
+        ));
+    }
+    Ok(())
+}
+
+pub fn stamped(data: &[u8]) -> bool {
+    data.windows(STAMP.len())
+        .enumerate()
+        .filter(|(_, window)| *window == STAMP)
+        .any(|(at, _)| {
+            data.get(at + 20).is_none_or(|slot| *slot != 0)
+                || data[at..].iter().take(64).skip(32).any(|byte| *byte != 0)
+        })
+}
+
 pub fn check_container(plan: &Plan, store: &Store, path: &str, sum: &str) -> Outcome<Digest> {
     let Some(source) = store.open(path)? else {
         return refuse("The U-Boot file is missing.");
@@ -209,18 +249,11 @@ pub fn check_container(plan: &Plan, store: &Store, path: &str, sum: &str) -> Out
         return refuse("This is the U-Boot that the Echo already has.");
     }
     let data = read_all(source.as_ref(), None)?;
-    if !is_fit(&data) {
-        return refuse("The U-Boot file is not a FIT.");
-    }
-    let versions = match anti_rollback(&data) {
-        Ok(versions) => versions,
-        Err(_) => return refuse("The U-Boot file is damaged."),
-    };
-    if versions.is_empty() || versions.iter().any(|v| *v != plan.anti_rollback_version) {
-        return refuse(format!(
-            "The U-Boot file must carry anti-rollback version {} and no other. A higher one would burn a fuse.",
-            plan.anti_rollback_version
-        ));
+    inspect_uboot(plan, &data)?;
+    if stamped(&data) {
+        return refuse(
+            "This U-Boot file is stamped for one of the two copies. This tool writes one file to both, so it takes only a file without a stamp.",
+        );
     }
     Ok(digest)
 }
@@ -360,6 +393,26 @@ pub fn approved_text(sequence: u64, builds: &[Build], seed: &[u8; 32]) -> String
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_stamp_with_a_slot_or_a_build_id_is_found() {
+        let marked = |at: Option<usize>| {
+            let mut data = vec![7u8; 100];
+            data.extend_from_slice(STAMP);
+            data.resize(164, 0);
+            if let Some(at) = at {
+                data[100 + at] = b'a';
+            }
+            data
+        };
+        assert!(!stamped(&marked(None)));
+        assert!(!stamped(&marked(Some(16))));
+        for at in [20, 32, 63] {
+            assert!(stamped(&marked(Some(at))), "{at}");
+        }
+        assert!(stamped(&marked(None)[..120]));
+        assert!(!stamped(b"OpenDot U-Boot 2"));
+    }
+
     fn sums_text(extra: &str) -> String {
         let mut out = String::new();
         for file in PACKAGE_FILES {
@@ -435,7 +488,7 @@ mod tests {
 
     fn container_bytes(plan: &Plan, body: Vec<u8>) -> Vec<u8> {
         let mut data = body;
-        data.resize(plan.capacity("uboot_a").unwrap(), 0xff);
+        data.resize(plan.capacity("uboot_a").unwrap(), 0);
         data
     }
 
@@ -465,9 +518,10 @@ mod tests {
 
     #[test]
     fn the_uboot_container_must_carry_exactly_the_planned_version() {
-        use crate::core::fdt::{build_fit, build_fit_with};
+        use crate::core::fdt::build_uboot;
+        let two: &[u8] = &[0, 0, 0, 2];
         let plan = Plan::shipped();
-        let good = container_bytes(&plan, build_fit(Some(2)));
+        let good = container_bytes(&plan, build_uboot(&[Some(two)]));
         let store = session("good", Some(&good));
         let sum = crate::core::bytes::sha(&good);
         assert_eq!(
@@ -477,28 +531,33 @@ mod tests {
             sum
         );
         assert!(refusal(&plan, None).contains("missing"));
-        for versions in [&[1u32][..], &[3], &[0xffff_ffff], &[2, 3], &[3, 2], &[]] {
-            let text = refusal(
-                &plan,
-                Some(container_bytes(&plan, build_fit_with(versions))),
-            );
+        let (one, three, huge): (&[u8], &[u8], &[u8]) = (&[0, 0, 0, 1], &[0, 0, 0, 3], &[0xff; 4]);
+        for versions in [
+            &[Some(one)][..],
+            &[Some(three)],
+            &[Some(huge)],
+            &[Some(two), Some(three)],
+            &[Some(three), Some(two)],
+            &[Some(two), None],
+            &[None],
+            &[],
+        ] {
+            let text = refusal(&plan, Some(container_bytes(&plan, build_uboot(versions))));
             assert!(
                 text.contains("anti-rollback version 2"),
                 "{versions:?}: {text}"
             );
         }
-        let mut wrong_length = build_fit(Some(2));
-        let at = wrong_length.len() - 22 - 4;
-        wrong_length[at - 4..at].copy_from_slice(&8u32.to_be_bytes());
+        let wrong_length = build_uboot(&[Some(&[0, 0, 2])]);
         let text = refusal(&plan, Some(container_bytes(&plan, wrong_length)));
-        assert!(
-            text.contains("damaged") || text.contains("not a FIT"),
-            "{text}"
-        );
-        let mut short = container_bytes(&plan, build_fit(Some(2)));
+        assert!(text.contains("damaged"), "{text}");
+        let mut tail = good.clone();
+        *tail.last_mut().unwrap() = 0xff;
+        assert!(refusal(&plan, Some(tail)).contains("damaged"));
+        let mut short = container_bytes(&plan, build_uboot(&[Some(two)]));
         short.pop();
         assert!(refusal(&plan, Some(short)).contains("exactly"));
-        let mut grown = container_bytes(&plan, build_fit(Some(2)));
+        let mut grown = container_bytes(&plan, build_uboot(&[Some(two)]));
         grown.push(0);
         assert!(refusal(&plan, Some(grown)).contains("exactly"));
         let plain_data = vec![0x11u8; plan.capacity("uboot_a").unwrap()];

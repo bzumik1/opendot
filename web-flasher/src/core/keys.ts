@@ -93,3 +93,10 @@ export const checkName = (value: string): void => {
     refuse('A name has 1 to 31 lowercase letters, digits and hyphens, and starts and ends with a letter or digit.')
   }
 }
+
+export const checkSettings = (data: Bytes): void => {
+  const settings = [...data].map((byte) => String.fromCharCode(byte)).join('')
+  if (/(?:^|\n)[ \t\v\f\r]*--output|speaker/i.test(settings)) {
+    throw new Stop('E_KEYS', 'satellite.args sets an output. Playback is on hold, so the flasher does not take it.')
+  }
+}

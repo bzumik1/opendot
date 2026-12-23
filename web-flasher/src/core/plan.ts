@@ -129,3 +129,5 @@ export const rollbackOrder = (named: Slot): { step: string; file: string }[] => 
     file: file.replace('SPARE', spare).replace('NAMED', named),
   }))
 }
+
+export const LEFT = 'NOT RESTORED userdata/opendot, the Echo has no first backup any more and its settings differ from the saved ones'

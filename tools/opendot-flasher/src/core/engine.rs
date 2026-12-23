@@ -5,7 +5,7 @@ use crate::api::{
 use crate::core::backup::{
     ecc_offsets, part_path, read_manifest, run_backup, ubi_source, verify_backup,
 };
-use crate::core::bytes::{clean, hex, random, sha, text};
+use crate::core::bytes::{clean, hex, is_hex, random, sha, text};
 use crate::core::fastboot::Fastboot;
 use crate::core::fdt::fdt_size;
 use crate::core::journal::{
@@ -13,13 +13,13 @@ use crate::core::journal::{
     ReportEntry, StageFile, new_journal, read_journal, write_journal,
 };
 use crate::core::keys::{
-    EnrolmentFiles, Seed, api_key_file, check_enrolment, check_hex_key, check_name, mac_hash,
-    noise_key, normal_mac, pkcs8, public_hex, read_api_key, ssh_private, ssh_public,
+    EnrolmentFiles, Seed, api_key_file, check_enrolment, check_hex_key, check_name, check_settings,
+    mac_hash, noise_key, normal_mac, pkcs8, public_hex, read_api_key, ssh_private, ssh_public,
 };
 use crate::core::od1::{Hello, JobResult, Od1, Tuning};
 use crate::core::package::{
-    FIT, PACKAGE_FILES, SYSTEM, check_approved, check_container, check_version, open_approved,
-    parse_sums, version_ok,
+    FIT, PACKAGE_FILES, SYSTEM, boot_fits, check_approved, check_container, check_version,
+    inspect_uboot, open_approved, parse_sums, version_ok,
 };
 use crate::core::plan::{Expect, FitKind, Plan, Slot, Step, StepKind};
 use crate::core::record::{Builds, plan_record, read_record, record_image};
@@ -58,8 +58,84 @@ const PUBLIC: [&str; 4] = [
     "control.pub",
 ];
 const OPTIONAL: [(&str, u64); 2] = [("ha-ca.pem", 65536), ("satellite.args", 4096)];
+const EARLIER: &str = "An earlier installation wrote keys to this Echo and kept the settings from before it. Once new keys are written, the way back brings back those settings";
+const SETTINGS: &str = "keys/stage/satellite.args";
+pub const LEFT: &str = "NOT RESTORED userdata/opendot, the Echo has no first backup any more and its settings differ from the saved ones";
+const FIRST: &str = "presave/first.tar";
+const DIFFERS: &str =
+    "opendot-flash: REFUSED: userdata holds no first backup, and userdata/opendot differs from ";
+const OTHER_ECHO: &str =
+    "This is not the Echo of this session. This tool changed none of its volumes.";
+const NO_FIRST_BACKUP: &str =
+    "opendot-flash: REFUSED: userdata holds no first backup, provision has changed nothing";
+const FIRST_BACKUP: &str = "first backup of userdata/opendot";
+const FLASH_LINE: &str = "opendot-flash: ";
 const SUMS_LIMIT: u64 = 1_048_576;
 const APPROVED_LIMIT: u64 = 16384;
+
+pub fn hide(line: &str) -> String {
+    let words: Vec<&str> = line.split(' ').collect();
+    let mut out: Vec<String> = Vec::new();
+    for (index, word) in words.iter().enumerate() {
+        let before = |back: usize| index.checked_sub(back).map_or("", |at| words[at]);
+        let names = before(1) == "unit"
+            || (before(1) == "is" && before(2) == "fingerprint")
+            || (before(1) == "bytes" && before(3) == "idme_nand");
+        out.push(match word.get(..64) {
+            Some(sum) if names && is_hex(sum, 64) => format!("(not shown){}", &word[64..]),
+            _ => (*word).to_owned(),
+        });
+    }
+    out.join(" ")
+}
+
+fn shown(line: &str) -> String {
+    clean(&hide(line).replace(FLASH_LINE, ""), 200)
+}
+
+fn bare(value: &str) -> &str {
+    value.trim_matches([' ', '\t', '\r', '\n'])
+}
+
+fn passed(outcome: JobResult, wanted: &[String]) -> Outcome<JobResult> {
+    let missing = wanted
+        .iter()
+        .any(|line| !outcome.lines.contains(&format!("{FLASH_LINE}{line}")));
+    if outcome.code != Some(0) || missing {
+        let reason = outcome
+            .lines
+            .iter()
+            .rev()
+            .find(|line| line.contains("REFUSED") || line.contains("FAILED"))
+            .or(outcome.lines.last())
+            .map_or("no answer", String::as_str);
+        let code = if outcome.code.is_none() {
+            "E_NOJOB"
+        } else {
+            "E_FLASH"
+        };
+        return Err(Stop::new(code, hide(reason).replace(FLASH_LINE, "")));
+    }
+    Ok(outcome)
+}
+
+fn read_body(role: &str, body: &mut dyn Read, buffer: &mut [u8]) -> Outcome<()> {
+    body.read_exact(buffer).map_err(|error| match error.kind() {
+        std::io::ErrorKind::UnexpectedEof => {
+            Stop::new("E_SIZE", format!("{role} has an unexpected size."))
+        }
+        std::io::ErrorKind::ConnectionAborted => {
+            Stop::new("E_FILE", "The file was not taken, its page is gone.")
+        }
+        _ => Stop::new("E_DISK", "The file could not be read."),
+    })
+}
+
+struct FirstBackup {
+    file: String,
+    bytes: u64,
+    sha256: String,
+}
 
 pub fn helper_lines(tool: &[u8]) -> Vec<String> {
     let file = "/tmp/opendot-reboot-arg";
@@ -112,7 +188,7 @@ struct Ui {
 
 impl Ui {
     fn note(&mut self, line: &str) {
-        self.log.push(clean(line, 300));
+        self.log.push(clean(&hide(line), 300));
         if self.log.len() > LOG_LINES {
             let extra = self.log.len() - LOG_LINES;
             self.log.drain(..extra);
@@ -506,24 +582,99 @@ impl Work {
         Ok(())
     }
 
+    fn copied(&self, manifest: &Manifest) -> Vec<(String, u64, String)> {
+        let parts = manifest.parts.iter().map(|part| {
+            (
+                part_path(part.mtd, part.index),
+                part.bytes,
+                part.sha256.clone(),
+            )
+        });
+        let files = self
+            .journal
+            .files
+            .iter()
+            .filter(|(path, _)| path.starts_with("old/") || path.starts_with("records/back-"))
+            .map(|(path, entry)| (path.clone(), entry.bytes, entry.sha256.clone()));
+        parts.chain(files).collect()
+    }
+
+    fn mend(&mut self, second: &Store) -> Outcome<()> {
+        let store = self.store.clone();
+        let Some(manifest) = read_manifest(&store)? else {
+            return Err(Stop::new(
+                "E_COPY",
+                "The backup list of this session is missing.",
+            ));
+        };
+        let files = self.copied(&manifest);
+        let mut again = 0;
+        for (index, (path, bytes, sum)) in files.iter().enumerate() {
+            if self.ui.busy.is_some() {
+                self.ui.working(
+                    "Checking the second folder",
+                    index as u64,
+                    files.len() as u64,
+                    false,
+                );
+            }
+            if second.open(path)?.is_some_and(|copy| copy.size() == *bytes) {
+                continue;
+            }
+            let whole = |folder: &Store| -> Outcome<bool> {
+                Ok(match folder.open(path)? {
+                    Some(source) => plain_digest(&*source)?.sha256 == *sum,
+                    None => false,
+                })
+            };
+            if whole(&store)? {
+                copy_file(&store, second, path)?;
+            }
+            if !whole(second)? {
+                return Err(Stop::new(
+                    "E_COPY",
+                    format!(
+                        "The second folder has no whole {path}, and it could not be copied again. Choose another folder, or type ONE COPY to go on without it."
+                    ),
+                ));
+            }
+            again += 1;
+        }
+        let sums = "backup/SHA256SUMS";
+        let size = |folder: &Store| -> Outcome<Option<u64>> {
+            Ok(folder.open(sums)?.map(|source| source.size()))
+        };
+        if size(second)? != size(&store)? {
+            copy_file(&store, second, sums)?;
+        }
+        if again > 0 {
+            self.ui.note(&format!(
+                "{again} files were missing or cut off in the second folder and were copied again"
+            ));
+        }
+        Ok(())
+    }
+
     fn sync(&mut self) -> Outcome<()> {
         let Some(second) = self.second.clone() else {
             return Ok(());
         };
         self.own_folder(&second)?;
         let written = (|| -> Outcome<()> {
-            for path in ["package/uboot", "presave/opendot.tar"] {
+            self.mend(&second)?;
+            for path in ["package/uboot", "presave/opendot.tar", FIRST] {
                 if self.store.open(path)?.is_some() {
                     copy_file(&self.store, &second, path)?;
                 }
             }
             write_journal(&second, &self.journal)
         })();
-        if written.is_err() {
-            return Err(Stop::new(
-                "E_COPY",
-                "The second folder could not be written.",
-            ));
+        if let Err(stop) = written {
+            return Err(if stop.code == "E_COPY" {
+                stop
+            } else {
+                Stop::new("E_COPY", "The second folder could not be written.")
+            });
         }
         self.mirrored = true;
         Ok(())
@@ -763,19 +914,21 @@ impl Work {
                 "Go back to the release step to change the release.",
             ));
         }
+        let mut early = Vec::new();
+        if path == SETTINGS {
+            early.resize(size as usize, 0);
+            read_body(role, body, &mut early)?;
+            check_settings(&early)?;
+        }
+        let mut early = early.as_slice();
+        let body: &mut dyn Read = if early.is_empty() { body } else { &mut early };
         let mut writer = self.store.create(&path)?;
         let chunk = self.plan.limits.nand_chunk as u64;
         let mut buffer = vec![0u8; chunk.min(size) as usize];
         let mut at = 0u64;
         while at < size {
             let take = chunk.min(size - at) as usize;
-            body.read_exact(&mut buffer[..take]).map_err(|error| {
-                if error.kind() == std::io::ErrorKind::UnexpectedEof {
-                    Stop::new("E_SIZE", format!("{role} has an unexpected size."))
-                } else {
-                    Stop::new("E_DISK", "The file could not be read.")
-                }
-            })?;
+            read_body(role, body, &mut buffer[..take])?;
             writer.write(&buffer[..take])?;
             at += take as u64;
             self.ui.working("Reading a file", at, size, false);
@@ -980,7 +1133,7 @@ impl Work {
         let outcome = self
             .link
             .serial()?
-            .drain(&mut |line| ui.working(line, 0, 0, true))?;
+            .drain(&mut |line| ui.working(&shown(line), 0, 0, true))?;
         if let Some(outcome) = outcome {
             for line in &outcome.lines {
                 self.ui.note(line);
@@ -992,14 +1145,10 @@ impl Work {
     fn flash(&mut self, args: &[String], label: &str, danger: bool) -> Outcome<JobResult> {
         self.ui.working(label, 0, 0, danger);
         let ui = &mut self.ui;
-        let outcome = self.link.serial()?.flash(args, &mut |line| {
-            ui.working(
-                &clean(&line.replace("opendot-flash: ", ""), 200),
-                0,
-                0,
-                danger,
-            )
-        })?;
+        let outcome = self
+            .link
+            .serial()?
+            .flash(args, &mut |line| ui.working(&shown(line), 0, 0, danger))?;
         for line in &outcome.lines {
             self.ui.note(line);
         }
@@ -1013,27 +1162,60 @@ impl Work {
         wanted: &[String],
         danger: bool,
     ) -> Outcome<JobResult> {
-        let outcome = self.flash(args, label, danger)?;
-        let missing = wanted
+        passed(self.flash(args, label, danger)?, wanted)
+    }
+
+    fn confirm_unit(&mut self, label: &str, danger: bool) -> Outcome<JobResult> {
+        let Some(unit) = self.journal.volumes.get("idme_nand").cloned() else {
+            return Err(Stop::new(
+                "E_STATE",
+                "The identity of the Echo was not read from the backup yet.",
+            ));
+        };
+        let outcome = self.flash(&["attach".to_owned(), unit.clone()], label, danger)?;
+        if outcome
+            .lines
             .iter()
-            .any(|line| !outcome.lines.contains(&format!("opendot-flash: {line}")));
-        if outcome.code != Some(0) || missing {
-            let reason = outcome
-                .lines
-                .iter()
-                .rev()
-                .find(|line| line.contains("REFUSED") || line.contains("FAILED"))
-                .or(outcome.lines.last())
-                .map_or("no answer", String::as_str)
-                .replace("opendot-flash: ", "");
-            let code = if outcome.code.is_none() {
-                "E_NOJOB"
-            } else {
-                "E_FLASH"
-            };
-            return Err(Stop::new(code, reason));
+            .any(|line| line.contains("this is another unit"))
+        {
+            return Err(Stop::new("E_DEVICE", OTHER_ECHO));
         }
-        Ok(outcome)
+        passed(
+            outcome,
+            &[
+                "MTD flags 0x0 for mtd0 to mtd6 and 0x400 for mtd7, no write guard".to_owned(),
+                format!("unit {unit}"),
+            ],
+        )
+    }
+
+    fn first_backup(&mut self) -> Outcome<Option<FirstBackup>> {
+        let file = format!("first-{}.tar", hex(&random(4)));
+        let path = self.link.serial()?.path(&file);
+        let outcome = self.flash(
+            &["baseline".to_owned(), path.clone()],
+            "Looking for the first backup of the settings on the Echo",
+            false,
+        )?;
+        if outcome.code == Some(1) && outcome.lines.iter().any(|line| line == NO_FIRST_BACKUP) {
+            return Ok(None);
+        }
+        let outcome = passed(outcome, &[])?;
+        if let Some((bytes, sha256)) = self.link.serial()?.stat(&file, None)?
+            && outcome.lines.contains(&format!(
+                "{FLASH_LINE}{FIRST_BACKUP}: SHA-256 {sha256} {path}"
+            ))
+        {
+            return Ok(Some(FirstBackup {
+                file,
+                bytes,
+                sha256,
+            }));
+        }
+        Err(Stop::new(
+            "E_FLASH",
+            "The first backup of the settings could not be read from the Echo.",
+        ))
     }
 
     fn proof(volume: &str, bytes: u64, sum: &str) -> String {
@@ -1252,6 +1434,17 @@ impl Work {
                     "uboot_{slot} is not a U-Boot that this kit knows."
                 )));
             }
+            let uboot = store.load(&format!("old/uboot_{slot}"), None)?;
+            if inspect_uboot(&plan, &uboot).is_err() {
+                return Err(refuse(&format!(
+                    "The flasher would not take uboot_{slot} from the backup back."
+                )));
+            }
+            if !boot_fits(&plan, &store.load(&format!("old/boot_{slot}"), None)?)? {
+                return Err(refuse(&format!(
+                    "The flasher would not take boot_{slot} from the backup back."
+                )));
+            }
         }
         let Some(found) = read_record(&store.load("old/cache", None)?, plan.leb()) else {
             return Err(refuse(
@@ -1319,19 +1512,7 @@ impl Work {
                 "backup/manifest.json".to_owned(),
                 "backup/SHA256SUMS".to_owned(),
             ];
-            paths.extend(
-                manifest
-                    .parts
-                    .iter()
-                    .map(|part| part_path(part.mtd, part.index)),
-            );
-            paths.extend(
-                self.journal
-                    .files
-                    .keys()
-                    .filter(|path| path.starts_with("old/") || path.starts_with("records/back-"))
-                    .cloned(),
-            );
+            paths.extend(self.copied(&manifest).into_iter().map(|(path, _, _)| path));
             for (index, path) in paths.iter().enumerate() {
                 self.ui.working(
                     "Making the second copy",
@@ -1399,7 +1580,7 @@ impl Work {
             &plan,
             &store,
             "package/uboot",
-            &uboot_sha.trim().to_lowercase(),
+            &bare(&uboot_sha).to_lowercase(),
         )?;
         self.journal.package = Some(PackageChoice {
             a: a.clone(),
@@ -1522,7 +1703,7 @@ impl Work {
                 "This is not the Wi-Fi address of the Echo that gave the report at the start.",
             ));
         }
-        let name = input.name.as_deref().unwrap_or("").trim().to_owned();
+        let name = bare(input.name.as_deref().unwrap_or("")).to_owned();
         if name.is_empty() {
             store.remove("keys/stage/name")?;
         } else {
@@ -1531,7 +1712,7 @@ impl Work {
         }
         let approver = if keys.mode == KeyMode::NoUpdates {
             check_hex_key(
-                format!("{}\n", input.approver.as_deref().unwrap_or("").trim()).as_bytes(),
+                format!("{}\n", bare(input.approver.as_deref().unwrap_or(""))).as_bytes(),
                 "The approver key",
             )?
         } else {
@@ -1600,6 +1781,9 @@ impl Work {
             let Some(source) = store.open(&format!("keys/stage/{file}"))? else {
                 continue;
             };
+            if file == "satellite.args" {
+                check_settings(&store.load(SETTINGS, Some(4096))?)?;
+            }
             let digest = plain_digest(&*source)?;
             keys.stage.push(StageFile {
                 name: file,
@@ -1672,10 +1856,7 @@ impl Work {
             .cloned()
             .unwrap_or_default();
         if !self.holds("idme_nand", &sum)? {
-            return Err(Stop::new(
-                "E_DEVICE",
-                "This is not the Echo of this session. This tool wrote nothing to it.",
-            ));
+            return Err(Stop::new("E_DEVICE", OTHER_ECHO));
         }
         self.unit = Some(hello.boot.clone());
         Ok(())
@@ -1699,15 +1880,12 @@ impl Work {
         let raw = Geometry::of(&plan).raw_peb();
         let dump = ubi_source(&plan, &store, manifest)?.read((peb * raw) as u64, raw)?;
         if compare_idme(&plan, &dump, &now)? == IdmeCheck::Different {
-            return Err(Stop::new(
-                "E_DEVICE",
-                "This is not the Echo of this session. This tool wrote nothing to it.",
-            ));
+            return Err(Stop::new("E_DEVICE", OTHER_ECHO));
         }
         Ok(())
     }
 
-    fn attach(&mut self, hello: &Hello, input: &StepInput) -> Outcome<()> {
+    fn attach(&mut self, hello: &Hello, input: &StepInput) -> Outcome<JobResult> {
         let manifest = self.check_kit()?;
         let untouched =
             self.journal.mode == Mode::Forward && (!self.journal.attached || self.step().all);
@@ -1732,14 +1910,25 @@ impl Work {
         if untouched {
             self.paired(input)?;
         }
-        self.must(&words(&["attach"]), "Opening the flash", &[], true)?;
+        let status = self.confirm_unit("Opening the flash", true)?;
         if let Err(stop) = self.same_unit(hello) {
             if !is_link(&stop) {
                 self.must(&words(&["detach"]), "Closing the flash", &[], true)?;
             }
             return Err(stop);
         }
-        Ok(())
+        Ok(status)
+    }
+
+    fn reopen(&mut self, hello: &Hello, input: &StepInput) -> Outcome<JobResult> {
+        if !hello.attached {
+            return self.attach(hello, input);
+        }
+        self.same_unit(hello)?;
+        if !self.kit_checked {
+            self.check_kit()?;
+        }
+        self.confirm_unit("Checking the flash", false)
     }
 
     fn open_flash(&mut self, input: &StepInput) -> Outcome<()> {
@@ -1753,27 +1942,15 @@ impl Work {
                 "A rollback is in progress on the Echo.",
             ));
         }
-        if !hello.attached {
-            self.attach(&hello, input)?;
-        } else if !self.journal.attached {
+        if hello.attached && !self.journal.attached {
             return Err(Stop::new(
                 "E_DEVICE",
                 "Another session has opened the flash of this Echo. Go on with the folder of that session. Restart the Echo only if no write was interrupted.",
             ));
-        } else {
-            self.same_unit(&hello)?;
         }
-        if !self.kit_checked {
-            self.check_kit()?;
-        }
+        let status = self.reopen(&hello, input)?;
         let plan = self.plan.clone();
         let expected = plan.expected_at(self.journal.position);
-        let status = self.must(
-            &words(&["status"]),
-            "Checking the flash",
-            &["MTD flags 0x0 for mtd0 to mtd6 and 0x400 for mtd7, no write guard".to_owned()],
-            false,
-        )?;
         let torn = if self.journal.started && step.kind == StepKind::Write {
             step.volume.clone()
         } else {
@@ -1896,19 +2073,27 @@ impl Work {
         {
             return Err(Stop::new(
                 "E_KEYS",
-                "This Echo already takes updates over Wi-Fi. Go the way with update keys, or its keys would not fit any more.",
+                "This Echo already takes updates over Wi-Fi. Its keys would not fit any more. Go back to the old software, then start a new session and choose the way with update keys.",
             ));
         }
+        let first = self.first_backup()?;
+        if first.is_some() {
+            self.ui.note(EARLIER);
+        }
         if !known || (self.journal.provision == Provision::No && self.journal.presave.is_some()) {
-            let data =
-                self.link
-                    .serial()?
-                    .get("presave.tar", read.size, &read.sha256, &mut noop)?;
+            let (file, size, sum) = match &first {
+                Some(first) => (first.file.as_str(), first.bytes, &first.sha256),
+                None => ("presave.tar", read.size, &read.sha256),
+            };
+            let data = self.link.serial()?.get(file, size, sum, &mut noop)?;
             store.save("presave/opendot.tar", &data)?;
         } else if self.journal.presave.is_none() {
             self.journal.provision = Provision::Started;
         }
         self.link.serial()?.remove("presave.tar")?;
+        if let Some(first) = &first {
+            self.link.serial()?.remove(&first.file)?;
+        }
         let entry = self.keep("presave/opendot.tar", "presave/opendot.tar", 0, None)?;
         self.twice(|second| copy_file(&store, second, "presave/opendot.tar"));
         self.journal.presave = Some(Presaved {
@@ -1979,10 +2164,32 @@ impl Work {
             .map(|file| format!("VERIFIED userdata/opendot/{}", file.name))
             .collect();
         wanted.push("VERIFIED techo5-linux unchanged".to_owned());
-        self.must(&args, "Writing the keys", &wanted, true)?;
+        let outcome = self.must(&args, "Writing the keys", &wanted, true)?;
         let od = self.link.serial()?;
         od.remove("stage")?;
         od.remove(&tar)?;
+        let kept = outcome
+            .lines
+            .iter()
+            .filter(|line| line.contains(FIRST_BACKUP))
+            .find_map(|line| {
+                Some(
+                    line.split_once(": SHA-256 ")?
+                        .1
+                        .split(' ')
+                        .next()?
+                        .to_owned(),
+                )
+            });
+        if kept
+            != self
+                .journal
+                .presave
+                .as_ref()
+                .map(|saved| saved.sha256.clone())
+        {
+            self.ui.note("The Echo keeps another first backup of its settings than this session. The way back uses the one on the Echo");
+        }
         self.journal.provision = Provision::Done;
         self.advance(Some("userdata/opendot VERIFIED, techo5-linux unchanged"))?;
         Ok(true)
@@ -1997,8 +2204,8 @@ impl Work {
             ));
         };
         let size = source.size();
-        if path.contains("uboot") && !self.plan.known_uboot.contains(&entry.sha256) {
-            check_container(&self.plan, &self.store, &entry.path, &entry.sha256)?;
+        if path.contains("uboot") {
+            inspect_uboot(&self.plan, &self.store.load(&entry.path, None)?)?;
         }
         let ui = &mut self.ui;
         let od = self.link.serial()?;
@@ -2162,14 +2369,7 @@ impl Work {
         let plan = self.plan.clone();
         self.follow();
         let hello = self.settle()?;
-        if !hello.attached {
-            self.attach(&hello, &StepInput::default())?;
-        } else {
-            self.same_unit(&hello)?;
-        }
-        if !self.kit_checked {
-            self.check_kit()?;
-        }
+        self.reopen(&hello, &StepInput::default())?;
         if !self.journal.started {
             self.journal.started = true;
             self.persist()?;
@@ -2191,7 +2391,11 @@ impl Work {
             let path = if step == "cache saved" {
                 "old/cache".to_owned()
             } else if step == "userdata" {
-                "presave/opendot.tar".to_owned()
+                if self.journal.files.contains_key(FIRST) {
+                    FIRST.to_owned()
+                } else {
+                    "presave/opendot.tar".to_owned()
+                }
             } else if let Some(rest) = step.strip_prefix("cache only ") {
                 format!("records/back-{rest}")
             } else {
@@ -2204,28 +2408,55 @@ impl Work {
                     format!("The Echo named an unknown rollback step: {step}"),
                 ));
             }
-            let (file, entry) = self.send(
-                &path,
-                &format!("Copying the old {volume} to the memory of the Echo"),
-            )?;
+            let first = if step == "userdata" {
+                let first = self.first_backup()?;
+                if first.is_none() && self.journal.provision != Provision::Done {
+                    self.ui.note(
+                        "The Echo holds no first backup of its settings, so writing the keys changed nothing",
+                    );
+                    return Ok(());
+                }
+                first
+            } else {
+                None
+            };
+            if let Some(first) = &first
+                && self
+                    .journal
+                    .presave
+                    .as_ref()
+                    .is_none_or(|presave| presave.sha256 != first.sha256)
+            {
+                self.keep_first(first)?;
+            }
+            let held = first.is_some();
+            let (name, bytes, sum) = match first {
+                Some(first) => (first.file, first.bytes, first.sha256),
+                None => {
+                    let label = format!("Copying the old {volume} to the memory of the Echo");
+                    let (_, entry) = self.send(&path, &label)?;
+                    ("image".to_owned(), entry.bytes, entry.sha256)
+                }
+            };
             let done = if volume == "userdata" {
                 "VERIFIED userdata/opendot restored, techo5-linux unchanged".to_owned()
             } else {
-                Self::proof(&volume, entry.bytes, &entry.sha256)
+                Self::proof(&volume, bytes, &sum)
             };
-            let args = vec![
-                "rollback".to_owned(),
-                volume.clone(),
-                file,
-                entry.sha256.clone(),
-            ];
-            self.must(
-                &args,
-                &format!("Bringing back {volume}"),
-                std::slice::from_ref(&done),
-                true,
-            )?;
-            self.link.serial()?.remove("image")?;
+            let file = self.link.serial()?.path(&name);
+            let args = vec!["rollback".to_owned(), volume.clone(), file, sum];
+            let outcome = self.flash(&args, &format!("Bringing back {volume}"), true)?;
+            if step == "userdata"
+                && !held
+                && outcome.code == Some(1)
+                && outcome.lines.iter().any(|line| line.starts_with(DIFFERS))
+            {
+                self.link.serial()?.remove(&name)?;
+                self.journal.verified.push(format!("Way back: {LEFT}"));
+                return self.persist();
+            }
+            passed(outcome, std::slice::from_ref(&done))?;
+            self.link.serial()?.remove(&name)?;
             self.journal.verified.push(format!("Way back: {done}"));
             self.persist()?;
             next = self.hello()?.rolling;
@@ -2237,6 +2468,23 @@ impl Work {
             }
         }
         Ok(())
+    }
+
+    fn keep_first(&mut self, first: &FirstBackup) -> Outcome<()> {
+        let data = self
+            .link
+            .serial()?
+            .get(&first.file, first.bytes, &first.sha256, &mut noop)?;
+        let store = self.store.clone();
+        store.save(FIRST, &data)?;
+        if self.keep(FIRST, FIRST, 0, None)?.sha256 != first.sha256 {
+            return Err(Stop::new(
+                "E_DISK",
+                format!("{FIRST} was not saved as the Echo sent it."),
+            ));
+        }
+        self.twice(|second| copy_file(&store, second, FIRST));
+        self.persist()
     }
 
     fn begin_rollback(&mut self) -> Outcome<String> {
@@ -2253,11 +2501,8 @@ impl Work {
             {
                 return Err(Stop::new(
                     "E_FLASH",
-                    first
-                        .lines
-                        .last()
-                        .map_or("no answer", String::as_str)
-                        .replace("opendot-flash: ", ""),
+                    hide(first.lines.last().map_or("no answer", String::as_str))
+                        .replace(FLASH_LINE, ""),
                 ));
             }
             let mut held: Option<&str> = None;

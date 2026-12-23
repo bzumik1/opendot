@@ -1,12 +1,12 @@
-import { existsSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, test } from 'vitest'
-import type { Host } from '../../src/core/backend'
 import { Engine } from '../../src/core/engine'
 import type { Journal, Manifest } from '../../src/core/journal'
 import { capacity, plan } from '../../src/core/plan'
-import { digestSource, DownloadStore, type Store } from '../../src/core/store'
+import { digestSource, type Store } from '../../src/core/store'
 import { DiskStore, type Bench } from '../../testkit/node'
+import { downloading, host } from './downloads'
 import { isOld, stages } from './stages'
 
 const { make, from } = stages('backup', 'copy', 'attach-1', 'attach-2', 'attach-4', 'adopt')
@@ -27,8 +27,6 @@ const edit = (bench: Bench, change: (journal: Journal) => void): void => {
   change(journal)
   writeFileSync(file, JSON.stringify(journal))
 }
-
-const host = (bench: Bench, over: Partial<Host>): Host => Object.create(bench, Object.fromEntries(Object.entries(over).map(([name, value]) => [name, { value }]))) as Host
 
 const pulled = async (bench: Bench, at: string, engine: Engine): Promise<void> => {
   await engine.act({ type: 'link', link: 'serial' })
@@ -186,6 +184,34 @@ describe('the second folder', () => {
     for (const path of ['session.json', 'presave/opendot.tar']) expect(equal(bench, second, path), path).toBe(true)
   })
 
+  test('that lost files gets them again from the first when it is chosen', async () => {
+    const { bench, second } = await paired()
+    const [gone, cut, old] = ['backup/mtd7/0001', 'backup/mtd0/0000', 'old/uboot_a']
+    rmSync(join(second.root, gone))
+    writeFileSync(join(second.root, cut), readFileSync(join(second.root, cut)).subarray(0, 1000))
+    rmSync(join(second.root, old))
+    const sums = 'backup/SHA256SUMS'
+    writeFileSync(join(second.root, sums), readFileSync(join(second.root, sums)).subarray(0, 100))
+    const engine = await bench.engine()
+    bench.second = second
+    await engine.pair()
+    expect(engine.snapshot().mirror).toBe('kept')
+    for (const path of [gone, cut, old, sums]) expect(equal(bench, second, path), path).toBe(true)
+    expect(engine.snapshot().log.join('\n')).toContain('3 files were missing')
+  })
+
+  test('that lost a file the first has no whole copy of is not taken', async () => {
+    const { bench, second } = await paired()
+    rmSync(join(second.root, 'backup/mtd7/0001'))
+    flip(join(bench.store.root, 'backup/mtd7/0001'), 900)
+    bench.second = second
+    const engine = await bench.engine()
+    expect(engine.snapshot().mirror).toBe('lost')
+    await expect(engine.pair()).rejects.toMatchObject({ code: 'E_COPY' })
+    expect(engine.snapshot().mirror).toBe('lost')
+    expect(existsSync(join(second.root, 'backup/mtd7/0001'))).toBe(false)
+  })
+
   test('is taken up again by itself when the program starts with it', async () => {
     const { bench, second } = await paired()
     rmSync(join(second.root, 'package/uboot'))
@@ -302,23 +328,8 @@ describe('the second folder', () => {
 describe('the session file', () => {
   test('may be chosen after a restart of the flasher', async () => {
     const bench = from('attach-1')
-    const downloads = new DownloadStore(() => {})
-    for (const path of readdirSync(bench.store.root, { recursive: true }) as string[]) {
-      const file = join(bench.store.root, path)
-      if (statSync(file).isFile()) await downloads.confirm([new File([readFileSync(file)], `opendot--${path.replaceAll('/', '--')}`)])
-    }
-    let offered: File[] = []
-    const store = new DownloadStore((name, blob) => void offered.push(new File([blob], name)))
-    Object.assign(store, { blobs: (downloads as unknown as { blobs: unknown }).blobs })
-    const again = async (): Promise<void> => {
-      const files = offered
-      offered = []
-      expect((await store.confirm(files)).refused).toEqual([])
-    }
-    const engine = await Engine.open(
-      host(bench, { store: store as never, unconfirmed: () => store.unconfirmed(), seal: () => store.seal() }),
-      bench.tuning(),
-    )
+    const { host: browser, again } = await downloading(bench)
+    const engine = await Engine.open(browser, bench.tuning())
     await engine.act({ type: 'link', link: 'serial' })
     await expect(engine.act({ type: 'step', at: 'forward/attach-1', input: {} })).rejects.toMatchObject({ code: 'E_CONFIRM' })
     expect(isOpen(bench)).toBe(false)

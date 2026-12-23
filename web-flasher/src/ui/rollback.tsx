@@ -1,6 +1,6 @@
 import type { JSX } from 'preact'
 import { useState } from 'preact/hooks'
-import { rollbackOrder } from '../core/plan'
+import { LEFT, rollbackOrder } from '../core/plan'
 import { CheckpointPanel } from './checkpoint'
 import { Connect } from './connect'
 import { Button, Field, Heading } from './kit'
@@ -79,12 +79,13 @@ export const Rollback = (): JSX.Element => {
   const { snap, run, busy } = useApp()
   const [phrase, setPhrase] = useState('')
   const step = snap.rollback
-  const wayBack = snap.verified.filter((line) => line.startsWith('Way back:'))
+  const left = snap.verified.some((line) => line.endsWith(LEFT))
+  const wayBack = snap.verified.filter((line) => line.startsWith('Way back:') && !line.endsWith(LEFT))
   if (step === 'done') {
     return (
       <section class="panel" aria-labelledby="stage-title">
         <Heading>{t.rollback.doneTitle}</Heading>
-        <p>{t.rollback.doneText}</p>
+        {left ? <p class="warning">{t.rollback.settingsLeft}</p> : <p>{t.rollback.doneText}</p>}
         <List />
         <Verified lines={wayBack} />
       </section>
@@ -115,6 +116,7 @@ export const Rollback = (): JSX.Element => {
     <section class="panel" aria-labelledby="stage-title">
       <Heading>{step === 'leave' ? t.rollback.leaveTitle : t.rollback.title}</Heading>
       {step === 'leave' ? <p>{t.rollback.leaveText}</p> : <Rules />}
+      {left ? <p class="warning">{t.rollback.settingsLeft}</p> : null}
       <List />
       {snap.link !== 'serial' ? <Connect need="serial" /> : null}
       {snap.link === 'serial' ? (

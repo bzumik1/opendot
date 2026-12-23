@@ -251,6 +251,23 @@ pub fn check_name(value: &str) -> Outcome<()> {
     }
 }
 
+pub fn check_settings(data: &[u8]) -> Outcome<()> {
+    let lower = data.to_ascii_lowercase();
+    let output = lower.split(|byte| *byte == b'\n').any(|line| {
+        let start = line
+            .iter()
+            .position(|byte| !matches!(byte, b' ' | b'\t' | b'\r' | 0x0b | 0x0c))
+            .unwrap_or(line.len());
+        line[start..].starts_with(b"--output")
+    });
+    if output || lower.windows(7).any(|word| word == b"speaker") {
+        return refuse(
+            "satellite.args sets an output. Playback is on hold, so the flasher does not take it.",
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -331,6 +348,26 @@ mod tests {
         assert!(files(&hex_a, &hex_a, &ssh_a, &ssh_b).is_err());
         assert!(files(&hex_a, &hex_b, &ssh_a, &ssh_a).is_err());
         assert!(files(&hex_a, "zz\n", &ssh_a, &ssh_b).is_err());
+    }
+
+    #[test]
+    fn settings_must_not_set_an_output() {
+        for good in [
+            "--gain=2\n",
+            "--gain=1\r--output=x\n",
+            "--name=--output\n",
+            "\u{e9}\n",
+        ] {
+            assert!(check_settings(good.as_bytes()).is_ok(), "{good}");
+        }
+        for bad in [
+            "--output=x\n",
+            "--gain=1\n\t --OUTPUT x",
+            "--mic=Speaker0\n",
+            "--gain=1\n\r\u{b}\u{c}--output=x\n",
+        ] {
+            assert!(check_settings(bad.as_bytes()).is_err(), "{bad}");
+        }
     }
 
     #[test]

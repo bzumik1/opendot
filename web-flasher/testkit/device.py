@@ -46,23 +46,95 @@ def noise(seed, length):
     return out[:length]
 
 
-def fdt(properties, body, total=None):
-    strings = b""
-    block = struct.pack(">I", 1) + b"\0\0\0\0"
-    for name, value in [*properties, ("data", body)]:
-        block += struct.pack(">III", 3, len(value), len(strings)) + value + b"\0" * (-len(value) % 4)
-        strings += name.encode() + b"\0"
-    block += struct.pack(">II", 2, 9)
+def fdt(body, children=None):
+    strings = bytearray()
+
+    def node(name, properties, inside):
+        out = struct.pack(">I", 1) + name.encode() + b"\0"
+        out += b"\0" * (-len(out) % 4)
+        for key, value in properties.items():
+            out += struct.pack(">III", 3, len(value), len(strings)) + value + b"\0" * (-len(value) % 4)
+            strings.extend(key.encode() + b"\0")
+        for child, (own, deeper) in inside.items():
+            out += node(child, own, deeper)
+        return out + struct.pack(">I", 2)
+
+    block = node("", {"data": body}, children or {}) + struct.pack(">I", 9)
     start = 56
     size = start + len(block) + len(strings)
-    size += -size % 4
-    whole = total or size
+    whole = size + -size % 4
     header = struct.pack(">10I", 0xD00DFEED, whole, start, start + len(block), 40, 17, 16, 0, len(strings), len(block))
-    return (header + b"\0" * 16 + block + strings).ljust(whole, b"\0")
+    return (header + b"\0" * 16 + block + bytes(strings)).ljust(whole, b"\0")
 
 
 def container(seed, version):
-    return fdt([("anti-rollback-version", struct.pack(">I", version))], noise(seed, 900000), 4 * LEB)
+    chosen = {"conf-1": ({"anti-rollback-version": struct.pack(">I", version)}, {})}
+    return fdt(noise(seed, 900000), {"configurations": ({}, chosen)}).ljust(4 * LEB, b"\0")
+
+
+def fdt_header(path, data):
+    if len(data) < 40 or data[:4] != bytes.fromhex("d00dfeed"):
+        die(f"{path} is not a FIT")
+    total, start, names, _, version, _, _, names_size, size = struct.unpack(">9I", data[4:40])
+    if version != 17:
+        die(f"{path} is a FIT of version {version}, not 17")
+    if total > len(data):
+        die(f"{path} is cut, its FIT has {total} bytes")
+    if start < 40 or start % 4 or start + size > total or names < 40 or names + names_size > total:
+        die(f"{path} has a damaged FIT header")
+    return total, start, start + size, names, names + names_size
+
+
+def check_container(path, data):
+    total, at, end, names, names_end = fdt_header(path, data)
+    if data[total:].strip(b"\0"):
+        die(f"{path} has data behind its FIT")
+    tree, declared, found, closed = [], False, False, False
+    for _ in range(500):
+        if at + 4 > end:
+            break
+        token = struct.unpack(">I", data[at:at + 4])[0]
+        if token == 1:
+            name = data[at + 4:data.index(b"\0", at + 4)].decode("latin-1")
+            if len(name) >= 64:
+                die(f"{path} has a node name of 64 characters or more")
+            tree.append(name)
+            at += 4 + (len(name) + 4) // 4 * 4
+            closed = False
+            declared = declared and len(tree) != 3
+        elif token == 2:
+            here = "/".join(tree)
+            if len(tree) == 3 and tree[1] == "configurations":
+                if not declared:
+                    die(f"{path} has no anti-rollback-version in {here}")
+                found = found or tree[2] == "conf-1"
+            tree.pop()
+            closed = True
+            at += 4
+            if not tree:
+                if data[at:at + 4] != struct.pack(">I", 9) or at + 4 > end:
+                    break
+                if not found:
+                    die(f"{path} has no /configurations/conf-1 with an anti-rollback-version")
+                say("container: anti-rollback-version 2 in every configuration")
+                return
+        elif token == 3:
+            size, name = struct.unpack(">II", data[at + 4:at + 12])
+            if not tree or closed or at + 12 + size > end or names + name >= names_end:
+                die(f"{path} has a damaged FIT property")
+            if data[names + name:data.index(b"\0", names + name)] == b"anti-rollback-version":
+                value = data[at + 12:at + 12 + size]
+                if size != 4:
+                    die(f"{path} has an anti-rollback-version of {size} bytes")
+                if value != struct.pack(">I", 2):
+                    die(f"{path} declares anti-rollback-version {int.from_bytes(value, 'big')}, only 2 may ever be written")
+                declared = declared or len(tree) == 3
+            at += 12 + (size + 3) // 4 * 4
+        elif token == 4:
+            at += 4
+        else:
+            break
+    die(f"{path} has a damaged FIT structure")
 
 
 def squashfs(seed, length):
@@ -290,7 +362,7 @@ def init(base, script):
         old[entry["name"]] = noise(entry["name"], LEB // 2 + entry["id"] * 1000)
     old["uboot_a"] = old["uboot_b"] = container("old uboot", 2)
     for slot in "ab":
-        old[f"boot_{slot}"] = fdt([], noise(f"old boot {slot}", 200000 + ord(slot)))
+        old[f"boot_{slot}"] = fdt(noise(f"old boot {slot}", 200000 + ord(slot)))
         old[f"system_{slot}"] = squashfs(f"old system {slot}", 300000 + ord(slot))
     builds = [bytes.fromhex(sha(old[f"system_{slot}"])[:16]) for slot in "ab"]
     old["cache"] = record(41, 0, 7, *builds)
@@ -353,7 +425,11 @@ mount)
 	;;
 umount)
 	[ -L "$2" ] || exit 1
+	[ -e "$2/opendot.before.tar" ] || ! grep -qs '"restored"' "$OD1_ROOT/../faults.json" || python3 "{Path(__file__).resolve()}" cut "$OD1_ROOT/.." restored || exit 1
 	rm "$2" && exec mkdir "$2"
+	;;
+cat)
+	case $2 in */stage/name) python3 "{Path(__file__).resolve()}" cut "$OD1_ROOT/.." provision || exit 1 ;; esac
 	;;
 esac
 {rest}''',
@@ -367,8 +443,8 @@ esac
         files = {
             "ORIGIN": b"commit " + sha(version.encode())[:40].encode() + b"\n",
             "cannoli-612-Image": noise(f"image {slot}", 5000),
-            "cannoli-612.itb": fdt([], noise(f"new boot {slot}", 250000 + ord(slot))),
-            "mt8519-amazon-cannoli-ro.dtb": fdt([], noise("dtb", 100)),
+            "cannoli-612.itb": fdt(noise(f"new boot {slot}", 250000 + ord(slot))),
+            "mt8519-amazon-cannoli-ro.dtb": fdt(noise("dtb", 100)),
             "system-cannoli-base.manifest": f"format 1\nslot-policy uboot\nbytes {len(system)}\nsha256 {sha(system)}\n".encode(),
             "system-cannoli-base.sqfs": system,
         }
@@ -379,7 +455,7 @@ esac
     new = container("new uboot", 2)
     (base / "uboot").write_bytes(new)
     (base / "uboot-fuse").write_bytes(container("fuse uboot", 3))
-    flasher = fdt([], noise("flasher", 300000))
+    flasher = fdt(noise("flasher", 300000))
     (base / "flasher.itb").write_bytes(flasher)
     plan["knownUboot"] = [sha(old["uboot_a"])]
     plan["flasherFits"] = [sha(flasher)]
@@ -403,6 +479,9 @@ class Flash:
         self.sim = sim
         self.run = sim.root / "run/opendot-flash"
         self.state = self.run / "rollback"
+        self.unit = self.run / "unit"
+        self.user = sim.base / "userdata"
+        self.baseline_file = self.user / "opendot.before.tar"
 
     def cache(self):
         data = self.sim.content("cache")
@@ -417,11 +496,44 @@ class Flash:
             f"max_fail {found['fails']}, builds {found['a']} {found['b']}"
         )
 
+    def unit_now(self):
+        data = self.sim.content("idme_nand")
+        if data is None:
+            die("idme_nand cannot be read in full")
+        return sha(data)
+
+    def unit_gate(self):
+        if not self.unit.exists():
+            die("the unit is not confirmed, detach and run: opendot-flash attach UNIT_SHA256")
+        if self.unit.read_text().strip() != self.unit_now():
+            die("this is not the unit that was confirmed at attach")
+
+    def attach(self, wanted=None):
+        self.run.mkdir(parents=True, exist_ok=True)
+        self.unit.unlink(missing_ok=True)
+        fresh = not self.sim.attached()
+        if fresh:
+            self.sim.attach()
+        if wanted is not None:
+            if not re.fullmatch("[0-9a-f]{64}", wanted):
+                die("a SHA-256 has 64 digits")
+            now = self.unit_now()
+            if now != wanted:
+                if fresh:
+                    self.sim.detach()
+                end = "UBI was attached for this check, which may move or erase blocks, and is detached again" if fresh else "UBI stays attached"
+                die(f"this is another unit, its fingerprint is {now}; {end}", "FAILED")
+            self.unit.write_text(f"{wanted}\n")
+        self.status()
+        if wanted is None:
+            say("the unit is not confirmed, nothing can be written")
+
     def status(self):
         say("MTD flags 0x0 for mtd0 to mtd6 and 0x400 for mtd7, no write guard")
         say("ubi0: 40 blocks, 1 bad, ro_mode 0")
         for entry in self.sim.plan["volumes"]:
             say(f"volume {entry['id']} {entry['name']} upd_marker {int(self.sim.torn(entry['name']))} corrupted 0")
+        say(f"unit {self.unit_now()}")
         self.describe("cache", self.cache()[1])
 
     def holds(self, name, data):
@@ -447,6 +559,7 @@ class Flash:
             die("uboot_b is not complete and uboot_a is the only copy, first write uboot_b with the file that uboot_a holds")
 
     def check(self, name, path, digest):
+        self.unit_gate()
         if name not in self.sim.plan["writable"]:
             die(f"{name} is never written by this tool")
         data = Path(path).read_bytes()
@@ -456,8 +569,17 @@ class Flash:
             die(f"{path} is too long")
         if name.startswith("uboot") and len(data) != self.sim.lebs(name) * LEB:
             die(f"{path} is not a packed container")
-        if name.startswith(("uboot", "boot")) and not data.startswith(bytes.fromhex("d00dfeed")):
-            die(f"{path} is not a FIT")
+        if name.startswith("uboot"):
+            check_container(path, data)
+        if name.startswith("boot"):
+            if len(data) == 4 * LEB:
+                die(f"{path} has the size of a U-Boot container, not of a kernel FIT")
+            fdt_header(path, data)
+        if name.startswith("system"):
+            if data[:4] != b"hsqs":
+                die(f"{path} is not a SquashFS")
+            if len(data) < 96 or struct.unpack("<Q", data[40:48])[0] > len(data):
+                die(f"{path} is cut")
         if name == "cache" and len(data) not in (2 * LEB, self.sim.lebs(name) * LEB):
             die("a cache image has another length")
         return data
@@ -521,12 +643,53 @@ class Flash:
         data = self.sim.content(name)
         if data is None or sha(data[: int(length)]) != digest:
             die(f"{name} does not hold this content, or its upd_marker is not 0", "FAILED")
+        if data[int(length):].strip(b"\xff"):
+            die(f"{name} holds more than these {length} bytes", "FAILED")
         say(f"VERIFIED {name} {length} bytes {digest}, upd_marker 0, corrupted 0")
+
+    def tree(self, top):
+        return {str(path.relative_to(top)): path.read_bytes() if path.is_file() else None for path in top.rglob("*")} if top.is_dir() else None
+
+    def restore(self, path, digest):
+        data = Path(path).read_bytes()
+        if sha(data) != digest:
+            die(f"{path} does not have the expected SHA-256")
+        saved = self.run / "saved"
+        shutil.rmtree(saved, ignore_errors=True)
+        saved.mkdir(parents=True)
+        if data.strip(b"\0"):
+            subprocess.run(["tar", "-xpf", path, "-C", saved], check=True)
+        if self.baseline_file.exists():
+            if self.baseline_file.read_bytes() != data:
+                die(f"{path} is not the first backup, fetch that one with: opendot-flash baseline NEW_BACKUP_TAR")
+            shutil.rmtree(self.user / "opendot", ignore_errors=True)
+            if data.strip(b"\0"):
+                subprocess.run(["tar", "-xpf", path, "-C", self.user], check=True)
+            self.baseline_file.unlink()
+            if self.sim.take_fault("restored"):
+                self.sim.power()
+                sys.exit(1)
+        if self.tree(saved / "opendot") != self.tree(self.user / "opendot"):
+            die(f"userdata holds no first backup, and userdata/opendot differs from {path}")
+        shutil.rmtree(saved)
+        say("VERIFIED userdata/opendot restored, techo5-linux unchanged")
+
+    def copy_out(self, path):
+        shutil.copyfile(self.baseline_file, path)
+        say(f"first backup of userdata/opendot: SHA-256 {sha(Path(path).read_bytes())} {path}")
+
+    def baseline(self, path):
+        if Path(path).exists():
+            die(f"{path} already exists")
+        if not self.baseline_file.exists():
+            die("userdata holds no first backup, provision has changed nothing")
+        self.copy_out(path)
 
     def rollback(self, name, *rest):
         if name == "begin":
             if self.state.exists():
                 die(f"a rollback is already in progress, the next step is {self.state.read_text().splitlines()[0]}")
+            self.unit_gate()
             self.pair()
             found = self.cache()[1]
             self.describe("cache", found)
@@ -543,14 +706,9 @@ class Flash:
         if steps[0].split(" ")[0] != name:
             die(f"the next rollback step is {steps[0]}")
         path, digest = rest
+        self.unit_gate()
         if name == "userdata":
-            data = Path(path).read_bytes()
-            if sha(data) != digest:
-                die(f"{path} does not have the expected SHA-256")
-            shutil.rmtree(self.sim.base / "userdata/opendot", ignore_errors=True)
-            if data.strip(b"\0"):
-                subprocess.run(["tar", "-xpf", path, "-C", self.sim.base / "userdata"], check=True)
-            say("VERIFIED userdata/opendot restored, techo5-linux unchanged")
+            self.restore(path, digest)
         else:
             data = self.check(name, path, digest)
             self.slot_gate(name, False)
@@ -571,16 +729,32 @@ class Flash:
     def provision(self, stage, backup):
         if self.state.exists():
             die("a rollback is in progress")
-        stage, backup, user = Path(stage), Path(backup), self.sim.base / "userdata"
+        self.unit_gate()
+        stage, backup, user = Path(stage), Path(backup), self.user
         names = sorted(path.name for path in stage.iterdir())
-        if backup.exists():
-            die(f"{backup} already exists")
         if any(name not in ("api.key", "ha-ca.pem", "name", "ota", "satellite.args") for name in names):
             die("a file does not belong into userdata/opendot")
         if (stage / "ota").exists() and sorted(path.name for path in (stage / "ota").iterdir()) != OTA:
             die("ota must hold exactly five files")
-        subprocess.run(["tar", "-cf", backup, "-C", user, "opendot"], check=True)
-        say(f"saved the previous userdata/opendot: SHA-256 {sha(backup.read_bytes())} {backup}")
+        settings = stage / "satellite.args"
+        if settings.exists() and re.search(rb"(?im)^[ \t\r\v\f]*--output|speaker", settings.read_bytes()):
+            die("satellite.args sets an output, and playback is on hold")
+        if self.baseline_file.exists():
+            if not backup.exists():
+                self.copy_out(backup)
+            elif backup.read_bytes() != self.baseline_file.read_bytes():
+                die(f"{backup} is not the first backup, fetch that one with: opendot-flash baseline NEW_BACKUP_TAR")
+            say("an earlier provision may have changed userdata/opendot, the first backup is kept and no other is made")
+        else:
+            if backup.exists():
+                die(f"{backup} already exists")
+            if (user / "opendot").is_dir():
+                subprocess.run(["tar", "-cf", backup, "-C", user, "opendot"], check=True)
+            else:
+                backup.write_bytes(bytes(1024))
+            shutil.copyfile(backup, self.baseline_file)
+            say(f"saved the first backup of userdata/opendot, also on userdata: SHA-256 {sha(backup.read_bytes())} {backup}")
+        (user / "opendot").mkdir(mode=0o700, exist_ok=True)
         for name in [name for name in names if name != "ota"]:
             shutil.copy(stage / name, user / "opendot" / name)
             if self.sim.take_fault("provision"):
@@ -596,11 +770,10 @@ class Flash:
 
     def main(self, command, *rest):
         if command == "attach":
-            if not self.sim.attached():
-                self.sim.attach()
-            self.status()
+            self.attach(*rest)
         elif command == "detach":
             self.sim.detach()
+            self.unit.unlink(missing_ok=True)
             say("ubi0 is detached, now: reboot -f, then cut the power for 10 s")
         elif not self.sim.attached():
             die("ubi0 is not attached, run: opendot-flash attach")
@@ -740,6 +913,10 @@ def main():
         sim.detach()
     elif command == "power":
         sim.power()
+    elif command == "cut":
+        if sim.take_fault(rest[0]):
+            sim.power()
+            sys.exit(1)
     elif command == "boot":
         boot(sim, *rest)
     elif command == "serial":

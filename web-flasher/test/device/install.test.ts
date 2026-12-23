@@ -1,6 +1,7 @@
 import { copyFileSync, cpSync, existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, test } from 'vitest'
+import { sha } from '../../src/core/bytes'
 import { plan } from '../../src/core/plan'
 import { stages, written } from './stages'
 
@@ -31,6 +32,9 @@ describe('the installation', () => {
     const text = JSON.stringify({ log, verified }) + readFileSync(join(bench.root, 'session/session.json'), 'utf8')
     const seed = readFileSync(join(bench.root, 'session/keys/stage/ota/device.seed'))
     for (const secret of [key as string, seed.toString('hex'), bench.mac(), bench.mac().toLowerCase()]) expect(text.includes(secret)).toBe(false)
+    const unit = sha(new Uint8Array(bench.volume('idme_nand')))
+    expect(JSON.stringify(engine.snapshot())).not.toContain(unit)
+    expect(log.join('\n')).toContain('unit (not shown)')
     expect(existsSync(join(bench.base, 'root/run/od1/files/stage'))).toBe(false)
   })
 

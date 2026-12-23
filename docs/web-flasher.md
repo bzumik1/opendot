@@ -143,7 +143,7 @@ The engines can write `uboot_a`, `uboot_b`, `boot_a`, `boot_b`, `system_a`, `sys
 
 ### U-Boot files and the anti-rollback version
 
-A U-Boot container is accepted only if its FIT carries `anti-rollback-version` and every such property is exactly 2. Missing, lower, higher or of the wrong length: refused. A higher number would burn an eFuse, which has no way back. The check runs when the release is chosen and once more directly before each `uboot_a` and `uboot_b` write, on the same bytes that are sent.
+A U-Boot container is accepted only if its FIT carries `anti-rollback-version` and every such property is exactly 2. Missing, lower, higher or of the wrong length: refused. A higher number would burn an eFuse, which has no way back. Every configuration of the FIT must declare it, `conf-1` must exist, and after the FIT the container holds only zeros. The check runs when the release is chosen and once more directly before each `uboot_a` and `uboot_b` write, on the same bytes that are sent. The two old U-Boots of the backup must pass it too before anything is written, because the flasher would refuse to bring back one that does not.
 
 ## Backup and way back
 
@@ -153,13 +153,21 @@ One session belongs to one unit. A backup that is started again with another Ech
 
 The gate is not a flag. Before the first device command that can write, and at every new start of the program, the whole backup is hashed again. A changed or missing byte locks every write.
 
-Next, the tool takes the UBI volumes out of the raw dump on the computer and builds all files of a rollback: both U-Boots, both boot images, both systems, the saved `cache` and two records. If `opendot-flash rollback` would refuse one of them, nothing is ever written. After the first attach, all 17 volumes on the Echo must equal those files, before anything is mounted. This also proves that the backup belongs to this unit. After every new connection the identity volume is read again before the first command that writes, also in a rollback, so a swapped cable cannot send files to another Echo.
+Next, the tool takes the UBI volumes out of the raw dump on the computer and builds all files of a rollback: both U-Boots, both boot images, both systems, the saved `cache` and two records. If `opendot-flash rollback` would refuse one of them, nothing is ever written. After the first attach, all 17 volumes on the Echo must equal those files, before anything is mounted. This also proves that the backup belongs to this unit. After every new connection the identity volume is read again before the first command that writes, also in a rollback, so a swapped cable cannot send files to another Echo. The same hash goes to `opendot-flash attach`, which refuses every write until it has found that identity itself. This fingerprint names one unit, so the page, the log and the error texts never show it; it is only in the session folder.
 
-You are asked for a second copy on another disk. To go on without one, type `ONE COPY`. The second folder also receives the session file, the new U-Boot and the saved settings as they come, so that it can be opened as a session of its own and go back if the first disk fails. A browser forgets the second folder when the page is reloaded, and the companion knows only the folder given with `--copy-to`. Until the keys are written the installation therefore stops with `E_COPY` when the second folder is missing or cannot be written: choose it again, or type `ONE COPY`. The tool first checks that the folder belongs to this session and holds the same backup, and writes nothing into any other folder. Later steps and the way back go on without it.
+You are asked for a second copy on another disk. To go on without one, type `ONE COPY`. The second folder also receives the session file, the new U-Boot and the saved settings as they come, so that it can be opened as a session of its own and go back if the first disk fails. A browser forgets the second folder when the page is reloaded, and the companion knows only the folder given with `--copy-to`. Until the keys are written the installation therefore stops with `E_COPY` when the second folder is missing or cannot be written: choose it again, or type `ONE COPY`. The tool first checks that the folder belongs to this session and holds the same backup, and writes nothing into any other folder. Then it looks for every file of the backup and of the way back in that folder and compares the size. A file that is missing or cut off, also the list `SHA256SUMS`, is copied again from the first folder, but only if the first one still has its right hash, and the new copy is hashed. A file of the right size is not hashed again here, because that would read 565 MB at every choice; the copy step and opening the folder as a session of its own do hash everything. Later steps and the way back go on without it.
 
 ### Your settings
 
-The directory `opendot/` is saved from a read-only mount before `provision`, once per session. That first copy never changes: if `provision` is repeated after a cut, the later copies get other names, and a rollback uses the first one. `techo5-linux/` is hashed before and after by `opendot-flash provision` and must not change.
+The directory `opendot/` is saved from a read-only mount before `provision`, once per session. That first copy never changes. If the Echo already takes updates over Wi-Fi, its keys would be lost with an installation without update keys: the tool then stops here, and only the way back and a new session with update keys lead on.
+
+The flasher keeps a first backup of its own on the Echo, `userdata/opendot.before.tar`, readable by root only. `provision` makes it before it changes anything, and a repeated `provision` leaves it alone. If an earlier session has already left one, this session takes it over with `opendot-flash baseline` instead of saving the keys of that earlier session as "your settings". If this session never began to write keys, a rollback leaves `userdata` alone, also a first backup of an earlier session. Otherwise it brings back the copy that the Echo holds and then deletes it. If that copy differs from the one saved in the session, it is first saved there too, as `presave/first.tar`, so that a power cut right after the deletion does not lose it. In a browser that only downloads files, the tool stops there until that file and the newest session file were chosen again and so checked on the disk. If the Echo holds no copy, there are two cases. When `provision` did not finish, it has changed nothing, and the settings stay as they are. When it had finished, the settings must already equal the saved ones. If they differ, the flasher refuses to overwrite them; the tool then leaves them, says so in the list of the way back and on its last page, and closes the flash as usual. The saved settings stay in the session folder, in `presave/first.tar` or, if there is no such file, in `presave/opendot.tar`.
+
+After a successful installation this file stays on the Echo. It holds the old API key and, if there was one, the old update seed, so treat the old key as still being on the unit.
+
+`techo5-linux/` is hashed before and after by `opendot-flash provision` and must not change.
+
+`satellite.args` may not set an output: a line that starts with `--output`, or the word `speaker` anywhere, in small or capital letters, is refused, because `opendot-flash` refuses it as long as playback is on hold.
 
 ### Going back
 
@@ -248,13 +256,13 @@ Before `fastboot boot` the tool reads `product`, `opendot-build`, `opendot-el` a
 - **DNS rebinding.** Every request, also for static files, must carry exactly `Host: 127.0.0.1:PORT`.
 - **Other web sites.** `Origin` must be exactly the own address when it is present, and it must be present on every `POST` and WebSocket. A foreign `Sec-Fetch-Site` is refused, except for opening the page itself, which the launcher does from a local file. No CORS header is ever sent.
 - **Page.** `Content-Security-Policy` with `default-src 'self'` and `connect-src 'self' ws://127.0.0.1:PORT`, no frames, no inline code, trusted types; `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`, `Cross-Origin-Opener-Policy` and `Cross-Origin-Resource-Policy: same-origin`, `Cache-Control: no-store`.
-- **One page at a time.** A second page with the token takes over; the first one says so.
+- **One page at a time.** A second page with the token takes over; the first one says so. Every page gets an identifier of its own, and an upload must name the page that holds the session. An upload that still runs when another page takes over, or when its page goes away, is broken off and leaves nothing behind. The new page gets its first picture of the session only after that.
 
 A program that runs as you on the same computer is outside of this protection: it could use the USB device without us.
 
 **No telemetry.** Neither mode sends anything to the internet. The build fails if the page contains an external address, and a hosted build forbids every connection with `connect-src 'none'`. The session folder holds secrets and an image of your Echo: do not share it.
 
-The Wi-Fi name and password go over the air in plain form, as the Improv standard defines it. The Echo accepts them only while its setup window is open and after a press on its action button. Both modes offer only a device whose Bluetooth name starts with `OpenDot`. Chrome asks you to choose it. The companion shows the name it connected to and stops if it finds two. A name proves nothing about a device, so do this step at home, near the Echo.
+The Wi-Fi name and password go over the air in plain form, as the Improv standard defines it. The Echo accepts them only while its setup window is open and after a press on its action button. Both modes offer only a device whose Bluetooth name starts with `OpenDot`. Chrome asks you to choose it. The companion looks at all devices again twice a second for up to 60 seconds, because a name often arrives later than the service, shows the name it connected to and stops if it finds two. A name proves nothing about a device, so do this step at home, near the Echo.
 
 ## Tests
 
@@ -278,7 +286,7 @@ npx playwright install chromium firefox webkit
 npx playwright test -c playwright.companion.config.ts
 ```
 
-The last command drives the companion's own page in three browsers. The example `simulated_echo` is the real server and engine with the simulator in place of the USB devices; `OPENDOT_SIMULATED_ECHO` names another build of it. WebKit reports a blocked inline style for every `<select>` a page creates under `style-src 'self'`, also for a bare one. The element looks the same with and without the policy, so the policy stays strict. In WebKit the test accepts exactly this report, and one console message for each.
+The last command drives the companion's own page in three browsers. The example `simulated_echo` is the real server and engine with the simulator in place of the USB devices; `OPENDOT_SIMULATED_ECHO` names another build of it. WebKit reports a blocked inline style for every `<select>` a page creates under `style-src 'self'`, also for a bare one. The element looks the same with and without the policy, so the policy stays strict. In WebKit the test accepts exactly this report, and one console message for each. Playwright 1.64 also sometimes never returns from choosing a folder in WebKit (16 of 2000 calls on a bare page), although the page already has the files. There the test stops waiting for that call after 10 s, and the page must still say that the files were read.
 
 Both engines must understand the same session folder. The first command leaves one that the TypeScript engine made, the second opens it with the Rust engine:
 
@@ -295,6 +303,24 @@ With `OPENDOT_KIT_DIR` set to the directory `tools/usb-flasher` of the flasher k
 
 ## Tie to the flasher kit
 
-`plan.json` pins SHA-256 values of the kit: `flasherFits`, `flashTools` and `rebootTools`. They belong to kit commit `786b1a4`. A new kit build needs its new values there, in one commit with a run of all suites with `OPENDOT_KIT_DIR`; until then the tool refuses the new flasher.
+`plan.json` pins SHA-256 values of the kit: `flasherFits`, `flashTools` and `rebootTools`. They belong to kit commit `408cd84`. A new kit build needs its new values there, in one commit with a run of all suites with `OPENDOT_KIT_DIR`; until then the tool refuses the new flasher.
 
-The kit is being changed after `786b1a4`: `attach` takes the SHA-256 of the unit's `idme_nand` volume, a new command `baseline` hands over the saved settings, and `detach` has more conditions. This tool does not send those forms yet. When that kit is final, `shared/plan.json`, both engines and `testkit/device.py` must be changed together. The identity of the unit and the saved settings are already in the session, so no new step is needed.
+This is what the tool uses of that kit beyond plain writes and reads:
+
+| Command | How it is used |
+|---|---|
+| `attach UNIT_SHA256` | with the hash of `idme_nand` from the backup of this session, at every new connection; without a match nothing can be written |
+| `baseline FILE` | before the settings are saved, and before the last step of a rollback |
+| `provision STAGE BACKUP_TAR` | its line about the first backup is compared with the session |
+| `rollback userdata FILE SHA256` | with the first backup that the Echo holds |
+
+### Two different U-Boot files are not supported yet
+
+The kit accepts `uboot_b` only if `uboot_a` holds the same file, and so does this tool: a release has one `uboot` file, and both copies get it. The loader for U-Boot updates over Wi-Fi needs two files, each stamped with its slot. The kit has no command for such a pair at `408cd84`. A file that already carries the stamp of one slot (the text `OpenDot U-Boot 1` with a slot or a build number after it) is refused as the `uboot` of a release, because one of the two copies would then carry the wrong slot. An installation made with this tool therefore starts and updates its system as described, but updates of U-Boot over Wi-Fi cannot be switched on for it without a later step over USB.
+
+When the kit gets that command, these parts change together:
+
+- **Kit.** A command that takes the pair, or an `uboot_b` write that knows its partner: both containers whole, each stamped for its own slot, both from one build, equal apart from the stamp, and both read back. `rollback begin` must accept an Echo where only `uboot_a` was replaced by the new pair, and the way back must accept the two equal files without a stamp that a backup holds.
+- **`plan.json`.** Two roles in place of `uboot`, their entries in the signed list, and the new pins. The order stays: `uboot_a` alone, three cold starts with `fit-sha256`, then `uboot_b`.
+- **Both engines.** The check of a container also reads the stamp; `uboot-b` writes its own file, not that of `uboot-a`; the repair of a torn `uboot_b` in `rollback begin` picks the partner of what `uboot_a` holds.
+- **`testkit/device.py` and the suites.** The same rules in the simulated script, and a power cut between the two writes, before and after the way back is started.

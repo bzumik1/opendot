@@ -1,6 +1,6 @@
 import { ed25519 } from '@noble/curves/ed25519.js'
-import { concat, hex, text, unhex, utf8 } from './bytes'
-import { antiRollback, fdtSize, isFit, properties } from './fdt'
+import { concat, hex, text, unhex, utf8, type Bytes } from './bytes'
+import { antiRollback, everyConfigurationDeclares, fdtHeader, isFit, properties } from './fdt'
 import { capacity, plan } from './plan'
 import { squashfsLength } from './record'
 import { digestSource, load, readAll, type Digest, type Store } from './store'
@@ -50,6 +50,17 @@ export interface Build {
   system: Digest
 }
 
+export const bootFits = (image: Bytes): boolean => {
+  if (image.length === capacity('uboot_a')) return false
+  try {
+    fdtHeader(image)
+    properties(image)
+    return true
+  } catch {
+    return false
+  }
+}
+
 export const checkVersion = async (
   store: Store,
   version: string,
@@ -76,8 +87,7 @@ export const checkVersion = async (
   const system = digests.get(SYSTEM) as Digest
   if (fit.bytes > plan.limits.maxBootFit) refuse(`The boot image of ${version} is too large.`)
   const image = await load(store, `package/${version}/${FIT}`)
-  if (!isFit(image) || fdtSize(image) > image.length) refuse(`The boot image of ${version} is not a FIT.`)
-  properties(image)
+  if (!bootFits(image)) refuse(`The boot image of ${version} is damaged or not a FIT.`)
   const root = await store.open(`package/${version}/${SYSTEM}`)
   if (!root || root.size < 96 || squashfsLength(await root.read(0, 96)) !== root.size) {
     refuse(`The system image of ${version} is cut off or has data behind it.`)
@@ -94,6 +104,33 @@ export const checkVersion = async (
   return { version, fit, system }
 }
 
+export const inspectUboot = (data: Bytes): void => {
+  const size = capacity('uboot_a')
+  if (data.length !== size) refuse(`The U-Boot file must have exactly ${size} bytes.`)
+  if (!isFit(data)) refuse('The U-Boot file is not a FIT.')
+  let versions: number[] = []
+  let everywhere = false
+  try {
+    versions = antiRollback(data)
+    everywhere = everyConfigurationDeclares(data)
+  } catch {
+    refuse('The U-Boot file is damaged.')
+  }
+  if (!everywhere || versions.some((version) => version !== plan.antiRollbackVersion)) {
+    refuse(`The U-Boot file must carry anti-rollback version ${plan.antiRollbackVersion} in every configuration and no other. A higher one would burn a fuse.`)
+  }
+}
+
+const STAMP = utf8('OpenDot U-Boot 1')
+
+export const stamped = (data: Bytes): boolean => {
+  for (let at = data.indexOf(STAMP[0] as number); at >= 0; at = data.indexOf(STAMP[0] as number, at + 1)) {
+    if (!STAMP.every((byte, i) => data[at + i] === byte)) continue
+    if (data[at + 20] !== 0 || data.subarray(at + 32, at + 64).some((byte) => byte !== 0)) return true
+  }
+  return false
+}
+
 export const checkContainer = async (store: Store, path: string, sum: string): Promise<Digest> => {
   const source = await store.open(path)
   if (!source) return refuse('The U-Boot file is missing.')
@@ -105,15 +142,9 @@ export const checkContainer = async (store: Store, path: string, sum: string): P
   }
   if (plan.knownUboot.includes(digest.sha256)) refuse('This is the U-Boot that the Echo already has.')
   const data = await readAll(source)
-  if (!isFit(data)) refuse('The U-Boot file is not a FIT.')
-  let versions: number[] = []
-  try {
-    versions = antiRollback(data)
-  } catch {
-    refuse('The U-Boot file is damaged.')
-  }
-  if (versions.length === 0 || versions.some((version) => version !== plan.antiRollbackVersion)) {
-    refuse(`The U-Boot file must carry anti-rollback version ${plan.antiRollbackVersion} and no other. A higher one would burn a fuse.`)
+  inspectUboot(data)
+  if (stamped(data)) {
+    refuse('This U-Boot file is stamped for one of the two copies. This tool writes one file to both, so it takes only a file without a stamp.')
   }
   return digest
 }

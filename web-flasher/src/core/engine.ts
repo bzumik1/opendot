@@ -1,18 +1,18 @@
 import { ed25519 } from '@noble/curves/ed25519.js'
 import { clean, hex, random, sha, text, utf8, type Bytes } from './bytes'
 import type { Action, Backend, Busy, Host, Snapshot, StepInput } from './backend'
-import { eccOffsets, readManifest, runBackup, ubiSource, verifyBackup } from './backup'
+import { eccOffsets, partPath, readManifest, runBackup, ubiSource, verifyBackup } from './backup'
 import { Fastboot } from './fastboot'
 import { fdtSize } from './fdt'
 import { newJournal, readJournal, writeJournal, type FileEntry, type Journal, type KeyMode, type Manifest } from './journal'
 import {
-  apiKeyFile, checkEnrolment, checkHexKey, checkName, macHash, noiseKey, normalMac, pkcs8, publicHex, readApiKey, sshPrivate, sshPublic,
+  apiKeyFile, checkEnrolment, checkHexKey, checkName, checkSettings, macHash, noiseKey, normalMac, pkcs8, publicHex, readApiKey, sshPrivate, sshPublic,
 } from './keys'
 import { Od1, type Hello, type Outcome, type Tuning } from './od1'
 import {
-  PACKAGE_FILES, FIT, SYSTEM, checkApproved, checkContainer, checkVersion, openApproved, parseSums, versionOk,
+  PACKAGE_FILES, FIT, SYSTEM, bootFits, checkApproved, checkContainer, checkVersion, inspectUboot, openApproved, parseSums, versionOk,
 } from './package'
-import { capacity, expectedAt, plan, stepIndex, type Slot, type Step } from './plan'
+import { capacity, expectedAt, LEFT, plan, stepIndex, type Slot, type Step } from './plan'
 import { planRecord, readRecord, recordImage, type SlotRecord } from './record'
 import { judgeReport, parseReport, type Report } from './report'
 import { LinkLost, Stop } from './stop'
@@ -24,10 +24,19 @@ const LOG_LINES = 300
 const OTA = ['approver.pub', 'control.pub', 'controller.pub', 'device.seed', 'install.pub']
 const PUBLIC = ['approver.pub', 'controller.pub', 'install.pub', 'control.pub'] as const
 const OPTIONAL: Record<string, number> = { 'ha-ca.pem': 65536, 'satellite.args': 4096 }
+const SETTINGS = 'keys/stage/satellite.args'
+const OTHER_ECHO = 'This is not the Echo of this session. This tool changed none of its volumes.'
+const FIRST = 'presave/first.tar'
+const DIFFERS = 'opendot-flash: REFUSED: userdata holds no first backup, and userdata/opendot differs from '
+const NO_FIRST_BACKUP = 'opendot-flash: REFUSED: userdata holds no first backup, provision has changed nothing'
 const backupStep = stepIndex('backup')
 const packageStep = stepIndex('package')
 const keysStep = stepIndex('keys')
 const presaveStep = stepIndex('presave')
+
+const bare = (value: string): string => value.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, '')
+
+const hide = (line: string): string => line.replace(/\b(unit|fingerprint is|idme_nand \d+ bytes) [0-9a-f]{64}/g, '$1 (not shown)')
 
 export const helperLines = (tool: Uint8Array): string[] => {
   const file = '/tmp/opendot-reboot-arg'
@@ -140,7 +149,7 @@ export class Engine implements Backend {
   }
 
   private note(line: string): void {
-    this.log.push(clean(line, 300))
+    this.log.push(clean(hide(line), 300))
     if (this.log.length > LOG_LINES) this.log.splice(0, this.log.length - LOG_LINES)
   }
 
@@ -187,16 +196,48 @@ export class Engine implements Backend {
     }
   }
 
+  private copied(manifest: Manifest): { path: string; bytes: number; sha256: string }[] {
+    return [
+      ...manifest.parts.map((part) => ({ path: partPath(part), bytes: part.bytes, sha256: part.sha256 })),
+      ...Object.entries(this.journal.files)
+        .filter(([path]) => path.startsWith('old/') || path.startsWith('records/back-'))
+        .map(([path, { bytes, sha256 }]) => ({ path, bytes, sha256 })),
+    ]
+  }
+
+  private async mend(second: Store): Promise<void> {
+    const { store } = this.host
+    const manifest = await readManifest(store)
+    if (!manifest) throw new Stop('E_COPY', 'The backup list of this session is missing.')
+    const files = this.copied(manifest)
+    let again = 0
+    for (const [i, { path, bytes, sha256 }] of files.entries()) {
+      if (this.busy) this.working('Checking the second folder', i, files.length)
+      if ((await second.open(path))?.size === bytes) continue
+      const source = await store.open(path)
+      if (source && (await digestSource(source)).sha256 === sha256) await copyFile(store, second, path)
+      const copy = await second.open(path)
+      if (!copy || (await digestSource(copy)).sha256 !== sha256) {
+        throw new Stop('E_COPY', `The second folder has no whole ${path}, and it could not be copied again. Choose another folder, or type ONE COPY to go on without it.`)
+      }
+      again++
+    }
+    const sums = 'backup/SHA256SUMS'
+    if ((await second.open(sums))?.size !== (await store.open(sums))?.size) await copyFile(store, second, sums)
+    if (again > 0) this.note(`${again} files were missing or cut off in the second folder and were copied again`)
+  }
+
   private async sync(second: Store): Promise<void> {
     const { store } = this.host
     await this.ownFolder(second)
     try {
-      for (const path of ['package/uboot', 'presave/opendot.tar']) {
+      await this.mend(second)
+      for (const path of ['package/uboot', 'presave/opendot.tar', FIRST]) {
         if (await store.open(path)) await copyFile(store, second, path)
       }
       await writeJournal(second, this.journal)
-    } catch {
-      throw new Stop('E_COPY', 'The second folder could not be written.')
+    } catch (error) {
+      throw error instanceof Stop && error.code === 'E_COPY' ? error : new Stop('E_COPY', 'The second folder could not be written.')
     }
     this.mirrored = true
   }
@@ -333,6 +374,7 @@ export class Engine implements Backend {
       if (role.startsWith('package/') && this.journal.position > packageStep) {
         throw new Stop('E_STATE', 'Go back to the release step to change the release.')
       }
+      if (target.path === SETTINGS) checkSettings(await source.read(0, source.size))
       const writer = await this.host.store.create(target.path)
       for (let at = 0; at < source.size; at += plan.limits.nandChunk) {
         await writer.write(await source.read(at, Math.min(plan.limits.nandChunk, source.size - at)))
@@ -395,7 +437,7 @@ export class Engine implements Backend {
   private async sameUnit(hello: Hello): Promise<void> {
     if (this.unit === hello.boot) return
     if (!(await this.holds('idme_nand', this.journal.volumes.idme_nand ?? ''))) {
-      throw new Stop('E_DEVICE', 'This is not the Echo of this session. This tool wrote nothing to it.')
+      throw new Stop('E_DEVICE', OTHER_ECHO)
     }
     this.unit = hello.boot
   }
@@ -406,7 +448,7 @@ export class Engine implements Backend {
     const now = await od.get('chunk', read.size, read.sha256)
     await od.remove('chunk')
     if (compareIdme(await ubiSource(this.host.store, manifest).read(peb * RAW_PEB, RAW_PEB), now) === 'different') {
-      throw new Stop('E_DEVICE', 'This is not the Echo of this session. This tool wrote nothing to it.')
+      throw new Stop('E_DEVICE', OTHER_ECHO)
     }
   }
 
@@ -523,26 +565,49 @@ export class Engine implements Backend {
   }
 
   private async settle(od: Od1): Promise<Hello> {
-    const outcome = await od.drain((line) => this.working(line, 0, 0, true))
+    const outcome = await od.drain((line) => this.working(clean(hide(line).replace('opendot-flash: ', '')), 0, 0, true))
     if (outcome) for (const line of outcome.lines) this.note(line)
     return od.hello()
   }
 
   private async flash(args: string[], label: string, danger = true): Promise<Outcome> {
     this.working(label, 0, 0, danger)
-    const outcome = await this.serial().flash(args, (line) => this.working(clean(line.replace('opendot-flash: ', '')), 0, 0, danger))
+    const outcome = await this.serial().flash(args, (line) => this.working(clean(hide(line).replace('opendot-flash: ', '')), 0, 0, danger))
     for (const line of outcome.lines) this.note(line)
     return outcome
   }
 
   private async must(args: string[], label: string, wanted: string[], danger = true): Promise<Outcome> {
-    const outcome = await this.flash(args, label, danger)
+    return this.passed(await this.flash(args, label, danger), wanted)
+  }
+
+  private passed(outcome: Outcome, wanted: string[]): Outcome {
     const missing = wanted.filter((line) => !outcome.lines.includes(`opendot-flash: ${line}`))
     if (outcome.code !== 0 || missing.length > 0) {
       const reason = outcome.lines.findLast((line) => /REFUSED|FAILED/.test(line)) ?? outcome.lines.at(-1) ?? 'no answer'
-      throw new Stop(outcome.code === null ? 'E_NOJOB' : 'E_FLASH', reason.replace('opendot-flash: ', ''))
+      throw new Stop(outcome.code === null ? 'E_NOJOB' : 'E_FLASH', hide(reason).replace('opendot-flash: ', ''))
     }
     return outcome
+  }
+
+  private async confirmUnit(label: string, danger: boolean): Promise<Outcome> {
+    const unit = this.journal.volumes.idme_nand
+    if (!unit) throw new Stop('E_STATE', 'The identity of the Echo was not read from the backup yet.')
+    const outcome = await this.flash(['attach', unit], label, danger)
+    if (outcome.lines.some((line) => line.includes('this is another unit'))) throw new Stop('E_DEVICE', OTHER_ECHO)
+    return this.passed(outcome, ['MTD flags 0x0 for mtd0 to mtd6 and 0x400 for mtd7, no write guard', `unit ${unit}`])
+  }
+
+  private async firstBackup(od: Od1): Promise<{ file: string; size: number; sha256: string } | null> {
+    const file = `first-${hex(random(4))}.tar`
+    const outcome = await this.flash(['baseline', od.path(file)], 'Looking for the first backup of the settings on the Echo', false)
+    if (outcome.code === 1 && outcome.lines.includes(NO_FIRST_BACKUP)) return null
+    this.passed(outcome, [])
+    const read = await od.stat(file)
+    if (!read || !outcome.lines.includes(`opendot-flash: first backup of userdata/opendot: SHA-256 ${read.sha256} ${od.path(file)}`)) {
+      throw new Stop('E_FLASH', 'The first backup of the settings could not be read from the Echo.')
+    }
+    return { file, ...read }
   }
 
   private proof(volume: string, bytes: number, sum: string): string {
@@ -633,6 +698,9 @@ export class Engine implements Backend {
     if (journal.idmePeb === null) refuse('The identity volume is empty.')
     for (const slot of ['a', 'b']) {
       if (!plan.knownUboot.includes(this.file(`old/uboot_${slot}`).sha256)) refuse(`uboot_${slot} is not a U-Boot that this kit knows.`)
+      for (const name of [`uboot_${slot}`, `boot_${slot}`]) {
+        if (!(await this.bringsBack(name))) refuse(`The flasher would not take ${name} from the backup back.`)
+      }
     }
     const found = readRecord(await load(store, 'old/cache'))
     if (!found) return refuse('The slot record is missing or its two copies differ.')
@@ -654,6 +722,17 @@ export class Engine implements Backend {
       if (journal.copy !== null) journal.position = resume - 1
     }
     await this.advance('Way back prepared from the backup')
+  }
+
+  private async bringsBack(name: string): Promise<boolean> {
+    const image = await load(this.host.store, `old/${name}`)
+    if (name.startsWith('boot_')) return bootFits(image)
+    try {
+      inspectUboot(image)
+      return true
+    } catch {
+      return false
+    }
   }
 
   private async fitDigest(path: string): Promise<string> {
@@ -681,9 +760,7 @@ export class Engine implements Backend {
       await this.ownFolder(second)
       const manifest = await verifyBackup(store)
       const paths = [
-        'backup/manifest.json', 'backup/SHA256SUMS',
-        ...manifest.parts.map((part) => `backup/mtd${part.mtd}/${String(part.index).padStart(4, '0')}`),
-        ...Object.keys(this.journal.files).filter((path) => path.startsWith('old/') || path.startsWith('records/back-')),
+        'backup/manifest.json', 'backup/SHA256SUMS', ...this.copied(manifest).map(({ path }) => path),
       ]
       for (const [i, path] of paths.entries()) {
         this.working('Making the second copy', i, paths.length)
@@ -718,7 +795,7 @@ export class Engine implements Backend {
     if (a.fit.sha256 === b.fit.sha256 || a.system.sha256 === b.system.sha256) {
       throw new Stop('E_PACKAGE', 'The two builds hold the same image, so a start could not prove which slot ran.')
     }
-    const uboot = await checkContainer(store, 'package/uboot', ubootSha.trim().toLowerCase())
+    const uboot = await checkContainer(store, 'package/uboot', bare(ubootSha).toLowerCase())
     journal.package = { a, b, uboot }
     for (const [slot, build] of [['a', a], ['b', b]] as const) {
       const boot = `package/${build.version}/${FIT}`
@@ -777,7 +854,7 @@ export class Engine implements Backend {
     if (macHash(journal.nonce, mac) !== journal.reports[0]?.mac) {
       throw new Stop('E_KEYS', 'This is not the Wi-Fi address of the Echo that gave the report at the start.')
     }
-    const name = (input.name ?? '').trim()
+    const name = bare(input.name ?? '')
     if (name) {
       checkName(name)
       await save(store, 'keys/stage/name', utf8(`${name}\n`))
@@ -786,7 +863,7 @@ export class Engine implements Backend {
     }
     let approver: string
     if (keys.mode === 'no-updates') {
-      approver = checkHexKey(utf8(`${(input.approver ?? '').trim()}\n`), 'The approver key')
+      approver = checkHexKey(utf8(`${bare(input.approver ?? '')}\n`), 'The approver key')
     } else {
       const files = {} as Record<(typeof PUBLIC)[number], Bytes>
       for (const file of PUBLIC) {
@@ -810,6 +887,7 @@ export class Engine implements Backend {
     for (const file of names) {
       const source = await store.open(`keys/stage/${file}`)
       if (!source) continue
+      if (file === 'satellite.args') checkSettings(await load(store, SETTINGS, 4096))
       const { bytes, sha256 } = await digestSource(source)
       keys.stage.push({ name: file, bytes, sha256 })
     }
@@ -846,7 +924,7 @@ export class Engine implements Backend {
     return manifest
   }
 
-  private async attach(od: Od1, hello: Hello, input: StepInput): Promise<void> {
+  private async attach(od: Od1, hello: Hello, input: StepInput): Promise<Outcome> {
     const { journal } = this
     const { boot } = hello
     if (journal.attached) this.sealed()
@@ -869,13 +947,21 @@ export class Engine implements Backend {
     }
     if (untouched) await this.paired(input)
     this.sealed()
-    await this.must(['attach'], 'Opening the flash', [])
+    const status = await this.confirmUnit('Opening the flash', true)
     try {
       await this.sameUnit(hello)
+      return status
     } catch (error) {
       if (!(error instanceof LinkLost)) await this.must(['detach'], 'Closing the flash', [])
       throw error
     }
+  }
+
+  private async reopen(od: Od1, hello: Hello, input: StepInput): Promise<Outcome> {
+    if (!hello.attached) return this.attach(od, hello, input)
+    await this.sameUnit(hello)
+    if (!this.kitChecked) await this.checkKit()
+    return this.confirmUnit('Checking the flash', false)
   }
 
   private async openFlash(input: StepInput): Promise<void> {
@@ -885,12 +971,9 @@ export class Engine implements Backend {
     await this.follow()
     const hello = await this.settle(od)
     if (hello.rolling !== null) throw new Stop('E_STATE', 'A rollback is in progress on the Echo.')
-    if (!hello.attached) await this.attach(od, hello, input)
-    else if (!journal.attached) throw new Stop('E_DEVICE', 'Another session has opened the flash of this Echo. Go on with the folder of that session. Restart the Echo only if no write was interrupted.')
-    else await this.sameUnit(hello)
-    if (!this.kitChecked) await this.checkKit()
+    if (hello.attached && !journal.attached) throw new Stop('E_DEVICE', 'Another session has opened the flash of this Echo. Go on with the folder of that session. Restart the Echo only if no write was interrupted.')
+    const status = await this.reopen(od, hello, input)
     const expected = expectedAt(journal.position)
-    const status = await this.must(['status'], 'Checking the flash', ['MTD flags 0x0 for mtd0 to mtd6 and 0x400 for mtd7, no write guard'], false)
     const torn = journal.started && step.kind === 'write' ? step.volume : undefined
     const emptied = torn?.startsWith('system_') ? torn.replace('system_', 'boot_') : undefined
     for (const { id, name } of plan.volumes) {
@@ -942,15 +1025,19 @@ export class Engine implements Backend {
       throw new Stop('E_DEVICE', 'The Wi-Fi address on the flash is not the one of the report. No volume was changed.')
     }
     if (read.ota && journal.keys?.mode === 'no-updates') {
-      throw new Stop('E_KEYS', 'This Echo already takes updates over Wi-Fi. Go the way with update keys, or its keys would not fit any more.')
+      throw new Stop('E_KEYS', 'This Echo already takes updates over Wi-Fi. Its keys would not fit any more. Go back to the old software, then start a new session and choose the way with update keys.')
     }
+    const first = await this.firstBackup(od)
+    if (first) this.note('An earlier installation wrote keys to this Echo and kept the settings from before it. Once new keys are written, the way back brings back those settings')
     if (!known || (journal.provision === 'no' && journal.presave)) {
-      const data = await od.get('presave.tar', read.size, read.sha256)
+      const { file, size, sha256 } = first ?? { file: 'presave.tar', ...read }
+      const data = await od.get(file, size, sha256)
       await save(store, 'presave/opendot.tar', data)
     } else if (!journal.presave) {
       journal.provision = 'started'
     }
     await od.remove('presave.tar')
+    if (first) await od.remove(first.file)
     const { sha256, bytes } = await this.keep('presave/opendot.tar', 'presave/opendot.tar', 0)
     await this.twice((second) => copyFile(store, second, 'presave/opendot.tar'))
     journal.presave = { bytes, sha256, boot: this.openBoot as string, ota: read.ota }
@@ -986,27 +1073,29 @@ export class Engine implements Backend {
     await this.paired(input)
     this.sealed()
     const tar = `saved-${hex(random(4))}.tar`
-    await this.must(['provision', od.path('stage'), od.path(tar)], 'Writing the keys', [
+    const { lines } = await this.must(['provision', od.path('stage'), od.path(tar)], 'Writing the keys', [
       ...stage.map((file) => `VERIFIED userdata/opendot/${file.name}`),
       'VERIFIED techo5-linux unchanged',
     ])
     await od.remove('stage')
     await od.remove(tar)
+    const kept = lines.map((line) => /first backup of userdata\/opendot.*: SHA-256 ([0-9a-f]{64}) /.exec(line)?.[1]).find((sum) => sum)
+    if (kept !== journal.presave?.sha256) this.note('The Echo keeps another first backup of its settings than this session. The way back uses the one on the Echo')
     journal.provision = 'done'
     await this.advance('userdata/opendot VERIFIED, techo5-linux unchanged')
     return true
   }
 
-  private async send(od: Od1, path: string, label: string): Promise<{ file: string; entry: FileEntry }> {
+  private async send(od: Od1, path: string, label: string): Promise<{ file: string; sum: string; bytes: number }> {
     const entry = this.file(path)
     const source = await this.host.store.open(entry.path)
     if (!source) throw new Stop('E_FILE', `${path} is missing in the session folder.`)
-    if (/uboot/.test(path) && !plan.knownUboot.includes(entry.sha256)) await checkContainer(this.host.store, entry.path, entry.sha256)
+    if (path.includes('uboot')) inspectUboot(await load(this.host.store, entry.path))
     if ((await od.put('image', source, (done) => this.working(label, done, source.size))) !== entry.sha256) {
       await od.remove('image')
       throw new Stop('E_FILE', `${path} was changed on the disk. Nothing was written from it.`)
     }
-    return { file: od.path('image'), entry }
+    return { file: od.path('image'), sum: entry.sha256, bytes: entry.bytes }
   }
 
   private async write(step: Step): Promise<void> {
@@ -1097,9 +1186,7 @@ export class Engine implements Backend {
     const od = this.serial()
     await this.follow()
     const hello = await this.settle(od)
-    if (!hello.attached) await this.attach(od, hello, {})
-    else await this.sameUnit(hello)
-    if (!this.kitChecked) await this.checkKit()
+    await this.reopen(od, hello, {})
     if (!journal.started) {
       journal.started = true
       await this.persist()
@@ -1117,15 +1204,30 @@ export class Engine implements Backend {
         return
       }
       const path = step === 'cache saved' ? 'old/cache'
-        : step === 'userdata' ? 'presave/opendot.tar'
+        : step === 'userdata' ? (journal.files[FIRST] ? FIRST : 'presave/opendot.tar')
         : step.startsWith('cache only ') ? `records/back-${step.slice(11)}`
         : `old/${step}`
       const volume = step.split(' ')[0] as string
       if (volume !== 'userdata' && !plan.writable.includes(volume)) throw new Stop('E_STATE', `The Echo named an unknown rollback step: ${step}`)
-      const { file, entry } = await this.send(od, path, `Copying the old ${volume} to the memory of the Echo`)
-      const done = volume === 'userdata' ? 'VERIFIED userdata/opendot restored, techo5-linux unchanged' : this.proof(volume, entry.bytes, entry.sha256)
-      await this.must(['rollback', volume, file, entry.sha256], `Bringing back ${volume}`, [done])
-      await od.remove('image')
+      const first = step === 'userdata' ? await this.firstBackup(od) : null
+      if (step === 'userdata' && !first && journal.provision !== 'done') {
+        this.note('The Echo holds no first backup of its settings, so writing the keys changed nothing')
+        return
+      }
+      if (first && first.sha256 !== journal.presave?.sha256) await this.keepFirst(od, first)
+      const { file, sum, bytes } = first
+        ? { file: od.path(first.file), sum: first.sha256, bytes: first.size }
+        : await this.send(od, path, `Copying the old ${volume} to the memory of the Echo`)
+      const done = volume === 'userdata' ? 'VERIFIED userdata/opendot restored, techo5-linux unchanged' : this.proof(volume, bytes, sum)
+      const outcome = await this.flash(['rollback', volume, file, sum], `Bringing back ${volume}`)
+      if (step === 'userdata' && !first && outcome.code === 1 && outcome.lines.some((line) => line.startsWith(DIFFERS))) {
+        await od.remove('image')
+        journal.verified.push(`Way back: ${LEFT}`)
+        await this.persist()
+        return
+      }
+      this.passed(outcome, [done])
+      await od.remove(first?.file ?? 'image')
       journal.verified.push(`Way back: ${done}`)
       await this.persist()
       next = (await od.hello()).rolling
@@ -1133,11 +1235,23 @@ export class Engine implements Backend {
     }
   }
 
+  private async keepFirst(od: Od1, first: { file: string; size: number; sha256: string }): Promise<void> {
+    const { store } = this.host
+    const known = this.journal.files[FIRST]?.sha256
+    await save(store, FIRST, await od.get(first.file, first.size, first.sha256))
+    const { sha256 } = await this.keep(FIRST, FIRST, 0)
+    if (sha256 !== first.sha256) throw new Stop('E_DISK', `${FIRST} was not saved as the Echo sent it.`)
+    await this.twice((second) => copyFile(store, second, FIRST))
+    if (known !== sha256) await this.persist()
+    this.confirmed(['presave/'])
+    this.sealed()
+  }
+
   private async beginRollback(od: Od1): Promise<string> {
     const first = await this.flash(['rollback', 'begin'], 'Starting the way back')
     if (first.code !== 0) {
       if (!first.lines.some((line) => line.includes('uboot_b is not complete'))) {
-        throw new Stop('E_FLASH', (first.lines.at(-1) ?? 'no answer').replace('opendot-flash: ', ''))
+        throw new Stop('E_FLASH', hide(first.lines.at(-1) ?? 'no answer').replace('opendot-flash: ', ''))
       }
       let held: string | null = null
       for (const path of ['new/uboot', 'old/uboot_a']) {
@@ -1149,8 +1263,8 @@ export class Engine implements Backend {
       if (!held) {
         throw new Stop('E_UBOOT', 'uboot_b is not complete and uboot_a holds an unknown U-Boot. Keep the power on and ask for help before you do anything else.')
       }
-      const { file, entry } = await this.send(od, held, 'Copying U-Boot to the memory of the Echo')
-      await this.must(['write', 'uboot_b', file, entry.sha256], 'Repairing uboot_b', [this.proof('uboot_b', entry.bytes, entry.sha256)])
+      const { file, sum, bytes } = await this.send(od, held, 'Copying U-Boot to the memory of the Echo')
+      await this.must(['write', 'uboot_b', file, sum], 'Repairing uboot_b', [this.proof('uboot_b', bytes, sum)])
       await od.remove('image')
       await this.must(['rollback', 'begin'], 'Starting the way back', [])
     }

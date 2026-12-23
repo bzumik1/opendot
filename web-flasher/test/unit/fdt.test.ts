@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'vitest'
-import { be, build } from './fit'
-import { antiRollback, fdtSize, isFit, properties } from '../../src/core/fdt'
+import { be, build, tree, uboot } from './fit'
+import { antiRollback, everyConfigurationDeclares, fdtHeader, fdtSize, isFit, properties } from '../../src/core/fdt'
 
 describe('flat device tree reader', () => {
   test('reads a property and the anti-rollback value', () => {
@@ -54,5 +54,53 @@ describe('flat device tree reader', () => {
     const long = build(1)
     long[40 + 8 + 4 + 3] = 0xff
     expect(() => properties(long)).toThrow('cut off')
+  })
+})
+
+describe('the checks of the flasher kit', () => {
+  const two = be(2)
+
+  test('the header must fit the file', () => {
+    const good = uboot(two)
+    expect(fdtHeader(good).total).toBe(good.length)
+    const wrong = (at: number, value: number): Uint8Array => {
+      const data = Uint8Array.from(good)
+      data.set(be(value), at)
+      return data
+    }
+    expect(() => fdtHeader(wrong(4, good.length + 1))).toThrow('cut off')
+    expect(() => fdtHeader(wrong(20, 16))).toThrow('another version')
+    for (const [at, value] of [[8, 36], [8, 42], [12, 36], [32, good.length], [36, good.length]] as const) {
+      expect(() => fdtHeader(wrong(at, value)), `${at}`).toThrow('bad FIT header')
+    }
+  })
+
+  test('every configuration must declare its own version', () => {
+    expect(everyConfigurationDeclares(uboot(two))).toBe(true)
+    expect(everyConfigurationDeclares(uboot(two, two))).toBe(true)
+    expect(everyConfigurationDeclares(uboot(two, null))).toBe(false)
+    expect(everyConfigurationDeclares(uboot(null, two))).toBe(false)
+    expect(everyConfigurationDeclares(uboot())).toBe(false)
+  })
+
+  test('a version somewhere else does not count', () => {
+    const version = { 'anti-rollback-version': two }
+    expect(everyConfigurationDeclares(tree({ props: version }))).toBe(false)
+    expect(everyConfigurationDeclares(tree({ children: { configurations: { props: version, children: { 'conf-1': {} } } } }))).toBe(false)
+    expect(everyConfigurationDeclares(tree({ children: { configurations: { children: { 'conf-1': { children: { deep: { props: version } } } } } } }))).toBe(false)
+    expect(everyConfigurationDeclares(tree({ children: { configurations: { children: { 'conf-2': { props: version } } } } }))).toBe(false)
+  })
+
+  test('refuses damage', () => {
+    const good = uboot(two)
+    const padded = (byte: number): Uint8Array => Uint8Array.from([...good, 0, 0, byte])
+    expect(everyConfigurationDeclares(padded(0))).toBe(true)
+    expect(() => everyConfigurationDeclares(padded(1))).toThrow('data behind the FIT')
+    expect(() => everyConfigurationDeclares(tree({}, { early: two }))).toThrow('bad FIT property')
+    expect(() => everyConfigurationDeclares(tree({ children: { 'a/b': {} } }))).toThrow('bad node name')
+    expect(() => everyConfigurationDeclares(tree({ children: { ['n'.repeat(64)]: {} } }))).toThrow('bad node name')
+    const many = Object.fromEntries(Array.from({ length: 260 }, (_, i) => [`n${i}`, {}]))
+    expect(() => everyConfigurationDeclares(tree({ children: many }))).toThrow('too many parts')
+    for (let length = 40; length < good.length; length++) expect(() => everyConfigurationDeclares(good.subarray(0, length))).toThrow()
   })
 })

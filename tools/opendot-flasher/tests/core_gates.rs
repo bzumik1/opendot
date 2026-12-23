@@ -109,6 +109,64 @@ fn another_echo_is_refused_before_the_flash_is_opened_for_writing() {
 }
 
 #[test]
+fn another_echo_behind_an_equal_flash_image_is_refused_by_its_fingerprint() {
+    let bench = stages().from("attach-1");
+    flip(&bench.base.join("vol/idme_nand"), 700);
+    let engine = bench.engine().unwrap();
+    link(&engine, LinkKind::Serial).unwrap();
+    assert_eq!(
+        code(step(&engine, "forward/attach-1", StepInput::default())),
+        "E_DEVICE"
+    );
+    assert!(!bench.base.join("root/sys/class/ubi/ubi0").exists());
+    let shown = serde_json::to_string(&engine.snapshot()).unwrap();
+    for data in [bench.volume("idme_nand"), bench.original("idme_nand")] {
+        assert!(!shown.contains(&hex_sha(&data)));
+    }
+}
+
+#[test]
+fn a_fingerprint_is_hidden_and_other_sums_are_not() {
+    let sum = "0123456789abcdef".repeat(4);
+    for (line, wanted) in [
+        (format!("unit {sum}"), "unit (not shown)".to_owned()),
+        (
+            format!("this is another unit, its fingerprint is {sum}; stop"),
+            "this is another unit, its fingerprint is (not shown); stop".to_owned(),
+        ),
+        (
+            format!("boot_a SHA-256 {sum}"),
+            format!("boot_a SHA-256 {sum}"),
+        ),
+        (format!("unit {}", &sum[1..]), format!("unit {}", &sum[1..])),
+    ] {
+        assert_eq!(opendot_flasher::core::engine::hide(&line), wanted);
+    }
+}
+
+#[test]
+fn satellite_args_that_set_an_output_are_refused() {
+    let bench = Bench::new();
+    let engine = bench.engine().unwrap();
+    bench.drive(&engine, Some("keys")).unwrap();
+    let file = bench.session.join("keys/stage/satellite.args");
+    for text in [
+        "--output=x\n",
+        "--volume=1\n\t --Output x\n",
+        "--mic=Speaker0\n",
+    ] {
+        assert_eq!(
+            code(put(&engine, "stage/satellite.args", text.as_bytes())),
+            "E_KEYS",
+            "{text}"
+        );
+        assert!(!file.exists());
+    }
+    put(&engine, "stage/satellite.args", b"--gain=2\n").unwrap();
+    assert!(file.exists());
+}
+
+#[test]
 fn a_flash_changed_behind_the_back_of_the_session_is_refused() {
     let bench = stages().from("attach-2");
     flip(&bench.base.join("vol/boot_b"), 600);

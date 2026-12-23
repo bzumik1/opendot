@@ -96,10 +96,6 @@ fn during_uboot_b_the_way_back_still_works() {
 
 #[test]
 fn during_provision_the_first_saved_settings_stay_the_ones_to_go_back_to() {
-    if std::env::var_os("OPENDOT_KIT_DIR").is_some() {
-        println!("skipped: the provision fault exists only in the simulated script");
-        return;
-    }
     let bench = stages().from("attach-1");
     let before = bench.userdata();
     let saved = || std::fs::read(bench.session.join("presave/opendot.tar")).unwrap();

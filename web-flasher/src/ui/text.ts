@@ -289,6 +289,7 @@ export const t = {
     checkText: 'Start the Echo, open an SSH session and run the command.',
     doneTitle: 'The old software runs again',
     doneText: 'The Echo is back to the state of your backup. Keep the backup folder.',
+    settingsLeft: 'The settings in userdata/opendot were not brought back: the Echo has no first backup any more, and its settings differ from the saved ones. Everything else is written. Keep the session folder. The saved settings are in presave/first.tar, or in presave/opendot.tar if there is no such file.',
     keysUnchanged: 'The keys were never written, so userdata stays as it is.',
   },
   finish: {
