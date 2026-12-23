@@ -100,6 +100,45 @@ pub fn device_name(advertised: Option<&str>) -> Option<String> {
     (name.starts_with("OpenDot") && name.len() <= 32 && plain).then(|| name.to_owned())
 }
 
+pub struct Nearby<K> {
+    pub id: K,
+    pub offers_setup: bool,
+    pub name: Option<String>,
+}
+
+pub const SETTLE: Duration = Duration::from_secs(5);
+
+pub fn find_echo<K: PartialEq>(
+    limit: Duration,
+    look: &mut dyn FnMut() -> Outcome<(Duration, Vec<Nearby<K>>)>,
+) -> Outcome<(K, String)> {
+    let mut found: Vec<(K, String)> = Vec::new();
+    loop {
+        let (elapsed, devices) = look()?;
+        for device in devices.into_iter().filter(|device| device.offers_setup) {
+            if let Some(name) = device_name(device.name.as_deref())
+                && !found.iter().any(|(known, _)| *known == device.id)
+            {
+                found.push((device.id, name));
+            }
+        }
+        if found.len() > 1 {
+            return Err(Stop::new(
+                "E_WIFI",
+                "More than one OpenDot Echo offers the Wi-Fi setup service. Switch the others off and try again.",
+            ));
+        }
+        if elapsed >= limit || (elapsed > SETTLE && !found.is_empty()) {
+            return found.pop().ok_or_else(|| {
+                Stop::new(
+                    "E_WIFI",
+                    "No Echo whose name starts with OpenDot was found by Bluetooth. Come closer and try again.",
+                )
+            });
+        }
+    }
+}
+
 pub fn provision(
     link: &mut dyn Gatt,
     ssid: &str,

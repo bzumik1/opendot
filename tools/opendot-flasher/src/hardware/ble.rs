@@ -1,5 +1,5 @@
 use crate::api::{Outcome, Stop};
-use crate::core::improv::{self, Gatt, Limits, Notification};
+use crate::core::improv::{self, Gatt, Limits, Nearby, Notification};
 use btleplug::api::{
     Central, Characteristic, Manager as _, Peripheral as _, ScanFilter, WriteType,
 };
@@ -34,57 +34,45 @@ pub fn connect(limits: &Limits, on_state: &mut dyn FnMut(&str)) -> Outcome<BleGa
         .enable_time()
         .build()
         .map_err(fail)?;
-    let wait = limits.connect;
-    let (peripheral, characteristics, name) = runtime.block_on(async {
+    let service = parse(improv::SERVICE);
+    let adapter = runtime.block_on(async {
         let manager = Manager::new().await.map_err(fail)?;
         let adapters: Vec<Adapter> = manager.adapters().await.map_err(fail)?;
-        let adapter = adapters
-            .into_iter()
-            .next()
-            .ok_or_else(|| Stop::new("E_WIFI", "This computer has no Bluetooth adapter that can be used."))?;
-        let service = parse(improv::SERVICE);
+        let adapter = adapters.into_iter().next().ok_or_else(|| {
+            Stop::new(
+                "E_WIFI",
+                "This computer has no Bluetooth adapter that can be used.",
+            )
+        })?;
         adapter
-            .start_scan(ScanFilter { services: vec![service] })
+            .start_scan(ScanFilter {
+                services: vec![service],
+            })
             .await
             .map_err(fail)?;
-        let started = Instant::now();
-        let mut found: Vec<(Peripheral, String)> = Vec::new();
-        while started.elapsed() < wait && found.len() < 2 {
+        Ok::<_, Stop>(adapter)
+    })?;
+    let started = Instant::now();
+    let found = improv::find_echo(limits.connect, &mut || {
+        runtime.block_on(async {
             tokio::time::sleep(Duration::from_millis(500)).await;
+            let mut devices = Vec::new();
             for peripheral in adapter.peripherals().await.map_err(fail)? {
-                let name = peripheral
-                    .properties()
-                    .await
-                    .ok()
-                    .flatten()
-                    .filter(|properties| properties.services.contains(&service))
-                    .and_then(|properties| improv::device_name(properties.local_name.as_deref()));
-                if let Some(name) = name
-                    && !found.iter().any(|(known, _)| known.id() == peripheral.id())
-                {
-                    found.push((peripheral, name));
+                if let Ok(Some(properties)) = peripheral.properties().await {
+                    devices.push(Nearby {
+                        id: peripheral.id(),
+                        offers_setup: properties.services.contains(&service),
+                        name: properties.local_name,
+                    });
                 }
             }
-            if found.len() == 1 && started.elapsed() > Duration::from_secs(5) {
-                break;
-            }
-        }
+            Ok((started.elapsed(), devices))
+        })
+    });
+    let (peripheral, characteristics, name) = runtime.block_on(async {
         let _ = adapter.stop_scan().await;
-        let (peripheral, name) = match found.len() {
-            0 => {
-                return Err(Stop::new(
-                    "E_WIFI",
-                    "No Echo whose name starts with OpenDot was found by Bluetooth. Come closer and try again.",
-                ));
-            }
-            1 => found.remove(0),
-            _ => {
-                return Err(Stop::new(
-                    "E_WIFI",
-                    "More than one OpenDot Echo offers the Wi-Fi setup service. Switch the others off and try again.",
-                ));
-            }
-        };
+        let (id, name) = found?;
+        let peripheral = adapter.peripheral(&id).await.map_err(fail)?;
         peripheral.connect().await.map_err(fail)?;
         peripheral.discover_services().await.map_err(fail)?;
         let characteristics = peripheral.characteristics().into_iter().collect::<Vec<_>>();

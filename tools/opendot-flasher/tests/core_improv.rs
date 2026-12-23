@@ -139,6 +139,86 @@ fn only_a_device_named_opendot_is_taken() {
     );
 }
 
+type Pass<'a> = &'a [(u8, bool, Option<&'a str>)];
+
+fn search(passes: &[Pass]) -> (Outcome<(u8, String)>, usize) {
+    let mut looks = 0;
+    let found = find_echo(Duration::from_secs(20), &mut || {
+        let devices = passes[looks.min(passes.len() - 1)]
+            .iter()
+            .map(|(id, offers_setup, name)| Nearby {
+                id: *id,
+                offers_setup: *offers_setup,
+                name: name.map(str::to_owned),
+            })
+            .collect();
+        looks += 1;
+        Ok((Duration::from_secs(looks as u64), devices))
+    });
+    (found, looks)
+}
+
+#[test]
+fn an_echo_whose_name_arrives_late_is_still_found() {
+    let (found, looks) = search(&[
+        &[],
+        &[(7, true, None)],
+        &[(7, true, Some(""))],
+        &[(7, true, None)],
+        &[(7, true, None)],
+        &[(7, true, None)],
+        &[(7, true, None)],
+        &[(7, true, Some("OpenDot kitchen"))],
+    ]);
+    assert_eq!(found.unwrap(), (7, "OpenDot kitchen".to_owned()));
+    assert_eq!(looks, 8);
+}
+
+#[test]
+fn an_echo_whose_service_arrives_after_its_name_is_still_found() {
+    let (found, _) = search(&[
+        &[(7, false, Some("OpenDot kitchen"))],
+        &[(7, true, Some("OpenDot kitchen"))],
+    ]);
+    assert_eq!(found.unwrap().0, 7);
+}
+
+#[test]
+fn an_echo_that_is_seen_again_and_again_counts_once() {
+    let (found, looks) = search(&[&[(7, true, Some("OpenDot kitchen"))]]);
+    assert_eq!(found.unwrap().0, 7);
+    assert_eq!(looks, 6);
+}
+
+#[test]
+fn a_second_echo_whose_name_arrives_late_is_not_overlooked() {
+    let (found, looks) = search(&[
+        &[(7, true, Some("OpenDot kitchen")), (8, true, None)],
+        &[(7, true, Some("OpenDot kitchen")), (8, true, None)],
+        &[
+            (7, true, Some("OpenDot kitchen")),
+            (8, true, Some("OpenDot hall")),
+        ],
+    ]);
+    let stop = found.unwrap_err();
+    assert_eq!(stop.code, "E_WIFI");
+    assert!(stop.text.contains("More than one"), "{}", stop.text);
+    assert_eq!(looks, 3);
+}
+
+#[test]
+fn other_devices_are_never_taken_and_the_search_ends() {
+    let (found, looks) = search(&[&[
+        (1, true, Some("Lamp")),
+        (2, false, Some("OpenDot kitchen")),
+        (3, true, None),
+    ]]);
+    let stop = found.unwrap_err();
+    assert_eq!(stop.code, "E_WIFI");
+    assert!(stop.text.starts_with("No Echo"), "{}", stop.text);
+    assert_eq!(looks, 20);
+}
+
 #[test]
 fn bad_names_and_passwords_never_reach_the_echo() {
     assert!(wifi_packet("", "password1").is_err());
