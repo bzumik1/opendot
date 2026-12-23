@@ -16,3 +16,6 @@ lto = true
 codegen-units = 1
 opt-level = "s"
 panic = "abort"
+
+[dev-dependencies]
+opendot-peripherals = { path = "../../peripherals" }

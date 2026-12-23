@@ -1,3 +1,5 @@
+#[cfg(unix)]
+pub mod board;
 pub mod checked_switch;
 pub mod cpld;
 pub mod cpld_sysfs;

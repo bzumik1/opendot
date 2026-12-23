@@ -13,4 +13,12 @@ name = "opendot-accel"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "opendot-peripherals",
+]
+
+[[package]]
+name = "opendot-peripherals"
+version = "0.1.0"
+dependencies = [
+ "libc",
 ]

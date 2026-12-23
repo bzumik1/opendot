@@ -99,6 +99,10 @@ impl Evidence {
         polarity: Polarity::Unverified,
         latency_bound_ms: None,
     };
+
+    pub fn complete(self) -> bool {
+        self.polarity != Polarity::Unverified && self.latency_bound_ms.is_some()
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

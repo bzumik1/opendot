@@ -6,6 +6,7 @@ on:
     paths: &paths
       - "tools/accel/**"
       - "tools/room-temp/**"
+      - "peripherals/**"
       - ".github/workflows/sensor-tools.yml"
   pull_request:
     paths: *paths

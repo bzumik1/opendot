@@ -25,7 +25,9 @@ These are the default build's service options.
 | `--mdns` | none | advertise the API over mDNS with the IPv4 address of this interface ([mDNS](#mdns)); needs `--encryption-key-file` and a `--listen` address others can reach |
 | `--mdns-listen` | `0.0.0.0:5353` | UDP address of the mDNS responder (tests put it on loopback) |
 | `--voice` | off | `synthetic` turns on the voice satellite with generated test audio; needs `--encryption-key-file` ([voice-satellite.md](voice-satellite.md)) |
-| `--sensors` | off | sysfs root to read the CPU temperature and the light channels from, `/sys` on an Echo ([Sensors](#sensors)) |
+| `--sensors` | off | sysfs root to read the CPU temperature, the light channels, the thermistors and the accelerometer from, `/sys` on an Echo ([Sensors](#sensors)); sets the accelerometer to 100 Hz |
+| `--room-temperature` | none | calibration of the room temperature for this unit ([sensors-ha-entities.md](sensors-ha-entities.md#options)); needs `--sensors` |
+| `--proc` | `/proc` | where the room temperature gets the uptime and the playback state from (tests); needs `--sensors` |
 
 The agent logs one line per connection event to stderr and runs until it is killed. `opendot-agent status` is unchanged and still opens no sockets. On the Echo, `S60opendot-agent` starts `serve` ([The service on the Echo](#the-service-on-the-echo)).
 
@@ -180,7 +182,7 @@ This shows one encrypted session from the Echo's Wi-Fi to the owner's Home Assis
 | `AuthenticationRequest` | ignored, as current ESPHome firmware does; `uses_password` is false |
 | `NoiseEncryptionSetKeyRequest` | ignored; the key comes only from the key file |
 | `DeviceInfoRequest` | name and friendly name, MAC address (upper case, `AA:BB:…`), manufacturer `OpenDot`, model `Echo Dot (5th Gen)`, project `opendot.agent` at the agent version; `esphome_version` is empty because this is not ESPHome firmware; `api_encryption_supported` false |
-| `ListEntitiesRequest` | one sensor (four with `--sensors`), then `ListEntitiesDoneResponse` |
+| `ListEntitiesRequest` | one sensor (with `--sensors` five sensors, three binary sensors and an event), then `ListEntitiesDoneResponse` |
 | `SubscribeStatesRequest` | the sensor state at once, then every 60 s |
 | `PingRequest` | `PingResponse` |
 | `DisconnectRequest` | `DisconnectResponse`, then close |
@@ -193,7 +195,7 @@ Home Assistant keys a config entry on the MAC address, so the identity comes fro
 
 ### Sensors
 
-`--sensors /sys` adds three diagnostic sensors with state class `measurement`. The agent uses `thermal::Reader` and `light::read` of [`opendot-peripherals`](peripherals.md), which find the devices by `type` and `name`, never by number, and write nothing.
+`--sensors /sys` adds the three diagnostic sensors below, with state class `measurement`, and the room temperature, accelerometer and tap entities described in [sensors-ha-entities.md](sensors-ha-entities.md). For the three sensors the agent uses `thermal::Reader` and `light::read` of [`opendot-peripherals`](peripherals.md), which find the devices by `type` and `name`, never by number, and write nothing.
 
 | Object id | Value |
 |---|---|

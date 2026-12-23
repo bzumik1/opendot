@@ -278,7 +278,7 @@ pub fn serve(args: &[OsString]) -> Result<(), String> {
     )
     .map_err(|e| format!("UL9 unavailable: {e:?}"))?;
     #[cfg(feature = "ul9-button")]
-    let keys = buttons::open(Path::new(input))?;
+    let keys = buttons::open(Path::new(input), capture.mute_polarity())?;
     #[cfg(feature = "ul9-ring")]
     let panel = ring::open()?;
     let voice = Arc::new(tap_voice::voice(tap.clone()));

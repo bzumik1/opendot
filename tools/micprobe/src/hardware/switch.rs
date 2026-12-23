@@ -1,13 +1,14 @@
 use super::HardwareReading;
 use crate::{
+    board,
     checked_switch::{CheckedLevel, SwitchGuard},
     cpld::{CpldIdentity, CpldSensor, DirectRead, Fault},
     cpld_sysfs::{DriverHealth, EventNode, SysfsOpener, is_sysfs, still_bound},
     evdev::{BoundPairOpener, EvdevPairOpener, Syscalls, linux::Kernel},
-    frame::UL9_RATE,
+    frame::{Sku, UL9_RATE},
     mute::{Evidence, MuteReading, Policy},
     mute_events::{MuteEvents, Poll},
-    mute_sensor::Status,
+    mute_sensor::{Polarity, Status},
     split::Pipeline,
     timeline::TimedReading,
 };
@@ -26,6 +27,7 @@ pub struct HardwareSwitch {
     known: Arc<OnceLock<CpldIdentity>>,
     events: MuteEvents<Bound>,
     guard: SwitchGuard,
+    evidence: Evidence,
 }
 
 pub struct Observation {
@@ -53,8 +55,8 @@ fn initial_level(
 }
 
 impl HardwareSwitch {
-    pub fn verified_polarity() -> crate::mute_sensor::Polarity {
-        VERIFIED.polarity
+    pub fn polarity(&self) -> Polarity {
+        self.evidence.polarity
     }
 
     pub fn failed(&self) -> bool {
@@ -62,6 +64,10 @@ impl HardwareSwitch {
     }
 
     pub fn new(input: &Path, cpld: &Path) -> io::Result<Self> {
+        Self::with(input, cpld, Evidence::NONE)
+    }
+
+    fn with(input: &Path, cpld: &Path, evidence: Evidence) -> io::Result<Self> {
         let mut opener = SysfsOpener {
             sys: "/sys".into(),
             device: cpld.into(),
@@ -82,21 +88,29 @@ impl HardwareSwitch {
                     input: opener.input,
                     bound: Box::new(move || still_bound(&mut opener, pinned.get())),
                 },
-                VERIFIED.polarity,
+                evidence.polarity,
             ),
             guard: SwitchGuard::default(),
+            evidence,
         })
     }
 
-    pub fn prepare(input: &Path, cpld: &Path) -> io::Result<(Self, Policy, MuteReading)> {
-        let policy = Policy::live(UL9_RATE, VERIFIED);
-        if policy.switch_latency().is_none() {
-            return Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "unverified microphone mute switch",
-            ));
-        }
-        let mut switch = Self::new(input, cpld)?;
+    pub fn prepare(
+        input: &Path,
+        cpld: &Path,
+        claimed: Sku,
+    ) -> io::Result<(Self, Policy, MuteReading)> {
+        let evidence = board::admitted(VERIFIED, claimed, Path::new("/sys"), is_sysfs)?;
+        Self::prepare_admitted(input, cpld, evidence)
+    }
+
+    fn prepare_admitted(
+        input: &Path,
+        cpld: &Path,
+        evidence: Evidence,
+    ) -> io::Result<(Self, Policy, MuteReading)> {
+        let policy = Policy::live(UL9_RATE, evidence);
+        let mut switch = Self::with(input, cpld, evidence)?;
         let first = switch.sample(|| {})?;
         let initial = first.poll.raw;
         if first.poll.status != Status::Verifying
@@ -112,7 +126,7 @@ impl HardwareSwitch {
             return Err(io::Error::other("mute switch verification failed"));
         }
         let next = switch.sample(|| {})?;
-        let level = initial_level(initial, next.checked, VERIFIED)?;
+        let level = initial_level(initial, next.checked, evidence)?;
         Ok((switch, policy, level))
     }
 
@@ -143,15 +157,15 @@ impl HardwareSwitch {
                 callback();
             }
         };
-        if pipeline.gate().policy() != Policy::live(UL9_RATE, VERIFIED)
-            || VERIFIED.latency_bound_ms.is_none()
+        if pipeline.gate().policy() != Policy::live(UL9_RATE, self.evidence)
+            || !self.evidence.complete()
         {
             close();
         }
         let result = self.sample(&mut close);
         match result {
             Ok(observation) => {
-                if !observation.apply(pipeline, VERIFIED) {
+                if !observation.apply(pipeline, self.evidence) {
                     close();
                 }
                 Ok(())
@@ -167,9 +181,8 @@ impl HardwareSwitch {
     fn sample(&mut self, mut revoke: impl FnMut()) -> io::Result<Observation> {
         let direct = self.sensor.read(|| Kernel.monotonic_ns());
         let active_low = self.identity().is_some_and(|i| i.active_low);
-        if !direct
-            .is_ok_and(|r| VERIFIED.polarity.reading(r.raw ^ active_low) == MuteReading::Unmuted)
-        {
+        let polarity = self.evidence.polarity;
+        if !direct.is_ok_and(|r| polarity.reading(r.raw ^ active_low) == MuteReading::Unmuted) {
             revoke();
         }
         if let Some(identity) = self.identity() {
@@ -231,9 +244,8 @@ impl Observation {
 mod tests {
     use super::*;
     use crate::{
-        frame::{Layout, Sku, UL9_CHANNELS},
+        frame::{Layout, UL9_CHANNELS},
         mute_events::Edge,
-        mute_sensor::{Polarity, Status},
         timeline::Anchor,
     };
     use std::num::NonZeroU32;
@@ -243,13 +255,12 @@ mod tests {
     #[test]
     fn missing_evidence_is_refused_before_any_path_lookup() {
         let absent = Path::new("");
-        assert_eq!(
-            HardwareSwitch::prepare(absent, absent)
-                .err()
-                .unwrap()
-                .kind(),
-            io::ErrorKind::Unsupported
-        );
+        assert_eq!(VERIFIED, Evidence::NONE);
+        for sku in [Sku::Tlv320adc5140, Sku::Ak5704] {
+            let refused = HardwareSwitch::prepare(absent, absent, sku).err().unwrap();
+            assert_eq!(refused.kind(), io::ErrorKind::Unsupported);
+            assert_eq!(refused.to_string(), "unverified microphone mute switch");
+        }
     }
 
     fn proof(polarity: Polarity) -> Evidence {

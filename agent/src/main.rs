@@ -22,6 +22,7 @@ mod alsa;
 mod alsa_device;
 #[cfg(any(test, all(feature = "announce", opendot_aloop)))]
 mod alsa_identity;
+mod ambient;
 #[cfg(feature = "announce")]
 mod announce;
 mod api;
@@ -222,7 +223,15 @@ const OPTIONS: &[(&str, &str)] = &[
     ),
     (
         "--sensors SYSFS",
-        "Report the CPU temperature and light sensors found under this sysfs root, such as /sys.",
+        "Report the CPU temperature, light, accelerometer and room temperature sensors found under this sysfs root, such as /sys. Sets the accelerometer to 100 Hz.",
+    ),
+    (
+        "--room-temperature FILE",
+        "Calibration of the room temperature for this unit. Without it the room temperature stays unknown. Needs --sensors.",
+    ),
+    (
+        "--proc PROCFS",
+        "Where to read the uptime and the sound playback for the room temperature, default /proc. Needs --sensors.",
     ),
     #[cfg(not(any(
         feature = "simulated-voice-input",
@@ -760,6 +769,8 @@ fn serve(args: &[OsString]) -> Result<(), String> {
     let mut mdns_interface = None;
     let mut mdns_listen = None;
     let mut sensors = None;
+    let mut room_temperature = None;
+    let mut proc = None;
     let mut options = Options::default();
     #[cfg(any(
         feature = "simulated-voice-input",
@@ -822,6 +833,8 @@ fn serve(args: &[OsString]) -> Result<(), String> {
             "--encryption-key-file" => key_file = Some(PathBuf::from(value)),
             "--voice" => voice = Some(value),
             "--sensors" => sensors = Some(PathBuf::from(value)),
+            "--room-temperature" => room_temperature = Some(PathBuf::from(value)),
+            "--proc" => proc = Some(PathBuf::from(value)),
             "--wake-word" => options.wake_word = Some(PathBuf::from(value)),
             "--simulated-speech" => options.speech.push(PathBuf::from(value)),
             #[cfg(feature = "simulated-peripherals")]
@@ -871,6 +884,9 @@ fn serve(args: &[OsString]) -> Result<(), String> {
             "--speaker-ceiling-dbfs" => speaker_cli::once_ceiling(&mut speaker_ceiling, &value)?,
             _ => return Err(format!("unknown option {flag}")),
         }
+    }
+    if sensors.is_none() && (room_temperature.is_some() || proc.is_some()) {
+        return Err("--room-temperature and --proc need --sensors".into());
     }
     #[cfg(feature = "announce-https")]
     announce_sources.extend(secure.sources()?);
@@ -1005,7 +1021,13 @@ fn serve(args: &[OsString]) -> Result<(), String> {
         config.player = Some(player);
     }
     if let Some(root) = sensors {
+        let sources = ambient::Sources {
+            sys: root.clone(),
+            proc: proc.unwrap_or_else(|| "/proc".into()),
+            calibration: room_temperature.as_deref().and_then(ambient::calibration),
+        };
         config.sensors = Some(sensors::Sensors::start(root, sensors::TIMING)?);
+        config.ambient = Some(ambient::Ambient::start(sources, ambient::TIMING)?);
     }
     let mode = if config.encryption.is_some() {
         "Noise encryption"
@@ -1255,6 +1277,16 @@ mod tests {
         serve(&args).unwrap_err()
     }
 
+    #[test]
+    fn the_room_temperature_options_need_the_sensors() {
+        for option in ["--room-temperature", "--proc"] {
+            assert_eq!(
+                refusal(&[option, "/nonexistent"]),
+                "--room-temperature and --proc need --sensors"
+            );
+        }
+    }
+
     fn meaning(flag: &str) -> Option<(&'static str, &'static str)> {
         OPTIONS
             .iter()
@@ -1289,6 +1321,8 @@ mod tests {
             ("--mdns", true),
             ("--mdns-listen", true),
             ("--sensors", true),
+            ("--room-temperature", true),
+            ("--proc", true),
             ("--voice", true),
             ("--wake-word", wake),
             ("--simulated-speech", voice_input),
@@ -1415,6 +1449,8 @@ mod tests {
             ("--announce-capture", "needs --announce-source"),
             ("--peripherals", "needs --voice and --ring-history"),
             ("--ring-history", "needs --peripherals"),
+            ("--room-temperature", "needs --sensors"),
+            ("--proc", "needs --sensors"),
         ] {
             if let Some((_, text)) = meaning(flag) {
                 assert!(

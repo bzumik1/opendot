@@ -79,7 +79,7 @@ impl Microphone for Ul9Microphone {
         let event = Path::new("/dev/input").join(&info.event);
         let (capture, tap) = Ul9::open_routed(&event, &self.cpld, MICROPHONE)
             .map_err(|e| format!("UL9 unavailable: {e:?}"))?;
-        let keys = match buttons::open(&event) {
+        let keys = match buttons::open(&event, capture.mute_polarity()) {
             Ok(keys) => keys,
             Err(e) => {
                 return Err(match capture.close() {

@@ -2420,7 +2420,12 @@ pub(crate) mod tests {
         assert_eq!(tape.begins(), [CUE_FORMAT; 3]);
         let ended = tape.last_before_begin(3);
         assert!(tape.at_begin(3).duration_since(ended) >= Duration::from_millis(40));
-        let media = tape.written_since(2);
+        let mut media = tape.written_since(2);
+        let started = Instant::now();
+        while media.is_empty() && started.elapsed() < Duration::from_secs(4) {
+            thread::sleep(Duration::from_millis(2));
+            media = tape.written_since(2);
+        }
         assert!(!media.is_empty());
         assert!(media.iter().all(|(_, first)| *first != SPOKEN_LEVEL));
         h.player.stop();

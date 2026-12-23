@@ -177,7 +177,7 @@ Checked offline on 22 December 2026, on Linux 6.12.120 with the echo64 and OpenD
 
 ## The tool
 
-`tools/room-temp/` is a Rust crate without dependencies and with its own workspace, so it does not touch the root `Cargo.toml`. It reads sysfs and `/proc/uptime` and writes nothing.
+`tools/room-temp/` is a Rust crate with its own workspace, so it does not touch the root `Cargo.toml`. It has no dependencies; only its tests use `opendot-peripherals`, to check that the agent's copy of the calibration and the estimator gives the same results. It reads sysfs and `/proc/uptime` and writes nothing.
 
 ```
 opendot-room-temp read   [--sysfs DIR] [--proc DIR] [--config FILE] [--loaded yes|no]
