@@ -9,16 +9,23 @@ case $# in
    commit=$(git -C "$from" rev-parse --verify HEAD) ;;
 *) exit 2 ;;
 esac
+fail() {
+	echo "extract-transfer.sh: $1" >&2
+	exit 1
+}
+changed() {
+	fail "$1 changed: review bootctl-ubi/pair/ against it, then update the blob ID in this script"
+}
 approval=02dcfd7e4db4b39a4a3525c487d3fd8667427644
-[ "$(git -C "$from" rev-parse "$commit:bootctl/src/approved.rs")" = "$approval" ]
-[ "$(git hash-object --no-filters "$repo/bootctl/src/approved.rs")" = "$approval" ]
+[ "$(git -C "$from" rev-parse "$commit:bootctl/src/approved.rs")" = "$approval" ] || changed bootctl/src/approved.rs
+[ "$(git hash-object --no-filters "$repo/bootctl/src/approved.rs")" = "$approval" ] || changed bootctl/src/approved.rs
 out=$repo/out/ubi-lab/transfer
 rm -rf "$out"
 mkdir -p "$out"
 while read -r blob path; do
-	[ "$(git -C "$from" rev-parse "$commit:$path")" = "$blob" ]
+	[ "$(git -C "$from" rev-parse "$commit:$path")" = "$blob" ] || changed "$path"
 	git -C "$from" cat-file blob "$blob" > "$out/$(basename "$path")"
-	[ "$(git hash-object --no-filters "$out/$(basename "$path")")" = "$blob" ]
+	[ "$(git hash-object --no-filters "$out/$(basename "$path")")" = "$blob" ] || fail "$path was not copied unchanged"
 	echo "$blob $path"
 done <<'FILES'
 942bea6c0e80b85ed6297637f9cd0ded3c1ca5d2 ota-sim/src/conditions.rs

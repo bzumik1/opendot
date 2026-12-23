@@ -1,3 +1,4 @@
+# shellcheck shell=sh
 set -eu
 ctl format
 ubiupdatevol /dev/ubi0_9 /inputs/system_a

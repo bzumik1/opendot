@@ -1,18 +1,28 @@
 name: CI
-on: [push, pull_request]
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+  pull_request:
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   check:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
+      - name: Select Rust
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal --component clippy,rustfmt
+          rustup default 1.100.0
       - run: |
-          rustup component add clippy rustfmt
           cargo fmt --all --check
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
@@ -64,9 +74,13 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
+      - name: Select Rust
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal --component clippy,rustfmt
+          rustup default 1.100.0
       - name: Bundle tools
         run: |
           cargo build --locked -p opendot-ota-controller --bin opendot-uboot
@@ -79,7 +93,6 @@ jobs:
           shellcheck tools/uboot-presealing-probe.sh tools/make-uboot-bundle.sh tools/make-uboot-pair.sh tools/uboot-source-id.sh tools/ha-uboot-check.sh tools/uboot-ota-qemu/run.sh
       - name: Emulated BL2 against the Rust model
         run: |
-          rustup component add clippy rustfmt
           cargo fmt --check --manifest-path tools/uboot-ota-qemu/guest/Cargo.toml
           cargo clippy --locked --manifest-path tools/uboot-ota-qemu/guest/Cargo.toml --target-dir target/uboot-lab -- -D warnings
           UBOOT_LAB_TARGET=$PWD/target/uboot-lab tools/uboot-ota-qemu/run.sh --host-only
@@ -87,9 +100,13 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
+      - name: Select Rust
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal
+          rustup default 1.100.0
       - name: Check mute logs and process supervision with simulated input
         run: |
           python3 -IB tools/mute_log_check_test.py
@@ -97,10 +114,10 @@ jobs:
           cargo build --locked -p opendot-agent
           sh tools/test-bench-supervise.sh "$PWD/target/debug/opendot-agent"
   wifi-recover:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
       - run: |
@@ -127,20 +144,24 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
+      - name: Select Rust
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal
+          rustup default 1.100.0
       - run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends bubblewrap busybox cpio shellcheck zstd
       - run: |
           set -e
           stage1=buildroot/board/cannoli/stage1
-          for f in $stage1/init $stage1/*.sh tools/test-rootfs-binding.sh tools/test-stage1-inputs.sh tools/build-identity.sh; do
+          for f in "$stage1/init" "$stage1"/*.sh tools/test-rootfs-binding.sh tools/test-stage1-inputs.sh tools/build-identity.sh; do
             sh -n "$f"
             busybox ash -n "$f"
           done
-          shellcheck -S warning $stage1/init $stage1/*.sh tools/test-rootfs-binding.sh tools/test-stage1-inputs.sh tools/build-identity.sh
+          shellcheck -S warning "$stage1/init" "$stage1"/*.sh tools/test-rootfs-binding.sh tools/test-stage1-inputs.sh tools/build-identity.sh
           cargo build --locked -p opendot-agent
           sudo env WIFI_AGENT="$PWD/target/debug/opendot-agent" sh tools/test-rootfs-binding.sh init
           sh tools/test-rootfs-binding.sh build
@@ -149,7 +170,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
       - run: |
@@ -169,7 +190,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
       - run: |
@@ -185,7 +206,7 @@ jobs:
           sh tools/test-watchdog-handover.sh config
           sudo sh tools/test-watchdog-handover.sh ram audio supervisor
   linux:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     strategy:
       matrix:
@@ -195,11 +216,14 @@ jobs:
           - target: aarch64-unknown-linux-musl
             arch: aarch64
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
+      - name: Select Rust
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal --target ${{ matrix.target }}
+          rustup default 1.100.0
       - run: |
-          rustup target add ${{ matrix.target }}
           cargo build --locked --release --target ${{ matrix.target }}
       - name: Run status under QEMU
         shell: bash
@@ -213,7 +237,7 @@ jobs:
         run: |
           sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
           sh tools/test-supervisor-arm64.sh
-      - uses: actions/setup-python@v6
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
           python-version: "3.13"
       - name: Run serve under QEMU against aioesphomeapi
@@ -223,13 +247,17 @@ jobs:
           python -I tools/ha-voice-check.py target/${{ matrix.target }}/release/opendot-agent --runner qemu-${{ matrix.arch }}
           python -I tools/ha-stop-check.py target/${{ matrix.target }}/release/opendot-agent --runner qemu-${{ matrix.arch }}
   home-assistant-api:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
-      - uses: actions/setup-python@v6
+      - name: Select Rust
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal
+          rustup default 1.100.0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
           python-version: "3.13"
       - run: |
@@ -250,3 +278,19 @@ jobs:
           python -I tools/ha-maintenance-time-check.py "$time_test"
       - name: Network changes in a private network namespace
         run: sudo unshare --net python3 -I tools/sim-network-change.py target/debug/opendot-agent
+  result:
+    name: CI result
+    if: always()
+    needs: [check, uboot-update, bench-tools, wifi-recover, rootfs-binding, check-chosen, watchdog-handover, linux, home-assistant-api]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Require every job
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "$RESULTS"
+          for result in $RESULTS; do
+            test "$result" = success
+          done

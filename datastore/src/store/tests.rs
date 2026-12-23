@@ -44,7 +44,7 @@ impl Temp {
     }
 
     fn store(&self) -> Store {
-        Store::open_with(&self.data(), &self.lock(), Duration::ZERO, 0).unwrap()
+        Store::open_with(&self.data(), &self.lock(), LONG, 0).unwrap()
     }
 
     fn names(&self) -> Vec<String> {
@@ -309,7 +309,7 @@ fn the_floor_refuses_without_touching_the_old_file() {
     temp.store().save("name", b"old").unwrap();
     fs::write(temp.data().join(".name.new"), b"stale").unwrap();
     {
-        let store = Store::open_with(&temp.data(), &temp.lock(), Duration::ZERO, u64::MAX).unwrap();
+        let store = Store::open_with(&temp.data(), &temp.lock(), LONG, u64::MAX).unwrap();
         assert_eq!(kind(store.save("name", b"new")), io::ErrorKind::StorageFull);
         assert_eq!(fs::read(temp.data().join("name")).unwrap(), b"old");
         assert_eq!(fs::read(temp.data().join(".name.new")).unwrap(), b"stale");
@@ -322,7 +322,7 @@ fn the_floor_refuses_without_touching_the_old_file() {
 #[test]
 fn the_default_floor_leaves_room_for_the_content() {
     let temp = Temp::new();
-    let result = Store::open(&temp.data(), &temp.lock(), Duration::ZERO)
+    let result = Store::open(&temp.data(), &temp.lock(), LONG)
         .unwrap()
         .save("name", b"x");
     match result {

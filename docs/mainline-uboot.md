@@ -2,7 +2,7 @@
 
 Development results on the USB test unit include NAND boot, both Linux slots, both bootloader slots, trials and watchdog fallback (sections 3.12–3.16, December 2026). Later sections also describe planned behavior. See [project status and recovery limits](recovery-limits.md) for the distinction. The earlier tests did not involve `echo1`.
 
-Terms: `CLAUDE.md` calls `echo1` "the development Echo". The **USB test unit** in this document is one of Jakub's other two units. This is a historical label. Its USB wiring was disconnected on 19 December 2026. [Current access and recovery limits](recovery-limits.md#current-bench-access) apply throughout this document. Do not assume UART access. Section 3.7 records the wiring used for bring-up. `CLAUDE.md` says those units are not touched without Jakub's approval in your own thread, so every hardware step on it (Phases 1–6) needs that approval in the executing thread, on top of the reviews in section 7.1.
+Terms: Until December 2026 `CLAUDE.md` called `echo1` "the development Echo"; since then that name means the bench unit, which this document calls the USB test unit. The **USB test unit** in this document is one of Jakub's other two units. This is a historical label. Its USB wiring was disconnected on 19 December 2026. [Current access and recovery limits](recovery-limits.md#current-bench-access) apply throughout this document. Do not assume UART access. Section 3.7 records the wiring used for bring-up. `CLAUDE.md` says those units are not touched without Jakub's approval in your own thread, so every hardware step on it (Phases 1–6) needs that approval in the executing thread, on top of the reviews in section 7.1.
 
 Tracking issue: #6.
 
@@ -277,7 +277,7 @@ CONFIG_SYS_I2C_MTK=y
 
 ### 3.3 `tools/build-bootloader.sh`
 
-The script follows WallView's `tools/build-bootloader.sh` and runs inside `bootloader/Containerfile`:
+The script follows WallView's `tools/build-bootloader.sh` and runs inside `bootloader/u-boot/Containerfile`:
 - the same pinned `ubuntu:24.04@sha256:b70dd3c4…` base as `buildroot/Containerfile`;
 - packages: `bc bison flex build-essential gcc-aarch64-linux-gnu libssl-dev openssl python3 git device-tree-compiler`;
 - for byte-identical toolchains, pin a `snapshot.ubuntu.com` date or a checksummed cross toolchain.
@@ -788,7 +788,7 @@ At EL2 or EL1 it returns 0 and changes nothing. Without PSCI the kernel resets t
 - `el3_exception_vectors`, `psci_setup_vectors`, `gic_init_secure` and `gic_init_secure_percpu` are linked; `lowlevel_init` and `armv8_switch_to_el2_prep` are the strong (`T`) MT8519 symbols; `psci_update_dt` is not weak, neither `fdt_psci` nor its `couldn't find /cpus` string is linked, and `/firmware/optee` is in `u-boot.bin` (with `CONFIG_LTO`, GCC may inline or localize the strong `psci_update_dt()`, so its symbol type proves nothing); the `opendot_fit_addr` command is linked and `opendot_fit_addr; bootm ${od_fit}` is in `u-boot.bin`; `__secure_start` and `__secure_end` are page-aligned; the control DTB has no `/signature`.
 - `make-ram-linux-fit.sh` runs with the `mkimage` of this build on a 4 KiB synthetic arm64 `Image` and `u-boot-phase3-ram-linux.dtb`: the FIT has `conf-1`, a gzip kernel at `0x40200000`, the DTB at `0x46000000`, the ramdisk at `0x52000000` and a SHA-256 on each, and two runs give the same bytes. It must refuse an `Image` with `text_offset` `0x80000` and one whose `flags` lack bit 3.
 - The main, `ram-bringup`, `phase1-usb` and `phase2-ro-ubi` builds have none of `ARMV8_PSCI`, `MT8519_EL3_LINUX`, `GICV2`, `GICV3`, `GICV3_SUPPORT_GIC600`, `ARMV8_MULTIENTRY` or `ARMV8_SPIN_TABLE`, none of the four EL3 symbols above, no `opendot_fit_addr` command and, since Phase 3 PR C, none of the strings `ab-dryrun`, `ab-chosen` and `opendot-ab` (section 3.10).
-- `SHA256SUMS` and the CI artifact add `u-boot-phase3-ram-linux.bin`, `.dtb` and `.config`. CI also runs `sh -n` and `shellcheck` on `make-ram-linux-fit.sh`.
+- `SHA256SUMS` adds `u-boot-phase3-ram-linux.bin`, `.dtb` and `.config`. The CI artifact holds only `SHA256SUMS` and the `.config` files; the binaries come from a local build. CI also runs `sh -n` and `shellcheck` on `make-ram-linux-fit.sh`.
 
 **Bench tests** (RAM only, USB test unit, loader armed before each step that can reset; never on `echo1`):
 - **T1, boot.** Load `u-boot-phase3-ram-linux.bin` as in section 3.8, check `getvar opendot-build` and `opendot-el` 3, then `fastboot boot ram-linux.itb` (default page size). Pass: the host sees `0525:a4a7` and a shell on its serial port; `dmesg` has `opendot-ramtest: up`, `CPU: All CPU(s) started at EL2`, one CPU, the `mtk_wdt` probe, no `psci: probing for conduit method` or `psci: PSCIv` line, and the three lines `psci: no cpu_on method, not booting CPU1` to `CPU3`; the system is still up after 60 s (the watchdog is fed). In the next RAM U-Boot, `opendot-prev-trail` ends in `b` and `opendot-prev-stage` is `linux`.
@@ -1569,9 +1569,9 @@ The kernel ignores U-Boot's `bootargs` for `/proc/cmdline`. U-Boot still writes 
 | Writing `uboot_*`, flipping BL2's slot choice | very risky | `risk-reviewer` and Jakub; USB test unit only |
 | Any change to `anti-rollback-version` | one-way | Jakub's explicit approval. The plan is to never do it |
 
-**`echo1`** has no USB, so it never receives `uboot_*`, a `cache` record or a BL2 slot change unless Jakub writes in the thread that the unit may be lost. On `echo1`, only Phase 0 artefacts exist until Phase 6 has passed. Even then, a proposal for `echo1` needs Jakub's written approval, because it would remove TECHO5.
+**No unit has USB now**, so none receives `uboot_*`, a `cache` record or a BL2 slot change unless Jakub writes in the thread that the unit may be lost.
 
-**The USB test unit** is one of Jakub's other two units, never `echo1` (which `CLAUDE.md` calls the development Echo). `CLAUDE.md` says those units are not touched without Jakub's approval in your own thread, so each phase on it (1–6) starts only after Jakub approves it in the thread that runs it. The recovery plan cannot depend on UART access (section 3.7). Before any NAND write on it:
+**The USB test unit** is now the bench unit and the development Echo. It is not touched without Jakub's approval in your own thread, so each phase on it (1–6) starts only after Jakub approves it in the thread that runs it. The recovery plan cannot depend on UART access (section 3.7). Before any NAND write on it:
 1. a full raw NAND dump including OOB, kept off-repo;
 2. a currently available and retested USB RAM recovery path (echo64 BL2 RAM boot, then rewriting stock `uboot_*` from RAM Linux);
 3. a written way back;

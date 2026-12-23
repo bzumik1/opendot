@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 set -euo pipefail
 umask 077
 ulimit -c 0
@@ -5,7 +6,7 @@ ulimit -c 0
 [[ $(df -Pm . | awk 'END{print $4}') -gt 9728 ]]
 export TMPDIR=$PWD
 image=ghcr.io/home-assistant/home-assistant:2026.12.2@sha256:03c0f60f78b6957be16883a996aca11ba3b8bb9cdde4110e6f926a85cdcb2c6d
-docker info --format '{{.SecurityOptions}}' | grep -qw name=rootless
+docker info --format '{{.SecurityOptions}}' | grep -w name=rootless >/dev/null
 run=$(mktemp -d "$PWD/trial.XXXXXXXX")
 [[ $(realpath "$run") == "$run" ]]
 case_name=${1-}

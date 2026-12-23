@@ -245,7 +245,7 @@ The commit is `653141b` "Allow speaker playback" on `t3-hp/speaker-output`. This
 - **The agent needs no change.** The installed satellite already has the speaker output and stays silent without `--output speaker` in `/etc/opendot/satellite.args`. With the commit in the image, that one option starts playback.
 - The hashes of both device trees change, so `tools/test-check-chosen.sh` and [buildroot.md](buildroot.md) need the new ones.
 
-## RAM-only checks on the USB bench unit (no PCM, no NAND write)
+## RAM-only checks on the bench unit (no PCM, no NAND write)
 
 **Not cleared for hardware.** These are proposed checks only. The previous RAM test image did not establish NAND write protection before shell access, watchdog handoff or silence during power transitions. A new review of the exact RAM image is still required.
 
@@ -335,7 +335,7 @@ A RAM session starts the new kernel and DTB without touching `boot_*`, `system_*
 
 Any precondition not met means no session.
 1. **Artifacts with origin and SHA-256**, listed in a manifest kept outside the repository with the session's notes:
-   - `cannoli-612-Image` and `mt8519-amazon-cannoli-ram.dtb` from the `opendot-cannoli` artifact of the `Image` workflow run for this PR's reviewed head commit (run id and commit in the manifest), checked against its `SHA256SUMS`; `check-sound-dtb.sh` passes on the DTB;
+   - `cannoli-612-Image` and `mt8519-amazon-cannoli-ram.dtb` from a clean local build of the reviewed commit (commit in the manifest; CI uploads no binaries), checked against the `SHA256SUMS` of that build; `check-sound-dtb.sh` passes on the DTB;
    - `od-alsactl-ro` built by `tools/test-audio.sh` from the same commit on arm64 Linux (static; compiler and its version in the manifest);
    - `audio-ram.itb` from `tools/make-ram-linux-fit.sh --image cannoli-612-Image --dtb mt8519-amazon-cannoli-ram.dtb --out audio-ram.itb --audio-read-only od-alsactl-ro` (`mkimage` and `dtc` versions in the manifest); two runs give the same SHA-256;
    - the RAM U-Boot the later bench sessions used: the BL2 download image `uboot-phase4b-ram-bl2.img` (`c7cf1a31305a6662a1c30c1c752e01e78ec150366d96b2ca7baef6a2ccaf832a`) of `u-boot-phase3-ram-linux.bin` `1703c46201365eae4e7abd45632fca7ec458efd85be5e56ea865448f7b2c2a21` (PR #17), loaded by the Phase 1 USB loader as in those sessions.

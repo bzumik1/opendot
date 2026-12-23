@@ -19,7 +19,7 @@ config BR2_PACKAGE_OPENDOT_STAGE1_STOCK_LOADER
 	depends on BR2_PACKAGE_OPENDOT_STAGE1
 	help
 	  Start system_a when /chosen has no opendot,* property at all,
-	  as under Amazon's loader on echo1. Without this option stage 1
+	  as under Amazon's own loader. Without this option stage 1
 	  resets unless OpenDot's U-Boot names the slot. The length and
 	  SHA-256 of the system are checked either way. Never sign a
 	  kernel built with this option for a production slot.

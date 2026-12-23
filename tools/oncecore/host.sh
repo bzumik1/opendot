@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 set -euo pipefail
 [[ $(pwd -P) == "$PWD" && ${PWD##*/} == oncecore.???????? ]]
 [[ $1 == "$PWD"/trial.???????? && $(realpath "$1") == "$1" ]]

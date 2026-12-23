@@ -11,7 +11,7 @@ printf 'test watchdog\n' > package/opendot-watchdogd
 (cd package && sha256sum opendot-watchdogd.c opendot-watchdogd > .opendot-watchdog)
 cp package/init package/root/
 cp package/opendot-watchdogd package/root/sbin/
-cp -r package/root embedded
+cp -R package/root embedded
 
 archive() {
 	(cd embedded && printf '%s\n' "$@" | cpio --quiet -o -H newc) > image

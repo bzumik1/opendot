@@ -1,3 +1,4 @@
+# shellcheck shell=sh
 set -eu
 ctl attach
 mount -t ubifs ubi0:userdata /mnt/data

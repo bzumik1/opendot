@@ -203,9 +203,7 @@ else
 	done
 	[ -f "$root$loader" ] || fail "missing packaged AArch64 musl loader"
 	qemu-aarch64 -L "$root" "$root$loader" --list "$root/$sat_bin"
-	for f in usr/sbin/opendot-agent-supervise; do
-		grep -Fq opendot-agent-satellite "$root/$f" || fail "the supervisor does not know the satellite agent"
-	done
+	grep -Fq opendot-agent-satellite "$root/usr/sbin/opendot-agent-supervise" || fail "the supervisor does not know the satellite agent"
 fi
 if [ "$observer" = 0 ]; then
 	for f in "$bin" "$notice"; do

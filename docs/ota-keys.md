@@ -42,7 +42,7 @@ The kernel guard of a default image refuses writes to `userdata`. There the tar 
 
 This is also the way to enrol a unit again after its `userdata` was wiped. It has been tested on no Echo.
 
-Without that option, `echo1` has no USB, so there only the TECHO5 path exists, and it needs Jakub's approval in the thread and the Echo lock. A mistake here must leave a booting system, so write the tar to the volume first and reboot only after checking the listing.
+Without that option, no unit has USB, so on a unit that still has TECHO5 only the TECHO5 path exists, and it needs Jakub's approval in the thread and the Echo lock. A mistake here must leave a booting system, so write the tar to the volume first and reboot only after checking the listing.
 
 ## Revocation and rotation
 

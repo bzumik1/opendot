@@ -402,7 +402,7 @@ This is a historical test, outside the production path: its kernels carry no sys
 
 `tools/test-linux-fit-signatures.sh OUT_DIR KEY_DIR KEY_NAME INPUTS_DIR` runs after `test-fit-signatures.sh` on the same `OUT_DIR` with the same throwaway key. It uses the production control DTB (`production/u-boot-signed.dtb`), the host tools and the sandbox of that run, and the Linux kernels and DTBs that CI built.
 
-**Inputs.** The artifact `opendot-cannoli` of three `image.yml` runs and the packaging of #9. `tools/linux-fit-inputs.txt` pins the SHA-256 of each artifact's zip and of every file the test uses. `tools/linux-fit-inputs.sh verify` checks them before anything else runs, and the test stops on any difference.
+**Inputs.** The artifact `opendot-cannoli` (no longer produced) of three `image.yml` runs and the packaging of #9. `tools/linux-fit-inputs.txt` pins the SHA-256 of each artifact's zip and of every file the test uses. `tools/linux-fit-inputs.sh verify` checks them before anything else runs, and the test stops on any difference.
 
 | Directory | Run | Built from | File | SHA-256 |
 |---|---|---|---|---|
@@ -420,7 +420,7 @@ tools/linux-fit-inputs.sh verify INPUTS_DIR
 PYTHON=venv/bin/python tools/test-linux-fit-signatures.sh OUT_DIR KEY_DIR opendot-test INPUTS_DIR
 ```
 
-- `fetch` needs `gh`, the network and the artifacts, which GitHub keeps for 14 days. It refuses a directory inside the repository or one that exists, checks every digest, and leaves a read-only directory with the original zips, the files, `PROVENANCE` (run, commit, branch, dates, digest), `MANIFEST` and `SHA256SUMS`.
+- `fetch` is historical: it needs `gh`, the network and the artifacts, which GitHub kept for 14 days, and CI uploads no such artifacts any more. Without a saved copy of the inputs, use the files of a clean local build of the reviewed commit. It refuses a directory inside the repository or one that exists, checks every digest, and leaves a read-only directory with the original zips, the files, `PROVENANCE` (run, commit, branch, dates, digest), `MANIFEST` and `SHA256SUMS`.
 - `verify` and the test need no network, no `gh` and no git history. After the artifacts expire the test therefore repeats from a saved `INPUTS_DIR`, and only from one: without it, new runs and new pins are needed.
 - The saved copy is on the home server in `~/.local/share/opendot-fit-inputs/linux/`, private, not in the repository and not backed up elsewhere. Next to it are the two builds for `BOUND_DIR` (`bound/`), the pinned U-Boot sources, the test container image and `pylibfdt`; `replay.sh REPO WORK [CPU]` there repeats the build and all three tests with `--network none`, on one CPU, with a new throwaway key. It holds public inputs only, no keys.
 - `PYTHON` needs `pylibfdt` (used: 1.7.2.post2) for #9's checker.
@@ -639,7 +639,7 @@ Taken over:
 - No release key on GitHub or in CI; a passphrase-protected key on the Mac and an offline copy with the passphrase on paper.
 - A separate production variant, gated: the release build must hold the release key and nothing else (WallView fails a release build that trusts the development root; here `gate_signed` allows exactly one key and checks it is the given certificate).
 - The key tool refuses to overwrite, writes the key 0400, takes `PASS_FILE` or asks.
-- Release by signing a tested CI artifact, checked by SHA-256, on the Mac; the signature proves who released, not what CI built.
+- Release by signing, on the Mac, the files of a clean local build of the reviewed commit that passed the checks, checked by SHA-256 (WallView signs a CI artifact; OpenDot's CI uploads no binaries). The signature proves who released, not who built.
 - The idea of rotating through one release that trusts both keys (not implemented here; section 5).
 - Tests that sign with throwaway keys and check refusals as well as acceptance, and a written limit ("no secure boot").
 

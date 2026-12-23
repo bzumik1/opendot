@@ -1,0 +1,72 @@
+version = 1
+SPDX-PackageName = "OpenDot"
+SPDX-PackageSupplier = "The OpenDot authors"
+SPDX-PackageDownloadLocation = "https://github.com/bzumik1/opendot"
+
+[[annotations]]
+path = "**"
+precedence = "closest"
+SPDX-FileCopyrightText = "2026 The OpenDot authors"
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = [
+    "bootctl/**",
+    "bootctl-ubi/**",
+    "bootloader/u-boot/**",
+    "ota/**",
+    "ota-sim/**",
+    "tools/uboot-ota-qemu/guest/**",
+]
+precedence = "closest"
+SPDX-FileCopyrightText = "2026 The OpenDot authors"
+SPDX-License-Identifier = "GPL-2.0-or-later"
+
+[[annotations]]
+path = [
+    "bootctl-ubi/lab/cannoli/*.patch",
+    "buildroot/board/cannoli/mt8519-amazon-cannoli-ram.dts",
+    "buildroot/board/cannoli/mt8519-amazon-cannoli-ro.dts",
+    "buildroot/board/cannoli/post-image.sh",
+    "buildroot/board/cannoli/stage1/**",
+    "buildroot/package/opendot-stage1/**",
+    "buildroot/patches/**",
+    "tools/micprobe/uml/**.patch",
+    "tools/ota-ebch-qemu/*.patch",
+    "tools/player-loop/*.patch",
+    "tools/uboot-ota-qemu/*.patch",
+    "tools/watchdog-restart/*.patch",
+]
+precedence = "closest"
+SPDX-FileCopyrightText = "2026 The OpenDot authors and the authors of the patched or adapted files"
+SPDX-License-Identifier = "GPL-2.0-only"
+
+[[annotations]]
+path = "buildroot/board/cannoli/echo64/**"
+precedence = "closest"
+SPDX-FileCopyrightText = "The echo64 authors, see NOTICE in that directory"
+SPDX-License-Identifier = "GPL-2.0-only"
+
+[[annotations]]
+path = "tools/ha-core-loss.patch"
+precedence = "override"
+SPDX-FileCopyrightText = "The Home Assistant authors"
+SPDX-License-Identifier = "Apache-2.0"
+
+[[annotations]]
+path = "wake-word/**"
+precedence = "override"
+SPDX-FileCopyrightText = ["2026 The OpenDot authors", "2018 The TensorFlow Authors", "2003-2010 Mark Borgerding"]
+SPDX-License-Identifier = "Apache-2.0 AND BSD-3-Clause"
+
+[[annotations]]
+path = "agent/licenses/musl-COPYRIGHT"
+precedence = "override"
+SPDX-FileCopyrightText = "2005-2020 Rich Felker and the other musl authors"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
+path = ["tools/check-repo.py", "tools/test-check-repo.py", "tools/test-ul9-mute-trace.sh", "tools/test-ul9-session.sh"]
+precedence = "override"
+SPDX-FileCopyrightText = "2026 The OpenDot authors"
+SPDX-License-Identifier = "MIT OR Apache-2.0"

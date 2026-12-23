@@ -2,6 +2,7 @@ name: OTA lab
 on:
   workflow_dispatch:
   push:
+    branches: [main]
     paths: &paths
       - "agent/**"
       - "bootctl/**"
@@ -34,6 +35,9 @@ on:
     paths: *paths
 permissions:
   contents: read
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   simulation:
@@ -47,9 +51,13 @@ jobs:
     env:
       MODE: ${{ matrix.mode }}
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
+      - name: Select Rust
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal --target aarch64-unknown-linux-musl
+          rustup default 1.100.0
       - name: Test the Home Assistant client against a real Unix socket
         if: matrix.mode == 'all'
         timeout-minutes: 5
@@ -92,7 +100,6 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross jq
-          rustup target add aarch64-unknown-linux-musl
           cargo fetch --locked
           cargo fetch --locked --manifest-path bootctl-ubi/pair/Cargo.toml
           cargo fetch --locked --manifest-path bootctl-ubi/Cargo.toml

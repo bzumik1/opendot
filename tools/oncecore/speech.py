@@ -1,4 +1,3 @@
-"""One private host process per synthesis or transcription."""
 import array
 import ctypes as c
 import hashlib

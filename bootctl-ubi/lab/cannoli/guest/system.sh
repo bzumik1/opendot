@@ -1,3 +1,4 @@
+# shellcheck shell=sh
 set -u
 chosen=/sys/firmware/devicetree/base/chosen
 fail() {

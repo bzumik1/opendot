@@ -2,130 +2,148 @@
 
 [![CI](https://github.com/bzumik1/opendot/actions/workflows/ci.yml/badge.svg)](https://github.com/bzumik1/opendot/actions/workflows/ci.yml)
 
-OpenDot is an experimental Linux project for the Amazon Echo Dot 5th generation
-(`cannoli`). The goal is a local Home Assistant voice satellite with a Rust
-agent and recoverable system updates.
+OpenDot is an experimental Linux system for the Amazon Echo Dot 5th generation. The goal is a voice satellite for [Home Assistant](https://www.home-assistant.io/) that needs no cloud, returns to a working system when an update fails, and records nothing while it is muted.
 
-## Current status
+> **Do not install this.** There is no release and no supported installation. The development unit has no USB recovery path any more, and none of the [21 release requirements](docs/release-readiness.md) is complete. A mistake can make an Echo unusable for good. Read [project status and recovery limits](docs/recovery-limits.md) first.
 
-**No supported installation is available.**
-Start with [project status and recovery limits](docs/recovery-limits.md) and the
-[release evidence checklist](docs/release-readiness.md).
-The bench unit booted both development slots during earlier USB tests.
-USB is now disconnected and the bench has no USB recovery path. The owner no longer has `echo1`.
-The signed chain on hardware and a return to TECHO5 remain unproven.
+You can build everything and run most tests on a PC without an Echo.
 
-## Agent and image service
+## How it works
 
-`opendot-agent status` is read-only. It prints a single JSON
-object with the agent version, OS, target architecture, uptime in seconds and
-total and available memory in KiB. Missing Linux procfs metrics appear as
-`null`. It opens no network sockets and needs no credentials or root access.
+| Part | What it does | Where |
+|---|---|---|
+| Boot loader | U-Boot v2026.10. Picks a slot, checks the boot image, starts the watchdog, falls back when a trial fails | [bootloader/u-boot/](bootloader/u-boot), [docs](docs/mainline-uboot.md) |
+| Kernel | Linux 6.12 with [echo64](https://github.com/b0bs0n/echo64)'s drivers and OpenDot's patches | [buildroot/](buildroot), [docs](docs/upstream.md) |
+| Stage 1 | A small initramfs in the kernel. Starts only the system image that belongs to this kernel | [stage1/](buildroot/board/cannoli/stage1), [docs](docs/buildroot.md) |
+| System | Buildroot 2026.02, a read-only SquashFS with Wi-Fi, SSH and a supervisor | [buildroot/](buildroot), [docs](docs/buildroot.md) |
+| Agent | One Rust program that speaks the ESPHome native API, so Home Assistant finds the Echo as an ESPHome device | [agent/](agent), [docs](docs/home-assistant.md) |
+| Updates | Two slots, a small record of which one to start, and signed approvals from Home Assistant | [bootctl/](bootctl), [ota/](ota), [docs](docs/ota-home-assistant.md) |
 
-`opendot-agent serve` speaks the ESPHome native API with a device identity
-and an uptime sensor. It listens on loopback by default and in plaintext only
-there; with `--encryption-key-file` it uses ESPHome's Noise encryption and may
-listen on the LAN ([docs/home-assistant.md](docs/home-assistant.md)). In the image,
-`S60opendot-agent` keeps it running: on loopback without a key, and on the LAN
-with Noise and mDNS discovery once a per-device key has been provisioned into
-`userdata`. Wi-Fi setup from Home Assistant over Bluetooth (Improv) exists only
-as an optional lab service that the default image omits. In one run of its
-virtual-controller (VHCI) test, the final notification was missing although both
-sends had succeeded, and the cause is undetermined
-([docs/improv-ble.md](docs/improv-ble.md)).
+The hardware is the Echo Dot 5th generation, codename `cannoli`: MediaTek MT8519 with four Cortex-A55 cores, 512 MiB of memory and 512 MiB of SPI NAND. Boards with a TLV320ADC5140 microphone converter and a MAX98396 amplifier are the only ones OpenDot has run on.
 
-`opendot-agent check` tests the running image service over encrypted loopback.
-It requires the device key and the expected device identity. A successful
-probe shows that the local API answers. Home Assistant reachability requires
-a separate check.
+### Two slots
 
-`--voice synthetic` adds an opt-in Assist satellite that streams generated test
-audio and opens no microphone or speaker
-([docs/voice-satellite.md](docs/voice-satellite.md)). A build feature that is off
-by default feeds it from the microphone pipeline with simulated frames
-([docs/voice-input.md](docs/voice-input.md)) and can start a run when it hears
-a wake word in them ([docs/wake-word.md](docs/wake-word.md)). Another adds
-simulated buttons, mute switch, LED ring and output volume
-([docs/voice-peripherals.md](docs/voice-peripherals.md)). A third plays Home
-Assistant's announcements to a software output that makes no sound
-([docs/announcements.md](docs/announcements.md)). The image service enables none of
-these options or the optional sensor export. Its keyed listener uses Noise
-on all IPv4 interfaces on port 6053. Tests with containerized Home Assistant
-Core and the [virtual player](docs/player-loop.md) do not establish live
-microphone or speaker operation on an Echo.
+The design: an update goes into the slot that is not running and gets one trial start. It becomes the default only after it is confirmed. A failed signature or hash, a kernel that hangs, a supervisor that stops or a missing confirmation leads back to the other slot without anybody touching the device. The table below says which of these an Echo has shown. The default image cannot update itself: it contains no update program. Its kernel can write only the slot that is not running, the slot record and, when the image is built for it, `userdata`; a [guard in the kernel](docs/buildroot.md#writes-to-nand) refuses everything else. `OPENDOT_OTA=1` adds the [update programs](docs/ota-device.md).
 
-A separate opt-in UL9 build (`OPENDOT_UL9_RING=1`) packages `opendot-agent-ul9`
-with no autostart, wake model or keys. Its microphone input refuses to start
-without verified mute evidence, and ring writes need an approved LED current
-limit that does not exist yet ([docs/voice-input.md](docs/voice-input.md#dedicated-ul9-agent)).
+### Mute
 
-A second opt-in, `OPENDOT_UL9_BUTTON=1`, packages the same `opendot-agent-ul9` path
-with the Action button worker only. It has no Improv writer, no Bluetooth
-provisioning and no ring worker, so a long Action press is cancelled. It conflicts
-with the ring option, adds no autostart, wake model or keys and stops at the same
-mute evidence gate ([docs/voice-input.md](docs/voice-input.md#optional-action-and-improv-worker)).
+The microphones count as muted until there is evidence that they are not. The gate in [tools/micprobe](tools/micprobe) opens only after 250 ms of readings that say unmuted, from the switch events and, on hardware, also from the chip behind the button. A press, a lost event, a read error, an old reading or a gap in the audio closes it and throws away what was waiting to be sent. On real hardware the gate does not open at all today, because the evidence for the switch is incomplete ([microphones](docs/mic.md), [voice input](docs/voice-input.md)).
 
-`OPENDOT_SATELLITE=1` builds a permanent Home Assistant voice satellite service. Its microphone stays closed until the mute evidence is supplied ([docs/satellite.md](docs/satellite.md)).
+## Status
 
-The default [Buildroot image](docs/buildroot.md) mounts its file systems
-read-only, lets the kernel write only the inactive slot and the A/B record
-([write guard](docs/buildroot.md#writes-to-nand)) and has no updater
-unless it is built with `OPENDOT_OTA=1`, which is
-[tested only in QEMU](docs/ota-device.md). An opt-in
-build can save settings in [`userdata`](docs/writable-userdata.md). The default
-image also runs no weekly maintenance service. The `weekly-lab` agent feature is
-for a synthetic NAND guest, and the default builds omit it
-([docs/weekly-boot-reads.md](docs/weekly-boot-reads.md)). See the [integration
-record](docs/cannoli-integration-20261219.md) for the offline build and
-[optional HTTPS profile](docs/agent-image-https.md).
+As of 23 December 2026. **Bench** means seen on a real Echo with a development build, often once and with an older version. **Lab** means tested on a PC, with an emulator, simulated hardware or generated audio. A lab result does not show that an Echo does it.
 
-The default `opendot-peripherals` tool reads the LED ring, buttons, light sensor
-and CPU temperature and simulates the ring states. It writes nothing to the
-hardware. The optional `ring-write` library feature adds a sysfs ring writer.
-The UL9 ring build enables it and so do the ring tests. No LED current ceiling
-has been approved ([docs/peripherals.md](docs/peripherals.md)).
+| Area | Bench | Lab | Open |
+|---|---|---|---|
+| Boot | Linux 6.12.120 from NAND in both slots with OpenDot's U-Boot, five cold boots in a row | | 20 cold boots, 200 power cuts |
+| Fallback | Bad hash; unconfirmed trial 3 of 3; hanging kernel 3 of 3; stopped supervisor | Damaged records, stale trials | The current image and signed slots |
+| Signed boot | | RSA-4096 signatures and all refusals in U-Boot's sandbox | A production key; no Echo has run a signed image |
+| Updates | | 50 updates and 25 rollbacks with Home Assistant on simulated flash; the [installer for the Echo](docs/ota-device.md), the write guard and [U-Boot updates](docs/uboot-wifi-ota.md) in QEMU | No update has run on an Echo. The [hardware checks](docs/ota-safety-audit.md) need a unit with USB |
+| Wi-Fi and SSH | Connects; key-only SSH | Recovery after a lost router | The network did not come back by itself in the one long loss tested |
+| Home Assistant | An older agent, run from memory: uptime, temperature, light level | Encrypted API, sensors, reconnects, long runs | The agent as a service in an installed image |
+| Buttons | Single taps of Volume, Action and Mute | Long press, lost events | |
+| Microphones | A few captures of about a second; silent while muted, once | Gate, resampling, voice sessions | Speech, delay and polarity of Mute; the hardware path refuses to start |
+| Wake word | Three recorded phrases, given to the Echo as data | Detection in recorded and generated speech | Any use with a real microphone |
+| Speaker | Amplifier detected | Announcements and answers without sound | Any sound; playback is disabled |
+| LED ring | Controller detected | States and animations | Any light; no safe current is approved |
+| Wi-Fi setup over Bluetooth | | [Improv](docs/improv-ble.md), optional; one unexplained missing notification | Everything on hardware |
 
-## Development
+The evidence for each line is in the [release checklist](docs/release-readiness.md) and the [boot history](docs/mainline-uboot.md). Open work is in [issue #21](https://github.com/bzumik1/opendot/issues/21).
 
-Use a current stable Rust toolchain with rustup. For the optional loopback
-server, set `TEST_MAC` to a unique, locally administered test MAC address.
-Stop the foreground server with Ctrl-C.
+## Try it on a PC
+
+You need Linux and Rust 1.100.0 from [rustup](https://rustup.rs/), the version that CI and the image use.
 
 ```sh
-cargo test --locked
+cargo test --locked --workspace
 cargo run --locked -p opendot-agent -- status
+```
+
+`status` prints one JSON object with the version, uptime and memory. It opens no network connection and needs no rights.
+
+To run the agent as an ESPHome device on loopback, give it a made-up, locally administered MAC address. Stop it with Ctrl-C.
+
+```sh
+TEST_MAC=02:00:00:00:00:01
 cargo run --locked -p opendot-agent -- serve --mac "$TEST_MAC"
 ```
 
-Build static Linux executables for the current 32-bit TECHO5 environment
-and the 64-bit development image.
+Without a key it listens only on loopback. With `--encryption-key-file` it uses ESPHome's Noise encryption and may listen on the network ([Home Assistant](docs/home-assistant.md)).
+
+Static programs for the Echo, 64-bit for OpenDot and 32-bit for TECHO5:
 
 ```sh
-rustup target add armv7-unknown-linux-musleabihf aarch64-unknown-linux-musl
-cargo build --locked --release --target armv7-unknown-linux-musleabihf
+rustup target add aarch64-unknown-linux-musl armv7-unknown-linux-musleabihf
 cargo build --locked --release --target aarch64-unknown-linux-musl
+cargo build --locked --release --target armv7-unknown-linux-musleabihf
 ```
 
-Each binary is written to `target/<target>/release/opendot-agent`.
-CI runs `status` and `serve` from both executables under QEMU, with `serve`
-checked against `aioesphomeapi`. This exercises the CLI and API with Linux
-procfs, without emulating the Echo board or peripherals. The lab features
-are off by default, and `bootctl-ubi` and `tools/micprobe` are separate crates
-outside the workspace.
+The complete image needs Docker and no signing key. After the downloads a build took 9 to 12 minutes with ten processor cores:
 
-## Development evidence and open work
+```sh
+tools/build-image.sh
+```
 
-- [Wi-Fi recovery](docs/wifi-recovery.md) and [bench boot history](docs/mainline-uboot.md)
-- [FIT signatures](docs/fit-signatures.md), [slot records](docs/bootctl.md) and [synthetic NAND tests](docs/ubi-current-results.md)
-- [Read-only Home Assistant boot sensor in the lab](docs/bootctl.md#home-assistant-boot-sensor)
-- [Home Assistant update simulation](docs/ota-home-assistant.md) and [repeated updates and rollback](docs/ota-rounds.md)
-- [Updating U-Boot over Wi-Fi](docs/uboot-wifi-ota.md), off by default and not yet run on hardware
-- [Updates on a real Echo](docs/ota-device.md), [slot writes that never rewrite the volume table](docs/ota-ebch-hardening.md), [keys](docs/ota-keys.md) and [where the controller runs](docs/ota-controller-placement.md), not yet run on hardware
-- [Release evidence checklist](docs/release-readiness.md), [production checklist #21](https://github.com/bzumik1/opendot/issues/21) and [upstream work](docs/upstream.md)
+The result is in `out/build/images/`. What the files are is in [the Buildroot guide](docs/buildroot.md). Building an image is safe; there is no supported way to put it on an Echo.
 
-OpenDot draws on [TECHO5 Dot](https://github.com/HuskerMinion/techo5-dot)
-for hardware and voice work, [echo64](https://github.com/b0bs0n/echo64)
-for Linux support and [WallView](https://github.com/bzumik1/wallview)
-for system and update design.
+`bootctl-ubi`, `tools/micprobe` and `tools/player-loop` are separate crates outside the workspace. Run Cargo in their directories.
 
-Keep device backups, logs, network configuration and keys outside this repository.
+### Optional features
+
+The default agent has no voice, sound or lights. Cargo features and build options add them for tests:
+
+| Option | Adds | Guide |
+|---|---|---|
+| `--voice synthetic` | An Assist satellite that sends generated audio | [voice satellite](docs/voice-satellite.md) |
+| `simulated-voice-input` | The microphone path and wake word with generated frames | [voice input](docs/voice-input.md), [wake word](docs/wake-word.md) |
+| `simulated-peripherals` | Simulated buttons, Mute, ring and volume | [peripherals](docs/voice-peripherals.md) |
+| `announce`, `announce-https` | Announcements to an output without sound | [announcements](docs/announcements.md) |
+| `weekly-lab` | Weekly flash reads in an emulated guest | [weekly reads](docs/weekly-boot-reads.md) |
+| `OPENDOT_UL9_BUTTON=1`, `OPENDOT_UL9_RING=1` | A second agent for the real microphone in the image, never started by itself and stopped by the Mute gate | [voice input](docs/voice-input.md#dedicated-ul9-agent) |
+| `OPENDOT_SATELLITE=1` | The voice satellite as a service that starts at boot. Its microphone stays closed until the Mute evidence is supplied | [satellite](docs/satellite.md) |
+| `OPENDOT_OTA=1` | The programs that install a signed update from Home Assistant | [updates on an Echo](docs/ota-device.md) |
+| `OPENDOT_UBOOT_UPDATES=1` | U-Boot updates over Wi-Fi, not yet run on an Echo | [U-Boot updates](docs/uboot-wifi-ota.md) |
+| `OPENDOT_WRITABLE_DATA=1` | Settings that stay in `userdata`, not yet run on an Echo | [writable data](docs/writable-userdata.md) |
+| `OPENDOT_AGENT_HTTPS=1` | Announcements over HTTPS | [HTTPS profile](docs/agent-image-https.md) |
+| `OPENDOT_BOOT_OBSERVER=1` | A read-only program that reports the slot record | [boot observer](docs/bootctl.md#optional-read-only-cannoli-observer) |
+| `OPENDOT_IMPROV=1` | Wi-Fi setup over Bluetooth | [Improv](docs/improv-ble.md) |
+
+The `OPENDOT_…` options are variables for `tools/build-image.sh`; all of them are off by default. [Buildroot](docs/buildroot.md) says which ones exclude each other.
+
+## Repository
+
+| Path | Content |
+|---|---|
+| [agent/](agent) | The agent |
+| [voice-input/](voice-input), [wake-word/](wake-word), [tools/micprobe/](tools/micprobe) | Microphone pipeline, wake word, Mute gate |
+| [peripherals/](peripherals) | LED ring, buttons, light sensor, temperature |
+| [bootctl/](bootctl), [bootctl-ubi/](bootctl-ubi) | Slot record, its NAND storage and the lab for it |
+| [ota/](ota), [ota-sim/](ota-sim) | Update controller and a simulated device |
+| [custom_components/](custom_components) | Home Assistant integrations for updates and the boot sensor |
+| [bootloader/u-boot/](bootloader/u-boot) | U-Boot board code, patches and tests |
+| [buildroot/](buildroot) | Image, kernel patches, device tree, stage 1 |
+| [tools/](tools) | Builds, signing, tests and labs |
+| [docs/](docs) | Everything that code comments would say; the code has none |
+
+Good places to start in the documentation:
+
+- **Safety:** [recovery limits](docs/recovery-limits.md), [release checklist](docs/release-readiness.md), [security policy](SECURITY.md)
+- **Boot and updates:** [U-Boot](docs/mainline-uboot.md), [signatures](docs/fit-signatures.md), [key policy](docs/fit-key-lifecycle.md), [slot record](docs/bootctl.md), [updates from Home Assistant](docs/ota-home-assistant.md), [repeated updates](docs/ota-rounds.md), [NAND tests](docs/ubi-current-results.md), [updates on an Echo](docs/ota-device.md), its [lab](docs/ota-device-lab.md), [keys](docs/ota-keys.md) and [controller](docs/ota-controller-placement.md), [slot writes](docs/ota-ebch-hardening.md), [U-Boot updates](docs/uboot-wifi-ota.md), [safety audit](docs/ota-safety-audit.md), [watchdog](docs/watchdog-restart.md), [Wi-Fi recovery](docs/wifi-recovery.md)
+- **Image:** [Buildroot](docs/buildroot.md), [writable data](docs/writable-userdata.md), [integration record](docs/cannoli-integration-20261219.md), [HTTPS profile](docs/agent-image-https.md), [notices](docs/agent-notices.md)
+- **Voice and sound:** [satellite](docs/satellite.md), [microphones](docs/mic.md), [Mute evidence](docs/mute-evidence.md), [voice input](docs/voice-input.md), [audio output](docs/audio.md), [first speaker test](docs/speaker-first-test.md), [virtual player](docs/player-loop.md), [LED ring and sensors](docs/peripherals.md)
+- **Project:** [contributing](CONTRIBUTING.md), [licensing](docs/licensing.md), [upstream register](docs/upstream.md), [repository checks](docs/repo-checks.md), [audit of December 2026](docs/opensource-audit.md)
+
+## Licence
+
+OpenDot's own code is under the [MIT licence](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE), at your choice. Some parts differ: `bootctl`, `bootctl-ubi`, `ota` and `ota-sim` are GPL-2.0-or-later, `wake-word` is `Apache-2.0 AND BSD-3-Clause`, the kernel, U-Boot and echo64 parts are under the GPL, and files with an SPDX line follow that line. [REUSE.toml](REUSE.toml) names the licence of every file and [licensing](docs/licensing.md) explains it.
+
+**Wake word models.** The repository contains no model. The satellite build downloads models that their authors publish under Apache-2.0, but part of their training data, for example [WHAM!](https://wham.whisper.ai/) (CC BY-NC 4.0), is for non-commercial use only. Whether that limits a model trained on it is not settled. Read [the wake word guide](docs/wake-word.md) before you use an image with a model commercially.
+
+OpenDot is not connected with Amazon, MediaTek, Home Assistant or ESPHome. Their names belong to them. The repository contains none of Amazon's software.
+
+## Credits
+
+- [echo64](https://github.com/b0bs0n/echo64): the Linux port for this hardware, with its drivers, device tree and flash layout
+- [TECHO5 Dot](https://github.com/HuskerMinion/techo5-dot): a working voice satellite for the same Echo, and much of what is known about its hardware
+- [WallView](https://github.com/bzumik1/wallview): the system and update design
+- [U-Boot](https://www.u-boot.org/), [Buildroot](https://buildroot.org/), [ESPHome](https://esphome.io/), the [microWakeWord models](https://github.com/esphome/micro-wake-word-models) and [TensorFlow](https://www.tensorflow.org/)
