@@ -82,7 +82,7 @@ There is no tweeter that a high tone could burn. Heat in the voice coil is the o
 
 Mains power at full volume is 3.9 W (published, same teardown). The driver's impedance at 21 kHz is higher than at 1 kHz because of the coil's inductance, so the real power is lower. The tone is continuous, though, and music is not. That is why the default is 12 dB under the ceiling and the gate refuses the carrier unless the caller states that Safe Mode is on.
 
-The ceiling of −24 dBFS is a last line, not a target. The amplifier's data monitor stops playback when the signal stays above **−30.1 dBFS** for 256 ms, so a carrier has to stay at −31 dBFS or lower in practice, and the speaker sink of the candidate branch has the same number as its default ceiling.
+The ceiling of −24 dBFS is a last line, not a target. The amplifier's data monitor stops playback when the signal stays above **−30.1 dBFS** for 256 ms, so a carrier has to stay at −31 dBFS or lower in practice, although the crate accepts more, and the speaker sink of the candidate branch has the same number as its default ceiling.
 
 ### People
 
@@ -105,6 +105,8 @@ Dogs hear 44 kHz at 60 dB SPL and cats hear up to 85 kHz at 70 dB SPL (published
 ## Living with other sound
 
 **Wake word.** The voice path takes the same capture and filters it down to 16 kHz with a 241-tap low-pass at 8 kHz, so a 21 kHz tone is far in its stopband. Two things remain to be measured: whether the tone takes headroom from the converter, and whether the microphones mix it with speech into the audible band. The detector uses the wideband tap in front of that filter ([mic.md](mic.md#ultrasonic-presence-later-and-optional)), so the voice path does not change.
+
+**A voice session.** The gate has no condition for it, so the tone goes on while the satellite listens and stops only when the answer plays. Whether that harms the recognition is part of the same measurement; if it does, a session needs its own gentle stop.
 
 **Playback.** Amazon writes that bass and ultrasound through one speaker give distortion that disturbs the detection. The same cone also moves the tone's source, which is phase modulation at the frequency of the bass. The rule here is simple: **while the speaker plays anything else, the tone ramps out and the presence is unknown.** It returns 2 s after the end at the earliest and learns the room again, which takes about 4 s in a quiet room and longer with noise or movement. Mixing the two is left for later, if ever.
 
@@ -172,7 +174,7 @@ The [session](../ultrasound-presence/src/session.rs) ties the gate, the tone and
 
 - The conditions have to be renewed at least every 250 ms, and so does the capture. The limit counts the clock the caller passes in and the frames it renders, so neither a long block nor a writer that stalled can stretch it. If either stops, the tone is cut in the middle of the block.
 - A capture that only trickles is a fault too: in every second of output the microphones have to deliver at least half as many frames as were played.
-- After any stop it waits 2 s before it starts again, so a flickering condition cannot make the tone chatter.
+- After any stop it waits 2 s before it starts again, so a flickering condition cannot make the tone chatter. A stop during a rest does not shorten the rest, and the limits below go on counting across a stop.
 - If the microphones do not hear the tone, it stops and tries again after 60 s. The same happens after 20 s of too much noise, counted since the last answer, and after 150 s without any answer.
 - The last step before the output replaces everything that is not a normal number by zero and clamps to the ceiling. The 16-bit result cannot exceed ±2067.
 
@@ -234,7 +236,7 @@ The room in [`simulation.rs`](../ultrasound-presence/src/simulation.rs) has a di
 | Tone | ceiling, ramps, no NaN, infinity or subnormal number for any setting |
 | Stops | the first sample after mute, fault, unknown board or a stalled check is zero, also with random call order, block sizes, stalls and bad samples |
 
-`tools/ha-core-ultrasound-check.sh` starts the agent and Home Assistant Core 2026.12.2 in one container without a network, isolated as in [home-assistant.md](home-assistant.md#with-a-real-home-assistant-core). It checks that nothing appears without the option, the registry entries, off, on and off again for a walk, quiet scenes, noise over the tone, every stop, a killed agent, a walk during the learning, `--playback-disabled` and the reasons of the hardware mode on a made-up sysfs.
+`tools/ha-core-ultrasound-check.sh` starts the agent and Home Assistant Core 2026.12.2 in one container without a network, isolated as in [home-assistant.md](home-assistant.md#with-a-real-home-assistant-core). It checks that nothing appears without the option, the registry entries, off, on and off again for a walk, quiet scenes, noise over the tone, every stop, a killed agent, a walk during the learning, `--playback-disabled` and the reasons of the hardware mode on a made-up sysfs. No workflow runs it, so run it by hand after a change to the presence entities.
 
 ## Bench procedure
 

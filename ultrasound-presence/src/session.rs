@@ -226,9 +226,12 @@ impl<const C: usize> Session<C> {
             if !matches!(self.status, Status::Blocked(_)) {
                 self.detector.reset();
             }
-            self.wait = self.rate.frames(RESTART_DELAY);
-            self.masked = 0;
-            self.unanswered = 0;
+            let pause = if self.wait == 0 && self.useless() {
+                NO_ECHO_RETRY
+            } else {
+                RESTART_DELAY
+            };
+            self.wait = self.wait.max(self.rate.frames(pause));
             self.status = Status::Blocked(block);
             return;
         }
@@ -249,7 +252,11 @@ impl<const C: usize> Session<C> {
                     Reading::Masked => Status::Masked,
                     Reading::Clear => Status::Clear,
                     Reading::Occupied => Status::Occupied,
-                    Reading::NoEcho => self.rest(Status::NoEcho),
+                    Reading::NoEcho => {
+                        self.masked = 0;
+                        self.unanswered = 0;
+                        self.rest(Status::NoEcho)
+                    }
                 }
             }
         };
@@ -260,8 +267,10 @@ impl<const C: usize> Session<C> {
     }
 
     fn start(&mut self) -> Status {
-        self.masked = 0;
-        self.unanswered = 0;
+        if self.useless() {
+            self.masked = 0;
+            self.unanswered = 0;
+        }
         self.detector.reset();
         self.carrier.start();
         Status::Learning

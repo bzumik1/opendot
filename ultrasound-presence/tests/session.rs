@@ -366,6 +366,44 @@ fn without_an_echo_the_carrier_rests_before_the_next_try() {
 }
 
 #[test]
+fn a_short_block_does_not_end_the_rest_of_a_useless_tone() {
+    for (scene, every, most) in [
+        (Scene::Deaf, 600, 4_800),
+        (Scene::Faint, 2_000, 24_000),
+        (Scene::Shout, 2_000, 24_000),
+    ] {
+        let mut bench = Bench::new();
+        bench.room.set(scene);
+        let mut sounding = 0;
+        for step in 0..60_000 {
+            bench.conditions.speaker = if step % every == every - 1 {
+                Speaker::Busy
+            } else {
+                Speaker::Idle
+            };
+            sounding += usize::from(bench.step() > 0.0);
+            assert_eq!(bench.session.status().occupancy(), None);
+        }
+        println!("{scene:?} {sounding} of 60000");
+        assert!(sounding < most, "{scene:?} {sounding}");
+    }
+}
+
+#[test]
+fn a_short_block_during_the_rest_leaves_the_tone_off() {
+    for scene in [Scene::Deaf, Scene::Shout] {
+        let mut bench = Bench::new();
+        bench.room.set(scene);
+        bench.run(35.0);
+        assert!(bench.session.silent());
+        bench.conditions.speaker = Speaker::Busy;
+        bench.step();
+        bench.conditions.speaker = Speaker::Idle;
+        assert_eq!(bench.run(10.0), 0.0, "{scene:?}");
+    }
+}
+
+#[test]
 fn a_random_history_never_sounds_while_blocked() {
     let mut seed = 0x5eed_u64;
     let mut next = |limit: u64| {

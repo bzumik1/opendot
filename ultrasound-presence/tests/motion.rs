@@ -230,7 +230,35 @@ fn clipped_microphones_are_neither_empty_nor_occupied() {
 }
 
 #[test]
-fn a_walker_is_not_learned_as_an_empty_room() {
+fn a_silent_microphone_has_a_score_of_zero() {
+    let mut trial = Trial::<3>::new(config(Rate::Hz48000, 21_000, 5, 2), 3);
+    let mut emitted = [0.0; 480];
+    let mut heard = [[0.0; 3]; 480];
+    for _ in 0..800 {
+        trial.carrier.render(&mut emitted);
+        trial.room.hear(&emitted, &mut heard);
+        for frame in &mut heard {
+            frame[2] = 0.0;
+            trial.detector.push(frame).unwrap();
+        }
+    }
+    assert_eq!(trial.detector.reading(), Reading::Clear);
+    let levels = trial.detector.levels();
+    assert_eq!(levels[2].score.to_bits(), 0);
+    assert!(levels.iter().all(|level| level.score.is_finite()));
+}
+
+#[test]
+fn a_walker_who_never_pauses_becomes_part_of_the_room() {
+    let mut trial = Trial::<3>::new(config(Rate::Hz48000, 21_000, 5, 2), 3);
+    trial.play(Scene::Walk, 50.0);
+    assert_eq!(trial.detector.reading(), Reading::Learning);
+    trial.play(Scene::Walk, 20.0);
+    assert_eq!(trial.detector.reading(), Reading::Clear);
+}
+
+#[test]
+fn a_walker_is_not_learned_as_an_empty_room_within_the_limit() {
     for rate in Rate::ALL {
         for seed in [1, 3, 11] {
             let mut trial = Trial::<3>::new(config(rate, 21_000, 5, 2), seed);

@@ -88,7 +88,7 @@ fn bounded(value: f32, ceiling: f32) -> f32 {
 
 pub fn to_s16(sample: f32) -> i16 {
     let ceiling = amplitude(HARD_CEILING_DBFS) as f32;
-    (bounded(sample, ceiling) * 32_767.0) as i16
+    (bounded(sample, ceiling) * 32_767.0).round() as i16
 }
 
 #[cfg(test)]

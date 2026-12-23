@@ -229,7 +229,12 @@ impl<const C: usize> Detector<C> {
         }
         let (mut on, mut off) = (0, 0);
         for (channel, band) in bands.iter().enumerate() {
-            let score = band.doppler / self.floor[channel].max(band.lowest());
+            let floor = self.floor[channel].max(band.lowest());
+            let score = if floor > 0.0 {
+                band.doppler / floor
+            } else {
+                0.0
+            };
             self.levels[channel] = Levels {
                 carrier: band.carrier,
                 score,
