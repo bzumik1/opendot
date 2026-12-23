@@ -25,8 +25,12 @@ while IFS= read -r line; do
 done < "$lab/kernel.config" > "$merged"
 cat "$here/kernel.config" >> "$merged"
 for v in $variants; do
+	uboot=n userdata=n
 	case $v in
-	guarded | unguarded | uboot | userdata) ;;
+	guarded | unguarded) ;;
+	uboot) uboot=y ;;
+	userdata) userdata=y ;;
+	both) uboot=y userdata=y ;;
 	*)
 		echo "unknown variant $v" >&2
 		exit 2
@@ -34,7 +38,7 @@ for v in $variants; do
 	esac
 	dir=$work/kernel-$v
 	set -- "$patch" "$lab/synthnand.c"
-	[ "$v" != uboot ] || set -- "$@" "$uboot_patch" "$layout_patch" "$machine_patch"
+	[ "$uboot" = n ] || set -- "$@" "$uboot_patch" "$layout_patch" "$machine_patch"
 	stamp=$(sha256sum "$@" | sha256sum | cut -d" " -f1)
 	if [ -d "$dir/tree" ] && [ "$(cat "$dir/stamp" 2> /dev/null)" != "$stamp" ]; then
 		rm -rf "$dir"
@@ -47,7 +51,7 @@ for v in $variants; do
 			patch -p1 -F0 --no-backup-if-mismatch -d "$dir.new/tree" < "$patch"
 		fi
 		cp "$lab/synthnand.c" "$dir.new/tree/drivers/mtd/synthnand.c"
-		if [ "$v" = uboot ]; then
+		if [ "$uboot" = y ]; then
 			patch -p1 -F0 --no-backup-if-mismatch -d "$dir.new/tree" < "$uboot_patch"
 			patch -p1 -F0 --no-backup-if-mismatch -d "$dir.new/tree" < "$layout_patch"
 			patch -p1 -F0 --no-backup-if-mismatch -d "$dir.new/tree" < "$machine_patch"
@@ -60,10 +64,10 @@ for v in $variants; do
 	if [ "$v" != unguarded ]; then
 		echo CONFIG_MTD_UBI_OPENDOT_GUARD=y >> "$dir/fragment.config"
 	fi
-	if [ "$v" = uboot ]; then
+	if [ "$uboot" = y ]; then
 		echo CONFIG_MTD_UBI_OPENDOT_GUARD_UBOOT=y >> "$dir/fragment.config"
 	fi
-	if [ "$v" = userdata ]; then
+	if [ "$userdata" = y ]; then
 		echo CONFIG_MTD_UBI_OPENDOT_GUARD_USERDATA=y >> "$dir/fragment.config"
 	fi
 	flock "$lock" docker run --rm --name "guard-kernel-$v" --pull=never --network none \
@@ -84,7 +88,7 @@ for v in $variants; do
 		grep -qx CONFIG_MTD_UBI_BLOCK=y "$out/.config"
 		make -C "$tree" O="$out" -j'"$jobs"' Image
 	' > "$dir/build.log" 2>&1 || { tail -n 40 "$dir/build.log"; exit 1; }
-	if [ "$v" = uboot ]; then
+	if [ "$uboot" = y ]; then
 		grep -qx CONFIG_MTD_UBI_OPENDOT_GUARD_UBOOT=y "$dir/out/.config"
 	elif grep -q '^CONFIG_MTD_UBI_OPENDOT_GUARD_UBOOT=' "$dir/out/.config"; then
 		echo "$v: the U-Boot slot update is enabled" >&2
@@ -92,7 +96,7 @@ for v in $variants; do
 	fi
 	if [ "$v" != unguarded ]; then
 		grep -qx CONFIG_MTD_UBI_OPENDOT_GUARD=y "$dir/out/.config"
-		if [ "$v" = userdata ]; then
+		if [ "$userdata" = y ]; then
 			grep -qx CONFIG_MTD_UBI_OPENDOT_GUARD_USERDATA=y "$dir/out/.config"
 		elif grep -q '^CONFIG_MTD_UBI_OPENDOT_GUARD_USERDATA=' "$dir/out/.config"; then
 			echo "$v: writes to userdata are enabled" >&2

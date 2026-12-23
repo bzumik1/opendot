@@ -160,7 +160,7 @@ class Counting(client.ControllerClient):
 
 class Isolated(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
-        directory = tempfile.TemporaryDirectory()
+        directory = tempfile.TemporaryDirectory(dir="/tmp")
         self.addCleanup(directory.cleanup)
         self.paths = (str(pathlib.Path(directory.name) / f"{n}.sock") for n in itertools.count())
         for name, value in self.patches.items():
