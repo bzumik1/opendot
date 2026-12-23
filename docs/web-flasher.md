@@ -226,6 +226,8 @@ Start: the host sends Ctrl-C and resets the terminal, writes the script in short
 
 After `READY` the terminal does not echo. The host sends base64 lines that start with `:` and ends with a line `.`. The Echo decodes into a part file, checks length and SHA-256, and only then appends it. `OFFSET` must equal the present size of the file, so nothing can be written twice or left out. After the last piece the whole file is hashed on the Echo and compared.
 
+If the host sends nothing for about 25 seconds in the middle of a piece, the Echo gives up and reports a wrong size. The terminal itself measures this time (`stty min 0 time 255`), because the BusyBox of the flasher has no `timeout` command. An earlier `od1.sh` used `timeout`, so on the real flasher every upload would have failed. The simulator had hidden this; it now refuses `timeout` too.
+
 A wrong hash or a silent line repeats the piece, up to 5 times. After a lost cable the host connects again, asks `stat` for the size and the hash of what is there, and goes on behind it if the hash fits; otherwise it starts the file again. Files are deleted on the Echo when their step ends.
 
 ### Jobs

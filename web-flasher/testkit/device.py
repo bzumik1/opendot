@@ -417,6 +417,7 @@ def init(base, script):
     wrapper(
         root / "bin/busybox",
         f'''case $1 in
+timeout) echo "timeout: applet not found" >&2; exit 127 ;;
 sync) exit 0 ;;
 reboot) exec python3 "{Path(__file__).resolve()}" power "$OD1_ROOT/.." ;;
 mount)
