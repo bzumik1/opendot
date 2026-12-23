@@ -206,7 +206,7 @@ export const openDownloadSession = async (env: BrowserEnvironment, files: Iterab
     throw new Stop('E_FILE', `These files are not the ones of this session: ${refused.slice(0, 5).join(', ')}. Choose the right copies, or leave them out.`)
   }
   if (journal?.attached) {
-    const needed = [...wanted.keys()].filter((path) => /^(old|records|presave|backup)\/|^package\/uboot$/.test(path))
+    const needed = [...wanted.keys()].filter((path) => /^(old|records|presave|backup)\/|^package\/uboot(_[ab])?$/.test(path))
     const missing: string[] = []
     for (const path of ['backup/manifest.json', ...needed]) if (!(await downloads.open(path))) missing.push(path)
     if (missing.length > 0) {

@@ -112,13 +112,16 @@ export const walk = async (page: Page, rig: Rig, options: Walk = {}): Promise<st
       const [a, b] = bench.versions()
       await chooseFolder(page, 'Choose the release folder', bench.packageDir())
       await expect(page.getByText(/files were read/)).toBeVisible()
-      await page.getByLabel('Choose the U-Boot file').setInputFiles(bench.ubootFile())
-      await expect(page.locator('.content[aria-busy="false"]')).toBeVisible()
+      if (bench.pair) await page.getByRole('radio', { name: /^A stamped pair/ }).check()
+      for (const { suffix, path } of bench.uboots()) {
+        await page.getByLabel(`Choose the U-Boot file${suffix}`, { exact: true }).setInputFiles(path)
+        await expect(page.locator('.content[aria-busy="false"]')).toBeVisible()
+      }
       await page.getByLabel('Choose the signed list of approved builds').setInputFiles(approvedFile(rig))
       await expect(page.locator('.content[aria-busy="false"]')).toBeVisible()
       await page.getByLabel('Build for slot A').selectOption(a)
       await page.getByLabel('Build for slot B').selectOption(b)
-      await page.getByLabel('SHA-256 of the U-Boot file').fill(bench.ubootSha())
+      for (const { suffix, sum } of bench.uboots()) await page.getByLabel(`SHA-256 of the U-Boot file${suffix}`, { exact: true }).fill(sum)
       await page.getByRole('button', { name: 'Check the release' }).click()
     } else if (heading === 'Keys for this Echo') {
       if (await present(page, 'Use this way')) {

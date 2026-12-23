@@ -10,16 +10,17 @@ import {
 } from './keys'
 import { Od1, type Hello, type Outcome, type Tuning } from './od1'
 import {
-  PACKAGE_FILES, FIT, SYSTEM, bootFits, checkApproved, checkContainer, checkVersion, inspectUboot, openApproved, parseSums, versionOk,
+  PACKAGE_FILES, FIT, SYSTEM, UBOOTS, bootFits, checkApproved, checkUboot, checkVersion, openApproved, parseSums, versionOk,
 } from './package'
-import { capacity, expectedAt, LEFT, plan, stepIndex, type Slot, type Step } from './plan'
+import { capacity, expectedAt, handlesUboot, LEFT, plan, stepAt, stepIndex, writesOf, type Slot, type Step } from './plan'
 import { planRecord, readRecord, recordImage, type SlotRecord } from './record'
 import { judgeReport, parseReport, type Report } from './report'
 import { LinkLost, Stop } from './stop'
 import { copyFile, digestSource, load, save, type Source, type Store } from './store'
 import { compareIdme, imageLength, pebOf, RAW_PEB, readVolume, scanUbi } from './ubi'
+import { inspectPair, inspectSingle } from './uboot'
 
-const DEVICE_KINDS = ['attach', 'presave', 'provision', 'write', 'leave']
+const DEVICE_KINDS = ['attach', 'presave', 'provision', 'write', 'write-pair', 'verify-pair', 'leave']
 const LOG_LINES = 300
 const OTA = ['approver.pub', 'control.pub', 'controller.pub', 'device.seed', 'install.pub']
 const PUBLIC = ['approver.pub', 'controller.pub', 'install.pub', 'control.pub'] as const
@@ -64,7 +65,7 @@ export class Engine implements Backend {
   private mirrored = false
   private openBoot: string | null = null
   private unit: string | null = null
-  private present = { flasher: false, versions: [] as string[], approved: false, uboot: false, keyFiles: [] as string[], helper: [] as string[] }
+  private present = { flasher: false, versions: [] as string[], approved: false, uboots: [] as string[], keyFiles: [] as string[], helper: [] as string[] }
   private current: Snapshot
 
   private constructor(host: Host, journal: Journal, tuning: Partial<Tuning>) {
@@ -100,7 +101,11 @@ export class Engine implements Backend {
   }
 
   private get step(): Step {
-    return plan.forward[this.journal.position] as Step
+    return stepAt(this.journal.position, this.halves !== null)
+  }
+
+  private get halves(): NonNullable<Journal['package']>['pair'] {
+    return this.journal.package?.pair ?? null
   }
 
   private get at(): string {
@@ -132,7 +137,8 @@ export class Engine implements Backend {
       flasher: this.present.flasher,
       versions: this.present.versions,
       approved: this.present.approved,
-      uboot: this.present.uboot,
+      uboots: this.present.uboots,
+      pair: this.halves !== null,
       releases: journal.package ? { a: journal.package.a.version, b: journal.package.b.version } : null,
       keys: journal.keys ? { mode: journal.keys.mode, devicePub: journal.keys.devicePub } : null,
       keyFiles: this.present.keyFiles,
@@ -232,7 +238,7 @@ export class Engine implements Backend {
     await this.ownFolder(second)
     try {
       await this.mend(second)
-      for (const path of ['package/uboot', 'presave/opendot.tar', FIRST]) {
+      for (const path of [...UBOOTS.map((role) => `package/${role}`), 'presave/opendot.tar', FIRST]) {
         if (await store.open(path)) await copyFile(store, second, path)
       }
       await writeJournal(second, this.journal)
@@ -297,6 +303,8 @@ export class Engine implements Backend {
       )
       versions = listed.filter((_, i) => whole[i])
     }
+    const uboots: string[] = []
+    for (const role of UBOOTS) if (await store.open(`package/${role}`)) uboots.push(role)
     const keyFiles: string[] = []
     for (const name of PUBLIC) if (await store.open(`keys/public/${name}`)) keyFiles.push(name)
     for (const name of Object.keys(OPTIONAL)) if (await store.open(`keys/stage/${name}`)) keyFiles.push(name)
@@ -305,7 +313,7 @@ export class Engine implements Backend {
       flasher: (await store.open('flasher.itb')) !== null,
       versions,
       approved: (await store.open('package/approved')) !== null,
-      uboot: (await store.open('package/uboot')) !== null,
+      uboots,
       keyFiles,
       helper: tool && plan.rebootTools.includes(sha(tool)) ? helperLines(tool) : [],
     }
@@ -387,7 +395,7 @@ export class Engine implements Backend {
 
   private target(role: string): { path: string; limit: number } {
     if (role === 'flasher') return { path: 'flasher.itb', limit: plan.limits.maxFit }
-    if (role === 'uboot') return { path: 'package/uboot', limit: capacity('uboot_a') }
+    if (UBOOTS.includes(role)) return { path: `package/${role}`, limit: capacity('uboot_a') }
     if (role === 'approved') return { path: 'package/approved', limit: 16384 }
     if (role === 'package/SHA256SUMS') return { path: role, limit: 1048576 }
     const [kind, first, second, more] = role.split('/')
@@ -536,11 +544,15 @@ export class Engine implements Backend {
         case 'write':
           await this.write(step)
           break
+        case 'write-pair':
+        case 'verify-pair':
+          await this.writePair(step.kind)
+          break
         case 'leave':
           await this.leave(input)
           return
       }
-      if (!DEVICE_KINDS.includes(this.step.kind) || this.step.volume?.startsWith('uboot_')) return
+      if (!DEVICE_KINDS.includes(this.step.kind) || handlesUboot(this.step)) return
     }
   }
 
@@ -549,11 +561,13 @@ export class Engine implements Backend {
     if (step.cold && !input.cut) throw new Stop('E_CONFIRM', 'Confirm that the power was off for ten seconds.')
     const report = parseReport(input.report ?? '', journal.nonce)
     const fit = (name: string): string | null => journal.files[name]?.fit ?? null
+    const pair = this.halves
     judgeReport(report, step.expect as NonNullable<Step['expect']>, {
       seq: journal.seq,
       fits: { old_a: fit('old/boot_a'), new_a: fit('new/boot_a'), new_b: fit('new/boot_b') },
       boots: journal.reports.map((entry) => entry.boot),
       mac: journal.reports[0]?.mac ?? null,
+      pair: pair && { a: pair.a.id, b: pair.b.id },
     })
     return report
   }
@@ -728,7 +742,7 @@ export class Engine implements Backend {
     const image = await load(this.host.store, `old/${name}`)
     if (name.startsWith('boot_')) return bootFits(image)
     try {
-      inspectUboot(image)
+      inspectSingle(image)
       return true
     } catch {
       return false
@@ -784,7 +798,7 @@ export class Engine implements Backend {
   private async choosePackage(input: StepInput): Promise<void> {
     const { journal } = this
     const { store } = this.host
-    const { versionA = '', versionB = '', ubootSha = '' } = input
+    const { versionA = '', versionB = '', ubootSha = '', ubootShaA = '', ubootShaB = '' } = input
     if (versionA === versionB) throw new Stop('E_PACKAGE', 'Slot A and slot B need two different builds.')
     if (!(await store.open('package/SHA256SUMS'))) throw new Stop('E_PACKAGE', 'Choose the folder of the release first.')
     const sums = parseSums(text(await load(store, 'package/SHA256SUMS', 1048576)))
@@ -795,14 +809,17 @@ export class Engine implements Backend {
     if (a.fit.sha256 === b.fit.sha256 || a.system.sha256 === b.system.sha256) {
       throw new Stop('E_PACKAGE', 'The two builds hold the same image, so a start could not prove which slot ran.')
     }
-    const uboot = await checkContainer(store, 'package/uboot', bare(ubootSha).toLowerCase())
-    journal.package = { a, b, uboot }
+    const sum = (value: string): string => bare(value).toLowerCase()
+    const uboot = await checkUboot(store, { single: sum(ubootSha), a: sum(ubootShaA), b: sum(ubootShaB) })
+    journal.package = { a, b, ...uboot }
     for (const [slot, build] of [['a', a], ['b', b]] as const) {
       const boot = `package/${build.version}/${FIT}`
       await this.keep(`new/boot_${slot}`, boot, capacity(`boot_${slot}`), await this.fitDigest(boot))
       await this.keep(`new/system_${slot}`, `package/${build.version}/${SYSTEM}`, capacity(`system_${slot}`))
     }
-    await this.keep('new/uboot', 'package/uboot', capacity('uboot_a'))
+    const roles = uboot.pair ? ['uboot_a', 'uboot_b'] : ['uboot']
+    for (const role of UBOOTS) delete journal.files[`new/${role}`]
+    for (const role of roles) await this.keep(`new/${role}`, `package/${role}`, capacity('uboot_a'))
     const old = journal.records['old/cache'] as SlotRecord
     const builds = {
       oldA: old.buildA,
@@ -811,7 +828,9 @@ export class Engine implements Backend {
       newB: this.file('new/system_b').sha256.slice(0, 16),
     }
     for (const name of ['first', 'b-only', 'both']) await this.makeRecord(name, builds)
-    await this.twice((second) => copyFile(store, second, 'package/uboot'))
+    await this.twice(async (second) => {
+      for (const role of roles) await copyFile(store, second, `package/${role}`)
+    })
     await this.advance('Release checked')
   }
 
@@ -973,11 +992,11 @@ export class Engine implements Backend {
     if (hello.rolling !== null) throw new Stop('E_STATE', 'A rollback is in progress on the Echo.')
     if (hello.attached && !journal.attached) throw new Stop('E_DEVICE', 'Another session has opened the flash of this Echo. Go on with the folder of that session. Restart the Echo only if no write was interrupted.')
     const status = await this.reopen(od, hello, input)
-    const expected = expectedAt(journal.position)
-    const torn = journal.started && step.kind === 'write' ? step.volume : undefined
-    const emptied = torn?.startsWith('system_') ? torn.replace('system_', 'boot_') : undefined
+    const expected = expectedAt(journal.position, this.halves !== null)
+    const torn = journal.started ? writesOf(step) : []
+    const emptied = torn.filter((name) => name.startsWith('system_')).map((name) => name.replace('system_', 'boot_'))
     for (const { id, name } of plan.volumes) {
-      if (name === torn || name === emptied) continue
+      if (torn.includes(name) || emptied.includes(name)) continue
       if (!status.lines.includes(`opendot-flash: volume ${id} ${name} upd_marker 0 corrupted 0`)) {
         throw new Stop('E_FLASHSTATE', `An update of ${name} was interrupted, which this step does not expect. Use the way back.`)
       }
@@ -989,7 +1008,7 @@ export class Engine implements Backend {
       return record !== undefined && cache.startsWith(`opendot-flash: cache: sequence ${record.seq}, active ${record.active}, bootable ${bootable}, `) &&
         cache.endsWith(` builds ${record.buildA} ${record.buildB}`)
     })
-    if (!known && !(torn === 'cache' && cache.includes('no valid record'))) {
+    if (!known && !(torn.includes('cache') && cache.includes('no valid record'))) {
       throw new Stop('E_FLASHSTATE', 'The slot record on the Echo is not the one of this step. Use the way back.')
     }
     const sums: Record<string, string> = step.all
@@ -1086,16 +1105,16 @@ export class Engine implements Backend {
     return true
   }
 
-  private async send(od: Od1, path: string, label: string): Promise<{ file: string; sum: string; bytes: number }> {
+  private async send(od: Od1, path: string, label: string, name = 'image'): Promise<{ file: string; sum: string; bytes: number }> {
     const entry = this.file(path)
     const source = await this.host.store.open(entry.path)
     if (!source) throw new Stop('E_FILE', `${path} is missing in the session folder.`)
-    if (path.includes('uboot')) inspectUboot(await load(this.host.store, entry.path))
-    if ((await od.put('image', source, (done) => this.working(label, done, source.size))) !== entry.sha256) {
-      await od.remove('image')
+    if (path.startsWith('old/uboot_')) inspectSingle(await this.whole(path))
+    if ((await od.put(name, source, (done) => this.working(label, done, source.size))) !== entry.sha256) {
+      await od.remove(name)
       throw new Stop('E_FILE', `${path} was changed on the disk. Nothing was written from it.`)
     }
-    return { file: od.path('image'), sum: entry.sha256, bytes: entry.bytes }
+    return { file: od.path(name), sum: entry.sha256, bytes: entry.bytes }
   }
 
   private async write(step: Step): Promise<void> {
@@ -1103,7 +1122,7 @@ export class Engine implements Backend {
     const volume = step.volume as string
     const od = await this.ready()
     const entry = this.file(step.file as string)
-    if (volume.startsWith('uboot_')) await checkContainer(this.host.store, entry.path, entry.sha256)
+    if (volume.startsWith('uboot_')) inspectSingle(await this.whole(step.file as string))
     const done = this.proof(volume, entry.bytes, entry.sha256)
     if (!(journal.started && (await this.holds(volume, entry.full)))) {
       const { file } = await this.send(od, step.file as string, `Copying the file for ${volume} to the memory of the Echo`)
@@ -1113,6 +1132,38 @@ export class Engine implements Backend {
     }
     await od.remove('image')
     await this.advance(done)
+  }
+
+  private async whole(path: string): Promise<Bytes> {
+    const entry = this.file(path)
+    const data = await load(this.host.store, entry.path)
+    if (sha(data) !== entry.sha256) throw new Stop('E_FILE', `${path} was changed on the disk. Nothing was written from it.`)
+    return data
+  }
+
+  private async writePair(command: 'write-pair' | 'verify-pair'): Promise<void> {
+    const { journal } = this
+    const od = await this.ready()
+    const paths = ['new/uboot_a', 'new/uboot_b'] as const
+    const found = inspectPair(await this.whole(paths[0]), await this.whole(paths[1]))
+    if (found.a.id !== this.halves?.a.id || found.b.id !== this.halves.b.id) throw new Stop('E_FILE', 'The U-Boot files are not the pair of this session.')
+    const a = await this.send(od, paths[0], 'Copying U-Boot for copy A to the memory of the Echo', 'image-a')
+    const b = await this.send(od, paths[1], 'Copying U-Boot for copy B to the memory of the Echo', 'image-b')
+    const both = `VERIFIED PAIR uboot_a ${a.sum} uboot_b ${b.sum}, one build for both slots`
+    const writing = command === 'write-pair'
+    if (writing) {
+      journal.started = true
+      await this.persist()
+    }
+    await this.must(
+      [command, a.file, a.sum, b.file, b.sum],
+      writing ? 'Writing uboot_a and uboot_b' : 'Checking uboot_a and uboot_b',
+      writing ? [this.proof('uboot_a', a.bytes, a.sum), this.proof('uboot_b', b.bytes, b.sum), both] : [both],
+      writing,
+    )
+    await od.remove('image-a')
+    await od.remove('image-b')
+    await this.advance(both)
   }
 
   private async leave(input: StepInput): Promise<void> {
@@ -1125,7 +1176,7 @@ export class Engine implements Backend {
     const od = this.serial()
     const hello = await this.settle(od)
     if (hello.attached) await this.sameUnit(hello)
-    if (hello.attached) await this.must(['detach'], 'Closing the flash', ['ubi0 is detached, now: reboot -f, then cut the power for 10 s'])
+    if (hello.attached) await this.must(['detach'], 'Closing the flash', ['ubi0 is detached; go on with block status for a bench check, or end the session with: reboot -f, then cut the power for 10 s'])
     await od.reboot()
     await this.unlink()
   }
@@ -1248,29 +1299,9 @@ export class Engine implements Backend {
   }
 
   private async beginRollback(od: Od1): Promise<string> {
-    const first = await this.flash(['rollback', 'begin'], 'Starting the way back')
-    if (first.code !== 0) {
-      if (!first.lines.some((line) => line.includes('uboot_b is not complete'))) {
-        throw new Stop('E_FLASH', hide(first.lines.at(-1) ?? 'no answer').replace('opendot-flash: ', ''))
-      }
-      let held: string | null = null
-      for (const path of ['new/uboot', 'old/uboot_a']) {
-        if (this.journal.files[path] && (await this.holds('uboot_a', this.file(path).full))) {
-          held = path
-          break
-        }
-      }
-      if (!held) {
-        throw new Stop('E_UBOOT', 'uboot_b is not complete and uboot_a holds an unknown U-Boot. Keep the power on and ask for help before you do anything else.')
-      }
-      const { file, sum, bytes } = await this.send(od, held, 'Copying U-Boot to the memory of the Echo')
-      await this.must(['write', 'uboot_b', file, sum], 'Repairing uboot_b', [this.proof('uboot_b', bytes, sum)])
-      await od.remove('image')
-      await this.must(['rollback', 'begin'], 'Starting the way back', [])
-    }
+    await this.must(['rollback', 'begin'], 'Starting the way back', [])
     const next = (await od.hello()).rolling
-    if (next !== 'uboot_a') throw new Stop('E_FLASH', 'The Echo did not begin the way back with uboot_a.')
+    if (next !== 'uboot_a' && next !== 'uboot_b') throw new Stop('E_FLASH', 'The Echo did not begin the way back with U-Boot.')
     return next
   }
 }
-

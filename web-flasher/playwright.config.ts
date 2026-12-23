@@ -1,5 +1,7 @@
 import { defineConfig } from '@playwright/test'
 
+const origin = `http://127.0.0.1:${process.env.OPENDOT_TEST_PORT ?? 4173}`
+
 export default defineConfig({
   testDir: 'e2e',
   testMatch: '*.spec.ts',
@@ -10,14 +12,14 @@ export default defineConfig({
   reporter: [['list']],
   globalSetup: './e2e/setup.ts',
   use: {
-    baseURL: 'http://127.0.0.1:4173',
+    baseURL: origin,
     headless: true,
     permissions: ['clipboard-read', 'clipboard-write'],
     viewport: { width: 1100, height: 900 },
   },
   webServer: {
     command: 'node e2e/serve.mjs',
-    url: 'http://127.0.0.1:4173/index.html',
+    url: `${origin}/index.html`,
     reuseExistingServer: false,
     timeout: 30000,
   },

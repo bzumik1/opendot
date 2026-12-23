@@ -1,6 +1,6 @@
 use crate::api::{Back, KeyMode, Mode, Outcome, Stop};
 use crate::core::bytes::{is_hex, nonce, text};
-use crate::core::package::Build;
+use crate::core::package::{Build, Halves, Uboot};
 use crate::core::plan::{Plan, Slot, StepKind};
 use crate::core::record::SlotRecord;
 use crate::core::store::{Digest, Store};
@@ -82,7 +82,30 @@ pub enum Provision {
 pub struct PackageChoice {
     pub a: Build,
     pub b: Build,
-    pub uboot: Digest,
+    #[serde(default)]
+    pub uboot: Option<Digest>,
+    #[serde(default)]
+    pub pair: Option<Halves>,
+}
+
+impl PackageChoice {
+    pub fn new(a: Build, b: Build, uboot: Uboot) -> PackageChoice {
+        let (uboot, pair) = match uboot {
+            Uboot::Single(digest) => (Some(digest), None),
+            Uboot::Pair(halves) => (None, Some(halves)),
+        };
+        PackageChoice { a, b, uboot, pair }
+    }
+
+    fn one_uboot(&self) -> bool {
+        match (&self.uboot, &self.pair) {
+            (Some(single), None) => is_hex(&single.sha256, 64),
+            (None, Some(pair)) => [&pair.a, &pair.b]
+                .iter()
+                .all(|half| is_hex(&half.sha256, 64) && is_hex(&half.id, 64)),
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -175,6 +198,10 @@ fn reported(plan: &Plan, journal: &Journal) -> bool {
 fn sound(plan: &Plan, journal: &Journal) -> bool {
     journal.files.values().all(|file| is_hex(&file.sha256, 64))
         && journal.revision <= 9_007_199_254_740_991
+        && journal
+            .package
+            .as_ref()
+            .is_none_or(PackageChoice::one_uboot)
         && reported(plan, journal)
         && (!journal.attached
             || (journal

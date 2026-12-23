@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
+import contextlib
 import hashlib
+import importlib.util
+import io
 import json
 import os
 import pty
@@ -46,20 +49,39 @@ def noise(seed, length):
     return out[:length]
 
 
-def fdt(body, children=None):
+STAMP = b"OpenDot U-Boot 1"
+STAMP_AT = 4096
+LOAD = 0x44E00000
+LOADER_LIMIT = 921600
+VERSION = "anti-rollback-version"
+SHAPE = {
+    "/": {"timestamp", "description", "#address-cells"},
+    "/images": set(),
+    "/images/kernel-1": {"description", "data", "type", "arch", "os", "compression", "load", "entry"},
+    "/configurations": {"default"},
+    "/configurations/conf-1": {"description", "kernel", VERSION},
+}
+VALUES = {
+    ("/configurations", "default"): b"conf-1\0", ("/configurations/conf-1", "kernel"): b"kernel-1\0",
+    ("/images/kernel-1", "arch"): b"arm64\0", ("/images/kernel-1", "compression"): b"none\0",
+    ("/images/kernel-1", "load"): struct.pack(">I", LOAD), ("/images/kernel-1", "entry"): struct.pack(">I", LOAD),
+}
+
+
+def tree(root):
     strings = bytearray()
 
     def node(name, properties, inside):
         out = struct.pack(">I", 1) + name.encode() + b"\0"
         out += b"\0" * (-len(out) % 4)
-        for key, value in properties.items():
+        for key, value in properties:
             out += struct.pack(">III", 3, len(value), len(strings)) + value + b"\0" * (-len(value) % 4)
             strings.extend(key.encode() + b"\0")
-        for child, (own, deeper) in inside.items():
-            out += node(child, own, deeper)
+        for child in inside:
+            out += node(*child)
         return out + struct.pack(">I", 2)
 
-    block = node("", {"data": body}, children or {}) + struct.pack(">I", 9)
+    block = node(*root) + struct.pack(">I", 9)
     start = 56
     size = start + len(block) + len(strings)
     whole = size + -size % 4
@@ -67,9 +89,129 @@ def fdt(body, children=None):
     return (header + b"\0" * 16 + block + bytes(strings)).ljust(whole, b"\0")
 
 
+def fdt(body, children=()):
+    return tree(("", [("data", body)], children))
+
+
 def container(seed, version):
-    chosen = {"conf-1": ({"anti-rollback-version": struct.pack(">I", version)}, {})}
-    return fdt(noise(seed, 900000), {"configurations": ({}, chosen)}).ljust(4 * LEB, b"\0")
+    chosen = [("conf-1", [(VERSION, struct.pack(">I", version))], [])]
+    return fdt(noise(seed, 900000), [("configurations", [], chosen)]).ljust(4 * LEB, b"\0")
+
+
+def digest(kind, data):
+    return struct.pack(">I", zlib.crc32(data)) if kind == "crc32" else hashlib.new(kind, data).digest()
+
+
+def loader(seed, slot, sequence=7, label=b"1.0.0", change=b"", number=None, magic=b"ARM\x64", branch=0x14000400, length=700004):
+    data = bytearray(noise(seed, length))
+    data[:4] = struct.pack("<I", branch)
+    data[56:60] = magic
+    data[64:72] = struct.pack("<Q", LOAD)
+    data[STAMP_AT:STAMP_AT + 64] = struct.pack("<16sI", STAMP, sequence) + slot + label.ljust(11, b"\0") + bytes(32)
+    if change:
+        data[8192:8192 + len(change)] = change
+    data[STAMP_AT + 32:STAMP_AT + 64] = number or hashlib.sha256(data).digest()
+    return bytes(data)
+
+
+def packed(data, image=(), nodes=(), hashes=("sha256",), spoilt=(), chosen=(), more=(), root=(), load=LOAD, version=2, title=b"fixture\0"):
+    number = struct.pack(">I", load)
+    values = [("description", b"U-Boot\0"), ("data", data), ("type", b"kernel\0"), ("arch", b"arm64\0"), ("os", b"u-boot\0"),
+              ("compression", b"none\0"), ("load", number), ("entry", number), *image]
+    checks = [(f"hash-{index + 1}", [("value", digest(kind, data + (b"x" if kind in spoilt else b""))), ("algo", kind.encode() + b"\0")], [])
+              for index, kind in enumerate(hashes)]
+    one = ("conf-1", [("description", b"one\0"), ("kernel", b"kernel-1\0"), (VERSION, struct.pack(">I", version)), *chosen], [])
+    return tree(("", [("timestamp", bytes(4)), ("description", title), *root], [
+        ("images", [], [("kernel-1", values, [*checks, *nodes])]),
+        ("configurations", [("default", b"conf-1\0")], [one, *more]),
+    ])).ljust(4 * LEB, b"\0")
+
+
+def half(seed, slot, sequence=7, label=b"1.0.0", **shape):
+    return packed(loader(seed, slot, sequence, label), **shape)
+
+
+REASONS = {
+    "version": "anti-rollback version 2", "slot": "no slot", "slot-zero": "no slot", "sequence": "no sequence", "label": "a damaged label",
+    "label-empty": "a damaged label", "label-sign": "a damaged label", "id": "the id does not belong to the loader",
+    "twice": "it is there more than once", "empty": "no sequence", "hash": "a hash in it is wrong", "hash-second": "a hash in it is wrong",
+    "changed": "a hash in it is wrong", "no-hash": "no hash of the loader", "md5": "another kind of hash",
+    "outside": "it is outside the loader", "beside": "it is there more than once", "second": "a foreign part", "tree": "a foreign property",
+    "offset": "a foreign property", "in-image": "a foreign property", "nested": "a foreign part",
+    "same-node": "a part of it is there twice", "same-property": "a property of it is there twice", "load": "a wrong property",
+    "image": "the loader is not an ARM64 image", "branch-none": "does not begin with a branch",
+    "branch-near": "does not begin with a branch", "branch-far": "does not begin with a branch",
+    "branch-back": "does not begin with a branch", "long": "the loader is too long", "plain-hash": "a hash in it is wrong",
+    "plain-half-hash": "a hash in it is not complete", "plain-kind": "a hash of an unknown kind",
+    "plain-deep": "a hash in it is wrong", "plain-data": "a property of it is there twice", "plain-end": "damaged", "plain-behind": "damaged", "plain-short": "must have exactly",
+}
+
+
+def kit_fixtures(kit):
+    sys.dont_write_bytecode = True
+    spec = importlib.util.spec_from_file_location("make_fixtures", Path(kit) / "lab" / "make_fixtures.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    named = lambda found: {f"kit-{name}": data for name, data in found.items()}
+    good = named(module.pairs()) | {"kit-new": module.packed(module.container("uboot-new"))}
+    return good, named(module.stamped() | module.containers())
+
+
+def fixtures(target, kit=None):
+    target = Path(target)
+    target.mkdir(parents=True)
+    two = struct.pack(">I", 2)
+    right = half("pair", b"a")
+    inner = [("value", digest("sha256", loader("pair", b"a"))), ("algo", b"sha256\0")]
+    good = {
+        "pair-a": right, "pair-b": half("pair", b"b"),
+        "three-a": half("three", b"a", 4, b"0123456789a", hashes=("sha256", "sha1", "crc32")),
+        "three-b": half("three", b"b", 4, b"0123456789a", hashes=("sha256", "sha1", "crc32")),
+        "plain": packed(noise("plain", 700004), hashes=("sha256", "sha1", "md5", "crc32")),
+        "plain-bare": packed(noise("plain", 700004), hashes=()),
+        "other-b": half("other", b"b"), "later-b": half("pair", b"b", 8), "label-b": half("pair", b"b", label=b"1.0.1"),
+        "hashes-b": half("pair", b"b", hashes=("sha256", "crc32")), "time-b": half("pair", b"b", root=[("#address-cells", bytes(4))]),
+    }
+    branch = lambda value: packed(loader("pair", b"a", branch=value))
+    changed = bytearray(right)
+    changed[changed.index(STAMP) - 1] ^= 1
+    ending = struct.unpack_from(">I", right, 36)[0]
+    bad = {
+        "version": half("pair", b"a", version=3), "slot": half("pair", b"c"), "slot-zero": half("pair", b"\0"), "sequence": half("pair", b"a", 0),
+        "label": half("pair", b"a", label=b"1.0\0x"), "label-empty": half("pair", b"a", label=b""), "label-sign": half("pair", b"a", label=b"1/0"),
+        "id": packed(loader("pair", b"a", number=noise("id", 32))), "twice": packed(loader("pair", b"a", change=STAMP)),
+        "empty": packed(loader("pair", b"\0", 0, b"", number=bytes(32))),
+        "hash": half("pair", b"a", spoilt=("sha256",)), "hash-second": half("pair", b"a", hashes=("sha256", "crc32"), spoilt=("crc32",)),
+        "changed": bytes(changed), "no-hash": half("pair", b"a", hashes=()), "md5": half("pair", b"a", hashes=("sha256", "md5")),
+        "outside": packed(loader("pair", b"a").replace(STAMP, bytes(16)), title=STAMP),
+        "beside": packed(loader("pair", b"a"), title=STAMP),
+        "second": half("pair", b"a", more=[("conf-2", [(VERSION, two)], [])]), "tree": half("pair", b"a", chosen=[("fdt", b"fdt-1\0")]),
+        "offset": half("pair", b"a", image=[("data-offset", bytes(4))]), "in-image": half("pair", b"a", image=[(VERSION, two)]),
+        "nested": half("pair", b"a", nodes=[("hash-9", inner, [("inner", [], [])])]), "same-node": half("pair", b"a", nodes=[("hash-1", inner, [])]),
+        "same-property": half("pair", b"a", image=[("description", b"other\0")]), "load": half("pair", b"a", load=LOAD + 4),
+        "image": packed(loader("pair", b"a", magic=b"ARMx")), "branch-none": branch(0xD503201F), "branch-near": branch(0x14000011),
+        "branch-far": branch(0x14000000 | 700004 // 4), "branch-back": branch(0x17FFFFFF),
+        "long": packed(loader("pair", b"a", length=LOADER_LIMIT + 4)),
+        "plain-hash": packed(noise("plain", 700004), hashes=("md5",), spoilt=("md5",)),
+        "plain-half-hash": packed(noise("plain", 700004), nodes=[("hash-9", inner[:1], [])]),
+        "plain-kind": packed(noise("plain", 700004), nodes=[("hash-9", [("value", bytes(64)), ("algo", b"sha512\0")], [])]),
+        "plain-deep": packed(noise("plain", 700004), nodes=[("part", [("data", b"part")], [("hash-1", inner, [])])]),
+        "plain-data": packed(noise("plain", 700004), image=[("data", b"other")]),
+        "plain-end": right[:36] + struct.pack(">I", ending - 4) + right[40:], "plain-behind": right[:-1] + b"x", "plain-short": right[:-4],
+    }
+    reasons = {name: REASONS[name] for name in bad}
+    extra = []
+    if kit:
+        theirs, refused = kit_fixtures(kit)
+        good, bad, reasons = good | theirs, bad | refused, reasons | dict.fromkeys(refused, "")
+        extra = [["kit-pair-a", "kit-pair-b", True], ["kit-older-a", "kit-older-b", True]]
+        extra += [["kit-pair-a", f"kit-{name}", False] for name in ("pair-a", "older-b", "other-b", "later-b", "label-b", "new")]
+    for name, data in (good | bad).items():
+        (target / name).write_bytes(data)
+    pairs = [["pair-a", "pair-b", True], ["three-a", "three-b", True]]
+    pairs += [["pair-a", name, False] for name in ("pair-a", "three-b", "other-b", "later-b", "label-b", "hashes-b", "time-b", "plain")]
+    pairs += [["pair-b", "pair-a", False], ["pair-b", "pair-b", False], ["plain", "pair-b", False], ["plain", "plain", False]]
+    (target / "index.json").write_text(json.dumps({"good": sorted(good), "bad": reasons, "pairs": pairs + extra}))
 
 
 def fdt_header(path, data):
@@ -85,56 +227,185 @@ def fdt_header(path, data):
     return total, start, start + size, names, names + names_size
 
 
-def check_container(path, data):
-    total, at, end, names, names_end = fdt_header(path, data)
-    if data[total:].strip(b"\0"):
-        die(f"{path} has data behind its FIT")
-    tree, declared, found, closed = [], False, False, False
-    for _ in range(500):
-        if at + 4 > end:
-            break
-        token = struct.unpack(">I", data[at:at + 4])[0]
-        if token == 1:
-            name = data[at + 4:data.index(b"\0", at + 4)].decode("latin-1")
-            if len(name) >= 64:
-                die(f"{path} has a node name of 64 characters or more")
-            tree.append(name)
-            at += 4 + (len(name) + 4) // 4 * 4
-            closed = False
-            declared = declared and len(tree) != 3
-        elif token == 2:
-            here = "/".join(tree)
-            if len(tree) == 3 and tree[1] == "configurations":
-                if not declared:
-                    die(f"{path} has no anti-rollback-version in {here}")
-                found = found or tree[2] == "conf-1"
-            tree.pop()
-            closed = True
-            at += 4
-            if not tree:
-                if data[at:at + 4] != struct.pack(">I", 9) or at + 4 > end:
-                    break
-                if not found:
-                    die(f"{path} has no /configurations/conf-1 with an anti-rollback-version")
-                say("container: anti-rollback-version 2 in every configuration")
-                return
-        elif token == 3:
-            size, name = struct.unpack(">II", data[at + 4:at + 12])
-            if not tree or closed or at + 12 + size > end or names + name >= names_end:
-                die(f"{path} has a damaged FIT property")
-            if data[names + name:data.index(b"\0", names + name)] == b"anti-rollback-version":
-                value = data[at + 12:at + 12 + size]
-                if size != 4:
-                    die(f"{path} has an anti-rollback-version of {size} bytes")
-                if value != struct.pack(">I", 2):
-                    die(f"{path} declares anti-rollback-version {int.from_bytes(value, 'big')}, only 2 may ever be written")
-                declared = declared or len(tree) == 3
-            at += 12 + (size + 3) // 4 * 4
-        elif token == 4:
-            at += 4
-        else:
-            break
-    die(f"{path} has a damaged FIT structure")
+class Container:
+    def __init__(self, path, data):
+        self.path, self.data = path, data
+        self.nodes, self.facts, self.ranges = [], [], []
+        self.loader, self.stamp = (0, b""), None
+        self.walk()
+        self.read_stamp()
+
+    def bad(self, line):
+        die(f"{self.path} {line}")
+
+    def walk(self):
+        path, data = self.path, self.data
+        total, at, end, names, names_end = fdt_header(path, data)
+        if data[total:].strip(b"\0"):
+            self.bad("has data behind its FIT")
+        tree, declared, found, closed, body, kind, value = [], False, False, False, None, b"", None
+        for _ in range(500):
+            if at + 4 > end:
+                break
+            token = struct.unpack(">I", data[at:at + 4])[0]
+            here = "/" + "/".join(tree[1:])
+            if token == 1:
+                name = data[at + 4:data.index(b"\0", at + 4)].decode("latin-1")
+                if len(name) >= 64:
+                    self.bad("has a node name of 64 characters or more")
+                tree.append(name)
+                self.nodes.append("/" + "/".join(tree[1:]))
+                at += 4 + (len(name) + 4) // 4 * 4
+                closed = False
+                if len(tree) == 3:
+                    declared, body = False, None
+                if len(tree) == 4:
+                    kind, value = b"", None
+            elif token == 2:
+                if len(tree) == 3 and tree[1] == "configurations":
+                    if not declared:
+                        self.bad(f"has no anti-rollback-version in {here}")
+                    found = found or tree[2] == "conf-1"
+                if len(tree) == 4 and tree[1] == "images" and tree[3].startswith("hash"):
+                    self.check_hash(here, body, kind, value)
+                tree.pop()
+                closed = True
+                at += 4
+                if not tree:
+                    if data[at:at + 4] != struct.pack(">I", 9) or at + 4 > end:
+                        break
+                    if not found:
+                        self.bad("has no /configurations/conf-1 with an anti-rollback-version")
+                    return
+            elif token == 3:
+                size, name = struct.unpack(">II", data[at + 4:at + 12])
+                if not tree or closed or at + 12 + size > end or names + name >= names_end:
+                    self.bad("has a damaged FIT property")
+                key = data[names + name:data.index(b"\0", names + name)].decode("latin-1")
+                field = data[at + 12:at + 12 + size]
+                self.facts.append((here, key, field))
+                if len(tree) == 3 and tree[1] == "images" and key == "data":
+                    if body is not None:
+                        self.bad(f"has two data properties in {here}")
+                    body = field
+                    if here == "/images/kernel-1":
+                        self.loader = (at + 12, field)
+                if len(tree) == 4 and tree[1] == "images":
+                    if key == "algo":
+                        kind = field
+                    if key == "value":
+                        value = (at + 12, field)
+                if key == VERSION:
+                    if size != 4:
+                        self.bad(f"has an anti-rollback-version of {size} bytes in {here}")
+                    if field != struct.pack(">I", 2):
+                        self.bad(f"declares anti-rollback-version {int.from_bytes(field, 'big')} in {here}, only 2 may ever be written")
+                    declared = declared or len(tree) == 3
+                at += 12 + (size + 3) // 4 * 4
+            elif token == 4:
+                at += 4
+            else:
+                break
+        self.bad("has a damaged FIT structure")
+
+    def check_hash(self, here, body, kind, value):
+        if body is None or value is None:
+            self.bad(f"has an incomplete hash in {here}")
+        if kind not in (b"sha256\0", b"sha1\0", b"md5\0", b"crc32\0"):
+            self.bad(f"has a hash of the kind '{kind[:-1].decode('latin-1')}' that is not checked")
+        if value[1] != digest(kind[:-1].decode(), body):
+            self.bad(f"is damaged, {here} is wrong")
+        self.ranges.append((value[0], len(value[1])))
+
+    def check_shape(self):
+        if not self.ranges:
+            self.bad("has a slot stamp, but it has no hash of its loader")
+        for index, node in enumerate(self.nodes):
+            if node in self.nodes[:index]:
+                self.bad(f"has a slot stamp and {node} twice")
+            if node not in SHAPE and not re.fullmatch("/images/kernel-1/hash[^/]*", node):
+                self.bad(f"has a slot stamp and the foreign node {node}")
+        seen = {}
+        for node, key, field in self.facts:
+            if (node, key) in seen:
+                self.bad(f"has a slot stamp and {node}:{key} twice")
+            seen[node, key] = field
+            if key not in SHAPE.get(node, {"algo", "value"}):
+                self.bad(f"has a slot stamp and the foreign property {node}:{key}")
+            if key == "algo" and field == b"md5\0":
+                self.bad("has a slot stamp and a hash that is not sha256, sha1 or crc32")
+        if any(seen.get(place) != wanted for place, wanted in VALUES.items()):
+            self.bad("has a slot stamp, but not the properties of an OpenDot loader")
+        body = self.loader[1]
+        if len(body) > LOADER_LIMIT:
+            self.bad(f"has a loader of {len(body)} bytes, the limit is {LOADER_LIMIT}")
+        if body[56:60] != b"ARM\x64" or body[64:72] != struct.pack("<Q", LOAD):
+            self.bad("has a slot stamp, but its loader is not an ARM64 image for 0x44e00000")
+        branch = struct.unpack("<I", body[:4])[0]
+        if branch >> 24 != 0x14 or not 72 <= (branch & 0xFFFFFF) * 4 < len(body):
+            self.bad("has a slot stamp, but its loader does not begin with a branch into itself")
+
+    def read_stamp(self):
+        places = [match.start() for match in re.finditer(re.escape(STAMP), self.data)]
+        if not places:
+            return
+        self.check_shape()
+        if len(places) > 1:
+            self.bad("has more than one slot stamp")
+        start, body = self.loader
+        at = places[0] - start
+        if at < 0 or at + 64 > len(body):
+            self.bad("has a slot stamp outside its loader")
+        sequence, slot, label, number = struct.unpack("<I1s11s32s", body[at + 16:at + 64])
+        if slot not in (b"a", b"b"):
+            self.bad("has a slot stamp without a slot")
+        if not re.fullmatch(rb"[A-Za-z0-9._-]+\0*", label):
+            self.bad("has a slot stamp with a damaged label")
+        if not sequence:
+            self.bad("has a slot stamp without a sequence")
+        if number != hashlib.sha256(body[:at + 32] + bytes(32) + body[at + 64:]).digest():
+            self.bad("has a slot stamp whose id does not belong to this loader")
+        build = f"sequence {sequence} label {label.rstrip(bytes(1)).decode()}"
+        ranges = [(places[0] + 20, 1), (places[0] + 32, 32), *self.ranges]
+        masked = bytearray(self.data)
+        for offset, length in ranges:
+            masked[offset:offset + length] = bytes(length)
+        self.stamp = {"slot": slot.decode(), "build": build, "id": number.hex(), "ranges": ranges, "masked": bytes(masked)}
+
+
+def check_loader(path, data, slot):
+    found = Container(path, data)
+    say(f"container: anti-rollback-version 2 in every configuration, {'every hash is right' if found.ranges else 'it has no hash of its loader'}")
+    if not found.stamp:
+        say("loader: no slot stamp")
+        return None
+    if found.stamp["slot"] != slot:
+        die(f"{path} is stamped for slot {found.stamp['slot']}, not for slot {slot}")
+    say(f"loader: slot {slot}, {found.stamp['build']}, id {found.stamp['id']}")
+    return found.stamp
+
+
+def same_build(first, one, second, other):
+    halves = []
+    for path, data, slot in ((first, one, "a"), (second, other, "b")):
+        halves.append(check_loader(path, data, slot))
+        if not halves[-1]:
+            die(f"{path} has no slot stamp")
+    if halves[0]["build"] != halves[1]["build"]:
+        die(f"the two loaders are different builds, {halves[0]['build']} and {halves[1]['build']}")
+    if any(halves[0][key] != halves[1][key] for key in ("ranges", "masked")):
+        die("the two loaders differ in more than the slot, the id and the hashes")
+    say(f"pair: one build for both slots, {halves[0]['build']}")
+
+
+def quiet(check, *args):
+    out, err = io.StringIO(), io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+        try:
+            check(*args)
+        except SystemExit:
+            return err.getvalue().strip().split("REFUSED: ")[-1]
+    return None
 
 
 def squashfs(seed, length):
@@ -403,7 +674,7 @@ def init(base, script):
         volumes = " ".join(f"{entry['name']}:{entry['id']}:{entry['lebs']}" for entry in plan["volumes"])
         text = re.sub(r'VOLUMES="[^"]*"', f'VOLUMES="{volumes}"', text)
         text = text.replace("20 * LEB", f"{SIZES['cache']} * LEB").replace("=/sys/", "=$OD1_ROOT/sys/").replace("=/run/", "=$OD1_ROOT/run/")
-        text = text.replace("node=/dev/", "node=$OD1_ROOT/dev/").replace('[ -c "$node" ]', '[ -f "$node" ]').replace(" -user 0 -group 0", "")
+        text = text.replace("node=/dev/", "node=$OD1_ROOT/dev/").replace('[ -c "$node" ]', '[ -f "$node" ]').replace(" -user 0 -group 0", "").replace(" /dev/ubi0_", " $OD1_ROOT/dev/ubi0_")
         (root / "bin/opendot-flash").write_text(text)
     else:
         wrapper(root / "bin/opendot-flash", f'exec python3 "{Path(__file__).resolve()}" flash "$OD1_ROOT/.." "$@"')
@@ -455,6 +726,8 @@ esac
     new = container("new uboot", 2)
     (base / "uboot").write_bytes(new)
     (base / "uboot-fuse").write_bytes(container("fuse uboot", 3))
+    for name, seed, slot in (("uboot_a", "new pair", b"a"), ("uboot_b", "new pair", b"b"), ("uboot_other", "other pair", b"b")):
+        (base / f"{name}.fit").write_bytes(half(seed, slot))
     flasher = fdt(noise("flasher", 300000))
     (base / "flasher.itb").write_bytes(flasher)
     plan["knownUboot"] = [sha(old["uboot_a"])]
@@ -472,6 +745,10 @@ def say(line):
 def die(line, word="REFUSED"):
     print(f"opendot-flash: {word}: {line}", file=sys.stderr, flush=True)
     sys.exit(1)
+
+
+def partner(name):
+    return "uboot_b" if name == "uboot_a" else "uboot_a"
 
 
 class Flash:
@@ -554,12 +831,76 @@ class Flash:
             if not self.fit(f"boot_{slot}") or self.build(slot) != found[slot]:
                 die(f"the record names build {found[slot]} for slot {slot}, the volume holds {self.build(slot)}")
 
-    def pair(self):
-        if not self.fit("uboot_b") and self.fit("uboot_a"):
-            die("uboot_b is not complete and uboot_a is the only copy, first write uboot_b with the file that uboot_a holds")
+    def loader(self, name):
+        return self.sim.content(name) if not self.sim.torn(name) else None
 
-    def check(self, name, path, digest):
+    def sound(self, name):
+        data = self.loader(name)
+        return data is not None and quiet(check_loader, name, data, name[-1]) is None
+
+    def order(self):
+        return ["uboot_b", "uboot_a"] if not self.sound("uboot_b") and self.sound("uboot_a") else ["uboot_a", "uboot_b"]
+
+    def last_loader_gate(self, name, data):
+        other = partner(name)
+        if not self.holds(name, data) and not self.sound(other) and self.sound(name):
+            die(f"{name} is the only sound loader, first write {other}")
+
+    def partner_gate(self, name, path, data):
+        other = partner(name)
+        if not Container(path, data).stamp:
+            if not self.holds(other, data):
+                die(f"{other} does not hold this file yet, write and check it first")
+            return
+        if not self.sound(other):
+            die(f"{other} does not hold a sound loader yet, write and check it first")
+        halves = {name: (path, data), other: (other, self.loader(other))}
+        reason = quiet(same_build, *halves["uboot_a"], *halves["uboot_b"])
+        if reason:
+            die(f"{other} does not hold the other half of this pair, {reason}")
+
+    def record_gate(self):
+        found = self.cache()[1]
+        if not found or (found["active"], found["bootable"]) != ("b", "ab"):
+            die("the record must name slot b and make both slots bootable before uboot_a is written")
+        self.bootable(found)
+
+    def pair_files(self, first, one, second, other):
+        halves = self.check("uboot_a", first, one, False), self.check("uboot_b", second, other, False)
+        same_build(first, halves[0], second, halves[1])
+        return halves
+
+    def pair_volumes(self, halves, sums):
+        for name, data in zip(("uboot_a", "uboot_b"), halves):
+            if not self.holds(name, data):
+                die(f"{name} does not hold this file, or its upd_marker is not 0", "FAILED")
+        reason = quiet(same_build, "uboot_a", self.loader("uboot_a"), "uboot_b", self.loader("uboot_b"))
+        if reason:
+            die(f"the volumes do not hold one pair, {reason}", "FAILED")
+        say(f"VERIFIED PAIR uboot_a {sums[0]} uboot_b {sums[1]}, one build for both slots")
+
+    def write_pair(self, first, one, second, other):
+        if self.state.exists():
+            die("a rollback is in progress, use: opendot-flash rollback")
         self.unit_gate()
+        halves = self.pair_files(first, one, second, other)
+        self.record_gate()
+        order = self.order()
+        say(f"order: {' '.join(order)}")
+        for name in order:
+            index = "ab".index(name[-1])
+            self.last_loader_gate(name, halves[index])
+            self.store(name, halves[index], (one, other)[index])
+            if not self.sound(name):
+                die(f"{name} reads back, but is not a sound loader", "FAILED")
+        self.pair_volumes(halves, (one, other))
+
+    def verify_pair(self, first, one, second, other):
+        self.pair_volumes(self.pair_files(first, one, second, other), (one, other))
+
+    def check(self, name, path, digest, gated=True):
+        if gated:
+            self.unit_gate()
         if name not in self.sim.plan["writable"]:
             die(f"{name} is never written by this tool")
         data = Path(path).read_bytes()
@@ -570,7 +911,7 @@ class Flash:
         if name.startswith("uboot") and len(data) != self.sim.lebs(name) * LEB:
             die(f"{path} is not a packed container")
         if name.startswith("uboot"):
-            check_container(path, data)
+            check_loader(path, data, name[-1])
         if name.startswith("boot"):
             if len(data) == 4 * LEB:
                 die(f"{path} has the size of a U-Boot container, not of a kernel FIT")
@@ -595,12 +936,6 @@ class Flash:
         if strict and any(copy and copy["active"] == slot for copy in copies):
             die(f"one copy of the record still names slot {slot}")
 
-    def uboot_gate(self, name, data):
-        if name == "uboot_a" and not self.holds(name, data):
-            self.pair()
-        if name == "uboot_b" and not self.holds("uboot_a", data):
-            die("uboot_a does not hold this file yet, write and check it first")
-
     def store(self, name, data, digest):
         if name != "cache" and self.holds(name, data):
             say(f"{name} already holds this file, not written again")
@@ -621,12 +956,15 @@ class Flash:
             die("a rollback is in progress, use: opendot-flash rollback")
         data = self.check(name, path, digest)
         self.slot_gate(name, True)
-        self.uboot_gate(name, data)
+        if name.startswith("uboot"):
+            if Container(path, data).stamp:
+                die(f"{path} is half of a stamped pair, use: opendot-flash write-pair")
+            if name == "uboot_b":
+                self.partner_gate(name, path, data)
+            else:
+                self.last_loader_gate(name, data)
+                self.record_gate()
         found = self.cache()[1]
-        if name == "uboot_a":
-            if not found or (found["active"], found["bootable"]) != ("b", "ab"):
-                die("the record must name slot b and make both slots bootable before uboot_a is written")
-            self.bootable(found)
         if name == "cache":
             copies, fresh = newest(data)
             if not fresh or copies[0] != copies[1]:
@@ -690,15 +1028,15 @@ class Flash:
             if self.state.exists():
                 die(f"a rollback is already in progress, the next step is {self.state.read_text().splitlines()[0]}")
             self.unit_gate()
-            self.pair()
+            order = self.order()
             found = self.cache()[1]
             self.describe("cache", found)
             named = found["active"] if found else "a"
             spare = "b" if named == "a" else "a"
             self.run.mkdir(parents=True, exist_ok=True)
-            steps = ["uboot_a", "uboot_b", f"system_{spare}", f"boot_{spare}", f"cache only {spare}", f"system_{named}", f"boot_{named}", "cache saved", "userdata"]
+            steps = [*order, f"system_{spare}", f"boot_{spare}", f"cache only {spare}", f"system_{named}", f"boot_{named}", "cache saved", "userdata"]
             self.state.write_text("".join(f"{step}\n" for step in steps))
-            say(f"rollback order: uboot_a, uboot_b, slot {spare}, a record for slot {spare} only, slot {named}, the saved cache, userdata")
+            say(f"rollback order: {order[0]}, {order[1]}, slot {spare}, a record for slot {spare} only, slot {named}, the saved cache, userdata")
             return
         if not self.state.exists():
             die("run first: opendot-flash rollback begin")
@@ -712,7 +1050,11 @@ class Flash:
         else:
             data = self.check(name, path, digest)
             self.slot_gate(name, False)
-            self.uboot_gate(name, data)
+            if name.startswith("uboot"):
+                if steps[1] == partner(name):
+                    self.last_loader_gate(name, data)
+                else:
+                    self.partner_gate(name, path, data)
             if steps[0].startswith("cache only"):
                 slot = steps[0][-1]
                 copies, fresh = newest(data)
@@ -774,11 +1116,11 @@ class Flash:
         elif command == "detach":
             self.sim.detach()
             self.unit.unlink(missing_ok=True)
-            say("ubi0 is detached, now: reboot -f, then cut the power for 10 s")
+            say("ubi0 is detached; go on with block status for a bench check, or end the session with: reboot -f, then cut the power for 10 s")
         elif not self.sim.attached():
             die("ubi0 is not attached, run: opendot-flash attach")
         else:
-            getattr(self, command)(*rest)
+            getattr(self, command.replace("-", "_"))(*rest)
 
 
 def ubiupdatevol(sim, *args):
@@ -808,6 +1150,7 @@ def boot(sim, nonce, trial=None):
     if not running:
         sys.exit("DEAD no U-Boot")
     old = sha(sim.content(running)) in sim.plan["knownUboot"]
+    stamp = Container(running, sim.content(running)).stamp
     data = sim.content("cache")
     found = newest(data)[1] if data else None
     slot = found["active"] if found else "a"
@@ -828,7 +1171,7 @@ def boot(sim, nonce, trial=None):
     word = lambda value: value.encode().hex() + "00"
     body = (
         f"{nonce} slot={word(slot)} reason={word(reason)} trial={int(bool(trial)):08x} seq={found['seq'] if found else 0:08x} fit={fit} "
-        f"boot={uuid.uuid4()} up=61 mac={sha((nonce + mac).encode())}"
+        f"uboot={word(stamp['id']) if stamp else 'none'} boot={uuid.uuid4()} up=61 mac={sha((nonce + mac).encode())}"
     )
     print(f"OPENDOT-REPORT 1 {body} sum={sha(body.encode())[:8]}")
 
@@ -901,6 +1244,9 @@ def bridge(sim):
 
 def main():
     command, base, *rest = sys.argv[1:]
+    if command == "fixtures":
+        fixtures(base, rest[0] if rest else None)
+        return
     if command == "init":
         init(base, rest[0] if rest else None)
         return

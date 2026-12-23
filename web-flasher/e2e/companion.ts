@@ -141,3 +141,20 @@ test('the way back runs, and a link works once', async ({ page, browser, compani
   expect(await cspViolations(next)).toEqual([])
   await fresh.close()
 })
+
+test('a stamped pair is installed over a restart of the program', async ({ page, companion, browserName }) => {
+  test.skip(browserName !== 'chromium', 'the page is the same in every browser')
+  watch(page, companion.rig)
+  companion.rig.bench.pair = true
+  await visit(page, await companion.start())
+  await walk(page, companion.rig, { until: (heading) => heading === 'Write U-Boot, both copies' })
+  await page.goto('about:blank')
+  await companion.stop()
+  await visit(page, await companion.start())
+  await walk(page, companion.rig, { until: (heading) => heading === 'Wi-Fi and Home Assistant' })
+  await expect(page.getByText('VERIFIED PAIR').first()).toBeVisible()
+  for (const [index, name] of ['uboot_a', 'uboot_b'].entries()) {
+    const image = readFileSync(companion.rig.bench.uboots()[index]!.path)
+    expect(companion.rig.bench.volume(name).subarray(0, image.length).equals(image), name).toBe(true)
+  }
+})

@@ -353,6 +353,7 @@ pub struct Bench {
     pub root: PathBuf,
     pub base: PathBuf,
     pub session: PathBuf,
+    pub pair: bool,
     pub second: Option<PathBuf>,
     pub plan: Arc<Plan>,
     pub hw: Arc<Hw>,
@@ -393,6 +394,12 @@ impl Bench {
         Bench::build(None)
     }
 
+    pub fn new_pair() -> Bench {
+        let mut bench = Bench::build(None);
+        bench.pair = true;
+        bench
+    }
+
     pub fn fork(&self) -> Bench {
         Bench::build(Some(self))
     }
@@ -421,6 +428,7 @@ impl Bench {
         });
         Bench {
             session: root.join("session"),
+            pair: from.is_some_and(|b| b.pair),
             second: from.and_then(|b| b.second.as_ref().map(|_| root.join("second"))),
             root,
             base,
@@ -586,9 +594,36 @@ impl Bench {
         self.sim(&args)
     }
 
+    pub fn uboots(&self) -> Vec<(&'static str, Vec<u8>)> {
+        let read = |file: &str| fs::read(self.base.join(file)).unwrap();
+        if self.pair {
+            vec![
+                ("uboot_a", read("uboot_a.fit")),
+                ("uboot_b", read("uboot_b.fit")),
+            ]
+        } else {
+            vec![("uboot", read("uboot"))]
+        }
+    }
+
+    pub fn uboot_sums(&self) -> StepInput {
+        let mut input = StepInput::default();
+        for (role, data) in self.uboots() {
+            let sum = Some(sha(&data));
+            match role {
+                "uboot" => input.uboot_sha = sum,
+                "uboot_a" => input.uboot_sha_a = sum,
+                _ => input.uboot_sha_b = sum,
+            }
+        }
+        input
+    }
+
     pub fn files(&self, engine: &Engine) -> Outcome<()> {
         let from = self.base.join("package");
-        put(engine, "uboot", &fs::read(self.base.join("uboot")).unwrap())?;
+        for (role, data) in self.uboots() {
+            put(engine, role, &data)?;
+        }
         put(engine, "approved", &self.approved())?;
         put(
             engine,
@@ -615,7 +650,7 @@ impl Bench {
     pub fn drive(&self, engine: &Engine, until: Option<&str>) -> Outcome<()> {
         loop {
             let snap = engine.snapshot();
-            let current = self.plan.forward[snap.position].clone();
+            let current = self.plan.step_at(snap.position, snap.pair).clone();
             if Some(current.id.as_str()) == until || current.kind == StepKind::Finish {
                 return Ok(());
             }
@@ -659,8 +694,7 @@ impl Bench {
                 act(StepInput {
                     version_a: Some(versions[0].clone()),
                     version_b: Some(versions[1].clone()),
-                    uboot_sha: Some(sha(&fs::read(self.base.join("uboot")).unwrap())),
-                    ..Default::default()
+                    ..self.uboot_sums()
                 })?;
             }
             StepKind::Keys => {
@@ -761,7 +795,14 @@ pub struct Stages {
 
 impl Stages {
     pub fn build(ids: &[&str]) -> Stages {
-        let bench = Bench::new();
+        Stages::of(Bench::new(), ids)
+    }
+
+    pub fn build_pair(ids: &[&str]) -> Stages {
+        Stages::of(Bench::new_pair(), ids)
+    }
+
+    fn of(bench: Bench, ids: &[&str]) -> Stages {
         let mut saved = Vec::new();
         for id in ids {
             {

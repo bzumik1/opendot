@@ -7,6 +7,7 @@ import { Engine } from '../../src/core/engine'
 import type { Journal } from '../../src/core/journal'
 import { LEFT } from '../../src/core/plan'
 import type { Bench } from '../../testkit/node'
+import { doneSteps, orderOf } from '../../src/ui/rollback'
 import { downloading } from './downloads'
 import { isOld, stages } from './stages'
 
@@ -152,17 +153,31 @@ describe('the way back', () => {
     })
   }
 
-  test('both U-Boot copies broken is told as a case for help', async () => {
+  for (const [name, torn, first] of [
+    ['uboot_b is torn and uboot_a is whole', 'uboot_b', 'uboot_b'],
+    ['uboot_a is torn', 'uboot_a', 'uboot_a'],
+  ] as const) {
+    test(`begins with the copy that does not start: ${name}`, async () => {
+      const bench = from('attach-5')
+      bench.power()
+      writeFileSync(join(bench.base, 'vol', `${torn}.torn`), '')
+      const engine = await bench.engine()
+      await bench.goBack(engine)
+      const { verified, rollback } = engine.snapshot()
+      expect(rollback).toBe('done')
+      expect(verified.find((line) => line.startsWith('Way back: VERIFIED uboot_'))).toContain(first)
+      expect(doneSteps(verified, orderOf(verified))).toBe(9)
+      isOld(bench)
+    })
+  }
+
+  test('both U-Boot copies broken are written again, uboot_a first', async () => {
     const bench = from('attach-5')
     bench.power()
+    for (const name of ['uboot_a', 'uboot_b']) writeFileSync(join(bench.base, 'vol', `${name}.torn`), '')
     const engine = await bench.engine()
-    for (const [name, torn] of [['uboot_a', false], ['uboot_b', true]] as const) {
-      const file = join(bench.base, 'vol', name)
-      const data = readFileSync(file)
-      data[5000] = (data[5000] as number) ^ 1
-      writeFileSync(file, data)
-      if (torn) writeFileSync(`${file}.torn`, '')
-    }
-    await expect(bench.goBack(engine)).rejects.toMatchObject({ code: 'E_UBOOT' })
+    await bench.goBack(engine)
+    expect(engine.snapshot().verified.find((line) => line.startsWith('Way back: VERIFIED uboot_'))).toContain('uboot_a')
+    isOld(bench)
   })
 })

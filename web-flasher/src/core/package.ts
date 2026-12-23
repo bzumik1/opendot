@@ -1,10 +1,11 @@
 import { ed25519 } from '@noble/curves/ed25519.js'
-import { concat, hex, text, unhex, utf8, type Bytes } from './bytes'
-import { antiRollback, everyConfigurationDeclares, fdtHeader, isFit, properties } from './fdt'
+import { concat, hex, sha, text, unhex, utf8, type Bytes } from './bytes'
+import { fdtHeader, properties } from './fdt'
 import { capacity, plan } from './plan'
 import { squashfsLength } from './record'
 import { digestSource, load, readAll, type Digest, type Store } from './store'
 import { Stop } from './stop'
+import { inspectPair, inspectSingle } from './uboot'
 
 export const PACKAGE_FILES = [
   'ORIGIN',
@@ -15,6 +16,7 @@ export const PACKAGE_FILES = [
   'system-cannoli-base.sqfs',
 ]
 export const FIT = 'cannoli-612.itb'
+export const UBOOTS = ['uboot', 'uboot_a', 'uboot_b']
 export const SYSTEM = 'system-cannoli-base.sqfs'
 const CONTEXT = 'opendot approved builds 1\0'
 
@@ -104,49 +106,44 @@ export const checkVersion = async (
   return { version, fit, system }
 }
 
-export const inspectUboot = (data: Bytes): void => {
-  const size = capacity('uboot_a')
-  if (data.length !== size) refuse(`The U-Boot file must have exactly ${size} bytes.`)
-  if (!isFit(data)) refuse('The U-Boot file is not a FIT.')
-  let versions: number[] = []
-  let everywhere = false
-  try {
-    versions = antiRollback(data)
-    everywhere = everyConfigurationDeclares(data)
-  } catch {
-    refuse('The U-Boot file is damaged.')
-  }
-  if (!everywhere || versions.some((version) => version !== plan.antiRollbackVersion)) {
-    refuse(`The U-Boot file must carry anti-rollback version ${plan.antiRollbackVersion} in every configuration and no other. A higher one would burn a fuse.`)
-  }
+export interface Half extends Digest {
+  id: string
 }
 
-const STAMP = utf8('OpenDot U-Boot 1')
-
-export const stamped = (data: Bytes): boolean => {
-  for (let at = data.indexOf(STAMP[0] as number); at >= 0; at = data.indexOf(STAMP[0] as number, at + 1)) {
-    if (!STAMP.every((byte, i) => data[at + i] === byte)) continue
-    if (data[at + 20] !== 0 || data.subarray(at + 32, at + 64).some((byte) => byte !== 0)) return true
-  }
-  return false
+export interface UbootSums {
+  single: string
+  a: string
+  b: string
 }
 
-export const checkContainer = async (store: Store, path: string, sum: string): Promise<Digest> => {
-  const source = await store.open(path)
-  if (!source) return refuse('The U-Boot file is missing.')
+export type Uboot = { uboot: Digest; pair: null } | { uboot: null; pair: { a: Half; b: Half } }
+
+const readUboot = async (store: Store, role: string, sum: string): Promise<{ data: Bytes; digest: Digest }> => {
+  const name = role === 'uboot' ? 'The U-Boot file' : `The U-Boot file for copy ${role.slice(-1).toUpperCase()}`
+  const source = await store.open(`package/${role}`)
+  if (!source) return refuse(`${name} is missing.`)
   const size = capacity('uboot_a')
-  if (source.size !== size) refuse(`The U-Boot file must have exactly ${size} bytes.`)
+  if (source.size !== size) refuse(`${name} must have exactly ${size} bytes.`)
   const digest = await digestSource(source, size)
-  if (!/^[0-9a-f]{64}$/.test(sum) || digest.sha256 !== sum) {
-    refuse('The U-Boot file does not have the SHA-256 that you entered.')
-  }
+  if (!/^[0-9a-f]{64}$/.test(sum) || digest.sha256 !== sum) refuse(`${name} does not have the SHA-256 that you entered.`)
   if (plan.knownUboot.includes(digest.sha256)) refuse('This is the U-Boot that the Echo already has.')
   const data = await readAll(source)
-  inspectUboot(data)
-  if (stamped(data)) {
-    refuse('This U-Boot file is stamped for one of the two copies. This tool writes one file to both, so it takes only a file without a stamp.')
+  if (sha(data) !== sum) refuse(`${name} changed while it was read.`)
+  return { data, digest }
+}
+
+export const checkUboot = async (store: Store, sums: UbootSums): Promise<Uboot> => {
+  if (sums.single && (sums.a || sums.b)) refuse('Give one U-Boot file for both copies or a pair with one file for each copy, not both.')
+  if (!sums.a && !sums.b) {
+    const { data, digest } = await readUboot(store, 'uboot', sums.single)
+    inspectSingle(data)
+    return { uboot: digest, pair: null }
   }
-  return digest
+  if (!sums.a || !sums.b) refuse('A pair needs the SHA-256 of both U-Boot files.')
+  const first = await readUboot(store, 'uboot_a', sums.a)
+  const second = await readUboot(store, 'uboot_b', sums.b)
+  const { a, b } = inspectPair(first.data, second.data)
+  return { uboot: null, pair: { a: { ...first.digest, id: a.id }, b: { ...second.digest, id: b.id } } }
 }
 
 export interface Approved {

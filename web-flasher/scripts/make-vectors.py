@@ -134,23 +134,27 @@ def main():
         ("trial", "00000000"),
         ("seq", "00000007"),
         ("fit", "ab" * 32),
+        ("uboot", "none"),
         ("boot", "11111111-2222-3333-4444-555555555555"),
         ("up", "42"),
         ("mac", "cd" * 32),
     ]
+    stamped = [(name, ("cd" * 32).encode().hex() + "00") if name == "uboot" else (name, value) for name, value in fields]
     out["reports"] = [
         {
             "nonce": nonce,
-            "line": report(nonce, fields),
+            "line": report(nonce, line),
             "slot": "a",
             "reason": "normal",
             "trial": 0,
             "seq": 7,
             "fit": "ab" * 32,
+            "uboot": uboot,
             "boot": "11111111-2222-3333-4444-555555555555",
             "up": 42,
             "mac": "cd" * 32,
         }
+        for line, uboot in ((fields, None), (stamped, "cd" * 32))
     ]
     out["ubiCrc"] = []
     for data in (b"", b"123456789", bytes(range(60))):

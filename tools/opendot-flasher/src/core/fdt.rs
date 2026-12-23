@@ -1,6 +1,7 @@
 use crate::api::Outcome;
 use crate::core::bytes::be32;
 use crate::core::stop::plain;
+use std::collections::BTreeMap;
 
 pub struct FdtProperty<'a> {
     pub path: String,
@@ -140,7 +141,24 @@ pub fn fdt_header(data: &[u8]) -> Outcome<FdtHeader> {
     })
 }
 
-pub fn every_configuration_declares(data: &[u8]) -> Outcome<bool> {
+#[derive(Clone, Copy, Debug)]
+pub struct FdtField<'a> {
+    pub at: usize,
+    pub value: &'a [u8],
+}
+
+pub struct Tree<'a> {
+    pub nodes: Vec<(String, BTreeMap<String, FdtField<'a>>)>,
+}
+
+impl<'a> Tree<'a> {
+    pub fn field(&self, path: &str, name: &str) -> Option<FdtField<'a>> {
+        let (_, fields) = self.nodes.iter().find(|(own, _)| own == path)?;
+        fields.get(name).copied()
+    }
+}
+
+pub fn strict_tree(data: &[u8]) -> Outcome<Tree<'_>> {
     let header = fdt_header(data)?;
     if data[header.total..].iter().any(|byte| *byte != 0) {
         return Err(plain("data behind the FIT"));
@@ -151,66 +169,89 @@ pub fn every_configuration_declares(data: &[u8]) -> Outcome<bool> {
         }
         Ok(be32(data, offset) as usize)
     };
-    let string = |from: usize, limit: usize| -> Outcome<&[u8]> {
-        data.get(from..limit)
-            .and_then(|rest| {
-                let length = rest.iter().take(256).position(|byte| *byte == 0)?;
-                Some(&rest[..length])
-            })
-            .ok_or_else(|| plain("bad string in the FIT"))
+    let string = |from: usize, limit: usize| -> Outcome<(String, usize)> {
+        let length = data
+            .get(from..limit)
+            .and_then(|rest| rest.iter().take(256).position(|byte| *byte == 0))
+            .ok_or_else(|| plain("bad string in the FIT"))?;
+        let name = data[from..from + length].iter().map(|byte| *byte as char);
+        Ok((name.collect(), length))
     };
-    let mut path: Vec<&[u8]> = Vec::new();
+    let mut nodes: Vec<(String, BTreeMap<String, FdtField>)> = Vec::new();
+    let mut path: Vec<(String, usize)> = Vec::new();
     let mut offset = header.start;
-    let (mut declared, mut closed, mut found, mut all) = (false, false, false, true);
+    let mut closed = false;
     for _ in 0..500 {
         match word(offset)? {
             1 => {
-                let name = string(offset + 4, header.end)?;
-                if name.len() > 63 || name.contains(&b'/') {
+                let (name, length) = string(offset + 4, header.end)?;
+                if length > 63 || name.contains('/') {
                     return Err(plain("bad node name in the FIT"));
                 }
-                path.push(name);
-                offset += 4 + ((name.len() + 4) & !3);
-                closed = false;
-                if path.len() == 3 {
-                    declared = false;
+                let own = match path.last() {
+                    None => "/".to_owned(),
+                    Some((parent, _)) if parent == "/" => format!("/{name}"),
+                    Some((parent, _)) => format!("{parent}/{name}"),
+                };
+                if nodes.iter().any(|(other, _)| *other == own) {
+                    return Err(plain("a part of it is there twice"));
                 }
+                path.push((own.clone(), nodes.len()));
+                nodes.push((own, BTreeMap::new()));
+                offset += 4 + ((length + 4) & !3);
+                closed = false;
             }
             2 => {
-                if path.len() == 3 && path[1] == b"configurations" {
-                    all &= declared;
-                    found |= path[2] == b"conf-1";
-                }
                 path.pop();
                 offset += 4;
                 closed = true;
                 if path.is_empty() {
-                    if word(offset)? != 9 {
+                    if word(offset)? != 9 || offset + 4 != header.end {
                         return Err(plain("bad FIT structure"));
                     }
-                    return Ok(all && found);
+                    return Ok(Tree { nodes });
                 }
             }
             3 => {
                 let length = word(offset + 4)?;
                 let name = header.names + word(offset + 8)?;
-                if path.is_empty()
-                    || closed
-                    || offset + 12 + length > header.end
-                    || name >= header.names_end
-                {
+                let at = offset + 12;
+                let Some((_, node)) = path
+                    .last()
+                    .filter(|_| !closed && at + length <= header.end && name < header.names_end)
+                else {
                     return Err(plain("bad FIT property"));
+                };
+                let (key, _) = string(name, header.names_end)?;
+                let value = &data[at..at + length];
+                if nodes[*node].1.insert(key, FdtField { at, value }).is_some() {
+                    return Err(plain("a property of it is there twice"));
                 }
-                if path.len() == 3 && string(name, header.names_end)? == b"anti-rollback-version" {
-                    declared = true;
-                }
-                offset += 12 + ((length + 3) & !3);
+                offset = at + ((length + 3) & !3);
             }
             4 => offset += 4,
             _ => return Err(plain("unknown token in the FIT")),
         }
     }
     Err(plain("the FIT has too many parts"))
+}
+
+pub fn every_configuration_declares(data: &[u8]) -> Outcome<bool> {
+    let tree = strict_tree(data)?;
+    let mut found = false;
+    for (path, fields) in &tree.nodes {
+        let Some(name) = path.strip_prefix("/configurations/") else {
+            continue;
+        };
+        if name.contains('/') {
+            continue;
+        }
+        if !fields.contains_key("anti-rollback-version") {
+            return Ok(false);
+        }
+        found |= name == "conf-1";
+    }
+    Ok(found)
 }
 
 #[cfg(test)]
@@ -459,9 +500,10 @@ mod tests {
             let tree = [Open(""), Open(name), Close, Close];
             assert!(text(&build_tree(&tree)).contains("bad node name"));
         }
+        let names: Vec<String> = (0..260).map(|n| format!("n{n}")).collect();
         let mut many = vec![Open("")];
-        for _ in 0..260 {
-            many.push(Open("n"));
+        for name in &names {
+            many.push(Open(name));
             many.push(Close);
         }
         many.push(Close);

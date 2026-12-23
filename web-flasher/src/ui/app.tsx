@@ -1,7 +1,7 @@
 import type { JSX } from 'preact'
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks'
 import type { Action, Snapshot } from '../core/backend'
-import { plan, type Step } from '../core/plan'
+import { stepAt, type Step } from '../core/plan'
 import type { Hosts, Session } from '../host/types'
 import { Backup, Copy, Extract, SecondLost, Unconfirmed } from './backup'
 import { CheckpointPanel, Preflight } from './checkpoint'
@@ -21,7 +21,7 @@ import { stages, t } from './text'
 type Mark = 'done' | 'current' | 'later' | 'unavailable'
 
 const stageOf = (snap: Snapshot, back: boolean): { stage: number; key: string } => {
-  const step = plan.forward[snap.position] as Step
+  const step = stepAt(snap.position, snap.pair)
   if (snap.mode === 'rollback') return { stage: 7, key: `rollback/${snap.rollback}` }
   if (back) return { stage: 7, key: 'rollback/start' }
   if (step.kind === 'backup' && snap.link !== 'serial') return { stage: 2, key: 'connect' }
@@ -178,7 +178,7 @@ const Running = (props: { session: Session; hosts: Hosts }): JSX.Element => {
   )
 
   const app: App = { snap, session, hosts, pending, busy: pending || snap.busy !== null, run, put, fail: setLocal }
-  const step = plan.forward[snap.position] as Step
+  const step = stepAt(snap.position, snap.pair)
   const inBack = snap.mode === 'rollback' || back
   const where = stageOf(snap, back && snap.canRollback)
   const forward = snap.mode === 'forward' ? (step.kind === 'backup' && snap.link !== 'serial' ? 2 : step.stage) : step.stage
@@ -204,7 +204,7 @@ const Running = (props: { session: Session; hosts: Hosts }): JSX.Element => {
         <div ref={(node) => void (main.current = node)} class="content" aria-busy={app.busy ? 'true' : 'false'}>
           <Danger />
           {lost !== null ? <Lost text={lost} /> : null}
-          <ErrorBox problem={problem} position={snap.position} rollback={snap.mode === 'rollback'} started={snap.started} />
+          <ErrorBox problem={problem} position={snap.position} pair={snap.pair} rollback={snap.mode === 'rollback'} started={snap.started} />
           <Working />
           <Body step={step} stage={where.stage} back={back && snap.canRollback} setBack={setBack} />
           <SecondLost step={step} />

@@ -206,19 +206,34 @@ fn goes_on_after_a_power_cut_during_cache() {
     tear("cache");
 }
 
-#[test]
-fn both_uboot_copies_broken_is_told_as_a_case_for_help() {
+fn first_of_way_back(verified: &[String]) -> Option<&str> {
+    verified
+        .iter()
+        .find(|line| line.starts_with("Way back: VERIFIED uboot_"))
+        .and_then(|line| line.split(' ').nth(3))
+}
+
+fn order_with_torn(torn: &[&str], first: &str) {
     let bench = stages().from("attach-5");
     bench.power();
-    let engine = bench.engine().unwrap();
-    for (name, torn) in [("uboot_a", false), ("uboot_b", true)] {
-        let file = bench.base.join("vol").join(name);
-        let mut data = fs::read(&file).unwrap();
-        data[5000] ^= 1;
-        fs::write(&file, data).unwrap();
-        if torn {
-            fs::write(bench.base.join("vol").join(format!("{name}.torn")), "").unwrap();
-        }
+    for name in torn {
+        fs::write(bench.base.join("vol").join(format!("{name}.torn")), "").unwrap();
     }
-    assert_eq!(code(bench.go_back(&engine)), "E_UBOOT");
+    let engine = bench.engine().unwrap();
+    bench.go_back(&engine).unwrap();
+    let snap = engine.snapshot();
+    assert_eq!(snap.rollback, Some(Back::Done));
+    assert_eq!(first_of_way_back(&snap.verified), Some(first));
+    bench.is_old();
+}
+
+#[test]
+fn begins_with_the_uboot_copy_that_does_not_start() {
+    order_with_torn(&["uboot_b"], "uboot_b");
+    order_with_torn(&["uboot_a"], "uboot_a");
+}
+
+#[test]
+fn both_uboot_copies_broken_are_written_again_uboot_a_first() {
+    order_with_torn(&["uboot_a", "uboot_b"], "uboot_a");
 }

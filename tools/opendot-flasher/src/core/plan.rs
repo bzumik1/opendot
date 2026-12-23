@@ -58,7 +58,7 @@ pub struct Expect {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 pub enum StepKind {
     Confirm,
     Report,
@@ -71,6 +71,8 @@ pub enum StepKind {
     Presave,
     Provision,
     Write,
+    WritePair,
+    VerifyPair,
     Leave,
     Dryrun,
     Finish,
@@ -107,6 +109,31 @@ pub struct Step {
     pub volume: Option<String>,
     #[serde(default)]
     pub file: Option<String>,
+}
+
+impl Step {
+    pub fn writes(&self) -> Vec<&str> {
+        match (self.kind, self.volume.as_deref()) {
+            (StepKind::WritePair, _) => vec!["uboot_a", "uboot_b"],
+            (StepKind::Write, Some(volume)) => vec![volume],
+            _ => Vec::new(),
+        }
+    }
+
+    pub fn handles_uboot(&self) -> bool {
+        matches!(self.kind, StepKind::WritePair | StepKind::VerifyPair)
+            || self
+                .volume
+                .as_deref()
+                .is_some_and(|name| name.starts_with("uboot_"))
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PairStep {
+    pub kind: StepKind,
+    pub title: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -185,6 +212,9 @@ pub struct Plan {
     pub writable: Vec<String>,
     pub records: BTreeMap<String, RecordSpec>,
     pub forward: Vec<Step>,
+    pub pair: BTreeMap<String, PairStep>,
+    #[serde(skip)]
+    forward_pair: Vec<Step>,
     pub rollback: Vec<RollbackItem>,
 }
 
@@ -197,7 +227,30 @@ pub struct Expected {
 
 impl Plan {
     pub fn parse(text: &str) -> Outcome<Plan> {
-        serde_json::from_str(text).map_err(|e| plain(format!("bad plan: {e}")))
+        let mut plan: Plan =
+            serde_json::from_str(text).map_err(|e| plain(format!("bad plan: {e}")))?;
+        plan.forward_pair = plan
+            .forward
+            .iter()
+            .map(|step| match plan.pair.get(&step.id) {
+                None => step.clone(),
+                Some(other) => Step {
+                    id: step.id.clone(),
+                    stage: step.stage,
+                    kind: other.kind,
+                    title: other.title.clone(),
+                    confirm: None,
+                    expect: None,
+                    cold: false,
+                    after_trial: false,
+                    command: None,
+                    all: false,
+                    volume: None,
+                    file: None,
+                },
+            })
+            .collect();
+        Ok(plan)
     }
 
     pub fn shipped() -> Plan {
@@ -214,6 +267,18 @@ impl Plan {
             .find(|entry| entry.name == volume)
             .map(|entry| entry.lebs * self.limits.leb)
             .ok_or_else(|| plain(format!("no volume {volume}")))
+    }
+
+    pub fn steps_for(&self, pair: bool) -> &[Step] {
+        if pair {
+            &self.forward_pair
+        } else {
+            &self.forward
+        }
+    }
+
+    pub fn step_at(&self, position: usize, pair: bool) -> &Step {
+        &self.steps_for(pair)[position]
     }
 
     pub fn step_index(&self, id: &str) -> Outcome<usize> {
@@ -235,7 +300,7 @@ impl Plan {
         self.records.keys().cloned().collect()
     }
 
-    pub fn expected_at(&self, position: usize) -> Expected {
+    pub fn expected_at(&self, position: usize, pair: bool) -> Expected {
         let mut volumes = BTreeMap::new();
         for name in &self.writable {
             if name != "cache" {
@@ -245,7 +310,17 @@ impl Plan {
         let mut record = "old/cache".to_owned();
         let mut cache_open = false;
         let mut records = Vec::new();
-        for (index, step) in self.forward.iter().enumerate().take(position + 1) {
+        for (index, step) in self.steps_for(pair).iter().enumerate().take(position + 1) {
+            if step.kind == StepKind::WritePair {
+                for volume in step.writes() {
+                    if index == position {
+                        volumes.remove(volume);
+                    } else {
+                        volumes.insert(volume.to_owned(), format!("new/{volume}"));
+                    }
+                }
+                continue;
+            }
             let (StepKind::Write, Some(volume), Some(file)) =
                 (step.kind, step.volume.as_ref(), step.file.as_ref())
             else {
@@ -314,19 +389,61 @@ mod tests {
     fn expected_volumes_follow_the_writes() {
         let plan = Plan::shipped();
         let at = plan.step_index("system-b").unwrap();
-        let now = plan.expected_at(at);
+        let now = plan.expected_at(at, false);
         assert!(!now.volumes.contains_key("system_b"));
         assert!(!now.volumes.contains_key("boot_b"));
         assert_eq!(now.volumes["system_a"], "old/system_a");
         assert_eq!(now.records, vec!["old/cache".to_owned()]);
         let cache = plan.step_index("record-first").unwrap();
-        let now = plan.expected_at(cache);
+        let now = plan.expected_at(cache, false);
         assert!(now.cache_open);
         assert_eq!(now.volumes["system_b"], "new/system_b");
         assert_eq!(
             now.records,
             vec!["old/cache".to_owned(), "records/first".to_owned()]
         );
+    }
+
+    #[test]
+    fn a_pair_writes_both_copies_at_once() {
+        let plan = Plan::shipped();
+        assert_eq!(plan.steps_for(true).len(), plan.steps_for(false).len());
+        let changed: Vec<&str> = plan
+            .steps_for(true)
+            .iter()
+            .zip(plan.steps_for(false))
+            .filter(|(pair, single)| pair.kind != single.kind)
+            .map(|(pair, _)| pair.id.as_str())
+            .collect();
+        assert_eq!(changed, ["uboot-a", "uboot-b"]);
+        let (a, b) = (
+            plan.step_index("uboot-a").unwrap(),
+            plan.step_index("uboot-b").unwrap(),
+        );
+        assert_eq!(plan.step_at(a, true).kind, StepKind::WritePair);
+        assert_eq!(plan.step_at(a, true).writes(), ["uboot_a", "uboot_b"]);
+        assert_eq!(plan.step_at(a, false).writes(), ["uboot_a"]);
+        assert_eq!(plan.step_at(b, true).kind, StepKind::VerifyPair);
+        assert!(plan.step_at(b, true).writes().is_empty());
+        for pair in [false, true] {
+            let handled: Vec<&str> = plan
+                .steps_for(pair)
+                .iter()
+                .filter(|step| step.handles_uboot())
+                .map(|step| step.id.as_str())
+                .collect();
+            assert_eq!(handled, ["uboot-a", "uboot-b"]);
+        }
+        let now = plan.expected_at(a, true);
+        assert!(!now.volumes.contains_key("uboot_a") && !now.volumes.contains_key("uboot_b"));
+        let now = plan.expected_at(a, false);
+        assert!(!now.volumes.contains_key("uboot_a"));
+        assert_eq!(now.volumes["uboot_b"], "old/uboot_b");
+        for at in a + 1..plan.forward.len() {
+            let now = plan.expected_at(at, true);
+            assert_eq!(now.volumes["uboot_a"], "new/uboot_a");
+            assert_eq!(now.volumes["uboot_b"], "new/uboot_b");
+        }
     }
 
     #[test]

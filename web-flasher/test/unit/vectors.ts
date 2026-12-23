@@ -8,7 +8,7 @@ export interface Vectors {
   fdt: { name: string; hex: string; properties: { path: string; name: string; valueHex: string }[]; antiRollback: number[] }[]
   od1: { args: string; sum: string }[]
   wifi: { ssid: string; password: string; packet: string }[]
-  reports: { nonce: string; line: string; slot: string; reason: string; trial: number; seq: number; fit: string; boot: string; up: number; mac: string }[]
+  reports: { nonce: string; line: string; slot: string; reason: string; trial: number; seq: number; fit: string; uboot: string | null; boot: string; up: number; mac: string }[]
   ubiCrc: { hex: string; crc: string }[]
 }
 

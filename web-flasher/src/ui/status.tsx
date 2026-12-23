@@ -1,5 +1,5 @@
 import type { JSX } from 'preact'
-import { plan } from '../core/plan'
+import { stepAt, writesOf } from '../core/plan'
 import { Button, Progress } from './kit'
 import { size, percent } from './format'
 import { useApp, useSpeed, useThrottled, type Problem } from './hooks'
@@ -53,13 +53,11 @@ export const Working = (): JSX.Element => {
   )
 }
 
-const tornVolumes = (step: string): boolean => /uboot/.test(step)
-
-export const ErrorBox = (props: { problem: Problem | null; position: number; rollback: boolean; started: boolean }): JSX.Element | null => {
+export const ErrorBox = (props: { problem: Problem | null; position: number; pair: boolean; rollback: boolean; started: boolean }): JSX.Element | null => {
   const { problem } = props
   if (!problem) return null
-  const step = plan.forward[props.position]
-  const uboot = problem.code === 'E_UBOOT' || (props.started && problem.code !== 'E_CONFIRM' && (tornVolumes(step?.volume ?? '') || (props.rollback && /uboot/.test(problem.text))))
+  const step = stepAt(props.position, props.pair)
+  const uboot = props.started && problem.code !== 'E_CONFIRM' && (props.rollback ? /uboot/.test(problem.text) : writesOf(step).some((volume) => volume.startsWith('uboot_')))
   const next = uboot ? t.error.torn : (t.error.byCode[problem.code] ?? t.error.default)
   return (
     <div class="error" role="alert">

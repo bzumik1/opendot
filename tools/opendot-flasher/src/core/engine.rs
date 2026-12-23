@@ -18,8 +18,8 @@ use crate::core::keys::{
 };
 use crate::core::od1::{Hello, JobResult, Od1, Tuning};
 use crate::core::package::{
-    FIT, PACKAGE_FILES, SYSTEM, boot_fits, check_approved, check_container, check_version,
-    inspect_uboot, open_approved, parse_sums, version_ok,
+    FIT, Halves, PACKAGE_FILES, SYSTEM, UBOOTS, Uboot, UbootSums, boot_fits, check_approved,
+    check_uboot, check_version, open_approved, parse_sums, version_ok,
 };
 use crate::core::plan::{Expect, FitKind, Plan, Slot, Step, StepKind};
 use crate::core::record::{Builds, plan_record, read_record, record_image};
@@ -29,6 +29,7 @@ use crate::core::store::{Store, copy_file, digest_source, plain_digest};
 use crate::core::ubi::{
     Geometry, IdmeCheck, RawSource, compare_idme, image_length, peb_of, read_volume, scan_ubi,
 };
+use crate::core::uboot::{inspect_pair, inspect_single};
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -36,11 +37,13 @@ use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 
-const DEVICE_KINDS: [StepKind; 5] = [
+const DEVICE_KINDS: [StepKind; 7] = [
     StepKind::Attach,
     StepKind::Presave,
     StepKind::Provision,
     StepKind::Write,
+    StepKind::WritePair,
+    StepKind::VerifyPair,
     StepKind::Leave,
 ];
 const LOG_LINES: usize = 300;
@@ -247,7 +250,7 @@ struct Present {
     flasher: bool,
     versions: Vec<String>,
     approved: bool,
-    uboot: bool,
+    uboots: Vec<String>,
     key_files: Vec<String>,
     helper: Vec<String>,
 }
@@ -384,7 +387,8 @@ fn placeholder() -> Snapshot {
         flasher: false,
         versions: Vec::new(),
         approved: false,
-        uboot: false,
+        uboots: Vec::new(),
+        pair: false,
         releases: None,
         keys: None,
         key_files: Vec::new(),
@@ -430,7 +434,12 @@ impl Backend for Engine {
 
 impl Work {
     fn step(&self) -> &Step {
-        &self.plan.forward[self.journal.position]
+        self.plan
+            .step_at(self.journal.position, self.halves().is_some())
+    }
+
+    fn halves(&self) -> Option<&Halves> {
+        self.journal.package.as_ref()?.pair.as_ref()
     }
 
     fn at(&self) -> String {
@@ -482,7 +491,8 @@ impl Work {
             flasher: self.present.flasher,
             versions: self.present.versions.clone(),
             approved: self.present.approved,
-            uboot: self.present.uboot,
+            uboots: self.present.uboots.clone(),
+            pair: self.halves().is_some(),
             releases: journal.package.as_ref().map(|choice| Releases {
                 a: choice.a.version.clone(),
                 b: choice.b.version.clone(),
@@ -662,7 +672,12 @@ impl Work {
         self.own_folder(&second)?;
         let written = (|| -> Outcome<()> {
             self.mend(&second)?;
-            for path in ["package/uboot", "presave/opendot.tar", FIRST] {
+            let mut paths: Vec<String> = UBOOTS
+                .iter()
+                .map(|role| format!("package/{role}"))
+                .collect();
+            paths.extend(["presave/opendot.tar".to_owned(), FIRST.to_owned()]);
+            for path in &paths {
                 if self.store.open(path)?.is_some() {
                     copy_file(&self.store, &second, path)?;
                 }
@@ -783,11 +798,17 @@ impl Work {
             } else {
                 Vec::new()
             };
+        let mut uboots = Vec::new();
+        for role in UBOOTS {
+            if store.open(&format!("package/{role}"))?.is_some() {
+                uboots.push(role.to_owned());
+            }
+        }
         self.present = Present {
             flasher: store.open("flasher.itb")?.is_some(),
             versions,
             approved: store.open("package/approved")?.is_some(),
-            uboot: store.open("package/uboot")?.is_some(),
+            uboots,
             key_files,
             helper,
         };
@@ -865,7 +886,9 @@ impl Work {
         let cap = |name: &str| plan.capacity(name).map(|size| size as u64);
         match role {
             "flasher" => return Ok(("flasher.itb".to_owned(), plan.limits.max_fit as u64)),
-            "uboot" => return Ok(("package/uboot".to_owned(), cap("uboot_a")?)),
+            _ if UBOOTS.contains(&role) => {
+                return Ok((format!("package/{role}"), cap("uboot_a")?));
+            }
             "approved" => return Ok(("package/approved".to_owned(), APPROVED_LIMIT)),
             "package/SHA256SUMS" => return Ok((role.to_owned(), SUMS_LIMIT)),
             _ => {}
@@ -1063,15 +1086,12 @@ impl Work {
                     }
                 }
                 StepKind::Write => self.write(&step)?,
+                StepKind::WritePair => self.write_pair(true)?,
+                StepKind::VerifyPair => self.write_pair(false)?,
                 StepKind::Leave => return self.leave(input),
             }
             let next = self.step();
-            if !DEVICE_KINDS.contains(&next.kind)
-                || next
-                    .volume
-                    .as_deref()
-                    .is_some_and(|name| name.starts_with("uboot_"))
-            {
+            if !DEVICE_KINDS.contains(&next.kind) || next.handles_uboot() {
                 return Ok(());
             }
         }
@@ -1102,6 +1122,9 @@ impl Work {
                 new_b: fit("new/boot_b"),
                 boots: &boots,
                 mac: journal.reports.first().map(|entry| entry.mac.as_str()),
+                pair: self
+                    .halves()
+                    .map(|pair| (pair.a.id.as_str(), pair.b.id.as_str())),
             },
         )?;
         Ok(report)
@@ -1435,7 +1458,7 @@ impl Work {
                 )));
             }
             let uboot = store.load(&format!("old/uboot_{slot}"), None)?;
-            if inspect_uboot(&plan, &uboot).is_err() {
+            if inspect_single(&plan, &uboot).is_err() {
                 return Err(refuse(&format!(
                     "The flasher would not take uboot_{slot} from the backup back."
                 )));
@@ -1547,7 +1570,8 @@ impl Work {
         let plan = self.plan.clone();
         let version_a = input.version_a.clone().unwrap_or_default();
         let version_b = input.version_b.clone().unwrap_or_default();
-        let uboot_sha = input.uboot_sha.clone().unwrap_or_default();
+        let entered =
+            |value: &Option<String>| bare(value.as_deref().unwrap_or_default()).to_lowercase();
         if version_a == version_b {
             return Err(Stop::new(
                 "E_PACKAGE",
@@ -1576,17 +1600,20 @@ impl Work {
                 "The two builds hold the same image, so a start could not prove which slot ran.",
             ));
         }
-        let uboot = check_container(
+        let uboot = check_uboot(
             &plan,
             &store,
-            "package/uboot",
-            &bare(&uboot_sha).to_lowercase(),
+            &UbootSums {
+                single: entered(&input.uboot_sha),
+                a: entered(&input.uboot_sha_a),
+                b: entered(&input.uboot_sha_b),
+            },
         )?;
-        self.journal.package = Some(PackageChoice {
-            a: a.clone(),
-            b: b.clone(),
-            uboot,
-        });
+        let roles: &[&str] = match &uboot {
+            Uboot::Single(_) => &["uboot"],
+            Uboot::Pair(_) => &["uboot_a", "uboot_b"],
+        };
+        self.journal.package = Some(PackageChoice::new(a.clone(), b.clone(), uboot));
         for (slot, build) in [("a", &a), ("b", &b)] {
             let boot = format!("package/{}/{FIT}", build.version);
             let fit = self.fit_digest(&boot)?;
@@ -1603,12 +1630,17 @@ impl Work {
                 None,
             )?;
         }
-        self.keep(
-            "new/uboot",
-            "package/uboot",
-            plan.capacity("uboot_a")?,
-            None,
-        )?;
+        for role in UBOOTS {
+            self.journal.files.remove(&format!("new/{role}"));
+        }
+        for role in roles {
+            self.keep(
+                &format!("new/{role}"),
+                &format!("package/{role}"),
+                plan.capacity("uboot_a")?,
+                None,
+            )?;
+        }
         let old = self
             .journal
             .records
@@ -1624,7 +1656,11 @@ impl Work {
         for name in ["first", "b-only", "both"] {
             self.make_record(name, &builds)?;
         }
-        self.twice(|second| copy_file(&store, second, "package/uboot"));
+        self.twice(|second| {
+            roles
+                .iter()
+                .try_for_each(|role| copy_file(&store, second, &format!("package/{role}")))
+        });
         self.advance(Some("Release checked"))
     }
 
@@ -1950,20 +1986,18 @@ impl Work {
         }
         let status = self.reopen(&hello, input)?;
         let plan = self.plan.clone();
-        let expected = plan.expected_at(self.journal.position);
-        let torn = if self.journal.started && step.kind == StepKind::Write {
-            step.volume.clone()
-        } else {
-            None
-        };
-        let emptied = torn
-            .as_deref()
+        let expected = plan.expected_at(self.journal.position, self.halves().is_some());
+        let mut torn: Vec<String> = Vec::new();
+        if self.journal.started {
+            torn.extend(step.writes().into_iter().map(str::to_owned));
+        }
+        let emptied: Vec<String> = torn
+            .iter()
             .filter(|name| name.starts_with("system_"))
-            .map(|name| name.replacen("system_", "boot_", 1));
+            .map(|name| name.replacen("system_", "boot_", 1))
+            .collect();
         for volume in &plan.volumes {
-            if torn.as_deref() == Some(volume.name.as_str())
-                || emptied.as_deref() == Some(volume.name.as_str())
-            {
+            if torn.contains(&volume.name) || emptied.contains(&volume.name) {
                 continue;
             }
             let line = format!(
@@ -2001,7 +2035,8 @@ impl Work {
                 record.active.letter()
             )) && cache.ends_with(&format!(" builds {} {}", record.build_a, record.build_b))
         });
-        if !known && !(torn.as_deref() == Some("cache") && cache.contains("no valid record")) {
+        if !known && !(torn.iter().any(|name| name == "cache") && cache.contains("no valid record"))
+        {
             return Err(Stop::new(
                 "E_FLASHSTATE",
                 "The slot record on the Echo is not the one of this step. Use the way back.",
@@ -2195,7 +2230,19 @@ impl Work {
         Ok(true)
     }
 
-    fn send(&mut self, path: &str, label: &str) -> Outcome<(String, FileEntry)> {
+    fn whole(&self, path: &str) -> Outcome<Vec<u8>> {
+        let entry = self.file(path)?;
+        let data = self.store.load(&entry.path, None)?;
+        if sha(&data) != entry.sha256 {
+            return Err(Stop::new(
+                "E_FILE",
+                format!("{path} was changed on the disk. Nothing was written from it."),
+            ));
+        }
+        Ok(data)
+    }
+
+    fn send(&mut self, path: &str, label: &str, name: &str) -> Outcome<(String, FileEntry)> {
         let entry = self.file(path)?;
         let Some(source) = self.store.open(&entry.path)? else {
             return Err(Stop::new(
@@ -2204,22 +2251,22 @@ impl Work {
             ));
         };
         let size = source.size();
-        if path.contains("uboot") {
-            inspect_uboot(&self.plan, &self.store.load(&entry.path, None)?)?;
+        if path.starts_with("old/uboot_") {
+            inspect_single(&self.plan, &self.whole(path)?)?;
         }
         let ui = &mut self.ui;
         let od = self.link.serial()?;
-        let sum = od.put("image", &*source, &mut |done| {
+        let sum = od.put(name, &*source, &mut |done| {
             ui.working(label, done, size, false)
         })?;
         if sum != entry.sha256 {
-            od.remove("image")?;
+            od.remove(name)?;
             return Err(Stop::new(
                 "E_FILE",
                 format!("{path} was changed on the disk. Nothing was written from it."),
             ));
         }
-        Ok((od.path("image"), entry))
+        Ok((od.path(name), entry))
     }
 
     fn write(&mut self, step: &Step) -> Outcome<()> {
@@ -2228,13 +2275,14 @@ impl Work {
         self.ready(&StepInput::default())?;
         let entry = self.file(&path)?;
         if volume.starts_with("uboot_") {
-            check_container(&self.plan, &self.store, &entry.path, &entry.sha256)?;
+            inspect_single(&self.plan, &self.whole(&path)?)?;
         }
         let done = Self::proof(&volume, entry.bytes, &entry.sha256);
         if !(self.journal.started && self.holds(&volume, &entry.full)?) {
             let (file, _) = self.send(
                 &path,
                 &format!("Copying the file for {volume} to the memory of the Echo"),
+                "image",
             )?;
             self.journal.started = true;
             self.persist()?;
@@ -2253,6 +2301,47 @@ impl Work {
         }
         self.link.serial()?.remove("image")?;
         self.advance(Some(&done))
+    }
+
+    fn write_pair(&mut self, writing: bool) -> Outcome<()> {
+        self.ready(&StepInput::default())?;
+        let (path_a, path_b) = ("new/uboot_a", "new/uboot_b");
+        let (own_a, own_b) = inspect_pair(&self.plan, &self.whole(path_a)?, &self.whole(path_b)?)?;
+        if !self
+            .halves()
+            .is_some_and(|pair| pair.a.id == own_a.id && pair.b.id == own_b.id)
+        {
+            return Err(Stop::new(
+                "E_FILE",
+                "The U-Boot files are not the pair of this session.",
+            ));
+        }
+        let label =
+            |slot: &str| format!("Copying U-Boot for copy {slot} to the memory of the Echo");
+        let (file_a, a) = self.send(path_a, &label("A"), "image-a")?;
+        let (file_b, b) = self.send(path_b, &label("B"), "image-b")?;
+        let both = format!(
+            "VERIFIED PAIR uboot_a {} uboot_b {}, one build for both slots",
+            a.sha256, b.sha256
+        );
+        let mut wanted = Vec::new();
+        if writing {
+            self.journal.started = true;
+            self.persist()?;
+            wanted.push(Self::proof("uboot_a", a.bytes, &a.sha256));
+            wanted.push(Self::proof("uboot_b", b.bytes, &b.sha256));
+        }
+        wanted.push(both.clone());
+        let (command, label) = if writing {
+            ("write-pair", "Writing uboot_a and uboot_b")
+        } else {
+            ("verify-pair", "Checking uboot_a and uboot_b")
+        };
+        let args = [command.to_owned(), file_a, a.sha256, file_b, b.sha256];
+        self.must(&args, label, &wanted, writing)?;
+        self.link.serial()?.remove("image-a")?;
+        self.link.serial()?.remove("image-b")?;
+        self.advance(Some(&both))
     }
 
     fn leave(&mut self, input: &StepInput) -> Outcome<()> {
@@ -2275,7 +2364,7 @@ impl Work {
             self.must(
                 &words(&["detach"]),
                 "Closing the flash",
-                &["ubi0 is detached, now: reboot -f, then cut the power for 10 s".to_owned()],
+                &["ubi0 is detached; go on with block status for a bench check, or end the session with: reboot -f, then cut the power for 10 s".to_owned()],
                 true,
             )?;
         }
@@ -2434,7 +2523,7 @@ impl Work {
                 Some(first) => (first.file, first.bytes, first.sha256),
                 None => {
                     let label = format!("Copying the old {volume} to the memory of the Echo");
-                    let (_, entry) = self.send(&path, &label)?;
+                    let (_, entry) = self.send(&path, &label, "image")?;
                     ("image".to_owned(), entry.bytes, entry.sha256)
                 }
             };
@@ -2488,62 +2577,18 @@ impl Work {
     }
 
     fn begin_rollback(&mut self) -> Outcome<String> {
-        let first = self.flash(
+        self.must(
             &words(&["rollback", "begin"]),
             "Starting the way back",
+            &[],
             true,
         )?;
-        if first.code != Some(0) {
-            if !first
-                .lines
-                .iter()
-                .any(|line| line.contains("uboot_b is not complete"))
-            {
-                return Err(Stop::new(
-                    "E_FLASH",
-                    hide(first.lines.last().map_or("no answer", String::as_str))
-                        .replace(FLASH_LINE, ""),
-                ));
-            }
-            let mut held: Option<&str> = None;
-            for path in ["new/uboot", "old/uboot_a"] {
-                if let Some(entry) = self.journal.files.get(path).cloned()
-                    && self.holds("uboot_a", &entry.full)?
-                {
-                    held = Some(path);
-                    break;
-                }
-            }
-            let Some(held) = held else {
-                return Err(Stop::new(
-                    "E_UBOOT",
-                    "uboot_b is not complete and uboot_a holds an unknown U-Boot. Keep the power on and ask for help before you do anything else.",
-                ));
-            };
-            let (file, entry) = self.send(held, "Copying U-Boot to the memory of the Echo")?;
-            let args = vec![
-                "write".to_owned(),
-                "uboot_b".to_owned(),
-                file,
-                entry.sha256.clone(),
-            ];
-            let done = Self::proof("uboot_b", entry.bytes, &entry.sha256);
-            self.must(&args, "Repairing uboot_b", &[done], true)?;
-            self.link.serial()?.remove("image")?;
-            self.must(
-                &words(&["rollback", "begin"]),
-                "Starting the way back",
-                &[],
-                true,
-            )?;
-        }
-        let next = self.hello()?.rolling;
-        if next.as_deref() != Some("uboot_a") {
-            return Err(Stop::new(
+        match self.hello()?.rolling {
+            Some(next) if next == "uboot_a" || next == "uboot_b" => Ok(next),
+            _ => Err(Stop::new(
                 "E_FLASH",
-                "The Echo did not begin the way back with uboot_a.",
-            ));
+                "The Echo did not begin the way back with U-Boot.",
+            )),
         }
-        Ok("uboot_a".to_owned())
     }
 }

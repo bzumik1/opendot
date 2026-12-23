@@ -1,11 +1,11 @@
 import { describe, expect, test } from 'vitest'
 import { ed25519 } from '@noble/curves/ed25519.js'
-import { hex, sha, utf8, type Bytes } from '../../src/core/bytes'
+import { hex, sha, utf8 } from '../../src/core/bytes'
 import type { Build } from '../../src/core/package'
-import { PACKAGE_FILES, approvedText, checkApproved, checkContainer, checkVersion, openApproved, parseSums, stamped, versionOk } from '../../src/core/package'
+import { PACKAGE_FILES, approvedText, checkApproved, checkUboot, checkVersion, openApproved, parseSums, versionOk } from '../../src/core/package'
 import { plan } from '../../src/core/plan'
 import { MemoryStore, save } from '../../src/core/store'
-import { be, tree, uboot } from './fit'
+import { be, uboot } from './fit'
 import { squashfs } from './vectors'
 
 const SUM = (version: string, files: Record<string, Uint8Array>): string =>
@@ -88,8 +88,8 @@ describe('U-Boot container', () => {
   }
   const run = async (data: Uint8Array, sum = sha(data)): Promise<unknown> => {
     const store = new MemoryStore()
-    await save(store, 'u', data)
-    return checkContainer(store, 'u', sum)
+    await save(store, 'package/uboot', data)
+    return checkUboot(store, { single: sum, a: '', b: '' })
   }
 
   test('accepts anti-rollback 2 only', async () => {
@@ -97,7 +97,7 @@ describe('U-Boot container', () => {
     const fit = (value: number): Uint8Array => uboot(be(value))
     const ok = container(fit(version))
     expect(size).toBe(1032192)
-    expect(((await run(ok)) as { bytes: number }).bytes).toBe(size)
+    expect(((await run(ok)) as { uboot: { bytes: number } }).uboot.bytes).toBe(size)
     await expect(run(container(fit(version + 1)))).rejects.toThrow('anti-rollback version')
     await expect(run(container(fit(version - 1)))).rejects.toThrow('anti-rollback version')
     await expect(run(container(uboot([0, 0, 2])))).rejects.toThrow('damaged')
@@ -111,26 +111,6 @@ describe('U-Boot container', () => {
     await expect(run(tail)).rejects.toThrow('damaged')
   })
 
-  test('refuses a file that is stamped for one slot', async () => {
-    const marked = (change: [number, number][]): Bytes => {
-      const file = uboot(be(plan.antiRollbackVersion), be(plan.antiRollbackVersion))
-      const stamp = new Uint8Array(64)
-      stamp.set(utf8('OpenDot U-Boot 1'))
-      for (const [at, value] of change) stamp[at] = value
-      return Uint8Array.from([...file, ...stamp])
-    }
-    expect(stamped(marked([]))).toBe(false)
-    expect(stamped(marked([[16, 1], [21, 118]]))).toBe(false)
-    for (const at of [20, 32, 63]) expect(stamped(marked([[at, 97]])), String(at)).toBe(true)
-    expect(stamped(marked([]).subarray(0, -44))).toBe(true)
-    expect(stamped(utf8('OpenDot U-Boot 2'))).toBe(false)
-    const inside = tree({
-      props: { stamp: [...utf8('OpenDot U-Boot 1'), 0, 0, 0, 1, 97, ...Array<number>(43).fill(0)] },
-      children: { configurations: { children: { 'conf-1': { props: { 'anti-rollback-version': be(plan.antiRollbackVersion) } } } } },
-    })
-    await expect(run(container(inside))).rejects.toThrow('stamped for one of the two copies')
-  })
-
   test('refuses a wrong size, a wrong sum and a file that is no FIT', async () => {
     const ok = container(uboot(be(plan.antiRollbackVersion)))
     await expect(run(container(uboot(be(2)), size - 1))).rejects.toThrow('exactly')
@@ -138,7 +118,7 @@ describe('U-Boot container', () => {
     await expect(run(ok, 'zz')).rejects.toThrow('SHA-256 that you entered')
     await expect(run(new Uint8Array(size).fill(1))).rejects.toThrow('not a FIT')
     const store = new MemoryStore()
-    await expect(checkContainer(store, 'none', sha(ok))).rejects.toThrow('missing')
+    await expect(checkUboot(store, { single: sha(ok), a: '', b: '' })).rejects.toThrow('missing')
   })
 })
 

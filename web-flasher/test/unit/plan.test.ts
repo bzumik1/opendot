@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'vitest'
-import { plan, rollbackOrder, stepIndex } from '../../src/core/plan'
+import { expectedAt, plan, rollbackOrder, stepAt, stepIndex, stepsFor, writesOf } from '../../src/core/plan'
 
 const FORBIDDEN = /^(tee\d|idme_nand|persist|misc|mcupm_|scp_)/
 const BEFORE = ['backup', 'extract', 'copy', 'package', 'keys']
@@ -76,6 +76,28 @@ describe('the plan', () => {
   test('the slot writes go B first, then A, with the system before the boot image', () => {
     const order = writes.map(({ step }) => step.volume)
     expect(order).toEqual(['system_b', 'boot_b', 'cache', 'cache', 'system_a', 'boot_a', 'cache', 'uboot_a', 'uboot_b'])
+  })
+
+  test('a pair changes the two U-Boot steps and nothing else', () => {
+    const [single, pair] = [stepsFor(false), stepsFor(true)]
+    expect(single).toEqual(plan.forward)
+    expect(pair.map(({ id, stage }) => [id, stage])).toEqual(single.map(({ id, stage }) => [id, stage]))
+    expect(pair.filter((step, index) => step !== single[index]).map(({ id, kind }) => [id, kind])).toEqual([['uboot-a', 'write-pair'], ['uboot-b', 'verify-pair']])
+    expect(pair.flatMap(writesOf).sort()).toEqual(single.flatMap(writesOf).sort())
+    expect(stepAt(stepIndex('uboot-a'), true).volume).toBeUndefined()
+  })
+
+  test('what a pair leaves in the two copies', () => {
+    const at = (id: string, pair: boolean): (string | undefined)[] => {
+      const { volumes } = expectedAt(stepIndex(id), pair)
+      return [volumes.uboot_a, volumes.uboot_b]
+    }
+    expect(at('attach-4', true)).toEqual(['old/uboot_a', 'old/uboot_b'])
+    expect(at('uboot-a', true)).toEqual([undefined, undefined])
+    for (const id of ['leave-4', 'attach-5', 'uboot-b', 'adopt']) expect(at(id, true)).toEqual(['new/uboot_a', 'new/uboot_b'])
+    expect(at('uboot-a', false)).toEqual([undefined, 'old/uboot_b'])
+    expect(at('attach-5', false)).toEqual(['new/uboot', 'old/uboot_b'])
+    expect(at('adopt', false)).toEqual(['new/uboot', 'new/uboot'])
   })
 
   test('the rollback order', () => {

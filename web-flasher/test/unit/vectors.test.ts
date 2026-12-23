@@ -62,7 +62,7 @@ describe('golden vectors', () => {
   test('report lines', () => {
     for (const v of vectors.reports) {
       expect(parseReport(v.line, v.nonce)).toEqual({
-        slot: v.slot, reason: v.reason, trial: v.trial, seq: v.seq, fit: v.fit, boot: v.boot, up: v.up, mac: v.mac,
+        slot: v.slot, reason: v.reason, trial: v.trial, seq: v.seq, fit: v.fit, uboot: v.uboot, boot: v.boot, up: v.up, mac: v.mac,
       })
     }
   })

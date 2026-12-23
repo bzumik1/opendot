@@ -90,7 +90,12 @@ export const fdtHeader = (data: Uint8Array): FdtHeader => {
   return { total, start, end, names, namesEnd }
 }
 
-export const everyConfigurationDeclares = (data: Uint8Array): boolean => {
+export interface FdtField {
+  at: number
+  value: Uint8Array
+}
+
+export const strictTree = (data: Uint8Array): Map<string, Map<string, FdtField>> => {
   const { total, start, end, names, namesEnd } = fdtHeader(data)
   if (data.subarray(total).some((byte) => byte !== 0)) throw new Error('data behind the FIT')
   const at = view(data)
@@ -103,33 +108,35 @@ export const everyConfigurationDeclares = (data: Uint8Array): boolean => {
     if (length < 0 || length > 255) throw new Error('bad string in the FIT')
     return String.fromCharCode(...data.subarray(from, from + length))
   }
+  const nodes = new Map<string, Map<string, FdtField>>()
   const path: string[] = []
-  let [offset, declared, closed, found, all] = [start, false, false, false, true]
+  let [offset, closed] = [start, false]
+  const here = (): string => `/${path.slice(1).join('/')}`
   for (let step = 0; step < 500; step++) {
     const token = word(offset)
     if (token === 1) {
       const name = string(offset + 4, end)
       if (name.length > 63 || name.includes('/')) throw new Error('bad node name in the FIT')
       path.push(name)
+      if (nodes.has(here())) throw new Error('a part of it is there twice')
+      nodes.set(here(), new Map())
       offset += 4 + ((name.length + 4) & ~3)
       closed = false
-      if (path.length === 3) declared = false
     } else if (token === 2) {
-      if (path.length === 3 && path[1] === 'configurations') {
-        all &&= declared
-        found ||= path[2] === 'conf-1'
-      }
       path.pop()
       offset += 4
       closed = true
       if (path.length > 0) continue
-      if (word(offset) !== 9) throw new Error('bad FIT structure')
-      return all && found
+      if (word(offset) !== 9 || offset + 4 !== end) throw new Error('bad FIT structure')
+      return nodes
     } else if (token === 3) {
       const length = word(offset + 4)
       const name = names + word(offset + 8)
       if (path.length === 0 || closed || offset + 12 + length > end || name >= namesEnd) throw new Error('bad FIT property')
-      if (path.length === 3 && string(name, namesEnd) === 'anti-rollback-version') declared = true
+      const fields = nodes.get(here()) as Map<string, FdtField>
+      const key = string(name, namesEnd)
+      if (fields.has(key)) throw new Error('a property of it is there twice')
+      fields.set(key, { at: offset + 12, value: data.subarray(offset + 12, offset + 12 + length) })
       offset += 12 + ((length + 3) & ~3)
     } else if (token === 4) {
       offset += 4
@@ -138,4 +145,9 @@ export const everyConfigurationDeclares = (data: Uint8Array): boolean => {
     }
   }
   throw new Error('the FIT has too many parts')
+}
+
+export const everyConfigurationDeclares = (data: Uint8Array): boolean => {
+  const all = [...strictTree(data)].filter(([path]) => /^\/configurations\/[^/]*$/.test(path))
+  return all.some(([path]) => path === '/configurations/conf-1') && all.every(([, fields]) => fields.has('anti-rollback-version'))
 }
