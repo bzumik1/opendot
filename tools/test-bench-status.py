@@ -446,8 +446,19 @@ class Status(unittest.TestCase):
         for slot, other in (("a", "b"), ("b", "a")):
             self.assertTrue(run("0", slot + "\0", "cache\n"))
             self.assertTrue(run("0", slot + "\0", f"cache boot_{other} system_{other}\n"))
+            self.assertTrue(run("0", slot + "\0", f"cache boot_{other} system_{other} userdata\n"))
             for guard in ("", "\n", f"cache boot_{slot} system_{slot}\n", f"cache boot_{other}\n",
-                          f"boot_{other} system_{other}\n", "cache userdata\n"):
+                          f"boot_{other} system_{other}\n", "cache userdata\n",
+                          f"cache boot_{slot} system_{slot} userdata\n",
+                          f"cache boot_{other} userdata\n",
+                          f"boot_{other} system_{other} userdata\n",
+                          f"cache boot_{other} system_{other} tee1\n",
+                          f"cache boot_{other} system_{other} userdata tee1\n",
+                          f"cache boot_{other} system_{other} userdata userdata\n",
+                          f"cache boot_{other} system_{other}  userdata\n",
+                          f"cache boot_{other} system_{other} userdata2\n",
+                          f"cache boot_{other} userdata system_{other}\n",
+                          f"cache boot_{other} system_{other} userdata \n", "userdata\n"):
                 self.assertFalse(run("0", slot + "\0", guard), guard)
         self.assertFalse(run("0", "c\0", "cache\n"))
 

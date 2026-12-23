@@ -189,8 +189,8 @@ def observe(b, slot, known):
 
 
 def prepare(b, slot):
-    want = f"cache boot_{slot} system_{slot}\n"
-    poll(lambda: b.exec("cat /sys/class/ubi/opendot_guard")[1] == want, 90, f"{b.name}: the guard opens slot {slot}", 2.0)
+    want = ota.guard_texts(f"cache boot_{slot} system_{slot}")
+    poll(lambda: b.exec("cat /sys/class/ubi/opendot_guard")[1] in want, 90, f"{b.name}: the guard opens slot {slot}", 2.0)
     listing = (b.state / "approved").read_bytes()
     poll(
         lambda: ota.rssh(b, "control", f"approve {len(listing)}\n".encode() + listing)[1].startswith("ok"),

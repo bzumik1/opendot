@@ -31,6 +31,8 @@ VOLUMES = [
     "uboot_a", "uboot_b", "tee1", "tee2", "idme_nand", "persist", "misc", "boot_a", "boot_b",
     "system_a", "system_b", "cache", "userdata", "mcupm_a", "mcupm_b", "scp_a", "scp_b",
 ]
+GUARD_SLOTS = ("cache boot_a system_a", "cache boot_b system_b")
+GUARD_WORDS = ("none", "cache") + GUARD_SLOTS
 PREFIX = f"ubilab-cannoli-{os.getpid()}-"
 T0 = time.time()
 
@@ -832,9 +834,16 @@ def s1_update(lab):
     return f"A->B committed trial={hist[-1]} then normal slot=b changed={','.join(moved)}"
 
 
+def guard_texts(want):
+    need(want in GUARD_WORDS, f"no guard text {want!r}")
+    if want in GUARD_SLOTS:
+        return (want + "\n", want + " userdata\n")
+    return (want + "\n",)
+
+
 def guard(b, want):
     code, out = b.exec("cat /sys/class/ubi/opendot_guard")
-    need(code == 0 and out == want + "\n", f"{b.name}: guard file {code} {out!r}, not {want!r}")
+    need(code == 0 and out in guard_texts(want), f"{b.name}: guard file {code} {out!r}, not {want!r}")
     return want
 
 

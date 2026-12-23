@@ -28,8 +28,12 @@ pub fn installer_text(slot: Slot) -> String {
     format!("cache boot_{slot} system_{slot}\n")
 }
 
+pub fn installer_text_with_data(slot: Slot) -> String {
+    format!("cache boot_{slot} system_{slot} userdata\n")
+}
+
 pub fn installer_allows(text: &str, slot: Slot) -> bool {
-    text == installer_text(slot)
+    text == installer_text(slot) || text == installer_text_with_data(slot)
 }
 
 fn refuse(path: &Path, found: &str, want: &str) -> UbiError {
@@ -107,6 +111,8 @@ mod tests {
             ("cache", true),
             ("cache boot_a system_a\n", true),
             ("cache boot_b system_b\n", true),
+            ("cache boot_a system_a userdata\n", true),
+            ("cache boot_b system_b userdata\n", true),
             ("none\n", false),
             ("none", false),
             ("", false),
@@ -135,11 +141,15 @@ mod tests {
     }
 
     #[test]
-    fn the_installer_needs_exactly_the_target_slot_pair() {
+    fn the_installer_needs_exactly_the_target_slot_pair_with_or_without_userdata() {
         for slot in Slot::ALL {
             let other = slot.other();
             let good = format!("cache boot_{slot} system_{slot}\n");
+            let good_with_data = format!("cache boot_{slot} system_{slot} userdata\n");
             assert!(installer_allows(&good, slot));
+            assert!(installer_allows(&good_with_data, slot));
+            assert_eq!(installer_text(slot), good);
+            assert_eq!(installer_text_with_data(slot), good_with_data);
             for bad in [
                 format!("cache boot_{other} system_{other}\n"),
                 format!("cache boot_{slot} system_{other}\n"),
@@ -152,6 +162,29 @@ mod tests {
                 format!("cache boot_{slot}\n"),
                 format!("cache boot_{slot} system_{slot} tee1\n"),
                 format!("boot_{slot} system_{slot}\n"),
+                format!("cache boot_{other} system_{other} userdata\n"),
+                format!("cache boot_{slot} system_{other} userdata\n"),
+                format!("cache boot_{other} system_{slot} userdata\n"),
+                format!("cache boot_{slot} system_{slot} userdata"),
+                format!("cache boot_{slot} system_{slot} userdata\n\n"),
+                format!("cache boot_{slot} system_{slot} userdata \n"),
+                format!("cache boot_{slot} system_{slot}  userdata\n"),
+                format!("cache boot_{slot} system_{slot}\tuserdata\n"),
+                format!("cache boot_{slot} system_{slot} userdata userdata\n"),
+                format!("cache boot_{slot} system_{slot} userdata tee1\n"),
+                format!("cache boot_{slot} system_{slot} tee1 userdata\n"),
+                format!("cache boot_{slot} system_{slot} Userdata\n"),
+                format!("cache boot_{slot} system_{slot} userdata2\n"),
+                format!("cache boot_{slot} system_{slot} user\n"),
+                format!("cache boot_{slot} system_{slot} cache\n"),
+                format!("cache boot_{slot} system_{slot} uboot_{other}\n"),
+                format!("cache boot_{slot} userdata system_{slot}\n"),
+                format!("cache userdata boot_{slot} system_{slot}\n"),
+                format!("userdata cache boot_{slot} system_{slot}\n"),
+                format!("cache boot_{slot} userdata\n"),
+                format!("cache boot_{slot} system_{slot} userdata\0\n"),
+                "cache userdata\n".into(),
+                "userdata\n".into(),
                 "cache\n".into(),
                 "none\n".into(),
                 String::new(),
@@ -160,11 +193,18 @@ mod tests {
             }
             let path = file(&format!("installer-{slot}"), None);
             assert!(installer_at(&path, slot).is_err());
-            fs::write(&path, &good).unwrap();
-            assert!(installer_at(&path, slot).is_ok());
-            assert!(installer_at(&path, other).is_err());
-            fs::write(&path, "cache\n").unwrap();
-            assert!(installer_at(&path, slot).is_err());
+            for text in [&good, &good_with_data] {
+                fs::write(&path, text).unwrap();
+                assert!(installer_at(&path, slot).is_ok());
+                assert!(installer_at(&path, other).is_err());
+            }
+            for text in ["cache\n", "cache userdata\n"] {
+                fs::write(&path, text).unwrap();
+                assert!(installer_at(&path, slot).is_err());
+            }
+            fs::write(&path, format!("cache boot_{slot} system_{slot} tee1\n")).unwrap();
+            let refusal = installer_at(&path, slot).unwrap_err().to_string();
+            assert!(refusal.contains(good.trim_end()), "{refusal}");
         }
     }
 

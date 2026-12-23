@@ -53,6 +53,7 @@ jobs:
           sh tools/test-ota-keys.sh
           sh tools/test-check-image-ota.sh
           sh tools/test-check-slot-writer.sh
+          python3 -I -B tools/test-lab-guard-texts.py
           python3 -I -B tools/test-bench-status.py
           python3 -I -B tools/test-bench-systems.py
       - name: Check approval inputs before loading the pinned handover tools

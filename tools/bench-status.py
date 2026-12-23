@@ -58,6 +58,7 @@ ATTACHED = """attached() {
     slot=$(busybox tr -d '\\000' < /sys/firmware/devicetree/base/chosen/opendot,slot)
     case "$slot:$guard" in
         a:cache|b:cache|"a:cache boot_b system_b"|"b:cache boot_a system_a") ;;
+        "a:cache boot_b system_b userdata"|"b:cache boot_a system_a userdata") ;;
         *) exit 1 ;;
     esac
 }"""
