@@ -1,0 +1,326 @@
+use crate::api::{Outcome, Stop};
+use crate::core::bytes::{is_hex, sha, text, unhex};
+use crate::core::plan::{Expect, FitKind, Slot};
+
+pub const TEMPLATE: &str = include_str!("../../../../web-flasher/shared/report.sh");
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Report {
+    pub slot: Slot,
+    pub reason: String,
+    pub trial: u32,
+    pub seq: u32,
+    pub fit: Option<String>,
+    pub boot: String,
+    pub up: u64,
+    pub mac: String,
+}
+
+fn refuse<T>(message: impl Into<String>) -> Outcome<T> {
+    Err(Stop::new("E_REPORT", message))
+}
+
+pub fn report_command(nonce: &str) -> String {
+    TEMPLATE.trim().replacen("NONCE", nonce, 1)
+}
+
+fn word(value: &str, name: &str) -> Outcome<String> {
+    if value == "none" {
+        return refuse(format!(
+            "The Echo gave no {name}. This report did not come from OpenDot started by its own U-Boot."
+        ));
+    }
+    let trimmed = value.strip_suffix("00").unwrap_or(value);
+    text(&unhex(trimmed)?)
+}
+
+fn number(value: &str, name: &str) -> Outcome<u32> {
+    if !is_hex(value, 8) {
+        return refuse(format!("The Echo gave no usable {name}."));
+    }
+    Ok(u32::from_str_radix(value, 16).unwrap_or(0))
+}
+
+fn hex_or_none(value: &str) -> bool {
+    value == "none"
+        || (!value.is_empty()
+            && value
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+}
+
+struct Found<'a> {
+    body: String,
+    own: &'a str,
+    fields: Vec<&'a str>,
+    sum: &'a str,
+}
+
+fn find_at(joined: &str) -> Option<Found<'_>> {
+    let tokens: Vec<&str> = joined.splitn(10, ' ').collect();
+    if tokens.len() < 10 {
+        return None;
+    }
+    let value = |at: usize, key: &str| tokens[at].strip_prefix(key);
+    let own = tokens[0];
+    let slot = value(1, "slot=")?;
+    let reason = value(2, "reason=")?;
+    let trial = value(3, "trial=")?;
+    let seq = value(4, "seq=")?;
+    let fit = value(5, "fit=")?;
+    let boot = value(6, "boot=")?;
+    let up = value(7, "up=")?;
+    let mac = value(8, "mac=")?;
+    let sum = tokens[9].strip_prefix("sum=")?;
+    let sum = sum.get(..8).filter(|s| is_hex(s, 8))?;
+    if !is_hex(own, 16)
+        || ![slot, reason, trial, seq].iter().all(|v| hex_or_none(v))
+        || !(fit == "none" || is_hex(fit, 64))
+        || boot.len() != 36
+        || !boot
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f' | b'-'))
+        || up.is_empty()
+        || up.len() > 9
+        || !up.bytes().all(|b| b.is_ascii_digit())
+        || !is_hex(mac, 64)
+    {
+        return None;
+    }
+    Some(Found {
+        body: tokens[..9].join(" "),
+        own,
+        fields: vec![slot, reason, trial, seq, fit, boot, up, mac],
+        sum,
+    })
+}
+
+pub fn parse_report(input: &str, nonce: &str) -> Outcome<Report> {
+    let joined: String = input.chars().filter(|c| *c != '\r' && *c != '\n').collect();
+    let marker = "OPENDOT-REPORT 1 ";
+    let mut found = None;
+    let mut from = 0;
+    while let Some(at) = joined[from..].find(marker) {
+        let start = from + at + marker.len();
+        if let Some(hit) = find_at(&joined[start..]) {
+            found = Some(hit);
+            break;
+        }
+        from = from + at + 1;
+    }
+    let Some(found) = found else {
+        return refuse(
+            "This is not a complete report. Copy the whole line that starts with OPENDOT-REPORT.",
+        );
+    };
+    if sha(found.body.as_bytes())[..8] != *found.sum {
+        return refuse("The report was changed while it was copied. Copy it again.");
+    }
+    if found.own != nonce {
+        return refuse("This report belongs to another session. Run the command shown here.");
+    }
+    let [slot, reason, trial, seq, fit, boot, up, mac] = found.fields[..] else {
+        return refuse("This is not a complete report.");
+    };
+    let slot = match word(slot, "slot")?.as_str() {
+        "a" => Slot::A,
+        "b" => Slot::B,
+        _ => return refuse("The Echo named an unknown slot."),
+    };
+    Ok(Report {
+        slot,
+        reason: word(reason, "start reason")?,
+        trial: number(trial, "trial state")?,
+        seq: number(seq, "record number")?,
+        fit: if fit == "none" {
+            None
+        } else {
+            Some(fit.to_owned())
+        },
+        boot: boot.to_owned(),
+        up: up.parse().unwrap_or(0),
+        mac: mac.to_owned(),
+    })
+}
+
+pub struct Known<'a> {
+    pub seq: Option<u32>,
+    pub old_a: Option<&'a str>,
+    pub new_a: Option<&'a str>,
+    pub new_b: Option<&'a str>,
+    pub boots: &'a [String],
+    pub mac: Option<&'a str>,
+}
+
+pub fn judge_report(report: &Report, expect: &Expect, known: &Known) -> Outcome<()> {
+    if known.mac.is_some_and(|mac| report.mac != mac) {
+        return refuse("This report came from another Echo.");
+    }
+    if known.boots.contains(&report.boot) {
+        return refuse(
+            "This is a start that was already reported. Restart the Echo as described and run the command again.",
+        );
+    }
+    let upper = |slot: Slot| slot.letter().to_uppercase();
+    if report.slot != expect.slot {
+        return refuse(format!(
+            "The Echo started slot {}, expected was slot {}.",
+            upper(report.slot),
+            upper(expect.slot)
+        ));
+    }
+    if report.trial != u32::from(expect.trial) {
+        return refuse(if expect.trial == 1 {
+            "This was no trial start."
+        } else {
+            "The Echo is still in a trial start. Wait until it has restarted."
+        });
+    }
+    if !expect.reasons.contains(&report.reason) {
+        return refuse(format!(
+            "The start reason is \"{}\", expected was \"{}\".",
+            report.reason,
+            expect.reasons.join("\" or \"")
+        ));
+    }
+    if let Some(seq) = known.seq
+        && report.seq != seq + expect.seq
+    {
+        return refuse(format!(
+            "The Echo used start record {}, expected was {}.",
+            report.seq,
+            seq + expect.seq
+        ));
+    }
+    let fit = match expect.fit {
+        FitKind::OldA => known.old_a,
+        FitKind::NewA => known.new_a,
+        FitKind::NewB => known.new_b,
+    };
+    match &report.fit {
+        None => {
+            if expect.fit_required {
+                return refuse(
+                    "The report has no fit-sha256, so the new U-Boot did not start the Echo. Do not write the second copy.",
+                );
+            }
+        }
+        Some(have) => match fit {
+            None => {
+                if expect.fit_required {
+                    return refuse(
+                        "This session does not know which boot image was written, so the report proves nothing. Use the way back.",
+                    );
+                }
+            }
+            Some(fit) => {
+                if have != fit {
+                    return refuse(
+                        "The Echo started another boot image than the one that was written.",
+                    );
+                }
+            }
+        },
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[allow(clippy::too_many_arguments)]
+    fn make_report_line(
+        nonce: &str,
+        slot: &str,
+        reason: &str,
+        trial: u32,
+        seq: u32,
+        fit: Option<&str>,
+        boot: &str,
+        up: u32,
+        mac: &str,
+    ) -> String {
+        let word = |text: &str| crate::core::bytes::hex(format!("{text}\0").as_bytes());
+        let body = format!(
+            "{nonce} slot={} reason={} trial={trial:08x} seq={seq:08x} fit={} boot={boot} up={up} mac={mac}",
+            word(slot),
+            word(reason),
+            fit.unwrap_or("none")
+        );
+        format!("OPENDOT-REPORT 1 {body} sum={}", &sha(body.as_bytes())[..8])
+    }
+
+    const BOOT: &str = "0123abcd-0123-abcd-0123-0123456789ab";
+
+    fn line(nonce: &str, fit: Option<&str>) -> String {
+        make_report_line(nonce, "a", "normal", 0, 1, fit, BOOT, 42, &"c".repeat(64))
+    }
+
+    #[test]
+    fn parses_what_the_helper_prints() {
+        let nonce = "00112233445566ff";
+        let report = parse_report(&line(nonce, None), nonce).unwrap();
+        assert_eq!(report.slot, Slot::A);
+        assert_eq!(report.reason, "normal");
+        assert_eq!(report.seq, 1);
+        assert_eq!(report.fit, None);
+        assert_eq!(report.up, 42);
+        let wrapped = line(nonce, Some(&"d".repeat(64))).replace("slot=", "\r\nslot=");
+        assert!(parse_report(&format!("noise {wrapped} more"), nonce).is_ok());
+    }
+
+    #[test]
+    fn refuses_changed_foreign_and_partial_reports() {
+        let nonce = "00112233445566ff";
+        let good = line(nonce, None);
+        assert_eq!(
+            parse_report(&good.replace("up=42", "up=43"), nonce)
+                .unwrap_err()
+                .code,
+            "E_REPORT"
+        );
+        assert!(parse_report(&good, "ffffffffffffffff").is_err());
+        assert!(parse_report(&good[..good.len() - 12], nonce).is_err());
+        assert!(parse_report("", nonce).is_err());
+    }
+
+    #[test]
+    fn judges_against_the_plan_step() {
+        let nonce = "00112233445566ff";
+        let report = parse_report(&line(nonce, None), nonce).unwrap();
+        let expect = Expect {
+            slot: Slot::A,
+            trial: 0,
+            seq: 1,
+            reasons: vec!["normal".to_owned()],
+            fit: FitKind::OldA,
+            fit_required: false,
+        };
+        let boots: Vec<String> = Vec::new();
+        let known = Known {
+            seq: Some(0),
+            old_a: None,
+            new_a: None,
+            new_b: None,
+            boots: &boots,
+            mac: Some(&"c".repeat(64)),
+        };
+        judge_report(&report, &expect, &known).unwrap();
+        let mut other = Expect {
+            slot: Slot::B,
+            ..expect.clone()
+        };
+        assert!(judge_report(&report, &other, &known).is_err());
+        other = Expect {
+            fit_required: true,
+            ..expect.clone()
+        };
+        assert!(judge_report(&report, &other, &known).is_err());
+        let seen = vec![BOOT.to_owned()];
+        let again = Known {
+            boots: &seen,
+            ..known
+        };
+        assert!(judge_report(&report, &expect, &again).is_err());
+    }
+}

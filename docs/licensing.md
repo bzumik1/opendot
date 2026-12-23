@@ -108,6 +108,7 @@ Lab binaries that never leave the machine are not distributed, so they are not a
 | `tools/wake-word-train/harness` | `MIT OR Apache-2.0` | no | the wake word |
 | `wake-word` | `Apache-2.0 AND BSD-3-Clause` | no | is itself |
 | `bootctl`, `ota`, `ota-sim` | `GPL-2.0-or-later` | is itself | no |
+| `tools/opendot-flasher`, and the page in `web-flasher/` | `GPL-2.0-or-later` | is itself; its Bluetooth part builds in libdbus (`AFL-2.1 OR GPL-2.0-or-later`) | no |
 | `security-fuzz`, `security-fuzz/fuzz` | `GPL-2.0-or-later` | `bootctl` | `ring` and the wake word; a test program that is never distributed in an image |
 | `bootctl-ubi`, `bootctl-ubi/pair` and its four members | `GPL-2.0-or-later` | is itself | no |
 

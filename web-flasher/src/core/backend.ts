@@ -1,0 +1,89 @@
+import type { KeyMode } from './journal'
+import type { Port } from './od1'
+import type { UsbPipe } from './fastboot'
+import type { Source, Store } from './store'
+
+export interface Busy {
+  label: string
+  done: number
+  total: number
+  danger: boolean
+}
+
+export interface Snapshot {
+  version: 1
+  host: 'browser' | 'companion'
+  folder: string
+  second: string | null
+  nonce: string
+  at: string
+  mode: 'forward' | 'rollback'
+  position: number
+  rollback: 'write' | 'leave' | 'check' | 'done' | null
+  started: boolean
+  canRollback: boolean
+  canGoBack: boolean
+  link: 'none' | 'fastboot' | 'serial'
+  busy: Busy | null
+  error: { code: string; text: string } | null
+  log: string[]
+  verified: string[]
+  seq: number | null
+  flasher: boolean
+  versions: string[]
+  approved: boolean
+  uboot: boolean
+  releases: { a: string; b: string } | null
+  keys: { mode: KeyMode; devicePub: string | null } | null
+  keyFiles: string[]
+  helper: string[]
+  unconfirmed: string[]
+  mirror: 'none' | 'kept' | 'lost'
+  kept: boolean
+}
+
+export interface StepInput {
+  confirm?: string[]
+  report?: string
+  cut?: boolean
+  phrase?: string
+  versionA?: string
+  versionB?: string
+  ubootSha?: string
+  mac?: string
+  name?: string
+  approver?: string
+  off?: boolean
+}
+
+export type Action =
+  | { type: 'link'; link: 'fastboot' | 'serial' }
+  | { type: 'unlink' }
+  | { type: 'boot' }
+  | { type: 'step'; at: string; input: StepInput }
+  | { type: 'keys'; at: string; mode: KeyMode; phrase?: string }
+  | { type: 'back'; at: string }
+  | { type: 'rollback'; at: string; input: StepInput }
+  | { type: 'reveal' }
+
+export interface Backend {
+  snapshot(): Snapshot
+  subscribe(listener: () => void): () => void
+  act(action: Action): Promise<string | null>
+  putFile(role: string, source: Source): Promise<void>
+}
+
+export interface Client extends Backend {
+  readonly wifi: ((ssid: string, password: string, onState: (state: string) => void) => Promise<void>) | null
+}
+
+export interface Host {
+  kind: 'browser' | 'companion'
+  store: Store
+  second: Store | null
+  openSerial(): Promise<Port>
+  openUsb(): Promise<UsbPipe>
+  unconfirmed(): string[]
+  seal?(): boolean
+  kept?(): boolean
+}

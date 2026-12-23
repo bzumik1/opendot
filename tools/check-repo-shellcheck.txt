@@ -23,3 +23,4 @@ tools/test-agent-image-https.sh SC2034
 tools/test-agent-init.sh SC2034
 tools/test-agent-service.sh SC2034
 tools/test-check-chosen.sh SC2336
+web-flasher/shared/report.sh SC2148

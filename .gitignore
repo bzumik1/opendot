@@ -46,3 +46,7 @@ id_rsa*
 /local/
 /backups/
 /out/
+/web-flasher/node_modules/
+/web-flasher/dist/
+/web-flasher/test-results/
+/web-flasher/dist-test/

@@ -1,0 +1,423 @@
+import helper from '../../shared/od1.sh?raw'
+import { base64, nonce, sha, unbase64, utf8, type Bytes } from './bytes'
+import { plan } from './plan'
+import { prefixDigest, type Source } from './store'
+import { LinkLost, Stop } from './stop'
+
+export interface Port {
+  send(data: Uint8Array): Promise<void>
+  onData(listener: (data: Uint8Array) => void): void
+  onLost(listener: () => void): void
+  close(): Promise<void>
+}
+
+export interface Hello {
+  boot: string
+  memory: number
+  flash: string
+  attached: boolean
+  rolling: string | null
+  job: 'none' | 'running' | 'done' | 'lost'
+}
+
+export interface Mtd {
+  index: number
+  size: number
+  erase: number
+  write: number
+  oob: number
+  flags: string
+  name: string
+}
+
+export interface Outcome {
+  code: number | null
+  lines: string[]
+}
+
+export interface Tuning {
+  root: string
+  idle: number
+  poll: number
+}
+
+const LINE = plan.limits.lineBytes
+const DATA_CHARS = 508
+
+class Failed extends Stop {}
+
+export class Od1 {
+  private readonly port: Port
+  private readonly tuning: Tuning
+  private lines: string[] = []
+  private partial = ''
+  private wake: () => void = () => {}
+  private lost = false
+  private readonly dir: string
+
+  constructor(port: Port, tuning: Partial<Tuning> = {}) {
+    this.port = port
+    this.tuning = { root: '', idle: 30000, poll: 500, ...tuning }
+    this.dir = `${this.tuning.root}/run/od1`
+    port.onData((data) => this.take(data))
+    port.onLost(() => {
+      this.lost = true
+      this.wake()
+    })
+  }
+
+  private take(data: Uint8Array): void {
+    let chunk = ''
+    for (let i = 0; i < data.length; i += 8192) chunk += String.fromCharCode(...data.subarray(i, i + 8192))
+    const pieces = (this.partial + chunk).split(/[\r\n]+/)
+    this.partial = (pieces.pop() ?? '').slice(-4096)
+    this.lines.push(...pieces)
+    this.wake()
+  }
+
+  private async line(idle = this.tuning.idle): Promise<string> {
+    for (;;) {
+      const next = this.lines.shift()
+      if (next !== undefined) return next
+      if (this.lost) throw new LinkLost()
+      const before = this.partial.length
+      const timedOut = await new Promise<boolean>((resolve) => {
+        const timer = setTimeout(() => resolve(true), idle)
+        this.wake = () => {
+          clearTimeout(timer)
+          resolve(false)
+        }
+      })
+      if (timedOut && this.lines.length === 0 && this.partial.length === before) {
+        throw new Failed('E_TIMEOUT', 'The Echo did not answer in time.')
+      }
+    }
+  }
+
+  private async send(data: Uint8Array): Promise<void> {
+    if (this.lost) throw new LinkLost()
+    try {
+      await this.port.send(data)
+    } catch {
+      this.lost = true
+      throw new LinkLost()
+    }
+  }
+
+  private async type(command: string): Promise<void> {
+    if (command.length >= LINE || /[^\x20-\x7e]/.test(command)) {
+      throw new Stop('E_LINE', `A command line for the Echo has ${command.length + 1} bytes, the limit is ${LINE}.`)
+    }
+    await this.send(utf8(`${command}\n`))
+  }
+
+  private async until(marker: string, idle?: number): Promise<string> {
+    for (;;) {
+      const line = await this.line(idle)
+      const at = line.indexOf(marker)
+      if (at >= 0) return line.slice(at + marker.length)
+    }
+  }
+
+  async sync(): Promise<void> {
+    for (let attempt = 0; ; attempt++) {
+      const mark = nonce()
+      await this.send(Uint8Array.of(3, 10))
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      await this.type(`echo OD1B''${mark}`)
+      try {
+        await this.until(`OD1B${mark}`, 3000)
+        return
+      } catch (error) {
+        if (!(error instanceof Failed)) throw error
+        if (attempt >= plan.limits.retries) {
+          throw new Stop('E_SHELL', 'The Echo does not answer on this port. Is the flasher running and is it the right port?')
+        }
+      }
+    }
+  }
+
+  private async ack(command: string): Promise<string> {
+    const mark = nonce()
+    await this.type(`${command}; echo OD1C''${mark}.$?`)
+    return this.until(`OD1C${mark}.`)
+  }
+
+  async start(): Promise<Hello> {
+    await this.sync()
+    await this.ack('busybox stty sane -echo; busybox stty echo')
+    const wanted = sha(utf8(helper))
+    const file = `${this.dir}/od1.sh`
+    for (let attempt = 0; ; attempt++) {
+      const mark = nonce()
+      await this.type(`echo OD1S''${mark}.$(busybox sha256sum < ${file} 2>/dev/null | busybox cut -c1-64)`)
+      if ((await this.until(`OD1S${mark}.`)).startsWith(wanted)) break
+      if (attempt >= plan.limits.retries) throw new Stop('E_HASH', 'The helper could not be copied to the Echo without errors.')
+      await this.ack(`mkdir -p ${this.dir} && : > ${file}.b64`)
+      const body = base64(utf8(helper))
+      for (let at = 0; at < body.length; at += 360) {
+        await this.ack(`printf %s ${body.slice(at, at + 360)} >> ${file}.b64`)
+      }
+      await this.ack(`busybox base64 -d ${file}.b64 > ${file}; rm -f ${file}.b64`)
+    }
+    const hello = await this.hello()
+    if (!plan.flashTools.includes(hello.flash)) {
+      throw new Stop('E_TOOL', 'The flasher on the Echo has another version of opendot-flash than this program knows.')
+    }
+    return hello
+  }
+
+  private async request(words: (string | number)[], idle?: number): Promise<{ mark: string; next: () => Promise<string[]> }> {
+    const mark = nonce()
+    const args = words.map(String)
+    if (args.some((word) => !/^[A-Za-z0-9_./-]+$/.test(word))) throw new Stop('E_ARGS', 'A command holds an unexpected character.')
+    const joined = args.join(' ')
+    await this.type(`sh ${this.dir}/od1.sh ${mark} ${sha(utf8(joined)).slice(0, 8)} ${joined}`)
+    return {
+      mark,
+      next: async () => {
+        const reply = (await this.until(`OD1 ${mark} `, idle)).split(' ')
+        if (reply[0] === 'ERR') {
+          throw new Failed(reply[1] ?? 'E_UNKNOWN', `The Echo refused "${args[0]}": ${reply.slice(1).join(' ')}`)
+        }
+        return reply
+      },
+    }
+  }
+
+  private async retry<T>(work: () => Promise<T>): Promise<T> {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await work()
+      } catch (error) {
+        const code = error instanceof Stop ? error.code : ''
+        if (attempt >= plan.limits.retries || !['E_HASH', 'E_LINE', 'E_TIMEOUT'].includes(code)) throw error
+        await this.sync()
+      }
+    }
+  }
+
+  async hello(): Promise<Hello> {
+    return this.retry(async () => {
+      const reply = await (await this.request(['hello'])).next()
+      const values = new Map(reply.slice(1).map((word) => [word.slice(0, word.indexOf('=')), word.slice(word.indexOf('=') + 1)]))
+      const get = (name: string): string => {
+        const value = values.get(name)
+        if (value === undefined) throw new Failed('E_HASH', 'The Echo sent a damaged answer.')
+        return value
+      }
+      const job = get('job')
+      if (!/^[0-9a-f-]{36}$/.test(get('boot')) || !['none', 'running', 'done', 'lost'].includes(job)) {
+        throw new Failed('E_HASH', 'The Echo sent a damaged answer.')
+      }
+      return {
+        boot: get('boot'),
+        memory: Number(get('mem')),
+        flash: get('flash'),
+        attached: get('attached') === '1',
+        rolling: get('rolling') === 'none' ? null : get('rolling').replaceAll('+', ' '),
+        job: job as Hello['job'],
+      }
+    })
+  }
+
+  async mtds(): Promise<Mtd[]> {
+    return this.retry(async () => {
+      const { next } = await this.request(['mtd'])
+      const out: Mtd[] = []
+      for (;;) {
+        const reply = await next()
+        if (reply[0] === 'OK') break
+        const [, index, size, erase, write, oob, flags, name] = reply
+        out.push({
+          index: Number(index), size: Number(size), erase: Number(erase), write: Number(write), oob: Number(oob),
+          flags: flags ?? '', name: name ?? '',
+        })
+      }
+      if (out.some((mtd) => ![mtd.index, mtd.size, mtd.erase, mtd.write, mtd.oob].every(Number.isInteger))) {
+        throw new Failed('E_HASH', 'The Echo sent a damaged answer.')
+      }
+      return out.sort((a, b) => a.index - b.index)
+    })
+  }
+
+  async stat(file: string, length?: number): Promise<{ size: number; sha256: string } | null> {
+    try {
+      return await this.retry(async () => {
+        const reply = await (await this.request(length === undefined ? ['stat', file] : ['stat', file, length], 120000)).next()
+        return { size: Number(reply[1]), sha256: reply[2] ?? '' }
+      })
+    } catch (error) {
+      if (error instanceof Stop && error.code === 'E_NOFILE') return null
+      throw error
+    }
+  }
+
+  async remove(file: string): Promise<void> {
+    await this.retry(async () => (await this.request(['rm', file])).next())
+  }
+
+  private async putChunk(file: string, offset: number, data: Bytes): Promise<void> {
+    const { next } = await this.request(['put', file, offset, data.length, sha(data)])
+    if ((await next())[0] !== 'READY') throw new Failed('E_HASH', 'The Echo sent a damaged answer.')
+    const body = base64(data)
+    let block = ''
+    for (let at = 0; at < body.length; at += DATA_CHARS) {
+      const line = `:${body.slice(at, at + DATA_CHARS)}\n`
+      if (line.length > LINE) throw new Stop('E_LINE', 'A data line is too long.')
+      block += line
+      if (block.length > 16000) {
+        await this.send(utf8(block))
+        block = ''
+      }
+    }
+    await this.send(utf8(`${block}.\n`))
+    const reply = await next()
+    if (Number(reply[1]) !== offset + data.length) throw new Failed('E_HASH', 'The Echo sent a damaged answer.')
+  }
+
+  async put(file: string, source: Source, progress?: (done: number) => void): Promise<string> {
+    const whole = await prefixDigest(source, source.size)
+    const resume = async (): Promise<number> => {
+      const present = await this.stat(file)
+      if (!present) return 0
+      if (present.size <= source.size && present.sha256 === (await prefixDigest(source, present.size))) return present.size
+      await this.remove(file)
+      return 0
+    }
+    for (let round = 1; ; round++) {
+      let at = await resume()
+      while (at < source.size) {
+        const offset = at
+        const data = await source.read(offset, Math.min(plan.limits.putChunk, source.size - offset))
+        at = await this.retry(async () => {
+          try {
+            await this.putChunk(file, offset, data)
+          } catch (error) {
+            const have = error instanceof Failed && error.code === 'E_OFFSET' ? Number(error.message.split(' ').pop()) : -1
+            if (have !== offset + data.length) throw error
+          }
+          return offset + data.length
+        })
+        progress?.(at)
+      }
+      if ((await this.stat(file))?.sha256 === whole) return whole
+      if (round >= plan.limits.retries) throw new Stop('E_HASH', 'A file could not be copied to the Echo without errors.')
+      await this.remove(file)
+    }
+  }
+
+  async get(file: string, size: number, sha256: string, progress?: (done: number) => void): Promise<Bytes> {
+    for (let round = 1; ; round++) {
+      const out = new Uint8Array(size)
+      for (let at = 0; at < size; ) {
+        const offset = at
+        const length = Math.min(plan.limits.getChunk, size - offset)
+        const data = await this.retry(async () => {
+          const { mark, next } = await this.request(['get', file, offset, length], 60000)
+          const [kind, , sum] = await next()
+          if (kind !== 'DATA') throw new Failed('E_HASH', 'The Echo sent a damaged answer.')
+          const parts: string[] = []
+          for (;;) {
+            const line = await this.line()
+            const end = line.indexOf(`OD1 ${mark} `)
+            if (end >= 0) break
+            if (!/^[A-Za-z0-9+/]+={0,2}$/.test(line)) throw new Failed('E_HASH', 'Data from the Echo was damaged.')
+            parts.push(line)
+          }
+          let decoded: Bytes
+          try {
+            decoded = unbase64(parts.join(''))
+          } catch {
+            throw new Failed('E_HASH', 'Data from the Echo was damaged.')
+          }
+          if (decoded.length !== length || sha(decoded) !== sum) throw new Failed('E_HASH', 'Data from the Echo was damaged.')
+          return decoded
+        })
+        out.set(data, offset)
+        at += length
+        progress?.(at)
+      }
+      if (sha(out) === sha256) return out
+      if (round >= plan.limits.retries) throw new Stop('E_HASH', 'A file could not be read from the Echo without errors.')
+    }
+  }
+
+  async nand(mtd: number, offset: number, length: number): Promise<{ size: number; sha256: string; ecc: number[] }> {
+    return this.retry(async () => {
+      const { next } = await this.request(['nand', mtd, offset, length], 120000)
+      const ecc: number[] = []
+      for (;;) {
+        const reply = await next()
+        if (reply[0] === 'ECC') ecc.push(Number(reply[1]))
+        else return { size: Number(reply[1]), sha256: reply[2] ?? '', ecc }
+      }
+    })
+  }
+
+  async drain(onLine?: (line: string) => void): Promise<Outcome | null> {
+    let state = ''
+    let code: number | null = null
+    for (;;) {
+      const polled = await this.retry(async () => {
+        const { next } = await this.request(['poll'])
+        let last = ''
+        for (;;) {
+          const reply = await next()
+          if (reply[0] === 'LOG') last = reply.slice(1).join(' ')
+          else return { state: reply[1] ?? '', code: reply[2] ?? '-', last }
+        }
+      })
+      state = polled.state
+      if (state === 'none') return null
+      if (polled.last) onLine?.(polled.last)
+      if (state === 'done' || state === 'lost') {
+        code = state === 'done' ? Number(polled.code) : null
+        break
+      }
+      await new Promise((resolve) => setTimeout(resolve, this.tuning.poll))
+    }
+    const info = await this.retry(async () => (await this.request(['log'])).next())
+    const data = await this.get('log', Number(info[1]), info[2] ?? '')
+    await this.retry(async () => (await this.request(['reap'])).next())
+    const lines = new TextDecoder().decode(data).split('\n').filter((line) => line !== '')
+    return { code, lines }
+  }
+
+  async flash(args: string[], onLine?: (line: string) => void): Promise<Outcome> {
+    if ((await this.hello()).job !== 'none') throw new Stop('E_BUSY', 'The Echo still works on the last command.')
+    try {
+      await (await this.request(['flash', ...args])).next()
+    } catch (error) {
+      if (!(error instanceof Failed) || error.code !== 'E_TIMEOUT') throw error
+      await this.sync()
+    }
+    const outcome = await this.drain(onLine)
+    if (!outcome) throw new Stop('E_NOJOB', 'The Echo did not start the command.')
+    return outcome
+  }
+
+  path(file: string): string {
+    return `${this.dir}/files/${file}`
+  }
+
+  async presave(): Promise<{ size: number; sha256: string; ota: boolean; mac: string | null }> {
+    return this.retry(async () => {
+      const reply = await (await this.request(['presave'], 60000)).next()
+      return { size: Number(reply[1]), sha256: reply[2] ?? '', ota: reply[3] === '1', mac: reply[4] === '-' ? null : (reply[4] ?? '') }
+    })
+  }
+
+  async helper(): Promise<Bytes> {
+    const reply = await this.retry(async () => (await this.request(['helper'])).next())
+    return this.get('reboot_arg', Number(reply[1]), reply[2] ?? '')
+  }
+
+  async reboot(): Promise<void> {
+    await (await this.request(['reboot'])).next()
+  }
+
+  async close(): Promise<void> {
+    await this.port.close()
+  }
+}

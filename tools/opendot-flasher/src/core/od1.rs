@@ -1,0 +1,717 @@
+use crate::api::{Outcome, Port, Stop};
+use crate::core::bytes::{nonce, sha};
+use crate::core::plan::Plan;
+use crate::core::stop::link_lost;
+use crate::core::store::{Source, prefix_digest};
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
+use std::collections::VecDeque;
+use std::sync::Arc;
+use std::thread::sleep;
+use std::time::Duration;
+
+pub const HELPER: &str = include_str!("../../../../web-flasher/shared/od1.sh");
+const DATA_CHARS: usize = 508;
+
+#[derive(Clone, Debug)]
+pub struct Hello {
+    pub boot: String,
+    pub memory: u64,
+    pub flash: String,
+    pub attached: bool,
+    pub rolling: Option<String>,
+    pub job: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mtd {
+    pub index: u32,
+    pub size: u64,
+    pub erase: u64,
+    pub write: u64,
+    pub oob: u64,
+    pub flags: String,
+    pub name: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct JobResult {
+    pub code: Option<i32>,
+    pub lines: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Tuning {
+    pub root: String,
+    pub idle: Duration,
+    pub poll: Duration,
+}
+
+impl Default for Tuning {
+    fn default() -> Self {
+        Self {
+            root: String::new(),
+            idle: Duration::from_secs(30),
+            poll: Duration::from_millis(500),
+        }
+    }
+}
+
+pub struct NandRead {
+    pub size: u64,
+    pub sha256: String,
+    pub ecc: Vec<u64>,
+}
+
+pub struct Presaved {
+    pub size: u64,
+    pub sha256: String,
+    pub ota: bool,
+    pub mac: Option<String>,
+}
+
+pub struct Od1 {
+    port: Box<dyn Port>,
+    tuning: Tuning,
+    plan: Arc<Plan>,
+    lines: VecDeque<String>,
+    partial: Vec<u8>,
+    lost: bool,
+    dir: String,
+}
+
+struct Pending {
+    mark: String,
+    name: String,
+    idle: Option<Duration>,
+}
+
+fn damaged() -> Stop {
+    Stop::new("E_HASH", "The Echo sent a damaged answer.")
+}
+
+fn number(word: Option<&String>) -> Outcome<u64> {
+    word.and_then(|word| word.parse().ok()).ok_or_else(damaged)
+}
+
+fn hex_offset(word: Option<&String>) -> Outcome<u64> {
+    word.and_then(|word| word.strip_prefix("0x"))
+        .and_then(|digits| u64::from_str_radix(digits, 16).ok())
+        .ok_or_else(damaged)
+}
+
+fn latin(raw: &[u8]) -> String {
+    if raw.is_ascii() {
+        return String::from_utf8_lossy(raw).into_owned();
+    }
+    raw.iter().map(|b| *b as char).collect()
+}
+
+impl Od1 {
+    pub fn new(port: Box<dyn Port>, plan: Arc<Plan>, tuning: Tuning) -> Od1 {
+        let dir = format!("{}/run/od1", tuning.root);
+        Od1 {
+            port,
+            tuning,
+            plan,
+            lines: VecDeque::new(),
+            partial: Vec::new(),
+            lost: false,
+            dir,
+        }
+    }
+
+    pub fn is_lost(&self) -> bool {
+        self.lost
+    }
+
+    fn take(&mut self, data: &[u8]) {
+        for piece in data.split_inclusive(|b| *b == b'\r' || *b == b'\n') {
+            let (body, ended) = match piece.last() {
+                Some(b'\r' | b'\n') => (&piece[..piece.len() - 1], true),
+                _ => (piece, false),
+            };
+            self.partial.extend_from_slice(body);
+            if ended && !self.partial.is_empty() {
+                self.lines.push_back(latin(&self.partial));
+                self.partial.clear();
+            }
+        }
+        if self.partial.len() > 4096 {
+            let cut = self.partial.len() - 4096;
+            self.partial.drain(..cut);
+        }
+    }
+
+    fn line(&mut self, idle: Option<Duration>) -> Outcome<String> {
+        let idle = idle.unwrap_or(self.tuning.idle);
+        let mut buffer = vec![0u8; 16384];
+        loop {
+            if let Some(next) = self.lines.pop_front() {
+                return Ok(next);
+            }
+            if self.lost {
+                return Err(link_lost());
+            }
+            match self.port.receive(&mut buffer, idle) {
+                Err(_) => {
+                    self.lost = true;
+                    return Err(link_lost());
+                }
+                Ok(0) => {
+                    return Err(Stop::new("E_TIMEOUT", "The Echo did not answer in time."));
+                }
+                Ok(count) => self.take(&buffer[..count]),
+            }
+        }
+    }
+
+    fn send(&mut self, data: &[u8]) -> Outcome<()> {
+        if self.lost {
+            return Err(link_lost());
+        }
+        if self.port.send(data).is_err() {
+            self.lost = true;
+            return Err(link_lost());
+        }
+        Ok(())
+    }
+
+    fn type_line(&mut self, command: &str) -> Outcome<()> {
+        let limit = self.plan.limits.line_bytes;
+        if command.len() >= limit || command.bytes().any(|b| !(0x20..=0x7e).contains(&b)) {
+            return Err(Stop::new(
+                "E_LINE",
+                format!(
+                    "A command line for the Echo has {} bytes, the limit is {limit}.",
+                    command.len() + 1
+                ),
+            ));
+        }
+        self.send(format!("{command}\n").as_bytes())
+    }
+
+    fn until(&mut self, marker: &str, idle: Option<Duration>) -> Outcome<String> {
+        loop {
+            let line = self.line(idle)?;
+            if let Some(at) = line.find(marker) {
+                return Ok(line[at + marker.len()..].to_owned());
+            }
+        }
+    }
+
+    pub fn sync(&mut self) -> Outcome<()> {
+        let mut attempt = 0;
+        loop {
+            let mark = nonce();
+            self.send(&[3, 10])?;
+            sleep(Duration::from_millis(100));
+            self.type_line(&format!("echo OD1B''{mark}"))?;
+            match self.until(&format!("OD1B{mark}"), Some(Duration::from_secs(3))) {
+                Ok(_) => return Ok(()),
+                Err(error) if error.code == "E_TIMEOUT" => {
+                    if attempt >= self.plan.limits.retries {
+                        return Err(Stop::new(
+                            "E_SHELL",
+                            "The Echo does not answer on this port. Is the flasher running and is it the right port?",
+                        ));
+                    }
+                    attempt += 1;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    fn ack(&mut self, command: &str) -> Outcome<String> {
+        let mark = nonce();
+        self.type_line(&format!("{command}; echo OD1C''{mark}.$?"))?;
+        self.until(&format!("OD1C{mark}."), None)
+    }
+
+    pub fn start(&mut self) -> Outcome<Hello> {
+        self.sync()?;
+        self.ack("busybox stty sane -echo; busybox stty echo")?;
+        let wanted = sha(HELPER.as_bytes());
+        let file = format!("{}/od1.sh", self.dir);
+        let mut attempt = 0;
+        loop {
+            let mark = nonce();
+            self.type_line(&format!(
+                "echo OD1S''{mark}.$(busybox sha256sum < {file} 2>/dev/null | busybox cut -c1-64)"
+            ))?;
+            if self
+                .until(&format!("OD1S{mark}."), None)?
+                .starts_with(&wanted)
+            {
+                break;
+            }
+            if attempt >= self.plan.limits.retries {
+                return Err(Stop::new(
+                    "E_HASH",
+                    "The helper could not be copied to the Echo without errors.",
+                ));
+            }
+            attempt += 1;
+            self.ack(&format!("mkdir -p {} && : > {file}.b64", self.dir))?;
+            let body = STANDARD.encode(HELPER.as_bytes());
+            for part in body.as_bytes().chunks(360) {
+                let part = std::str::from_utf8(part).expect("base64 is ascii");
+                self.ack(&format!("printf %s {part} >> {file}.b64"))?;
+            }
+            self.ack(&format!(
+                "busybox base64 -d {file}.b64 > {file}; rm -f {file}.b64"
+            ))?;
+        }
+        let hello = self.hello()?;
+        if !self.plan.flash_tools.contains(&hello.flash) {
+            return Err(Stop::new(
+                "E_TOOL",
+                "The flasher on the Echo has another version of opendot-flash than this program knows.",
+            ));
+        }
+        Ok(hello)
+    }
+
+    fn request(&mut self, words: &[String], idle: Option<Duration>) -> Outcome<Pending> {
+        let mark = nonce();
+        if words.iter().any(|word| {
+            word.is_empty()
+                || !word
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b'-'))
+        }) {
+            return Err(Stop::new(
+                "E_ARGS",
+                "A command holds an unexpected character.",
+            ));
+        }
+        let joined = words.join(" ");
+        self.type_line(&format!(
+            "sh {}/od1.sh {mark} {} {joined}",
+            self.dir,
+            &sha(joined.as_bytes())[..8]
+        ))?;
+        Ok(Pending {
+            mark,
+            name: words[0].clone(),
+            idle,
+        })
+    }
+
+    fn next(&mut self, pending: &Pending) -> Outcome<Vec<String>> {
+        let rest = self.until(&format!("OD1 {} ", pending.mark), pending.idle)?;
+        let reply: Vec<String> = rest.split(' ').map(str::to_owned).collect();
+        if reply[0] == "ERR" {
+            let code = reply
+                .get(1)
+                .cloned()
+                .unwrap_or_else(|| "E_UNKNOWN".to_owned());
+            return Err(Stop::new(
+                &code,
+                format!(
+                    "The Echo refused \"{}\": {}",
+                    pending.name,
+                    reply[1..].join(" ")
+                ),
+            ));
+        }
+        Ok(reply)
+    }
+
+    fn ask(&mut self, words: &[&str], idle: Option<Duration>) -> Outcome<Vec<String>> {
+        let words: Vec<String> = words.iter().map(|word| (*word).to_owned()).collect();
+        let pending = self.request(&words, idle)?;
+        self.next(&pending)
+    }
+
+    fn retry<T>(&mut self, mut work: impl FnMut(&mut Od1) -> Outcome<T>) -> Outcome<T> {
+        let mut attempt = 1;
+        loop {
+            match work(self) {
+                Ok(value) => return Ok(value),
+                Err(error) => {
+                    let again = matches!(error.code.as_str(), "E_HASH" | "E_LINE" | "E_TIMEOUT");
+                    if attempt >= self.plan.limits.retries || !again {
+                        return Err(error);
+                    }
+                    self.sync()?;
+                }
+            }
+            attempt += 1;
+        }
+    }
+
+    pub fn hello(&mut self) -> Outcome<Hello> {
+        self.retry(|od| {
+            let reply = od.ask(&["hello"], None)?;
+            let get = |name: &str| -> Outcome<String> {
+                reply[1..]
+                    .iter()
+                    .filter_map(|word| word.split_once('='))
+                    .find(|(key, _)| *key == name)
+                    .map(|(_, value)| value.to_owned())
+                    .ok_or_else(damaged)
+            };
+            let boot = get("boot")?;
+            let job = get("job")?;
+            let boot_ok = boot.len() == 36
+                && boot
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f' | b'-'));
+            if !boot_ok || !["none", "running", "done", "lost"].contains(&job.as_str()) {
+                return Err(damaged());
+            }
+            let rolling = get("rolling")?;
+            Ok(Hello {
+                boot,
+                memory: get("mem")?.parse().unwrap_or(0),
+                flash: get("flash")?,
+                attached: get("attached")? == "1",
+                rolling: if rolling == "none" {
+                    None
+                } else {
+                    Some(rolling.replace('+', " "))
+                },
+                job,
+            })
+        })
+    }
+
+    pub fn mtds(&mut self) -> Outcome<Vec<Mtd>> {
+        self.retry(|od| {
+            let pending = od.request(&["mtd".to_owned()], None)?;
+            let mut out = Vec::new();
+            loop {
+                let reply = od.next(&pending)?;
+                if reply[0] == "OK" {
+                    break;
+                }
+                out.push(Mtd {
+                    index: number(reply.get(1))? as u32,
+                    size: number(reply.get(2))?,
+                    erase: number(reply.get(3))?,
+                    write: number(reply.get(4))?,
+                    oob: number(reply.get(5))?,
+                    flags: reply.get(6).cloned().unwrap_or_default(),
+                    name: reply.get(7).cloned().unwrap_or_default(),
+                });
+            }
+            out.sort_by_key(|mtd| mtd.index);
+            Ok(out)
+        })
+    }
+
+    pub fn stat(&mut self, file: &str, length: Option<u64>) -> Outcome<Option<(u64, String)>> {
+        let result = self.retry(|od| {
+            let length = length.map(|value| value.to_string());
+            let mut words = vec!["stat", file];
+            if let Some(length) = &length {
+                words.push(length);
+            }
+            let reply = od.ask(&words, Some(Duration::from_secs(120)))?;
+            Ok((
+                number(reply.get(1))?,
+                reply.get(2).cloned().unwrap_or_default(),
+            ))
+        });
+        match result {
+            Ok(found) => Ok(Some(found)),
+            Err(error) if error.code == "E_NOFILE" => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn remove(&mut self, file: &str) -> Outcome<()> {
+        self.retry(|od| od.ask(&["rm", file], None).map(|_| ()))
+    }
+
+    fn put_chunk(&mut self, file: &str, offset: u64, data: &[u8]) -> Outcome<()> {
+        let words = [
+            "put".to_owned(),
+            file.to_owned(),
+            offset.to_string(),
+            data.len().to_string(),
+            sha(data),
+        ];
+        let pending = self.request(&words, None)?;
+        if self.next(&pending)?[0] != "READY" {
+            return Err(damaged());
+        }
+        let body = STANDARD.encode(data);
+        let mut block = String::new();
+        for part in body.as_bytes().chunks(DATA_CHARS) {
+            block.push(':');
+            block.push_str(std::str::from_utf8(part).expect("base64 is ascii"));
+            block.push('\n');
+            if block.len() > 16000 {
+                self.send(block.as_bytes())?;
+                block.clear();
+            }
+        }
+        block.push_str(".\n");
+        self.send(block.as_bytes())?;
+        let reply = self.next(&pending)?;
+        if number(reply.get(1))? != offset + data.len() as u64 {
+            return Err(damaged());
+        }
+        Ok(())
+    }
+
+    pub fn put(
+        &mut self,
+        file: &str,
+        source: &dyn Source,
+        progress: &mut dyn FnMut(u64),
+    ) -> Outcome<String> {
+        let size = source.size();
+        let whole = prefix_digest(source, size)?;
+        let chunk = self.plan.limits.put_chunk as u64;
+        for round in 1.. {
+            let mut at = match self.stat(file, None)? {
+                None => 0,
+                Some((present, sum))
+                    if present <= size && sum == prefix_digest(source, present)? =>
+                {
+                    present
+                }
+                Some(_) => {
+                    self.remove(file)?;
+                    0
+                }
+            };
+            while at < size {
+                let offset = at;
+                let data = source.read(offset, chunk.min(size - offset) as usize)?;
+                let end = offset + data.len() as u64;
+                at = self.retry(|od| {
+                    match od.put_chunk(file, offset, &data) {
+                        Ok(()) => {}
+                        Err(error) => {
+                            let have = if error.code == "E_OFFSET" {
+                                error
+                                    .text
+                                    .rsplit(' ')
+                                    .next()
+                                    .and_then(|w| w.parse::<u64>().ok())
+                            } else {
+                                None
+                            };
+                            if have != Some(end) {
+                                return Err(error);
+                            }
+                        }
+                    }
+                    Ok(end)
+                })?;
+                progress(at);
+            }
+            if self.stat(file, None)?.map(|(_, sum)| sum) == Some(whole.clone()) {
+                return Ok(whole);
+            }
+            if round >= self.plan.limits.retries {
+                return Err(Stop::new(
+                    "E_HASH",
+                    "A file could not be copied to the Echo without errors.",
+                ));
+            }
+            self.remove(file)?;
+        }
+        unreachable!()
+    }
+
+    pub fn get(
+        &mut self,
+        file: &str,
+        size: u64,
+        sha256: &str,
+        progress: &mut dyn FnMut(u64),
+    ) -> Outcome<Vec<u8>> {
+        let chunk = self.plan.limits.get_chunk as u64;
+        for round in 1.. {
+            let mut out = Vec::with_capacity(size as usize);
+            while (out.len() as u64) < size {
+                let offset = out.len() as u64;
+                let length = chunk.min(size - offset);
+                let data = self.retry(|od| {
+                    let words = [
+                        "get".to_owned(),
+                        file.to_owned(),
+                        offset.to_string(),
+                        length.to_string(),
+                    ];
+                    let pending = od.request(&words, Some(Duration::from_secs(60)))?;
+                    let head = od.next(&pending)?;
+                    if head[0] != "DATA" {
+                        return Err(damaged());
+                    }
+                    let sum = head.get(2).cloned().unwrap_or_default();
+                    let broken = || Stop::new("E_HASH", "Data from the Echo was damaged.");
+                    let end = format!("OD1 {} ", pending.mark);
+                    let mut body = String::new();
+                    loop {
+                        let line = od.line(None)?;
+                        if line.contains(&end) {
+                            break;
+                        }
+                        let trimmed = line.trim_end_matches('=');
+                        let good = !trimmed.is_empty()
+                            && line.len() - trimmed.len() <= 2
+                            && trimmed
+                                .bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/');
+                        if !good {
+                            return Err(broken());
+                        }
+                        body.push_str(&line);
+                    }
+                    let decoded = STANDARD.decode(body.as_bytes()).map_err(|_| broken())?;
+                    if decoded.len() as u64 != length || sha(&decoded) != sum {
+                        return Err(broken());
+                    }
+                    Ok(decoded)
+                })?;
+                out.extend_from_slice(&data);
+                progress(out.len() as u64);
+            }
+            if sha(&out) == sha256 {
+                return Ok(out);
+            }
+            if round >= self.plan.limits.retries {
+                return Err(Stop::new(
+                    "E_HASH",
+                    "A file could not be read from the Echo without errors.",
+                ));
+            }
+        }
+        unreachable!()
+    }
+
+    pub fn nand(&mut self, mtd: u32, offset: u64, length: u64) -> Outcome<NandRead> {
+        self.retry(|od| {
+            let words = [
+                "nand".to_owned(),
+                mtd.to_string(),
+                offset.to_string(),
+                length.to_string(),
+            ];
+            let pending = od.request(&words, Some(Duration::from_secs(120)))?;
+            let mut ecc = Vec::new();
+            loop {
+                let reply = od.next(&pending)?;
+                if reply[0] == "ECC" {
+                    ecc.push(hex_offset(reply.get(1))?);
+                } else {
+                    return Ok(NandRead {
+                        size: number(reply.get(1))?,
+                        sha256: reply.get(2).cloned().unwrap_or_default(),
+                        ecc,
+                    });
+                }
+            }
+        })
+    }
+
+    pub fn drain(&mut self, on_line: &mut dyn FnMut(&str)) -> Outcome<Option<JobResult>> {
+        let code;
+        loop {
+            let (state, finished, last) = self.retry(|od| {
+                let pending = od.request(&["poll".to_owned()], None)?;
+                let mut last = String::new();
+                loop {
+                    let reply = od.next(&pending)?;
+                    if reply[0] == "LOG" {
+                        last = reply[1..].join(" ");
+                    } else {
+                        return Ok((
+                            reply.get(1).cloned().unwrap_or_default(),
+                            reply.get(2).cloned().unwrap_or_else(|| "-".to_owned()),
+                            last,
+                        ));
+                    }
+                }
+            })?;
+            if state == "none" {
+                return Ok(None);
+            }
+            if !last.is_empty() {
+                on_line(&last);
+            }
+            if state == "done" || state == "lost" {
+                code = if state == "done" {
+                    finished.parse::<i32>().ok()
+                } else {
+                    None
+                };
+                break;
+            }
+            sleep(self.tuning.poll);
+        }
+        let info = self.retry(|od| od.ask(&["log"], None))?;
+        let data = self.get(
+            "log",
+            number(info.get(1))?,
+            info.get(2).map(String::as_str).unwrap_or(""),
+            &mut |_| {},
+        )?;
+        self.retry(|od| od.ask(&["reap"], None))?;
+        let lines = String::from_utf8_lossy(&data)
+            .split('\n')
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect();
+        Ok(Some(JobResult { code, lines }))
+    }
+
+    pub fn flash(&mut self, args: &[String], on_line: &mut dyn FnMut(&str)) -> Outcome<JobResult> {
+        if self.hello()?.job != "none" {
+            return Err(Stop::new(
+                "E_BUSY",
+                "The Echo still works on the last command.",
+            ));
+        }
+        let mut words = vec!["flash".to_owned()];
+        words.extend_from_slice(args);
+        let pending = self.request(&words, None)?;
+        match self.next(&pending) {
+            Ok(_) => {}
+            Err(error) if error.code == "E_TIMEOUT" => self.sync()?,
+            Err(error) => return Err(error),
+        }
+        self.drain(on_line)?
+            .ok_or_else(|| Stop::new("E_NOJOB", "The Echo did not start the command."))
+    }
+
+    pub fn path(&self, file: &str) -> String {
+        format!("{}/files/{file}", self.dir)
+    }
+
+    pub fn presave(&mut self) -> Outcome<Presaved> {
+        self.retry(|od| {
+            let reply = od.ask(&["presave"], Some(Duration::from_secs(60)))?;
+            Ok(Presaved {
+                size: number(reply.get(1))?,
+                sha256: reply.get(2).cloned().unwrap_or_default(),
+                ota: reply.get(3).map(String::as_str) == Some("1"),
+                mac: match reply.get(4).map(String::as_str) {
+                    Some("-") => None,
+                    other => Some(other.unwrap_or("").to_owned()),
+                },
+            })
+        })
+    }
+
+    pub fn helper(&mut self) -> Outcome<Vec<u8>> {
+        let reply = self.retry(|od| od.ask(&["helper"], None))?;
+        self.get(
+            "reboot_arg",
+            number(reply.get(1))?,
+            reply.get(2).map(String::as_str).unwrap_or(""),
+            &mut |_| {},
+        )
+    }
+
+    pub fn reboot(&mut self) -> Outcome<()> {
+        self.ask(&["reboot"], None).map(|_| ())
+    }
+}

@@ -1,0 +1,109 @@
+import { describe, expect, test } from 'vitest'
+import { plan, rollbackOrder, stepIndex } from '../../src/core/plan'
+
+const FORBIDDEN = /^(tee\d|idme_nand|persist|misc|mcupm_|scp_)/
+const BEFORE = ['backup', 'extract', 'copy', 'package', 'keys']
+
+const writes = plan.forward.map((step, index) => ({ step, index })).filter(({ step }) => step.kind === 'write')
+
+describe('the plan', () => {
+  test('ids are unique and the order of kinds is sane', () => {
+    const ids = plan.forward.map((step) => step.id)
+    expect(new Set(ids).size).toBe(ids.length)
+    expect(plan.forward[0]?.id).toBe('preflight')
+    expect(plan.forward.at(-1)?.kind).toBe('finish')
+  })
+
+  test('no forbidden volume is writable or a write target, forward or back', () => {
+    for (const name of plan.writable) expect(name).not.toMatch(FORBIDDEN)
+    for (const { step } of writes) expect(step.volume).not.toMatch(FORBIDDEN)
+    for (const slot of ['a', 'b'] as const) {
+      for (const { step } of rollbackOrder(slot)) {
+        const volume = step.replace(/^cache .*/, 'cache').split(' ')[0] as string
+        expect(volume).not.toMatch(FORBIDDEN)
+        expect(plan.writable.concat('userdata')).toContain(volume)
+      }
+    }
+    for (const { step } of writes) expect(plan.writable).toContain(step.volume)
+  })
+
+  test('every write comes after backup, extraction, copy, package and keys', () => {
+    const first = Math.min(...writes.map(({ index }) => index))
+    for (const kind of BEFORE) {
+      const at = plan.forward.findIndex((step) => step.kind === kind)
+      expect(at).toBeGreaterThanOrEqual(0)
+      expect(at).toBeLessThan(first)
+    }
+    expect(stepIndex('attach-1')).toBeLessThan(first)
+    expect(stepIndex('provision')).toBeLessThan(first)
+  })
+
+  test('every write is preceded by an attach and followed by a leave before the next report', () => {
+    for (const { index } of writes) {
+      let back = index - 1
+      while (back > 0 && plan.forward[back]?.kind === 'write') back--
+      expect(['attach', 'provision']).toContain(plan.forward[back]?.kind)
+    }
+    for (let i = 0; i < plan.forward.length; i++) {
+      if (plan.forward[i]?.kind !== 'write') continue
+      let next = i + 1
+      while (plan.forward[next]?.kind === 'write') next++
+      expect(plan.forward[next]?.kind).toBe('leave')
+    }
+  })
+
+  test('there is a checkpoint between the slots and between the U-Boots', () => {
+    const at = (id: string): number => stepIndex(id)
+    const reports = (from: number, to: number): number => plan.forward.slice(from + 1, to).filter((step) => step.kind === 'report').length
+    expect(reports(at('boot-b'), at('system-a'))).toBeGreaterThanOrEqual(2)
+    expect(reports(at('boot-a'), at('uboot-a'))).toBeGreaterThanOrEqual(2)
+    expect(reports(at('uboot-a'), at('uboot-b'))).toBeGreaterThanOrEqual(3)
+    expect(reports(at('uboot-b'), plan.forward.length)).toBeGreaterThanOrEqual(1)
+  })
+
+  test('uboot-b comes after the fit checkpoints and uboot-a before them, and the dry run comes first', () => {
+    const ubootA = stepIndex('uboot-a')
+    const ubootB = stepIndex('uboot-b')
+    for (const id of ['fit-1', 'fit-2', 'fit-trial-a', 'fit-back-b', 'fit-3']) {
+      expect(stepIndex(id)).toBeGreaterThan(ubootA)
+      expect(stepIndex(id)).toBeLessThan(ubootB)
+    }
+    expect(stepIndex('dryrun')).toBeLessThan(ubootA)
+    expect(plan.forward.filter((step) => step.volume?.startsWith('uboot_')).map((step) => step.volume)).toEqual(['uboot_a', 'uboot_b'])
+    expect(plan.forward[stepIndex('fit-1')]?.expect?.fitRequired).toBe(true)
+  })
+
+  test('the slot writes go B first, then A, with the system before the boot image', () => {
+    const order = writes.map(({ step }) => step.volume)
+    expect(order).toEqual(['system_b', 'boot_b', 'cache', 'cache', 'system_a', 'boot_a', 'cache', 'uboot_a', 'uboot_b'])
+  })
+
+  test('the rollback order', () => {
+    expect(rollbackOrder('a').map(({ step }) => step)).toEqual([
+      'uboot_a', 'uboot_b', 'system_b', 'boot_b', 'cache only b', 'system_a', 'boot_a', 'cache saved', 'userdata',
+    ])
+    expect(rollbackOrder('b').map(({ step }) => step)).toEqual([
+      'uboot_a', 'uboot_b', 'system_a', 'boot_a', 'cache only a', 'system_b', 'boot_b', 'cache saved', 'userdata',
+    ])
+  })
+
+  test('records are numbered above the present one and the rollback records far above', () => {
+    expect(plan.records.first?.offset).toBe(1)
+    expect(plan.records['b-only']?.offset).toBe(2)
+    expect(plan.records.both?.offset).toBe(3)
+    expect(plan.records['back-a']?.offset).toBeGreaterThan(100)
+    expect(plan.records['back-b']?.offset).toBeGreaterThan(100)
+  })
+
+  test('the limits keep a command line inside the shell line', () => {
+    expect(plan.limits.lineBytes).toBeLessThanOrEqual(512)
+    expect(plan.limits.lineBytes).toBeLessThan(plan.limits.shellLineBytes)
+    expect(plan.limits.shellLineBytes).toBeLessThanOrEqual(1024)
+  })
+
+  test('the anti-rollback version and the allowlists are set', () => {
+    expect(plan.antiRollbackVersion).toBe(2)
+    for (const sum of [...plan.flasherFits, ...plan.knownUboot]) expect(sum).toMatch(/^[0-9a-f]{64}$/)
+    expect(plan.flasherFits.length).toBeGreaterThan(0)
+  })
+})

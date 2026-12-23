@@ -16,7 +16,9 @@ path = [
     "bootloader/u-boot/**",
     "ota/**",
     "ota-sim/**",
+    "tools/opendot-flasher/**",
     "tools/uboot-ota-qemu/guest/**",
+    "web-flasher/**",
 ]
 precedence = "closest"
 SPDX-FileCopyrightText = "2026 The OpenDot authors"
