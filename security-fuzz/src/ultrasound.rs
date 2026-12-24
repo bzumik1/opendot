@@ -137,6 +137,10 @@ fn refusal(conditions: &Conditions) -> Option<Block> {
     .find_map(|(holds, block)| holds.then_some(block))
 }
 
+fn gentle(block: Block) -> bool {
+    matches!(block, Block::OptedOut | Block::SpeakerBusy)
+}
+
 struct Harness<const C: usize> {
     session: Session<C>,
     rate: Rate,
@@ -176,7 +180,7 @@ impl<const C: usize> Harness<C> {
         let status = self.session.status();
         if let Status::Blocked(block) = status {
             self.since_block = 0;
-            assert!(block.gentle() || self.session.silent(), "{block:?} sounds");
+            assert!(gentle(block) || self.session.silent(), "{block:?} sounds");
         }
         if status.occupancy().is_some() {
             assert_eq!(refusal(&self.conditions), None, "an answer while blocked");
@@ -208,7 +212,7 @@ impl<const C: usize> Harness<C> {
             && frames.windows(2).all(|pair| pair[0] == pair[1]);
         if spoiled || stuck {
             assert!(
-                matches!(self.session.status(), Status::Blocked(block) if !block.gentle()),
+                matches!(self.session.status(), Status::Blocked(block) if !gentle(block)),
                 "bad samples left {:?}",
                 self.session.status()
             );
@@ -222,7 +226,7 @@ impl<const C: usize> Harness<C> {
         self.session.render(self.clock, out);
         let limit = self.rate.frames(Duration::from_millis(250));
         let restart = self.rate.frames(Duration::from_secs(2));
-        let gentle = refusal(&self.conditions).is_some_and(|block| block.gentle());
+        let gentle = refusal(&self.conditions).is_some_and(gentle);
         for (at, sample) in out.iter().enumerate() {
             assert!(sample.abs() <= self.amplitude, "{sample} is too loud");
             if *sample == 0.0 {
