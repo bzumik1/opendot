@@ -15,6 +15,8 @@ on:
       - "peripherals/**"
       - "wake-word/**"
       - "security-fuzz/**"
+      - "tools/opendot-flasher/**"
+      - "web-flasher/shared/**"
       - "tools/test-security-fuzz.sh"
       - "tools/security-fuzz-campaign.sh"
       - "Cargo.*"
@@ -62,3 +64,20 @@ jobs:
         env:
           CARGO_NET_OFFLINE: "true"
         run: sh tools/test-security-fuzz.sh --libfuzzer
+  asan:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Select Rust and fetch the locked dependencies
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal --component clippy,rustfmt
+          rustup default 1.100.0
+          cargo fetch --locked --manifest-path security-fuzz/Cargo.toml
+          cargo fetch --locked --manifest-path security-fuzz/fuzz/Cargo.toml
+      - name: Replay the seeds with AddressSanitizer
+        env:
+          CARGO_NET_OFFLINE: "true"
+        run: sh tools/test-security-fuzz.sh --asan

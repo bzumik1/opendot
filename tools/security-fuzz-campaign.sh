@@ -2,17 +2,19 @@
 set -eu
 
 usage() {
-	echo "usage: security-fuzz-campaign.sh [--replay | --keep] [--seconds N] [--jobs N] [TARGET...]" >&2
+	echo "usage: security-fuzz-campaign.sh [--asan] [--replay | --keep] [--seconds N] [--jobs N] [TARGET...]" >&2
 	exit 2
 }
 
 MODE=run
+ASAN=
 SECONDS_EACH=60
 JOBS=4
 while [ "$#" -gt 0 ]; do
 	case "$1" in
 	--replay) MODE=replay ;;
 	--keep) MODE=keep ;;
+	--asan) ASAN=1 ;;
 	--seconds | --jobs)
 		[ "$#" -ge 2 ] || usage
 		case "$2" in
@@ -29,9 +31,12 @@ done
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 HOST=$(rustc -vV | sed -n 's/^host: //p')
-STATE=${SECURITY_FUZZ_STATE:-$ROOT/security-fuzz/fuzz/target/campaign}
+BUILD=$ROOT/security-fuzz/fuzz/target${ASAN:+/asan}
+STATE=${SECURITY_FUZZ_STATE:-$BUILD/campaign}
 mkdir -p "$STATE"
 STATE=$(cd "$STATE" && pwd)
+RSS=1024
+[ -z "$ASAN" ] || RSS=4096
 
 cd "$ROOT/security-fuzz"
 cargo build --quiet --locked --release --bin corpus
@@ -42,8 +47,16 @@ COVERAGE="-Cpasses=sancov-module -Cllvm-args=-sanitizer-coverage-level=4"
 COVERAGE="$COVERAGE -Cllvm-args=-sanitizer-coverage-inline-8bit-counters"
 COVERAGE="$COVERAGE -Cllvm-args=-sanitizer-coverage-pc-table"
 COVERAGE="$COVERAGE -Cllvm-args=-sanitizer-coverage-trace-compares --cfg fuzzing"
-RUSTFLAGS=$COVERAGE cargo build --quiet --locked --release --target "$HOST"
-FUZZER=$ROOT/security-fuzz/fuzz/target/$HOST/release/any
+BOOTSTRAP=${RUSTC_BOOTSTRAP-}
+if [ -n "$ASAN" ]; then
+	COVERAGE="$COVERAGE -Zsanitizer=address"
+	case "$(rustc -vV | sed -n 's/^release: //p')" in
+	*-nightly) ;;
+	*) BOOTSTRAP=1 ;;
+	esac
+fi
+RUSTC_BOOTSTRAP=$BOOTSTRAP RUSTFLAGS=$COVERAGE cargo build --quiet --locked --release --target "$HOST" --target-dir "$BUILD"
+FUZZER=$BUILD/$HOST/release/any
 
 one() {
 	name=$1
@@ -60,7 +73,7 @@ one() {
 		set -- "-max_total_time=$SECONDS_EACH" -len_control=0 -use_value_profile=1 corpus seeds
 	fi
 	if ! "$FUZZER" -artifact_prefix=crashes/ "-max_len=$longest" -timeout=20 \
-		-rss_limit_mb=1024 "$@" >log 2>&1; then
+		"-rss_limit_mb=$RSS" "$@" >log 2>&1; then
 		echo "FAIL $name: $work/log"
 		grep -A2 -m1 panicked log || tail -5 log
 		return 1
@@ -69,7 +82,7 @@ one() {
 		rm -rf small
 		mkdir small
 		if ! { "$FUZZER" -set_cover_merge=1 -use_counters=0 "-max_len=$longest" \
-			-timeout=20 -rss_limit_mb=1024 small seeds corpus >merge.log 2>&1 &&
+			-timeout=20 "-rss_limit_mb=$RSS" small seeds corpus >merge.log 2>&1 &&
 			"$CORPUS" pack "$name" small; }; then
 			echo "FAIL $name: $work/merge.log"
 			return 1
