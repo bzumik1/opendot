@@ -4,21 +4,12 @@ mod volumes {
     pub mod scrub;
 }
 
-#[path = "../../../bootctl-ubi/src/control"]
-mod control {
-    pub mod wire;
-}
-
 mount! {
     target: "../../../bootctl-ubi/src/target.rs" + probe;
 }
 
 use crate::{scratch::Scratch, source::Source};
-use bootctl::{
-    crc::crc32,
-    identity::{BuildIdentity, hex},
-};
-use control::wire::{self, Request};
+use bootctl::crc::crc32;
 use std::{cell::Cell, fs, io, io::Read, time::Duration};
 pub use target::probe::identity;
 use volumes::scrub;
@@ -243,99 +234,6 @@ pub fn schedule(data: &[u8]) {
             "a scan was repeated at once"
         );
         assert!(fs::metadata(&path).unwrap().len() <= 80);
-    }
-}
-
-pub fn commands(data: &[u8]) {
-    let mut source = Source::new(data);
-    let line = match source.below(4) {
-        0 => source.rest().to_vec(),
-        _ => {
-            let mut words = vec![source.pick(&VERBS).to_owned()];
-            for _ in 0..source.below(8) {
-                words.push(word(&mut source));
-            }
-            words.join(" ").into_bytes()
-        }
-    };
-    let Ok(request) = wire::parse(&line) else {
-        return;
-    };
-    assert!(line.len() < wire::MAX_LINE, "a long line was accepted");
-    assert_eq!(told(&request).as_bytes(), line, "a line has two spellings");
-}
-
-const VERBS: [&str; 11] = [
-    "statement",
-    "confirm",
-    "approve",
-    "retained",
-    "try",
-    "try-retained",
-    "reboot",
-    "reach",
-    "uboot-statement",
-    "uboot-try",
-    "uboot-confirm",
-];
-
-fn word(source: &mut Source) -> String {
-    match source.below(8) {
-        0 => source.number().to_string(),
-        1 => source
-            .pick(&["a", "b", "c", "", "A", "+1", "01"])
-            .to_owned(),
-        2 => (source.below(4096) * 4096).to_string(),
-        3 => hex(&[source.byte(); 16]),
-        4 | 5 => hex(&[source.byte(); 32]),
-        6 => hex(&[source.byte(); 64]),
-        _ => hex(source.block()),
-    }
-}
-
-fn told(request: &Request) -> String {
-    let named = |build: &BuildIdentity| {
-        format!(
-            "{} {} {}",
-            hex(&build.fit_sha256),
-            build.system.bytes,
-            hex(&build.system.sha256)
-        )
-    };
-    match request {
-        Request::Statement(nonce) => format!("statement {}", hex(nonce)),
-        Request::Confirm(signature) => format!("confirm {}", hex(signature)),
-        Request::Approve(bytes) => format!("approve {bytes}"),
-        Request::Retained { from, slot, build } => {
-            format!("retained {} {} {}", hex(from), slot.letter(), named(build))
-        }
-        Request::Try {
-            from,
-            slot,
-            seq,
-            build,
-            rollback,
-        } => format!(
-            "try{} {} {} {seq} {}",
-            if *rollback { "-retained" } else { "" },
-            hex(from),
-            slot.letter(),
-            named(build)
-        ),
-        Request::Reboot(from) => format!("reboot {}", hex(from)),
-        Request::Reach(from) => format!("reach {}", hex(from)),
-        Request::LoaderStatement(nonce) => format!("uboot-statement {}", hex(nonce)),
-        Request::LoaderTry {
-            from,
-            slot,
-            manifest,
-        } => format!(
-            "uboot-try {} {} {}",
-            hex(from),
-            slot.letter(),
-            hex(manifest)
-        ),
-        Request::LoaderConfirm(signature) => format!("uboot-confirm {}", hex(signature)),
     }
 }
 

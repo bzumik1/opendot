@@ -739,6 +739,8 @@ dependencies = [
  "proptest",
  "rustls",
  "serde_json",
+ "sha1",
+ "sha2",
  "snow",
  "wake-word",
 ]

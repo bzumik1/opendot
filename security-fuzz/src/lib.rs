@@ -59,6 +59,7 @@ mod mounted {
     pub mod timers;
 }
 
+mod control;
 mod flasher;
 mod improv;
 mod mic;
@@ -66,6 +67,7 @@ mod peripherals;
 mod speaker_profile;
 mod timer_input;
 mod ubi;
+mod uboot;
 mod wake_word_model;
 
 use bootctl_ubi::UbiError;
@@ -177,10 +179,22 @@ pub const TARGETS: &[Target] = &[
     target("boot_supervisor", boot::supervisor, 64 * KIB, KIB),
     target("boot_ledger", boot::ledger, 256 * KIB, KIB),
     target("boot_statement", boot::statement, 64 * KIB, 256),
-    target("control_lines", ubi::commands, 256 * KIB, 5 * KIB),
     target("ubi_schedule", ubi::schedule, 64 * KIB, 256),
     target("ubi_identity", ubi::identity, 64 * KIB, KIB),
     target("ubi_pair", ubi::pair, 64 * KIB, 64),
+    target("uboot_fdt", uboot::fdt::raw, 512 * KIB, 4 * KIB),
+    target("uboot_fdt_tree", uboot::fdt::tree, 8192 * KIB, 2 * KIB),
+    target("uboot_fit", uboot::fit::run, 12 * 1024 * KIB, 512),
+    target("uboot_bundle", uboot::bundle::run, 512 * KIB, 2560),
+    target("uboot_bl2", uboot::bl2::run, 512 * KIB, 64),
+    target("uboot_status", uboot::status::run, 512 * KIB, 2 * KIB),
+    target("uboot_wire", uboot::wire::run, 1024 * KIB, 6 * KIB),
+    target("control_keys", control::keys::run, 1024 * KIB, KIB),
+    target("control_listfile", control::listfile::run, 1024 * KIB, KIB),
+    target("control_relay", control::relay::run, 1024 * KIB, 6 * KIB),
+    target("control_serve", control::serve::run, 1024 * KIB, 4 * KIB),
+    target("control_daemon", control::daemon::run, 8192 * KIB, 2 * KIB),
+    target("uboot_receive", uboot::receive::run, 32 * 1024 * KIB, 16),
     target("console_lines", console::probe::lines, 256 * KIB, 2 * KIB),
     target("name_file", name_file::probe::contents, 64 * KIB, 256),
     target(
