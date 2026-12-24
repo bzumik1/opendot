@@ -57,7 +57,7 @@
   {"rule": "license-not-allowed", "path": "legal-info/host-manifest.csv", "subject": "autoconf 2.72", "reason": "Runs on the build host only. The exception is the one for the configure scripts that Autoconf writes."},
   {"rule": "license-not-allowed", "path": "legal-info/host-manifest.csv", "subject": "flex 2.6.4", "reason": "Runs on the build host only. The text is a BSD licence with changed wording."},
   {"rule": "license-unknown", "path": "legal-info/host-manifest.csv", "subject": "pkgconf 2.3.0", "reason": "Runs on the build host only. The text is that of the ISC licence."},
-  {"rule": "license-unknown", "path": "legal-info/host-manifest.csv", "subject": "xz 5.8.3", "reason": "Runs on the build host only. 'Public Domain' has no SPDX identifier; the other parts are allowed."},
+  {"rule": "license-unknown", "path": "legal-info/host-manifest.csv", "subject": "xz 5.8.3", "reason": "Runs on the build host only. 'Public Domain' has no SPDX identifier and 0BSD is written in another way; both are permissive, the other parts are allowed."},
   {"rule": "license-not-allowed", "path": "legal-info/manifest.csv", "subject": "busybox 1.37.0", "reason": "In the image. The bzip2 licence is permissive and its text comes with legal-info."},
   {"rule": "license-unknown", "path": "legal-info/manifest.csv", "subject": "dropbear 2026.91", "reason": "In the image. 'Public domain' has no SPDX identifier; Unlicense and WTFPL are permissive. The texts come with legal-info."},
   {"rule": "license-unknown", "path": "legal-info/manifest.csv", "subject": "opendot-mt7663-firmware 20250917", "reason": "In the image. LICENCE.mediatek of linux-firmware has no SPDX identifier; its text comes with legal-info."},

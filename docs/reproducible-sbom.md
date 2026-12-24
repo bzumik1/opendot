@@ -35,7 +35,7 @@ The table is a reading of the build scripts at `42cc947` and of one existing ima
 | `E7-02` | No two-build comparison. The apt packages of `buildroot/Containerfile` carry no versions, so the host tools can change between two container builds. |
 | `E7-03` | `ota/container/Containerfile` starts from `debian:trixie-slim`, a tag. The verifier reports it as `image-not-pinned`; the policy accepts it with this reason. |
 | `E7-05` | Buildroot's `legal-info` knows neither the echo64 patches nor OpenDot's own programs. The SBOM takes both from `tools/supply-chain/components.json` and the lock files. |
-| `E7-06`, `D8` | Some CI jobs run `rustup component add` or `rustup target add` on whichever toolchain the runner has. `t3-hp/integrated-v1-complete` pins them; the verifier's `toolchain-unpinned` only reports an install of a release channel. |
+| `E7-06`, `D8` | Some CI jobs run `rustup component add` or `rustup target add` on whichever toolchain the runner has. They name `1.100.0` now; the verifier's `toolchain-unpinned` only reports an install of a release channel. |
 | `E7-12` | CI installs Python packages by version, without hashes: `pip-unhashed`, accepted. |
 | `serialport` 4.10.1 | MPL-2.0, in `tools/opendot-flasher` only: `license-not-allowed`, accepted because the program is built from source by its user and no binary is published. A published binary has to say where the source of `serialport` is. |
 | Note | `tools/linux-fit-inputs.sh` writes the date of the fetch into a README next to the inputs. The README is in no image. |
@@ -69,7 +69,7 @@ A lock file lists every crate that any target and any feature could need: the ag
 | `use` | Meaning | SPDX | CycloneDX |
 | --- | --- | --- | --- |
 | `runtime` | Linked into a program of the image | `opendot:use` in the package comment | `scope` `required` |
-| `build` | Never runs on an Echo: a build dependency, a proc-macro, a dependency of one, or a crate of the programs for the owner's computer (`opendot-flasher`, `opendot-ctl`) | the same | `excluded` |
+| `build` | Never runs on an Echo: a build dependency, a proc-macro, a dependency of one, or a crate of the programs for the owner's computer or server (`opendot-flasher`, `opendot-ctl`, `opendot-ota-controller`) | the same | `excluded` |
 | `test` | Reached only through a test program or a dev-dependency | the same | `excluded` |
 | `unused` | In the lock, but not in the dependency graph of this target | the same | `excluded` |
 
@@ -87,7 +87,7 @@ python3 -IB tools/generate-sbom.py --check-crate-licenses
 
 The documents were validated once against the published JSON schemas, outside the repository because the tools must work offline: `spdx-schema.json` of SPDX 2.3 (SHA-256 `239208b7ac287b3cf5d9a9af23f9d69863971102a5e1587a27a398b43490b89b`) and `bom-1.5.schema.json` of CycloneDX (`067f7824b08653839ea050ae9e09ca48375eadc2652b0e2a299476e7db90335b`) with its `spdx.schema.json` and `jsf-0.82.schema.json`, using `jsonschema` 4.26.0: no error in either document. That was before the `use` column; the change adds no field and no value outside the schemas (a `scope`, a property, a comment line), and the validation was not repeated. The unit tests check the required fields, the identifier formats and the references themselves.
 
-The unit tests use fixture files in the layout of Buildroot's manifest. The tools were also run on the output of `make legal-info` of the pinned Buildroot for the release image: 13 target and 23 host packages. The generator took it without a change. The verifier reported eight licences that the fixtures did not have; each was compared with the licence text that `legal-info` saves, and accepted with a reason. The generator stops at a header or a row it does not know.
+The unit tests use fixture files in the layout of Buildroot's manifest. The tools were also run on the output of `make legal-info` of the pinned Buildroot for the release image: 13 target and 23 host packages. The generator took it without a change. The verifier reported eight licence names that are no allowed SPDX expression; each was compared with the licence text that `legal-info` saves, and accepted with a reason. The generator stops at a header or a row it does not know.
 
 ## Supply-chain policy
 
@@ -199,7 +199,7 @@ The branch at `ceb0c4f8` was merged into `t3-hp/integrated-v1-next`, which start
 4. The crate table was made again for all 15 lock files. `rust_roles` in `components.json` names the programs that are not in the image.
 5. `project.license` is `MIT OR Apache-2.0`, and the evidence lines for the wake word model follow the current `tools/wake-word-models.sh`.
 
-Any later branch follows the same three rules. A new or changed `Cargo.lock`, or a changed feature or dependency kind in a `Cargo.toml`, needs `--update-crate-licenses`. A new statement about non-commercial terms needs a `disclosures` entry, and a document that is about such terms throughout (the training notes of `t3-hp/wake-word-open-dataset`) goes into `disclosure_exempt`. A finding is fixed, or accepted with a reason that names the audit finding or the script that does the check, and with a `count` when it is on several lines.
+Any later branch follows three rules. A new or changed `Cargo.lock`, or a changed feature or dependency kind in a `Cargo.toml`, needs `--update-crate-licenses`. A new statement about non-commercial terms needs a `disclosures` entry, and a document that is about such terms throughout (the training notes of `t3-hp/wake-word-open-dataset`) goes into `disclosure_exempt`. A finding is fixed, or accepted with a reason that names the audit finding or the script that does the check, and with a `count` when it is on several lines.
 
 After the merge run:
 

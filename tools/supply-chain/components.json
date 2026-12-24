@@ -11,6 +11,7 @@
     "opendot-accel": "test",
     "opendot-ctl": "build",
     "opendot-flasher": "build",
+    "opendot-ota-controller": "build",
     "opendot-ota-sim": "test",
     "opendot-pair-compat": "test",
     "opendot-pair-lab": "test",

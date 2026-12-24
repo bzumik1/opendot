@@ -1188,17 +1188,22 @@ def s10_loader(lab):
     code, _ = b.exec("[ -e /sys/class/ubi/opendot_uboot ]")
     need(code == 0, "the kernel has no U-Boot updates")
     wins = {"system": 0, "loader": 0}
-    for lead in (0, 0, 0, 0, 0, 0, 1.0):
-        for first in wins:
-            wins[one_of_two(b, {kind: 0 if kind == first else lead for kind in wins})] += 1
+    for _ in range(12):
+        wins[one_of_two(b, dict.fromkeys(wins, 0))] += 1
+    need(all(wins.values()), f"one kind never won at the same moment: {wins}")
+    for first in wins:
+        won = one_of_two(b, {kind: 0 if kind == first else 1.0 for kind in wins})
+        need(won == first, f"{won} won against {first}, which began a second earlier")
     check_fp(b, set())
-    need(all(wins.values()), f"one kind never won: {wins}")
 
     held = Transfer(b, FIRST_BYTES["loader"])
     poll(lambda: "busy" in rssh(b, "control", statement())[1], 60, "the loader transfer holds the volume", 0.2)
     req = rid()
+    before = b.relay.opened
     need(c.api(f"install {req} s10 1.1").get("ok"), "install refused")
-    time.sleep(20)
+    poll(lambda: b.relay.opened >= before + 4, 60, "the controller asked again and again", 0.2)
+    asked = b.relay.opened - before
+    need("busy" in rssh(b, "control", statement())[1], "the loader transfer let go of the volume")
     need(not held.ended(), "the loader transfer ended early")
     need(c.api(f"result {req}").get("state") not in ("done", "failed"), "the update ended while the loader held the volume")
     check_fp(b, set())
@@ -1208,7 +1213,7 @@ def s10_loader(lab):
     need(code != 0 and "another writer holds the volume" in text, f"loader during the update: {code} {text!r}")
     finish_ok(c, req, "s10", "1.1")
     check_fp(b, {"boot_b", "system_b", "cache"})
-    return f"14 pairs of transfers, 12 at the same moment: one writer each, wins {wins}, 1.1 waited for a loader transfer and finished"
+    return f"12 pairs of transfers at the same moment, wins {wins}, and 2 a second apart: one writer each, 1.1 asked {asked} times during a loader transfer, waited and finished"
 
 
 def s8_sound(lab):
