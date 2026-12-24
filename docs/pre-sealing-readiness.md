@@ -2,7 +2,7 @@
 
 State of 23 December 2026 for the branch `t3-hp/integrated-v1-complete`. It answers the [OTA and NAND safety audit](ota-safety-audit.md): what is ready, what was only shown in QEMU, and what still needs a unit with USB.
 
-**The image has passed the labs, but the bench session cannot start yet.** Still missing: the [signing decision, signed builds, the stamped pair and the approved package](#decisions-and-preparations-left-to-jakub), the wiring, the command of the loader for BL2 ([why](usb-session-procedures.md#the-loader-is-missing-here)) and the risk review of the session. **The port must not be sealed yet, and no unit without USB may get a slot write.** Nothing on this page was tried on an Echo. No unit has USB today ([recovery limits](recovery-limits.md)), so every hardware item below is open.
+**The image has passed the labs, but the bench session cannot start yet.** Still missing: the [signing decision, signed builds, the stamped pair and the approved package](#decisions-and-preparations-left-to-jakub), the wiring, [the RAM U-Boot image for BL2](usb-session-procedures.md#the-ram-u-boot-image-is-missing), which nobody has found, and the risk review of the session. **The port must not be sealed yet, and no unit without USB may get a slot write.** Nothing on this page was tried on an Echo. No unit has USB today ([recovery limits](recovery-limits.md)), so every hardware item below is open.
 
 | Question | Answer |
 |---|---|

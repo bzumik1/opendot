@@ -25,7 +25,7 @@ Run the commands in a checkout of the commit from which the flasher was checked.
 | `uboot-phase4b-ram-bl2.img`, the RAM U-Boot as BL2 downloads it | 434,176 | `c7cf1a31305a6662a1c30c1c752e01e78ec150366d96b2ca7baef6a2ccaf832a` |
 | `opendot-usb-flasher.itb`, the RAM flasher | 5,813,460 | `bba7f7defd094ada7a88b44ea0939b7e52bd7c779d6f807e55d7e834d8a22121` |
 
-The first file holds `u-boot-phase3-ram-linux.bin` (430,096 bytes, `1703c46201365eae4e7abd45632fca7ec458efd85be5e56ea865448f7b2c2a21`) at offset 204. It was used in the December sessions ([audio.md](audio.md#session-a-cold-silent-start-reads-only)). `tools/build-bootloader.sh` builds a `u-boot-phase3-ram-linux.bin`, but nothing in this repository packs it for BL2.
+The first file holds `u-boot-phase3-ram-linux.bin` (430,096 bytes, `1703c46201365eae4e7abd45632fca7ec458efd85be5e56ea865448f7b2c2a21`) at offset 204. It was used in the December sessions ([audio.md](audio.md#session-a-cold-silent-start-reads-only)). **The image itself is missing**, see [below](#the-ram-u-boot-image-is-missing).
 
 ```sh
 sha256sum uboot-phase4b-ram-bl2.img opendot-usb-flasher.itb
@@ -33,23 +33,70 @@ sha256sum uboot-phase4b-ram-bl2.img opendot-usb-flasher.itb
 
 Both hashes must be those of the table. `fastboot` comes from Google's platform tools.
 
-### The loader is missing here
+### The loader for BL2
 
-BL2 takes the first file over its USB port `0e8d:2000`. The program that sends it, called the "Phase 1 USB loader" in the boot records, is on the Mac of the bench. **It is not in this repository, and its name and options are not written down anywhere in it.** So this page cannot give that one command, and nobody could check it here. Before the session, write it down here, with the SHA-256 of the program:
+BL2 takes the RAM U-Boot over its USB port `0e8d:2000`. The program that sends it is on the Mac of the bench, in `out-phase1/` of the project folder, outside every repository. It is not part of this repository, because adding it is Jakub's decision.
 
-```text
-LOADER_COMMAND uboot-phase4b-ram-bl2.img
+| Program | Size | SHA-256 |
+|---|---|---|
+| `send_bl2_ram.py` | 4,614 | `b9a332fcf6a5a98b2e57b727e205d962492bd7a52683bc72a2fd61c328d30222` |
+
+```sh
+python3 send_bl2_ram.py uboot-phase4b-ram-bl2.img
 ```
 
+The image is its only argument. What follows was read from its code on 24 December 2026; nobody ran it for this page:
+
+- It needs the Python package `pyserial`. The default `python3` of the Mac does not have it, the virtual environment of the firebreak checkout has version 3.5. Use the `python3` of that environment.
+- It takes only a file that begins with the FIT magic and has at most 2 MiB. Then it prints `[bl2] ready: ...` and waits **35 s** for the port `0e8d:2000`.
+- It loads the file to `0x200000` and compares the 16-bit XOR checksum.
+- On success its last line is `[bl2] D5 accepted! Image running in RAM.`, with exit code 0. Without a port it ends with `TimeoutError: no 0e8d:2000 port appeared`.
+
+The boot records speak of a "Phase 1 USB loader". That this is the same program follows from the name of its folder and from a research note on the Mac that calls it "the bench loader". No log shows it.
+
 `./echo64 ramboot --board cannoli FIT` of echo64 is not a replacement without a test: it sends its own RAM U-Boot, and nobody has started this flasher with that one.
+
+### The RAM U-Boot image is missing
+
+State of 24 December 2026: nobody has found `uboot-phase4b-ram-bl2.img`. A time-limited search on the Mac and a search by size, name and hash in the worktrees, build outputs, backups and readable archives on HP had no result. The session cannot start without it.
+
+**The U-Boot inside it is safe.** The CI build of commit `096deb0` (PR #17) contains exactly `1703c462...`:
+
+| GitHub artifact `opendot-u-boot-cannoli` | Commit | SHA-256 of the ZIP | Expires |
+|---|---|---|---|
+| 17238910933 | `096deb0b` | `6e11413aa2045209bb557271222ccdd02e1e2fcd34edf1942caa269a7fafbf51` | 1 January 2027 |
+| 17241171917 | `ef0f94e5` | `d958963c807d017c14ab1ff682b37a309f706bf805c64e47012b5a17c17d39e3` | 1 January 2027 |
+
+**The documented build makes it again, byte for byte.** On 24 December 2026 `tools/build-bootloader.sh` built commit `096deb0` on HP in a container with the package set of `bootloader/u-boot/Containerfile`, without a network and from local copies of the pinned sources: `u-boot-phase3-ram-linux.bin` has 430,096 bytes and `1703c462...`. As a control, commit `3ddc0bc` gave the 424,464 bytes and `a4d4974f...` of the [first bench run](mainline-uboot.md). So the binary does not depend on the artifacts, which expire.
+
+**The wrapper cannot be made again from this repository.** These facts are recorded: the file begins with the FIT magic, the U-Boot starts at offset 204, and the whole has 434,176 bytes, so 3,876 bytes follow the U-Boot. These are not:
+
+- the nodes and properties, their order and values, among them the load address, the `anti-rollback-version` and any hash, description or timestamp;
+- the content of the 3,876 bytes and the rule for the padding. The two known images do not show it: 430,080 bytes for a U-Boot of 424,464 leaves 5,616 bytes around it, 434,176 for 430,096 leaves 4,080;
+- the program that packed it, and its version.
+
+The [FIT container for the NAND](mainline-uboot.md#35-the-bl2-fit-container) is a different file, and the RAM U-Boot packed that way is not this image.
+
+**Do not use another image in its place.** No other RAM U-Boot than the ones in the records has been started on an Echo, and a wrong `anti-rollback-version` in a FIT can make BL2 burn an eFuse when it loads from NAND; whether the USB path does the same is not known. Which image may replace this one is a decision for Jakub and the risk review. What would settle it, in this order:
+
+1. The file itself, with the hash of the table: in `out-phase1/` and its neighbours on the Mac, or in a backup of the Mac.
+2. The script or the `.its` that packed it. It counts only when it turns the U-Boot above into exactly `c7cf1a31...`.
+3. A new image, with its own review and its own first start on the bench unit.
 
 ## Step 1: start the RAM flasher
 
 Do this **twice from a cold start** (gate A2 of the [safety audit](ota-safety-audit.md#7-pre-sealing-gate-checklist)). The first start ends without attaching UBI. The second one goes on with step 2.
 
 1. Remove the power of the Echo for at least 10 s. Unplug every other USB serial device.
-2. Start the loader, so that it already waits: `LOADER_COMMAND uboot-phase4b-ram-bl2.img`. The window of BL2 opens about 5 s after power-on and stays for only 0.6 s.
-3. Connect the power. On a Mac allow the new accessory when macOS asks. If the loader has sent nothing, cut the power and begin again at 1: the Echo has then started from its NAND, and nothing has changed.
+2. Compare the hashes of [the loader](#the-loader-for-bl2) and of its image, and check that this `python3` has `pyserial`. Then start the loader, so that it already waits, and go on only when it has printed `[bl2] ready`:
+
+   ```sh
+   shasum -a 256 send_bl2_ram.py uboot-phase4b-ram-bl2.img
+   python3 -c 'import serial; print(serial.VERSION)'
+   python3 send_bl2_ram.py uboot-phase4b-ram-bl2.img; echo "exit $?"
+   ```
+
+3. **Connect the power within 25 s.** The loader waits only 35 s, and the window of BL2 opens about 5 s after power-on and stays for only 0.6 s. If the time has run out, remove the power, wait 10 s and start the loader again. Required at the end: `[bl2] D5 accepted! Image running in RAM.` and `exit 0`. On a Mac allow the new accessory when macOS asks. If the loader has sent nothing, cut the power and begin again at 1: the Echo has then started from its NAND, and nothing has changed.
 4. The RAM U-Boot appears as `18d1:4ee0`. Look before you start anything:
 
    ```sh
@@ -299,7 +346,7 @@ ssh root@ECHO /run/nand-check refused system_I
 
 It asks for a volume update as `ubiupdatevol` does. It must print that the kernel answered `EPERM`, that `upd_marker` is 0 and that both blocks of the volume table are unchanged. **Do not use `ubiupdatevol` itself:** should the guard fail, it would write on, and this program stops after the first answer. But the damage would already be there: an accepted request wipes the volume and rewrites both blocks of the volume table. The program then prints `DANGER`. Leave the power on and ask for help as in check 4, because the table has moved and the volume of slot I has to be restored.
 
-**Then the cuts.** Always: USB connected, the loader ready, the record in `cache` with both slots bootable, and one hand on the plug. After each cut leave the power off for 10 s, start cold, and look at the state as above. Then take a dump, `$S/cut-1` and so on, and compare it as below.
+**Then the cuts.** Always: USB connected, the loader and its image at hand but **not running**, because a loader that waits would catch the next start and put the RAM U-Boot in place of the slot, the record in `cache` with both slots bootable, and one hand on the plug. After each cut leave the power off for 10 s, start cold, and look at the state as above. Then take a dump, `$S/cut-1` and so on, and compare it as below.
 
 | Cut | Signal | Window |
 |---|---|---|
