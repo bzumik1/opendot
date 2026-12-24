@@ -145,6 +145,14 @@ describe('UBI extraction', () => {
     expect(compareIdme(raw(before), new Uint8Array(RAW_PEB).fill(0xff))).toBe('moved')
   })
 
+  test('an identity block that is cut off is not compared', () => {
+    const whole = toRaw([peb(7, block('idme_nand', 0, 10n, 0x11))])
+    for (const short of [new Uint8Array(0), whole.subarray(0, RAW_PEB - 1)]) {
+      expect(() => compareIdme(whole, short)).toThrow('cut off')
+      expect(() => compareIdme(short, whole)).toThrow('cut off')
+    }
+  })
+
   test('helper hashes agree', () => {
     expect(blankVolume('misc', new Uint8Array(0))).toBe(sha(padded(LEB)))
     expect(hex(padLeb(new Uint8Array(1)).subarray(0, 2))).toBe('00ff')

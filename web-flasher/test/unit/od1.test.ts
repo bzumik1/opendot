@@ -3,8 +3,9 @@ import { describe, expect, test } from 'vitest'
 import { sha, utf8 } from '../../src/core/bytes'
 import { Od1, type Port } from '../../src/core/od1'
 import { plan } from '../../src/core/plan'
+import { bytesSource, READ_LIMIT } from '../../src/core/store'
 
-const make = (options: { flash?: string; helperOk?: boolean; silent?: boolean } = {}) => {
+const make = (options: { flash?: string; helperOk?: boolean; silent?: boolean; stat?: string } = {}) => {
   const sent: string[] = []
   let listener: (data: Uint8Array) => void = () => {}
   let lost: () => void = () => {}
@@ -27,7 +28,7 @@ const make = (options: { flash?: string; helperOk?: boolean; silent?: boolean } 
           const words = (found[3] as string).split(' ')
           expect(sha(utf8(found[3] as string)).slice(0, 8)).toBe(found[2])
           if (words[0] === 'hello') return reply(`OD1 ${found[1]} OK boot=11111111-2222-3333-4444-555555555555 mem=100 flash=${options.flash ?? plan.flashTools[0]} attached=0 rolling=none job=none`)
-          if (words[0] === 'stat') return reply(`OD1 ${found[1]} ERR E_NOFILE missing`)
+          if (words[0] === 'stat') return reply(`OD1 ${found[1]} ${options.stat ?? 'ERR E_NOFILE missing'}`)
           return reply(`OD1 ${found[1]} OK`)
         }
       }
@@ -90,6 +91,23 @@ describe('Od1 line protocol', () => {
     expect(await new Od1(port, { idle: 500 }).stat('/tmp/none')).toBeNull()
     await expect(new Od1(make({ silent: true }).port, { idle: 50 }).sync()).rejects.toMatchObject({ code: 'E_SHELL' })
   }, 60000)
+
+  test('a size that the device claims beyond the read limit is refused before anything is asked', async () => {
+    const { port, sent } = make()
+    const od1 = new Od1(port, { idle: 500 })
+    for (const size of [READ_LIMIT + 1, 2 ** 40, 2 ** 64, -1, 1.5, Number.NaN]) {
+      await expect(od1.get('log', size, '0'.repeat(64))).rejects.toMatchObject({ code: 'E_HASH' })
+    }
+    expect(sent).toHaveLength(0)
+  })
+
+  test.each(['-4096', '4.5', '1e3', 'x', ''])('a file length "%s" from the device is refused before it is used', async (size) => {
+    const { port, sent } = make({ stat: `OK ${size} ${sha(new Uint8Array())}` })
+    const od1 = new Od1(port, { idle: 500 })
+    const source = bytesSource(new Uint8Array(8192))
+    await expect(od1.put('image', source)).rejects.toMatchObject({ code: 'E_HASH' })
+    expect(sent.some((line) => / (put|rm) image/.test(line))).toBe(false)
+  })
 
   test('a lost port fails with a lost link', async () => {
     const { port, drop } = make({ silent: true })

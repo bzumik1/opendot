@@ -26,6 +26,7 @@ export interface UbiMap {
 }
 
 const strip = (raw: Uint8Array): Bytes => {
+  if (raw.length < RAW_PEB) throw new Error('a raw block is cut off')
   const out = new Uint8Array(PEB)
   for (let page = 0; page < PAGES; page++) {
     out.set(raw.subarray(page * RAW_PAGE, page * RAW_PAGE + PAGE), page * PAGE)

@@ -26,8 +26,10 @@ export const encodeRecord = (record: SlotRecord, commitTime = 0n): Bytes => {
   at.setUint8(13, record.flags)
   at.setUint8(14, record.maxFail)
   at.setBigUint64(16, commitTime, true)
-  out.set(unhex(record.buildA), 24)
-  out.set(unhex(record.buildB), 32)
+  const [a, b] = [unhex(record.buildA), unhex(record.buildB)]
+  if (a.length !== 8 || b.length !== 8) throw new Error('bad build')
+  out.set(a, 24)
+  out.set(b, 32)
   at.setUint32(60, crc32(out.subarray(0, 60)), true)
   return out
 }

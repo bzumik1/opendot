@@ -108,7 +108,8 @@ const sound = (journal: Journal): boolean =>
   Array.isArray(journal.reports) && journal.reports.every((entry) => table(entry) && typeof entry.boot === 'string') &&
   table(journal.files) && Object.values(journal.files).every((file) => table(file) && typeof file.path === 'string' && digest(file.sha256)) &&
   table(journal.volumes) && table(journal.records) &&
-  [journal.seq, journal.idmePeb, journal.resume].every((value) => value === null || Number.isSafeInteger(value)) &&
+  [journal.seq, journal.idmePeb, journal.resume].every((value) => value === null || (Number.isSafeInteger(value) && value >= 0)) &&
+  (journal.resume === null || journal.resume < plan.forward.length) &&
   [journal.package, journal.keys, journal.presave].every((value) => value === null || table(value)) &&
   oneUboot(journal) && reported(journal) && (!journal.attached || (digest(journal.volumes.idme_nand) && journal.idmePeb !== null))
 

@@ -1,7 +1,7 @@
 import helper from '../../shared/od1.sh?raw'
 import { base64, nonce, sha, unbase64, utf8, type Bytes } from './bytes'
 import { plan } from './plan'
-import { prefixDigest, type Source } from './store'
+import { prefixDigest, READ_LIMIT, type Source } from './store'
 import { LinkLost, Stop } from './stop'
 
 export interface Port {
@@ -245,6 +245,7 @@ export class Od1 {
     try {
       return await this.retry(async () => {
         const reply = await (await this.request(length === undefined ? ['stat', file] : ['stat', file, length], 120000)).next()
+        if (!/^\d+$/.test(reply[1] ?? '')) throw new Failed('E_HASH', 'The Echo sent a damaged answer.')
         return { size: Number(reply[1]), sha256: reply[2] ?? '' }
       })
     } catch (error) {
@@ -308,6 +309,7 @@ export class Od1 {
   }
 
   async get(file: string, size: number, sha256: string, progress?: (done: number) => void): Promise<Bytes> {
+    if (!Number.isSafeInteger(size) || size < 0 || size > READ_LIMIT) throw new Failed('E_HASH', 'The Echo sent a damaged answer.')
     for (let round = 1; ; round++) {
       const out = new Uint8Array(size)
       for (let at = 0; at < size; ) {

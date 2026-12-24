@@ -18,6 +18,9 @@ const wholePart = (part: Partial<Part> | null): boolean =>
   part !== null && typeof part === 'object' && whole(part.mtd) && whole(part.index) && whole(part.offset) && whole(part.length) && whole(part.bytes) &&
   /^[0-9a-f]{64}$/.test(part.sha256 ?? '') && Array.isArray(part.ecc) && typeof part.boot === 'string'
 
+const wholeMtd = (mtd: Partial<Manifest['mtds'][number]> | null): boolean =>
+  mtd !== null && typeof mtd === 'object' && whole(mtd.index) && [mtd.size, mtd.erase, mtd.write, mtd.oob].every((value) => whole(value) && value !== 0)
+
 export const readManifest = async (store: Store): Promise<Manifest | null> => {
   if (!(await store.open(MANIFEST))) return null
   let manifest: Partial<Manifest> | null
@@ -26,7 +29,7 @@ export const readManifest = async (store: Store): Promise<Manifest | null> => {
   } catch {
     manifest = null
   }
-  if (manifest?.version !== 1 || !Array.isArray(manifest.parts) || !Array.isArray(manifest.mtds) || !manifest.parts.every(wholePart)) {
+  if (manifest?.version !== 1 || !Array.isArray(manifest.parts) || !Array.isArray(manifest.mtds) || !manifest.mtds.every(wholeMtd) || !manifest.parts.every(wholePart)) {
     throw new Stop('E_SESSION', 'The backup list is damaged.')
   }
   return manifest as Manifest
@@ -50,6 +53,8 @@ const geometry = (mtds: Mtd[]): Manifest['mtds'] => {
 
 export const backupSize = (mtds: Manifest['mtds']): number =>
   mtds.reduce((sum, mtd) => sum + mtd.size + (mtd.size / mtd.write) * mtd.oob, 0)
+
+const partCount = (mtds: Manifest['mtds']): number => mtds.reduce((sum, mtd) => sum + Math.ceil(mtd.size / nandChunk), 0)
 
 const expectedParts = (mtds: Manifest['mtds']): { mtd: number; index: number; offset: number; length: number }[] =>
   mtds.flatMap((mtd) =>
@@ -113,10 +118,10 @@ export const runBackup = async (
 export const verifyBackup = async (store: Store, progress?: (done: number, total: number) => void): Promise<Manifest> => {
   const manifest = await readManifest(store)
   if (!manifest?.complete) throw new Stop('E_BACKUP', 'The backup is not complete. Nothing is written without it.')
-  const want = expectedParts(manifest.mtds)
-  if (manifest.mtds.length !== plan.device.mtdCount || want.length !== manifest.parts.length) {
+  if (manifest.mtds.length !== plan.device.mtdCount || partCount(manifest.mtds) !== manifest.parts.length) {
     throw new Stop('E_BACKUP', 'The backup is not complete. Nothing is written without it.')
   }
+  const want = expectedParts(manifest.mtds)
   const total = backupSize(manifest.mtds)
   let done = 0
   for (const [i, part] of manifest.parts.entries()) {

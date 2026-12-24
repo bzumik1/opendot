@@ -43,6 +43,15 @@ describe('golden vectors', () => {
     }
   })
 
+  test('a build id that is not 8 bytes is refused', () => {
+    const good = '0123456789abcdef'
+    const record = { seq: 1, active: 'a' as const, flags: 1, maxFail: 3, buildA: good, buildB: good }
+    for (const bad of ['', '0123456789abcd', `${good}01`]) {
+      expect(() => encodeRecord({ ...record, buildA: bad })).toThrow('bad build')
+      expect(() => encodeRecord({ ...record, buildB: bad })).toThrow('bad build')
+    }
+  })
+
   test('device tree walks', () => {
     for (const v of vectors.fdt) {
       const walked = properties(unhex(v.hex)).map((p) => ({ path: p.path, name: p.name, valueHex: hex(p.value) }))
