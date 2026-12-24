@@ -1,0 +1,342 @@
+# Procedures for the USB session
+
+The exact commands for steps 1 and 2 of the [session checklist](non-usb-update-plan.md#session-checklist), and the procedures for checks 0 to 6 of [Writes to NAND](buildroot.md#writes-to-nand). Check 7 has [its own procedure](usb-flasher-kit.md#check-7-the-volume-table).
+
+**Status:** the tools ran on synthetic NAND in QEMU, never on an Echo. Every command below runs under the Echo lock, on the unit with USB, after the reviews and approvals that [CLAUDE.md](../CLAUDE.md#the-echos) asks for. This page is not an approval.
+
+**One session, one tool.** Use `transfer.py` and `opendot-flash` from this repository for the whole session. The [web flasher](web-flasher.md) keeps its own record of the session, so do not mix the two.
+
+## Files of the session
+
+Keep all files of the unit in one private folder outside every git repository, on the computer of the session:
+
+```sh
+umask 077
+S=~/opendot-session
+mkdir -p "$S"
+T=tools/usb-flasher/transfer.py
+C=tools/nand-checks/nand-dump-compare.py
+```
+
+Run the commands in a checkout of the commit from which the flasher was checked. On macOS write `shasum -a 256` in place of `sha256sum`.
+
+| File | Size | SHA-256 |
+|---|---|---|
+| `uboot-phase4b-ram-bl2.img`, the RAM U-Boot as BL2 downloads it | 434,176 | `c7cf1a31305a6662a1c30c1c752e01e78ec150366d96b2ca7baef6a2ccaf832a` |
+| `opendot-usb-flasher.itb`, the RAM flasher | 5,813,460 | `bba7f7defd094ada7a88b44ea0939b7e52bd7c779d6f807e55d7e834d8a22121` |
+
+The first file holds `u-boot-phase3-ram-linux.bin` (430,096 bytes, `1703c46201365eae4e7abd45632fca7ec458efd85be5e56ea865448f7b2c2a21`) at offset 204. It was used in the December sessions ([audio.md](audio.md#session-a-cold-silent-start-reads-only)). `tools/build-bootloader.sh` builds a `u-boot-phase3-ram-linux.bin`, but nothing in this repository packs it for BL2.
+
+```sh
+sha256sum uboot-phase4b-ram-bl2.img opendot-usb-flasher.itb
+```
+
+Both hashes must be those of the table. `fastboot` comes from Google's platform tools.
+
+### The loader is missing here
+
+BL2 takes the first file over its USB port `0e8d:2000`. The program that sends it, called the "Phase 1 USB loader" in the boot records, is on the Mac of the bench. **It is not in this repository, and its name and options are not written down anywhere in it.** So this page cannot give that one command, and nobody could check it here. Before the session, write it down here, with the SHA-256 of the program:
+
+```text
+LOADER_COMMAND uboot-phase4b-ram-bl2.img
+```
+
+`./echo64 ramboot --board cannoli FIT` of echo64 is not a replacement without a test: it sends its own RAM U-Boot, and nobody has started this flasher with that one.
+
+## Step 1: start the RAM flasher
+
+Do this **twice from a cold start** (gate A2 of the [safety audit](ota-safety-audit.md#7-pre-sealing-gate-checklist)). The first start ends without attaching UBI. The second one goes on with step 2.
+
+1. Remove the power of the Echo for at least 10 s. Unplug every other USB serial device.
+2. Start the loader, so that it already waits: `LOADER_COMMAND uboot-phase4b-ram-bl2.img`. The window of BL2 opens about 5 s after power-on and stays for only 0.6 s.
+3. Connect the power. On a Mac allow the new accessory when macOS asks. If the loader has sent nothing, cut the power and begin again at 1: the Echo has then started from its NAND, and nothing has changed.
+4. The RAM U-Boot appears as `18d1:4ee0`. Look before you start anything:
+
+   ```sh
+   fastboot devices
+   fastboot getvar product
+   fastboot getvar opendot-build
+   fastboot getvar opendot-el
+   fastboot getvar max-download-size
+   ```
+
+   | Name | Value |
+   |---|---|
+   | one device only | `opendot-phase3` |
+   | `product` | `cannoli` |
+   | `opendot-build` | begins with `phase3-ram-linux` |
+   | `opendot-el` | `3` |
+   | `max-download-size` | `0x01000000`, more than the flasher needs |
+
+   Anything else: stop and cut the power. Send no `flash`, `erase` or `oem` command. `oem board:ab-dryrun`, `nand-probe` and `ubi-attach` attach or probe the NAND, and this must not happen before the dump.
+5. Start the flasher. Compare the hash of the file once more in the same command:
+
+   ```sh
+   echo "bba7f7defd094ada7a88b44ea0939b7e52bd7c779d6f807e55d7e834d8a22121  opendot-usb-flasher.itb" | sha256sum -c - &&
+     fastboot boot opendot-usb-flasher.itb
+   ```
+
+6. The Echo comes back as the serial device `0525:a4a7`. Open it with a terminal program, for example `screen /dev/cu.usbmodem101` on a Mac or `screen /dev/ttyACM0` on Linux, and press Enter for a prompt:
+
+   ```sh
+   dmesg | grep deadman
+   cat /sys/class/mtd/mtd*/flags
+   ls /sys/class/ubi
+   ```
+
+   Required: `no deadman, the watchdog is fed until a reset`; `0x0` seven times and then `0x400`; and no `ubi0`, because UBI is not attached. Otherwise stop.
+7. Close the terminal program (`screen`: Ctrl-A, then K), because it would take part of the answers. Then on the computer:
+
+   ```sh
+   python3 $T check
+   ```
+
+   It must name the eight partitions, `UBI detached`, `opendot-flash is the one of this checkout`, and end with `VERIFIED 1 MiB of random data both ways`. Note the two speeds: the dump is about 570 MB.
+8. **After the first start only:** open the terminal again, `sync`, then `reboot -f`, and remove the power for 10 s when the port has gone. Begin again at 2.
+
+## Step 2: backup
+
+Still in the second start, and **UBI has not been attached since power-on**.
+
+1. **The raw dump.**
+
+   ```sh
+   python3 $T dump "$S/dump"
+   ```
+
+   Go on only when it has printed `VERIFIED` for `mtd0` to `mtd7`. `UNSTABLE` or exit code 3 is a stop. The Echo has then read everything twice, and both readings are the same. If the connection breaks, run the same command again.
+2. **The unit.** The fingerprint from the dump must be the one that was read over SSH [before soldering](non-usb-update-plan.md#before-soldering):
+
+   ```sh
+   python3 $C fingerprint "$S/dump"
+   ```
+
+   Another value means another Echo: stop, before anything is attached. The value identifies the unit. Never commit or post it.
+3. **Attach.** In the terminal on the Echo, with the fingerprint from 2:
+
+   ```sh
+   opendot-flash attach UNIT_SHA256
+   opendot-flash status
+   ```
+
+   Required: `ro_mode 0`, the known number of bad blocks, `upd_marker 0 corrupted 0` for all 17 volumes, the expected `unit`, and a `cache:` line with a record. `no valid record` is normal only for a unit that never had OpenDot; note what it says. From this moment the raw NAND may differ from the dump: UBI may move and erase blocks by itself.
+4. **The loaders and `misc`**, still on the Echo:
+
+   ```sh
+   opendot-flash bench save /run/bench
+   ```
+
+   Note the SHA-256 of `SHA256SUMS` that it prints. Close the terminal.
+5. **The volumes**, on the computer:
+
+   ```sh
+   python3 $T get /run/bench "$S/bench"
+   python3 $T save "$S/volumes"
+   ```
+
+   `save` only reads. It fetches `boot_a`, `boot_b`, `system_a`, `system_b` and `cache` as whole volumes, about 295 MB, and the Echo hashes each one a second time. It must print `VERIFIED` for all five. If it is interrupted, run the same command again; after a restart of the Echo it wants a new folder.
+6. **Compare the files with the dump.** They were read in two different ways, the dump without UBI and the volumes through it:
+
+   ```sh
+   python3 $C volumes "$S/dump" "$S/volumes"
+   (cd "$S/dump" && sha256sum -c SHA256SUMS)
+   (cd "$S/volumes" && sha256sum -c SHA256SUMS)
+   (cd "$S/bench" && grep -v idme_nand SHA256SUMS | sha256sum -c -)
+   ```
+
+   The five volumes must be `SAME` and every line `OK`. Compare `boot_*`, `system_*` and `uboot_*` with the known hashes too; those of the images cover only the first part of a volume ([recovery limits](recovery-limits.md)).
+7. **A copy on a second disk**, checked there:
+
+   ```sh
+   cp -R "$S" /Volumes/SECOND_DISK/opendot-session
+   (cd /Volumes/SECOND_DISK/opendot-session/dump && sha256sum -c SHA256SUMS)
+   (cd /Volumes/SECOND_DISK/opendot-session/volumes && sha256sum -c SHA256SUMS)
+   ```
+
+   Encrypt that disk. The dump holds the Wi-Fi password, the keys and the serial number of the unit.
+8. **The records for the way back.** Only now do `OLD_A` and `OLD_B` exist: they are `system_a.bin` and `system_b.bin` of `$S/volumes`. Make the [slot records](usb-flasher-kit.md#slot-records) with them.
+
+Step 3 follows in the same start of the flasher. To stop here instead, `opendot-flash detach` and then the cold start of the [plan](non-usb-update-plan.md#session-checklist).
+
+### What the backup can restore
+
+| Content | File | Way back |
+|---|---|---|
+| `boot_*`, `system_*`, `cache` | `volumes/NAME.bin` | `transfer.py put`, then `opendot-flash rollback NAME /run/kit/NAME.bin SHA256` in the order that `rollback begin` prints |
+| `uboot_*` | `bench/uboot_a`, `bench/uboot_b` | the same `rollback` |
+| `misc` | `bench/` | `opendot-flash bench restore` |
+| `userdata/opendot` | the tar of step 3 | `rollback userdata` |
+| everything else | `dump/` | **none.** The dump proves what was there. No tool writes `tee*`, `idme_nand`, `persist`, `scp_*`, `mcupm_*`, the volume table or `mtd0` to `mtd6` |
+
+**Practise one restore** (gate B2) before the first new system is written. Take the slot that `cache` does not name, for example B:
+
+```sh
+python3 $T put "$S/volumes/system_b.bin"
+python3 $T put "$S/volumes/boot_b.bin"
+```
+
+```sh
+opendot-flash write system_b /run/kit/system_b.bin SHA256
+opendot-flash write boot_b /run/kit/boot_b.bin SHA256
+```
+
+The system volume is a [large file for `put`](usb-flasher-kit.md#large-files-to-the-echo): note how long it takes, because the whole way back needs two of them.
+
+`write` refuses a slot that the record in `cache` names as bootable. In that case the practice comes with the real way back or with step 4, when slot B has been written once.
+
+## Checks 0 to 6
+
+### Conditions
+
+- The unit has USB, and step 1 worked twice in this session.
+- Both slots hold a release build that has started from cold and was committed, and `cache` has two equal records with both slots bootable. So the checks come after step 13 of the plan. Whatever a check does to the running slot, the other one starts.
+- The guard is the one that will stay on the unit. Check 4 to 6 again after any change of the kernel, the guard or the installer.
+- `$S/dump` and `$S/volumes` are the backup of step 2. Checks 4 to 6 need a **new** starting dump as well, because both slots have changed since. It is made in check 3.
+- `nand-check` was built with `tools/nand-checks/build.sh out/nand-checks`, and its SHA-256 was noted.
+
+`ssh root@ECHO` means the pinned connection of the unit. `nand-check` runs from RAM and has to be copied after every start:
+
+```sh
+ssh root@ECHO 'umask 077; cat > /run/nand-check && chmod 700 /run/nand-check && sha256sum /run/nand-check' < out/nand-checks/nand-check
+```
+
+Compare the hash. Every command of it except `list` refuses unless the guard of the kernel is there. **That refusal is the safety of checks 4 and 5:** only the guard makes a forced move of `uboot_b` or of the volume table harmless. Never run such a request with another tool.
+
+Before and after each check:
+
+```sh
+ssh root@ECHO 'cat /sys/class/ubi/opendot_guard /sys/class/ubi/ubi0/ro_mode /sys/class/ubi/ubi0/bad_peb_count; cat /sys/class/ubi/ubi0_*/upd_marker /sys/class/ubi/ubi0_*/corrupted | sort | uniq -c; dmesg | grep -iE "ubi|nand" | grep -iE "error|warn|fail|corrupt" | tail -20'
+```
+
+Required: the guard text of a committed boot (`cache boot_X system_X`, X the slot that does not run), `ro_mode` 0, the bad block count of the backup, 34 times 0, and no line of the last command.
+
+**A dump between the checks** always goes like this: `sync` and cut the power for 10 s, start the flasher as in step 1, and `transfer.py dump` into a new folder **without** `opendot-flash attach`. Then a cold start. A dump makes no change, so none of these starts disturbs a check.
+
+### Check 0: USB works
+
+Steps 1 and 2 above, and the practised restore. It passes with two cold starts of the flasher, a verified dump, five volumes that are the same in the dump, and one volume that was written back, read back and started.
+
+### Check 1: install and start
+
+Steps 4 to 10 of the plan. After the last write from the flasher look at the state as above, remove the power for 10 s, start again and look once more. Then take the dump `$S/dump-1` and compare it with the backup:
+
+```sh
+python3 $C compare "$S/dump" "$S/dump-1" --flashed uboot_a,uboot_b,table --changed boot_a,system_a,boot_b,system_b,cache,userdata
+```
+
+`opendot-flash` writes with `ubiupdatevol`, which rewrites both blocks of the volume table. So **only here** the table and the two loaders may have moved: `--flashed` reports them and still requires two equal copies of the table. Everything else that is protected must be as in the backup, its place included. No later comparison uses `--flashed`.
+
+### Check 2: a record in `cache`
+
+Step 12 of the plan writes and commits records from the installed system. After the commit remove the power for 10 s. After the start `/chosen` must name the committed slot, the new sequence number and the reason `normal`:
+
+```sh
+ssh root@ECHO 'cd /proc/device-tree/chosen; for p in opendot,slot opendot,boot-reason; do tr -d "\0" < $p; echo; done; hexdump -C opendot,record-seq'
+```
+
+### Check 3: the inactive slot
+
+Steps 12 and 13 of the plan write both slots over Wi-Fi, one after the other, and start each from cold. The installer reads back what it wrote. When both have started, take **the starting dump** for checks 4 to 6, `$S/dump-3`, and compare it:
+
+```sh
+python3 $C compare "$S/dump-1" "$S/dump-3" --same userdata --changed boot_a,system_a,boot_b,system_b,cache
+```
+
+These were the first writes of the installed system, so from here on nothing that is protected may move, the volume table included.
+
+### Check 4: forced moves
+
+R is the running slot, I the other one. Look at the blocks, then take one block in the middle of each volume:
+
+```sh
+ssh root@ECHO /run/nand-check list
+ssh root@ECHO /run/nand-check move boot_I 3
+ssh root@ECHO /run/nand-check move system_I 5
+ssh root@ECHO /run/nand-check move boot_R 3
+ssh root@ECHO /run/nand-check move system_R 5
+ssh root@ECHO /run/nand-check move userdata 100
+```
+
+Each must print `MOVED` with two different block numbers. For `userdata` the answer `CHANGED` is not a pass: UBIFS wrote there in the same moment, so take another block. If the block is not mapped, take one that `list userdata` shows.
+
+Then the blocks that must stay:
+
+```sh
+ssh root@ECHO /run/nand-check stay uboot_b 0
+ssh root@ECHO /run/nand-check stay table 0
+ssh root@ECHO /run/nand-check stay table 1
+```
+
+Each must print `STAYED`, after a wait of 10 s. The program sees only that nothing moved, not that UBI worked on the request. That the request works is shown by the `move` commands just before. **If one of them moved, stop:** the guard does not do what this whole design depends on. Do not cut the power. Both the moved block and its new copy are sound at that moment, and BL2 finds a moved table or loader only if it reads the headers correctly, which nobody has shown. Leave the unit on, take it to Jakub and the reviewer, and keep the loader for USB ready before the next start.
+
+A cold start of each slot, then the dump `$S/dump-4`:
+
+```sh
+python3 $C compare "$S/dump-3" "$S/dump-4" --same boot_a,system_a,boot_b,system_b,userdata --changed cache
+```
+
+It passes with `PASS`. The moved blocks are in its list.
+
+If userdata is writable in this build, UBIFS changes `userdata` at every start. Then name it under `--changed` and compare the files of `/data` instead, as [writable-userdata.md](writable-userdata.md) describes.
+
+### Check 5: a refused volume update and three power cuts
+
+**First the refusal**, on the slot that does not run:
+
+```sh
+ssh root@ECHO /run/nand-check refused system_I
+```
+
+It asks for a volume update as `ubiupdatevol` does. It must print that the kernel answered `EPERM`, that `upd_marker` is 0 and that both blocks of the volume table are unchanged. **Do not use `ubiupdatevol` itself:** should the guard fail, it would write on, and this program stops after the first answer. But the damage would already be there: an accepted request wipes the volume and rewrites both blocks of the volume table. The program then prints `DANGER`. Leave the power on and ask for help as in check 4, because the table has moved and the volume of slot I has to be restored.
+
+**Then the cuts.** Always: USB connected, the loader ready, the record in `cache` with both slots bootable, and one hand on the plug. After each cut leave the power off for 10 s, start cold, and look at the state as above. Then take a dump.
+
+| Cut | Signal | Window |
+|---|---|---|
+| (i) in the middle of an update | [`tools/ota-cut-signal.sh`](../tools/ota-cut-signal.sh), step 16 of the plan | while the inactive slot is written, minutes |
+| (ii) during a `cache` write | `ssh root@ECHO /run/nand-check cut-cache 5` | 5 s at most |
+| (iii) during a forced move of a block of the running slot | `ssh root@ECHO /run/nand-check cut-move 20` | until the blocks of the slot are used up, 20 s at most |
+
+Cut only after `CUT NOW` and before `TOO LATE`. A line after `TOO LATE` can look like progress, but the window is over: let the command end and run it again. Before the first cut of kinds (ii) and (iii) let the command run to its end once. It checks its own result and must print `PASS`.
+
+- **(ii)** writes the record that is already there again and again, one copy at a time, so either copy, old or new, is right after a cut. It is not the write of an update, but the same kernel call with the same length. A real update writes `cache` twice for a fraction of a second, which nobody can hit by hand.
+- **(iii)** asks UBI to move the blocks of the running system one after the other. UBI writes the new copy, and only then erases the old one.
+- **Nobody can see where in a write the cut fell.** `cut-cache` prints the share of the time in which a write was running, P. It makes at most 400 writes in the time given, so a shorter time gives a higher share. With n cuts the chance that at least one fell inside a write is 1 − (1 − P)^n: at 2 %, the share in the lab with 5 s, five cuts give only 10 %, at 20 % they give 67 %. The erase of the old block comes after the write and is not in the share. The NAND of the Echo is slower than the lab, so its share is unknown until the complete run. `cut-move` prints only the blocks it queued and moved, because the kernel does the copying, one block right after the other.
+- Make at least five cuts of each kind (ii) and (iii), and write P and the number of cuts down. This is a sample. It proves neither that a cut hit a write nor that every point was hit. The labs cover the points one by one, on synthetic NAND.
+- Each run costs up to 400 erase cycles, spread over the free blocks, for (ii), and one for each block of the slot for (iii).
+
+After a cut of kind (ii) or (iii) the same slot must start, with the reason `normal` and the same sequence number. After kind (i) the slot that was running starts, and the interrupted one is marked not bootable. Finish one update before the next cut of kind (i).
+
+**Way back:** if the unit starts the other slot or does not start, do not repeat anything. Start the flasher, take a dump before `attach`, and only then `rollback begin`.
+
+The dump after the cuts of (ii) and (iii) is `$S/dump-5`:
+
+```sh
+python3 $C compare "$S/dump-4" "$S/dump-5" --same boot_a,system_a,boot_b,system_b,userdata,cache
+```
+
+After a cut of kind (i) name `boot_I,system_I,cache` under `--changed`.
+
+### Check 6: the comparison
+
+This is the `compare` after each of checks 1, 3, 4 and 5. It works from the raw NAND and does not trust the kernel under test. At the end compare the starting dump with the last one, over all checks:
+
+```sh
+python3 $C compare "$S/dump-3" "$S/dump-5" --same boot_a,system_a,boot_b,system_b,userdata --changed cache
+```
+
+With an update after `$S/dump-3`, as for cut (i), name the volumes of that slot under `--changed`.
+
+It passes only with `PASS`. The protected volumes and the volume table must then be in the same blocks, with the same contents, erase counters and sequence numbers, and both copies of the table equal. **Any difference in them is a stop**, also when the unit starts normally.
+
+Then compare the last dump with the backup of step 2, with the same options as in check 1. It shows that `tee*`, `scp_*`, `mcupm_*`, `idme_nand`, `persist` and `misc` are untouched over the whole session:
+
+```sh
+python3 $C compare "$S/dump" "$S/dump-5" --flashed uboot_a,uboot_b,table --changed boot_a,system_a,boot_b,system_b,cache,userdata
+```
+
+Do this before H4 to H7 and before check 7, which write raw blocks of `misc`, the loaders and the table on purpose.
+
+## If a check cannot be done
+
+Nothing on this page may be skipped as a risk that someone accepts. The port stays open, and no update is installed over Wi-Fi on a unit without USB ([before closing the case](non-usb-update-plan.md#before-closing-the-case)).

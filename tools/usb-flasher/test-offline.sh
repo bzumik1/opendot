@@ -25,7 +25,7 @@ oracle() {
 }
 
 step "scripts"
-shellcheck -S warning "$here"/*.sh "$here"/lab/*.sh "$repo/tools/verify-option-b-kit.sh" "$repo/tools/make-ram-linux-fit.sh"
+shellcheck -S warning "$here"/*.sh "$here"/lab/*.sh "$repo/tools/nand-checks/build.sh" "$repo/tools/verify-option-b-kit.sh" "$repo/tools/make-ram-linux-fit.sh"
 for script in "$here/opendot-flash.sh" "$here"/lab/guest-*.sh; do
 	busybox ash -n "$script"
 done
@@ -40,6 +40,9 @@ python3 "$here/test_opendot_flash.py"
 
 step "transfer"
 python3 "$here/test_transfer.py"
+
+step "NAND comparison"
+python3 -I "$repo/tools/nand-checks/test_nand_dump_compare.py"
 
 step "slot records"
 oracle gcc oracle-host

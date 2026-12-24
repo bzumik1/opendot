@@ -271,7 +271,7 @@ For Jakub at the bench, on the unit that will be sealed. The Echo lock and the r
 **C. Hardware checks 0 to 7** of `docs/buildroot.md`, with the text for the LEB writer
 
 - [ ] C1. Checks 0 to 6 pass. After each cut the raw dump shows no change in protected volumes.
-- [ ] C2. Check 7: BL2 still loads U-Boot with a table block in each of the four states. This has its own reviewed procedure.
+- [ ] C2. Check 7: BL2 still loads U-Boot with a table block in each of the four states. This has its own reviewed procedure. If it fails or is not done, only the proof in [the plan](non-usb-update-plan.md#before-closing-the-case), cleared by `risk-reviewer`, can stand in for it.
 - [ ] C3. A real update from Home Assistant into A and one into B, each with a power cut during the write and one without.
 - [ ] C4. A build that cannot reach the network returns to the old slot by itself.
 - [ ] C5. A second controller, a wrong signature and an older build are refused.
