@@ -59,6 +59,7 @@ mod mounted {
     pub mod timers;
 }
 
+mod flasher;
 mod improv;
 mod mic;
 mod peripherals;
@@ -216,6 +217,31 @@ pub const TARGETS: &[Target] = &[
     target("improv_gestures", improv::gestures, 64 * KIB, KIB),
     target("improv_server", improv::server, 64 * KIB, 2 * KIB),
     target("improv_store", improv::store, 64 * KIB, 512),
+    target("flasher_fdt", flasher::images::fdt, 12288 * KIB, 4096),
+    target("flasher_record", flasher::images::record, 256 * KIB, 8192),
+    target("flasher_report", flasher::texts::report, 256 * KIB, 2048),
+    target("flasher_package", flasher::texts::package, 512 * KIB, 4096),
+    target("flasher_keys", flasher::texts::keys, 256 * KIB, 2048),
+    target("flasher_action", flasher::messages::action, 256 * KIB, 2048),
+    target("flasher_request", flasher::server::request, 256 * KIB, 2048),
+    target("flasher_http", flasher::server::http, 1024 * KIB, 4096),
+    target("flasher_od1", flasher::device::od1, 1024 * KIB, 2048),
+    target(
+        "flasher_fastboot",
+        flasher::links::fastboot,
+        256 * KIB,
+        1024,
+    ),
+    target("flasher_improv", flasher::links::improv, 256 * KIB, 1024),
+    target(
+        "flasher_manifest",
+        flasher::files::manifest,
+        512 * KIB,
+        1024,
+    ),
+    target("flasher_journal", flasher::files::journal, 512 * KIB, 1024),
+    target("flasher_ubi", flasher::blocks::ubi, 2048 * KIB, 1024),
+    target("flasher_ws", flasher::frames::socket, 8192 * KIB, 4096),
 ];
 
 impl Target {

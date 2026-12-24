@@ -1,0 +1,16 @@
+sound 00
+only-get-and-post-are-served dee08d5239
+the-host-header-is-missing 00b46dac6d
+only-http-0-0-is-served 00ff85c811a418
+e-file-short 6e31783405809e64e934238def85
+e-state-state 4ad53988792f
+e-args-args 9b696311a418
+e-size-size d5a13c34ae33
+there-is-more-than-one-host-header 80b46dacc18aff
+the-path-is-not-valid 217eb067ebea
+requests-from-another-site-are-refused 00d41555c7c18a
+this-server-answers-only-at-its-own-address a8455ef6e331e0c774
+there-is-more-than-one-origin-header 003a61f0f8714d53
+this-page-may-not-use-the-program-from-another-origin 002eb1b1b1b1b11c93
+a-query-string-is-not-accepted af620691431e
+the-origin-header-is-required 4245cdb146dd5d
