@@ -64,6 +64,8 @@ build_bin host "$good_strings" "$CC_HOST" -static
 
 img=$WORK/build/images/system-cannoli-base.sqfs
 out=$WORK/build/build/opendot-ota/aarch64-unknown-linux-musl/release
+data_out=$WORK/build/build/opendot-agent/aarch64-unknown-linux-musl/release
+data_files="usr/bin/opendot-data-save etc/init.d/S42opendot-data etc/opendot/writable-data usr/share/licenses/opendot-agent/datastore-crates.txt"
 
 fresh() {
 	rm -rf "$img" "$WORK/build/build"
@@ -90,6 +92,22 @@ sync_build() {
 	cp "$img/usr/share/licenses/opendot-agent/ota-crates.txt" "$WORK/build/build/opendot-ota/crates.txt" 2> /dev/null || true
 }
 
+data() {
+	mkdir -p "$img/etc/opendot" "$data_out"
+	cp "$WORK/src/restart" "$img/usr/bin/opendot-data-save"
+	cp "$ROOT/buildroot/board/cannoli/writable-data/S42opendot-data" "$img/etc/init.d/S42opendot-data"
+	chmod 755 "$img/usr/bin/opendot-data-save" "$img/etc/init.d/S42opendot-data"
+	echo 1 > "$img/etc/opendot/writable-data"
+	printf 'OpenDot data store third-party notices, profile datastore\n' > "$img/usr/share/licenses/opendot-agent/datastore-crates.txt"
+	chmod 644 "$img/etc/opendot/writable-data" "$img/usr/share/licenses/opendot-agent/datastore-crates.txt"
+	sync_data
+}
+
+sync_data() {
+	cp "$img/usr/bin/opendot-data-save" "$data_out/opendot-data-save"
+	cp "$img/usr/share/licenses/opendot-agent/datastore-crates.txt" "$WORK/build/build/opendot-agent/datastore-crates.txt"
+}
+
 run() {
 	(cd "$ROOT" && sh tools/check-observer-image.sh "$WORK/build" "$@") > "$WORK/log" 2>&1
 	last=$?
@@ -108,7 +126,10 @@ check 'run 0 0 0 2; [ "$last" = 2 ]' "an invalid OTA argument is a usage error"
 check 'run 0 0 0 0 0' "default image, satellite 0 given, passes"
 check 'run 0 0 0 0 2; [ "$last" = 2 ]' "an invalid satellite argument is a usage error"
 check 'refuses 0 0 0 0 1' "satellite 1 refuses the default image"
-check 'run 0 0 0 0 0 0; [ "$last" = 2 ]' "a seventh argument is a usage error"
+check 'run 0 0 0 0 0 0' "default image, writable data 0 given, passes"
+check 'run 0 0 0 0 0 2; [ "$last" = 2 ]' "an invalid writable data argument is a usage error"
+check 'refuses 0 0 0 0 0 1' "writable data 1 refuses the default image"
+check 'run 0 0 0 0 0 0 0; [ "$last" = 2 ]' "an eighth argument is a usage error"
 
 for f in usr/bin/opendot-ota-control usr/sbin/opendot-ota-restart usr/bin/opendot-ubi-install etc/init.d/S45opendot-ota; do
 	fresh
@@ -204,6 +225,50 @@ for f in usr/sbin/opendot-ubi-install opt/opendot-ota-control usr/bin/opendot-bo
 	chmod 755 "$img/$f"
 	check 'refuses 0 0 0 1' "OTA 1 refuses an extra $f"
 done
+
+fresh
+data
+check 'run 0 0 0 0 0 1' "writable data 1 with its four files passes"
+check 'refuses 0 0 0 0 0 0 && refuses 0' "the same image is refused with writable data 0 and by default"
+ota
+check 'run 0 0 0 1 0 1' "writable data 1 and OTA 1 together pass"
+for f in $data_files; do
+	fresh
+	mkdir -p "$img/${f%/*}"
+	echo x > "$img/$f"
+	check 'refuses 0 0 0 0 0 0 && grep -q "without OPENDOT_WRITABLE_DATA" "$WORK/log"' "writable data 0 refuses $f"
+	fresh
+	data
+	rm "$img/$f"
+	check 'refuses 0 0 0 0 0 1 && grep -q "nonempty regular file at $f" "$WORK/log"' "writable data 1 refuses a missing $f"
+	fresh
+	data
+	mv "$img/$f" "$WORK/moved"
+	ln -s "$WORK/moved" "$img/$f"
+	check 'refuses 0 0 0 0 0 1 && grep -q "nonempty regular file at $f" "$WORK/log"' "writable data 1 refuses a symlink for $f"
+	for mode in 600 666 4755; do
+		fresh
+		data
+		chmod "$mode" "$img/$f"
+		check 'refuses 0 0 0 0 0 1 && grep -q "$f is not root-owned with mode" "$WORK/log"' "writable data 1 refuses mode $mode for $f"
+	done
+	fresh
+	data
+	echo changed >> "$img/$f"
+	check 'refuses 0 0 0 0 0 1 && grep -q "$f differs from its source" "$WORK/log"' "writable data 1 refuses a changed $f"
+done
+for variant in dynamic host; do
+	fresh
+	data
+	cp "$WORK/src/$variant" "$img/usr/bin/opendot-data-save"
+	sync_data
+	check 'refuses 0 0 0 0 0 1 && grep -Eq "not static|expected an ARM64" "$WORK/log"' "writable data 1 refuses a $variant build of opendot-data-save"
+done
+fresh
+data
+echo wrong > "$img/usr/share/licenses/opendot-agent/datastore-crates.txt"
+sync_data
+check 'refuses 0 0 0 0 0 1 && grep -q "wrong data store notice profile" "$WORK/log"' "writable data 1 refuses wrong notices"
 
 echo "$checks checks, $failures failures"
 [ "$failures" = 0 ]

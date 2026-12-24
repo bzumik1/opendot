@@ -182,6 +182,7 @@ OPENDOT_WRITABLE_DATA=1 tools/build-image.sh
 - `local/wpa_supplicant.conf` and `local/authorized_keys` must exist. They go into the image, so it is private to one home and must not be published. They are the way in when `userdata` cannot be read, so build a new image after the network or the key changes. They do not help against a wrong profile stored in `userdata`, which has priority ([limits](#limits)).
 - The stock-loader build is refused: its `ubi0` is read-only.
 - Both slots need an image built with the switch before the skip rule covers both.
+- `sh tools/check-observer-image.sh out/build 0 0 0 1 0 1` checks such an image, here one that also has the OTA components. The seventh argument is the switch. With 1 the check requires `opendot-data-save`, `S42opendot-data`, the marker `/etc/opendot/writable-data` and the notice file, all owned by root with fixed modes, and compares them with the source and the build output. With 0, the default, it refuses all four.
 
 ## Integration
 

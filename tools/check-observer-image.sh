@@ -17,8 +17,9 @@ else
 	ul9_ring=${4-0}
 	ota=${5-0}
 	satellite=${6-0}
-	if [ "$#" -lt 2 ] || [ "$#" -gt 6 ] || { [ "$satellite" != 0 ] && [ "$satellite" != 1 ] && [ "$satellite" != local ]; } || { [ "$ota" != 0 ] && [ "$ota" != 1 ]; } || { [ "$ul9_ring" != 0 ] && [ "$ul9_ring" != 1 ]; } || { [ "$improv" != 0 ] && [ "$improv" != 1 ]; } || { [ "$2" != 0 ] && [ "$2" != 1 ]; }; then
-		echo "usage: $0 BUILDROOT_OUTPUT_DIR OBSERVER [IMPROV] [UL9_RING] [OTA] [SATELLITE], each 0 or 1 (SATELLITE also local), or $0 --ul9-startup-only BUILDROOT_OUTPUT_DIR" >&2
+	writable_data=${7-0}
+	if [ "$#" -lt 2 ] || [ "$#" -gt 7 ] || { [ "$writable_data" != 0 ] && [ "$writable_data" != 1 ]; } || { [ "$satellite" != 0 ] && [ "$satellite" != 1 ] && [ "$satellite" != local ]; } || { [ "$ota" != 0 ] && [ "$ota" != 1 ]; } || { [ "$ul9_ring" != 0 ] && [ "$ul9_ring" != 1 ]; } || { [ "$improv" != 0 ] && [ "$improv" != 1 ]; } || { [ "$2" != 0 ] && [ "$2" != 1 ]; }; then
+		echo "usage: $0 BUILDROOT_OUTPUT_DIR OBSERVER [IMPROV] [UL9_RING] [OTA] [SATELLITE] [WRITABLE_DATA], each 0 or 1 (SATELLITE also local), or $0 --ul9-startup-only BUILDROOT_OUTPUT_DIR" >&2
 		exit 2
 	fi
 	build=$1
@@ -134,8 +135,30 @@ if [ "$improv" = 1 ]; then
 	[ "$status" = 2 ] || fail "invalid Improv argument returned $status"
 fi
 for f in usr/bin/opendot-data-save etc/init.d/S42opendot-data etc/opendot/writable-data usr/share/licenses/opendot-agent/datastore-crates.txt; do
-	[ ! -e "$root/$f" ] && [ ! -L "$root/$f" ] || fail "unexpected $f in an image without OPENDOT_WRITABLE_DATA"
+	if [ "$writable_data" = 0 ]; then
+		[ ! -e "$root/$f" ] && [ ! -L "$root/$f" ] || fail "unexpected $f in an image without OPENDOT_WRITABLE_DATA"
+		continue
+	fi
+	mode=-rwxr-xr-x
+	case "$f" in
+		usr/bin/*) src=$build/build/opendot-agent/aarch64-unknown-linux-musl/release/opendot-data-save ;;
+		etc/init.d/*) src=buildroot/board/cannoli/writable-data/S42opendot-data ;;
+		etc/opendot/*) src=$work/writable-data; echo 1 > "$src"; mode=-rw-r--r-- ;;
+		*) src=$build/build/opendot-agent/datastore-crates.txt; mode=-rw-r--r-- ;;
+	esac
+	[ ! -L "$root/$f" ] && [ -f "$root/$f" ] && [ -s "$root/$f" ] || fail "expected a nonempty regular file at $f"
+	grep -Eq "^$mode root/root .* squashfs-root/$f\$" "$work/llist" || fail "$f is not root-owned with mode $mode"
+	cmp "$src" "$root/$f" || fail "$f differs from its source"
 done
+if [ "$writable_data" = 1 ]; then
+	readelf -h "$root/usr/bin/opendot-data-save" > "$work/header" || fail "opendot-data-save is not an ELF file"
+	grep -Eq 'Machine: +AArch64' "$work/header" || fail "expected an ARM64 opendot-data-save"
+	readelf -lW "$root/usr/bin/opendot-data-save" > "$work/segments"
+	if grep -q INTERP "$work/segments"; then fail "opendot-data-save is not static"; fi
+	readelf -dW "$root/usr/bin/opendot-data-save" > "$work/dynamic" 2> /dev/null || true
+	if grep -q '(NEEDED)' "$work/dynamic"; then fail "opendot-data-save is not static"; fi
+	grep -Fxq 'OpenDot data store third-party notices, profile datastore' "$root/usr/share/licenses/opendot-agent/datastore-crates.txt" || fail "wrong data store notice profile"
+fi
 ul9_bin=usr/bin/opendot-agent-ul9
 ul9_notice=usr/share/licenses/opendot-agent/ul9-ring-crates.txt
 if [ "$ul9_ring" = 0 ]; then
