@@ -119,7 +119,10 @@ describe('Od1 line protocol', () => {
   test('a size that the device claims beyond the read limit is refused before anything is asked', async () => {
     const { port, sent } = make()
     const od1 = new Od1(port, { idle: 500 })
-    for (const size of [READ_LIMIT + 1, 2 ** 40, 2 ** 64, -1, 1.5, Number.NaN]) {
+    for (const size of [READ_LIMIT + 1, 2 ** 40, 2 ** 63]) {
+      await expect(od1.get('log', size, '0'.repeat(64))).rejects.toMatchObject({ code: 'E_SIZE' })
+    }
+    for (const size of [-1, 1.5, Number.NaN]) {
       await expect(od1.get('log', size, '0'.repeat(64))).rejects.toMatchObject({ code: 'E_HASH' })
     }
     expect(sent).toHaveLength(0)
@@ -295,5 +298,50 @@ describe('Od1 numbers from the device', () => {
   test('a damaged size in a refusal of a data block does not pass for the end of it', async () => {
     const { od1 } = talk({ stat: [['ERR E_NOFILE f'], [`OK 6 ${SIX}`]], put: [['ERR E_OFFSET have 0x6']] })
     await expect(od1.put('f', bytesSource(utf8('ABCDEF')))).rejects.toMatchObject({ code: 'E_OFFSET' })
+  })
+})
+
+describe('Od1 sizes and fields from the device', () => {
+  const LARGE = [`OK ${READ_LIMIT + 1} aa`]
+
+  test('a job log that is too large to save is not asked for again', async () => {
+    const { od1, asked } = talk({ poll: [['OK done 0 0']], log: [LARGE] })
+    await expect(od1.drain()).rejects.toMatchObject({ code: 'E_SIZE' })
+    expect([asked('log'), asked('get')]).toEqual([1, 0])
+  })
+
+  test('a restart helper that is too large to save is not asked for again', async () => {
+    const { od1, asked } = talk({ helper: [LARGE] })
+    await expect(od1.helper()).rejects.toMatchObject({ code: 'E_SIZE' })
+    expect([asked('helper'), asked('get')]).toEqual([1, 0])
+  })
+
+  test('a damaged size of the job log is asked for again', async () => {
+    const { od1, asked } = talk({ poll: [['OK done 0 0']], log: [['OK 0x0 aa'], [`OK 0 ${EMPTY}`]] })
+    await expect(od1.drain()).resolves.toEqual({ code: 0, lines: [] })
+    expect(asked('log')).toBe(2)
+  })
+
+  test('a damaged size of the restart helper is asked for again', async () => {
+    const { od1, asked } = talk({ helper: [['OK 0x0 aa'], [`OK 0 ${EMPTY}`]] })
+    await expect(od1.helper()).resolves.toHaveLength(0)
+    expect(asked('helper')).toBe(2)
+  })
+
+  test.each([['100', 100], ['', 0], ['x', 0], ['1e3', 0], ['-1', 0], ['100000000000000000000', 0]])('the memory "%s" reads as %s', async (word, memory) => {
+    const { od1 } = talk({ hello: [[`OK boot=11111111-2222-3333-4444-555555555555 mem=${word} flash=f attached=0 rolling=none job=none`]] })
+    await expect(od1.hello()).resolves.toMatchObject({ memory })
+  })
+
+  test('a file length that is no number of the device is asked for again', async () => {
+    const { od1, asked } = talk({ stat: [['OK 100000000000000000000 aa'], ['OK 6 aa']] })
+    await expect(od1.stat('f')).resolves.toEqual({ size: 6, sha256: 'aa' })
+    expect(asked('stat')).toBe(2)
+  })
+
+  test('an MTD index that does not fit is a damaged answer', async () => {
+    const answer = (index: string) => talk({ mtd: [[MTD.map((good, i) => (i === 1 ? index : good)).join(' '), 'OK']] }).od1.mtds()
+    await expect(answer('4294967295')).resolves.toMatchObject([{ index: 4294967295 }])
+    await expect(answer('4294967296')).rejects.toMatchObject({ code: 'E_HASH' })
   })
 })

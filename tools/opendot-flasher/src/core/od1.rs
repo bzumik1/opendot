@@ -406,7 +406,7 @@ impl Od1 {
                     return Err(damaged());
                 }
                 out.push(Mtd {
-                    index: number(reply.get(1))? as u32,
+                    index: u32::try_from(number(reply.get(1))?).map_err(|_| damaged())?,
                     size: number(reply.get(2))?,
                     erase: number(reply.get(3))?,
                     write: number(reply.get(4))?,
@@ -547,7 +547,10 @@ impl Od1 {
     ) -> Outcome<Vec<u8>> {
         let chunk = self.plan.limits.get_chunk as u64;
         if size > READ_LIMIT {
-            return Err(damaged());
+            return Err(Stop::new(
+                "E_SIZE",
+                "The file on the Echo is larger than the program can save.",
+            ));
         }
         for round in 1.. {
             let mut out = Vec::new();
@@ -684,13 +687,8 @@ impl Od1 {
             }
             sleep(self.tuning.poll);
         }
-        let info = self.retry(|od| od.ask(&["log"], None))?;
-        let data = self.get(
-            "log",
-            number(info.get(1))?,
-            info.get(2).map(String::as_str).unwrap_or(""),
-            &mut |_| {},
-        )?;
+        let (size, sha256) = self.announced("log")?;
+        let data = self.get("log", size, &sha256, &mut |_| {})?;
         self.retry(|od| od.ask(&["reap"], None))?;
         let lines = String::from_utf8_lossy(&data)
             .split('\n')
@@ -739,13 +737,18 @@ impl Od1 {
     }
 
     pub fn helper(&mut self) -> Outcome<Vec<u8>> {
-        let reply = self.retry(|od| od.ask(&["helper"], None))?;
-        self.get(
-            "reboot_arg",
-            number(reply.get(1))?,
-            reply.get(2).map(String::as_str).unwrap_or(""),
-            &mut |_| {},
-        )
+        let (size, sha256) = self.announced("helper")?;
+        self.get("reboot_arg", size, &sha256, &mut |_| {})
+    }
+
+    fn announced(&mut self, command: &str) -> Outcome<(u64, String)> {
+        self.retry(|od| {
+            let reply = od.ask(&[command], None)?;
+            Ok((
+                number(reply.get(1))?,
+                reply.get(2).cloned().unwrap_or_default(),
+            ))
+        })
     }
 
     pub fn reboot(&mut self) -> Outcome<()> {
@@ -912,7 +915,44 @@ mod tests {
         );
         for size in [READ_LIMIT + 1, 1 << 40, u64::MAX] {
             let stop = od.get("log", size, "", &mut |_| {}).unwrap_err();
-            assert_eq!(stop.code, "E_HASH");
+            assert_eq!(stop.code, "E_SIZE");
         }
+    }
+
+    #[test]
+    fn a_file_that_is_too_large_to_save_is_not_asked_for_again() {
+        let large = format!("OK {} aa", READ_LIMIT + 1);
+        let once = |first: &str| {
+            let answers = vec![vec![first.to_owned()], vec![large.clone()], Vec::new()];
+            scripted(answers, Plan::shipped())
+        };
+        let stop = once("OK done 0 0").drain(&mut |_| {}).unwrap_err();
+        assert_eq!(stop.code, "E_SIZE");
+        let answers = vec![vec![large.clone()], vec![format!("OK 0 {}", sha(b""))]];
+        let stop = scripted(answers, Plan::shipped()).helper().unwrap_err();
+        assert_eq!(stop.code, "E_SIZE");
+    }
+
+    #[test]
+    fn a_damaged_size_of_an_announced_file_is_asked_for_again() {
+        let empty = format!("OK 0 {}", sha(b""));
+        let script = |answers: &[&str]| {
+            let answers = answers.iter().map(|line| vec![(*line).to_owned()]);
+            scripted(answers.collect(), Plan::shipped())
+        };
+        let helper = script(&["OK 0x0 aa", &empty]).helper();
+        assert!(helper.unwrap().is_empty());
+        let log = script(&["OK done 0 0", "OK 0x0 aa", &empty, "OK"]).drain(&mut |_| {});
+        assert!(log.unwrap().unwrap().lines.is_empty());
+    }
+
+    #[test]
+    fn an_mtd_index_that_does_not_fit_is_a_damaged_answer() {
+        let answer = |index: u64| {
+            let line = format!("MTD {index} 100 10 1 0 0x400 ubi0");
+            canned(&[&line], 0, "", &["OK"]).mtds()
+        };
+        assert_eq!(answer(u64::from(u32::MAX)).unwrap()[0].index, u32::MAX);
+        assert_eq!(answer(u64::from(u32::MAX) + 1).unwrap_err().code, "E_HASH");
     }
 }

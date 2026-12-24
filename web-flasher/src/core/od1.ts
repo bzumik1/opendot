@@ -62,6 +62,11 @@ const number = (word?: string): number => {
   return value
 }
 
+const memoryOf = (word: string): number => {
+  const value = decimal(word)
+  return value >= 0 && value < 2 ** 64 ? value : 0
+}
+
 const hexOffset = (word = ''): number => {
   const value = /^0x[0-9a-fA-F]+$/.test(word) ? Number(word) : -1
   if (value < 0 || !Number.isSafeInteger(value)) throw damaged()
@@ -244,7 +249,7 @@ export class Od1 {
       }
       return {
         boot: get('boot'),
-        memory: Number(get('mem')),
+        memory: memoryOf(get('mem')),
         flash: get('flash'),
         attached: get('attached') === '1',
         rolling: get('rolling') === 'none' ? null : get('rolling').replaceAll('+', ' '),
@@ -262,8 +267,10 @@ export class Od1 {
         if (reply[0] === 'OK') break
         if (out.length >= INFO_LINES) throw damaged()
         const [, index, size, erase, write, oob, flags, name] = reply
+        const at = number(index)
+        if (at > 0xffffffff) throw damaged()
         out.push({
-          index: number(index), size: number(size), erase: number(erase), write: number(write), oob: number(oob),
+          index: at, size: number(size), erase: number(erase), write: number(write), oob: number(oob),
           flags: flags ?? '', name: name ?? '',
         })
       }
@@ -275,8 +282,7 @@ export class Od1 {
     try {
       return await this.retry(async () => {
         const reply = await (await this.request(length === undefined ? ['stat', file] : ['stat', file, length], 120000)).next()
-        if (!/^\d+$/.test(reply[1] ?? '')) throw new Failed('E_HASH', 'The Echo sent a damaged answer.')
-        return { size: Number(reply[1]), sha256: reply[2] ?? '' }
+        return { size: number(reply[1]), sha256: reply[2] ?? '' }
       })
     } catch (error) {
       if (error instanceof Stop && error.code === 'E_NOFILE') return null
@@ -339,7 +345,8 @@ export class Od1 {
   }
 
   async get(file: string, size: number, sha256: string, progress?: (done: number) => void): Promise<Bytes> {
-    if (!Number.isSafeInteger(size) || size < 0 || size > READ_LIMIT) throw new Failed('E_HASH', 'The Echo sent a damaged answer.')
+    if (!Number.isInteger(size) || size < 0) throw damaged()
+    if (size > READ_LIMIT) throw new Failed('E_SIZE', 'The file on the Echo is larger than the program can save.')
     for (let round = 1; ; round++) {
       const out = new Uint8Array(size)
       for (let at = 0; at < size; ) {
@@ -417,8 +424,8 @@ export class Od1 {
       }
       await new Promise((resolve) => setTimeout(resolve, this.tuning.poll))
     }
-    const info = await this.retry(async () => (await this.request(['log'])).next())
-    const data = await this.get('log', number(info[1]), info[2] ?? '')
+    const info = await this.announced('log')
+    const data = await this.get('log', info.size, info.sha256)
     await this.retry(async () => (await this.request(['reap'])).next())
     const lines = new TextDecoder().decode(data).split('\n').filter((line) => line !== '')
     return { code, lines }
@@ -449,8 +456,15 @@ export class Od1 {
   }
 
   async helper(): Promise<Bytes> {
-    const reply = await this.retry(async () => (await this.request(['helper'])).next())
-    return this.get('reboot_arg', number(reply[1]), reply[2] ?? '')
+    const info = await this.announced('helper')
+    return this.get('reboot_arg', info.size, info.sha256)
+  }
+
+  private async announced(command: string): Promise<{ size: number; sha256: string }> {
+    return this.retry(async () => {
+      const reply = await (await this.request([command])).next()
+      return { size: number(reply[1]), sha256: reply[2] ?? '' }
+    })
   }
 
   async reboot(): Promise<void> {
