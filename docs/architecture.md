@@ -381,3 +381,4 @@ flowchart LR
 - [Troubleshooting](troubleshooting.md): from a symptom to a fix
 - [Release evidence checklist](release-readiness.md): the exact state of every open item
 - [Pre-sealing readiness](pre-sealing-readiness.md): what is ready for the bench session, and what must pass before the case is closed
+- [Second audit before sealing](presealing-reaudit-v1.md): the audit of 24 December 2026, what blocks the USB session and the sealing, and the checklist
