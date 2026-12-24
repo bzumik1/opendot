@@ -889,7 +889,9 @@ def detached(echo):
 
 def dump(echo, folder, chosen):
     folder = Path(folder).absolute()
-    outside_git(folder.resolve())
+    outside_git(real(folder))
+    if any(links_below(folder)):
+        raise Refused(f"{folder} holds a symbolic link, use a new folder")
     if (folder / "SHA256SUMS").exists():
         raise Refused(f"{folder} already holds a finished dump")
 

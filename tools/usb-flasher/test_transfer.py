@@ -621,6 +621,18 @@ class TransferTest(Bench):
         self.assertIn("is not a regular file", self.run_tool("get", "/run/before.tar", self.base / "before.tar", status=1))
         self.assertEqual((self.base / "other").read_bytes(), b"kept")
 
+    def test_dump_never_writes_into_a_repository_through_a_link(self):
+        repo, folder = self.repository(), self.dump_folder()
+        folder.mkdir(parents=True, exist_ok=True)
+        for name in ("mtd0.bin.part", "mtd0.bin", "manifest.json", "manifest.json.new"):
+            for pointed in ("file", "missing"):
+                with self.subTest(name=name, pointed=pointed):
+                    (folder / name).symlink_to(repo / pointed)
+                    kept = {str(path): path.is_file() and path.read_bytes() for path in repo.rglob("*")}
+                    self.assertIn("holds a symbolic link", self.run_tool("dump", folder, status=1))
+                    self.assertEqual({str(path): path.is_file() and path.read_bytes() for path in repo.rglob("*")}, kept)
+                    (folder / name).unlink()
+
     def test_dump(self):
         out = self.run_tool("dump", self.dump_folder())
         self.assert_dumped()

@@ -532,6 +532,7 @@ Take the Echo lock and post `Start` on #1 with the way back. Do not press button
 **System, slot B first.** Slot A stays committed and bootable.
 
 - [ ] 4. Write `system_b` and then `boot_b` as one pair (`opendot-flash` empties `boot_b` before it writes `system_b`): the exact files of build B from the approved package. Read back and compare with the package's `SHA256SUMS`.
+  - Practise one restore now, before `cache` is prepared: write the saved `system_b` and `boot_b` back, start cold, then write build B again ([procedure](usb-session-procedures.md#practise-one-restore)).
   - Then prepare `cache`, **before the first start of guarded Linux** in step 5. The guard allows only atomic changes of blocks 0 and 1 there, so an unfinished update or old content can no longer be removed later. `opendot-flash write cache` empties the volume with `ubiupdatevol -t`, requires `upd_marker` 0, writes the record `first` (sequence 8, active A, both bootable, both build ids), requires `upd_marker` 0 again and reads back. Slot A stays the committed slot. Between the two writes there is no record, and U-Boot then starts slot A too.
   - **Cold start** into slot A, which still holds the old system.
 - [ ] 5. Copy the reboot helper to RAM over SSH, check its SHA-256 and start it with `try-b`. This is also the first time the installed U-Boot starts a signed, uncompressed FIT on hardware: by its source it should, because it checks only hashes and has no key. Check slot B, trial 1, kernel, sound card with microphones, Wi-Fi, SSH, API, the guard's sysfs state and no speaker playback beyond what was approved. Create `/run/opendot/reachable` over SSH before 300 s, or the trial ends then. It cannot commit under the old U-Boot, so it ends at 900 s at the latest and must return to slot A. That return is a test result too. If slot B does not start, slot A comes back by itself. Stop then.
@@ -580,7 +581,7 @@ Take the Echo lock and post `Start` on #1 with the way back. Do not press button
   - `tools/test-ota-cut-signal.sh` tests the script with an invented record. It has not run on an Echo.
 - [ ] 17. Three cold boots of each slot. Compare a final read of all volumes with the records.
 
-**Before closing the case**
+#### Before closing the case
 
 This gate is not a step that can be skipped or accepted as a risk. Closing the case removes the only repair for a failed NAND write, and every later Wi-Fi update is one.
 

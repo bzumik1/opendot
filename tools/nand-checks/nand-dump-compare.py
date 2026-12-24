@@ -463,6 +463,9 @@ def compare(options):
         check = compare_flashed if name in flashed else compare_strict
         for volume, lnum in keys_of(name):
             check(report, first, second, volume, lnum, name)
+        empty = [lnum for volume, lnum in keys_of(name) if not first.leb(volume, lnum) and not second.leb(volume, lnum)]
+        if empty:
+            report.note("%s: %d of %d LEBs are not mapped in either dump, first LEB %d" % (name, len(empty), GEOMETRY.lebs[name], empty[0]))
     for name in MOVABLE:
         compare_movable(report, first, second, name, name in same)
     compare_blocks(report, first, second)
@@ -544,6 +547,9 @@ def volumes(options):
                     break
         bad += verdict != "SAME"
         print("%s: %s" % (name, verdict))
+    for name in MOVABLE:
+        if name != "userdata" and name not in names:
+            print("%s: NOT IN FOLDER" % name)
     print("%s: %d of %d volumes are not SAME" % ("FAIL" if bad else "PASS", bad, len(names)))
     return 1 if bad else 0
 

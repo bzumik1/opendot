@@ -168,7 +168,9 @@ Step 3 follows in the same start of the flasher. To stop here instead, `opendot-
 | `userdata/opendot` | the tar of step 3 | `rollback userdata` |
 | everything else | `dump/` | **none.** The dump proves what was there. No tool writes `tee*`, `idme_nand`, `persist`, `scp_*`, `mcupm_*`, the volume table or `mtd0` to `mtd6` |
 
-**Practise one restore** (gate B2) before the first new system is written. Take the slot that `cache` does not name, for example B:
+### Practise one restore
+
+Gate B2. This belongs **into step 4 of the plan**: after the new `system_b` and `boot_b` were written and read back, and before `cache` is prepared. Earlier it would show nothing: while slot B still holds the saved files, `opendot-flash` finds the same content, says `already holds this file, not written again` and writes nothing.
 
 ```sh
 python3 $T put "$S/volumes/system_b.bin"
@@ -180,16 +182,20 @@ opendot-flash write system_b /run/kit/system_b.bin SHA256
 opendot-flash write boot_b /run/kit/boot_b.bin SHA256
 ```
 
-The system volume is a [large file for `put`](usb-flasher-kit.md#large-files-to-the-echo): note how long it takes, because the whole way back needs two of them.
-
-`write` refuses a slot that the record in `cache` names as bootable. In that case the practice comes with the real way back or with step 4, when slot B has been written once.
+- Required, for both volumes: a line that begins with `writing`, and then `VERIFIED` with the size of the whole volume. **`already holds this file` is not a practised restore.** Note the hashes: they must be those of `$S/volumes/SHA256SUMS`.
+- `write` refuses the slot that the record in `cache` names as active. The plan expects this to be A. If `status` shows B, stop: the order of the plan does not fit this unit.
+- The system volume is a [large file for `put`](usb-flasher-kit.md#large-files-to-the-echo): note how long it takes, because the whole way back needs two of them.
+- `opendot-flash detach`, `sync`, `reboot -f`, and remove the power for 10 s. The unit is now as it was before the session, and it must start cold into slot A as before.
+- That start shows nothing about slot B. If the record from step 2 marks B as bootable and slot B started before the session, start it too, with the reboot helper and `try-b` as in step 5 of the plan. `/chosen/opendot,slot` must be `b`, and the unit returns to A by itself. Otherwise write down that the restored slot was read back but not started.
+- Then start the flasher again, write the new `system_b` and `boot_b` once more, and go on with step 4.
 
 ## Checks 0 to 6
 
 ### Conditions
 
 - The unit has USB, and step 1 worked twice in this session.
-- Both slots hold a release build that has started from cold and was committed, and `cache` has two equal records with both slots bootable. So the checks come after step 13 of the plan. Whatever a check does to the running slot, the other one starts.
+- **Checks 0 to 3 are part of the plan's steps 1 to 13**, each at the step that it names, and their dumps are taken there. The dump of check 1 above all: directly after step 10, before the installed system writes anything in step 12. Later it could hide that the installed system moved a loader or the volume table.
+- **Checks 4 and 5 come after step 13.** Both slots then hold a release build that has started from cold and was committed, and `cache` has two equal records with both slots bootable. Whatever a check does to the running slot, the other one starts.
 - The guard is the one that will stay on the unit. Check 4 to 6 again after any change of the kernel, the guard or the installer.
 - `$S/dump` and `$S/volumes` are the backup of step 2. Checks 4 to 6 need a **new** starting dump as well, because both slots have changed since. It is made in check 3.
 - `nand-check` was built with `tools/nand-checks/build.sh out/nand-checks`, and its SHA-256 was noted.
@@ -205,26 +211,28 @@ Compare the hash. Every command of it except `list` refuses unless the guard of 
 Before and after each check:
 
 ```sh
-ssh root@ECHO 'cat /sys/class/ubi/opendot_guard /sys/class/ubi/ubi0/ro_mode /sys/class/ubi/ubi0/bad_peb_count; cat /sys/class/ubi/ubi0_*/upd_marker /sys/class/ubi/ubi0_*/corrupted | sort | uniq -c; dmesg | grep -iE "ubi|nand" | grep -iE "error|warn|fail|corrupt" | tail -20'
+ssh root@ECHO 'cat /sys/class/ubi/opendot_guard /sys/class/ubi/ubi0/ro_mode /sys/class/ubi/ubi0/bad_peb_count; cat /sys/class/ubi/ubi0_*/upd_marker /sys/class/ubi/ubi0_*/corrupted | sort | uniq -c; dmesg | grep -iE "ubi|nand" | grep -iE "error|warn|fail|corrupt" | grep -vE "corrupted PEBs: 0$" | tail -20'
 ```
 
-Required: the guard text of a committed boot (`cache boot_X system_X`, X the slot that does not run), `ro_mode` 0, the bad block count of the backup, 34 times 0, and no line of the last command.
+Required: the guard text of a committed boot (`cache boot_X system_X`, X the slot that does not run), `ro_mode` 0, the bad block count of the backup, 34 times 0, and no line of the last command. UBI prints `corrupted PEBs: 0` at every healthy attach, so that line is left out. Look at the output once after the first cold start of check 1. Any other line that a healthy start prints too is written down then, with the reason why it is harmless, and not ignored later.
 
 **A dump between the checks** always goes like this: `sync` and cut the power for 10 s, start the flasher as in step 1, and `transfer.py dump` into a new folder **without** `opendot-flash attach`. Then a cold start. A dump makes no change, so none of these starts disturbs a check.
 
 ### Check 0: USB works
 
-Steps 1 and 2 above, and the practised restore. It passes with two cold starts of the flasher, a verified dump, five volumes that are the same in the dump, and one volume that was written back, read back and started.
+Steps 1 and 2 above, and the [practised restore](#practise-one-restore) in step 4 of the plan. It passes with two cold starts of the flasher, a verified dump, five volumes that are the same in the dump, and one system and boot volume that were really written back and read back, after which the unit started.
 
 ### Check 1: install and start
 
-Steps 4 to 10 of the plan. After the last write from the flasher look at the state as above, remove the power for 10 s, start again and look once more. Then take the dump `$S/dump-1` and compare it with the backup:
+Steps 4 to 10 of the plan. After the last write from the flasher start cold and look at the state as above, remove the power for 10 s, start again and look once more. Then, **before step 12**, take the dump `$S/dump-1` and compare it with the backup:
 
 ```sh
 python3 $C compare "$S/dump" "$S/dump-1" --flashed uboot_a,uboot_b,table --changed boot_a,system_a,boot_b,system_b,cache,userdata
 ```
 
-`opendot-flash` writes with `ubiupdatevol`, which rewrites both blocks of the volume table. So **only here** the table and the two loaders may have moved: `--flashed` reports them and still requires two equal copies of the table. Everything else that is protected must be as in the backup, its place included. No later comparison uses `--flashed`.
+`opendot-flash` writes with `ubiupdatevol`, which rewrites both blocks of the volume table. So **only here** the table and the two loaders may have moved: `--flashed` reports them and still requires two equal copies of the table. Everything else that is protected must be as in the backup, its place included. Only the last comparison of check 6, which goes back to the same backup, uses `--flashed` again.
+
+**The flasher has no write guard.** So UBI itself may move a block of `tee*`, `scp_*`, `persist` or another protected volume while the flasher is attached, for example after a bit error. The comparison then fails for that block with a new `PEB` and `sequence number`, but without `contents`. That is not a fault of the installed system, but it is still a stop: whether BL2 finds the block in its new place is not known. Keep USB connected and take the output to Jakub and `risk-reviewer`.
 
 ### Check 2: a record in `cache`
 
@@ -287,9 +295,9 @@ If userdata is writable in this build, UBIFS changes `userdata` at every start. 
 ssh root@ECHO /run/nand-check refused system_I
 ```
 
-It asks for a volume update as `ubiupdatevol` does. It must print that the kernel answered `EPERM`, that `upd_marker` is 0 and that both blocks of the volume table are unchanged. **Do not use `ubiupdatevol` itself:** should the guard fail, it would write on, and this program stops after the first answer. But the damage would already be there: an accepted request wipes the volume and rewrites both blocks of the volume table. The program then prints `DANGER`. Leave the power on and ask for help as in check 4, because the table has moved and the volume of slot I has to be restored.
+It asks for a volume update as `ubiupdatevol` does. It must print that the kernel answered `EPERM`, that `upd_marker` is 0 and that both blocks of the volume table are unchanged. **Do not use `ubiupdatevol` itself:** should the guard fail, it would write on, and this program stops after the first answer. The program knows the guard only by its text, and an older guard with the same text may still accept the request. So first compare the kernel in `boot_*` with the release: its commit must be the one whose guard refuses every volume update ([ota-ebch-hardening.md](ota-ebch-hardening.md)), and it goes into the record of this check. But the damage would already be there: an accepted request wipes the volume and rewrites both blocks of the volume table. The program then prints `DANGER`. Leave the power on and ask for help as in check 4, because the table has moved and the volume of slot I has to be restored.
 
-**Then the cuts.** Always: USB connected, the loader ready, the record in `cache` with both slots bootable, and one hand on the plug. After each cut leave the power off for 10 s, start cold, and look at the state as above. Then take a dump.
+**Then the cuts.** Always: USB connected, the loader ready, the record in `cache` with both slots bootable, and one hand on the plug. After each cut leave the power off for 10 s, start cold, and look at the state as above. Then take a dump, `$S/cut-1` and so on, and compare it as below.
 
 | Cut | Signal | Window |
 |---|---|---|
@@ -309,17 +317,19 @@ After a cut of kind (ii) or (iii) the same slot must start, with the reason `nor
 
 **Way back:** if the unit starts the other slot or does not start, do not repeat anything. Start the flasher, take a dump before `attach`, and only then `rollback begin`.
 
-The dump after the cuts of (ii) and (iii) is `$S/dump-5`:
+After every cut of kind (ii) or (iii), here the first. The dump after the last one is `$S/dump-5`:
 
 ```sh
-python3 $C compare "$S/dump-4" "$S/dump-5" --same boot_a,system_a,boot_b,system_b,userdata,cache
+python3 $C compare "$S/dump-4" "$S/cut-1" --same boot_a,system_a,boot_b,system_b,userdata,cache
 ```
 
-After a cut of kind (i) name `boot_I,system_I,cache` under `--changed`.
+After a cut of kind (i) name `boot_I,system_I,cache` under `--changed`, also in all later comparisons with `$S/dump-4`.
+
+Gate C1 asks for a dump after **each** cut. Each dump is about 570 MB, so provide the space. A protected block that was written keeps its new sequence number, so a later dump would still show it, but not which cut did it.
 
 ### Check 6: the comparison
 
-This is the `compare` after each of checks 1, 3, 4 and 5. It works from the raw NAND and does not trust the kernel under test. At the end compare the starting dump with the last one, over all checks:
+This is the `compare` after each of checks 1, 3, 4 and 5 and after each cut. It works from the raw NAND and does not trust the kernel under test. At the end compare the starting dump with the last one, over all checks:
 
 ```sh
 python3 $C compare "$S/dump-3" "$S/dump-5" --same boot_a,system_a,boot_b,system_b,userdata --changed cache

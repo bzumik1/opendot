@@ -258,6 +258,12 @@ class Compare(Case):
         self.old.erase(self.old.where("misc"))
         self.fails("misc LEB 0: was not mapped before")
 
+    def test_pinned_unmapped_in_both_is_a_note(self):
+        for side in (self.old, self.new):
+            side.erase(side.where("persist", 1))
+        out = self.passes()
+        self.assertRegex(out, r"NOTE persist: 1 of \d+ LEBs are not mapped in either dump, first LEB 1")
+
     def test_low_partitions(self):
         for mtd in (0, 6):
             with self.subTest(mtd):
@@ -618,6 +624,20 @@ class Volumes(Case):
         self.assertEqual(code, 0, out + err)
         self.assertEqual(out.splitlines(), ["boot_a: SAME", "boot_b: SAME", "system_a: SAME", "system_b: SAME",
                                             "cache: SAME", "PASS: 0 of 5 volumes are not SAME"])
+
+    def test_missing_volumes_are_named(self):
+        folder = self.saved()
+        for name in ("boot_a", "system_b"):
+            os.unlink(os.path.join(folder, name + ".bin"))
+        path = os.path.join(folder, "SHA256SUMS")
+        with open(path) as file:
+            lines = [line for line in file if "boot_a" not in line and "system_b" not in line]
+        with open(path, "w") as file:
+            file.writelines(lines)
+        code, out, err = self.volumes(folder)
+        self.assertEqual(code, 0, out + err)
+        self.assertEqual(out.splitlines(), ["boot_b: SAME", "system_a: SAME", "cache: SAME", "boot_a: NOT IN FOLDER",
+                                            "system_b: NOT IN FOLDER", "PASS: 0 of 3 volumes are not SAME"])
 
     def test_first_differing_leb(self):
         self.new.block("system_a", 2).data[9] ^= 1
