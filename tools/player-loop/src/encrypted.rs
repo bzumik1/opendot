@@ -143,6 +143,10 @@ fn extract(data: &[u8]) -> (Vec<u8>, usize, usize) {
 fn position() -> (usize, usize) {
     let status = std::fs::read_to_string("/proc/asound/card0/pcm0p/sub0/status").unwrap();
     assert!(status.contains("RUNNING"), "{status}");
+    pointers(&status)
+}
+
+fn pointers(status: &str) -> (usize, usize) {
     let field = |key| {
         status
             .lines()
@@ -409,7 +413,11 @@ fn agent_cli_voice_handoff() {
         let input = child.stdin.as_mut().unwrap();
         let status = || std::fs::read_to_string("/proc/asound/card0/pcm0p/sub0/status").unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
-        while !status().contains("RUNNING") || position().0 < 9600 {
+        loop {
+            let now = status();
+            if now.contains("RUNNING") && pointers(&now).0 >= CUE_FRAMES + 9600 {
+                break;
+            }
             assert!(Instant::now() < deadline);
             thread::sleep(Duration::from_millis(2));
         }
@@ -467,13 +475,29 @@ fn agent_cli_voice_handoff() {
         end_run(&mut voice);
         expect_silence(&mut voice);
     });
-    check_interrupted(&data);
+    let frames = data.as_chunks::<4>().0;
+    let start = frames.iter().position(|f| *f != [0; 4]).unwrap();
+    let (cue, tone) = frames[start..].split_at(CUE_FRAMES);
+    let peak = cue
+        .iter()
+        .map(|&[a, b, c, d]| {
+            assert_eq!([a, b], [c, d]);
+            i16::from_le_bytes([a, b]).unsigned_abs()
+        })
+        .max()
+        .unwrap();
+    assert!((8000..=8192).contains(&peak), "cue peak {peak}");
+    let gap = tone.iter().position(|f| *f != [0; 4]).unwrap();
+    assert!((1..48000).contains(&gap), "gap {gap} after the cue");
+    assert_eq!(data.len(), 3 * 384000);
+    check_interrupted(tone);
 }
 
 #[cfg(feature = "simulated-voice-input")]
-fn check_interrupted(data: &[u8]) {
-    assert_eq!(data.len(), 3 * 384000);
-    let frames = data.as_chunks::<4>().0;
+const CUE_FRAMES: usize = 15360;
+
+#[cfg(feature = "simulated-voice-input")]
+fn check_interrupted(frames: &[[u8; 4]]) {
     let first = frames.iter().position(|f| *f != [0; 4]).unwrap();
     let last = frames.iter().rposition(|f| *f != [0; 4]).unwrap();
     assert!((4800..96000).contains(&(last - first + 1)));
@@ -599,7 +623,8 @@ fn voice_answer(reconnect: bool) {
         },
     );
     if reconnect {
-        return check_interrupted(&data);
+        assert_eq!(data.len(), 3 * 384000);
+        return check_interrupted(data.as_chunks::<4>().0);
     }
     let (clip, _, _) = extract(&data);
     assert_eq!(

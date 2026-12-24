@@ -1569,7 +1569,13 @@ pub(crate) mod tests {
         client.send(COMMAND_REQUEST as u16, &volume(1.0));
         assert_eq!(client.expect(STATE_RESPONSE), idle);
 
-        let command = plain(format!("http://{}/announce/x.wav", source).as_bytes()).into_bytes();
+        let url = format!("http://{source}/announce/x.wav");
+        let command = if voice_handoff {
+            media(url.as_bytes(), true)
+        } else {
+            plain(url.as_bytes())
+        }
+        .into_bytes();
         client.send(COMMAND_REQUEST as u16, &command);
         let mut reported = client.expect(STATE_RESPONSE);
         if reported == idle {
