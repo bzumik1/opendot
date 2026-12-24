@@ -110,7 +110,8 @@ fn line(source: &mut Source) -> Line {
         }
         8..16 => {
             let at = source.below(fields.len());
-            fields[at] = source.text(&["none", " ", "00", "6100", "-", "a", "x"]);
+            let garbled = source.text(&["none", " ", "00", "6100", "-", "a", "x"]);
+            fields[at] = garbled.replace('=', "");
             whole = false;
         }
         16..24 => {

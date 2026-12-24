@@ -51,6 +51,12 @@ struct Rig {
     daemon: Daemon<Fake<Absent>>,
 }
 
+struct Mark {
+    copies: Snapshot,
+    changes: usize,
+    fired: u32,
+}
+
 fn build(
     store: &Rc<RefCell<MemStore>>,
     path: &Path,
@@ -130,8 +136,33 @@ impl Rig {
             .count()
     }
 
-    fn untouched(&self, before: usize) -> bool {
-        self.store.borrow().fired > 0 || self.changes() == before
+    fn copies(&self) -> Snapshot {
+        let [first, second] = self.store.borrow().lebs.clone();
+        Snapshot::load(&mut MemStore::with_copies(first, second))
+    }
+
+    fn mark(&self) -> Mark {
+        Mark {
+            copies: self.copies(),
+            changes: self.changes(),
+            fired: self.store.borrow().fired,
+        }
+    }
+
+    fn only_repaired(&self, mark: &Mark, request: &str) {
+        let fired = self.store.borrow().fired - mark.fired;
+        let sound = mark.copies.consistent();
+        let copies = self.copies();
+        let newest = copies.newest_raw();
+        let lost = newest.is_none() && !sound && fired >= 3;
+        assert!(
+            newest == mark.copies.newest_raw() || lost,
+            "{request} changed the record"
+        );
+        assert!(
+            self.changes() - mark.changes <= usize::from(fired > 0 || !sound),
+            "{request} wrote"
+        );
     }
 
     fn stored(&self) -> Option<Vec<u8>> {
@@ -220,9 +251,8 @@ pub fn run(data: &[u8]) {
             break;
         }
         let before_list = rig.stored();
-        let before_changes = rig.changes();
+        let before = rig.mark();
         let before_restarts = rig.log.restarts.borrow().len();
-        let fired = rig.store.borrow().fired;
         let held = rig.daemon.restarting();
         let mut expect_quiet = false;
         let mut foreign = false;
@@ -264,13 +294,12 @@ pub fn run(data: &[u8]) {
             }
             4 => {
                 let signature = source.array::<64>();
-                let before = rig.changes();
                 let reply = rig.ask(format!("confirm {}\n", hex(&signature)).as_bytes());
                 assert!(
                     !matches!(reply, Reply::Ok(_)),
                     "a random signature confirmed a trial"
                 );
-                assert!(rig.untouched(before), "a refused confirmation wrote");
+                rig.only_repaired(&before, "a refused confirmation");
                 reply
             }
             5 => {
@@ -365,7 +394,7 @@ pub fn run(data: &[u8]) {
                 rig.ask(line.as_bytes())
             }
         };
-        let faulted = armed && rig.store.borrow().fired != fired;
+        let faulted = armed && rig.store.borrow().fired != before.fired;
         armed = false;
         rig.store.borrow_mut().clear_faults();
         if held && matches!(op, 0 | 1 | 3..=9) {
@@ -374,18 +403,18 @@ pub fn run(data: &[u8]) {
                 Reply::refused("restarting"),
                 "a request was served during a restart"
             );
-            assert_eq!(rig.changes(), before_changes);
+            assert_eq!(rig.changes(), before.changes);
         }
         if expect_quiet {
             assert!(!matches!(reply, Reply::Ok(_)), "a loader request worked");
-            assert!(rig.untouched(before_changes), "a loader request wrote");
+            rig.only_repaired(&before, "a loader request");
         }
         if foreign {
             let answer = if held { "restarting" } else { "another-boot" };
             assert_eq!(reply, Reply::refused(answer));
             assert_eq!(
                 rig.changes(),
-                before_changes,
+                before.changes,
                 "another boot changed the record"
             );
             assert_eq!(rig.log.restarts.borrow().len(), before_restarts);
