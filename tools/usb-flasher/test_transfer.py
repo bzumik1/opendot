@@ -693,5 +693,58 @@ class TransferTest(unittest.TestCase):
         self.assert_uploaded(source, self.run_tool("put", source))
 
 
+class BoundedReplyTest(unittest.TestCase):
+    def setUp(self):
+        self.echo = transfer.Echo("fake")
+        self.echo.line = mock.Mock()
+        for name, value in (("synchronize", None), ("start", "0a")):
+            patch = mock.patch.object(transfer.Echo, name, return_value=value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def endless(self, value):
+        served = []
+
+        def next_value(*_):
+            served.append(None)
+            if len(served) > 100000:
+                raise AssertionError("the call has no end")
+            return value
+        return next_value
+
+    def refused(self, reason, work):
+        with self.assertRaisesRegex(transfer.Refused, reason):
+            work()
+
+    def test_empty_lines_without_end(self):
+        self.echo.line.next.side_effect = self.endless("")
+        with mock.patch.object(transfer.Echo, "answer", return_value=("DATA", ["64", "0" * 64])):
+            self.refused("more data than expected", lambda: self.echo.get("out", 0, 64))
+
+    def test_answers_without_end(self):
+        with mock.patch.object(transfer.Echo, "answer", side_effect=self.endless(("MTD", []))):
+            self.refused("more data than expected", lambda: self.echo.call("mtd"))
+
+    def test_bad_blocks_without_end(self):
+        entry = {"mtd": 7, "name": "ubi0", "size": 262144, "erase": 262144, "write": 4096, "oob": 256}
+        with mock.patch.object(transfer.Echo, "answer", side_effect=self.endless(("ECC", ["0x0"]))):
+            self.refused("more data than expected", lambda: self.echo.nand(entry, 0, 262144))
+
+    def test_a_memory_size_of_thousands_of_digits(self):
+        state = ["boot=1", "mem=" + "9" * 5000, "flash=" + "0" * 64, "attached=0", "rolling=none", "job=none"]
+        with mock.patch.object(transfer.Echo, "call", return_value=(state, [])):
+            self.refused("a damaged answer", self.echo.hello)
+
+    def test_a_geometry_no_nand_has(self):
+        lines = [("MTD", [str(index), "262144" + "0" * 4000, "262144", "1", "9" * 4000, "0x0", "part"]) for index in range(8)]
+        with mock.patch.object(transfer.Echo, "call", return_value=([], lines)):
+            self.refused("has a geometry that this program does not know", self.echo.partitions)
+
+    def test_a_file_that_is_gone_before_its_hash(self):
+        with mock.patch.object(transfer.Echo, "must"), mock.patch.object(transfer.Echo, "stat", return_value=None):
+            self.refused("no longer has out", lambda: transfer.get_file(self.echo, "/run/kit/a", Path("unused")))
+            self.refused("no longer has list", lambda: transfer.remote_list(self.echo, "/run/kit"))
+
+
 if __name__ == "__main__":
     unittest.main()

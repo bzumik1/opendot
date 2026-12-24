@@ -37,6 +37,8 @@ NAME = re.compile(r"[A-Za-z0-9_+-][A-Za-z0-9._+-]*(?:/[A-Za-z0-9_+-][A-Za-z0-9._
 SHA = re.compile(r"[0-9a-f]{64}")
 UNSTABLE = 3
 PARTITIONS = 8
+INFO_LINES = 64
+GEOMETRY_LIMIT = 1 << 32
 ECC_TEXT = "uncorrectable bitflip(s) at offset "
 
 
@@ -411,13 +413,15 @@ class Echo:
                 word, rest = self.answer(nonce, timeout)
                 if word == "OK":
                     return rest, lines
+                if len(lines) == INFO_LINES:
+                    raise Noise("more data than expected")
                 lines.append((word, rest))
         return self.retry(work)
 
     def hello(self):
         def read():
             state = dict(item.split("=", 1) for item in self.call("hello")[0])
-            if (not {"boot", "mem", "flash", "attached", "rolling", "job"} <= set(state) or not state["mem"].isdecimal()
+            if (not {"boot", "mem", "flash", "attached", "rolling", "job"} <= set(state) or not re.fullmatch("[0-9]{1,12}", state["mem"])
                     or state["attached"] not in ("0", "1") or not SHA.fullmatch(state["flash"])):
                 raise Noise("a damaged answer")
             return state
@@ -446,7 +450,8 @@ class Echo:
             return found
         found = self.retry(work)
         for entry in found:
-            if min(entry["size"], entry["erase"], entry["write"], entry["oob"]) <= 0 or entry["size"] % entry["erase"]:
+            geometry = [entry[name] for name in ("size", "erase", "write", "oob")]
+            if min(geometry) <= 0 or max(geometry) >= GEOMETRY_LIMIT or entry["size"] % entry["erase"]:
                 raise Refused(f"mtd{entry['mtd']} has a geometry that this program does not know")
         return found
 
@@ -498,7 +503,7 @@ class Echo:
                         raise Noise("a damaged answer")
                     break
                 body.append(text)
-                size += len(text)
+                size += len(text) + 1
                 if size > 2 * length + 4096:
                     raise Noise("more data than expected")
             data = base64.b64decode("".join(body), validate=True)
@@ -517,6 +522,8 @@ class Echo:
             nonce, ecc = self.start("nand", entry["mtd"], offset, length), []
             word, rest = self.answer(nonce, HASH_WAIT)
             while word == "ECC":
+                if len(ecc) >= length // entry["write"]:
+                    raise Noise("more data than expected")
                 ecc.append(rest[0])
                 word, rest = self.answer(nonce, HASH_WAIT)
             size, digest = rest
@@ -562,6 +569,13 @@ def plain_file(path):
     return path
 
 
+def stat_of(echo, name):
+    found = echo.stat(name)
+    if not found:
+        raise Refused(f"the Echo no longer has {name}")
+    return found
+
+
 def put_file(echo, source, name):
     size, digest = hash_file(source)
     target = f"{KIT}/{name}"
@@ -600,7 +614,7 @@ def put_file(echo, source, name):
 def remote_list(echo, path):
     echo.must(f'cd "$OD1_ROOT"{path}&&busybox mkdir -p {OD1}/files&&busybox find . ! -type d|busybox sort >{OD1}/files/list',
               f"{path} is not a folder on the Echo")
-    size, digest = echo.stat("list")
+    size, digest = stat_of(echo, "list")
     data = fetch(echo, "list", size)
     if sha256(data) != digest:
         raise Refused(f"the list of {path} changed while it was read")
@@ -640,7 +654,7 @@ def put(echo, source, name):
 def get_file(echo, source, target):
     echo.must(f'p="$OD1_ROOT"{source};[ -f "$p" ]&&busybox mkdir -p {OD1}/files&&busybox ln -sfn "$p" {OD1}/files/out',
               f"{source} is not a regular file on the Echo")
-    size, digest = echo.stat("out")
+    size, digest = stat_of(echo, "out")
     if target.exists():
         if target.is_file() and hash_file(target) == (size, digest):
             print(f"VERIFIED {target} {size} bytes {digest}, was already there")
