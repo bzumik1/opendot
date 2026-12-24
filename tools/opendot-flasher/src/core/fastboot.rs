@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const BLOCK: u64 = 262_144;
+const MAX_INFO: usize = 1024;
 
 #[derive(Clone, Debug)]
 pub struct FastbootInfo {
@@ -43,7 +44,7 @@ impl Fastboot {
     }
 
     fn reply(&mut self, limit: Duration) -> Outcome<(String, String)> {
-        loop {
+        for _ in 0..=MAX_INFO {
             let data = self.pipe.receive(64, limit).map_err(pipe_error)?;
             if data.is_empty() {
                 return Err(Stop::new("E_LINK", "U-Boot did not answer."));
@@ -65,6 +66,7 @@ impl Fastboot {
             }
             return Ok((kind, value));
         }
+        Err(Stop::new("E_FASTBOOT", "U-Boot sent too many messages."))
     }
 
     pub fn command(&mut self, line: &str, limit: Option<Duration>) -> Outcome<String> {

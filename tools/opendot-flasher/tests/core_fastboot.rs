@@ -1,7 +1,41 @@
 mod common;
 use common::*;
+use opendot_flasher::api::UsbPipe;
+use opendot_flasher::core::fastboot::Fastboot;
+use opendot_flasher::core::plan::Plan;
 use std::fs;
-use std::sync::OnceLock;
+use std::io;
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
+
+struct Chatter(usize);
+
+impl UsbPipe for Chatter {
+    fn send(&mut self, _data: &[u8]) -> io::Result<()> {
+        Ok(())
+    }
+
+    fn receive(&mut self, _length: usize, _limit: Duration) -> io::Result<Vec<u8>> {
+        Ok(match self.0.checked_sub(1) {
+            Some(left) => {
+                self.0 = left;
+                b"INFOworking".to_vec()
+            }
+            None => b"OKAYdone".to_vec(),
+        })
+    }
+}
+
+#[test]
+fn more_than_1024_messages_before_an_answer_stop_the_command() {
+    let ask = |messages| {
+        Fastboot::new(Box::new(Chatter(messages)), Arc::new(Plan::shipped())).variable("product")
+    };
+    assert_eq!(ask(1024).unwrap(), "done");
+    let stop = ask(1025).unwrap_err();
+    assert_eq!(stop.code, "E_FASTBOOT");
+    assert_eq!(stop.text, "U-Boot sent too many messages.");
+}
 
 fn stages() -> &'static Stages {
     static STAGES: OnceLock<Stages> = OnceLock::new();
