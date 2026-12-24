@@ -8,6 +8,7 @@ use crate::core::ubi::{Geometry, RawSource};
 use std::sync::Mutex;
 
 const MANIFEST: &str = "backup/manifest.json";
+const GEOMETRY_LIMIT: u64 = 1 << 32;
 
 pub fn part_path(mtd: u32, index: u32) -> String {
     format!("backup/mtd{mtd}/{index:04}")
@@ -47,7 +48,9 @@ fn geometry(plan: &Plan, mtds: &[Mtd]) -> Outcome<Vec<MtdInfo>> {
             ),
         ));
     }
+    let mut total = 0u64;
     for (index, mtd) in mtds.iter().enumerate() {
+        total = total.saturating_add(mtd.size);
         let flags = if index == plan.device.ubi_mtd {
             "0x400"
         } else {
@@ -60,6 +63,7 @@ fn geometry(plan: &Plan, mtds: &[Mtd]) -> Outcome<Vec<MtdInfo>> {
             || mtd.oob != limits.oob as u64
             || mtd.size == 0
             || mtd.size % limits.peb as u64 != 0
+            || total > GEOMETRY_LIMIT
         {
             return Err(Stop::new(
                 "E_DEVICE",

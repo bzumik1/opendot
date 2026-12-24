@@ -7,6 +7,7 @@ import { Stop } from './stop'
 import { RAW_PEB, type RawSource } from './ubi'
 
 const MANIFEST = 'backup/manifest.json'
+const GEOMETRY_LIMIT = 2 ** 32
 const { nandChunk, peb, page, oob } = plan.limits
 
 export const partPath = (part: { mtd: number; index: number }): string =>
@@ -16,10 +17,11 @@ const whole = (value: unknown): boolean => typeof value === 'number' && Number.i
 
 const wholePart = (part: Partial<Part> | null): boolean =>
   part !== null && typeof part === 'object' && whole(part.mtd) && whole(part.index) && whole(part.offset) && whole(part.length) && whole(part.bytes) &&
-  /^[0-9a-f]{64}$/.test(part.sha256 ?? '') && Array.isArray(part.ecc) && typeof part.boot === 'string'
+  /^[0-9a-f]{64}$/.test(part.sha256 ?? '') && Array.isArray(part.ecc) && part.ecc.every(whole) && typeof part.boot === 'string'
 
 const wholeMtd = (mtd: Partial<Manifest['mtds'][number]> | null): boolean =>
-  mtd !== null && typeof mtd === 'object' && whole(mtd.index) && [mtd.size, mtd.erase, mtd.write, mtd.oob].every((value) => whole(value) && value !== 0)
+  mtd !== null && typeof mtd === 'object' && whole(mtd.index) && [mtd.size, mtd.erase, mtd.write, mtd.oob].every((value) => whole(value) && value !== 0) &&
+  typeof mtd.name === 'string'
 
 export const readManifest = async (store: Store): Promise<Manifest | null> => {
   if (!(await store.open(MANIFEST))) return null
@@ -29,7 +31,7 @@ export const readManifest = async (store: Store): Promise<Manifest | null> => {
   } catch {
     manifest = null
   }
-  if (manifest?.version !== 1 || !Array.isArray(manifest.parts) || !Array.isArray(manifest.mtds) || !manifest.mtds.every(wholeMtd) || !manifest.parts.every(wholePart)) {
+  if (manifest?.version !== 1 || !Array.isArray(manifest.parts) || !Array.isArray(manifest.mtds) || !manifest.mtds.every(wholeMtd) || !manifest.parts.every(wholePart) || typeof manifest.complete !== 'boolean') {
     throw new Stop('E_SESSION', 'The backup list is damaged.')
   }
   return manifest as Manifest
@@ -38,11 +40,13 @@ export const readManifest = async (store: Store): Promise<Manifest | null> => {
 const geometry = (mtds: Mtd[]): Manifest['mtds'] => {
   const { mtdCount, ubiMtd } = plan.device
   if (mtds.length !== mtdCount) throw new Stop('E_DEVICE', `The Echo shows ${mtds.length} flash partitions instead of ${mtdCount}.`)
+  let total = 0
   mtds.forEach((mtd, index) => {
+    total += mtd.size
     const flags = index === ubiMtd ? '0x400' : '0x0'
     if (
       mtd.index !== index || mtd.flags !== flags || mtd.erase !== peb || mtd.write !== page || mtd.oob !== oob ||
-      mtd.size <= 0 || mtd.size % peb !== 0
+      mtd.size <= 0 || mtd.size % peb !== 0 || total > GEOMETRY_LIMIT
     ) {
       throw new Stop('E_DEVICE', `The flash partition mtd${mtd.index} is not the one this kit knows.`)
     }

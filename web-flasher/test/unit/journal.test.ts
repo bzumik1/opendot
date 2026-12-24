@@ -73,14 +73,24 @@ test.each([
     ['no spare size', { oob: 0 }],
     ['a size that is text', { size: '4096' }],
     ['a negative number of a partition', { index: -1 }],
+    ['a name that is not text', { name: 5 }],
+    ['no name', { name: undefined }],
   ] as const).map(([name, change]) => [name, JSON.stringify({ version: 1, mtds: [{ ...mtd, ...change }], parts: [], complete: true })] as [string, string]),
   ['a partition that is null', JSON.stringify({ version: 1, mtds: [null], parts: [], complete: true })],
+  ['no word on whether it is complete', JSON.stringify({ version: 1, mtds: [], parts: [] })],
+  ['a completeness that is text', JSON.stringify({ version: 1, mtds: [], parts: [], complete: 'false' })],
+  ...([
+    ['text', '0'],
+    ['negative', -1],
+    ['a fraction', 1.5],
+    ['null', null],
+  ] as const).map(([name, place]) => [`a corrected place that is ${name}`, JSON.stringify({ version: 1, mtds: [], parts: [{ ...part, ecc: [0, place] }], complete: true })] as [string, string]),
 ])('a damaged backup list is refused: %s', async (_, content) => {
   await expect(readManifest(memory({ 'backup/manifest.json': content }))).rejects.toMatchObject({ code: 'E_SESSION' })
 })
 
 test('a whole backup list is read', async () => {
-  const manifest = { version: 1, mtds: [], parts: [part], complete: true }
+  const manifest = { version: 1, mtds: [mtd], parts: [{ ...part, ecc: [0, 4096] }], complete: false }
   expect(await readManifest(memory({ 'backup/manifest.json': JSON.stringify(manifest) }))).toEqual(manifest)
 })
 
