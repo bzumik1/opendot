@@ -64,10 +64,12 @@ mod flasher;
 mod improv;
 mod mic;
 mod peripherals;
+mod speaker_engine;
 mod speaker_profile;
 mod timer_input;
 mod ubi;
 mod uboot;
+mod ultrasound;
 mod wake_word_model;
 
 use bootctl_ubi::UbiError;
@@ -256,6 +258,10 @@ pub const TARGETS: &[Target] = &[
     target("flasher_journal", flasher::files::journal, 512 * KIB, 1024),
     target("flasher_ubi", flasher::blocks::ubi, 2048 * KIB, 1024),
     target("flasher_ws", flasher::frames::socket, 8192 * KIB, 4096),
+    target("speaker_engine", speaker_engine::calls, 1024 * KIB, 512),
+    target("ultrasound_config", ultrasound::config, 64 * KIB, 128),
+    target("ultrasound_session", ultrasound::session, 4096 * KIB, 512),
+    target("wake_memory", wake_word_model::budget, 32 * KIB * KIB, 256),
 ];
 
 impl Target {
