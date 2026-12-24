@@ -35,7 +35,6 @@ The table is a reading of the build scripts at `42cc947` and of one existing ima
 | `E7-02` | No two-build comparison. The apt packages of `buildroot/Containerfile` carry no versions, so the host tools can change between two container builds. |
 | `E7-03` | `ota/container/Containerfile` starts from `debian:trixie-slim`, a tag. The verifier reports it as `image-not-pinned`; the policy accepts it with this reason. |
 | `E7-05` | Buildroot's `legal-info` knows neither the echo64 patches nor OpenDot's own programs. The SBOM takes both from `tools/supply-chain/components.json` and the lock files. |
-| `E7-06`, `D8` | Some CI jobs run `rustup component add` or `rustup target add` on whichever toolchain the runner has. They name `1.100.0` now; the verifier's `toolchain-unpinned` only reports an install of a release channel. |
 | `E7-12` | CI installs Python packages by version, without hashes: `pip-unhashed`, accepted. |
 | `serialport` 4.10.1 | MPL-2.0, in `tools/opendot-flasher` only: `license-not-allowed`, accepted because the program is built from source by its user and no binary is published. A published binary has to say where the source of `serialport` is. |
 | Note | `tools/linux-fit-inputs.sh` writes the date of the fetch into a README next to the inputs. The README is in no image. |
@@ -58,7 +57,7 @@ SOURCE_DATE_EPOCH=$(git log -1 --format=%ct) python3 -IB tools/generate-sbom.py 
 
 Like the verifier, the generator reads the files that Git tracks or would track, so the build output and the scratch files of a work tree stay out of the documents; `--no-git` walks the directory instead, and a tree without `.git` is always walked.
 
-Both documents are a function of the inputs, `--version` and `SOURCE_DATE_EPOCH`: keys are sorted, the creation time is `SOURCE_DATE_EPOCH`, the SPDX namespace and the CycloneDX serial number are UUIDs derived from the content, and files are written through a temporary file. The generator refuses to run without `SOURCE_DATE_EPOCH`. On the merge into `t3-hp/integrated-v1-next`, without `--legal-info`, the SPDX document holds 254 packages, 360 files and 619 relationships and the CycloneDX document 253 components, 82 of them `required` and 171 `excluded`.
+Both documents are a function of the inputs, `--version` and `SOURCE_DATE_EPOCH`: keys are sorted, the creation time is `SOURCE_DATE_EPOCH`, the SPDX namespace and the CycloneDX serial number are UUIDs derived from the content, and files are written through a temporary file. The generator refuses to run without `SOURCE_DATE_EPOCH`. On the merge into `t3-hp/integrated-v1-next`, without `--legal-info`, the SPDX document holds 254 packages, 360 files and 619 relationships and the CycloneDX document 253 components, 81 of them `required` and 172 `excluded`.
 
 A licence that is no SPDX expression (the MediaTek firmware licence, a Buildroot `unknown`) becomes `NOASSERTION` in SPDX and a named licence in CycloneDX, with the original text in a comment or property, never a made-up identifier. The wake word model is in the documents with the note on its training data (`D10`), although no model is in the repository or in a default image.
 
