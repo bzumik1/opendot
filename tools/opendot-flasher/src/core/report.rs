@@ -192,14 +192,14 @@ pub fn judge_report(report: &Report, expect: &Expect, known: &Known) -> Outcome<
             expect.reasons.join("\" or \"")
         ));
     }
-    if let Some(seq) = known.seq
-        && report.seq != seq + expect.seq
-    {
-        return refuse(format!(
-            "The Echo used start record {}, expected was {}.",
-            report.seq,
-            seq + expect.seq
-        ));
+    if let Some(seq) = known.seq {
+        let wanted = u64::from(seq) + u64::from(expect.seq);
+        if u64::from(report.seq) != wanted {
+            return refuse(format!(
+                "The Echo used start record {}, expected was {wanted}.",
+                report.seq
+            ));
+        }
     }
     let fit = match expect.fit {
         FitKind::OldA => known.old_a,
@@ -349,6 +349,11 @@ mod tests {
             ..expect.clone()
         };
         assert!(judge_report(&report, &other, &known).is_err());
+        let late = Known {
+            seq: Some(u32::MAX),
+            ..known
+        };
+        assert!(judge_report(&report, &expect, &late).is_err());
         let seen = vec![BOOT.to_owned()];
         let again = Known {
             boots: &seen,

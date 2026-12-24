@@ -130,7 +130,7 @@ pub fn plan_record(spec: &RecordSpec, present: u32, builds: &Builds) -> SlotReco
         None => NO_BUILD.to_owned(),
     };
     SlotRecord {
-        seq: present + spec.offset,
+        seq: present.saturating_add(spec.offset),
         active: spec.active,
         flags: 4 | u8::from(spec.a.is_some()) | (u8::from(spec.b.is_some()) << 1),
         max_fail: 3,
@@ -218,6 +218,28 @@ mod tests {
             r.build_b = build.to_owned();
             assert!(record_image(&r, 4096).is_err());
         }
+    }
+
+    #[test]
+    fn a_sequence_past_the_end_is_refused_not_wrapped() {
+        let spec = RecordSpec {
+            offset: 3,
+            active: Slot::A,
+            a: Some(Which::Old),
+            b: None,
+        };
+        let builds = Builds {
+            old_a: "6745230100000000".to_owned(),
+            old_b: NO_BUILD.to_owned(),
+            new_a: NO_BUILD.to_owned(),
+            new_b: NO_BUILD.to_owned(),
+        };
+        let last = plan_record(&spec, 0xffff_fffb, &builds);
+        assert_eq!(last.seq, 0xffff_fffe);
+        assert!(encode_record(&last, 0).is_ok());
+        let past = plan_record(&spec, 0xffff_fffe, &builds);
+        assert_eq!(past.seq, 0xffff_ffff);
+        assert!(encode_record(&past, 0).is_err());
     }
 
     #[test]
