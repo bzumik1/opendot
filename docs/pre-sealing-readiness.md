@@ -69,7 +69,7 @@ Kernel patches, device trees, the kernel and Buildroot configuration, `post-buil
 | 7. Switch for `GUARD_UBOOT`, default off | done |
 | 8. The panic guard covers loader jobs | done, unit test |
 | 9. H1: playback not in the RAM device tree | done, checked on the built files |
-| 10. Labs, results and handover fixture | done in QEMU, with the two limits named in the [matrix](#test-matrix): several commits, and no single run of both updates at once. The results are in [uboot-wifi-ota.md](uboot-wifi-ota.md) and the handover fixture is renewed |
+| 10. Labs, results and handover fixture | done in QEMU, with one limit named in the [matrix](#test-matrix): the runs come from several commits. The results are in [uboot-wifi-ota.md](uboot-wifi-ota.md) and the handover fixture is renewed |
 | 11. Documents follow H4b | done |
 | 12. H2a, H2b, H3 and H4a unchanged | checked after the merges, see [below](#decisions-checked-again) |
 
@@ -86,7 +86,7 @@ The audit asked for every row on one merged commit. The labs ran while the last 
 | T5 | ebch lab with `leb-change`, writable data 0 and 1: update of A and B, 46 cuts into slot A and 46 into slot B. No boot failure, no fallback, no lost slot (0/0/0) | `a2204c33`, `49199881` | – |
 | T6 | `/data` lab (T2, T3), and `s9`: a system update while a program saves, with U-Boot updates off and on | `49199881` | – |
 | T7 | All 35 cases of the U-Boot lab: 61,919 checks without writable data and 61,919 with it, no failure | `a2204c33` | – |
-| T8 | Busy refusal and the panic of a loader worker: unit tests of `ota` and `bootctl-ubi`. Loader update while a system update waits for its commit: two cases of the U-Boot lab | `8bab129e`, `a2204c33` | **No single QEMU run starts both updates at the same moment** |
+| T8 | Busy refusal and the panic of a loader worker: unit tests of `ota` and `bootctl-ubi`. Loader update while a system update waits for its commit: two cases of the U-Boot lab. Both updates at the same moment: a unit test of the controller with 200 rounds, and `s10` of the [Cannoli lab](ota-device-lab.md) with 14 pairs, exactly one writer each | `8bab129e`, `a2204c33`, both at once `799b3ab6` | `s10` opens both transfers but completes only the system update. A complete write of a real loader is not possible in QEMU |
 | T9 | NAND lab of the flasher: all 30 phases, with the loader pair and the `table` commands. FIT lab passes | flasher `d965a5a1`, kernel `6d320f7` | The kernel is from the older commit because it must have no guard (M-12) |
 | T10 | Release image and image with both options build. `--writer` is `leb-change` in both, and the RAM device tree has no playback | `141cf5c3` | The two images with only one option on were not built. Their lab kernels were |
 | T11 | Handover check against the renewed fixture: 11 boots, 12 of 12 tests | `1325189e` | – |

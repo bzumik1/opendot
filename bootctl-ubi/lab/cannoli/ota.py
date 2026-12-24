@@ -22,6 +22,7 @@ CANNOLI_IMAGE = Path(os.environ.get("LAB_CANNOLI_KERNEL") or WORK / "kernel/out/
 NET_IMAGE = Path(os.environ.get("LAB_NET_IMAGE", ""))
 IMAGE = os.environ.get("LAB_QEMU_IMAGE", "")
 WRITABLE = os.environ.get("LAB_WRITABLE_DATA", "0") == "1"
+UBOOT = os.environ.get("LAB_UBOOT_UPDATES", "0") == "1"
 CONTROLLER = Path(os.environ.get("LAB_CONTROLLER") or WORK / "target-ota/debug/opendot-ota-controller")
 OTA_KEYS = REPO / "tools/ota-keys.sh"
 SIGN_PREFIX = b"opendot approved builds 1\0"
@@ -876,16 +877,19 @@ def keygen(path):
     return path
 
 
-def rssh(board, kind, stdin, command="x", identity=None, known=None):
+def ssh_line(board, kind, command="x", identity=None, known=None):
     d = board.state / "devices" / board.name / kind
-    args = [
+    return [
         "ssh", "-F", "/dev/null", "-T", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oHostKeyAlias=opendot",
         f"-oUserKnownHostsFile={known or d / 'known_hosts'}", "-oGlobalKnownHostsFile=/dev/null",
         "-oHostKeyAlgorithms=ssh-ed25519", "-oIdentitiesOnly=yes", "-oIdentityAgent=none", "-oConnectTimeout=20",
         "-oPreferredAuthentications=publickey", "-i", str(identity or d / "identity"), "-l", "root",
         "-p", str(board.relay.port), "127.0.0.1", command,
     ]
-    r = subprocess.run(args, input=stdin, capture_output=True, timeout=90)
+
+
+def rssh(board, kind, stdin, command="x", identity=None, known=None):
+    r = subprocess.run(ssh_line(board, kind, command, identity, known), input=stdin, capture_output=True, timeout=90)
     return r.returncode, (r.stdout + r.stderr).decode("utf-8", "replace")
 
 
@@ -1128,6 +1132,85 @@ def s7_busy(lab):
     return f"second install {second.get('error') or second}, control '{ctl.strip()[:60]}', installer '{ins.strip()[:60]}', first finished"
 
 
+class Transfer:
+    def __init__(self, board, first):
+        self.child = subprocess.Popen(ssh_line(board, "install"), stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      stderr=subprocess.STDOUT)
+        self.child.stdin.write(first)
+        self.child.stdin.flush()
+
+    def ended(self):
+        return self.child.poll() is not None
+
+    def end(self):
+        try:
+            text = self.child.communicate(timeout=90)[0].decode("utf-8", "replace")
+        except subprocess.TimeoutExpired:
+            self.child.kill()
+            raise
+        return self.child.returncode, text
+
+
+def one_of_two(b, order):
+    barrier = threading.Barrier(2)
+    both = {}
+
+    def begin(kind, late):
+        barrier.wait()
+        time.sleep(late)
+        both[kind] = Transfer(b, FIRST_BYTES[kind])
+
+    threads = [threading.Thread(target=begin, args=(kind, late)) for kind, late in order.items()]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    need(len(both) == 2, f"started {sorted(both)}")
+    try:
+        poll(lambda: any(t.ended() for t in both.values()), 90, "one of the two transfers refused", 0.05)
+        time.sleep(2)
+        lost = [kind for kind, t in both.items() if t.ended()]
+        need(len(lost) == 1, f"ended at once: {lost}")
+        code, text = both[lost[0]].end()
+        need(code != 0 and "another writer holds the volume" in text, f"{lost[0]} lost with {code} {text!r}")
+        won = next(kind for kind in both if kind != lost[0])
+        code, text = both[won].end()
+        need(code != 0 and CUT_SHORT[won] in text, f"{won} won and ended with {code} {text!r}")
+        return won
+    finally:
+        for t in both.values():
+            if not t.ended():
+                t.child.kill()
+
+
+def s10_loader(lab):
+    b, c = start_board(lab, "s10")
+    code, _ = b.exec("[ -e /sys/class/ubi/opendot_uboot ]")
+    need(code == 0, "the kernel has no U-Boot updates")
+    wins = {"system": 0, "loader": 0}
+    for lead in (0, 0, 0, 0, 0, 0, 1.0):
+        for first in wins:
+            wins[one_of_two(b, {kind: 0 if kind == first else lead for kind in wins})] += 1
+    check_fp(b, set())
+    need(all(wins.values()), f"one kind never won: {wins}")
+
+    held = Transfer(b, FIRST_BYTES["loader"])
+    poll(lambda: "busy" in rssh(b, "control", statement())[1], 60, "the loader transfer holds the volume", 0.2)
+    req = rid()
+    need(c.api(f"install {req} s10 1.1").get("ok"), "install refused")
+    time.sleep(20)
+    need(not held.ended(), "the loader transfer ended early")
+    need(c.api(f"result {req}").get("state") not in ("done", "failed"), "the update ended while the loader held the volume")
+    check_fp(b, set())
+    held.end()
+    poll(lambda: any(v["sent"] > 30000 for v in list(b.relay.conns.values())), 200, "transfer running", 0.05)
+    code, text = rssh(b, "install", FIRST_BYTES["loader"])
+    need(code != 0 and "another writer holds the volume" in text, f"loader during the update: {code} {text!r}")
+    finish_ok(c, req, "s10", "1.1")
+    check_fp(b, {"boot_b", "system_b", "cache"})
+    return f"14 pairs of transfers, 12 at the same moment: one writer each, wins {wins}, 1.1 waited for a loader transfer and finished"
+
+
 def s8_sound(lab):
     b, c = start_board(lab, "s8")
     b.sound_slot = "b"
@@ -1268,6 +1351,8 @@ def s9_data(lab):
     return f"1.1 into b, power cut in the write of 1.2 into a ({r['error']}), 1.2 into a, each during saves; stopped before the first write, whole files {first} {second} {third}, changed={','.join(moved)}"
 
 
+FIRST_BYTES = {"system": b"ODINSTALL1 ", "loader": b"opendot-uboot-bundle 1\n"}
+CUT_SHORT = {"system": "invalid install request", "loader": "the U-Boot manifest is cut or too long"}
 SCENARIOS = {"s1": s1_update, "s2": s2_rollback, "s2b": s2b_rollback, "s3": s3_cut, "s4": s4_images, "s5": s5_keys, "s6": s6_board, "s7": s7_busy, "s8": s8_sound}
 
 
@@ -1275,6 +1360,9 @@ GROUPS = [["s1", "s3", "s4", "s5", "s6", "s7"], ["s2", "s2b"], ["s8"]]
 if WRITABLE:
     SCENARIOS["s9"] = s9_data
     GROUPS.append(["s9"])
+if UBOOT:
+    SCENARIOS["s10"] = s10_loader
+    GROUPS.append(["s10"])
 
 
 def run_one(lab, name, failed):

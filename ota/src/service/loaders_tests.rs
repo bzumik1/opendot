@@ -2,8 +2,8 @@ use std::cell::{Cell, RefCell};
 use std::env;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Barrier, OnceLock};
 use std::thread;
 
 use bootctl::confirm::{Nonce, SIGNATURE_BYTES, SigningKey};
@@ -424,6 +424,51 @@ fn a_panicking_loader_worker_stops_the_service_and_keeps_its_job() {
         bench.reopened().job().map(|j| j.version).as_deref(),
         Some("2026.10-2")
     );
+}
+
+#[test]
+fn a_system_and_a_loader_update_at_the_same_moment_give_one_job() {
+    const ROUNDS: usize = 200;
+    let mut systems = 0;
+    let mut loaders = 0;
+    for _ in 0..ROUNDS {
+        let bench = Bench::new(&[1, 2]);
+        let service = &bench.service;
+        let barrier = Barrier::new(2);
+        let (system, loader) = thread::scope(|s| {
+            let system = s.spawn(|| {
+                let request = request();
+                barrier.wait();
+                service.install(&request, "one", "1.0")
+            });
+            let loader = s.spawn(|| {
+                let request = request();
+                barrier.wait();
+                service.install_loader(&request, "one", "2026.10-2")
+            });
+            (system.join().unwrap(), loader.join().unwrap())
+        });
+        let jobs = |bench: &Bench| {
+            let inner = bench.service.lock();
+            (
+                inner.journal.entries().job("one").is_some(),
+                inner.loaders.entries().job("one").is_some(),
+            )
+        };
+        let want = match (system, loader) {
+            (Ok(()), Err(Denied::Busy)) => (true, false),
+            (Err(Denied::Busy), Ok(())) => (false, true),
+            both => panic!("{both:?}"),
+        };
+        assert_eq!(jobs(&bench), want);
+        assert_eq!(service.install(&request(), "one", "1.0"), Err(Denied::Busy));
+        assert_eq!(bench.install("2026.10-2"), Err(Denied::Busy));
+        let bench = bench.reopened();
+        assert_eq!(jobs(&bench), want);
+        systems += usize::from(want.0);
+        loaders += usize::from(want.1);
+    }
+    println!("the system update won {systems} times, the loader update {loaders} times");
 }
 
 #[test]

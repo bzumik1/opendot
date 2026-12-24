@@ -29,6 +29,7 @@ sh bootctl-ubi/lab/cannoli/run.sh s1 s4
 - `LAB_QEMU_IMAGE` is the container image with QEMU that the other labs use.
 - `LAB_WRITER` selects the slot writer of the guest's installers: `leb-change` (the default, as in the image) or `volume-update`. `build-guest.sh` asks each built installer with `--writer` and stops when it disagrees. The [comparison of the two](ota-ebch-hardening.md#the-lab) is a lab of its own.
 - `LAB_WRITABLE_DATA=1` builds the guest of an image with [writable userdata](writable-userdata.md): the real `S42opendot-data` and `opendot-data-save`, started before `S45opendot-ota`. All cases then allow `userdata` to change too, and `s9` runs in addition. It needs a kernel with the `userdata` option.
+- `LAB_UBOOT_UPDATES=1` runs `s10` in addition. It needs a kernel with the `uboot` option.
 - `LAB_GUARD_OPTIONS` names the options of the write guard that `build-kernel.sh` switches on: `userdata`, `uboot` (patch `0019`) or `"userdata uboot"`; none by default. Use a different `LAB_CANNOLI_OUT` for each kernel, and `LAB_CANNOLI_KERNEL` to run it.
 - `LAB_CANNOLI_OUT` moves the output from `out/ubi-lab-cannoli`, `LAB_CANNOLI_KERNEL` names another kernel and `LAB_BLOCKS` sets the size of the system images in blocks of 4096 bytes (64 by default).
 
@@ -50,6 +51,7 @@ The host reads the synthetic NAND before and after the update and compares the c
 | `s7` | A second writer during a transfer | A second update, a control request and a second installer are refused as busy, and the first update finishes. |
 | `s8` | The device tree of the trial describes a sound card and the kernel has none. The network and the agent work | The unit reports no reach and refuses the commit, the watchdog ends the trial between 285 s and 360 s, the next boot is A with `trial-failed` and the job fails with `trial_failed`. |
 | `s9` | Only with `LAB_WRITABLE_DATA=1`. A program saves `/data/opendot/room-temp.conf` without a pause while 1.1 goes into B, while the power is cut at the first write of 1.2 into A, and while 1.2 goes into A again | The kernel log says `opendot-data: read-only: stopped` before the first write to the slot or the record, `userdata` does not change after that write, and after every restart the saved file is one whole version, at least as new as the last acknowledged save. `/data` is read-only in the trial and writable after the plain restart. |
+| `s10` | Only with `LAB_UBOOT_UPDATES=1`. A system transfer and a loader transfer reach the installer together: 12 pairs at the same moment and 2 with one second between them, each opened with only its first bytes. Then 1.1 is requested while a loader transfer holds the volume, and a loader transfer is tried while 1.1 is being written | Each pair has exactly one writer, the other transfer is refused with `another writer holds the volume`, each kind wins at least once and no volume changes. 1.1 waits for the loader transfer and is then installed; the loader transfer during the update is refused. Only `boot_b`, `system_b` and `cache` changed |
 
 ## Results
 
@@ -67,6 +69,8 @@ On 23 December 2026 the lab ran on the integrated tree with the final patch `001
 | `49199881` | yes | on | 10 of 10 with `s9` |
 
 The first run of `s9` had failed for a real reason: the key bundle did not carry the mode of `opendot/`, so a unit enrolled as documented would have kept `/data` read-only. The [bundle](ota-keys.md) now sets it.
+
+On 24 December 2026 `s10` passed with the programs of `799b3ab6` and a kernel with the `uboot` option: 14 pairs, 6 won by the system update and 8 by the loader update. No case writes a complete U-Boot: that needs Amazon's BL2, which the lab does not have. The [U-Boot lab](uboot-wifi-ota.md) covers the writes of the loader with synthetic images.
 
 - In `s2` the watchdog ended the unconfirmed trial 328 s and 329 s after the start of the guest and U-Boot's code chose A with `trial-failed`.
 - `s1`, `s2`, `s2b`, `s3` and `s7` changed exactly `boot_b`, `system_b` and `cache`. So did the flipped image in `s4`. The controller's refusals in `s4` and the cases `s5` and `s6` changed no volume.
