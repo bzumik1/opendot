@@ -4,7 +4,7 @@ What makes an OpenDot build repeatable, what still stands in the way, and two of
 
 ## Build determinism
 
-The table is a reading of the build scripts at `42cc947` and of one existing image build. No image was built twice and compared (`E7-02`), so "fixed" below means that the input is pinned by the scripts, not that two builds were proven equal.
+The table is a reading of the build scripts at `42cc947` and of one existing image build. On 24 December 2026 the release image was built twice from a clean clone of `635bbed3` with `OPENDOT_OTA=1`, each time into its own new output directory, with the package sources copied from an earlier download, once with 6 jobs and once with 5. All nine files in `images/` are identical, and they are also the files of the v1.0 release image, which was built earlier in another work tree from `141cf5c3` (`system-cannoli-base.sqfs` `c2aea616...`, `Image` `13b2fd8d...`). All three builds ran on one host with the same build container image and the same sources, so they do not show what another host or a newly made container gives (`E7-02`).
 
 | Part | What fixes it | Where |
 | --- | --- | --- |
@@ -26,13 +26,13 @@ The table is a reading of the build scripts at `42cc947` and of one existing ima
 | Defect | Fix | Test |
 | --- | --- | --- |
 | `E7-01`: `tools/build-image.sh` compared only the commit of the Buildroot checkout. A checkout with local changes passed, and Buildroot then wrote a version with `-dirty` into `/etc/os-release` and built from sources that no pin describes. | After the commit check the script stops when `git status --porcelain` prints anything, and after `opendot_cannoli_defconfig` it stops when `make print-version` is not the pinned version. | `sh tools/test-build-image-pin.sh` (11 checks) |
-| `bootctl-ubi/lab/cannoli/ota.py` packed the lab ramdisk in the order in which `find` returned the files, which depends on the file system. The other lab scripts already sorted. | `find . -mindepth 1 \| LC_ALL=C sort \| cpio`, the form of the line above it. | None of its own. The Cannoli lab ([ota-device-lab.md](ota-device-lab.md)) was not run again for this one line. |
+| `bootctl-ubi/lab/cannoli/ota.py` packed the lab ramdisk in the order in which `find` returned the files, which depends on the file system. The other lab scripts already sorted. | `find . -mindepth 1 \| LC_ALL=C sort \| cpio`, the form of the line above it. | None of its own. Case `s10` of the Cannoli lab ([ota-device-lab.md](ota-device-lab.md)) ran with it on 24 December 2026 and passed; the other cases were not run again. |
 
 ### Open
 
 | Finding | State |
 | --- | --- |
-| `E7-02` | No two-build comparison. The apt packages of `buildroot/Containerfile` carry no versions, so the host tools can change between two container builds. |
+| `E7-02` | Two builds in the same container are identical, see above. Still open: the apt packages of `buildroot/Containerfile` carry no versions, so the host tools can change between two container builds, and no build on a second host was compared. |
 | `E7-03` | `ota/container/Containerfile` starts from `debian:trixie-slim`, a tag. The verifier reports it as `image-not-pinned`; the policy accepts it with this reason. |
 | `E7-05` | Buildroot's `legal-info` knows neither the echo64 patches nor OpenDot's own programs. The SBOM takes both from `tools/supply-chain/components.json` and the lock files. |
 | `E7-12` | CI installs Python packages by version, without hashes: `pip-unhashed`, accepted. |

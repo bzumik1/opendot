@@ -7,7 +7,7 @@ State of 23 December 2026 for the branch `t3-hp/integrated-v1-complete`. It answ
 | Question | Answer |
 |---|---|
 | Can the merged tree be built into a release image? | Yes, see [the image](#the-image) |
-| Do all labs of the audit pass on it? | Yes, in QEMU on synthetic NAND, with two limits: the runs are spread over several commits, and no run starts a system and a loader update at the same moment. See [the matrix](#test-matrix) |
+| Do all labs of the audit pass on it? | Yes, in QEMU on synthetic NAND, with two limits: the runs are spread over several commits, and no run writes a complete real loader next to a system update. See [the matrix](#test-matrix) |
 | May the image be flashed over USB on a unit with a verified way back? | Yes, after gate section A, with [Jakub's approval and the review](../CLAUDE.md#the-echos) |
 | May the image go to a unit without USB? | No. The hardware checks 0 to 7 come first |
 | May the port be sealed? | No. Sections A to E of the [gate checklist](ota-safety-audit.md#7-pre-sealing-gate-checklist) are open |
@@ -15,7 +15,7 @@ State of 23 December 2026 for the branch `t3-hp/integrated-v1-complete`. It answ
 
 ## The image
 
-Built from a clean clone of commit `141cf5c3` with `OPENDOT_OTA=1` and every other option at its default. A second clean build from commit `8bab129e` in another directory gave the same `SHA256SUMS`. No later commit changes a file that goes into the image, see [the proof](#why-the-image-of-141cf5c3-still-stands). The files are in `/workspace/od-integ2/out-rel/build/images` on the build machine and are not in git.
+Built from a clean clone of commit `141cf5c3` with `OPENDOT_OTA=1` and every other option at its default. A second clean build from commit `8bab129e` in another directory gave the same `SHA256SUMS`, and so did two more on 24 December 2026 from `635bbed3`, with 6 and with 5 jobs. No later commit changes a file that goes into the image, see [the proof](#why-the-image-of-141cf5c3-still-stands). The files are in `/workspace/od-integ2/out-rel/build/images` on the build machine and are not in git.
 
 | File | Bytes | SHA-256 |
 |---|---|---|
@@ -86,9 +86,9 @@ The audit asked for every row on one merged commit. The labs ran while the last 
 | T5 | ebch lab with `leb-change`, writable data 0 and 1: update of A and B, 46 cuts into slot A and 46 into slot B. No boot failure, no fallback, no lost slot (0/0/0) | `a2204c33`, `49199881` | – |
 | T6 | `/data` lab (T2, T3), and `s9`: a system update while a program saves, with U-Boot updates off and on | `49199881` | – |
 | T7 | All 35 cases of the U-Boot lab: 61,919 checks without writable data and 61,919 with it, no failure | `a2204c33` | – |
-| T8 | Busy refusal and the panic of a loader worker: unit tests of `ota` and `bootctl-ubi`. Loader update while a system update waits for its commit: two cases of the U-Boot lab. Both updates at the same moment: a unit test of the controller with 200 rounds, and `s10` of the [Cannoli lab](ota-device-lab.md) with 14 pairs, exactly one writer each | `8bab129e`, `a2204c33`, both at once `799b3ab6` | `s10` opens both transfers but completes only the system update. A complete write of a real loader is not possible in QEMU |
+| T8 | Busy refusal and the panic of a loader worker: unit tests of `ota` and `bootctl-ubi`. Loader update while a system update waits for its commit: two cases of the U-Boot lab. Both updates at the same moment: a unit test of the controller with 200 rounds, and `s10` of the [Cannoli lab](ota-device-lab.md) with 14 pairs, exactly one writer each. A stricter version of `s10` also proves that the controller was refused as busy and waited | `8bab129e`, `a2204c33`, both at once `799b3ab6`, stricter `s10` `4c7b3173` | `s10` opens both transfers but completes only the system update. A complete write of a real loader is not possible in QEMU |
 | T9 | NAND lab of the flasher: all 30 phases, with the loader pair and the `table` commands. FIT lab passes | flasher `d965a5a1`, kernel `6d320f7` | The kernel is from the older commit because it must have no guard (M-12) |
-| T10 | Release image and image with both options build. `--writer` is `leb-change` in both, and the RAM device tree has no playback | `141cf5c3` | The two images with only one option on were not built. Their lab kernels were |
+| T10 | Release image and image with both options build. `--writer` is `leb-change` in both, and the RAM device tree has no playback | `141cf5c3` | The two images with only one option on were built later from `799b3ab6`. The one with loader updates passes the image check. The check script of `799b3ab6` refuses every image with writable data; with the seventh argument that it has since then, the one with writable data passes too |
 | T11 | Handover check against the renewed fixture: 11 boots, 12 of 12 tests | `1325189e` | – |
 | T12 | Torn volume table and repair at attach: cases `D.table.*` of the guard lab | `a2204c33` | What BL2 does with a torn table is hardware check 7 |
 

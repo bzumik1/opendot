@@ -70,7 +70,7 @@ On 23 December 2026 the lab ran on the integrated tree with the final patch `001
 
 The first run of `s9` had failed for a real reason: the key bundle did not carry the mode of `opendot/`, so a unit enrolled as documented would have kept `/data` read-only. The [bundle](ota-keys.md) now sets it.
 
-On 24 December 2026 `s10` passed with the programs of `799b3ab6` and a kernel with the `uboot` option: 14 pairs, 6 won by the system update and 8 by the loader update. No case writes a complete U-Boot: that needs Amazon's BL2, which the lab does not have. The [U-Boot lab](uboot-wifi-ota.md) covers the writes of the loader with synthetic images.
+On 24 December 2026 `s10` passed at `4c7b3173`, whose device programs are those of `799b3ab6`, and a kernel with the `uboot` option: of the 12 pairs at the same moment the system update won 4 and the loader update 8. An earlier version of the case had failed because its own question for the state of the volume probably collided with the installer; the case now finds the holder without opening the volume. No case writes a complete U-Boot: that needs Amazon's BL2, which the lab does not have. The [U-Boot lab](uboot-wifi-ota.md) covers the writes of the loader with synthetic images.
 
 - In `s2` the watchdog ended the unconfirmed trial 328 s and 329 s after the start of the guest and U-Boot's code chose A with `trial-failed`.
 - `s1`, `s2`, `s2b`, `s3` and `s7` changed exactly `boot_b`, `system_b` and `cache`. So did the flipped image in `s4`. The controller's refusals in `s4` and the cases `s5` and `s6` changed no volume.
