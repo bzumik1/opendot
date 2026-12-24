@@ -882,23 +882,23 @@ class LegalInfo(Case):
         self.assertEqual(
             found,
             [
-                ("license-not-allowed", "legal-info/host-manifest.csv", "flex"),
-                ("license-not-allowed", "legal-info/manifest.csv", "autoconf"),
-                ("license-not-allowed", "legal-info/manifest.csv", "busybox"),
+                ("license-not-allowed", "legal-info/host-manifest.csv", "flex 1.0"),
+                ("license-not-allowed", "legal-info/manifest.csv", "autoconf 1.0"),
+                ("license-not-allowed", "legal-info/manifest.csv", "busybox 1.0"),
             ],
         )
 
     def test_unknown(self):
         found = self.judged([("scripts", "unknown"), ("pkgconf", "pkgconf license"), ("blob", "PROPRIETARY"), ("empty", "")])
-        self.assertEqual(found, [("license-unknown", "legal-info/manifest.csv", name) for name in ("blob", "empty", "pkgconf", "scripts")])
+        self.assertEqual(found, [("license-unknown", "legal-info/manifest.csv", f"{name} 1.0") for name in ("blob", "empty", "pkgconf", "scripts")])
 
     def test_non_commercial_and_no_derivatives(self):
         found = self.judged([("model", "CC-BY-NC-4.0"), ("font", "GPL-2.0, CC-BY-ND-4.0 (artwork)")])
-        self.assertEqual(found, [("license-no-derivatives", "legal-info/manifest.csv", "font"), ("license-non-commercial", "legal-info/manifest.csv", "model")])
+        self.assertEqual(found, [("license-no-derivatives", "legal-info/manifest.csv", "font 1.0"), ("license-non-commercial", "legal-info/manifest.csv", "model 1.0")])
 
     def test_same_package_in_both_manifests(self):
         found = self.judged([("tool", "MPL-2.0")], [("tool", "MPL-2.0")])
-        self.assertEqual(found, [("license-not-allowed", "legal-info/host-manifest.csv", "tool"), ("license-not-allowed", "legal-info/manifest.csv", "tool")])
+        self.assertEqual(found, [("license-not-allowed", "legal-info/host-manifest.csv", "tool 1.0"), ("license-not-allowed", "legal-info/manifest.csv", "tool 1.0")])
 
     def test_directory_that_cannot_be_read_fails(self):
         self.tree()
@@ -914,11 +914,18 @@ class LegalInfo(Case):
             self.found(directory)
 
     def test_accepted_entries_wait_for_the_directory(self):
-        accepted = [{"rule": "license-not-allowed", "path": "legal-info/manifest.csv", "subject": "busybox", "reason": "the bzip2 licence has no SPDX identifier"}]
+        accepted = [{"rule": "license-not-allowed", "path": "legal-info/manifest.csv", "subject": "busybox 1.0", "reason": "the bzip2 licence has no SPDX identifier"}]
         self.tree(accepted=accepted)
         self.assertEqual(self.found(), [])
-        self.assertEqual(self.records(self.legal([("busybox", "GPL-2.0, bzip2-1.0.4")])), ([], [{"rule": "license-not-allowed", "path": "legal-info/manifest.csv", "subject": "busybox", "detail": "bzip2-1.0.4 in 'GPL-2.0, bzip2-1.0.4'", "lines": [], "reason": accepted[0]["reason"]}]))
-        self.assertEqual(self.found(self.legal([("busybox", "GPL-2.0")])), [("accepted-stale", "legal-info/manifest.csv", "busybox")])
+        self.assertEqual(self.records(self.legal([("busybox", "GPL-2.0, bzip2-1.0.4")])), ([], [{"rule": "license-not-allowed", "path": "legal-info/manifest.csv", "subject": "busybox 1.0", "detail": "bzip2-1.0.4 in 'GPL-2.0, bzip2-1.0.4'", "lines": [], "reason": accepted[0]["reason"]}]))
+        self.assertEqual(self.found(self.legal([("busybox", "GPL-2.0")])), [("accepted-stale", "legal-info/manifest.csv", "busybox 1.0")])
+        directory = self.legal([("busybox", "GPL-2.0, bzip2-1.0.4")])
+        manifest = directory / "manifest.csv"
+        manifest.write_text(manifest.read_text().replace('"busybox","1.0"', '"busybox","1.1"'))
+        self.assertEqual(
+            self.found(directory),
+            [("accepted-stale", "legal-info/manifest.csv", "busybox 1.0"), ("license-not-allowed", "legal-info/manifest.csv", "busybox 1.1")],
+        )
 
 
 class Disclosures(Case):
@@ -1168,7 +1175,7 @@ class CommandLine(Case):
         self.tree()
         self.assertEqual(self.main("--legal-info", str(self.legal([("zlib", "Zlib")])))[0], 0)
         status, _, errors = self.main("--legal-info", str(self.legal([("blob", "unknown")])))
-        self.assertEqual((status, errors), (1, "FAIL license-unknown legal-info/manifest.csv blob: unknown in 'unknown'\n"))
+        self.assertEqual((status, errors), (1, "FAIL license-unknown legal-info/manifest.csv blob 1.0: unknown in 'unknown'\n"))
         self.assertEqual(self.main("--legal-info", str(self.root / "missing"))[0], 2)
 
     def test_report(self):

@@ -1054,7 +1054,7 @@ def check_legal_info(report, directory, policy):
         for row in rows[1:]:
             if len(row) != len(MANIFEST_HEADER):
                 fail(f"{path} has a row with {len(row)} fields")
-            judge(report, path, row[0], row[2], buildroot_expression(row[2]), set(licenses["buildroot"]), set(licenses["exceptions"]))
+            judge(report, path, f"{row[0]} {row[1]}".strip(), row[2], buildroot_expression(row[2]), set(licenses["buildroot"]), set(licenses["exceptions"]))
 
 
 def check_disclosures(report, root, files, policy, policy_path):
