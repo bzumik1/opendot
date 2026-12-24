@@ -149,7 +149,9 @@ Outside the crates, `custom_components/`, the scripts in `tools/`, the init scri
 
 ### Registry crates
 
-The five lockfiles contain 89 packages from crates.io. All declare a licence, and none is under the GPL, LGPL or MPL without another choice. "Linked into" was read with `cargo tree --target aarch64-unknown-linux-musl -e normal`: "agent" means every agent, "HTTPS" the feature `announce-https`, "Improv" `ul9-improv` and `ul9-ring`, and "observer" the read-only boot observer. The rest serve builds, tests, the update controller or other systems.
+The repository has 15 lock files with 207 packages from crates.io. [`tools/supply-chain/crate-licenses.json`](../tools/supply-chain/crate-licenses.json) lists every one with its licence and its use, and [reproducible-sbom.md](reproducible-sbom.md) describes how that table is made and checked. All declare a licence, and none is under the GPL or LGPL without another choice. One is under the MPL without another choice: `serialport` 4.10.1 (MPL-2.0) in `tools/opendot-flasher`, a program for the owner's computer. It is not in the image. Whoever publishes a binary of that program has to say where the source of `serialport` is.
+
+The table below covers the crates of the root workspace, `bootctl-ubi` and its lab programs: 90 packages. "Linked into" was read with `cargo tree --target aarch64-unknown-linux-musl -e normal`: "agent" means every agent, "HTTPS" the feature `announce-https`, "Improv" `ul9-improv` and `ul9-ring`, and "observer" the read-only boot observer. The rest serve builds, tests, the update controller or other systems.
 
 | Licence | Linked into | Packages |
 |---|---|---|
@@ -170,6 +172,7 @@ The five lockfiles contain 89 packages from crates.io. All declare a licence, an
 | MIT OR Apache-2.0 | HTTPS | once_cell 1.21.4, rustls-pki-types 1.16.0 |
 | MIT OR Apache-2.0 | HTTPS, Improv | getrandom 0.2.17 |
 | MIT OR Apache-2.0 | agent | aead 0.6.1, base64 0.22.1, chacha20 0.10.2, cipher 0.5.2, inout 0.2.6, universal-hash 0.6.1 |
+| MIT OR Apache-2.0 | update programs | sha1 0.11.0 |
 | MIT OR Apache-2.0 | agent, observer | block-buffer 0.12.3, cfg-if 1.0.5, cpufeatures 0.3.2, crypto-common 0.2.2, digest 0.11.3, getrandom 0.4.4, hybrid-array 0.4.16, libc 0.2.191, sha2 0.11.3, typenum 1.20.1 |
 | MIT OR Apache-2.0 | build, test or other target | arrayvec 0.7.9, blake2 0.11.0, cc 1.15.0, cpubits 0.1.1, curve25519-dalek-derive 0.1.1, ff 0.14.0, find-msvc-tools 0.1.18, group 0.14.0, hkdf 0.13.0, hmac 0.13.0, num-traits 0.2.19, proc-macro2 1.0.107, quote 1.0.47, rand_core 0.10.1, rustc_version 0.4.1, rustversion 1.0.23, semver 1.0.28, serde 1.0.230, serde_core 1.0.230, serde_derive 1.0.230, shlex 2.0.1, syn 2.0.119, syn 3.0.10, windows-sys 0.52.0, windows-targets 0.52.6, windows_aarch64_gnullvm 0.52.6, windows_aarch64_msvc 0.52.6, windows_i686_gnu 0.52.6, windows_i686_gnullvm 0.52.6, windows_i686_msvc 0.52.6, windows_x86_64_gnu 0.52.6, windows_x86_64_gnullvm 0.52.6, windows_x86_64_msvc 0.52.6 |
 | MIT OR Apache-2.0 OR BSD-1-Clause | build, test or other target | fiat-crypto 0.3.0 |

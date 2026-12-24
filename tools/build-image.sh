@@ -215,7 +215,15 @@ docker run --rm \
 			echo "Buildroot $BUILDROOT_VERSION is not commit $BUILDROOT_COMMIT" >&2
 			exit 1
 		}
+		[ -z "$(git -C "$src" status --porcelain)" ] || {
+			echo "Buildroot $BUILDROOT_VERSION in $src has local changes" >&2
+			exit 1
+		}
 		make -s -C "$src" O=/out/build BR2_EXTERNAL=/opendot/buildroot opendot_cannoli_defconfig
+		[ "$(make -s -C "$src" O=/out/build print-version)" = "$BUILDROOT_VERSION" ] || {
+			echo "Buildroot does not report version $BUILDROOT_VERSION" >&2
+			exit 1
+		}
 		set --
 		if [ "$OPENDOT_MUTE_DIAG" = 1 ]; then
 			set -- "$@" /opendot/tools/micprobe/kernel/mute-diag.fragment

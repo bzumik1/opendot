@@ -158,7 +158,7 @@ class Guest:
             shutil.copy(dtb, extra / "dtb")
         script = (
             "(cd /root-ro && find . | LC_ALL=C sort | cpio -o -H newc --quiet -R 0:0 > /run/initrd);"
-            "(cd /extra && find . -mindepth 1 | cpio -o -H newc --quiet -R 0:0 >> /run/initrd);"
+            "(cd /extra && find . -mindepth 1 | LC_ALL=C sort | cpio -o -H newc --quiet -R 0:0 >> /run/initrd);"
             "set --; [ -f /extra/dtb ] && set -- -dtb /extra/dtb;"
             'exec timeout -k 10 "$LIMIT" qemu-system-aarch64 -M virt,gic-version=3 -cpu cortex-a55 -smp 1 -m 1088M '
             "-object memory-backend-file,id=ram,size=1088M,mem-path=/ram/ram,share=on "
