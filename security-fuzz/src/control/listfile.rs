@@ -62,9 +62,21 @@ pub fn run(data: &[u8]) {
     let held_mode = source.pick(&[0o600, 0o644, 0o400, 0o666]);
     let stale_mode = source.pick(&[0o600, 0o644, 0o400, 0o000]);
     let fresh = source.block().to_vec();
+    let locked = source.byte() % 4 == 1;
     lay(&path, held_kind, &held, held_mode, &outside);
     lay(&staged, stale_kind, &stale, stale_mode, &outside);
     let before = names(directory);
+    if locked && fs::metadata(directory).unwrap().uid() != 0 {
+        let kept = fs::read(&staged).ok();
+        fs::set_permissions(directory, fs::Permissions::from_mode(0o555)).unwrap();
+        let found = listfile::stage(&path, &fresh);
+        fs::set_permissions(directory, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(found.is_err(), "a list was staged where nothing may change");
+        assert_eq!(fs::read(&staged).ok(), kept);
+        assert_eq!(names(directory), before);
+        assert_eq!(fs::read(&outside).unwrap(), b"outside");
+        return;
+    }
     let found = listfile::stage(&path, &fresh);
     if stale_kind == Kind::Directory {
         assert!(found.is_err(), "a directory was taken for a stale file");

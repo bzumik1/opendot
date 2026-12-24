@@ -196,6 +196,7 @@ pub const TARGETS: &[Target] = &[
     target("control_relay", control::relay::run, 1024 * KIB, 6 * KIB),
     target("control_serve", control::serve::run, 1024 * KIB, 4 * KIB),
     target("control_daemon", control::daemon::run, 8192 * KIB, 2 * KIB),
+    target("control_loader", control::loader::run, 32 * 1024 * KIB, 64),
     target("uboot_receive", uboot::receive::run, 32 * 1024 * KIB, 16),
     target("console_lines", console::probe::lines, 256 * KIB, 2 * KIB),
     target("name_file", name_file::probe::contents, 64 * KIB, 256),

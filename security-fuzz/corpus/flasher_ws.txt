@@ -10,3 +10,4 @@ closed-none-kept-out-alive 00
 e-wifi-the-wi-fi-name-must-be-0-to-0-bytes-and-the-password 4d6f07bb255d811b39cbf0c9ec90d86c14875c58ffa05ec56d0ae2683304fe6b7cb693bfc7cf972d225daa5c6420bb34d5e5a57dd694ade16b58c32c98811115b540b4a1
 e-args-the-message-is-not-known c0595c1ee5fafc3b573254f539e917ff3c952b7002a05c915ace3511
 closed-some-0-admitted-dropped e60dada08dc95b326d00233446
+an-upload-of-u-boot-copy-b-is-handed-on-once-and-not-for-another-page ff0000000000ffff000103616263ff

@@ -94,12 +94,7 @@ fn line(source: &mut Source) -> Line {
         format!("up={up}"),
         format!("mac={mac}"),
     ];
-    let mut whole = own == nonce
-        && matches!(slot, "a" | "b")
-        && (ended || !reason.is_empty())
-        && uboot
-            .as_ref()
-            .is_none_or(|build| ended || !build.is_empty());
+    let mut whole = own == nonce && matches!(slot, "a" | "b") && (ended || !reason.is_empty());
     match source.byte() {
         0..8 => {
             let at = source.below(fields.len());
@@ -124,6 +119,9 @@ fn line(source: &mut Source) -> Line {
         }
         _ => {}
     }
+    whole &= uboot
+        .as_ref()
+        .is_none_or(|build| ended || !build.is_empty());
     let body = format!("{own} {}", fields.join(" "));
     let mut sum = sha(body.as_bytes())[..8].to_owned();
     let mut sent = body.clone();

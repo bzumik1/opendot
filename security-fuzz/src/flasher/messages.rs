@@ -7,9 +7,20 @@ const TAGS: [&str; 8] = [
 ];
 const LINKS: [&str; 3] = ["none", "fastboot", "serial"];
 const MODES: [&str; 3] = ["import", "no-updates", "generate"];
-const INPUT: [&str; 11] = [
-    "confirm", "report", "cut", "phrase", "versionA", "versionB", "ubootSha", "mac", "name",
-    "approver", "off",
+const INPUT: [&str; 13] = [
+    "confirm",
+    "report",
+    "cut",
+    "phrase",
+    "versionA",
+    "versionB",
+    "ubootSha",
+    "ubootShaA",
+    "ubootShaB",
+    "mac",
+    "name",
+    "approver",
+    "off",
 ];
 const WORDS: [&str; 40] = [
     "type",
@@ -302,6 +313,8 @@ fn shaped(input: &StepInput) -> Value {
         "versionA": input.version_a,
         "versionB": input.version_b,
         "ubootSha": input.uboot_sha,
+        "ubootShaA": input.uboot_sha_a,
+        "ubootShaB": input.uboot_sha_b,
         "mac": input.mac,
         "name": input.name,
         "approver": input.approver,

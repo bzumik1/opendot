@@ -31,12 +31,12 @@ const GUARDS: [&str; 12] = [
     "",
 ];
 
-struct Bundle {
-    manifest: Manifest,
-    signed: Vec<u8>,
-    forged: Vec<u8>,
-    a: Vec<u8>,
-    b: Vec<u8>,
+pub(crate) struct Bundle {
+    pub(crate) manifest: Manifest,
+    pub(crate) signed: Vec<u8>,
+    pub(crate) forged: Vec<u8>,
+    pub(crate) a: Vec<u8>,
+    pub(crate) b: Vec<u8>,
 }
 
 struct Kit {
@@ -47,7 +47,7 @@ struct Kit {
     bundles: Vec<Bundle>,
 }
 
-fn bundle(sequence: u32, label: &str, fill: u8, key: &[u8]) -> Bundle {
+pub(crate) fn bundle(sequence: u32, label: &str, fill: u8, key: &[u8]) -> Bundle {
     let b = Plan::plain(Slot::B, sequence, label, fill, key)
         .build()
         .image;

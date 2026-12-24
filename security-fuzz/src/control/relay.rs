@@ -84,6 +84,15 @@ pub fn run(data: &[u8]) {
     let socket = scratch.path().join("s");
     let broken = relay::answer(&socket, Err(io::ErrorKind::InvalidData.into()));
     assert_eq!(broken, Reply::refused(MALFORMED));
+    let reason = String::from_utf8_lossy(&request).into_owned();
+    for reply in [Reply::Refused(reason.clone()), Reply::Uncertain(reason)] {
+        let line = reply.line().into_bytes();
+        assert_eq!(
+            expected(&line),
+            Some(line),
+            "a reply was written that the relay would not pass on"
+        );
+    }
     match mode {
         0 => {
             let unavailable = relay::relay(&socket, &request, Duration::from_secs(5));

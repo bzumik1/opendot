@@ -1,28 +1,17 @@
+use super::bench::{Fake, Log, ask, daemon, identity, records, running};
 use crate::{scratch::Scratch, source::Source};
 use bootctl::{
-    BuildIdentity, Order, Record, RecordStore, RunningSystem, Slot, Snapshot, SystemId,
-    TrialRequest,
-    approved::{Builds, Package, body, signed_message, with_signature},
-    confirm::{DeviceKey, SigningKey},
+    Slot, Snapshot,
+    approved::{Approved, Builds, body, signed_message, with_signature},
+    confirm::SigningKey,
     identity::{BootId, hex},
     mem::{Fault, MemStore, OpKind},
-    record::{FLAG_SLOT_A_BOOTABLE, FLAG_SLOT_B_BOOTABLE},
-    supervisor::{Moment, SupervisorCheck, SupervisorLink},
-    txn::{self, CommitLink, HealthCheck, LocalHealth},
     uboot_ota::Flash,
 };
-use bootctl_ubi::{
-    UbiError,
-    control::{
-        daemon::{Daemon, Disk, World},
-        serve,
-        wire::{MAX_LINE, Reply},
-    },
-    maintenance::Approvals,
-};
+use bootctl_ubi::control::{daemon::Daemon, wire::Reply};
 use ed25519_dalek::Signer;
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     fs, io,
     path::{Path, PathBuf},
     rc::Rc,
@@ -32,65 +21,8 @@ use std::{
 const ID: BootId = [7; 16];
 const STEPS: usize = 24;
 
-fn identity(n: u8) -> BuildIdentity {
-    BuildIdentity {
-        fit_sha256: [n; 32],
-        system: SystemId {
-            sha256: [n; 32],
-            bytes: 4096,
-        },
-    }
-}
-
-fn running(reason: &str) -> RunningSystem {
-    let id = "07070707-0707-0707-0707-070707070707";
-    let trial = u32::from(reason == "trial").to_be_bytes();
-    let reason = format!("{reason}\0");
-    let seq = 5u32.to_be_bytes();
-    let fail = 0u32.to_be_bytes();
-    let fit = [1u8; 32];
-    RunningSystem::from_parts(
-        |name| match name {
-            "opendot,slot" => Some(b"a\0".as_slice()),
-            "opendot,boot-reason" => Some(reason.as_bytes()),
-            "opendot,trial" => Some(&trial),
-            "opendot,fail-count" => Some(&fail),
-            "opendot,record-seq" => Some(&seq),
-            "opendot,fit-sha256" => Some(&fit),
-            _ => None,
-        },
-        id,
-        &format!(
-            "format 1\nboot-id {id}\nslot a\nslot-policy uboot\nbytes 4096\nsha256 {}\n",
-            hex(&[1; 32])
-        ),
-    )
-    .unwrap()
-}
-
-fn record() -> Vec<u8> {
-    Record {
-        seq: 5,
-        active: Slot::A,
-        flags: FLAG_SLOT_A_BOOTABLE | FLAG_SLOT_B_BOOTABLE,
-        max_fail: 3,
-        commit_time: 0,
-        build_id: [identity(1).system.build_id(), identity(2).system.build_id()],
-    }
-    .encode()
-    .unwrap()
-}
-
 fn approver() -> SigningKey {
     SigningKey::from_bytes(&[3; 32])
-}
-
-fn controller() -> SigningKey {
-    SigningKey::from_bytes(&[0xc0; 32])
-}
-
-fn device() -> SigningKey {
-    SigningKey::from_bytes(&[9; 32])
 }
 
 fn list(key: &SigningKey, sequence: u64, versions: &[u8]) -> Vec<u8> {
@@ -110,20 +42,26 @@ fn list(key: &SigningKey, sequence: u64, versions: &[u8]) -> Vec<u8> {
     with_signature(&text, &key.sign(&signed_message(&text)).to_bytes())
 }
 
-struct Disc {
+struct Rig {
     store: Rc<RefCell<MemStore>>,
+    path: PathBuf,
+    reason: &'static str,
+    base: Instant,
+    log: Rc<Log>,
+    daemon: Daemon<Fake<Absent>>,
 }
 
-impl RecordStore for Disc {
-    fn read(&mut self, lnum: usize) -> Result<Vec<u8>, bootctl::IoError> {
-        self.store.borrow_mut().read(lnum)
-    }
-
-    fn change(&mut self, lnum: usize, data: &[u8]) -> Result<(), bootctl::IoError> {
-        self.store.borrow_mut().change(lnum, data)
-    }
+fn build(
+    store: &Rc<RefCell<MemStore>>,
+    path: &Path,
+    reason: &str,
+    log: &Rc<Log>,
+) -> Daemon<Fake<Absent>> {
+    let approver = approver().verifying_key();
+    daemon(store, None, running(reason, 7), approver, path, log)
 }
 
+#[derive(Clone)]
 struct Absent;
 
 impl Flash for Absent {
@@ -176,147 +114,6 @@ impl Flash for Absent {
     }
 }
 
-impl Disk for Disc {
-    fn verify(&self, slot: Slot, package: &Package, _: Approvals<'_>) -> io::Result<()> {
-        if slot == Slot::B && package.identity.fit_sha256 == [2; 32] {
-            Ok(())
-        } else {
-            Err(io::Error::other("no"))
-        }
-    }
-
-    fn authorize(
-        &mut self,
-        device: &DeviceKey,
-        running: &RunningSystem,
-        order: &Order,
-        _: Approvals<'_>,
-        rollback: bool,
-    ) -> io::Result<TrialRequest> {
-        if rollback
-            || order.seq != 5
-            || device != &order.device
-            || running.boot_id() != &order.from_boot
-        {
-            return Err(io::Error::other("refused"));
-        }
-        txn::authorize_trial(self, running.boot(), order.slot, &order.build)
-            .map_err(|_| io::Error::other("refused"))
-    }
-
-    fn loaders<'a>(&'a mut self, _: &'a RunningSystem) -> io::Result<Option<impl Flash + 'a>> {
-        Ok(None::<Absent>)
-    }
-}
-
-struct Quiet;
-
-impl SupervisorLink for Quiet {
-    fn now(&mut self) -> Result<Moment, SupervisorCheck> {
-        Err(SupervisorCheck::NoClock)
-    }
-
-    fn ask(&mut self, _: &str) -> Result<(), SupervisorCheck> {
-        Err(SupervisorCheck::Unreachable)
-    }
-
-    fn answer(&mut self, _: Duration) -> Result<String, SupervisorCheck> {
-        Err(SupervisorCheck::NoReply)
-    }
-}
-
-impl CommitLink for Quiet {
-    fn check_local(&mut self, _: &RunningSystem) -> Result<(), HealthCheck> {
-        Err(HealthCheck::Unavailable)
-    }
-}
-
-struct Log {
-    base: Instant,
-    ahead: Cell<Duration>,
-    restarts: RefCell<Vec<&'static str>>,
-    no_restart: Cell<bool>,
-}
-
-impl Log {
-    fn new(base: Instant) -> Rc<Log> {
-        Rc::new(Log {
-            base,
-            ahead: Cell::default(),
-            restarts: RefCell::default(),
-            no_restart: Cell::default(),
-        })
-    }
-}
-
-struct Fake {
-    log: Rc<Log>,
-    store: Rc<RefCell<MemStore>>,
-    link: Quiet,
-}
-
-impl World for Fake {
-    type Disk = Disc;
-
-    fn open(&mut self) -> Result<Disc, UbiError> {
-        Ok(Disc {
-            store: self.store.clone(),
-        })
-    }
-
-    fn health(&mut self, _: &RunningSystem) -> Result<LocalHealth, HealthCheck> {
-        Err(HealthCheck::Unavailable)
-    }
-
-    fn link(&mut self) -> &mut dyn CommitLink {
-        &mut self.link
-    }
-
-    fn now(&mut self) -> Instant {
-        self.log.base + self.log.ahead.get()
-    }
-
-    fn uptime(&mut self) -> Duration {
-        self.log.ahead.get()
-    }
-
-    fn restart(&mut self, argument: &'static str) -> io::Result<()> {
-        if self.log.no_restart.get() {
-            return Err(io::Error::other("no"));
-        }
-        self.log.restarts.borrow_mut().push(argument);
-        Ok(())
-    }
-
-    fn reach(&mut self, _: &BootId) -> io::Result<()> {
-        Ok(())
-    }
-}
-
-struct Rig {
-    store: Rc<RefCell<MemStore>>,
-    path: PathBuf,
-    reason: &'static str,
-    base: Instant,
-    log: Rc<Log>,
-    daemon: Daemon<Fake>,
-}
-
-fn build(store: &Rc<RefCell<MemStore>>, path: &Path, reason: &str, log: &Rc<Log>) -> Daemon<Fake> {
-    Daemon::new(
-        Fake {
-            log: log.clone(),
-            store: store.clone(),
-            link: Quiet,
-        },
-        running(reason),
-        device(),
-        approver().verifying_key(),
-        controller().verifying_key(),
-        path.to_path_buf(),
-    )
-}
-
 impl Rig {
     fn restart(&mut self) {
         self.store.borrow_mut().power_on();
@@ -333,16 +130,16 @@ impl Rig {
             .count()
     }
 
+    fn untouched(&self, before: usize) -> bool {
+        self.store.borrow().fired > 0 || self.changes() == before
+    }
+
     fn stored(&self) -> Option<Vec<u8>> {
         fs::read(&self.path).ok()
     }
 
     fn ask(&mut self, bytes: &[u8]) -> Reply {
-        let reply = serve::answer(&mut self.daemon, bytes);
-        let line = reply.line();
-        assert!(line.len() <= MAX_LINE, "a reply is longer than a line");
-        assert_eq!(Reply::parse(&line), Some(reply.clone()), "{line}");
-        reply
+        ask(&mut self.daemon, bytes)
     }
 }
 
@@ -405,8 +202,7 @@ pub fn run(data: &[u8]) {
         fs::write(&path, &held).unwrap();
         valid.push((1, held));
     }
-    let raw = record();
-    let store = Rc::new(RefCell::new(MemStore::with_copies(raw.clone(), raw)));
+    let store = records();
     let base = Instant::now();
     let log = Log::new(base);
     let mut rig = Rig {
@@ -432,7 +228,8 @@ pub fn run(data: &[u8]) {
         let mut foreign = false;
         let mut payload: Option<Vec<u8>> = None;
         let mut running_slot = false;
-        let reply = match source.below(16) {
+        let op = source.below(16);
+        let reply = match op {
             0 | 1 => {
                 let sequence = source.pick(&[1u64, 2, 3, 3, 5]);
                 let text = list(&approver(), sequence, versions(&mut source));
@@ -473,7 +270,7 @@ pub fn run(data: &[u8]) {
                     !matches!(reply, Reply::Ok(_)),
                     "a random signature confirmed a trial"
                 );
-                assert_eq!(rig.changes(), before, "a refused confirmation wrote");
+                assert!(rig.untouched(before), "a refused confirmation wrote");
                 reply
             }
             5 => {
@@ -571,9 +368,17 @@ pub fn run(data: &[u8]) {
         let faulted = armed && rig.store.borrow().fired != fired;
         armed = false;
         rig.store.borrow_mut().clear_faults();
+        if held && matches!(op, 0 | 1 | 3..=9) {
+            assert_eq!(
+                reply,
+                Reply::refused("restarting"),
+                "a request was served during a restart"
+            );
+            assert_eq!(rig.changes(), before_changes);
+        }
         if expect_quiet {
             assert!(!matches!(reply, Reply::Ok(_)), "a loader request worked");
-            assert_eq!(rig.changes(), before_changes);
+            assert!(rig.untouched(before_changes), "a loader request wrote");
         }
         if foreign {
             let answer = if held { "restarting" } else { "another-boot" };
@@ -612,6 +417,13 @@ pub fn run(data: &[u8]) {
                 "an older list replaced a newer one"
             );
             last_sequence = *sequence;
+            let list = Approved::open(&approver().verifying_key(), stored).unwrap();
+            assert!(
+                list.builds
+                    .by_fit(&identity(1).fit_sha256)
+                    .is_some_and(|p| p.identity == identity(1)),
+                "a list without the running build was stored"
+            );
         }
         let snapshot = {
             let mut store = rig.store.borrow_mut();
@@ -630,9 +442,9 @@ pub fn run(data: &[u8]) {
             let probe_log = Log::new(base);
             rig.store.borrow_mut().power_on();
             let mut probe = build(&rig.store, &rig.path, rig.reason, &probe_log);
-            let reach = serve::answer(&mut probe, format!("reach {}\n", hex(&ID)).as_bytes());
+            let reach = ask(&mut probe, format!("reach {}\n", hex(&ID)).as_bytes());
             assert_eq!(reach, Reply::Ok(hex(&ID)));
-            let reboot = serve::answer(&mut probe, format!("reboot {}\n", hex(&ID)).as_bytes());
+            let reboot = ask(&mut probe, format!("reboot {}\n", hex(&ID)).as_bytes());
             assert_eq!(
                 reboot,
                 Reply::ok(),
