@@ -12,6 +12,7 @@ use std::time::Duration;
 
 pub const HELPER: &str = include_str!("../../../../web-flasher/shared/od1.sh");
 const DATA_CHARS: usize = 508;
+const INFO_LINES: usize = 64;
 
 #[derive(Clone, Debug)]
 pub struct Hello {
@@ -387,6 +388,9 @@ impl Od1 {
                 if reply[0] == "OK" {
                     break;
                 }
+                if out.len() >= INFO_LINES {
+                    return Err(damaged());
+                }
                 out.push(Mtd {
                     index: number(reply.get(1))? as u32,
                     size: number(reply.get(2))?,
@@ -567,6 +571,9 @@ impl Od1 {
                             return Err(broken());
                         }
                         body.push_str(&line);
+                        if body.len() as u64 > length.div_ceil(3) * 4 {
+                            return Err(broken());
+                        }
                     }
                     let decoded = STANDARD.decode(body.as_bytes()).map_err(|_| broken())?;
                     if decoded.len() as u64 != length || sha(&decoded) != sum {
@@ -599,10 +606,14 @@ impl Od1 {
                 length.to_string(),
             ];
             let pending = od.request(&words, Some(Duration::from_secs(120)))?;
+            let pages = length.div_ceil(od.plan.limits.page as u64);
             let mut ecc = Vec::new();
             loop {
                 let reply = od.next(&pending)?;
                 if reply[0] == "ECC" {
+                    if ecc.len() as u64 >= pages {
+                        return Err(damaged());
+                    }
                     ecc.push(hex_offset(reply.get(1))?);
                 } else {
                     return Ok(NandRead {
@@ -621,9 +632,14 @@ impl Od1 {
             let (state, finished, last) = self.retry(|od| {
                 let pending = od.request(&["poll".to_owned()], None)?;
                 let mut last = String::new();
+                let mut logged = 0;
                 loop {
                     let reply = od.next(&pending)?;
                     if reply[0] == "LOG" {
+                        if logged >= INFO_LINES {
+                            return Err(damaged());
+                        }
+                        logged += 1;
                         last = reply[1..].join(" ");
                     } else {
                         return Ok((
@@ -734,6 +750,84 @@ mod tests {
         fn receive(&mut self, _buffer: &mut [u8], _limit: Duration) -> io::Result<usize> {
             Ok(0)
         }
+    }
+
+    struct Canned {
+        answer: Vec<String>,
+        out: VecDeque<u8>,
+    }
+
+    impl Port for Canned {
+        fn send(&mut self, data: &[u8]) -> io::Result<()> {
+            let text = String::from_utf8_lossy(data);
+            let Some(rest) = text.strip_prefix("sh /run/od1/od1.sh ") else {
+                return Ok(());
+            };
+            let mark = &rest[..16];
+            for line in &self.answer {
+                let line = match line.strip_prefix(':') {
+                    Some(raw) => format!("{raw}\n"),
+                    None => format!("OD1 {mark} {line}\n"),
+                };
+                self.out.extend(line.bytes());
+            }
+            Ok(())
+        }
+
+        fn receive(&mut self, buffer: &mut [u8], _limit: Duration) -> io::Result<usize> {
+            let count = self.out.len().min(buffer.len());
+            for (slot, byte) in buffer.iter_mut().zip(self.out.drain(..count)) {
+                *slot = byte;
+            }
+            Ok(count)
+        }
+    }
+
+    fn canned(head: &[&str], count: usize, line: &str, tail: &[&str]) -> Od1 {
+        let mut answer: Vec<String> = head.iter().map(|line| (*line).to_owned()).collect();
+        answer.extend(std::iter::repeat_n(line.to_owned(), count));
+        answer.extend(tail.iter().map(|line| (*line).to_owned()));
+        let mut plan = Plan::shipped();
+        plan.limits.retries = 1;
+        let port = Canned {
+            answer,
+            out: VecDeque::new(),
+        };
+        Od1::new(Box::new(port), Arc::new(plan), Tuning::default())
+    }
+
+    #[test]
+    fn no_more_than_64_mtd_lines() {
+        let answer = |count| canned(&[], count, "MTD 0 100 10 1 0 0x400 ubi0", &["OK"]).mtds();
+        assert_eq!(answer(64).unwrap().len(), 64);
+        assert_eq!(answer(65).unwrap_err().code, "E_HASH");
+    }
+
+    #[test]
+    fn no_more_ecc_lines_than_the_range_has_pages() {
+        let page = Plan::shipped().limits.page as u64;
+        let answer =
+            |count| canned(&[], count, "ECC 0x00001000", &["OK 8 aa"]).nand(7, 0, 2 * page);
+        assert_eq!(answer(2).unwrap().ecc, [4096, 4096]);
+        assert_eq!(answer(3).err().unwrap().code, "E_HASH");
+    }
+
+    #[test]
+    fn no_more_than_64_log_lines_before_the_state() {
+        let answer = |count| canned(&[], count, "LOG busy", &["OK none - 0"]).drain(&mut |_| {});
+        assert!(answer(64).unwrap().is_none());
+        assert_eq!(answer(65).unwrap_err().code, "E_HASH");
+    }
+
+    #[test]
+    fn no_more_data_lines_than_the_asked_bytes_need() {
+        let sum = sha(b"ABCDEF");
+        let head = format!("DATA 6 {sum}");
+        let whole =
+            canned(&[&head, ":QUJD", ":REVG"], 0, "", &["OK"]).get("f", 6, &sum, &mut |_| {});
+        assert_eq!(whole.unwrap(), b"ABCDEF");
+        let endless = canned(&[&head], 1000, ":QUJD", &[]).get("f", 6, &sum, &mut |_| {});
+        assert_eq!(endless.unwrap_err().code, "E_HASH");
     }
 
     #[test]

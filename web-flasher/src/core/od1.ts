@@ -43,8 +43,30 @@ export interface Tuning {
 
 const LINE = plan.limits.lineBytes
 const DATA_CHARS = 508
+const INFO_LINES = 64
 
 class Failed extends Stop {}
+
+const damaged = (): Failed => new Failed('E_HASH', 'The Echo sent a damaged answer.')
+
+const decimal = (word = ''): number => (/^\+?\d+$/.test(word) ? Number(word) : -1)
+
+const number = (word?: string): number => {
+  const value = decimal(word)
+  if (value < 0 || value >= 2 ** 64) throw damaged()
+  return value
+}
+
+const hexOffset = (word = ''): number => {
+  const value = /^0x[0-9a-fA-F]+$/.test(word) ? Number(word) : -1
+  if (value < 0 || !Number.isSafeInteger(value)) throw damaged()
+  return value
+}
+
+const exitCode = (word: string): number | null => {
+  const value = /^[+-]?\d+$/.test(word) ? Number(word) : NaN
+  return value >= -(2 ** 31) && value < 2 ** 31 ? value : null
+}
 
 export class Od1 {
   private readonly port: Port
@@ -228,14 +250,12 @@ export class Od1 {
       for (;;) {
         const reply = await next()
         if (reply[0] === 'OK') break
+        if (out.length >= INFO_LINES) throw damaged()
         const [, index, size, erase, write, oob, flags, name] = reply
         out.push({
-          index: Number(index), size: Number(size), erase: Number(erase), write: Number(write), oob: Number(oob),
+          index: number(index), size: number(size), erase: number(erase), write: number(write), oob: number(oob),
           flags: flags ?? '', name: name ?? '',
         })
-      }
-      if (out.some((mtd) => ![mtd.index, mtd.size, mtd.erase, mtd.write, mtd.oob].every(Number.isInteger))) {
-        throw new Failed('E_HASH', 'The Echo sent a damaged answer.')
       }
       return out.sort((a, b) => a.index - b.index)
     })
@@ -274,7 +294,7 @@ export class Od1 {
     }
     await this.send(utf8(`${block}.\n`))
     const reply = await next()
-    if (Number(reply[1]) !== offset + data.length) throw new Failed('E_HASH', 'The Echo sent a damaged answer.')
+    if (number(reply[1]) !== offset + data.length) throw damaged()
   }
 
   async put(file: string, source: Source, progress?: (done: number) => void): Promise<string> {
@@ -295,7 +315,7 @@ export class Od1 {
           try {
             await this.putChunk(file, offset, data)
           } catch (error) {
-            const have = error instanceof Failed && error.code === 'E_OFFSET' ? Number(error.message.split(' ').pop()) : -1
+            const have = error instanceof Failed && error.code === 'E_OFFSET' ? decimal(error.message.split(' ').pop()) : -1
             if (have !== offset + data.length) throw error
           }
           return offset + data.length
@@ -320,11 +340,13 @@ export class Od1 {
           const [kind, , sum] = await next()
           if (kind !== 'DATA') throw new Failed('E_HASH', 'The Echo sent a damaged answer.')
           const parts: string[] = []
+          let room = Math.ceil(length / 3) * 4
           for (;;) {
             const line = await this.line()
             const end = line.indexOf(`OD1 ${mark} `)
             if (end >= 0) break
-            if (!/^[A-Za-z0-9+/]+={0,2}$/.test(line)) throw new Failed('E_HASH', 'Data from the Echo was damaged.')
+            room -= line.length
+            if (room < 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(line)) throw new Failed('E_HASH', 'Data from the Echo was damaged.')
             parts.push(line)
           }
           let decoded: Bytes
@@ -351,8 +373,9 @@ export class Od1 {
       const ecc: number[] = []
       for (;;) {
         const reply = await next()
-        if (reply[0] === 'ECC') ecc.push(Number(reply[1]))
-        else return { size: Number(reply[1]), sha256: reply[2] ?? '', ecc }
+        if (reply[0] !== 'ECC') return { size: number(reply[1]), sha256: reply[2] ?? '', ecc }
+        if (ecc.length >= Math.ceil(length / plan.limits.page)) throw damaged()
+        ecc.push(hexOffset(reply[1]))
       }
     })
   }
@@ -364,23 +387,24 @@ export class Od1 {
       const polled = await this.retry(async () => {
         const { next } = await this.request(['poll'])
         let last = ''
-        for (;;) {
+        for (let logged = 0; ; logged++) {
           const reply = await next()
-          if (reply[0] === 'LOG') last = reply.slice(1).join(' ')
-          else return { state: reply[1] ?? '', code: reply[2] ?? '-', last }
+          if (reply[0] !== 'LOG') return { state: reply[1] ?? '', code: reply[2] ?? '-', last }
+          if (logged >= INFO_LINES) throw damaged()
+          last = reply.slice(1).join(' ')
         }
       })
       state = polled.state
       if (state === 'none') return null
       if (polled.last) onLine?.(polled.last)
       if (state === 'done' || state === 'lost') {
-        code = state === 'done' ? Number(polled.code) : null
+        code = state === 'done' ? exitCode(polled.code) : null
         break
       }
       await new Promise((resolve) => setTimeout(resolve, this.tuning.poll))
     }
     const info = await this.retry(async () => (await this.request(['log'])).next())
-    const data = await this.get('log', Number(info[1]), info[2] ?? '')
+    const data = await this.get('log', number(info[1]), info[2] ?? '')
     await this.retry(async () => (await this.request(['reap'])).next())
     const lines = new TextDecoder().decode(data).split('\n').filter((line) => line !== '')
     return { code, lines }
@@ -406,13 +430,13 @@ export class Od1 {
   async presave(): Promise<{ size: number; sha256: string; ota: boolean; mac: string | null }> {
     return this.retry(async () => {
       const reply = await (await this.request(['presave'], 60000)).next()
-      return { size: Number(reply[1]), sha256: reply[2] ?? '', ota: reply[3] === '1', mac: reply[4] === '-' ? null : (reply[4] ?? '') }
+      return { size: number(reply[1]), sha256: reply[2] ?? '', ota: reply[3] === '1', mac: reply[4] === '-' ? null : (reply[4] ?? '') }
     })
   }
 
   async helper(): Promise<Bytes> {
     const reply = await this.retry(async () => (await this.request(['helper'])).next())
-    return this.get('reboot_arg', Number(reply[1]), reply[2] ?? '')
+    return this.get('reboot_arg', number(reply[1]), reply[2] ?? '')
   }
 
   async reboot(): Promise<void> {

@@ -61,6 +61,7 @@ struct Desk {
     at: usize,
     tool: String,
     limit: usize,
+    page: usize,
     files: BTreeMap<String, Vec<u8>>,
     out: VecDeque<u8>,
     held: Vec<u8>,
@@ -178,11 +179,15 @@ impl Desk {
                 out.push(marked(&["OK"]));
                 out
             }
-            "nand" => vec![
-                marked(&["ECC", "0x1000"]),
-                marked(&["ECC", "0x3000"]),
-                marked(&["OK", words[3], &sha(b"nand")]),
-            ],
+            "nand" => {
+                let mut out: Vec<Reply> = ["0x1000", "0x3000"]
+                    .iter()
+                    .take(number(3).div_ceil(self.page))
+                    .map(|at| marked(&["ECC", at]))
+                    .collect();
+                out.push(marked(&["OK", words[3], &sha(b"nand")]));
+                out
+            }
             "poll" => match self.job {
                 None => vec![marked(&["OK", "none", "-", "0"])],
                 Some(0) => {
@@ -376,7 +381,7 @@ fn single(last: &[Vec<String>]) -> Result<&Vec<String>, String> {
 
 type Read = (u64, String, Vec<u64>);
 
-fn nand(last: &[Vec<String>]) -> Result<Read, String> {
+fn nand(last: &[Vec<String>], pages: u64) -> Result<Read, String> {
     let mut ecc = Vec::new();
     for words in last {
         if let Some(code) = failed(words) {
@@ -384,6 +389,9 @@ fn nand(last: &[Vec<String>]) -> Result<Read, String> {
         }
         if words[0] != "ECC" {
             return Ok((number(words.get(1))?, word(words, 2), ecc));
+        }
+        if ecc.len() as u64 >= pages {
+            return Err("E_HASH".to_owned());
         }
         let digits = words.get(1).and_then(|word| word.strip_prefix("0x"));
         ecc.push(
@@ -509,11 +517,14 @@ fn step(source: &mut Source, od: &mut Od1, desk: &Arc<Mutex<Desk>>) {
                 .nand(mtd, offset, length)
                 .map(|read| (read.size, read.sha256, read.ecc))
                 .map_err(|stop| stop.code);
+            let pages = length.div_ceil(look().page as u64);
             if clean {
-                assert_eq!(found, nand(&look().last));
+                assert_eq!(found, nand(&look().last, pages));
             }
             if clean && !look().tainted {
-                assert_eq!(found, Ok((length, sha(b"nand"), vec![0x1000, 0x3000])));
+                let most = pages.min(2) as usize;
+                let ecc = [0x1000, 0x3000][..most].to_vec();
+                assert_eq!(found, Ok((length, sha(b"nand"), ecc)));
             }
         }
         6 => {
@@ -602,6 +613,7 @@ pub fn od1(data: &[u8]) {
         at: 0,
         tool: plan.flash_tools[0].clone(),
         limit: plan.limits.line_bytes,
+        page: plan.limits.page,
         files,
         out: VecDeque::new(),
         held: Vec::new(),

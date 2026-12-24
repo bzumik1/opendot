@@ -38,7 +38,7 @@ const refused = (mtd: number) => ({ code: 'E_DEVICE', message: `The flash partit
 test.each([
   ['of exactly 4 GiB together are taken', ubiMtd, String(rest), { code: 'E_PASSED' }],
   ['of more than 4 GiB together are refused', ubiMtd, String(rest + peb), refused(ubiMtd)],
-  ['with a size that is no safe integer are refused', 1, '1e300', refused(1)],
+  ['with a size that is no safe integer are refused', 1, '10000000000000000000', refused(1)],
 ])('partitions %s', async (_, at, size, wanted) => {
   const sizes = Array.from({ length: mtdCount }, (__, index) => (index === at ? size : String(small)))
   await expect(runBackup(echo(sizes), new MemoryStore(), 'boot-one', () => {}, async () => {})).rejects.toMatchObject(wanted)

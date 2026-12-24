@@ -5,11 +5,15 @@ import { Od1, type Port } from '../../src/core/od1'
 import { plan } from '../../src/core/plan'
 import { bytesSource, READ_LIMIT } from '../../src/core/store'
 
-const make = (options: { flash?: string; helperOk?: boolean; silent?: boolean; stat?: string } = {}) => {
+type Answer = (words: string[]) => string[] | undefined
+
+const make = (options: { flash?: string; helperOk?: boolean; silent?: boolean; stat?: string; answer?: Answer } = {}) => {
   const sent: string[] = []
+  let mark = ''
   let listener: (data: Uint8Array) => void = () => {}
   let lost: () => void = () => {}
   const reply = (text: string): void => queueMicrotask(() => listener(utf8(text + '\r\n')))
+  const say = (lines: string[]): void => reply(lines.map((line) => (line.startsWith(':') ? line.slice(1) : `OD1 ${mark} ${line}`)).join('\r\n'))
   const port: Port = {
     send: async (data) => {
       const text = new TextDecoder().decode(data)
@@ -17,6 +21,7 @@ const make = (options: { flash?: string; helperOk?: boolean; silent?: boolean; s
         if (line === '' || line === '\u0003') continue
         sent.push(line)
         if (options.silent) continue
+        if (line === '.') return say(options.answer?.(['.']) ?? [])
         let found = /echo OD1B''([0-9a-f]+)$/.exec(line)
         if (found) return reply(`OD1B${found[1]}`)
         found = /echo OD1S''([0-9a-f]+)\./.exec(line)
@@ -27,6 +32,9 @@ const make = (options: { flash?: string; helperOk?: boolean; silent?: boolean; s
         if (found) {
           const words = (found[3] as string).split(' ')
           expect(sha(utf8(found[3] as string)).slice(0, 8)).toBe(found[2])
+          mark = found[1] as string
+          const scripted = options.answer?.(words)
+          if (scripted) return say(scripted)
           if (words[0] === 'hello') return reply(`OD1 ${found[1]} OK boot=11111111-2222-3333-4444-555555555555 mem=100 flash=${options.flash ?? plan.flashTools[0]} attached=0 rolling=none job=none`)
           if (words[0] === 'stat') return reply(`OD1 ${found[1]} ${options.stat ?? 'ERR E_NOFILE missing'}`)
           return reply(`OD1 ${found[1]} OK`)
@@ -43,6 +51,22 @@ const make = (options: { flash?: string; helperOk?: boolean; silent?: boolean; s
   }
   return { port, sent, drop: () => lost() }
 }
+
+const talk = (answers: Record<string, string[][]>) => {
+  const { port, sent } = make({
+    answer: (words) => {
+      const queue = answers[words[0] as string]
+      return queue && (queue.length > 1 ? queue.shift() : queue[0])
+    },
+  })
+  const asked = (command: string): number => sent.filter((line) => new RegExp(` [0-9a-f]{8} ${command}( |$)`).test(line)).length
+  return { od1: new Od1(port, { idle: 200, poll: 1 }), asked }
+}
+
+const lines = (count: number, line: string): string[] => Array.from({ length: count }, () => line)
+const EMPTY = sha(new Uint8Array())
+const SIX = sha(utf8('ABCDEF'))
+const MTD = ['MTD', '0', '100', '10', '1', '0', '0x400', 'ubi0']
 
 describe('Od1 line protocol', () => {
   test('start syncs, checks the helper and reads hello', async () => {
@@ -115,5 +139,92 @@ describe('Od1 line protocol', () => {
     const waiting = od1.hello()
     setTimeout(drop, 20)
     await expect(waiting).rejects.toMatchObject({ name: 'LinkLost' })
+  })
+})
+
+describe('Od1 answers of several lines', () => {
+  test.each(['0x', '0x12g4', '00001000', '-0x1000', '0x40000000000000', ''])('a damaged ECC offset "%s" is asked for again', async (offset) => {
+    const good = ['ECC 0x00001000', 'ECC 0x00002000', 'OK 8 aa']
+    const { od1, asked } = talk({ nand: [[`ECC ${offset}`, 'ECC 0x00002000', 'OK 8 aa'], good] })
+    await expect(od1.nand(7, 0, 8192)).resolves.toEqual({ size: 8, sha256: 'aa', ecc: [4096, 8192] })
+    expect(asked('nand')).toBe(2)
+  })
+
+  test('an ECC line that stays damaged stops the read', async () => {
+    const { od1, asked } = talk({ nand: [['ECC 0xzz', 'OK 8 aa']] })
+    await expect(od1.nand(7, 0, 8192)).rejects.toMatchObject({ code: 'E_HASH' })
+    expect(asked('nand')).toBe(plan.limits.retries)
+  })
+
+  test('no more ECC lines than the range has pages', async () => {
+    const answer = (count: number) => talk({ nand: [[...lines(count, 'ECC 0x00001000'), 'OK 8 aa']] }).od1.nand(7, 0, 2 * plan.limits.page)
+    await expect(answer(2)).resolves.toMatchObject({ ecc: [4096, 4096] })
+    await expect(answer(3)).rejects.toMatchObject({ code: 'E_HASH' })
+  })
+
+  test('no more than 64 MTD lines', async () => {
+    const answer = (count: number) => talk({ mtd: [[...lines(count, MTD.join(' ')), 'OK']] }).od1.mtds()
+    await expect(answer(64)).resolves.toHaveLength(64)
+    await expect(answer(65)).rejects.toMatchObject({ code: 'E_HASH' })
+  })
+
+  test('no more than 64 LOG lines before the state', async () => {
+    const answer = (count: number) => talk({ poll: [[...lines(count, 'LOG busy'), 'OK none - 0']] }).od1.drain()
+    await expect(answer(64)).resolves.toBeNull()
+    await expect(answer(65)).rejects.toMatchObject({ code: 'E_HASH' })
+  })
+
+  test('no more data lines than the asked bytes need', async () => {
+    const whole = talk({ get: [[`DATA 6 ${SIX}`, ':QUJD', ':REVG', 'OK']] })
+    await expect(whole.od1.get('f', 6, SIX)).resolves.toEqual(utf8('ABCDEF'))
+    const endless = talk({ get: [[`DATA 6 ${SIX}`, ...lines(1000, ':QUJD')]] })
+    await expect(endless.od1.get('f', 6, SIX)).rejects.toMatchObject({ code: 'E_HASH' })
+  })
+})
+
+describe('Od1 numbers from the device', () => {
+  test.each([[1, ''], [2, '0x100'], [3, '1e1'], [4, ''], [5, '-1']])('a damaged number in word %i of an MTD line, "%s", is refused', async (at, word) => {
+    const { od1 } = talk({ mtd: [[MTD.map((good, i) => (i === at ? word : good)).join(' '), 'OK']] })
+    await expect(od1.mtds()).rejects.toMatchObject({ code: 'E_HASH' })
+  })
+
+  test.each(['', '0x8', '8e0', '-8', '100000000000000000000'])('a damaged size "%s" of a NAND read is asked for again', async (size) => {
+    const { od1 } = talk({ nand: [[`OK ${size} aa`], ['OK 8 aa']] })
+    await expect(od1.nand(7, 0, 8192)).resolves.toMatchObject({ size: 8 })
+  })
+
+  test.each(['', '0x8', '8e0', '-8', '100000000000000000000'])('a damaged size "%s" of the saved settings is asked for again', async (size) => {
+    const { od1 } = talk({ presave: [[`OK ${size} aa 1 -`], ['OK 8 aa 1 -']] })
+    await expect(od1.presave()).resolves.toMatchObject({ size: 8 })
+  })
+
+  test.each([['', null], ['0x0', null], ['0.0', null], ['4294967296', null], ['0', 0], ['1', 1]])('the exit code "%s" reads as %s', async (word, code) => {
+    const { od1 } = talk({ poll: [[`OK done ${word} 0`]], log: [[`OK 0 ${EMPTY}`]] })
+    await expect(od1.drain()).resolves.toEqual({ code, lines: [] })
+  })
+
+  test('a damaged size of the job log is refused', async () => {
+    const { od1 } = talk({ poll: [['OK done 0 0']], log: [[`OK 0x0 ${EMPTY}`]] })
+    await expect(od1.drain()).rejects.toMatchObject({ code: 'E_HASH' })
+  })
+
+  test('a damaged size of the restart helper is refused', async () => {
+    const { od1 } = talk({ helper: [[`OK 0x0 ${EMPTY}`]] })
+    await expect(od1.helper()).rejects.toMatchObject({ code: 'E_HASH' })
+  })
+
+  test('a damaged size after a data block sends the block again', async () => {
+    const { od1, asked } = talk({
+      stat: [['ERR E_NOFILE f'], [`OK 6 ${SIX}`]],
+      put: [['READY'], ['ERR E_OFFSET have 6']],
+      '.': [['OK 0x6']],
+    })
+    await expect(od1.put('f', bytesSource(utf8('ABCDEF')))).resolves.toBe(SIX)
+    expect(asked('put')).toBe(2)
+  })
+
+  test('a damaged size in a refusal of a data block does not pass for the end of it', async () => {
+    const { od1 } = talk({ stat: [['ERR E_NOFILE f'], [`OK 6 ${SIX}`]], put: [['ERR E_OFFSET have 0x6']] })
+    await expect(od1.put('f', bytesSource(utf8('ABCDEF')))).rejects.toMatchObject({ code: 'E_OFFSET' })
   })
 })
