@@ -185,8 +185,8 @@ opendot-flash write boot_b /run/kit/boot_b.bin SHA256
 - Required, for both volumes: a line that begins with `writing`, and then `VERIFIED` with the size of the whole volume. **`already holds this file` is not a practised restore.** Note the hashes: they must be those of `$S/volumes/SHA256SUMS`.
 - `write` refuses the slot that the record in `cache` names as active. The plan expects this to be A. If `status` shows B, stop: the order of the plan does not fit this unit.
 - The system volume is a [large file for `put`](usb-flasher-kit.md#large-files-to-the-echo): note how long it takes, because the whole way back needs two of them.
-- `opendot-flash detach`, `sync`, `reboot -f`, and remove the power for 10 s. The unit is now as it was before the session, and it must start cold into slot A as before.
-- That start shows nothing about slot B. If the record from step 2 marks B as bootable and slot B started before the session, start it too, with the reboot helper and `try-b` as in step 5 of the plan. `/chosen/opendot,slot` must be `b`, and the unit returns to A by itself. Otherwise write down that the restored slot was read back but not started.
+- `opendot-flash detach`, `sync`, `reboot -f`, and remove the power for 10 s. Both slots and `cache` hold what they held before the session, and the unit must start cold into slot A as before.
+- That start shows nothing about slot B. If the record from step 2 marks B as bootable and slot B started before the session, start it too, with the reboot helper and `try-b` as in step 5 of the plan. `/chosen/opendot,slot` must be `b`. Then run `reboot`; it must come back in A. The old system has no 900 s limit: once `/run/opendot/reachable` exists, it stays in B until a restart. Without that file it resets by itself at about 320 s. If the record does not allow this start, write down that the restored slot was read back but not started.
 - Then start the flasher again, write the new `system_b` and `boot_b` once more, and go on with step 4.
 
 ## Checks 0 to 6
@@ -208,7 +208,7 @@ ssh root@ECHO 'umask 077; cat > /run/nand-check && chmod 700 /run/nand-check && 
 
 Compare the hash. Every command of it except `list` refuses unless the guard of the kernel is there. **That refusal is the safety of checks 4 and 5:** only the guard makes a forced move of `uboot_b` or of the volume table harmless. Never run such a request with another tool.
 
-Before and after each check:
+After check 1, and before and after each later check:
 
 ```sh
 ssh root@ECHO 'cat /sys/class/ubi/opendot_guard /sys/class/ubi/ubi0/ro_mode /sys/class/ubi/ubi0/bad_peb_count; cat /sys/class/ubi/ubi0_*/upd_marker /sys/class/ubi/ubi0_*/corrupted | sort | uniq -c; dmesg | grep -iE "ubi|nand" | grep -iE "error|warn|fail|corrupt" | grep -vE "corrupted PEBs: 0$" | tail -20'
@@ -289,13 +289,15 @@ If userdata is writable in this build, UBIFS changes `userdata` at every start. 
 
 ### Check 5: a refused volume update and three power cuts
 
+`nand-check` knows the guard only by its text, and an older guard with the same text may still accept the request. So before anything else, compare the kernel in `boot_*` with the release: its commit must be the one whose guard refuses every volume update ([ota-ebch-hardening.md](ota-ebch-hardening.md)), and it goes into the record of this check.
+
 **First the refusal**, on the slot that does not run:
 
 ```sh
 ssh root@ECHO /run/nand-check refused system_I
 ```
 
-It asks for a volume update as `ubiupdatevol` does. It must print that the kernel answered `EPERM`, that `upd_marker` is 0 and that both blocks of the volume table are unchanged. **Do not use `ubiupdatevol` itself:** should the guard fail, it would write on, and this program stops after the first answer. The program knows the guard only by its text, and an older guard with the same text may still accept the request. So first compare the kernel in `boot_*` with the release: its commit must be the one whose guard refuses every volume update ([ota-ebch-hardening.md](ota-ebch-hardening.md)), and it goes into the record of this check. But the damage would already be there: an accepted request wipes the volume and rewrites both blocks of the volume table. The program then prints `DANGER`. Leave the power on and ask for help as in check 4, because the table has moved and the volume of slot I has to be restored.
+It asks for a volume update as `ubiupdatevol` does. It must print that the kernel answered `EPERM`, that `upd_marker` is 0 and that both blocks of the volume table are unchanged. **Do not use `ubiupdatevol` itself:** should the guard fail, it would write on, and this program stops after the first answer. But the damage would already be there: an accepted request wipes the volume and rewrites both blocks of the volume table. The program then prints `DANGER`. Leave the power on and ask for help as in check 4, because the table has moved and the volume of slot I has to be restored.
 
 **Then the cuts.** Always: USB connected, the loader ready, the record in `cache` with both slots bootable, and one hand on the plug. After each cut leave the power off for 10 s, start cold, and look at the state as above. Then take a dump, `$S/cut-1` and so on, and compare it as below.
 

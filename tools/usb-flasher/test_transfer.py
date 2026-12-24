@@ -633,6 +633,22 @@ class TransferTest(Bench):
                     self.assertEqual({str(path): path.is_file() and path.read_bytes() for path in repo.rglob("*")}, kept)
                     (folder / name).unlink()
 
+    def test_unfinished_dump_never_continues_through_a_link(self):
+        repo, folder = self.repository(), self.dump_folder()
+        self.run_tool("dump", folder)
+        (folder / "SHA256SUMS").unlink()
+        (folder / "mtd0.bin").unlink()
+        for name in ("mtd0.bin.part", "mtd0.bin"):
+            for pointed in ("file", "missing"):
+                with self.subTest(name=name, pointed=pointed):
+                    (folder / name).symlink_to(repo / pointed)
+                    kept = {str(path): path.is_file() and path.read_bytes() for path in repo.rglob("*")}
+                    self.assertIn("holds a symbolic link", self.run_tool("dump", folder, status=1))
+                    self.assertEqual({str(path): path.is_file() and path.read_bytes() for path in repo.rglob("*")}, kept)
+                    (folder / name).unlink()
+        self.run_tool("dump", folder)
+        self.assert_dumped()
+
     def test_dump(self):
         out = self.run_tool("dump", self.dump_folder())
         self.assert_dumped()
