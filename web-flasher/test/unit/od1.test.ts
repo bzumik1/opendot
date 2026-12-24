@@ -143,7 +143,7 @@ describe('Od1 line protocol', () => {
 })
 
 describe('Od1 answers of several lines', () => {
-  test.each(['0x', '0x12g4', '00001000', '-0x1000', '0x40000000000000', ''])('a damaged ECC offset "%s" is asked for again', async (offset) => {
+  test.each(['0x', '0x+1f', '0x12g4', '00001000', '-0x1000', '0x40000000000000', ''])('a damaged ECC offset "%s" is asked for again', async (offset) => {
     const good = ['ECC 0x00001000', 'ECC 0x00002000', 'OK 8 aa']
     const { od1, asked } = talk({ nand: [[`ECC ${offset}`, 'ECC 0x00002000', 'OK 8 aa'], good] })
     await expect(od1.nand(7, 0, 8192)).resolves.toEqual({ size: 8, sha256: 'aa', ecc: [4096, 8192] })
@@ -180,6 +180,65 @@ describe('Od1 answers of several lines', () => {
     const endless = talk({ get: [[`DATA 6 ${SIX}`, ...lines(1000, ':QUJD')]] })
     await expect(endless.od1.get('f', 6, SIX)).rejects.toMatchObject({ code: 'E_HASH' })
   })
+})
+
+const flood = (echoNoise: string[], commandNoise: string[] = []) => {
+  let listener: (data: Uint8Array) => void = () => {}
+  const asked = { echo: 0, command: 0 }
+  const feed = (chunks: string[]): void => {
+    for (const chunk of chunks) setTimeout(() => listener(utf8(chunk)))
+  }
+  const port: Port = {
+    send: async (data) => {
+      const text = new TextDecoder().decode(data)
+      const echo = /echo OD1B''([0-9a-f]+)/.exec(text)?.[1]
+      const command = /od1\.sh ([0-9a-f]+) /.exec(text)?.[1]
+      if (echo) {
+        asked.echo++
+        feed([...echoNoise, `\r\nOD1B${echo}\r\n`])
+      }
+      if (command) {
+        asked.command++
+        feed([...commandNoise, `\r\nOD1 ${command} OK\r\n`])
+      }
+    },
+    onData: (next) => {
+      listener = next
+    },
+    onLost: () => {},
+    close: async () => {},
+  }
+  return { od1: new Od1(port), asked }
+}
+
+const noiseLines = (count: number): string[] =>
+  Array.from({ length: Math.ceil(count / 1024) }, (_, i) => 'noise\r\n'.repeat(Math.min(1024, count - i * 1024)))
+
+const noiseBytes = (count: number): string[] =>
+  Array.from({ length: Math.ceil(count / 16384) }, (_, i) => 'x'.repeat(Math.min(16384, count - i * 16384)))
+
+describe('Od1 waits that only get noise', () => {
+  test.each([
+    ['lines without the answer', noiseLines(65535), noiseLines(65536)],
+    ['bytes without an end of line', noiseBytes(1048576), noiseBytes(1048577)],
+  ])('%s end the wait', async (_, most, over) => {
+    const near = flood(most)
+    await near.od1.sync()
+    expect(near.asked.echo).toBe(1)
+    const past = flood(over)
+    await expect(past.od1.sync()).rejects.toMatchObject({ code: 'E_SHELL' })
+    expect(past.asked.echo).toBe(plan.limits.retries + 1)
+  }, 60000)
+
+  test('a command that only gets noise is asked a bounded number of times', async () => {
+    const noise = noiseLines(65537)
+    const shell = flood([], noise)
+    await expect(shell.od1.remove('f')).rejects.toMatchObject({ code: 'E_TIMEOUT' })
+    expect(shell.asked.command).toBe(plan.limits.retries)
+    const none = flood(noise, noise)
+    await expect(none.od1.remove('f')).rejects.toMatchObject({ code: 'E_SHELL' })
+    expect(none.asked).toEqual({ command: 1, echo: plan.limits.retries + 1 })
+  }, 60000)
 })
 
 describe('Od1 numbers from the device', () => {

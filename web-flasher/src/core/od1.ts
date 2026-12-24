@@ -44,10 +44,14 @@ export interface Tuning {
 const LINE = plan.limits.lineBytes
 const DATA_CHARS = 508
 const INFO_LINES = 64
+const NOISE_LINES = 65536
+const NOISE_BYTES = 1048576
 
 class Failed extends Stop {}
 
 const damaged = (): Failed => new Failed('E_HASH', 'The Echo sent a damaged answer.')
+
+const silent = (): Failed => new Failed('E_TIMEOUT', 'The Echo did not answer in time.')
 
 const decimal = (word = ''): number => (/^\+?\d+$/.test(word) ? Number(word) : -1)
 
@@ -73,6 +77,7 @@ export class Od1 {
   private readonly tuning: Tuning
   private lines: string[] = []
   private partial = ''
+  private received = 0
   private wake: () => void = () => {}
   private lost = false
   private readonly dir: string
@@ -89,6 +94,7 @@ export class Od1 {
   }
 
   private take(data: Uint8Array): void {
+    this.received += data.length
     let chunk = ''
     for (let i = 0; i < data.length; i += 8192) chunk += String.fromCharCode(...data.subarray(i, i + 8192))
     const pieces = (this.partial + chunk).split(/[\r\n]+/)
@@ -98,10 +104,12 @@ export class Od1 {
   }
 
   private async line(idle = this.tuning.idle): Promise<string> {
+    const from = this.received
     for (;;) {
       const next = this.lines.shift()
       if (next !== undefined) return next
       if (this.lost) throw new LinkLost()
+      if (this.received - from > NOISE_BYTES) throw silent()
       const before = this.partial.length
       const timedOut = await new Promise<boolean>((resolve) => {
         const timer = setTimeout(() => resolve(true), idle)
@@ -111,7 +119,7 @@ export class Od1 {
         }
       })
       if (timedOut && this.lines.length === 0 && this.partial.length === before) {
-        throw new Failed('E_TIMEOUT', 'The Echo did not answer in time.')
+        throw silent()
       }
     }
   }
@@ -134,11 +142,12 @@ export class Od1 {
   }
 
   private async until(marker: string, idle?: number): Promise<string> {
-    for (;;) {
+    for (let skipped = 0; skipped <= NOISE_LINES; skipped++) {
       const line = await this.line(idle)
       const at = line.indexOf(marker)
       if (at >= 0) return line.slice(at + marker.length)
     }
+    throw silent()
   }
 
   async sync(): Promise<void> {

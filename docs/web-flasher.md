@@ -238,7 +238,7 @@ host    od1 NONCE SUM COMMAND ARGUMENTS
 device  OD1 NONCE TYPE FIELDS
 ```
 
-`NONCE` is new for each request, so an answer to an older request is ignored. `SUM` is the first 8 hex digits of the SHA-256 of the command with its arguments; a damaged line is refused with `E_LINE` and changes nothing. The last answer line is `OK …` or `ERR CODE …`. Everything else on the line, such as kernel messages, is ignored.
+`NONCE` is new for each request, so an answer to an older request is ignored. `SUM` is the first 8 hex digits of the SHA-256 of the command with its arguments; a damaged line is refused with `E_LINE` and changes nothing. The last answer line is `OK …` or `ERR CODE …`. Everything else on the line, such as kernel messages, is ignored. The wait for a line with the answer also ends with `E_TIMEOUT` when 65536 other lines pass, or when more than 1 MiB arrives without an end of line, so that noise without a pause cannot hold the host.
 
 Start: the host sends Ctrl-C and resets the terminal, writes the script in short `printf` lines, compares its SHA-256 and only then uses it.
 

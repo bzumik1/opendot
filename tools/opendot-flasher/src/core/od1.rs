@@ -13,6 +13,8 @@ use std::time::Duration;
 pub const HELPER: &str = include_str!("../../../../web-flasher/shared/od1.sh");
 const DATA_CHARS: usize = 508;
 const INFO_LINES: usize = 64;
+const NOISE_LINES: usize = 65536;
+const NOISE_BYTES: usize = 1048576;
 
 #[derive(Clone, Debug)]
 pub struct Hello {
@@ -91,12 +93,17 @@ fn damaged() -> Stop {
     Stop::new("E_HASH", "The Echo sent a damaged answer.")
 }
 
+fn silent() -> Stop {
+    Stop::new("E_TIMEOUT", "The Echo did not answer in time.")
+}
+
 fn number(word: Option<&String>) -> Outcome<u64> {
     word.and_then(|word| word.parse().ok()).ok_or_else(damaged)
 }
 
 fn hex_offset(word: Option<&String>) -> Outcome<u64> {
     word.and_then(|word| word.strip_prefix("0x"))
+        .filter(|digits| digits.bytes().all(|b| b.is_ascii_hexdigit()))
         .and_then(|digits| u64::from_str_radix(digits, 16).ok())
         .ok_or_else(damaged)
 }
@@ -147,6 +154,7 @@ impl Od1 {
     fn line(&mut self, idle: Option<Duration>) -> Outcome<String> {
         let idle = idle.unwrap_or(self.tuning.idle);
         let mut buffer = vec![0u8; 16384];
+        let mut received = 0;
         loop {
             if let Some(next) = self.lines.pop_front() {
                 return Ok(next);
@@ -154,15 +162,19 @@ impl Od1 {
             if self.lost {
                 return Err(link_lost());
             }
+            if received > NOISE_BYTES {
+                return Err(silent());
+            }
             match self.port.receive(&mut buffer, idle) {
                 Err(_) => {
                     self.lost = true;
                     return Err(link_lost());
                 }
-                Ok(0) => {
-                    return Err(Stop::new("E_TIMEOUT", "The Echo did not answer in time."));
+                Ok(0) => return Err(silent()),
+                Ok(count) => {
+                    received += count;
+                    self.take(&buffer[..count]);
                 }
-                Ok(count) => self.take(&buffer[..count]),
             }
         }
     }
@@ -193,12 +205,13 @@ impl Od1 {
     }
 
     fn until(&mut self, marker: &str, idle: Option<Duration>) -> Outcome<String> {
-        loop {
+        for _ in 0..=NOISE_LINES {
             let line = self.line(idle)?;
             if let Some(at) = line.find(marker) {
                 return Ok(line[at + marker.len()..].to_owned());
             }
         }
+        Err(silent())
     }
 
     pub fn sync(&mut self) -> Outcome<()> {
@@ -760,16 +773,20 @@ mod tests {
     impl Port for Canned {
         fn send(&mut self, data: &[u8]) -> io::Result<()> {
             let text = String::from_utf8_lossy(data);
-            let Some(rest) = text.strip_prefix("sh /run/od1/od1.sh ") else {
+            let echo = text.strip_prefix("echo OD1B''");
+            let command = text.strip_prefix("sh /run/od1/od1.sh ");
+            let Some(mark) = echo.map(str::trim_end).or(command.map(|rest| &rest[..16])) else {
                 return Ok(());
             };
-            let mark = &rest[..16];
             for line in &self.answer {
                 let line = match line.strip_prefix(':') {
                     Some(raw) => format!("{raw}\n"),
                     None => format!("OD1 {mark} {line}\n"),
                 };
                 self.out.extend(line.bytes());
+            }
+            if echo.is_some() {
+                self.out.extend(format!("OD1B{mark}\n").bytes());
             }
             Ok(())
         }
@@ -828,6 +845,37 @@ mod tests {
         assert_eq!(whole.unwrap(), b"ABCDEF");
         let endless = canned(&[&head], 1000, ":QUJD", &[]).get("f", 6, &sum, &mut |_| {});
         assert_eq!(endless.unwrap_err().code, "E_HASH");
+    }
+
+    #[test]
+    fn lines_without_the_answer_end_the_wait() {
+        let mtds = |count| canned(&[], count, ":noise", &["OK"]).mtds();
+        assert!(mtds(NOISE_LINES).unwrap().is_empty());
+        assert_eq!(mtds(NOISE_LINES + 1).unwrap_err().code, "E_TIMEOUT");
+        let sync = |count| canned(&[], count, ":noise", &[]).sync();
+        sync(NOISE_LINES).unwrap();
+        assert_eq!(sync(NOISE_LINES + 1).unwrap_err().code, "E_SHELL");
+    }
+
+    #[test]
+    fn bytes_without_an_end_of_line_end_the_wait() {
+        let endless = |count| format!(":{}", "x".repeat(count));
+        let mtds = |count| canned(&[&endless(count)], 0, "", &["OK"]).mtds();
+        assert!(mtds(NOISE_BYTES).unwrap().is_empty());
+        let over = NOISE_BYTES + 2 * 16384;
+        assert_eq!(mtds(over).unwrap_err().code, "E_TIMEOUT");
+        let sync = |count| canned(&[&endless(count)], 0, "", &[]).sync();
+        sync(NOISE_BYTES).unwrap();
+        assert_eq!(sync(over).unwrap_err().code, "E_SHELL");
+    }
+
+    #[test]
+    fn an_ecc_offset_with_a_sign_is_refused() {
+        let page = Plan::shipped().limits.page as u64;
+        for offset in ["ECC 0x+1f", "ECC 0x-1f"] {
+            let stop = canned(&[offset], 0, "", &["OK 8 aa"]).nand(7, 0, page);
+            assert_eq!(stop.err().unwrap().code, "E_HASH");
+        }
     }
 
     #[test]
