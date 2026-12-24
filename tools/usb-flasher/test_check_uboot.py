@@ -86,6 +86,14 @@ class CheckUbootTest(unittest.TestCase):
                     self.assertIn("REFUSED", result.stderr)
                     self.assertIn(reasons[name], result.stderr)
 
+    def test_refuses_a_node_that_hides_another(self):
+        data = packed(container("shadow", (("conf-1@1", 2), ("conf-1", 3))))
+        self.assertIn("has a unit address", self.check(data).stderr)
+
+    def test_refuses_more_nodes_than_a_container_has(self):
+        data = packed(container("crowd", extra=[(f"signature-{number}", []) for number in range(30)]))
+        self.assertIn("more than 32 nodes", self.check(data).stderr)
+
     def test_accepts_a_stamped_pair(self):
         halves = pairs()
         for name in ("pair", "older"):
