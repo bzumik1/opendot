@@ -2,7 +2,7 @@ use crate::api::{Outcome, Port, Stop};
 use crate::core::bytes::{nonce, sha};
 use crate::core::plan::Plan;
 use crate::core::stop::link_lost;
-use crate::core::store::{Source, prefix_digest};
+use crate::core::store::{READ_LIMIT, Source, prefix_digest};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use std::collections::VecDeque;
@@ -528,8 +528,11 @@ impl Od1 {
         progress: &mut dyn FnMut(u64),
     ) -> Outcome<Vec<u8>> {
         let chunk = self.plan.limits.get_chunk as u64;
+        if size > READ_LIMIT {
+            return Err(damaged());
+        }
         for round in 1.. {
-            let mut out = Vec::with_capacity(size as usize);
+            let mut out = Vec::new();
             while (out.len() as u64) < size {
                 let offset = out.len() as u64;
                 let length = chunk.min(size - offset);
@@ -713,5 +716,36 @@ impl Od1 {
 
     pub fn reboot(&mut self) -> Outcome<()> {
         self.ask(&["reboot"], None).map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+
+    struct Silent;
+
+    impl Port for Silent {
+        fn send(&mut self, _data: &[u8]) -> io::Result<()> {
+            panic!("nothing may be asked for a file of an impossible size");
+        }
+
+        fn receive(&mut self, _buffer: &mut [u8], _limit: Duration) -> io::Result<usize> {
+            Ok(0)
+        }
+    }
+
+    #[test]
+    fn a_file_of_an_impossible_size_is_refused_before_any_memory_is_taken() {
+        let mut od = Od1::new(
+            Box::new(Silent),
+            Arc::new(Plan::shipped()),
+            Tuning::default(),
+        );
+        for size in [READ_LIMIT + 1, 1 << 40, u64::MAX] {
+            let stop = od.get("log", size, "", &mut |_| {}).unwrap_err();
+            assert_eq!(stop.code, "E_HASH");
+        }
     }
 }
