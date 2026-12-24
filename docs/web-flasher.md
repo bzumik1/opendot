@@ -269,6 +269,8 @@ A wrong hash or a silent line repeats the piece, up to 5 times. After a lost cab
 
 `opendot-flash` runs in its own session through `setsid`, with a log and an exit code in files. A lost cable or a closed tab does not stop a write that has begun. After reconnecting, the host finds the job, waits for its end and judges the result. Only one job can exist. A write counts only with exit code 0 **and** the line `VERIFIED VOLUME BYTES bytes SHA256, upd_marker 0, corrupted 0` with exactly the expected values. `write-pair` must print that line for each copy and then `VERIFIED PAIR uboot_a SHA256 uboot_b SHA256, one build for both slots`; `verify-pair` prints only the last one.
 
+A job has no known length, so neither host sets an end to it. An Echo that answers `running` for ever is polled for ever. The page shows the action as still running, with a bar without a value. Its label is the command, or the last line of the job's log once there is one. For a job that writes, and for a job found after a reconnect that has a log line, it also warns not to disconnect or cut the power. Every other action is refused, and the page has no cancel. Only the user ends the wait: close the tab in the direct mode, or press Ctrl-C twice at the companion. Neither stops a job on the Echo, and the next connection waits for it again. A job state other than `none`, `running`, `done` or `lost` is a damaged answer and is asked again.
+
 After a power cut the flasher is gone. The host first checks which content the volume of the present step has, and repeats the write if it is not the new one.
 
 ### Codes

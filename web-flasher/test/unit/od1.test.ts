@@ -174,6 +174,16 @@ describe('Od1 answers of several lines', () => {
     await expect(answer(65)).rejects.toMatchObject({ code: 'E_HASH' })
   })
 
+  test.each(['OK', 'OK idle - 0'])('a job state outside of the protocol, "%s", is a damaged answer', async (bad) => {
+    const answer = (count: number) => talk({ poll: [...Array.from({ length: count }, () => [bad]), ['OK none - 0']] })
+    const once = answer(1)
+    await expect(once.od1.drain()).resolves.toBeNull()
+    expect(once.asked('poll')).toBe(2)
+    const always = answer(plan.limits.retries)
+    await expect(always.od1.drain()).rejects.toMatchObject({ code: 'E_HASH' })
+    expect(always.asked('poll')).toBe(plan.limits.retries)
+  })
+
   test('no more data lines than the asked bytes need', async () => {
     const whole = talk({ get: [[`DATA 6 ${SIX}`, ':QUJD', ':REVG', 'OK']] })
     await expect(whole.od1.get('f', 6, SIX)).resolves.toEqual(utf8('ABCDEF'))

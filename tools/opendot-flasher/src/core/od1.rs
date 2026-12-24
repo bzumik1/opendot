@@ -15,6 +15,7 @@ const DATA_CHARS: usize = 508;
 const INFO_LINES: usize = 64;
 const NOISE_LINES: usize = 65536;
 const NOISE_BYTES: usize = 1048576;
+const JOB_STATES: [&str; 4] = ["none", "running", "done", "lost"];
 
 #[derive(Clone, Debug)]
 pub struct Hello {
@@ -373,7 +374,7 @@ impl Od1 {
                 && boot
                     .bytes()
                     .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f' | b'-'));
-            if !boot_ok || !["none", "running", "done", "lost"].contains(&job.as_str()) {
+            if !boot_ok || !JOB_STATES.contains(&job.as_str()) {
                 return Err(damaged());
             }
             let rolling = get("rolling")?;
@@ -655,8 +656,12 @@ impl Od1 {
                         logged += 1;
                         last = reply[1..].join(" ");
                     } else {
+                        let state = reply.get(1).cloned().unwrap_or_default();
+                        if !JOB_STATES.contains(&state.as_str()) {
+                            return Err(damaged());
+                        }
                         return Ok((
-                            reply.get(1).cloned().unwrap_or_default(),
+                            state,
                             reply.get(2).cloned().unwrap_or_else(|| "-".to_owned()),
                             last,
                         ));
@@ -766,7 +771,7 @@ mod tests {
     }
 
     struct Canned {
-        answer: Vec<String>,
+        answers: VecDeque<Vec<String>>,
         out: VecDeque<u8>,
     }
 
@@ -778,7 +783,7 @@ mod tests {
             let Some(mark) = echo.map(str::trim_end).or(command.map(|rest| &rest[..16])) else {
                 return Ok(());
             };
-            for line in &self.answer {
+            for line in &self.answers[0] {
                 let line = match line.strip_prefix(':') {
                     Some(raw) => format!("{raw}\n"),
                     None => format!("OD1 {mark} {line}\n"),
@@ -787,6 +792,8 @@ mod tests {
             }
             if echo.is_some() {
                 self.out.extend(format!("OD1B{mark}\n").bytes());
+            } else if self.answers.len() > 1 {
+                self.answers.pop_front();
             }
             Ok(())
         }
@@ -806,8 +813,12 @@ mod tests {
         answer.extend(tail.iter().map(|line| (*line).to_owned()));
         let mut plan = Plan::shipped();
         plan.limits.retries = 1;
+        scripted(vec![answer], plan)
+    }
+
+    fn scripted(answers: Vec<Vec<String>>, plan: Plan) -> Od1 {
         let port = Canned {
-            answer,
+            answers: answers.into(),
             out: VecDeque::new(),
         };
         Od1::new(Box::new(port), Arc::new(plan), Tuning::default())
@@ -834,6 +845,20 @@ mod tests {
         let answer = |count| canned(&[], count, "LOG busy", &["OK none - 0"]).drain(&mut |_| {});
         assert!(answer(64).unwrap().is_none());
         assert_eq!(answer(65).unwrap_err().code, "E_HASH");
+    }
+
+    #[test]
+    fn a_job_state_outside_of_the_protocol_is_a_damaged_answer() {
+        let retries = Plan::shipped().limits.retries;
+        for bad in ["OK", "OK idle - 0"] {
+            let answer = |count| {
+                let mut answers = vec![vec![bad.to_owned()]; count];
+                answers.push(vec!["OK none - 0".to_owned()]);
+                scripted(answers, Plan::shipped()).drain(&mut |_| {})
+            };
+            assert!(answer(1).unwrap().is_none());
+            assert_eq!(answer(retries).unwrap_err().code, "E_HASH");
+        }
     }
 
     #[test]

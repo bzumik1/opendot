@@ -46,6 +46,7 @@ const DATA_CHARS = 508
 const INFO_LINES = 64
 const NOISE_LINES = 65536
 const NOISE_BYTES = 1048576
+const JOB_STATES = ['none', 'running', 'done', 'lost']
 
 class Failed extends Stop {}
 
@@ -238,7 +239,7 @@ export class Od1 {
         return value
       }
       const job = get('job')
-      if (!/^[0-9a-f-]{36}$/.test(get('boot')) || !['none', 'running', 'done', 'lost'].includes(job)) {
+      if (!/^[0-9a-f-]{36}$/.test(get('boot')) || !JOB_STATES.includes(job)) {
         throw new Failed('E_HASH', 'The Echo sent a damaged answer.')
       }
       return {
@@ -398,7 +399,11 @@ export class Od1 {
         let last = ''
         for (let logged = 0; ; logged++) {
           const reply = await next()
-          if (reply[0] !== 'LOG') return { state: reply[1] ?? '', code: reply[2] ?? '-', last }
+          if (reply[0] !== 'LOG') {
+            const state = reply[1] ?? ''
+            if (!JOB_STATES.includes(state)) throw damaged()
+            return { state, code: reply[2] ?? '-', last }
+          }
           if (logged >= INFO_LINES) throw damaged()
           last = reply.slice(1).join(' ')
         }
