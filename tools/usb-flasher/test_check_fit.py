@@ -1,18 +1,66 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
+import gzip
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
+import sys
 import tempfile
 import unittest
+from unittest import mock
 
 HERE = Path(__file__).resolve().parent
-BUILD = Path(os.environ["OPENDOT_KIT_BUILD"])
-KIT = Path(os.environ["OPENDOT_KIT_DIR"])
+sys.path.insert(0, str(HERE))
+import check_fit
+
+BUILD = Path(os.environ.get("OPENDOT_KIT_BUILD", ""))
+KIT = Path(os.environ.get("OPENDOT_KIT_DIR", ""))
 UBI0 = "partition@340000"
 
 
+def initramfs(name=b"init\0", spoil=None):
+    entry = check_fit.RAM_FIT["entry"]
+    first = bytearray(entry(1, 0o100755, "init", b"#!/bin/sh\n"))
+    first[110:110 + len(name)] = name
+    if spoil:
+        first[spoil[0]:spoil[0] + len(spoil[1])] = spoil[1]
+    return bytes(first) + entry(0, 0, "TRAILER!!!")
+
+
+class CheckFitInputTest(unittest.TestCase):
+    def test_header_fields_only_python_reads_as_numbers(self):
+        self.assertEqual(list(check_fit.entries(initramfs())), ["init"])
+        for field in (b"+0000000", b"-0000000", b" 0000000", b"0_000000", b"0x000000"):
+            with self.subTest(field), self.assertRaisesRegex(ValueError, "damaged initramfs header"):
+                check_fit.entries(initramfs(spoil=(22, field)))
+
+    def test_name_that_linux_reads_otherwise(self):
+        for name in (b"inits", b"in\0t\0"):
+            with self.subTest(name), self.assertRaisesRegex(ValueError, "damaged name"):
+                check_fit.entries(initramfs(name))
+
+    def test_program_headers_behind_the_file(self):
+        head = bytearray(64)
+        head[:7] = b"\x7fELF\x02\x01\x01"
+        struct.pack_into("<HH", head, 16, 2, 183)
+        struct.pack_into("<Q", head, 32, 1 << 63)
+        struct.pack_into("<HH", head, 54, 56, 1)
+        with self.assertRaisesRegex(ValueError, "cut in its program headers"):
+            check_fit.elf("tool", bytes(head), True)
+
+    def test_compressed_data(self):
+        data = gzip.compress(bytes(4096))
+        self.assertEqual(check_fit.unpack(data, "kernel"), bytes(4096))
+        for damaged in (data[:-1], data + data, data + b"x"):
+            with self.subTest(len(damaged)), self.assertRaisesRegex(ValueError, "not one whole gzip stream"):
+                check_fit.unpack(damaged, "kernel")
+        with mock.patch.object(check_fit, "IMAGE_LIMIT", 4095), self.assertRaisesRegex(ValueError, "too large"):
+            check_fit.unpack(data, "kernel")
+
+
+@unittest.skipUnless("OPENDOT_KIT_BUILD" in os.environ and "OPENDOT_KIT_DIR" in os.environ, "needs a built kit")
 class CheckFitTest(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
