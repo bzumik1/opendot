@@ -1155,6 +1155,13 @@ def refuses_as_busy(b):
     return "busy" in rssh(b, "control", statement())[1]
 
 
+def wait_until_held(b, transfer, kind):
+    poll(lambda: transfer.ended() or b.exec(INSTALLER_HAS_VOLUME)[0] == 0, 20, f"the {kind} transfer opens the volume", 0.2)
+    if transfer.ended():
+        raise LabError(f"the {kind} transfer ended too early: {transfer.end()}")
+    need(refuses_as_busy(b), f"the volume is not busy during the {kind} transfer")
+
+
 def one_of_two(b, first=None):
     barrier = threading.Barrier(2)
     both = {}
@@ -1166,7 +1173,7 @@ def one_of_two(b, first=None):
     try:
         if first:
             both[first] = Transfer(b, FIRST_BYTES[first])
-            poll(lambda: refuses_as_busy(b), 25, f"the {first} transfer holds the volume", 0.2)
+            wait_until_held(b, both[first], first)
             second = next(kind for kind in FIRST_BYTES if kind != first)
             both[second] = Transfer(b, FIRST_BYTES[second])
         else:
@@ -1206,7 +1213,7 @@ def s10_loader(lab):
     check_fp(b, set())
 
     held = Transfer(b, FIRST_BYTES["loader"])
-    poll(lambda: refuses_as_busy(b), 25, "the loader transfer holds the volume", 0.2)
+    wait_until_held(b, held, "loader")
     req = rid()
     before = b.relay.opened
     need(c.api(f"install {req} s10 1.1").get("ok"), "install refused")
@@ -1366,6 +1373,10 @@ def s9_data(lab):
 
 
 FIRST_BYTES = {"system": b"ODINSTALL1 ", "loader": b"opendot-uboot-bundle 1\n"}
+INSTALLER_HAS_VOLUME = (
+    "(for p in /proc/[0-9]*; do case $(readlink $p/exe) in */opendot-ubi-install)"
+    " ls -l $p/fd | grep -q ubi && exit 0;; esac; done; exit 1) 2>/dev/null"
+)
 CUT_SHORT = {"system": "invalid install request", "loader": "the U-Boot manifest is cut or too long"}
 SCENARIOS = {"s1": s1_update, "s2": s2_rollback, "s2b": s2b_rollback, "s3": s3_cut, "s4": s4_images, "s5": s5_keys, "s6": s6_board, "s7": s7_busy, "s8": s8_sound}
 
