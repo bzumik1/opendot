@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fmt;
 
 pub const MAGIC: u32 = 0xd00d_feed;
@@ -9,6 +10,7 @@ const NOP: u32 = 4;
 const END: u32 = 9;
 const MAX_DEPTH: usize = 16;
 const MAX_NODES: usize = 4096;
+const MAX_NAME: usize = 255;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FdtError(pub &'static str);
@@ -53,6 +55,7 @@ fn text(raw: &[u8], at: usize) -> Result<&str, FdtError> {
     let rest = raw.get(at..).ok_or(FdtError("bad name"))?;
     let end = rest
         .iter()
+        .take(MAX_NAME + 1)
         .position(|&b| b == 0)
         .ok_or(FdtError("bad name"))?;
     let name = &rest[..end];
@@ -99,6 +102,7 @@ impl<'a> Walk<'a> {
             name,
             ..Node::default()
         };
+        let mut seen = HashSet::new();
         loop {
             match self.token(at)? {
                 PROP => {
@@ -114,7 +118,7 @@ impl<'a> Walk<'a> {
                         .map(|to| &self.raw[from..to])
                         .ok_or(FdtError("cut property"))?;
                     let name = text(self.strings, name_at)?;
-                    if name.is_empty() || node.properties.iter().any(|p| p.name == name) {
+                    if name.is_empty() || !seen.insert(name) {
                         return Err(FdtError("repeated or empty property name"));
                     }
                     node.properties.push(Property {
@@ -412,5 +416,70 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn wide(count: u32, last: u32) -> Vec<u8> {
+        let mut structure = vec![0, 0, 0, 1, 0, 0, 0, 0];
+        let mut strings = Vec::new();
+        for index in 0..count {
+            let name = if index + 1 == count { last } else { index };
+            structure.extend_from_slice(&[0, 0, 0, 3, 0, 0, 0, 0]);
+            structure.extend_from_slice(&(name * 8).to_be_bytes());
+            strings.extend_from_slice(format!("p{index:06}\0").as_bytes());
+        }
+        structure.extend_from_slice(&[0, 0, 0, 2, 0, 0, 0, 9]);
+        let at = HEADER + 16;
+        let total = at + structure.len() + strings.len();
+        let header = [
+            MAGIC as usize,
+            total,
+            at,
+            at + structure.len(),
+            HEADER,
+            17,
+            16,
+            0,
+            strings.len(),
+            structure.len(),
+        ];
+        let mut raw = Vec::with_capacity(total);
+        for value in header {
+            raw.extend_from_slice(&(value as u32).to_be_bytes());
+        }
+        raw.extend_from_slice(&[0; 16]);
+        raw.extend_from_slice(&structure);
+        raw.extend_from_slice(&strings);
+        raw
+    }
+
+    #[test]
+    fn a_name_is_at_most_255_bytes() {
+        let longest = "n".repeat(MAX_NAME);
+        let longer = "n".repeat(MAX_NAME + 1);
+        for (name, read) in [(&longest[..], true), (&longer[..], false)] {
+            let mut held = sample();
+            held.properties.push(property(name, b""));
+            assert_eq!(Tree::parse(&write(&held)).is_ok(), read);
+            let mut parent = sample();
+            parent.children.push(Node {
+                name,
+                ..Node::default()
+            });
+            assert_eq!(Tree::parse(&write(&parent)).is_ok(), read);
+        }
+    }
+
+    #[test]
+    fn a_node_of_many_properties_is_read_and_its_repeat_is_found() {
+        let count = 60_000;
+        let tree = wide(count, count - 1);
+        assert_eq!(
+            Tree::parse(&tree).unwrap().root.properties.len(),
+            count as usize
+        );
+        assert_eq!(
+            Tree::parse(&wide(count, 0)),
+            Err(FdtError("repeated or empty property name"))
+        );
     }
 }
