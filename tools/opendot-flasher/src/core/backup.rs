@@ -91,8 +91,11 @@ fn geometry(plan: &Plan, mtds: &[Mtd]) -> Outcome<Vec<MtdInfo>> {
 
 pub fn backup_size(mtds: &[MtdInfo]) -> u64 {
     mtds.iter()
-        .map(|mtd| mtd.size + mtd.size / mtd.write * mtd.oob)
-        .sum()
+        .map(|mtd| {
+            mtd.size
+                .saturating_add((mtd.size / mtd.write).saturating_mul(mtd.oob))
+        })
+        .fold(0, u64::saturating_add)
 }
 
 struct Want {
@@ -102,20 +105,23 @@ struct Want {
     length: u64,
 }
 
-fn expected_parts(plan: &Plan, mtds: &[MtdInfo]) -> Vec<Want> {
+fn part_count(plan: &Plan, mtds: &[MtdInfo]) -> u64 {
     let chunk = plan.limits.nand_chunk as u64;
-    let mut out = Vec::new();
-    for mtd in mtds {
-        for index in 0..mtd.size.div_ceil(chunk) {
-            out.push(Want {
-                mtd: mtd.index,
-                index: index as u32,
-                offset: index * chunk,
-                length: chunk.min(mtd.size - index * chunk),
-            });
-        }
-    }
-    out
+    mtds.iter()
+        .map(|mtd| mtd.size.div_ceil(chunk))
+        .fold(0, u64::saturating_add)
+}
+
+fn expected_parts<'a>(plan: &Plan, mtds: &'a [MtdInfo]) -> impl Iterator<Item = Want> + 'a {
+    let chunk = plan.limits.nand_chunk as u64;
+    mtds.iter().flat_map(move |mtd| {
+        (0..mtd.size.div_ceil(chunk)).map(move |index| Want {
+            mtd: mtd.index,
+            index: index as u32,
+            offset: index * chunk,
+            length: chunk.min(mtd.size - index * chunk),
+        })
+    })
 }
 
 fn part_good(store: &Store, part: &Part) -> Outcome<bool> {
@@ -239,13 +245,18 @@ pub fn verify_backup(
     let manifest = read_manifest(store)?
         .filter(|manifest| manifest.complete)
         .ok_or_else(incomplete)?;
-    let want = expected_parts(plan, &manifest.mtds);
-    if manifest.mtds.len() != plan.device.mtd_count || want.len() != manifest.parts.len() {
+    if manifest.mtds.len() != plan.device.mtd_count
+        || part_count(plan, &manifest.mtds) != manifest.parts.len() as u64
+    {
         return Err(incomplete());
     }
     let total = backup_size(&manifest.mtds);
     let mut done = 0u64;
-    for (part, expected) in manifest.parts.iter().zip(&want) {
+    for (part, expected) in manifest
+        .parts
+        .iter()
+        .zip(expected_parts(plan, &manifest.mtds))
+    {
         let sound = part.mtd == expected.mtd
             && part.index == expected.index
             && part.offset == expected.offset
@@ -323,4 +334,78 @@ pub fn ecc_offsets(plan: &Plan, manifest: &Manifest) -> Vec<u64> {
         .filter(|part| part.mtd as usize == plan.device.ubi_mtd)
         .flat_map(|part| part.ecc.iter().copied())
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::bytes::nonce;
+
+    fn store() -> Store {
+        let base = std::env::var_os("OPENDOT_TEST_TMP")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let path = base.join(format!("backup-{}", nonce()));
+        std::fs::create_dir_all(&path).unwrap();
+        Store::open_session(&path.join("s")).unwrap()
+    }
+
+    fn list(count: usize, size: u64, write: u64, oob: u64) -> Manifest {
+        let mtd = |index| MtdInfo {
+            index,
+            size,
+            erase: 262_144,
+            write,
+            oob,
+            name: format!("mtd{index}"),
+        };
+        Manifest {
+            version: 1,
+            mtds: (0..count as u32).map(mtd).collect(),
+            parts: Vec::new(),
+            complete: true,
+        }
+    }
+
+    #[test]
+    fn a_backup_list_of_an_impossible_size_is_refused_before_it_is_walked() {
+        let plan = Plan::shipped();
+        let count = plan.device.mtd_count;
+        for (size, write, oob) in [
+            (u64::MAX, 4096, 256),
+            (1 << 62, 1, u64::MAX),
+            (1 << 40, 4096, 256),
+        ] {
+            let store = store();
+            let list = list(count, size, write, oob);
+            store
+                .save(MANIFEST, &serde_json::to_vec(&list).unwrap())
+                .unwrap();
+            assert!(backup_size(&list.mtds) >= size);
+            let stop = verify_backup(&plan, &store, &mut |_, _| {}).unwrap_err();
+            assert_eq!(stop.code, "E_BACKUP");
+        }
+    }
+
+    #[test]
+    fn the_expected_parts_cover_every_partition_in_order() {
+        let plan = Plan::shipped();
+        let chunk = plan.limits.nand_chunk as u64;
+        let list = list(2, chunk * 2 + 1, 4096, 256);
+        let parts: Vec<_> = expected_parts(&plan, &list.mtds)
+            .map(|want| (want.mtd, want.index, want.offset, want.length))
+            .collect();
+        assert_eq!(parts.len() as u64, part_count(&plan, &list.mtds));
+        assert_eq!(
+            parts,
+            [
+                (0, 0, 0, chunk),
+                (0, 1, chunk, chunk),
+                (0, 2, chunk * 2, 1),
+                (1, 0, 0, chunk),
+                (1, 1, chunk, chunk),
+                (1, 2, chunk * 2, 1),
+            ]
+        );
+    }
 }
