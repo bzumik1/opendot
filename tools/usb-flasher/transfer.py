@@ -37,6 +37,10 @@ NAME = re.compile(r"[A-Za-z0-9_+-][A-Za-z0-9._+-]*(?:/[A-Za-z0-9_+-][A-Za-z0-9._
 SHA = re.compile(r"[0-9a-f]{64}")
 UNSTABLE = 3
 PARTITIONS = 8
+LEB, SAVE_LEBS = 258048, 16
+LAYOUT = {"idme_nand": (4, 1), "boot_a": (7, 53), "boot_b": (8, 53), "system_a": (9, 508), "system_b": (10, 508), "cache": (11, 20)}
+SAVED = ("boot_a", "boot_b", "system_a", "system_b", "cache")
+UNIT_LABEL = "opendot-save"
 ECC_TEXT = "uncorrectable bitflip(s) at offset "
 
 
@@ -92,6 +96,50 @@ def outside_git(path):
     for folder in (path, *path.parents):
         if (folder / ".git").exists():
             raise Refused(f"{path} is inside the git work tree {folder}, choose a folder outside it")
+
+
+def real(path):
+    return Path(os.path.realpath(path))
+
+
+def part_of(path):
+    return path.with_name(f".{path.name}.part")
+
+
+def private_target(path):
+    for place in (path.parent, path, part_of(path)):
+        outside_git(real(place))
+
+
+def links_below(folder):
+    for found, folders, files in os.walk(folder):
+        for name in folders + files:
+            path = Path(found, name)
+            if path.is_symlink():
+                yield path
+
+
+def recover_part(part, final, digests, length):
+    if final.exists() and not part.exists():
+        final.rename(part)
+    with contextlib.suppress(FileExistsError):
+        os.close(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
+    good = 0
+    with open(part, "r+b") as file:
+        for index, digest in enumerate(digests):
+            if sha256(file.read(length(index))) != digest:
+                break
+            good += 1
+        file.truncate(sum(length(index) for index in range(good)))
+    return good
+
+
+def write_at(path, offset, data):
+    with open(path, "r+b") as file:
+        file.seek(offset)
+        file.write(data)
+        file.flush()
+        os.fsync(file.fileno())
 
 
 def need_space(folder, size):
@@ -646,11 +694,11 @@ def get_file(echo, source, target):
             print(f"VERIFIED {target} {size} bytes {digest}, was already there")
             return
         raise Refused(f"{target} already exists and differs")
-    part = target.with_name(f".{target.name}.part")
+    part = part_of(target)
     with contextlib.suppress(FileExistsError):
         os.close(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
-    plain = part.lstat().st_mode
-    if not stat.S_ISREG(plain):
+    plain = part.lstat()
+    if not stat.S_ISREG(plain.st_mode) or plain.st_nlink != 1:
         raise Refused(f"{part} is not a regular file")
     done, local = hash_file(part)
     if done and (done > size or echo.stat("out", done) != (size, local)):
@@ -682,16 +730,20 @@ def get(echo, source, target):
         source = f"{KIT}/{source}"
     source = f"/{remote_name(source.strip('/'))}"
     target = Path(target or source.rsplit("/", 1)[1]).absolute()
-    outside_git(target.parent)
+    private_target(target)
 
     def work():
         if echo.shell(f'[ -d "$OD1_ROOT"{source} ]')[0]:
             target.parent.mkdir(parents=True, exist_ok=True)
             get_file(echo, source, target)
             return
+        for link in links_below(target):
+            outside_git(real(link))
         names = [remote_name(name) for name in remote_list(echo, source)]
         if not names:
             raise Refused(f"{source} holds no files")
+        for name in names:
+            private_target(target / name)
         target.mkdir(mode=0o700, parents=True, exist_ok=True)
         for name in names:
             (target / name).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -735,20 +787,10 @@ class Dump:
         return self.folder / f"mtd{entry['mtd']}.bin.part"
 
     def recover(self, entry):
-        part, final = self.part(entry), self.final(entry)
-        if final.exists() and not part.exists():
-            final.rename(part)
-        with contextlib.suppress(FileExistsError):
-            os.close(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
-        full, good = raw_size(entry, PIECE), 0
         pieces = self.pieces(entry)
         del pieces[self.count(entry):]
-        with open(part, "r+b") as file:
-            for index, piece in enumerate(pieces):
-                if sha256(file.read(raw_size(entry, self.length(entry, index)))) != piece["sha256"]:
-                    break
-                good += 1
-            file.truncate(min(good * full, raw_size(entry, entry["size"])))
+        good = recover_part(self.part(entry), self.final(entry), [piece["sha256"] for piece in pieces],
+                            lambda index: raw_size(entry, self.length(entry, index)))
         del pieces[good:]
         self.earlier |= {(entry["mtd"], index) for index in range(good)}
 
@@ -768,11 +810,7 @@ class Dump:
         data = b"".join(body)
         if sha256(data) != digest:
             raise Refused(f"mtd{entry['mtd']} piece {index} changed in the RAM of the Echo")
-        with open(self.part(entry), "r+b") as file:
-            file.seek(index * raw_size(entry, PIECE))
-            file.write(data)
-            file.flush()
-            os.fsync(file.fileno())
+        write_at(self.part(entry), index * raw_size(entry, PIECE), data)
         self.pieces(entry)[index:index + 1] = [{"sha256": digest, "ecc": ecc}]
         self.earlier.discard((entry["mtd"], index))
         self.save()
@@ -883,6 +921,216 @@ def dump(echo, folder, chosen):
     return UNSTABLE if state.unstable else 0
 
 
+def settled(echo, command, timeout=REPLY_WAIT):
+    def work():
+        first, second = echo.shell(command, timeout), echo.shell(command, timeout)
+        if first != second:
+            raise Noise("a damaged answer")
+        return second
+    return echo.retry(work)
+
+
+def volume_size(name):
+    return LAYOUT[name][1] * LEB
+
+
+def check_volumes(echo, names):
+    answer = settled(echo, 'cd "$OD1_ROOT"/sys/class/ubi&&for d in ubi0_*;do echo -n "${d#ubi0_}" '
+                           '$(cd $d&&busybox cat name reserved_ebs usable_eb_size upd_marker corrupted),;done')[1]
+    found = {}
+    for text in answer.split(",")[:-1]:
+        fields = text.split()
+        if len(fields) != 6:
+            raise Refused("the Echo does not describe its UBI volumes as expected")
+        found.setdefault(fields[1], []).append([fields[0], *fields[2:]])
+    for name in ("idme_nand", *names):
+        index, blocks = LAYOUT[name]
+        if len(found.get(name, ())) != 1:
+            raise Refused(f"the Echo has {len(found.get(name, ()))} volumes named {name}, exactly one is expected")
+        for what, have, want in zip(("the id", "reserved_ebs", "usable_eb_size", "upd_marker", "corrupted"),
+                                    found[name][0], (index, blocks, LEB, 0, 0)):
+            if have != str(want):
+                raise Refused(f"{what} of {name} is {have}, not {want}")
+
+
+def confirmed_unit(echo):
+    code, answer = settled(
+        echo, f'f="$OD1_ROOT"/run/opendot-flash/unit;v="$OD1_ROOT"/dev/ubi0_{LAYOUT["idme_nand"][0]};[ -f "$f" ]||exit 3;'
+        f'[ "$(busybox wc -c <"$v")" -eq {volume_size("idme_nand")} ]||exit 4;u=$(busybox sha256sum <"$v"|busybox cut -c1-64);'
+        f'[ "$u" = "$(busybox cat "$f")" ]||exit 5;printf "{UNIT_LABEL} %s" "$u"|busybox sha256sum|busybox cut -c1-64', HASH_WAIT)
+    reasons = {3: "no unit is confirmed, run on the Echo: opendot-flash attach UNIT_SHA256",
+               4: "idme_nand cannot be read in full",
+               5: "this is not the unit that was confirmed at attach"}
+    if code in reasons:
+        raise Refused(reasons[code])
+    if code or not SHA.fullmatch(answer):
+        raise Refused("the Echo could not check which unit it is")
+    return answer
+
+
+def savable(echo, names):
+    state = echo.hello()
+    if state["attached"] != "1":
+        raise Refused("UBI is not attached on the Echo, run on it: opendot-flash attach UNIT_SHA256")
+    if state["job"] != "none":
+        raise Refused("opendot-flash is running or its result was not collected")
+    check_volumes(echo, names)
+    return state["boot"], confirmed_unit(echo)
+
+
+def save_folder(path):
+    folder = real(path)
+    outside_git(folder)
+    if not folder.exists():
+        return folder
+    if not folder.is_dir():
+        raise Refused(f"{folder} is not a folder")
+    found = {entry.name: entry.lstat() for entry in folder.iterdir()}
+    if "SHA256SUMS" in found:
+        raise Refused(f"{folder} already holds a finished save")
+    known = {"save.json", "save.json.new", "SHA256SUMS.new", *(f"{name}.bin{end}" for name in SAVED for end in ("", ".part"))}
+    if found and ("save.json" not in found or not set(found) <= known
+                  or any(not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1 for entry in found.values())):
+        raise Refused(f"{folder} is not empty and holds no unfinished save")
+    return folder
+
+
+class Save:
+    def __init__(self, folder, names, unit, boot):
+        self.folder, self.file, self.names = folder, folder / "save.json", names
+        fresh = {"version": 1, "unit": unit, "boot": boot, "leb": LEB, "lebs": SAVE_LEBS, "volumes": names}
+        self.state = {**fresh, "pieces": {name: [] for name in names}}
+        if not self.file.exists():
+            return
+        try:
+            self.state = json.loads(self.file.read_text(encoding="ascii"))
+            differs = [key for key in fresh if self.state[key] != fresh[key]]
+            digests = [digest for pieces in self.state["pieces"].values() for digest in pieces]
+            if not all(SHA.fullmatch(digest) for digest in digests) or (not differs and set(self.state["pieces"]) != set(names)):
+                raise ValueError("pieces")
+        except (ValueError, KeyError, TypeError, AttributeError) as error:
+            raise Refused(f"{self.file} is damaged, use a new folder") from error
+        for key, reason in (("unit", "of another unit"), ("boot", "from an earlier start of the Echo, which cannot be mixed with this one"),
+                            ("volumes", "of other volumes, name the same ones"), ("version", "of another format"),
+                            ("leb", "of another format"), ("lebs", "of another format")):
+            if key in differs:
+                raise Refused(f"{folder} holds an unfinished save {reason}; or use a new folder")
+
+    def write(self):
+        write_whole(self.file, json.dumps(self.state, indent=1) + "\n")
+
+    def part(self, name):
+        return self.folder / f"{name}.bin.part"
+
+    def final(self, name):
+        return self.folder / f"{name}.bin"
+
+    def count(self, name):
+        return (LAYOUT[name][1] + SAVE_LEBS - 1) // SAVE_LEBS
+
+    def length(self, name, index):
+        return min(SAVE_LEBS, LAYOUT[name][1] - index * SAVE_LEBS) * LEB
+
+    def held(self, name):
+        for path in (self.part(name), self.final(name)):
+            if path.exists():
+                return min(path.stat().st_size, volume_size(name))
+        return 0
+
+    def recover(self, name):
+        pieces = self.state["pieces"][name]
+        del pieces[self.count(name):]
+        del pieces[recover_part(self.part(name), self.final(name), pieces, lambda index: self.length(name, index)):]
+
+    def read(self, echo, name, index):
+        volume, size = LAYOUT[name][0], self.length(name, index)
+
+        def work():
+            code = echo.shell('cd "$OD1_ROOT"/run/od1&&busybox mkdir -p files&&busybox rm -f files/chunk&&'
+                              f'busybox dd if="$OD1_ROOT"/dev/ubi0_{volume} of=files/chunk bs={LEB} '
+                              f'skip={index * SAVE_LEBS} count={size // LEB} 2>/dev/null', HASH_WAIT)[0]
+            if code:
+                raise Refused(f"the Echo could not read {name}")
+            have = echo.stat("chunk")
+            if not have or have[0] != size:
+                raise Noise(f"a piece of {name} has the wrong size")
+            data = fetch(echo, "chunk", size)
+            if sha256(data) != have[1]:
+                raise Noise(f"a piece of {name} changed in the RAM of the Echo")
+            return data
+        data = echo.retry(work)
+        write_at(self.part(name), index * SAVE_LEBS * LEB, data)
+        self.state["pieces"][name].append(sha256(data))
+        self.write()
+
+    def compare(self, echo, name):
+        size, digest = hash_file(self.part(name))
+        for _ in range(2):
+            if size == volume_size(name) and volume_hash(echo, name) == digest:
+                return digest
+        raise Refused(f"{name} on the Echo does not read the same as what was saved, was it written during the save? "
+                      "the save is not finished, use a new folder")
+
+    def finish(self, sums):
+        for name in self.names:
+            self.part(name).rename(self.final(name))
+        write_whole(self.folder / "SHA256SUMS", "".join(f"{sums[name]}  {name}.bin\n" for name in self.names))
+
+
+def volume_hash(echo, name):
+    digest = echo.shell(f'busybox sha256sum <"$OD1_ROOT"/dev/ubi0_{LAYOUT[name][0]}|busybox cut -c1-64', NAND_WAIT)[1]
+    return digest if SHA.fullmatch(digest) else None
+
+
+def drop_chunk(echo):
+    if echo.line:
+        with contextlib.suppress(Lost, Noise, Refused, OSError):
+            echo.synchronize()
+            echo.remove("chunk")
+
+
+def save(echo, folder, chosen):
+    unknown = sorted(set(chosen) - set(SAVED))
+    if unknown:
+        raise Refused(f"save knows the volumes {' '.join(SAVED)}, not {' '.join(unknown)}")
+    names = [name for name in SAVED if not chosen or name in chosen]
+    folder = save_folder(folder)
+
+    def work():
+        boot, unit = savable(echo, names)
+        state = Save(folder, names, unit, boot)
+        total = sum(volume_size(name) for name in names)
+        need_space(next(path for path in (folder, *folder.parents) if path.exists()), total - sum(state.held(name) for name in names))
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        folder.chmod(0o700)
+        state.write()
+        for name in names:
+            state.recover(name)
+        done = sum(state.held(name) for name in names)
+        if done:
+            print(f"continuing at {done} of {total} bytes", file=sys.stderr)
+        sums = {}
+        with Progress("save", total, done) as progress:
+            for name in names:
+                for index in range(len(state.state["pieces"][name]), state.count(name)):
+                    state.read(echo, name, index)
+                    progress.add(state.length(name, index))
+                sums[name] = state.compare(echo, name)
+        if savable(echo, names) != (boot, unit):
+            raise Refused("the Echo restarted during the save")
+        echo.remove("chunk")
+        state.finish(sums)
+        return sums
+
+    try:
+        sums = echo.lasting(work)
+    except BaseException:
+        drop_chunk(echo)
+        raise
+    for name in names:
+        print(f"VERIFIED {name} {volume_size(name)} {sums[name]}")
+
+
 def check(echo):
     def work():
         state = echo.hello()
@@ -921,6 +1169,9 @@ def main(arguments=None):
     command = commands.add_parser("dump", help="fetch the raw NAND with OOB")
     command.add_argument("folder")
     command.add_argument("--mtd", type=int, action="append", help="only this partition, may be repeated")
+    command = commands.add_parser("save", help="fetch the UBI volumes that a rollback takes back, after opendot-flash attach")
+    command.add_argument("folder")
+    command.add_argument("volume", nargs="*", help=f"of {' '.join(SAVED)}, all of them when left out")
     options = parser.parse_args(arguments)
     if sys.platform not in ("linux", "darwin"):
         sys.exit("transfer: FAILED: this program needs Linux or macOS")
@@ -934,6 +1185,8 @@ def main(arguments=None):
             put(echo, options.source, options.name)
         elif options.command == "get":
             get(echo, options.source, options.target)
+        elif options.command == "save":
+            save(echo, options.folder, options.volume)
         else:
             status = dump(echo, options.folder, options.mtd)
     except (Refused, OSError) as error:
