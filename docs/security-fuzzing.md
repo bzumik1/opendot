@@ -1,6 +1,6 @@
 # Security fuzzing
 
-Status: [security-fuzz/](../security-fuzz) runs 108 targets over the parsers and state machines that read untrusted input. Every target runs under plain `cargo test` from committed text seeds, and the same targets run under libFuzzer, with or without AddressSanitizer. The suite runs on a build host only. No Echo, Home Assistant, radio or sound device takes part, so it shows nothing about the kernel, U-Boot or the hardware. On x86-64 every target except `flasher_od1` has passed at least 120 s of coverage-guided fuzzing with AddressSanitizer, and the slowest ones 360 s.
+Status: [security-fuzz/](../security-fuzz) runs 108 targets over the parsers and state machines that read untrusted input. Every target runs under plain `cargo test` from committed text seeds, and the same targets run under libFuzzer, with or without AddressSanitizer. The suite runs on a build host only. No Echo, Home Assistant, radio or sound device takes part, so it shows nothing about the kernel, U-Boot or the hardware. On x86-64 every target has passed at least 120 s of coverage-guided fuzzing with AddressSanitizer, and `control_loader`, `flasher_fdt`, `uboot_fit`, `pcm_whole`, `ultrasound_session`, `uboot_fdt_tree` and `uboot_receive` 360 s. All 108 targets also passed 35 s each without it on the merged tree.
 
 The inventory describes the tree at `799b3ab6` with the commits of the branch that brought this version of the document.
 
@@ -133,7 +133,7 @@ The agent has no MP3 decoder; it plays WAV only. TLS itself is `rustls`, and the
 | Signed U-Boot bundle | the sender of the bundle | [uboot_bundle.rs](../bootctl/src/uboot_bundle.rs), [uboot.rs](../bootctl-ubi/src/uboot.rs) | 2 KiB manifest | `uboot_bundle`, `uboot_receive` |
 | Loader record of BL2 | the contents of flash | [bl2.rs](../bootctl/src/bl2.rs) | 8 bytes at a fixed offset | `uboot_bl2` |
 | Status and signed statements | the update controller | [uboot_ota.rs](../bootctl/src/uboot_ota.rs) | 2 KiB statement, 840 s trial | `uboot_status` |
-| Requests, their relay and the daemon | a client of the control socket | [serve.rs](../bootctl-ubi/src/control/serve.rs), [relay.rs](../bootctl-ubi/src/control/relay.rs), [daemon.rs](../bootctl-ubi/src/control/daemon.rs) | 10 s to read a request and to write, 280 s for a reply | `control_serve`, `control_relay`, `control_daemon` |
+| Requests, their relay and the daemon | a client of the control socket | [serve.rs](../bootctl-ubi/src/control/serve.rs), [relay.rs](../bootctl-ubi/src/control/relay.rs), [daemon.rs](../bootctl-ubi/src/control/daemon.rs) | 10 s to read a request, 5 s for a write of the service and 10 s for one of the relay, 280 s for a reply | `control_serve`, `control_relay`, `control_daemon` |
 | Install and confirmation of U-Boot | a loader image with an approved SHA-256, the contents of flash | [loader.rs](../bootctl-ubi/src/control/loader.rs) | | `control_loader` |
 | Keys and lists in `userdata` | local files, a power cut | [keys.rs](../bootctl-ubi/src/control/keys.rs), [listfile.rs](../bootctl-ubi/src/control/listfile.rs) | | `control_keys`, `control_listfile` |
 
@@ -222,6 +222,9 @@ These were read, or only searched where the table says so.
 | Lines about MTD, ECC, the log and data had no limit; the browser read an empty or hexadecimal exit code as 0 | unbounded memory, a failed command taken as a success | comparing with the serial kit, reading |
 | Noise without end kept a call open, and the companion took `0x+1f` as a number | a wait without end | reading |
 | A job state that is not in the protocol, such as a bare `OK`, was polled again | a wait without end | reading |
+| A file that a device announced as larger than 32 MiB was reported as a damaged answer | a message that hid the cause | review |
+| A damaged size in the answer that announces the job log or the restart helper was not asked for again | one damaged line stopped the step | review |
+| The browser flasher read a damaged memory size as `NaN` and a file length of 21 digits as a number; the companion cut an MTD index to 32 bits | a wrong value taken from a damaged answer | review |
 
 No fix came from a campaign. Each fix of the first nine rows has a unit test next to the code, and with the old sources of the agent and of `wake-word` the gate fails. The controller fixes in `ota` are covered by the tests of that crate instead. Each later fix has a regression test: a Rust unit or integration test, a `vitest` case or the `test_*.py` of the module.
 
@@ -235,6 +238,8 @@ These differences are known and stay:
 - `ota/src/journal.rs` reads an error text of `-` as no error, and an error text with a space makes the journal unreadable. The controller writes neither: its own codes are fixed, and a refusal of a device is reduced to letters, digits and `_-.:` behind a fixed prefix. `ota_link` checks that reduction.
 - Several readers of kernel attributes, command lines and consoles accept `+1` for `1`. The writer is the kernel or the owner.
 - A media server that sends one byte per stall interval keeps a stream open. A stop or a new announcement still ends it.
+- `control_daemon` accepts that a refused request leaves no boot record only if the two copies already differed and at least three storage faults hit during the request.
+- `control_loader` accepts that an armed record may stay in `misc` until the next boot after a failed write of `misc`, because the kernel guard allows no further write until then.
 
 ## Extension points
 
@@ -257,6 +262,6 @@ It needs the container of the kit ([Dockerfile](../tools/usb-flasher/Dockerfile)
 - The suite covers Rust only: not the kernel, U-Boot, `wpa_supplicant`, C helpers, TypeScript, Python or shell scripts.
 - It ran on x86-64. The parsers use fixed-width types or `usize` with checks, but no ARM64 run was made.
 - AddressSanitizer finds accesses out of bounds, uses after free and leaks in the code that this build compiles. Safe Rust has none of these short of a fault in the compiler or a library. It does not instrument the shipped standard library or the C and assembly of dependencies, and it finds no logic fault or data race. The parsers are safe Rust. Some of their source files also call the kernel through `unsafe`, for files and sockets; a target runs only the calls on its way.
-- Some targets are slow. With AddressSanitizer and six jobs, `control_loader`, `uboot_fit`, `pcm_whole` and `uboot_fdt_tree` ran fewer than ten inputs a second, `api_slow` and `uboot_receive` about twenty. A campaign of minutes gives them a few thousand inputs at most.
+- Some targets are slow. With AddressSanitizer and six jobs, `control_loader`, `flasher_fdt`, `ultrasound_session`, `uboot_fit`, `pcm_whole` and `uboot_fdt_tree` ran at most about ten inputs a second, `api_slow` and `uboot_receive` about twenty-five. A campaign of minutes gives them a few thousand inputs at most.
 - The heap limit counts allocations of the thread that runs the target. Threads that a target starts are not counted.
 - Coverage-guided fuzzing for minutes per target finds shallow bugs. It is not a proof.

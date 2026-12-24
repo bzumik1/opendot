@@ -108,6 +108,25 @@ impl Board {
         self.holds(slot).map(|n| id(n, slot))
     }
 
+    fn succeeds(&self, trial: Slot) {
+        let next = self
+            .holds(trial)
+            .expect("a slot without a loader was armed");
+        let top = self
+            .holds(trial.other())
+            .expect("a loader was armed beside none");
+        match trial {
+            Slot::B => assert!(
+                next != KEYS && kit()[next].manifest.sequence >= kit()[top].manifest.sequence,
+                "loader b was armed and is no successor of loader a"
+            ),
+            Slot::A => assert_eq!(
+                next, top,
+                "loader a was armed and not derived from loader b"
+            ),
+        }
+    }
+
     fn record(&self) -> Bl2Record {
         Bl2Record::strict(&self.misc).unwrap()
     }
@@ -232,10 +251,7 @@ impl Flash for Chip {
                         trial: slot.other(),
                     }) =>
             {
-                assert!(
-                    board.holds(slot.other()).is_some(),
-                    "a slot without a loader was armed"
-                );
+                board.succeeds(slot.other());
                 Guard::Armed(slot.other())
             }
             Guard::Trial(slot) if board.committed && is(Change::Commit { trial: slot }) => {

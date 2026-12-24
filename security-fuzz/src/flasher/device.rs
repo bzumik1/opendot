@@ -39,6 +39,7 @@ const BENT: [&str; 16] = [
     "done",
 ];
 const FILES: [&str; 5] = ["a", "b", "log", "dir/c", "reboot_arg"];
+const STRAY: [&[&str]; 2] = [&["OK"], &["OK", "idle", "-", "0"]];
 const TOOL: &[u8] = b"restart helper";
 const LOG: &[u8] = b"one\ntwo\n";
 
@@ -69,6 +70,7 @@ struct Desk {
     tainted: bool,
     last: Vec<Vec<String>>,
     job: Option<u32>,
+    stray: Option<&'static [&'static str]>,
 }
 
 fn unbase64(text: &str) -> Option<Vec<u8>> {
@@ -188,16 +190,17 @@ impl Desk {
                 out.push(marked(&["OK", words[3], &sha(b"nand")]));
                 out
             }
-            "poll" => match self.job {
-                None => vec![marked(&["OK", "none", "-", "0"])],
-                Some(0) => {
+            "poll" => match (self.stray.take(), self.job) {
+                (Some(words), _) => vec![marked(words)],
+                (None, None) => vec![marked(&["OK", "none", "-", "0"])],
+                (None, Some(0)) => {
                     self.job = Some(1);
                     vec![
                         marked(&["LOG", "line", "one"]),
                         marked(&["OK", "running", "-", "5"]),
                     ]
                 }
-                Some(_) => vec![
+                (None, Some(_)) => vec![
                     marked(&["LOG", "line", "two"]),
                     marked(&["OK", "done", "0", "8"]),
                 ],
@@ -561,7 +564,10 @@ fn step(source: &mut Source, od: &mut Od1, desk: &Arc<Mutex<Desk>>) {
             }
         }
         9 | 10 => {
-            let sound = source.byte() >= 32;
+            let order = source.byte();
+            let sound = order >= 32;
+            let stray = (32..64).contains(&order);
+            look().stray = stray.then(|| STRAY[usize::from(order % 2)]);
             let mut lines = Vec::new();
             let found = if kind == 9 {
                 let last = if sound { "files/a" } else { "a b" };
@@ -579,6 +585,7 @@ fn step(source: &mut Source, od: &mut Od1, desk: &Arc<Mutex<Desk>>) {
                 let wanted = match (kind, busy, sound) {
                     (9, true, _) => Err("E_BUSY".to_owned()),
                     (9, false, false) => Err("E_ARGS".to_owned()),
+                    _ if stray => Err("E_HASH".to_owned()),
                     (10, false, _) => Ok(None),
                     _ => done,
                 };
@@ -621,6 +628,7 @@ pub fn od1(data: &[u8]) {
         tainted: false,
         last: Vec::new(),
         job: None,
+        stray: None,
     }));
     let tuning = Tuning {
         root: String::new(),

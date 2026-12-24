@@ -11,3 +11,5 @@ e-wifi-the-wi-fi-name-must-be-0-to-0-bytes-and-the-password 4d6f07bb255d811b39cb
 e-args-the-message-is-not-known c0595c1ee5fafc3b573254f539e917ff3c952b7002a05c915ace3511
 closed-some-0-admitted-dropped e60dada08dc95b326d00233446
 an-upload-of-u-boot-copy-b-is-handed-on-once-and-not-for-another-page ff0000000000ffff000103616263ff
+wifi_name_at_the_limit ff010203040105060708130401070200ffff00000361626300
+wifi_name_past_the_limit ff010203040105060708130401070300ffff00000361626300

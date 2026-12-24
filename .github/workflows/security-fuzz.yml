@@ -73,7 +73,7 @@ jobs:
           persist-credentials: false
       - name: Select Rust and fetch the locked dependencies
         run: |
-          rustup toolchain install 1.100.0 --profile minimal --component clippy,rustfmt
+          rustup toolchain install 1.100.0 --profile minimal
           rustup default 1.100.0
           cargo fetch --locked --manifest-path security-fuzz/Cargo.toml
           cargo fetch --locked --manifest-path security-fuzz/fuzz/Cargo.toml

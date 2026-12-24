@@ -1,7 +1,7 @@
 use crate::source::Source;
 use opendot_ultrasound_presence::{
-    Capture, Conditions, Config, Mute, Rate, Refusal, Session, Speaker, Status, Timing, Variant,
-    check,
+    Block, Capture, Conditions, Config, Mute, Rate, Refusal, Session, Speaker, Status, Timing,
+    Variant, check,
 };
 use std::{f64::consts::TAU, time::Duration};
 
@@ -119,6 +119,24 @@ fn conditions(source: &mut Source) -> Conditions {
     }
 }
 
+fn refusal(conditions: &Conditions) -> Option<Block> {
+    [
+        (conditions.playback_disabled, Block::PlaybackDisabled),
+        (!conditions.playback_enabled, Block::PlaybackNotEnabled),
+        (conditions.variant != Variant::Known, Block::UnknownBoard),
+        (conditions.mute == Mute::Muted, Block::Muted),
+        (conditions.mute != Mute::Unmuted, Block::MuteUnknown),
+        (conditions.capture == Capture::Absent, Block::CaptureAbsent),
+        (conditions.capture != Capture::Healthy, Block::CaptureFault),
+        (conditions.speaker == Speaker::Fault, Block::SpeakerFault),
+        (!conditions.safe_mode, Block::SafeModeOff),
+        (!conditions.opt_in, Block::OptedOut),
+        (conditions.speaker == Speaker::Busy, Block::SpeakerBusy),
+    ]
+    .into_iter()
+    .find_map(|(holds, block)| holds.then_some(block))
+}
+
 struct Harness<const C: usize> {
     session: Session<C>,
     rate: Rate,
@@ -161,7 +179,7 @@ impl<const C: usize> Harness<C> {
             assert!(block.gentle() || self.session.silent(), "{block:?} sounds");
         }
         if status.occupancy().is_some() {
-            assert_eq!(check(&self.conditions), None, "an answer while blocked");
+            assert_eq!(refusal(&self.conditions), None, "an answer while blocked");
             assert!(self.since_update < self.rate.frames(Duration::from_millis(250)));
             assert!(self.since_capture < self.rate.frames(Duration::from_millis(250)));
         }
@@ -173,7 +191,8 @@ impl<const C: usize> Harness<C> {
         self.updated = self.latest;
         self.since_update = 0;
         self.conditions = conditions;
-        self.since_refusal = check(&conditions).map(|_| self.since_refusal.unwrap_or(0));
+        assert_eq!(check(&conditions), refusal(&conditions), "{conditions:?}");
+        self.since_refusal = refusal(&conditions).map(|_| self.since_refusal.unwrap_or(0));
         self.judge();
     }
 
@@ -203,7 +222,7 @@ impl<const C: usize> Harness<C> {
         self.session.render(self.clock, out);
         let limit = self.rate.frames(Duration::from_millis(250));
         let restart = self.rate.frames(Duration::from_secs(2));
-        let gentle = check(&self.conditions).is_some_and(|block| block.gentle());
+        let gentle = refusal(&self.conditions).is_some_and(|block| block.gentle());
         for (at, sample) in out.iter().enumerate() {
             assert!(sample.abs() <= self.amplitude, "{sample} is too loud");
             if *sample == 0.0 {

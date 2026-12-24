@@ -20,3 +20,5 @@ e-hash-a-file-could-not-be-copied-to-the-echo-without-errors 00e636ffff
 e-args-a-command-holds-an-unexpected-character 007287afa5
 file-size-claimed-by-the-device 02e544471856f5692eb89b02d1cf0ec02b49bf35666f017581b847529b5f758cb743cddf26f56736a5ca44c9547120d0242bc4b4d6f826f2a7f1
 empty-file-put-with-no-file-on-the-device 000006888784
+poll_answered_with_a_bare_ok 000000000a20
+poll_answered_with_an_unknown_state 000000000a21

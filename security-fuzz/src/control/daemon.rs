@@ -165,6 +165,14 @@ impl Rig {
         );
     }
 
+    fn repairs_the_stale_copy(&self) {
+        let [first, second] = self.store.borrow().lebs.clone();
+        let store = Rc::new(RefCell::new(MemStore::with_copies(first, second)));
+        build(&store, &self.path, self.reason, &Log::new(self.base)).tick();
+        let copies = Snapshot::load(&mut *store.borrow_mut());
+        assert!(copies.consistent(), "a fresh daemon left a stale copy");
+    }
+
     fn stored(&self) -> Option<Vec<u8>> {
         fs::read(&self.path).ok()
     }
@@ -228,12 +236,16 @@ pub fn run(data: &[u8]) {
     let path = scratch.path().join("approved");
     let reason = source.pick(&["normal", "normal", "trial"]);
     let mut valid: Vec<(u64, Vec<u8>)> = Vec::new();
-    if source.bool() {
+    let start = source.byte();
+    if start & 1 == 1 {
         let held = list(&approver(), 1, &[1, 2]);
         fs::write(&path, &held).unwrap();
         valid.push((1, held));
     }
     let store = records();
+    if start & 2 != 0 {
+        store.borrow_mut().lebs[usize::from(start >> 2 & 1)][0] ^= 1;
+    }
     let base = Instant::now();
     let log = Log::new(base);
     let mut rig = Rig {
@@ -466,6 +478,9 @@ pub fn run(data: &[u8]) {
                 "the running slot was rewritten"
             );
             assert!(newest.seq >= 5);
+            if rig.reason == "normal" && !snapshot.consistent() {
+                rig.repairs_the_stale_copy();
+            }
         }
         if faulted || !rig.store.borrow().powered {
             let probe_log = Log::new(base);
