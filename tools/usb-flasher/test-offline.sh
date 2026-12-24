@@ -41,6 +41,10 @@ python3 "$here/test_opendot_flash.py"
 step "transfer"
 python3 "$here/test_transfer.py"
 
+step "mutated inputs"
+python3 "$here/test_check_fit.py"
+python3 "$here/test_mutation.py"
+
 step "slot records"
 oracle gcc oracle-host
 oracle aarch64-linux-gnu-gcc oracle -static
