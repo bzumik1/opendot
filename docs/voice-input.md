@@ -654,6 +654,27 @@ A controlled four-run experiment looked at the timing of the 50 ms sleep after b
 
 Only the fixed sleep with the injection produced an `Xrun`. There the sleep began 44.6 ms after the last capture end and finished 94.9 ms after it, against 60.4 ms with the deadline. The runs show the effect of a deliberately injected delay. They do not identify the cause of the earlier delay and do not measure reliability.
 
+### Runs for v1.0 on a busy and a quiet host
+
+On 24 December 2026 the 35 cases ran on `799b3ab6` in the split form of the `aloop` job (18, 3 and 14 cases, one boot each). The case `agent_cli_voice_handoff` had expected plain media to end with a voice run and was corrected in `f762b95a`; the programs did not change.
+
+| Host | Complete runs | Passed |
+|---|---:|---:|
+| Busy: other builds and trainings ran. The mean load was recorded in the last four runs, 7.1 to 9.0 on 14 CPUs | 9 | 0 |
+| Quiet: load below 4 at the start, mean load 1.1 to 2.5 | 3 | 3 |
+
+The first busy run failed only at the uncorrected handoff case. The other eight failed in the real-time cases: mostly `Xrun`, further `Clock(StaleStatus)`, `Clock(Step)`, once `Closed(Clock)` instead of `Closed(Switch(EventsLost))`, and once in `ul9_timed_ring_wake` an extra stop message after the input had closed.
+
+A control with a rule fixed before the first boot compared `799b3ab6` with `f1e24823`, whose 28 cases had passed. The nine real-time cases ran six times on each commit, one case per boot, the two commits one after the other on the same busy host. Each commit failed 4 of 54 boots (Fisher p = 1.0):
+
+| Error | `799b3ab6` | `f1e24823` |
+|---|---:|---:|
+| `Xrun` | 4 | 2 |
+| `Clock(Step)` | 0 | 1 |
+| `Closed(Clock)` instead of `Closed(Switch(EventsLost))` | 0 | 1 |
+
+This fits a host that takes the CPU from the guest for longer than the test allows, and shows no regression between the two commits. It does not prove that there is none: with so few failures a small difference stays invisible, and the extra stop message was seen once on `799b3ab6` and never on `f1e24823`. No limit was changed and no failed run was repeated in place of its result. Start this job on a quiet host; how it behaves on the runners of GitHub is not known.
+
 ### Integrated tree on a shared machine
 
 On 22 December 2026 the 35 cases ran on the integrated tree at `b2b5833` (test executables `14004165...` for the agent and `9a97d98b...` for `voice-input`) on a machine with other builds running, load 6 to 15 on average. **No run passed the whole suite.** It counts as not passed.
