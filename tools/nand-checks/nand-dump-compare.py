@@ -42,6 +42,8 @@ KNOWN = {
 }
 ROLLBACK = b"anti-rollback-version"
 ROLLBACK_WANTED = 2
+CHOICE_AT = 0x360
+CHOICE_MAGIC = b"\0ABB"
 SUM_LINE = re.compile(r"([0-9a-f]{64})  ([A-Za-z0-9_][A-Za-z0-9_.]*)")
 
 
@@ -553,6 +555,15 @@ def rollback_versions(data):
         return None
 
 
+def first_loader(data):
+    record = data[CHOICE_AT:CHOICE_AT + 8]
+    if record[:4] != CHOICE_MAGIC:
+        return None, False
+    slots = record[5:7]
+    top = 0 if slots[0] & 15 >= slots[1] & 15 else 1
+    return "ab"[top], bool(slots[top] & 0x80)
+
+
 def data_sha(dump, mtd):
     total = hashlib.sha256()
     with open(dump.path(mtd), "rb") as source:
@@ -588,6 +599,9 @@ def identify(options):
         versions = rollback_versions(data[name])
         report.judge(not versions or set(versions) != {ROLLBACK_WANTED}, "%s: anti-rollback-version %s" % (
             name, "not readable" if not versions else " ".join(str(version) for version in versions)))
+    slot, successful = first_loader(content(flash, "misc"))
+    report.judge(not successful, "misc: %s" % (
+        "no record of BL2" if not slot else "BL2 starts loader %s, %smarked successful" % (slot, "" if successful else "not ")))
     return report.end()
 
 

@@ -75,6 +75,7 @@ python3 $C fingerprint "$S/dump"
 | a volume table with the 17 known volumes, two equal copies, no `upd_marker` | the tools write by these names and sizes |
 | `tee1` = `tee2`, `scp_a` = `scp_b`, `mcupm_a` = `mcupm_b`, of the known versions | OpenDot never ran on others, and no tool can write them |
 | `anti-rollback-version` is 2, and nothing else, in both `uboot_*` and both `tee*` | with a higher one BL2 may refuse OpenDot's loader, which has 2. With a lower one the start of OpenDot's loader may burn the eFuse up to 2, a one-way step that needs its own approval |
+| `misc` has a record, and the loader that BL2 starts first is marked successful | only then does BL2 leave its counters alone. Otherwise every start uses up one of a few tries and is noted in `reserve_*`. OpenDot v1.0 never marks a loader, so even a good unit could run out of tries, and the way back does not restore `reserve_*` |
 
 **A failure is a stop, not a warning.** Nothing has been written, so close the unit or leave it as it is, keep the dump, and take the output to Jakub and the risk review. An unknown version is not known to be bad, but it is not tested either.
 

@@ -698,6 +698,7 @@ class Identify(Case):
         super().setUp()
         for name in ("uboot_a", "uboot_b", "tee1", "tee2"):
             self.fill(name, fit(TWO))
+        self.choose(0x8F, 0x8E)
         for name in ("scp", "mcupm"):
             self.new.block(name + "_b", 0).data[:] = self.new.block(name + "_a", 0).data
             self.new.block(name + "_b", 1).data[:] = self.new.block(name + "_a", 1).data
@@ -715,6 +716,9 @@ class Identify(Case):
 
     def fill(self, name, data):
         self.new.block(name).data[:] = data.ljust(LEB, b"\0")
+
+    def choose(self, first, second, magic=b"\0ABB"):
+        self.fill("misc", bytes(0x360) + magic + bytes((0, first, second, 0)))
 
     def volume(self, name):
         return hashlib.sha256(b"".join(bytes(self.new.block(name, n).data) for n in range(dict(SMALL)[name]))).hexdigest()
@@ -756,6 +760,24 @@ class Identify(Case):
                     self.fill(name, data)
                     self.stops("%s: anti-rollback-version %s$" % (name, text))
                     self.new.block(name).data[:] = held
+
+    def test_first_loader(self):
+        for lnum in (1, 2):
+            self.new.block("tee2", lnum).data[:] = self.new.block("tee1", lnum).data
+        for first, second, slot in ((0x8F, 0x3E, "a"), (0x3E, 0x8F, "b"), (0x8F, 0x0F, "a"), (0x80, 0x70, "a")):
+            with self.subTest(first=first, second=second):
+                self.choose(first, second)
+                code, out, err = self.identify()
+                self.assertEqual(code, 0, out + err)
+                self.assertIn("NOTE misc: BL2 starts loader %s, marked successful\n" % slot, out)
+        for first, second, slot in ((0x3F, 0x8E, "a"), (0x8E, 0x3F, "b"), (0x7F, 0x8F, "a"), (0x3F, 0x3E, "a")):
+            with self.subTest(first=first, second=second):
+                self.choose(first, second)
+                self.stops("misc: BL2 starts loader %s, not marked successful$" % slot)
+        self.choose(0x8F, 0x8E, b"\0ABC")
+        self.stops("misc: no record of BL2$")
+        self.new.erase(self.new.where("misc"))
+        self.stops("misc: no record of BL2$")
 
     def test_bl2(self):
         self.new.low[4][9] ^= 1

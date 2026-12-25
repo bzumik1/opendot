@@ -29,7 +29,7 @@ One page for the day of the session. Details and commands: [new unit](new-unit-s
 Stop, write nothing more and keep the output, if:
 
 - a SHA-256, a `VERIFIED` line or the comparison of a dump is missing or different;
-- `identify` reports any failure, above all another `anti-rollback-version`, BL2, TEE, SCP or MCUPM;
+- `identify` reports any failure, above all another `anti-rollback-version`, BL2, TEE, SCP or MCUPM, or a `misc` whose first loader is not marked successful;
 - the RAM flasher does not start twice in a row from cold, or a step needs a second attempt for a reason that nobody can name;
 - `cache` already has an OpenDot record, `userdata` does not mount, or `upd_marker` or `corrupted` is not 0;
 - the second copy of the backup has not been checked;
@@ -37,6 +37,15 @@ Stop, write nothing more and keep the output, if:
 - someone proposes a command that is not in these pages.
 
 Before step 6 a stop costs nothing: the unit has only two new folders in `userdata`, and slot B is as saved. From step 6 on do not leave the unit there: finish the step, or go the way back.
+
+## The largest open risk: does BL2 start the new loader pair?
+
+BL2 reads the pair from the NAND for the first time in step 8, and until then nothing can show whether it accepts it. This is question Q2b in [mainline U-Boot](mainline-uboot.md#8-open-questions).
+
+- **Known:** on 18 December 2026 BL2 of the USB test unit started a container with OpenDot's U-Boot from `uboot_a`, from cold. The older pack script had copied its structure from Amazon's container, with any signature node in it.
+- **Not known:** whether BL2 accepts the containers of today. `opendot-uboot pack` builds them from its own plain template, with hashes and without a signature. No Echo has started one. It is also not known which signature BL2 checks, or whether a unit from the factory that was never unlocked is stricter than the test unit.
+- **If BL2 refuses the pair:** both loaders are OpenDot's, so nothing starts from the NAND, on any slot. There is no fallback. Only the RAM flasher over USB can repair the unit. Its window did not depend on `uboot_*` in any start seen so far.
+- **What to do then:** no more than two cold starts. Then start the flasher, take a dump before `attach`, and go the way back. Do not try other containers in this session.
 
 ## Way back
 
