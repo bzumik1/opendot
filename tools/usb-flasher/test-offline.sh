@@ -41,6 +41,9 @@ python3 "$here/test_opendot_flash.py"
 step "transfer"
 python3 "$here/test_transfer.py"
 
+step "access files"
+python3 "$here/test_make_access.py"
+
 step "NAND comparison"
 python3 -I "$repo/tools/nand-checks/test_nand_dump_compare.py"
 
