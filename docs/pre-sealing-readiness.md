@@ -58,7 +58,7 @@ Kernel patches, device trees, the kernel and Buildroot configuration, `post-buil
 
 ## The branch after v1.0
 
-`t3-hp/integrated-v1-next` starts at `799b3ab6` and gives another image. The change comes from the fuzzing of the parsers: `bootctl/src/fdt.rs` and `bootctl/src/uboot_bundle.rs` refuse more damaged inputs. `agent/src/output.rs` changed only in its tests and `tools/build-image.sh` only in the checks before a build, so neither changes the image. This image was built from a clean clone of `24291637` with `OPENDOT_OTA=1` and every other option at its default. It is not signed either, and it does not replace the image of v1.0 unless Jakub decides that.
+`t3-hp/integrated-v1-next` starts at `799b3ab6` and gives another image. The change comes from the fuzzing of the parsers: `bootctl/src/fdt.rs` and `bootctl/src/uboot_bundle.rs` refuse more damaged inputs. `agent/src/output.rs` and `ota/src/service/loaders_tests.rs` changed only in tests and `tools/build-image.sh` only in the checks before a build, so neither changes the image. This image was built from a clean clone of `24291637` with `OPENDOT_OTA=1` and every other option at its default. It is not signed either, and it does not replace the image of v1.0 unless Jakub decides that.
 
 | File | Bytes | SHA-256 | Against v1.0 |
 |---|---|---|---|
@@ -71,7 +71,7 @@ Kernel patches, device trees, the kernel and Buildroot configuration, `post-buil
 
 Both images were unpacked and compared. In the system only `opendot-ota-control`, `opendot-ubi-install` and `opendot-ota-restart` differ. In stage 1 only `system.manifest` differs, which carries the hash of the system, and that is why the kernel file differs. The kernel configuration is the same. The settings are those of the table above, and the image check passes.
 
-Every lab below ran in QEMU and is newer than the merge of the parser fixes. None boots the built system: the OTA and loader labs compile their guest programs from the named commit, and nothing in the merges touched the lab kernels. The commits after `24291637` change only the flasher tool, tests, a lab script and documents.
+Every lab below, except `check_fit.py` and the fuzz suite, ran in QEMU. All are newer than the merge of the parser fixes. None boots the built system: the OTA and loader labs compile their guest programs from the named commit, and nothing in the merges touched the lab kernels. The commits after `24291637` change only the flasher tool, tests, a lab script and documents.
 
 | Lab | Result | Commit |
 |---|---|---|
@@ -83,9 +83,16 @@ Every lab below ran in QEMU and is newer than the merge of the parser fixes. Non
 | Dump, save and rollback over the simulated serial port | [pass](usb-flasher-kit.md#what-was-tested) | `424c4d3e` |
 | Mutation and fuzz suite, also with AddressSanitizer and libFuzzer | pass | `24291637` |
 
-Scenario `s7` with loader updates first failed at `24291637`: the first transfer had ended before the second installer asked for the volume, so nothing was busy any more. That was a race in the lab and not a gap in the lock. The lab now holds the first transfer open, and `s7` passed 5 of 5 extra runs.
+Scenario `s7` with loader updates first failed at `24291637`: the first transfer had ended before the second installer asked for the volume, so nothing was busy any more. That was a race in the lab and not a gap in the lock. The lab now holds the first transfer open, and an instrumented version of `s7` passed 5 of 5 runs. The committed `s7` passed once in each variant at `424c4d3e`.
 
-Other suites on this branch: 73 tests of `transfer.py`, also on Python 3.9.25, and 18 mutation tests. The web flasher has 281 unit tests, 209 device tests and 18 page tests. The companion passes 267 tests, one is ignored, and 7 browser tests.
+Other suites on this branch:
+
+| Suite | Result | Commit |
+|---|---|---|
+| `transfer.py` | 73 tests, also on Python 3.9.25 | `2a3450b2` |
+| Mutation tests of the flasher | 18 tests, only in the tools image, because they need `fdtget` | `7a612f7e` |
+| Web flasher | 281 unit tests (1 skipped), 209 device tests (2 skipped), 18 page tests | `24291637` |
+| Companion | 267 tests (1 ignored), 7 browser tests (2 skipped) | `45e8d869`. `core_cable.rs` changed later, and only the test named below was repeated |
 
 One test of the companion failed at `24291637` and also fails at `799b3ab6`, in 7 of 8 runs there: a flipped bit can hit the write command itself. The Echo then refuses the line and writes nothing, and the step has to be repeated. The test now does that, only when the Echo did not start the command, and passed 10 of 10 runs at `424c4d3e`.
 

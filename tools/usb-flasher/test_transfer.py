@@ -1251,6 +1251,7 @@ class FloodTest(unittest.TestCase):
         os.set_blocking(self.line.fd, False)
         os.set_blocking(self.far, False)
         self.most, self.writes, self.stop = 0, 0, time.monotonic() + 10
+        self.noise = b"noise\n" * 100
         self.wait = self.line.wait
         self.line.wait = self.flood
 
@@ -1259,7 +1260,7 @@ class FloodTest(unittest.TestCase):
         self.most = max(self.most, len(self.line.lines))
         time.sleep(0.001)
         with contextlib.suppress(BlockingIOError):
-            os.write(self.far, b"noise\n" * 100)
+            os.write(self.far, self.noise)
         self.writes -= writing
         return self.wait(False, timeout)[0], [self.line.fd] if writing and self.writes >= 0 else []
 
@@ -1274,16 +1275,32 @@ class FloodTest(unittest.TestCase):
             self.line.send(b"text\n")
 
     def test_send_keeps_a_limited_amount(self):
-        with mock.patch.object(transfer, "MIB", 5000), \
+        with mock.patch.object(transfer, "MIB", 5000), mock.patch.object(transfer, "REPLY_WAIT", 5), \
                 self.assertRaisesRegex(transfer.Noise, "sends without being asked"):
             self.line.send(b"text\n")
         self.assertLess(self.most, 1100)
+
+    def test_a_line_without_an_end(self):
+        self.noise = b"x" * 600
+        with mock.patch.object(transfer, "MIB", 5000), \
+                self.assertRaisesRegex(transfer.Noise, "a line without an end"):
+            self.line.next(time.monotonic() + 5)
+
+    def test_next_ends_without_an_answer(self):
+        def silence(writing, timeout):
+            self.assertLess(time.monotonic(), self.stop, "the call has no end")
+            time.sleep(0.001)
+            return [], []
+        self.line.wait, self.stop = silence, time.monotonic() + 2
+        with self.assertRaisesRegex(transfer.Noise, "no answer in time"):
+            self.line.next(time.monotonic() + 0.2)
 
     def test_abort_is_short(self):
         echo = transfer.Echo()
         echo.line = self.line
         for writes in range(3):
             self.writes, began = writes, time.monotonic()
+            self.stop = began + 10
             with self.subTest(writes), mock.patch.object(transfer, "MIB", 1 << 30), \
                     mock.patch.object(transfer, "REPLY_WAIT", 30), mock.patch.object(transfer, "ABORT_WAIT", 0.2):
                 echo.abort()
