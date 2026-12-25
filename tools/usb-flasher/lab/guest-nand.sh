@@ -1140,6 +1140,256 @@ rollback_again() {
 	leave
 }
 
+capacity() {
+	case $1 in
+	boot_?) echo 13676544 ;;
+	system_?) echo 131088384 ;;
+	cache) echo 5160960 ;;
+	uboot_?) echo 1032192 ;;
+	esac
+}
+
+factory_content() {
+	case $1 in
+	system_?)
+		i=0
+		while [ "$i" -lt 126 ]; do
+			echo "$1 $i"
+			cat "$KIT/factory-noise"
+			i=$((i + 1))
+		done 2> /dev/null | busybox head -c "$(capacity "$1")"
+		;;
+	*)
+		fixture=factory-$(echo "$1" | busybox tr _ -)
+		{
+			cat "$KIT/$fixture"
+			busybox tr '\000' '\377' < /dev/zero
+		} 2> /dev/null | busybox head -c "$(capacity "$1")"
+		;;
+	esac
+}
+
+listed() {
+	busybox awk -v name="$1.bin" '$2 == name { print $1 }' /tmp/saved/SHA256SUMS
+}
+
+factory_saved() {
+	mkdir -p /tmp/saved
+	busybox mount -t tmpfs -o size=200m tmpfs /tmp/saved || bad "no room for the saved files"
+	busybox cp "$KIT/saved/factory-sums" /tmp/saved/SHA256SUMS
+	for name in uboot_a uboot_b; do
+		factory_content "$name" > "/tmp/saved/$name.bin"
+	done
+	LIST="/tmp/saved/SHA256SUMS $(sum /tmp/saved/SHA256SUMS)"
+}
+
+give() {
+	factory_content "$1" > "/tmp/saved/$1.bin"
+	[ "$(sum "/tmp/saved/$1.bin")" = "$(listed "$1")" ] || bad "the file made for $1 is not the saved one"
+}
+
+back() {
+	give "$1"
+	run "rollback $1" "$2" rollback "$1" "/tmp/saved/$1.bin" "$(listed "$1")"
+	busybox grep -q "VERIFIED $1" /tmp/out || bad "$1 was not verified"
+	case $1 in uboot_?) ;; *) rm "/tmp/saved/$1.bin" ;; esac
+}
+
+bulk() {
+	echo "RUN rollback $1 with the whole volume: opendot-flash rollback $1"
+	give "$1"
+	opendot-flash rollback "$1" "/tmp/saved/$1.bin" "$(listed "$1")" > /tmp/out 2>&1
+	code=$?
+	cat /tmp/out
+	[ "$code" -eq 0 ] || bad "rollback $1 returned $code"
+	busybox grep -q "VERIFIED $1 $(capacity "$1") bytes" /tmp/out || bad "$1 was not verified"
+	rm "/tmp/saved/$1.bin"
+	settle
+}
+
+vol_writes() {
+	busybox awk '$1 == "data" && $5 == 12' "$LOG" | busybox wc -l
+}
+
+access_whole_or_absent() {
+	held=/mnt/data/techo5-linux
+	if [ ! -e "$held" ]; then
+		echo "OK no techo5-linux after the cut"
+		return 0
+	fi
+	for name in wpa_supplicant.conf authorized_keys wlan-mac; do
+		busybox cmp "$held/$name" "$KIT/access/$name" || return 1
+	done
+	busybox cmp "$held/dropbear/dropbear_ed25519_host_key" "$KIT/access/dropbear_ed25519_host_key" || return 1
+	echo "OK the whole techo5-linux after the cut"
+}
+
+factory_volumes() {
+	contents "uboot_a uboot_b boot_a boot_b system_a system_b cache"
+}
+
+factory_prepare() {
+	attach
+	for name in uboot_a uboot_b boot_a boot_b cache; do
+		factory_content "$name" > /tmp/file
+		ubiupdatevol "$(node "$name")" /tmp/file || bad "preparing $name"
+	done
+	rm /tmp/file
+	for name in system_a system_b; do
+		factory_content "$name" | ubiupdatevol -s "$(capacity "$name")" "$(node "$name")" - || bad "preparing $name"
+	done
+	ubiupdatevol -t "$(node userdata)" || bad "emptying userdata"
+	settle
+	refuse "userdata that is an empty volume" "userdata does not mount read-only, it may never have been formatted" access "$KIT/access"
+	refuse "access undo of an empty volume" "userdata does not mount read-only" access undo "$KIT/access"
+	mkdir -p /mnt/data
+	busybox mount -t ubifs ubi0:userdata /mnt/data || bad "formatting userdata"
+	mkdir -p /mnt/data/stock/settings /mnt/data/misc
+	busybox cp "$KIT/factory-noise" /mnt/data/stock/database
+	echo "factory setting" > /mnt/data/stock/settings/region
+	busybox ln -s ../database /mnt/data/stock/settings/link
+	chmod 0750 /mnt/data/stock/settings
+	busybox umount /mnt/data || bad "unmounting userdata"
+	factory_volumes > /tmp/before
+	listing > /tmp/files
+	busybox awk '{ print $2 "  " $1 ".bin" }' /tmp/before > /tmp/volumes
+	for name in boot_a boot_b system_a system_b cache uboot_a uboot_b; do
+		busybox grep "  ${name}[.]bin\$" /tmp/volumes || bad "no hash of $name"
+	done > /tmp/sums
+	printf 'opendot-save %s' "$(unit)" | busybox sha256sum | busybox cut -c1-64 > /tmp/unit
+	echo "$(sum /tmp/unit)  unit" >> /tmp/sums
+	for name in uboot_a uboot_b boot_a boot_b system_a system_b cache; do
+		[ "$(factory_content "$name" | busybox sha256sum | busybox cut -c1-64)" = "$(busybox awk -v name="$name" '$1 == name { print $2 }' /tmp/before)" ] ||
+			bad "$name does not read back as made"
+	done
+	export_file factory-before /tmp/before
+	export_file factory-files /tmp/files
+	export_file factory-sums /tmp/sums
+	outside
+	leave
+}
+
+factory_access_cut() {
+	attach
+	run "attach again" "" attach
+	refuse "access without the unit" "the unit is not confirmed" access "$KIT/access"
+	attach
+	refuse "access with a foreign file" "does not belong into userdata/techo5-linux" access "$KIT/access-foreign"
+	refuse "access without a folder" "is not a directory" access "$KIT/nothing"
+	cut_power "data 1 none" 12 access "$KIT/access"
+	finish "PHASE PASSED"
+}
+
+factory_access_late() {
+	attach
+	inside ro access_whole_or_absent
+	cut_power "data 6 part" 12 access "$KIT/access"
+	finish "PHASE PASSED"
+}
+
+factory_forward() {
+	attach
+	inside ro access_whole_or_absent
+	run access 12 access "$KIT/access"
+	echo "NOTE access wrote $(vol_writes) pages of userdata"
+	for file in wpa_supplicant.conf authorized_keys dropbear/dropbear_ed25519_host_key wlan-mac; do
+		busybox grep -qx "opendot-flash: VERIFIED userdata/techo5-linux/$file" /tmp/out || bad "$file was not verified"
+	done
+	busybox grep -q "VERIFIED the rest of userdata unchanged" /tmp/out || bad "the rest of userdata was not compared"
+	settle
+	run "access again" "" access "$KIT/access"
+	busybox grep -q "already holds these files, not written again" /tmp/out || bad "access did not find its own files"
+	refuse "access with other files" "does not hold exactly these files" access "$KIT/access-other"
+	refuse "access undo with other files" "does not hold exactly the files of" access undo "$KIT/access-other"
+	run provision 12 provision "$KIT/stage" /tmp/opendot.tar
+	busybox cmp /tmp/opendot.tar "$KIT/empty.tar" || bad "the first backup of a new unit is not empty"
+	busybox grep -q "VERIFIED techo5-linux unchanged" /tmp/out || bad "techo5-linux was not compared"
+	settle
+	refuse "access undo too early" "userdata still holds opendot or its first backup" access undo "$KIT/access"
+	run "status of a new unit" "" status
+	fill system_b system-b 10
+	fill boot_b fit-b 8
+	fill cache factory-record-b 11
+	decision 1 1
+	settle
+	fill system_a system-a 9
+	fill boot_a fit-a 7
+	fill cache factory-record-ab 11
+	decision 1 1
+	decision 0 1 1 a100
+	pair pair-a pair-b
+	run "write-pair on a new unit" "0 1" write-pair $PAIR
+	run "verify-pair" "" verify-pair $PAIR
+	outside
+	leave
+}
+
+factory_back_cut() {
+	attach
+	factory_saved
+	mkdir -p /tmp/other /tmp/v3
+	busybox sed "s/^.*  unit\$/$(sum "$KIT/fit-a")  unit/" /tmp/saved/SHA256SUMS > /tmp/other/SHA256SUMS
+	refuse "the list of another unit" "was saved on another unit" rollback factory /tmp/other/SHA256SUMS "$(sum /tmp/other/SHA256SUMS)"
+	refuse "another hash of the list" "does not have the expected SHA-256" rollback factory /tmp/saved/SHA256SUMS "$(sum "$KIT/fit-a")"
+	busybox cp /tmp/saved/uboot_a.bin /tmp/v3/uboot_a.bin
+	{
+		cat "$KIT/uboot-v3"
+		busybox tr '\000' '\377' < /dev/zero
+	} 2> /dev/null | busybox head -c "$(capacity uboot_b)" > /tmp/v3/uboot_b.bin
+	busybox sed "s/^.*  uboot_b[.]bin\$/$(sum /tmp/v3/uboot_b.bin)  uboot_b.bin/" /tmp/saved/SHA256SUMS > /tmp/v3/SHA256SUMS
+	refuse "a loader with version 3 in the list" "declares anti-rollback-version 3" rollback factory /tmp/v3/SHA256SUMS "$(sum /tmp/v3/SHA256SUMS)"
+	run "rollback factory" "" rollback factory $LIST
+	busybox grep -q "factory rollback order: system_b, boot_b, system_a, boot_a, the saved cache, uboot_b, uboot_a, userdata" /tmp/out ||
+		bad "the factory rollback has another order"
+	refuse "rollback factory twice" "a rollback is already in progress" rollback factory $LIST
+	refuse "access in a rollback" "a rollback is in progress" access "$KIT/access"
+	refuse "access undo in a rollback" "a rollback is in progress" access undo "$KIT/access"
+	refuse "provision in a rollback" "a rollback is in progress" provision "$KIT/stage" /tmp/none.tar
+	give boot_a
+	refuse "a loader before the systems" "the next rollback step is system_b" rollback uboot_a /tmp/saved/uboot_a.bin "$(listed uboot_a)"
+	refuse "the hash of another volume" "the list has another SHA-256 for system_b" rollback system_b /tmp/saved/boot_a.bin "$(listed boot_a)"
+	refuse "a short file" "bytes, not the 131088384 of system_b" rollback system_b /tmp/saved/boot_a.bin "$(listed system_b)"
+	bulk system_b
+	refuse "the wrong file of the right size" "does not have the SHA-256 that the list has for boot_b" rollback boot_b /tmp/saved/boot_a.bin "$(listed boot_b)"
+	rm /tmp/saved/boot_a.bin
+	back boot_b 8
+	give system_a
+	cut_power "data 2000 part" 9 rollback system_a /tmp/saved/system_a.bin "$(listed system_a)"
+	finish "PHASE PASSED"
+}
+
+factory_back() {
+	attach
+	busybox grep -q "system_a upd_marker 1" /tmp/out || bad "system_a has no update marker after the cut"
+	factory_saved
+	refuse "a step after a restart" "run first" rollback system_a /tmp/saved/uboot_a.bin "$(listed uboot_a)"
+	run "rollback factory again" "" rollback factory $LIST
+	bulk system_b
+	busybox grep -q "system_b already holds this file, not written again" /tmp/out || bad "system_b was written twice"
+	back boot_b ""
+	busybox grep -q "boot_b already holds this file, not written again" /tmp/out || bad "boot_b was written twice"
+	bulk system_a
+	back boot_a 7
+	back cache 11
+	back uboot_b 1
+	back uboot_a 0
+	undo userdata empty.tar 12
+	busybox grep -q "rollback finished" /tmp/out || bad "the rollback did not finish"
+	busybox grep -q "now remove the access files: opendot-flash access undo" /tmp/out || bad "access undo is not named"
+	settle
+	run "access undo" 12 access undo "$KIT/access"
+	busybox grep -q "VERIFIED userdata has no techo5-linux" /tmp/out || bad "techo5-linux is not gone"
+	settle
+	run "access undo again" "" access undo "$KIT/access"
+	factory_volumes > /tmp/after
+	busybox cmp /tmp/after "$KIT/saved/factory-before" || bad "the volumes are not as on the new unit"
+	listing > /tmp/files
+	busybox cmp /tmp/files "$KIT/saved/factory-files" || bad "userdata is not as on the new unit"
+	echo "OK all seven volumes and all files are as on the new unit"
+	outside
+	leave
+}
+
 phase=$(busybox sed -n 's/.*kit\.phase=\([a-z_]*\).*/\1/p' /proc/cmdline)
 echo "KIT PHASE $phase"
 case $phase in
@@ -1152,6 +1402,7 @@ slot_b)
 provision_early | provision_late | cut_cache | record_b | forward_a | uboot_first | uboot_cut | uboot_second | \
 	pair_cut | pair_undo | pair_again | pair_torn | pair_back | pair_write | \
 	bench_save | raw_add | raw_copy | raw_break | raw_restore | raw_first | raw_table | \
-	rollback_cut | rollback_cache | rollback_swap | rollback_end | no_files | no_files_end | rollback_again) "$phase" ;;
+	rollback_cut | rollback_cache | rollback_swap | rollback_end | no_files | no_files_end | rollback_again | \
+	factory_prepare | factory_access_cut | factory_access_late | factory_forward | factory_back_cut | factory_back) "$phase" ;;
 *) bad "unknown phase $phase" ;;
 esac

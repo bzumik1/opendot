@@ -24,7 +24,8 @@ PHASE_LIMIT = 1200
 AGAIN = 75
 PHASES = """prepare provision_early provision_late slot_b cut_cache record_b forward_a uboot_first uboot_cut uboot_second
 pair_cut pair_undo pair_again pair_torn pair_back pair_write bench_save raw_add raw_copy raw_break raw_restore raw_first raw_table
-rollback_cut rollback_cache rollback_swap rollback_end no_files no_files_end rollback_again""".split()
+rollback_cut rollback_cache rollback_swap rollback_end no_files no_files_end rollback_again
+factory_prepare factory_access_cut factory_access_late factory_forward factory_back_cut factory_back""".split()
 SAVE_BEFORE, RESTORE_BEFORE = "rollback_cache", "rollback_again"
 
 
