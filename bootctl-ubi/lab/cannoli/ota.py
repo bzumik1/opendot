@@ -244,6 +244,7 @@ class Relay:
         self.next_id = 1
         self.blocked = False
         self.cut_after = None
+        self.hold_after = None
         self.opened = 0
         self.lock = threading.Lock()
         threading.Thread(target=self.accept, daemon=True).start()
@@ -281,6 +282,8 @@ class Relay:
                     raise OSError("cut")
                 c["sent"] += len(data)
                 guest.send(f"~c{cid} {data.hex()}")
+                while self.hold_after is not None and c["sent"] > self.hold_after and cid in self.conns:
+                    time.sleep(0.05)
         except OSError:
             pass
         self.drop(cid, tell=True)
@@ -1119,11 +1122,14 @@ def s6_board(lab):
 def s7_busy(lab):
     b, c = start_board(lab, "s7")
     req = rid()
+    b.relay.hold_after = 30000
     need(c.api(f"install {req} s7 1.1").get("ok"), "install refused")
     poll(lambda: any(v["sent"] > 30000 for v in list(b.relay.conns.values())), 120, "transfer running", 0.05)
+    poll(lambda: b.exec(INSTALLER_HAS_VOLUME)[0] == 0, 20, "the first installer opens the volume", 0.2)
     second = c.api(f"install {rid()} s7 1.2")
     code, ctl = rssh(b, "control", statement())
     code2, ins = rssh(b, "install", b"garbage\n")
+    b.relay.hold_after = None
     need(not ctl.startswith("ok") and "busy" in ctl, f"control request during the install: {ctl!r}")
     need(code2 != 0 and "another writer holds the volume" in ins, f"second installer: {ins!r}")
     need(not second.get("ok") and second.get("error") == "busy", f"second install {second}")
