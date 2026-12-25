@@ -190,6 +190,16 @@ def ssh_key(name):
     return b"ssh-ed25519 " + base64.b64encode(blob) + b"\n"
 
 
+def access_files():
+    mac = bytes([2]) + noise("wlan-mac", 5)
+    return {
+        "wpa_supplicant.conf": b'ctrl_interface=/var/run/wpa_supplicant\nnetwork={\n\tssid="fixture"\n\tpsk="fixture-passphrase"\n}\n',
+        "authorized_keys": ssh_key("access-1") + ssh_key("access-2"),
+        "dropbear_ed25519_host_key": struct.pack(">I", 11) + b"ssh-ed25519" + struct.pack(">I", 64) + noise("host-key", 64),
+        "wlan-mac": (":".join(f"{byte:02x}" for byte in mac) + "\n").encode(),
+    }
+
+
 def stage(directory, **changes):
     files = {
         "api.key": base64.b64encode(noise("api", 32)) + b"\n",
@@ -260,8 +270,21 @@ def main():
         "record-old-a": image(record(11, "a", "a", {"a": ids["system-old-a"]})),
         "record-old-b": image(record(11, "b", "b", {"b": ids["system-old-b"]})),
     })
+    files.update({
+        "factory-uboot-a": packed(container("factory-uboot-a")),
+        "factory-uboot-b": packed(container("factory-uboot-b", hashes=("sha1",))),
+        "factory-boot-a": fit("factory-boot-a", 4000000), "factory-boot-b": fit("factory-boot-b", 4100000),
+        "factory-cache": noise("factory-cache", 5 * LEB), "factory-noise": noise("factory-noise", 1 << 20),
+        "factory-record-b": image(record(1, "b", "b", {"b": ids["system-b"]})),
+        "factory-record-ab": image(record(2, "b", "ab", {"a": ids["system-a"], "b": ids["system-b"]})),
+    })
     for name, data in files.items():
         (out / name).write_bytes(data)
+    for folder, changes in (("access", {}), ("access-other", {"authorized_keys": ssh_key("access-3")}),
+                            ("access-foreign", {"known_hosts": b"fixture\n"})):
+        (out / folder).mkdir()
+        for name, data in {**access_files(), **changes}.items():
+            (out / folder / name).write_bytes(data)
     stage(out / "stage")
     stage(out / "stage-foreign", wlan=b"x")
     stage(out / "stage-same-key", **{"ota/control.pub": ssh_key("install")})

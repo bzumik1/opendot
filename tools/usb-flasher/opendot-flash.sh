@@ -29,6 +29,8 @@ VOLUMES="uboot_a:0:4 uboot_b:1:4 tee1:2:3 tee2:3:3 idme_nand:4:1 persist:5:20 mi
 boot_a:7:53 boot_b:8:53 system_a:9:508 system_b:10:508 cache:11:20 userdata:12:791
 mcupm_a:13:2 mcupm_b:14:2 scp_a:15:5 scp_b:16:5"
 OTA_FILES="approver.pub control.pub controller.pub device.seed install.pub"
+ACCESS_FILES="wpa_supplicant.conf authorized_keys dropbear_ed25519_host_key"
+FACTORY_ORDER="system_b boot_b system_a boot_a cache uboot_b uboot_a"
 
 say() {
 	echo "opendot-flash: $*"
@@ -55,6 +57,9 @@ usage: opendot-flash attach [UNIT_SHA256]
        opendot-flash rollback begin
        opendot-flash rollback VOLUME FILE SHA256
        opendot-flash rollback userdata BACKUP_TAR SHA256
+       opendot-flash rollback factory SUMS SHA256
+       opendot-flash access ACCESS_DIR
+       opendot-flash access undo ACCESS_DIR
        opendot-flash provision STAGE_DIR BACKUP_TAR
        opendot-flash baseline NEW_BACKUP_TAR
        opendot-flash detach
@@ -840,11 +845,70 @@ rollback_begin() {
 	say "rollback order: ${order% *}, ${order#* }, slot $spare, a record for slot $spare only, slot $named, the saved cache, userdata"
 }
 
+listed() {
+	busybox grep -xE "[0-9a-f]{64}  $1" "$RUN/factory" | busybox cut -c1-64
+}
+
+factory_file() {
+	[ -f "$2" ] && [ ! -L "$2" ] || die "$2 is not a regular file"
+	sha_ok "$3"
+	[ "$3" = "$(listed "$1[.]bin")" ] || die "the list has another SHA-256 for $1"
+	locate "$1"
+	bytes=$(size_of "$2")
+	[ "$bytes" -eq "$capacity" ] || die "$2 has $bytes bytes, not the $capacity of $1"
+	[ "$(digest < "$2")" = "$3" ] || die "$2 does not have the SHA-256 that the list has for $1"
+	case $1 in uboot_?) check_loader "$2" "$bytes" "${1#uboot_}" ;; esac
+}
+
+factory_list() {
+	[ -f "$1" ] && [ ! -L "$1" ] || die "$1 is not a regular file"
+	sha_ok "$2"
+	mkdir -p "$RUN"
+	busybox head -c 4096 "$1" > "$RUN/factory" || broken "copying $1"
+	[ "$(digest < "$RUN/factory")" = "$2" ] || die "$1 does not have the expected SHA-256"
+	[ "$(busybox wc -l < "$RUN/factory")" -eq 8 ] || die "$1 is not the list of a whole save, save again without naming volumes"
+	for name in $FACTORY_ORDER; do
+		[ "$(busybox grep -cxE "[0-9a-f]{64}  ${name}[.]bin" "$RUN/factory")" -eq 1 ] ||
+			die "$1 has no single line for $name.bin, save again without naming volumes"
+	done
+	[ "$(busybox grep -cxE '[0-9a-f]{64}  unit' "$RUN/factory")" -eq 1 ] || die "$1 does not say on which unit it was saved"
+}
+
+unit_line() {
+	printf '%s\n' "$(printf 'opendot-save %s' "$(unit_now)" | digest)" | digest
+}
+
+factory_begin() {
+	[ ! -e "$STATE" ] || die "a rollback is already in progress, the next step is $(next_step)"
+	ubi_gate
+	unit_gate
+	factory_list "$1" "$2"
+	[ "$(listed unit)" = "$(unit_line)" ] || die "$1 was saved on another unit"
+	case $1 in */*) beside=${1%/*} ;; *) beside=. ;; esac
+	for name in uboot_a uboot_b; do
+		factory_file "$name" "$beside/$name.bin" "$(listed "${name}[.]bin")"
+	done
+	sound uboot_a || sound uboot_b || die "neither uboot_a nor uboot_b holds a sound loader, nothing could run after a power cut"
+	{
+		for name in $FACTORY_ORDER userdata; do
+			echo "$name factory"
+		done
+	} > "$STATE.new"
+	mv "$STATE.new" "$STATE"
+	say "factory rollback order: system_b, boot_b, system_a, boot_a, the saved cache, uboot_b, uboot_a, userdata"
+	say "every volume gets its saved content back as it is, no slot has to stay bootable"
+}
+
 do_rollback() {
 	[ $# -ge 1 ] || usage
 	if [ "$1" = begin ]; then
 		[ $# -eq 1 ] || usage
 		rollback_begin
+		return
+	fi
+	if [ "$1" = factory ]; then
+		[ $# -eq 3 ] || usage
+		factory_begin "$2" "$3"
 		return
 	fi
 	[ $# -eq 3 ] || usage
@@ -856,8 +920,18 @@ do_rollback() {
 	if [ "$1" = userdata ]; then
 		restore_userdata "$2" "$3"
 		finish_step
+		[ "$step" != "userdata factory" ] || say "now remove the access files: opendot-flash access undo ACCESS_DIR"
 		return
 	fi
+	case $step in
+	*" factory")
+		factory_file "$@"
+		case $1 in uboot_?) last_loader_gate "$1" "$bytes" "$3" ;; esac
+		store "$@"
+		finish_step
+		return
+		;;
+	esac
 	check_file "$@"
 	slot_gate "$1" newest
 	case $1 in
@@ -901,7 +975,8 @@ leave_userdata() {
 }
 
 fingerprint() {
-	(cd "$MNT" && busybox find . -path ./opendot -prune -o -path './techo5-linux*' -print) > "$RUN/found" || return 1
+	[ $# -gt 0 ] || set -- . -path ./opendot -prune -o -path './techo5-linux*' -print
+	(cd "$MNT" && busybox find "$@") > "$RUN/found" || return 1
 	busybox sort "$RUN/found" > "$RUN/names" || return 1
 	: > "$RUN/prints"
 	while IFS= read -r entry; do
@@ -1017,6 +1092,208 @@ copy_in() {
 compare_in() {
 	busybox cmp -s "$1" "$2" && [ -f "$2" ] && [ ! -L "$2" ] || broken "$2 differs"
 	[ -n "$(busybox find "$2" -perm 0600 -user 0 -group 0)" ] || broken "$2 has the wrong owner or mode"
+}
+
+no_nul_or_cr() {
+	[ "$(busybox tr -d '\000\r' < "$1" | busybox wc -c)" -eq "$(size_of "$1")" ] || die "$1 holds a NUL or CR byte"
+}
+
+wpa_file() {
+	plain "$1" 1 65536
+	no_nul_or_cr "$1"
+	[ "$(busybox tail -c 1 "$1" | busybox wc -l)" -eq 1 ] || die "$1 does not end with a newline"
+	busybox awk '
+		/^[ \t]*network=[{][ \t]*$/ { inside = 1; named = 0; next }
+		inside && /^[ \t]*[}][ \t]*$/ { if (named) found = 1; inside = 0; next }
+		inside && /^[ \t]*ssid=./ { named = 1 }
+		END { exit !found }' "$1" || die "$1 has no network block with an ssid line"
+}
+
+key_list() {
+	plain "$1" 81 324
+	no_nul_or_cr "$1"
+	lines=$(busybox wc -l < "$1")
+	[ "$n" -eq $((lines * 81)) ] &&
+		[ "$(busybox grep -cxE 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}' "$1")" -eq "$lines" ] ||
+		die "$1 is not 1 to 4 ssh-ed25519 keys without options or comments, one on a line"
+	[ "$(busybox sort -u "$1" | busybox wc -l)" -eq "$lines" ] || die "$1 has a key twice"
+}
+
+host_key() {
+	plain "$1" 83 83
+	[ "$(busybox head -c 19 "$1" | hex)" = 0000000b7373682d6564323535313900000040 ] ||
+		die "$1 is not an ed25519 host key of Dropbear"
+}
+
+mac_file() {
+	plain "$1" 13 18
+	no_nul_or_cr "$1"
+	[ "$(busybox wc -l < "$1")" -eq 1 ] && [ "$(busybox tail -c 1 "$1" | busybox wc -l)" -eq 1 ] &&
+		busybox grep -qxE '[0-9a-f]{12}|([0-9a-f]{2}:){5}[0-9a-f]{2}' "$1" ||
+		die "$1 is not one line with a MAC address in lowercase hex digits"
+	case $(busybox tr -d ':\n' < "$1") in
+	000000000000 | ffffffffffff | ?[13579bdf]*) die "$1 is not the address of one station" ;;
+	esac
+}
+
+check_access() {
+	[ -d "$1" ] && [ ! -L "$1" ] || die "$1 is not a directory"
+	for path in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+		[ -e "$path" ] || [ -L "$path" ] || continue
+		case ${path##*/} in
+		wpa_supplicant.conf | authorized_keys | dropbear_ed25519_host_key | wlan-mac) ;;
+		*) die "$path does not belong into userdata/techo5-linux" ;;
+		esac
+		[ -f "$path" ] && [ ! -L "$path" ] || die "$path is not a regular file"
+	done
+	for name in $ACCESS_FILES; do
+		[ -f "$1/$name" ] || die "$1 has no $name"
+	done
+	wpa_file "$1/wpa_supplicant.conf"
+	key_list "$1/authorized_keys"
+	host_key "$1/dropbear_ed25519_host_key"
+	access_names=$ACCESS_FILES
+	[ -f "$1/wlan-mac" ] || return 0
+	mac_file "$1/wlan-mac"
+	access_names="$ACCESS_FILES wlan-mac"
+}
+
+access_path() {
+	case $1 in
+	dropbear_ed25519_host_key) echo "dropbear/$1" ;;
+	*) echo "$1" ;;
+	esac
+}
+
+access_matches() {
+	held=$MNT/techo5-linux
+	[ -d "$held" ] && [ ! -L "$held" ] && [ -d "$held/dropbear" ] && [ ! -L "$held/dropbear" ] || return 1
+	wanted=$({
+		echo dropbear
+		for name in $access_names; do
+			access_path "$name"
+		done
+	} | busybox sort)
+	found=$(cd "$held" && busybox find . -name . -o -print | busybox sed 's|^[.]/||' | busybox sort)
+	[ "$found" = "$wanted" ] || return 1
+	for name in $access_names; do
+		file=$held/$(access_path "$name")
+		[ -f "$file" ] && [ ! -L "$file" ] && busybox cmp -s "$1/$name" "$file" || return 1
+	done
+}
+
+access_modes() {
+	for file in "$MNT/techo5-linux" "$MNT/techo5-linux/dropbear"; do
+		[ -n "$(busybox find "$file" -maxdepth 0 -perm 0700 -user 0 -group 0)" ] || return 1
+	done
+	for name in $access_names; do
+		[ -n "$(busybox find "$MNT/techo5-linux/$(access_path "$name")" -perm 0600 -user 0 -group 0)" ] || return 1
+	done
+}
+
+there() {
+	[ -e "$1" ] || [ -L "$1" ]
+}
+
+rest_print() {
+	fingerprint . -name . -o -path ./techo5-linux -prune -o -path ./techo5-linux.new -prune -o -print
+}
+
+rest_unchanged() {
+	after=$(rest_print) || broken "userdata cannot be read in full"
+	[ "$after" = "$1" ] || broken "userdata changed outside techo5-linux"
+}
+
+access_gate() {
+	[ ! -e "$STATE" ] || die "a rollback is in progress"
+	ubi_gate
+	unit_gate
+	locate userdata
+	clean || die "userdata has an upd_marker or is corrupted"
+	check_access "$1"
+	mkdir -p "$MNT"
+	busybox mount -t ubifs -o ro,noatime ubi0:userdata "$MNT" ||
+		die "userdata does not mount read-only, it may never have been formatted; this tool never formats it"
+	trap leave_userdata EXIT
+}
+
+write_access() {
+	made=$MNT/techo5-linux.new
+	mkdir "$made" "$made/dropbear" && busybox chown 0:0 "$made" "$made/dropbear" && chmod 0700 "$made" "$made/dropbear" ||
+		broken "writing userdata/techo5-linux"
+	for name in $access_names; do
+		file=$made/$(access_path "$name")
+		busybox cat "$1/$name" > "$file" && busybox chown 0:0 "$file" && chmod 0600 "$file" || broken "writing userdata/techo5-linux"
+	done
+	busybox sync
+	mv "$made" "$MNT/techo5-linux" || broken "writing userdata/techo5-linux"
+	busybox sync
+}
+
+access_undo() {
+	[ $# -eq 1 ] || usage
+	given=${1%/}
+	access_gate "$given"
+	for file in "$MNT/opendot" "$BASELINE" "$BASELINE.new"; do
+		! there "$file" || die "userdata still holds opendot or its first backup, take them back first with: opendot-flash rollback"
+	done
+	before=$(rest_print) || die "userdata cannot be read in full"
+	present=0
+	if there "$MNT/techo5-linux"; then
+		access_matches "$given" || die "userdata/techo5-linux does not hold exactly the files of $given, nothing is removed"
+		present=1
+	fi
+	if [ "$present" -eq 1 ] || there "$MNT/techo5-linux.new"; then
+		unmount_userdata
+		mount_userdata rw
+		if [ "$present" -eq 1 ]; then
+			rm -rf "$MNT/techo5-linux.new" && mv "$MNT/techo5-linux" "$MNT/techo5-linux.new" || broken "removing userdata/techo5-linux"
+			busybox sync
+		fi
+		rm -rf "$MNT/techo5-linux.new" || broken "removing userdata/techo5-linux"
+		unmount_userdata
+		mount_userdata ro
+	fi
+	! there "$MNT/techo5-linux" && ! there "$MNT/techo5-linux.new" || broken "userdata/techo5-linux is still there"
+	rest_unchanged "$before"
+	unmount_userdata
+	trap - EXIT
+	say "VERIFIED userdata has no techo5-linux, the rest of userdata unchanged"
+}
+
+do_access() {
+	if [ "${1:-}" = undo ]; then
+		shift
+		access_undo "$@"
+		return
+	fi
+	[ $# -eq 1 ] || usage
+	given=${1%/}
+	access_gate "$given"
+	before=$(rest_print) || die "userdata cannot be read in full"
+	present=0
+	if there "$MNT/techo5-linux"; then
+		access_matches "$given" && access_modes ||
+			die "userdata already has a techo5-linux, and it does not hold exactly these files with their modes and owner"
+		say "userdata/techo5-linux already holds these files, not written again"
+		present=1
+	fi
+	if [ "$present" -eq 0 ] || there "$MNT/techo5-linux.new"; then
+		unmount_userdata
+		mount_userdata rw
+		rm -rf "$MNT/techo5-linux.new" || broken "removing an unfinished techo5-linux"
+		[ "$present" -eq 1 ] || write_access "$given"
+		unmount_userdata
+		mount_userdata ro
+	fi
+	access_matches "$given" && access_modes || broken "userdata/techo5-linux differs from $given"
+	for name in $access_names; do
+		say "VERIFIED userdata/techo5-linux/$(access_path "$name")"
+	done
+	rest_unchanged "$before"
+	say "VERIFIED the rest of userdata unchanged"
+	unmount_userdata
+	trap - EXIT
 }
 
 do_provision() {
@@ -1715,6 +1992,7 @@ write-pair) do_write_pair "$@" ;;
 verify-pair) do_verify_pair "$@" ;;
 rollback) do_rollback "$@" ;;
 provision) do_provision "$@" ;;
+access) do_access "$@" ;;
 baseline) do_baseline "$@" ;;
 detach) [ $# -eq 0 ] || usage; do_detach ;;
 bench) do_bench "$@" ;;

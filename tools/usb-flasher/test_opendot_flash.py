@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
+import base64
+import hashlib
 from pathlib import Path
 import shutil
 import subprocess
@@ -11,7 +13,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE / "lab"))
 from check_fit import APPLETS
-from make_fixtures import LEB, container, containers, half, pairs, packed, stamped
+from make_fixtures import LEB, access_files, container, containers, half, noise, pairs, packed, ssh_key, stamped
+import transfer
 
 BARE = "awk cat chmod dd dirname find grep mkdir mount mv rm sha256sum sleep sort tr umount".split()
 SCRIPT = (HERE / "opendot-flash.sh").read_text()
@@ -62,7 +65,7 @@ REASONS = {
 }
 
 
-class LoaderTest(unittest.TestCase):
+class Library(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.work = Path(tempfile.mkdtemp())
@@ -77,12 +80,13 @@ class LoaderTest(unittest.TestCase):
         head, tail = SCRIPT.split("\ncommand=${1:-}\n")
         cls.library = cls.work / "library.sh"
         cls.library.write_text(head.replace("\nRUN=/run/opendot-flash\n", f"\nRUN={cls.work}/run\n"))
-        for name, data in {"plain": packed(container("plain")), "bare": packed(container("bare", hashes=())),
-                           **containers(), **stamped(), **pairs()}.items():
-            (cls.work / name).write_bytes(data)
 
     def run_shell(self, *arguments):
         return subprocess.run([self.bin / "busybox", "ash", "-c", '. "$0"; "$@"', self.library, *map(str, arguments)],
+                              check=False, cwd=self.work, env={"PATH": str(self.bin)}, capture_output=True, text=True)
+
+    def run_script(self, script, *arguments):
+        return subprocess.run([self.bin / "busybox", "ash", "-c", '. "$0"; ' + script, self.library, *map(str, arguments)],
                               check=False, cwd=self.work, env={"PATH": str(self.bin)}, capture_output=True, text=True)
 
     def refused(self, reason, *arguments):
@@ -90,6 +94,16 @@ class LoaderTest(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn(reason, result.stderr)
         self.assertNotIn("not found", result.stderr)
+        return result
+
+
+class LoaderTest(Library):
+    @classmethod
+    def setUpClass(cls):
+        super().setUpClass()
+        for name, data in {"plain": packed(container("plain")), "bare": packed(container("bare", hashes=())),
+                           **containers(), **stamped(), **pairs()}.items():
+            (cls.work / name).write_bytes(data)
 
     def test_the_host_busybox_has_every_applet(self):
         self.assertEqual(self.absent, set())
@@ -134,6 +148,177 @@ class LoaderTest(unittest.TestCase):
             path.write_bytes(changed)
             with self.subTest(offset):
                 self.refused("", "same_build", "pair-a", "a", path, "b")
+
+
+WPA, KEYS, HOST_KEY, MAC = (access_files()[name] for name in
+                            ("wpa_supplicant.conf", "authorized_keys", "dropbear_ed25519_host_key", "wlan-mac"))
+SECRET = "fixture-passphrase"
+
+
+def keys(*names):
+    return b"".join(ssh_key(name) for name in names)
+
+
+def address(first):
+    return bytes([first]) + noise("address", 5)
+
+
+def written(data, separator=""):
+    return (separator.join(f"{byte:02x}" for byte in data) + "\n").encode()
+
+
+class AccessTest(Library):
+    def folder(self, **changes):
+        folder = self.work / "access"
+        shutil.rmtree(folder, ignore_errors=True)
+        folder.mkdir()
+        files = dict(access_files())
+        files.update({name.replace("__", "-").replace("_conf", ".conf"): data for name, data in changes.items()})
+        for name, data in files.items():
+            if data is not None:
+                (folder / name).write_bytes(data)
+        return folder
+
+    def accepted(self, folder, names):
+        result = self.run_script('check_access "$1"; echo "$access_names"', folder)
+        self.assertEqual((result.returncode, result.stderr), (0, ""))
+        self.assertEqual(result.stdout.split(), names)
+
+    def rejected(self, reason, name, data):
+        folder = self.folder()
+        (folder / name).write_bytes(data)
+        result = self.refused(reason, "check_access", folder)
+        said = (result.stdout + result.stderr).replace(str(folder / name), "")
+        self.assertNotIn(SECRET, said)
+        for line in data.decode("latin-1").splitlines():
+            if len(line) > 11:
+                self.assertNotIn(line[-12:], said)
+
+    def test_accepts(self):
+        names = ["wpa_supplicant.conf", "authorized_keys", "dropbear_ed25519_host_key"]
+        self.assertIn(SECRET.encode(), WPA)
+        self.accepted(self.folder(), [*names, "wlan-mac"])
+        self.accepted(self.folder(wlan__mac=None), names)
+        self.accepted(self.folder(wlan__mac=written(address(2), ":")), [*names, "wlan-mac"])
+        self.accepted(self.folder(authorized_keys=keys("a", "b", "c", "d")), [*names, "wlan-mac"])
+        self.accepted(self.folder(wpa_supplicant_conf=b"ctrl_interface=x\n  network={\n\tssid=\"n\"\n  }\n" + b"#" * 65000 + b"\n"),
+                      [*names, "wlan-mac"])
+
+    def test_refuses_the_folder(self):
+        for name in ("wpa_supplicant.conf", "authorized_keys", "dropbear_ed25519_host_key"):
+            folder = self.folder()
+            (folder / name).unlink()
+            self.refused(f"has no {name}", "check_access", folder)
+        for name in ("extra", ".hidden", "..twice"):
+            folder = self.folder()
+            (folder / name).write_bytes(b"x\n")
+            self.refused("does not belong into userdata/techo5-linux", "check_access", folder)
+        for name in ("wpa_supplicant.conf", "wlan-mac"):
+            folder = self.folder()
+            (folder / name).rename(self.work / "kept")
+            (folder / name).symlink_to(self.work / "kept")
+            self.refused("is not a regular file", "check_access", folder)
+        folder = self.folder()
+        (folder / "wlan-mac").unlink()
+        (folder / "wlan-mac").mkdir()
+        self.refused("is not a regular file", "check_access", folder)
+        self.refused("is not a directory", "check_access", self.work / "nothing")
+        (self.work / "link").symlink_to(self.folder())
+        self.refused("is not a directory", "check_access", self.work / "link")
+
+    def test_refuses_the_wifi_file(self):
+        for data, reason in ((b"", "has 0 bytes"), (WPA + b"#" * 65536 + b"\n", "expected 1 to 65536"),
+                             (WPA.replace(b"network", b"netwerk"), "has no network block"),
+                             (WPA.replace(b"ssid", b"sid"), "has no network block"),
+                             (WPA.replace(b"}\n", b""), "has no network block"),
+                             (WPA.replace(b"psk", b"p\0k"), "holds a NUL or CR byte"),
+                             (WPA.replace(b"\n", b"\r\n"), "holds a NUL or CR byte"),
+                             (WPA.rstrip(b"\n"), "does not end with a newline")):
+            with self.subTest(reason, size=len(data)):
+                self.rejected(reason, "wpa_supplicant.conf", data)
+
+    def test_refuses_the_keys(self):
+        one = ssh_key("a")
+        blob = base64.b64encode(noise("rsa", 51))
+        for data, reason in ((keys("a", "b", "c", "d", "e"), "expected 81 to 324"),
+                             (one.rstrip(b"\n"), "expected 81 to 324"),
+                             (one.rstrip(b"\n") + b" x\n", "1 to 4 ssh-ed25519 keys"),
+                             (b"no-pty " + one, "1 to 4 ssh-ed25519 keys"),
+                             (b"ssh-ed25519 " + blob + b"\n", "1 to 4 ssh-ed25519 keys"),
+                             (one.replace(b"ssh-ed25519 ", b"ssh-rsa     "), "1 to 4 ssh-ed25519 keys"),
+                             (one + b"\n", "1 to 4 ssh-ed25519 keys"),
+                             (one[:-1] + b"\0\n" + one[1:], "holds a NUL or CR byte"),
+                             (keys("a", "b", "a"), "has a key twice")):
+            with self.subTest(reason, size=len(data)):
+                self.rejected(reason, "authorized_keys", data)
+
+    def test_refuses_the_host_key(self):
+        for data, reason in ((HOST_KEY[:-1], "expected 83 to 83"), (HOST_KEY + b"x", "expected 83 to 83"),
+                             (b"\1" + HOST_KEY[1:], "not an ed25519 host key"),
+                             (HOST_KEY.replace(b"ed25519", b"ed25518"), "not an ed25519 host key"),
+                             (HOST_KEY[:18] + b"\x20" + HOST_KEY[19:], "not an ed25519 host key")):
+            with self.subTest(reason, size=len(data)):
+                self.rejected(reason, "dropbear_ed25519_host_key", data)
+
+    def test_refuses_the_mac_address(self):
+        good = written(address(2))
+        for data, reason in ((good.rstrip(b"\n"), "expected 13 to 18"), (written(address(2), "::"), "expected 13 to 18"),
+                             (good.upper(), "lowercase hex"), (good[:-1] + b" \n", "lowercase hex"),
+                             (good[:2] + b":" + good[2:], "lowercase hex"), (b"g" + good[1:], "lowercase hex"),
+                             (good[:-1] + b"x", "lowercase hex"), (good[:-1] + b"\0\0\0\0\0\n", "holds a NUL or CR byte"),
+                             (written(bytes(6)), "not the address of one station"),
+                             (written(b"\xff" * 6), "not the address of one station"),
+                             (written(address(3)), "not the address of one station"),
+                             (written(address(0x0d), ":"), "not the address of one station")):
+            with self.subTest(reason, size=len(data)):
+                self.rejected(reason, "wlan-mac", data)
+
+
+FACTORY = ("system_b", "boot_b", "system_a", "boot_a", "cache", "uboot_b", "uboot_a")
+
+
+def saved_list(unit="c" * 64, names=transfer.SAVED):
+    return "".join([f"{hashlib.sha256(name.encode()).hexdigest()}  {name}.bin\n" for name in names] + [f"{unit}  unit\n"])
+
+
+class FactoryListTest(Library):
+    def listed(self, text, expected=None):
+        path = self.work / "SHA256SUMS"
+        path.write_text(text)
+        return "factory_list", path, expected or hashlib.sha256(path.read_bytes()).hexdigest()
+
+    def test_the_order_holds_every_saved_volume(self):
+        self.assertEqual(sorted(FACTORY), sorted(transfer.SAVED))
+        self.assertIn(f'\nFACTORY_ORDER="{" ".join(FACTORY)}"\n', SCRIPT)
+
+    def test_reads_the_list_of_a_save(self):
+        for name in FACTORY:
+            result = self.run_script('factory_list "$1" "$2"; listed "$3[.]bin"', *self.listed(saved_list())[1:], name)
+            self.assertEqual((result.returncode, result.stderr), (0, ""))
+            self.assertEqual(result.stdout, hashlib.sha256(name.encode()).hexdigest() + "\n")
+
+    def test_the_unit_line_is_the_one_of_transfer(self):
+        unit = hashlib.sha256(b"a unit").hexdigest()
+        labelled = hashlib.sha256(f"{transfer.UNIT_LABEL} {unit}".encode()).hexdigest()
+        result = self.run_script('said=$1; unit_now() { echo "$said"; }; unit_line', unit)
+        self.assertEqual((result.returncode, result.stdout), (0, hashlib.sha256(f"{labelled}\n".encode()).hexdigest() + "\n"))
+
+    def test_refuses(self):
+        whole = saved_list()
+        lines = whole.splitlines(keepends=True)
+        for text, reason in ((saved_list(names=("boot_a", "cache")), "not the list of a whole save"),
+                             (whole + lines[0], "not the list of a whole save"),
+                             ("".join(lines[:4] + lines[3:4] + lines[5:]), "no single line for system_b.bin"),
+                             (whole.replace("cache.bin", "cache.img"), "no single line for cache.bin"),
+                             (whole.replace("boot_a.bin", "boot_axbin"), "no single line for boot_a.bin"),
+                             (whole.replace("  uboot_b.bin", " uboot_b.bin"), "no single line for uboot_b.bin"),
+                             (whole.replace("  unit", "  misc"), "on which unit it was saved"),
+                             ("#" * 5000, "does not have the expected SHA-256")):
+            with self.subTest(reason):
+                self.refused(reason, *self.listed(text))
+        self.refused("does not have the expected SHA-256", *self.listed(whole, "0" * 64))
+        self.refused("a SHA-256 has 64 digits", *self.listed(whole, "0"))
+        self.refused("is not a regular file", "factory_list", self.work / "nothing", "0" * 64)
 
 
 if __name__ == "__main__":

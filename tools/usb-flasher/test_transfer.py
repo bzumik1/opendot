@@ -883,11 +883,14 @@ class SaveBench(Bench):
 
     def assert_saved(self, names=transfer.SAVED, folder=None):
         folder = folder or self.folder
-        self.assertEqual(sorted(path.name for path in folder.iterdir()), sorted(["SHA256SUMS", "save.json", *(f"{name}.bin" for name in names)]))
+        self.assertEqual(sorted(path.name for path in folder.iterdir()),
+                         sorted(["SHA256SUMS", "save.json", "unit", *(f"{name}.bin" for name in names)]))
         for name in names:
             self.assertEqual((folder / f"{name}.bin").read_bytes(), self.original[name], name)
         listed = [line.split("  ")[1] for line in (folder / "SHA256SUMS").read_text().splitlines()]
-        self.assertEqual(listed, [f"{name}.bin" for name in names])
+        self.assertEqual(listed, [*(f"{name}.bin" for name in names), "unit"])
+        self.assertEqual((folder / "unit").read_text(),
+                         hashlib.sha256(f"opendot-save {self.device.fingerprint()}".encode()).hexdigest() + "\n")
         subprocess.run(["sha256sum", "--quiet", "-c", "SHA256SUMS"], cwd=folder, check=True)
         self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
         for path in folder.iterdir():
@@ -908,7 +911,7 @@ class SaveTest(SaveBench):
         self.assertEqual(transfer.LAYOUT, {name: VOLUMES[name] for name in ("idme_nand", *transfer.SAVED)})
         self.assertIn("\nLEB=258048\n", SCRIPT)
         self.assertIn("\nUNIT=$RUN/unit\n", SCRIPT)
-        self.assertEqual(transfer.SAVED, ("boot_a", "boot_b", "system_a", "system_b", "cache"))
+        self.assertEqual(transfer.SAVED, ("boot_a", "boot_b", "system_a", "system_b", "cache", "uboot_a", "uboot_b"))
 
     def test_save(self):
         stamps = {name: self.device.volume(name).stat().st_mtime_ns for name in self.original}
@@ -929,7 +932,7 @@ class SaveTest(SaveBench):
         out = self.run_tool("save", self.folder, "cache", "boot_a", "cache")
         self.assert_saved(("boot_a", "cache"))
         self.assertEqual(out.count("VERIFIED"), 2)
-        for name in ("userdata", "uboot_a", "nothing"):
+        for name in ("userdata", "idme_nand", "nothing"):
             self.assert_refused(f"not {name}", name, folder=self.base / "other")
 
     def cut_save(self, *arguments, after=300000):

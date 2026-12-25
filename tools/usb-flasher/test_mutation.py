@@ -22,7 +22,8 @@ import check_uboot
 import make_record
 import scan
 import transfer
-from make_fixtures import STAMP, UBOOT, container, digest, fdt, half, noise, packed, pairs, system, u32
+from make_fixtures import STAMP, UBOOT, access_files, container, digest, fdt, half, noise, packed, pairs, system, u32
+from test_opendot_flash import Library, saved_list
 
 SEED = 20261224
 REFUSED = (OSError, ValueError, struct.error, subprocess.CalledProcessError)
@@ -478,6 +479,60 @@ class MutationTest(unittest.TestCase):
             text = data.decode("utf-8", "replace")
             if f" {secret} " in text and "\0" not in text and "\ufffd" not in text:
                 self.assertTrue(label in found or found == ["a binary or key file"], data)
+
+
+class NewUnitMutationTest(Library):
+    def setUp(self):
+        self.rng = random.Random(SEED)
+
+    def taken(self, check, seed, rounds=300):
+        found = [seed, *(mutate(self.rng, seed) for _ in range(rounds))]
+        folder = Path(tempfile.mkdtemp(dir=self.work))
+        arguments = []
+        for turn, data in enumerate(found):
+            (folder / str(turn)).write_bytes(data)
+            arguments += [folder / str(turn), hashlib.sha256(data).hexdigest()]
+        result = self.run_script(f'while [ $# -gt 0 ]; do ({check}) 2>/dev/null && echo "${{1##*/}}"; shift 2; done; :', *arguments)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        accepted = [found[int(turn)] for turn in result.stdout.split()]
+        self.assertEqual(accepted[:1], [seed])
+        self.assertLess(len(accepted), len(found))
+        return accepted
+
+    def test_wifi_file(self):
+        for data in self.taken('wpa_file "$1"', access_files()["wpa_supplicant.conf"]):
+            self.assertTrue(1 <= len(data) <= 65536 and data.endswith(b"\n"))
+            self.assertFalse(set(data) & set(b"\0\r"))
+            self.assertIn(b"network={", data)
+            self.assertIn(b"ssid=", data)
+
+    def test_authorized_keys(self):
+        for data in self.taken('key_list "$1"', access_files()["authorized_keys"]):
+            lines = data.split(b"\n")
+            self.assertEqual(lines.pop(), b"")
+            self.assertTrue(1 <= len(lines) <= 4 and len(set(lines)) == len(lines))
+            for line in lines:
+                kind, key = line.split(b" ")
+                blob = base64.b64decode(key, validate=True)
+                self.assertEqual((kind, len(blob), blob[:19]),
+                                 (b"ssh-ed25519", 51, u32(11) + b"ssh-ed25519" + u32(32)))
+
+    def test_host_key(self):
+        for data in self.taken('host_key "$1"', access_files()["dropbear_ed25519_host_key"]):
+            self.assertEqual((len(data), data[:19]), (83, u32(11) + b"ssh-ed25519" + u32(64)))
+
+    def test_mac_address(self):
+        for data in self.taken('mac_file "$1"', access_files()["wlan-mac"]):
+            self.assertRegex(data, rb"\A(?:[0-9a-f]{12}|(?:[0-9a-f]{2}:){5}[0-9a-f]{2})\n\Z")
+            value = bytes.fromhex(data.decode().strip().replace(":", ""))
+            self.assertFalse(value in (bytes(6), b"\xff" * 6) or value[0] & 1)
+
+    def test_factory_list(self):
+        for data in self.taken('factory_list "$1" "$2"', saved_list().encode()):
+            lines = data.split(b"\n")
+            self.assertEqual(lines.pop(), b"")
+            named = [line[66:].decode() for line in lines if re.fullmatch(rb"[0-9a-f]{64}  [a-z_]+(\.bin)?", line)]
+            self.assertEqual(sorted(named), sorted([*(f"{name}.bin" for name in transfer.SAVED), "unit"]))
 
 
 @mock.patch.object(transfer.time, "sleep", lambda _: None)

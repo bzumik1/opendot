@@ -38,8 +38,9 @@ SHA = re.compile(r"[0-9a-f]{64}")
 UNSTABLE = 3
 PARTITIONS = 8
 LEB, SAVE_LEBS = 258048, 16
-LAYOUT = {"idme_nand": (4, 1), "boot_a": (7, 53), "boot_b": (8, 53), "system_a": (9, 508), "system_b": (10, 508), "cache": (11, 20)}
-SAVED = ("boot_a", "boot_b", "system_a", "system_b", "cache")
+LAYOUT = {"idme_nand": (4, 1), "boot_a": (7, 53), "boot_b": (8, 53), "system_a": (9, 508), "system_b": (10, 508), "cache": (11, 20),
+          "uboot_a": (0, 4), "uboot_b": (1, 4)}
+SAVED = ("boot_a", "boot_b", "system_a", "system_b", "cache", "uboot_a", "uboot_b")
 UNIT_LABEL = "opendot-save"
 INFO_LINES = 64
 GEOMETRY_LIMIT = 1 << 32
@@ -1021,7 +1022,8 @@ def save_folder(path):
     found = {entry.name: entry.lstat() for entry in folder.iterdir()}
     if "SHA256SUMS" in found:
         raise Refused(f"{folder} already holds a finished save")
-    known = {"save.json", "save.json.new", "SHA256SUMS.new", *(f"{name}.bin{end}" for name in SAVED for end in ("", ".part"))}
+    known = {"save.json", "save.json.new", "SHA256SUMS.new", "unit", "unit.new",
+             *(f"{name}.bin{end}" for name in SAVED for end in ("", ".part"))}
     if found and ("save.json" not in found or not set(found) <= known
                   or any(not stat.S_ISREG(entry.st_mode) or entry.st_nlink != 1 for entry in found.values())):
         raise Refused(f"{folder} is not empty and holds no unfinished save")
@@ -1107,7 +1109,10 @@ class Save:
     def finish(self, sums):
         for name in self.names:
             self.part(name).rename(self.final(name))
-        write_whole(self.folder / "SHA256SUMS", "".join(f"{sums[name]}  {name}.bin\n" for name in self.names))
+        unit = f"{self.state['unit']}\n"
+        write_whole(self.folder / "unit", unit)
+        lines = [f"{sums[name]}  {name}.bin\n" for name in self.names] + [f"{sha256(unit.encode('ascii'))}  unit\n"]
+        write_whole(self.folder / "SHA256SUMS", "".join(lines))
 
 
 def volume_hash(echo, name):

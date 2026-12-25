@@ -23,6 +23,7 @@ import transfer
 HERE = Path(__file__).resolve().parent
 PHASES = ("prepare", "cut", "save", "forward", "restore")
 SAVED = ("boot_a", "boot_b", "system_a", "system_b", "cache")
+LOADERS = ("uboot_a", "uboot_b")
 VOLUMES = {"uboot_a": (0, 4), "uboot_b": (1, 4), "tee1": (2, 3), "tee2": (3, 3), "idme_nand": (4, 1), "persist": (5, 20),
            "misc": (6, 1), "boot_a": (7, 53), "boot_b": (8, 53), "system_a": (9, 508), "system_b": (10, 508), "cache": (11, 20),
            "userdata": (12, 791), "mcupm_a": (13, 2), "mcupm_b": (14, 2), "scp_a": (15, 5), "scp_b": (16, 5)}
@@ -332,13 +333,16 @@ def save(lab, work, unit):
             run(echo, "opendot-flash detach", show=True)
     files, sums = original(), ""
     require(stat.S_IMODE(folder.stat().st_mode) == 0o700, "the folder is not private")
-    for name in SAVED:
+    for name in (*SAVED, *LOADERS):
         path = folder / f"{name}.bin"
         expected = full(name, files[name])
         require(path.read_bytes() == expected, f"{name} differs from what the fixture put there")
         require(stat.S_IMODE(path.stat().st_mode) == 0o600, f"{name}.bin is not private")
         sums += f"{sha256(expected)}  {name}.bin\n"
         print(f"SAME {name} {len(expected)} {sha256(expected)}")
+    labelled = f"{transfer.UNIT_LABEL} {unit}".encode()
+    require((folder / "unit").read_text() == f"{sha256(labelled)}\n", "the unit file does not name this unit")
+    sums += f"{sha256((folder / 'unit').read_bytes())}  unit\n"
     require((folder / "SHA256SUMS").read_text() == sums, "SHA256SUMS differs")
     subprocess.run(["sha256sum", "-c", "SHA256SUMS"], cwd=folder, check=True)
     for path in folder.iterdir():
@@ -347,7 +351,7 @@ def save(lab, work, unit):
     require(unit not in output and unit not in log.read_text(errors="replace"), "save printed the unit fingerprint")
     for name in ("uboot_a", "uboot_b", "misc"):
         require((work / "bench" / name).read_bytes() == full(name, files[name]), f"bench/{name} differs")
-    print("PASSED the five files and the bench state hold what the fixture put there")
+    print("PASSED the saved files and the bench state hold what the fixture put there")
 
 
 def forward(lab, work, unit):
