@@ -195,6 +195,12 @@ def honest(nonce, words):
     return says("OK")
 
 
+def save_answer(command):
+    if command.startswith('cd "$OD1_ROOT"/sys/class/ubi'):
+        return "".join(f"{index} {name} {blocks} {transfer.LEB} 0 0," for name, (index, blocks) in transfer.LAYOUT.items())
+    return SHA
+
+
 def garble(rng, lines):
     lines, endless = list(lines), None
     for _ in range(rng.choice((1, 1, 2))):
@@ -234,8 +240,8 @@ def garble(rng, lines):
 class FakeLine:
     name = "fake"
 
-    def __init__(self, rng=None, reply=honest, log=None, stuck=False):
-        self.rng, self.reply, self.log = rng, reply, log
+    def __init__(self, rng=None, reply=honest, log=None, stuck=False, shell=None):
+        self.rng, self.reply, self.log, self.shell = rng, reply, log, shell
         self.seed = rng.getrandbits(32) if rng and stuck else None
         self.queue, self.endless, self.served, self.waited = deque(), None, 0, (None, 0)
 
@@ -249,7 +255,10 @@ class FakeLine:
         if mark := re.match(r"echo OD1B''(\w+)", text):
             self.drain()
             self.queue.append(f"OD1B{mark[1]}")
-        elif mark := re.search(r"else echo OD1C''(\w+)\.sum", text):
+        elif (mark := re.search(r"else echo OD1C''(\w+)\.sum", text)) and self.shell:
+            command = re.match(r"c='([^']*)'", text)[1]
+            self.answer([f"OD1C{mark[1]}.0.{self.shell(command)}."])
+        elif mark:
             errors = hashlib.sha256((self.log or f"{transfer.ECC_TEXT}0x00000000\n").encode()).hexdigest()
             self.queue.append(f"OD1C{mark[1]}.0.{errors} {SHA}.")
         elif mark := re.match(r'sh "\$OD1_ROOT"/run/od1/od1\.sh (\w+) \w+ (.*)\n', text):
@@ -473,11 +482,11 @@ class MutationTest(unittest.TestCase):
 
 @mock.patch.object(transfer.time, "sleep", lambda _: None)
 class SerialMutationTest(unittest.TestCase):
-    def rounds(self, work, check, rounds=250, allowed=(transfer.Refused,)):
+    def rounds(self, work, check, rounds=250, allowed=(transfer.Refused,), shell=None):
         rng, accepted = random.Random(SEED), 0
         for turn in range(rounds + 1):
             echo = transfer.Echo("fake")
-            echo.line = FakeLine(rng if turn else None, stuck=turn % 2 == 1)
+            echo.line = FakeLine(rng if turn else None, stuck=turn % 2 == 1, shell=shell)
             try:
                 result = work(echo)
             except allowed:
@@ -534,6 +543,28 @@ class SerialMutationTest(unittest.TestCase):
             self.assertLessEqual(len(found[1]), ENTRY["erase"] // ENTRY["write"])
 
         self.rounds(lambda echo: echo.nand(ENTRY, 0, ENTRY["erase"]), check)
+
+    def test_save_volumes(self):
+        def work(echo):
+            answers, shell = [], echo.shell
+            echo.shell = lambda *words: answers.append(shell(*words)) or answers[-1]
+            transfer.check_volumes(echo, transfer.SAVED)
+            return answers[-1][1]
+
+        def check(answer):
+            found = [text.split() for text in answer.split(",")]
+            for name, (index, blocks) in transfer.LAYOUT.items():
+                self.assertEqual([fields for fields in found if fields[1:2] == [name]],
+                                 [[str(index), name, str(blocks), str(transfer.LEB), "0", "0"]])
+
+        self.rounds(work, check, 1000, shell=save_answer)
+
+    def test_save_unit_and_hash(self):
+        def check(found):
+            self.assertRegex(found, r"\A[0-9a-f]{64}\Z")
+
+        self.rounds(transfer.confirmed_unit, check, shell=save_answer)
+        self.rounds(lambda echo: transfer.volume_hash(echo, "cache") or SHA, check, shell=save_answer)
 
 
 if __name__ == "__main__":
