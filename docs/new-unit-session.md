@@ -195,7 +195,7 @@ opendot-flash attach UNIT_SHA256
 opendot-flash rollback factory /run/kit/back/SHA256SUMS SUMS_SHA256
 ```
 
-`uboot_a.bin` and `uboot_b.bin` must lie beside the list. Then the command names each volume and its order: `system_b`, `boot_b`, `system_a`, `boot_a`, `cache`, `uboot_b`, `uboot_a`, `userdata`. The loaders come last: until then OpenDot's loader is the one that BL2 finds. Send each saved file and give `opendot-flash rollback NAME FILE SHA256`. After a power cut begin again with the first line.
+`uboot_a.bin` and `uboot_b.bin` must lie beside the list. Then the command names each volume and its order: `system_b`, `boot_b`, `system_a`, `boot_a`, `cache`, `uboot_b`, `uboot_a`, `userdata`. If only `uboot_b` holds a sound loader, `uboot_a` comes before it: follow the order that the command prints. The loaders come last: until then OpenDot's loader is the one that BL2 finds. Send each saved file and give `opendot-flash rollback NAME FILE SHA256`. After a power cut begin again with the first line.
 
 After `userdata`:
 

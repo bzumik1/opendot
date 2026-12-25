@@ -201,7 +201,7 @@ class AccessTest(Library):
         self.accepted(self.folder(wlan__mac=None), names)
         self.accepted(self.folder(wlan__mac=written(address(2), ":")), [*names, "wlan-mac"])
         self.accepted(self.folder(authorized_keys=keys("a", "b", "c", "d")), [*names, "wlan-mac"])
-        self.accepted(self.folder(wpa_supplicant_conf=b"ctrl_interface=x\n  network={\n\tssid=\"n\"\n  }\n" + b"#" * 65000 + b"\n"),
+        self.accepted(self.folder(wpa_supplicant_conf=b"ctrl_interface=x\n  network={\n\tssid=\"n\"\n\tkey_mgmt=NONE\n  }\n" + b"#" * 65000 + b"\n"),
                       [*names, "wlan-mac"])
 
     def test_refuses_the_folder(self):
@@ -228,14 +228,32 @@ class AccessTest(Library):
 
     def test_refuses_the_wifi_file(self):
         for data, reason in ((b"", "has 0 bytes"), (WPA + b"#" * 65536 + b"\n", "expected 1 to 65536"),
-                             (WPA.replace(b"network", b"netwerk"), "has no network block"),
-                             (WPA.replace(b"ssid", b"sid"), "has no network block"),
-                             (WPA.replace(b"}\n", b""), "has no network block"),
+                             (WPA.replace(b"network", b"netwerk"), "no network block that is not disabled"),
+                             (WPA.replace(b"ssid", b"sid"), "is not of a kind"),
+                             (b"country=Czechia\n" + WPA, "line 1 is not of a kind"),
+                             (WPA.replace(b"}\n", b""), "does not end"),
+                             (WPA + b"network={\n", "does not end"),
+                             *((b"network={\n" + lines + b"\n}\n", f"line {number} is not of a kind")
+                               for lines, number in BAD_NETWORKS),
+                             *((WPA + b"network={\n" + lines + b"\n}\n", f"line {number + WPA.count(b'\n')} is not of a kind")
+                               for lines, number in BAD_NETWORKS),
+                             (b"network = {\n" + GOOD_NETWORKS[0] + b"\n}\n", "line 1 is not of a kind"),
+                             (b"network={\n" + GOOD_NETWORKS[0] + b"\n", "the network block of line 1 does not end"),
+                             (b"network={\n" + GOOD_NETWORKS[0] + b"\n" + WPA[WPA.index(b"network"):], "the network block of line 1 does not end"),
+                             (b"network={\n" + GOOD_NETWORKS[0] + b"\ndisabled=1\n}\n", "no network block that is not disabled"),
+                             (b"network={\n" + GOOD_NETWORKS[0] + b"\nmode=2\n}\n", "no network block that is not disabled"),
                              (WPA.replace(b"psk", b"p\0k"), "holds a NUL or CR byte"),
                              (WPA.replace(b"\n", b"\r\n"), "holds a NUL or CR byte"),
                              (WPA.rstrip(b"\n"), "does not end with a newline")):
             with self.subTest(reason, size=len(data)):
                 self.rejected(reason, "wpa_supplicant.conf", data)
+
+    def test_accepts_the_networks(self):
+        names = ["wpa_supplicant.conf", "authorized_keys", "dropbear_ed25519_host_key", "wlan-mac"]
+        for lines in GOOD_NETWORKS:
+            with self.subTest(lines):
+                self.accepted(self.folder(wpa_supplicant_conf=b"network={\n" + lines + b"\n}\n"), names)
+        self.accepted(self.folder(wpa_supplicant_conf=b"network={\n" + GOOD_NETWORKS[0] + b"\ndisabled=1\n}\n" + WPA), names)
 
     def test_refuses_the_keys(self):
         one = ssh_key("a")
@@ -246,6 +264,7 @@ class AccessTest(Library):
                              (b"no-pty " + one, "1 to 4 ssh-ed25519 keys"),
                              (b"ssh-ed25519 " + blob + b"\n", "1 to 4 ssh-ed25519 keys"),
                              (one.replace(b"ssh-ed25519 ", b"ssh-rsa     "), "1 to 4 ssh-ed25519 keys"),
+                             (one[:37] + b"Q" + one[38:], "1 to 4 ssh-ed25519 keys"),
                              (one + b"\n", "1 to 4 ssh-ed25519 keys"),
                              (one[:-1] + b"\0\n" + one[1:], "holds a NUL or CR byte"),
                              (keys("a", "b", "a"), "has a key twice")):
@@ -274,6 +293,20 @@ class AccessTest(Library):
                 self.rejected(reason, "wlan-mac", data)
 
 
+GOOD_NETWORKS = (b'ssid="n"\npsk="12345678"', b'ssid="' + b"n" * 32 + b'"\npsk="' + b"p" * 63 + b'"',
+                 b"ssid=6e\npsk=" + b"0f" * 32, b"ssid=" + b"6e" * 32 + b"\nkey_mgmt=NONE\ndisabled=0\nmode=0",
+                 b"ssid=6e\nkey_mgmt=WPA-PSK\nproto=RSN\npsk=" + b"0f" * 32,
+                 b'\tssid="n # m"\n\t#psk="12345678"\n\n\tpsk=' + b"0f" * 32,
+                 b'ssid="n"\npsk="12345678"\nkey_mgmt=SAE\nieee80211w=2\nscan_ssid=1\npriority=10\npairwise=CCMP\ngroup=CCMP TKIP',
+                 b'ssid="n"\nkey_mgmt=WPA-PSK SAE\npsk="12345678"')
+BAD_NETWORKS = ((b'ssid="n"\npsk="1234567"', 3), (b'ssid="n"\npsk="' + b"p" * 64 + b'"', 3), (b'ssid="n"\npsk=' + b"0f" * 31, 3),
+                (b'ssid="n"\npsk=12345678', 3), (b'ssid="n"', 1), (b'psk="12345678"', 1), (b'ssid=home net\npsk="12345678"', 2),
+                (b'ssid="n\npsk="12345678"', 2), (b'ssid=""\npsk="12345678"', 2), (b'ssid=6e6\npsk="12345678"', 2),
+                (b'ssid="' + b"n" * 33 + b'"\npsk="12345678"', 2), (b"ssid=" + b"6e" * 33 + b'\npsk="12345678"', 2),
+                (b'ssid="n"\npsk="12345678"\ndisabled=2', 4), (b'ssid="n"\npsk="12345678"\nfoo=bar', 4),
+                (b'ssid="n"\npsk="12345678" # home', 3), (b'ssid="n"\npsk="12345678"\npsk="87654321"', 4),
+                (b'ssid="n"\npsk="12345678"\nkey_mgmt=NONE', 1), (b"ssid=6e\nkey_mgmt=SAE\npsk=" + b"0f" * 32, 1),
+                (b'ssid="n"\nkey_mgmt=SAE\nsae_password="12345678"', 4), (b'ssid="n"\nkey_mgmt=WPA-EAP', 3))
 FACTORY = ("system_b", "boot_b", "system_a", "boot_a", "cache", "uboot_b", "uboot_a")
 
 
@@ -289,7 +322,17 @@ class FactoryListTest(Library):
 
     def test_the_order_holds_every_saved_volume(self):
         self.assertEqual(sorted(FACTORY), sorted(transfer.SAVED))
-        self.assertIn(f'\nFACTORY_ORDER="{" ".join(FACTORY)}"\n', SCRIPT)
+        self.assertIn(f'\nFACTORY_SYSTEMS="{" ".join(FACTORY[:5])}"\n', SCRIPT)
+
+    def test_a_sound_loader_is_replaced_last(self):
+        for good, order, said in (("uboot_a uboot_b", "uboot_b uboot_a", 0), ("uboot_a", "uboot_b uboot_a", 0),
+                                  ("uboot_b", "uboot_a uboot_b", 0), ("", "uboot_b uboot_a", 1)):
+            with self.subTest(good):
+                result = self.run_script('good=$1; sound() { case " $good " in *" $1 "*) ;; *) return 1 ;; esac; }; '
+                                         'factory_loaders; echo "$order"', good)
+                self.assertEqual((result.returncode, result.stderr), (0, ""))
+                lines = result.stdout.splitlines()
+                self.assertEqual((lines[-1], len(lines) - 1), (order, said))
 
     def test_reads_the_list_of_a_save(self):
         for name in FACTORY:

@@ -30,7 +30,7 @@ boot_a:7:53 boot_b:8:53 system_a:9:508 system_b:10:508 cache:11:20 userdata:12:7
 mcupm_a:13:2 mcupm_b:14:2 scp_a:15:5 scp_b:16:5"
 OTA_FILES="approver.pub control.pub controller.pub device.seed install.pub"
 ACCESS_FILES="wpa_supplicant.conf authorized_keys dropbear_ed25519_host_key"
-FACTORY_ORDER="system_b boot_b system_a boot_a cache uboot_b uboot_a"
+FACTORY_SYSTEMS="system_b boot_b system_a boot_a cache"
 
 say() {
 	echo "opendot-flash: $*"
@@ -867,7 +867,7 @@ factory_list() {
 	busybox head -c 4096 "$1" > "$RUN/factory" || broken "copying $1"
 	[ "$(digest < "$RUN/factory")" = "$2" ] || die "$1 does not have the expected SHA-256"
 	[ "$(busybox wc -l < "$RUN/factory")" -eq 8 ] || die "$1 is not the list of a whole save, save again without naming volumes"
-	for name in $FACTORY_ORDER; do
+	for name in $FACTORY_SYSTEMS uboot_a uboot_b; do
 		[ "$(busybox grep -cxE "[0-9a-f]{64}  ${name}[.]bin" "$RUN/factory")" -eq 1 ] ||
 			die "$1 has no single line for $name.bin, save again without naming volumes"
 	done
@@ -876,6 +876,16 @@ factory_list() {
 
 unit_line() {
 	printf '%s\n' "$(printf 'opendot-save %s' "$(unit_now)" | digest)" | digest
+}
+
+factory_loaders() {
+	order="uboot_b uboot_a"
+	sound uboot_a && return
+	if sound uboot_b; then
+		order="uboot_a uboot_b"
+	else
+		say "neither uboot_a nor uboot_b is known to be sound, do not start from the NAND before the loader steps"
+	fi
 }
 
 factory_begin() {
@@ -888,14 +898,14 @@ factory_begin() {
 	for name in uboot_a uboot_b; do
 		factory_file "$name" "$beside/$name.bin" "$(listed "${name}[.]bin")"
 	done
-	sound uboot_a || sound uboot_b || die "neither uboot_a nor uboot_b holds a sound loader, nothing could run after a power cut"
+	factory_loaders
 	{
-		for name in $FACTORY_ORDER userdata; do
+		for name in $FACTORY_SYSTEMS $order userdata; do
 			echo "$name factory"
 		done
 	} > "$STATE.new"
 	mv "$STATE.new" "$STATE"
-	say "factory rollback order: system_b, boot_b, system_a, boot_a, the saved cache, uboot_b, uboot_a, userdata"
+	say "factory rollback order: system_b, boot_b, system_a, boot_a, the saved cache, ${order% *}, ${order#* }, userdata"
 	say "every volume gets its saved content back as it is, no slot has to stay bootable"
 }
 
@@ -1102,11 +1112,32 @@ wpa_file() {
 	plain "$1" 1 65536
 	no_nul_or_cr "$1"
 	[ "$(busybox tail -c 1 "$1" | busybox wc -l)" -eq 1 ] || die "$1 does not end with a newline"
-	busybox awk '
-		/^[ \t]*network=[{][ \t]*$/ { inside = 1; named = 0; next }
-		inside && /^[ \t]*[}][ \t]*$/ { if (named) found = 1; inside = 0; next }
-		inside && /^[ \t]*ssid=./ { named = 1 }
-		END { exit !found }' "$1" || die "$1 has no network block with an ssid line"
+	fault=$(busybox awk '
+		function valid(name) {
+			if (name == "ssid") return /^ssid=".+"$/ && length($0) <= 39 || /^ssid=[0-9a-fA-F]+$/ && length($0) % 2 && length($0) <= 69
+			if (name == "psk") return /^psk=".+"$/ && length($0) >= 14 && length($0) <= 69 || /^psk=[0-9a-fA-F]+$/ && length($0) == 68
+			return /^key_mgmt=(WPA-PSK|SAE|WPA-PSK SAE|SAE WPA-PSK|NONE)$/ || /^proto=(RSN|WPA|RSN WPA|WPA RSN)$/ ||
+				/^(pairwise|group)=(CCMP|TKIP|CCMP TKIP|TKIP CCMP)$/ || /^(scan_ssid|disabled)=[01]$/ || /^mode=[0-5]$/ ||
+				/^ieee80211w=[0-2]$/ || /^priority=[0-9]+$/
+		}
+		{ gsub(/^[ \t]+|[ \t]+$/, "") }
+		/^network[ \t]*=/ { if (inside) exit; if ($0 != "network={") { wrong = NR; exit } inside = NR; split("", seen); next }
+		!inside && /^country=/ && !/^country=[A-Z][A-Z]$/ { wrong = NR; exit }
+		!inside || $0 == "" || /^#/ { next }
+		$0 == "}" {
+			open = seen["key_mgmt"] == "key_mgmt=NONE"
+			if (!seen["ssid"] || !seen["psk"] == !open || seen["key_mgmt"] == "key_mgmt=SAE" && seen["psk"] !~ /"/) { wrong = inside; exit }
+			if (seen["disabled"] != "disabled=1" && (!seen["mode"] || seen["mode"] == "mode=0")) found = 1
+			inside = 0
+			next
+		}
+		{ name = $0; sub(/=.*/, "", name); if (seen[name] || !valid(name)) { wrong = NR; exit } seen[name] = $0 }
+		END {
+			if (wrong) print "line " wrong " is not of a kind that this tool knows: ssid and psk of WPA2 or WPA3, or an open network, each field once, no comment behind a value"
+			else if (inside) print "the network block of line " inside " does not end"
+			else if (!found) print "no network block that is not disabled"
+		}' "$1") || die "$1 cannot be read"
+	[ -z "$fault" ] || die "$1: $fault"
 }
 
 key_list() {
@@ -1114,7 +1145,7 @@ key_list() {
 	no_nul_or_cr "$1"
 	lines=$(busybox wc -l < "$1")
 	[ "$n" -eq $((lines * 81)) ] &&
-		[ "$(busybox grep -cxE 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI[A-Za-z0-9+/]{43}' "$1")" -eq "$lines" ] ||
+		[ "$(busybox grep -cxE 'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI[A-P][A-Za-z0-9+/]{42}' "$1")" -eq "$lines" ] ||
 		die "$1 is not 1 to 4 ssh-ed25519 keys without options or comments, one on a line"
 	[ "$(busybox sort -u "$1" | busybox wc -l)" -eq "$lines" ] || die "$1 has a key twice"
 }

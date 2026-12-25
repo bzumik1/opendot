@@ -1358,25 +1358,82 @@ factory_back_cut() {
 	finish "PHASE PASSED"
 }
 
-factory_back() {
+again() {
+	bulk system_b
+	busybox grep -q "system_b already holds this file, not written again" /tmp/out || bad "system_b was written twice"
+	back boot_b ""
+	busybox grep -q "boot_b already holds this file, not written again" /tmp/out || bad "boot_b was written twice"
+}
+
+factory_order() {
+	busybox grep -q "factory rollback order: system_b, boot_b, system_a, boot_a, the saved cache, $1, $2, userdata" /tmp/out ||
+		bad "the factory rollback has another order"
+}
+
+cut_loader() {
+	give "$1"
+	cut_power "data 100 part" "$2" rollback "$1" "/tmp/saved/$1.bin" "$(listed "$1")"
+	finish "PHASE PASSED"
+}
+
+factory_loader_b() {
 	attach
 	busybox grep -q "system_a upd_marker 1" /tmp/out || bad "system_a has no update marker after the cut"
 	factory_saved
 	refuse "a step after a restart" "run first" rollback system_a /tmp/saved/uboot_a.bin "$(listed uboot_a)"
 	run "rollback factory again" "" rollback factory $LIST
-	bulk system_b
-	busybox grep -q "system_b already holds this file, not written again" /tmp/out || bad "system_b was written twice"
-	back boot_b ""
-	busybox grep -q "boot_b already holds this file, not written again" /tmp/out || bad "boot_b was written twice"
+	factory_order uboot_b uboot_a
+	again
 	bulk system_a
 	back boot_a 7
 	back cache 11
+	cut_loader uboot_b 1
+}
+
+factory_loader_a() {
+	attach
+	busybox grep -q "uboot_b upd_marker 1" /tmp/out || bad "uboot_b has no update marker after the cut"
+	factory_saved
+	run "rollback factory with a torn uboot_b" "" rollback factory $LIST
+	factory_order uboot_b uboot_a
+	again
+	bulk system_a
+	back boot_a ""
+	back cache 11
 	back uboot_b 1
+	cut_loader uboot_a 0
+}
+
+factory_back() {
+	attach
+	busybox grep -q "uboot_a upd_marker 1" /tmp/out || bad "uboot_a has no update marker after the cut"
+	factory_saved
+	run "rollback factory with a torn uboot_a" "" rollback factory $LIST
+	factory_order uboot_a uboot_b
+	again
+	bulk system_a
+	back boot_a ""
+	back cache 11
+	refuse "the only sound loader first" "the next rollback step is uboot_a" rollback uboot_b /tmp/saved/uboot_b.bin "$(listed uboot_b)"
 	back uboot_a 0
+	back uboot_b ""
 	undo userdata empty.tar 12
 	busybox grep -q "rollback finished" /tmp/out || bad "the rollback did not finish"
 	busybox grep -q "now remove the access files: opendot-flash access undo" /tmp/out || bad "access undo is not named"
 	settle
+	cut_power "data 7 part" 12 access undo "$KIT/access"
+	finish "PHASE PASSED"
+}
+
+half_removed() {
+	left=/mnt/data/techo5-linux.new
+	[ ! -e /mnt/data/techo5-linux ] && [ -f "$left/authorized_keys" ] && rm "$left/wpa_supplicant.conf" || return 1
+	echo "OK a renamed techo5-linux after the cut, now without one of its files"
+}
+
+factory_undo() {
+	attach
+	inside rw half_removed
 	run "access undo" 12 access undo "$KIT/access"
 	busybox grep -q "VERIFIED userdata has no techo5-linux" /tmp/out || bad "techo5-linux is not gone"
 	settle
@@ -1403,6 +1460,7 @@ provision_early | provision_late | cut_cache | record_b | forward_a | uboot_firs
 	pair_cut | pair_undo | pair_again | pair_torn | pair_back | pair_write | \
 	bench_save | raw_add | raw_copy | raw_break | raw_restore | raw_first | raw_table | \
 	rollback_cut | rollback_cache | rollback_swap | rollback_end | no_files | no_files_end | rollback_again | \
-	factory_prepare | factory_access_cut | factory_access_late | factory_forward | factory_back_cut | factory_back) "$phase" ;;
+	factory_prepare | factory_access_cut | factory_access_late | factory_forward | factory_back_cut | \
+		factory_loader_b | factory_loader_a | factory_back | factory_undo) "$phase" ;;
 *) bad "unknown phase $phase" ;;
 esac
