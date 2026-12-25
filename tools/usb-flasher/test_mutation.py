@@ -482,11 +482,11 @@ class MutationTest(unittest.TestCase):
 
 @mock.patch.object(transfer.time, "sleep", lambda _: None)
 class SerialMutationTest(unittest.TestCase):
-    def rounds(self, work, check, rounds=250, allowed=(transfer.Refused,), shell=None):
+    def rounds(self, work, check, rounds=250, allowed=(transfer.Refused,), shell=None, stuck=True):
         rng, accepted = random.Random(SEED), 0
         for turn in range(rounds + 1):
             echo = transfer.Echo("fake")
-            echo.line = FakeLine(rng if turn else None, stuck=turn % 2 == 1, shell=shell)
+            echo.line = FakeLine(rng if turn else None, stuck=stuck and turn % 2 == 1, shell=shell)
             try:
                 result = work(echo)
             except allowed:
@@ -560,11 +560,14 @@ class SerialMutationTest(unittest.TestCase):
         self.rounds(work, check, 1000, shell=save_answer)
 
     def test_save_unit_and_hash(self):
-        def check(found):
-            self.assertRegex(found, r"\A[0-9a-f]{64}\Z")
+        def volume(echo):
+            found = transfer.volume_hash(echo, "cache")
+            if found is None:
+                raise transfer.Refused("no hash")
+            return found
 
-        self.rounds(transfer.confirmed_unit, check, shell=save_answer)
-        self.rounds(lambda echo: transfer.volume_hash(echo, "cache") or SHA, check, shell=save_answer)
+        self.rounds(transfer.confirmed_unit, lambda found: self.assertEqual(found, SHA), 1000, shell=save_answer, stuck=False)
+        self.rounds(volume, lambda found: self.assertRegex(found, transfer.SHA), shell=save_answer)
 
 
 if __name__ == "__main__":

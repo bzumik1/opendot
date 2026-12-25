@@ -131,7 +131,7 @@ The image and the labs cannot answer these. Each step runs on a unit with a veri
 
 The flasher now has the commands for the raw blocks of H4, H6 and H7 and for check 7, with [a procedure for each](usb-flasher-kit.md#check-7-the-volume-table). They have run only on synthetic NAND. The run on a unit needs its own `risk-reviewer` pass and Jakub's written approval.
 
-The backup and the images have to get to and from the flasher over its serial port. [`tools/usb-flasher/transfer.py`](usb-flasher-kit.md#transfer) does this on the command line, takes the raw NAND dump and saves the volumes for the way back. Its 65 tests pass, and it ran in QEMU against the flasher's own init and shell: a full dump of 566,525,952 bytes, and a save of the five volumes with a [complete rollback from the saved files](usb-flasher-kit.md#what-was-tested). Two things are open:
+The backup and the images have to get to and from the flasher over its serial port. [`tools/usb-flasher/transfer.py`](usb-flasher-kit.md#transfer) does this on the command line, takes the raw NAND dump and saves the volumes for the way back. Its 70 tests pass, and it ran in QEMU against the flasher's own init and shell: a full dump of 566,525,952 bytes, and a save of the five volumes with a [complete rollback from the saved files](usb-flasher-kit.md#what-was-tested). Two things are open:
 
 - It has never talked to an Echo, to its USB serial port or from a Mac. Run `transfer.py check` first, on the computer of the session.
 - That an interrupted dump goes on where it stopped is shown by unit tests, not in QEMU.

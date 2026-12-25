@@ -43,6 +43,7 @@ SAVED = ("boot_a", "boot_b", "system_a", "system_b", "cache")
 UNIT_LABEL = "opendot-save"
 INFO_LINES = 64
 GEOMETRY_LIMIT = 1 << 32
+LIST_LIMIT = 16 * MIB
 ECC_TEXT = "uncorrectable bitflip(s) at offset "
 
 
@@ -58,6 +59,10 @@ class Noise(Exception):
 
 class Lost(Exception):
     pass
+
+
+def printable(text):
+    return "".join(letter if letter.isprintable() else "?" for letter in str(text))
 
 
 def sha256(data):
@@ -252,16 +257,17 @@ class Line:
             raise Noise("a line without an end")
 
     def send(self, data):
-        view = memoryview(data)
+        view, deadline = memoryview(data), time.monotonic() + REPLY_WAIT
         while view:
             readable, writable = self.wait(True, REPLY_WAIT)
-            if not readable and not writable:
+            if not writable and (not readable or time.monotonic() > deadline):
                 raise Noise("the Echo takes no more data")
             if readable:
                 self.take()
             if writable:
                 try:
                     view = view[os.write(self.fd, view[:4096]):]
+                    deadline = time.monotonic() + REPLY_WAIT
                 except BlockingIOError:
                     continue
                 except OSError as error:
@@ -277,8 +283,12 @@ class Line:
         return self.lines.popleft().rstrip(b"\r").decode("latin-1")
 
     def drain(self):
+        deadline = time.monotonic() + REPLY_WAIT
         while self.wait(False, 0)[0]:
             self.take()
+            self.lines.clear()
+            if time.monotonic() > deadline:
+                raise Noise("the Echo does not stop sending")
         self.lines.clear()
         self.tail = b""
 
@@ -341,7 +351,7 @@ class Echo:
                 before = self.moved
                 if losses > RETRIES:
                     raise Refused(f"{error}, reconnecting did not help") from error
-                print(f"\n{error}, waiting up to {RECONNECT_WAIT} s for it", file=sys.stderr, flush=True)
+                print(f"\n{printable(error)}, waiting up to {RECONNECT_WAIT} s for it", file=sys.stderr, flush=True)
                 self.reconnect(error)
 
     def reconnect(self, reason):
@@ -663,6 +673,8 @@ def remote_list(echo, path):
     echo.must(f'cd "$OD1_ROOT"{path}&&busybox mkdir -p {OD1}/files&&busybox find . ! -type d|busybox sort >{OD1}/files/list',
               f"{path} is not a folder on the Echo")
     size, digest = stat_of(echo, "list")
+    if size > LIST_LIMIT:
+        raise Refused(f"the list of {path} has {size} bytes, more than {LIST_LIMIT}")
     data = fetch(echo, "list", size)
     if sha256(data) != digest:
         raise Refused(f"the list of {path} changed while it was read")
@@ -1207,7 +1219,7 @@ def main(arguments=None):
             status = dump(echo, options.folder, options.mtd)
     except (Refused, OSError) as error:
         echo.abort()
-        sys.exit(f"transfer: FAILED: {error}")
+        sys.exit(f"transfer: FAILED: {printable(error)}")
     except KeyboardInterrupt:
         echo.abort()
         print("\ntransfer: stopped, the same command continues", file=sys.stderr)

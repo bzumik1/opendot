@@ -1224,6 +1224,60 @@ class BoundedReplyTest(unittest.TestCase):
             self.refused("no longer has out", lambda: transfer.get_file(self.echo, "/run/kit/a", Path("unused")))
             self.refused("no longer has list", lambda: transfer.remote_list(self.echo, "/run/kit"))
 
+    def test_a_list_of_any_size(self):
+        with mock.patch.object(transfer.Echo, "must"), \
+                mock.patch.object(transfer.Echo, "stat", return_value=(transfer.LIST_LIMIT + 1, "0" * 64)), \
+                mock.patch.object(transfer, "fetch", side_effect=AssertionError("the list was fetched")):
+            self.refused("more than", lambda: transfer.remote_list(self.echo, "/run/kit"))
+
+
+class FloodTest(unittest.TestCase):
+    def setUp(self):
+        patch = mock.patch.object(transfer, "REPLY_WAIT", 0.2)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.line = transfer.Line.__new__(transfer.Line)
+        self.line.name, self.line.lines, self.line.tail = "fake", transfer.deque(), b""
+        self.line.fd, self.far = os.pipe()
+        for end in (self.line.fd, self.far):
+            self.addCleanup(os.close, end)
+        os.set_blocking(self.line.fd, False)
+        os.set_blocking(self.far, False)
+        self.most, self.stop = 0, time.monotonic() + 10
+        self.wait = self.line.wait
+        self.line.wait = self.flood
+
+    def flood(self, writing, timeout):
+        self.assertLess(time.monotonic(), self.stop, "the call has no end")
+        self.most = max(self.most, len(self.line.lines))
+        with contextlib.suppress(BlockingIOError):
+            os.write(self.far, b"noise\n" * 100)
+        return self.wait(False, timeout)[0], []
+
+    def test_drain_ends(self):
+        with self.assertRaisesRegex(transfer.Noise, "does not stop sending"):
+            self.line.drain()
+        self.assertEqual(self.most, 0)
+
+    def test_send_ends(self):
+        with self.assertRaisesRegex(transfer.Noise, "takes no more data"):
+            self.line.send(b"text\n")
+
+    def test_no_shell_answers(self):
+        echo = transfer.Echo()
+        echo.line = self.line
+        with self.assertRaisesRegex(transfer.Refused, "no shell answers on fake"):
+            echo.synchronize()
+        echo.abort()
+
+
+class PrintableTest(unittest.TestCase):
+    def test_no_control_characters_of_the_echo(self):
+        with mock.patch.object(transfer, "check", side_effect=transfer.Refused("the id is \x1b]0;x\x07\x9b2J\r\n, not 4")), \
+                self.assertRaises(SystemExit) as stopped:
+            transfer.main(["check"])
+        self.assertEqual(stopped.exception.code, "transfer: FAILED: the id is ?]0;x??2J??, not 4")
+
 
 if __name__ == "__main__":
     unittest.main()

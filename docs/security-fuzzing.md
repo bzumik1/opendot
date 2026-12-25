@@ -253,7 +253,7 @@ The web flasher has two twins: TypeScript in `web-flasher/src/core/` and the Rus
 
 ## Python checkers
 
-[test_mutation.py](../tools/usb-flasher/test_mutation.py) is not part of the suite. It uses `unittest` of the standard library, a fixed seed and fixed numbers of rounds. It mutates U-Boot containers and pairs, a small FIT payload, initramfs entries, which it compares with a model of Linux, ELF files, the base archive, the build id, the slot record, the scan and the serial answers that `transfer.py` reads, those of its `save` command included. An input is either refused with an error that the program handles, or what is accepted keeps its promises.
+[test_mutation.py](../tools/usb-flasher/test_mutation.py) is not part of the suite. It uses `unittest` of the standard library, a fixed seed and fixed numbers of rounds. It mutates U-Boot containers and pairs, a small FIT payload, initramfs entries, which it compares with a model of Linux, ELF files, the base archive, the build id, the slot record, the scan and the serial answers that `transfer.py` reads, those that describe the volumes, the unit and a volume hash for its `save` command included. The answers with the contents of a volume are damaged on purpose in `test_transfer.py` instead. An input is either refused with an error that the program handles, or what is accepted keeps its promises.
 
 It needs the container of the kit ([Dockerfile](../tools/usb-flasher/Dockerfile)). There `sh tools/usb-flasher/test-offline.sh WORK_DIR` runs it with the other offline tests, as the [workflow of the kit](../.github/workflows/usb-flasher.yml) does.
 
