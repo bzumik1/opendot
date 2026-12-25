@@ -385,19 +385,21 @@ docker run --rm --init --network=none -v "$PWD:/repo:ro" -v "$PWD/out/kit/lab:/l
   opendot-usb-flasher-tools tools/usb-flasher/lab/run_transfer.py /lab /work
 ```
 
-It passed on 23 December 2026 with the FIT `2d2929797e9834b711dd04537dfbf2ce99644125108cd80ce0eeeeba8a3955c2`: all 566,525,952 bytes of the 8 partitions were right, and the dump took 23 minutes on one emulated CPU. That FIT is older than the `table` commands. The final one differs in the script `opendot-flash` and was not used for this run. This says nothing about the speed of an Echo.
+It passed on 23 December 2026 with the FIT `2d2929797e9834b711dd04537dfbf2ce99644125108cd80ce0eeeeba8a3955c2`: all 566,525,952 bytes of the 8 partitions were right, and the dump took 23 minutes on one emulated CPU. That FIT is older than the `table` commands. The final one differs in the script `opendot-flash` and was not used for that run.
 
-That run also found an error that the simulated Echo had hidden. The BusyBox of the flasher has no `timeout`, which `od1.sh` used for every upload, so no upload could work. `od1.sh` no longer needs it, the simulated Echo now has only the commands that the tool uses, and `run_transfer.py` checks that the real BusyBox has them all.
+It passed again on 25 December 2026 at commit `424c4d3e`, with the limits against damaged answers in `transfer.py` and the final FIT `bba7f7defd094ada7a88b44ea0939b7e52bd7c779d6f807e55d7e834d8a22121`. All bytes were right again, and the dump took 26 minutes on a busy host. Neither time says anything about the speed of an Echo.
+
+The first run also found an error that the simulated Echo had hidden. The BusyBox of the flasher has no `timeout`, which `od1.sh` used for every upload, so no upload could work. `od1.sh` no longer needs it, the simulated Echo now has only the commands that the tool uses, and `run_transfer.py` checks that the real BusyBox has them all.
 
 `lab/run_save.py` takes the whole way there and back, also in QEMU with the init, the shell and the `opendot-flash` of the flasher:
 
-| Phase | What it shows | Result on 24 December 2026 |
-|---|---|---|
-| `prepare` | fills the synthetic NAND with known contents | 8 s |
-| `cut` | the Echo is killed in the middle of a `save`: the command fails and the folder does not look finished | passed, 258 s |
-| `save` | that folder is refused after the restart; a new `save` is stopped with Ctrl-C and goes on; the five files are byte for byte what the fixture wrote; **no write and no erase, and the NAND is bit for bit the same** | passed, 1100 s |
-| `forward` | new systems, boot images, records, the stamped loader pair and `userdata` are written | passed, 249 s |
-| `restore` | `opendot-flash rollback` puts all of it back from the saved files, in its fixed order, with a record made from the saved `system_a.bin`; every volume has its old hash and the pinned volumes did not change | passed, 1041 s |
+| Phase | What it shows | Result on 24 December 2026 | Again at `424c4d3e` |
+|---|---|---|---|
+| `prepare` | fills the synthetic NAND with known contents | 8 s | 5 s |
+| `cut` | the Echo is killed in the middle of a `save`: the command fails and the folder does not look finished | passed, 258 s | passed, 126 s |
+| `save` | that folder is refused after the restart; a new `save` is stopped with Ctrl-C and goes on; the five files are byte for byte what the fixture wrote; **no write and no erase, and the NAND is bit for bit the same** | passed, 1100 s | passed, 422 s |
+| `forward` | new systems, boot images, records, the stamped loader pair and `userdata` are written | passed, 249 s | passed, 140 s |
+| `restore` | `opendot-flash rollback` puts all of it back from the saved files, in its fixed order, with a record made from the saved `system_a.bin`; every volume has its old hash and the pinned volumes did not change | passed, 1041 s | passed, 645 s |
 
 ```sh
 mkdir -p out/save
@@ -405,6 +407,6 @@ docker run --rm --init --network=none -v "$PWD:/repo:ro" -v "$PWD/out/kit/lab:/l
   opendot-usb-flasher-tools tools/usb-flasher/lab/run_save.py /lab /work
 ```
 
-The first `restore` ran into its time limit while it sent `system_a`, because of the slow `put` above. `forward` and `restore` then ran with `--virtio-kernel`, an `Image` of `lab/build-save-kernel.sh` that has a virtio console in place of the emulated UART, and `restore` sent the two system volumes in pieces of 8 MiB. **So nobody has sent a full system volume as one file.** The flasher FIT is the final one of [the record](#record-of-the-session) in its scripts and programs, but the lab boots the lab kernel, not the kernel of the FIT.
+The first `restore` ran into its time limit while it sent `system_a`, because of the slow `put` above. `forward` and `restore` then ran with `--virtio-kernel`, an `Image` of `lab/build-save-kernel.sh` that has a virtio console in place of the emulated UART, and `restore` sent the two system volumes in pieces of 8 MiB. At `424c4d3e` every phase ran with that `Image`, so the two columns do not compare speed. **So nobody has sent a full system volume as one file.** The flasher FIT is the final one of [the record](#record-of-the-session) in its scripts and programs, but the lab boots the lab kernel, not the kernel of the FIT.
 
 **Not tested:** a real Echo, its USB serial port and its speed, and macOS. The lab kernel has a UART instead of the USB gadget. So run `check` on the Mac or PC of the session, with the Echo in the flasher, before anything depends on it.

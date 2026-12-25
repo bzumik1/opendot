@@ -1,6 +1,6 @@
 # Pre-sealing flash readiness status
 
-State of 23 December 2026 for the branch `t3-hp/integrated-v1-complete`. It answers the [OTA and NAND safety audit](ota-safety-audit.md): what is ready, what was only shown in QEMU, and what still needs a unit with USB.
+State of 23 December 2026 for the branch `t3-hp/integrated-v1-complete`, frozen at `799b3ab6`. It answers the [OTA and NAND safety audit](ota-safety-audit.md): what is ready, what was only shown in QEMU, and what still needs a unit with USB. The present branch is ahead of it and gives another image: [what changed and what was run again](#the-branch-after-v10).
 
 **The image has passed the labs, but the bench session cannot start yet.** Still missing: the [signing decision, signed builds, the stamped pair and the approved package](#decisions-and-preparations-left-to-jakub), the wiring, [the RAM U-Boot image for BL2](usb-session-procedures.md#the-ram-u-boot-image-is-missing), which nobody has found, and the risk review of the session. **The port must not be sealed yet, and no unit without USB may get a slot write.** Nothing on this page was tried on an Echo. No unit has USB today ([recovery limits](recovery-limits.md)), so every hardware item below is open.
 
@@ -15,7 +15,7 @@ State of 23 December 2026 for the branch `t3-hp/integrated-v1-complete`. It answ
 
 ## The image
 
-Built from a clean clone of commit `141cf5c3` with `OPENDOT_OTA=1` and every other option at its default. A second clean build from commit `8bab129e` in another directory gave the same `SHA256SUMS`, and so did two more on 24 December 2026 from `635bbed3`, with 6 and with 5 jobs. No later commit changes a file that goes into the image, see [the proof](#why-the-image-of-141cf5c3-still-stands). The files are in `/workspace/od-integ2/out-rel/build/images` on the build machine and are not in git.
+This is the image of v1.0. Built from a clean clone of commit `141cf5c3` with `OPENDOT_OTA=1` and every other option at its default. A second clean build from commit `8bab129e` in another directory gave the same `SHA256SUMS`, and so did two more on 24 December 2026 from `635bbed3`, with 6 and with 5 jobs. No later commit up to `799b3ab6` changes a file that goes into the image, see [the proof](#why-the-image-of-141cf5c3-still-stands). The files are in `/workspace/od-integ2/out-rel/build/images` on the build machine and are not in git.
 
 | File | Bytes | SHA-256 |
 |---|---|---|
@@ -40,11 +40,11 @@ Built from a clean clone of commit `141cf5c3` with `OPENDOT_OTA=1` and every oth
 
 `tools/make-source-bundle.sh` writes the sources and notices that go with these files.
 
-These files are not signed. Every key used in the labs was thrown away: the signed FITs, packages and the U-Boot pair of the tests must never go to a unit. The release is signed later with the real keys, with the tools of the present commit, because `tools/ota-keys.sh` and `tools/make-ota-package.sh` were fixed after `141cf5c3`.
+These files are not signed. Every key used in the labs was thrown away: the signed FITs, packages and the U-Boot pair of the tests must never go to a unit. The release is signed later with the real keys, with the tools of `799b3ab6` or later, because `tools/ota-keys.sh` and `tools/make-ota-package.sh` were fixed after `141cf5c3`.
 
 ### Why the image of `141cf5c3` still stands
 
-`git diff --stat 141cf5c3..HEAD` was read file by file:
+`git diff --stat 141cf5c3..799b3ab6` was read file by file. This holds for v1.0 only: two files of `bootctl` changed after it, see [below](#the-branch-after-v10).
 
 | Changed after the image was built | Why the image stays the same |
 |---|---|
@@ -54,7 +54,42 @@ These files are not signed. Every key used in the labs was thrown away: the sign
 | `tools/`: labs, tests, flashers, packages, keys, the source bundle, `opendot-ctl`, `player-loop`, `ota-cut-signal.sh` | Programs for the computer or the lab, not installed by the image build |
 | `web-flasher/`, `docs/`, `.github/`, `README.md` | Not part of the image |
 
-Kernel patches, device trees, the kernel and Buildroot configuration, `post-build.sh`, the init scripts, the lock files and the code of every installed program are the same. The second build from `8bab129e` covers most of these commits. No third build was made from the last commit.
+Kernel patches, device trees, the kernel and Buildroot configuration, `post-build.sh`, the init scripts, the lock files and the code of every installed program are the same. The second build from `8bab129e` covers most of these commits. The two builds from `635bbed3` cover all of them.
+
+## The branch after v1.0
+
+`t3-hp/integrated-v1-next` starts at `799b3ab6` and gives another image. The change comes from the fuzzing of the parsers: `bootctl/src/fdt.rs` and `bootctl/src/uboot_bundle.rs` refuse more damaged inputs. `agent/src/output.rs` changed only in its tests and `tools/build-image.sh` only in the checks before a build, so neither changes the image. This image was built from a clean clone of `24291637` with `OPENDOT_OTA=1` and every other option at its default. It is not signed either, and it does not replace the image of v1.0 unless Jakub decides that.
+
+| File | Bytes | SHA-256 | Against v1.0 |
+|---|---|---|---|
+| `cannoli-612-Image` | 11,382,792 | `97ef5a95510ec0da6efd3317c4a5a289d3403db8e40b271a3d32a2a1dc4ab7e3` | differs |
+| `mt8519-amazon-cannoli-ro.dtb` | 24,539 | `1737f7d832d74c4ae5b36549cf95d61a985962a1de8b81c4e3a7ce161d3ac117` | same |
+| `mt8519-amazon-cannoli-ram.dtb` | 24,514 | `839225848c06c6525a0b6f6b3c170fd2870a6469a363aba00057056d9aa16e5a` | same |
+| `system-cannoli-base.sqfs` | 8,073,216 | `ab2b8876cf80308531831216f37c9a530db1889eb620a5854a79e577075b4955` | differs |
+| `system-cannoli-base.manifest` | 113 | `9ed0c086c7e4a31bef32fba2ae45c689d69d17d576c3ac78ebc316ef52c51011` | differs |
+| `SHA256SUMS` | 461 | `c2a93e79789fd1cffbe24d7421e6de10f4737682d94c17636e1602582bfce394` | differs |
+
+Both images were unpacked and compared. In the system only `opendot-ota-control`, `opendot-ubi-install` and `opendot-ota-restart` differ. In stage 1 only `system.manifest` differs, which carries the hash of the system, and that is why the kernel file differs. The kernel configuration is the same. The settings are those of the table above, and the image check passes.
+
+Every lab below ran in QEMU and is newer than the merge of the parser fixes. None boots the built system: the OTA and loader labs compile their guest programs from the named commit, and nothing in the merges touched the lab kernels. The commits after `24291637` change only the flasher tool, tests, a lab script and documents.
+
+| Lab | Result | Commit |
+|---|---|---|
+| [Cannoli lab](ota-device-lab.md), loader updates off and on | 9 of 9 and 10 of 10. `s10`: 12 pairs of transfers at the same moment, exactly one writer each | `424c4d3e` |
+| Cannoli lab with writable data | 10 of 10 | `24291637` |
+| Loader update lab, without and with writable data | 35 of 35 cases each, 61,919 checks each, as for v1.0 | `24291637` |
+| NAND lab of the flasher | all 30 phases, FIT `bba7f7de…`, the same file as for v1.0 | `49c998db` |
+| FIT lab and `check_fit.py` | pass, all 15 cases, 11 of which need a built kit | `49c998db` |
+| Dump, save and rollback over the simulated serial port | [pass](usb-flasher-kit.md#what-was-tested) | `424c4d3e` |
+| Mutation and fuzz suite, also with AddressSanitizer and libFuzzer | pass | `24291637` |
+
+Scenario `s7` with loader updates first failed at `24291637`: the first transfer had ended before the second installer asked for the volume, so nothing was busy any more. That was a race in the lab and not a gap in the lock. The lab now holds the first transfer open, and `s7` passed 5 of 5 extra runs.
+
+Other suites on this branch: 73 tests of `transfer.py`, also on Python 3.9.25, and 18 mutation tests. The web flasher has 281 unit tests, 209 device tests and 18 page tests. The companion passes 267 tests, one is ignored, and 7 browser tests.
+
+One test of the companion failed at `24291637` and also fails at `799b3ab6`, in 7 of 8 runs there: a flipped bit can hit the write command itself. The Echo then refuses the line and writes nothing, and the step has to be repeated. The test now does that, only when the Echo did not start the command, and passed 10 of 10 runs at `424c4d3e`.
+
+A signed build must name one commit whose own labs have passed. This list spans several commits and is not that proof.
 
 ## The mandatory checklist of the audit
 
@@ -75,7 +110,7 @@ Kernel patches, device trees, the kernel and Buildroot configuration, `post-buil
 
 ## Test matrix
 
-The audit asked for every row on one merged commit. The labs ran while the last test and tool fixes were made, so the column "Commit" names the tree of each run. Between these commits nothing changed that goes into the image (see [the proof](#why-the-image-of-141cf5c3-still-stands)).
+The audit asked for every row on one merged commit. The labs ran while the last test and tool fixes were made, so the column "Commit" names the tree of each run. Up to `799b3ab6` nothing changed that goes into the image (see [the proof](#why-the-image-of-141cf5c3-still-stands)).
 
 | Row | Result | Commit | Open or different |
 |---|---|---|---|
@@ -94,7 +129,7 @@ The audit asked for every row on one merged commit. The labs ran while the last 
 
 Also run against an isolated Home Assistant Core 2026.12.2: 4,986 checks of the agent (speech, media, timers, both LED rings, lost connections, HTTPS, a failed output and the sensors), 447 of the update entity and 79 of the loader entity. All pass.
 
-The web flasher and its companion pass their suites with the stamped pair and with the real `opendot-flash.sh` of this tree: 192 unit tests, 209 device tests, 246 tests of the companion, 18 browser tests of the page and 7 of the companion in three browsers. A session that the page began opens in the companion, with one U-Boot file and with a pair. Both engines accept the pair that `make-uboot-pair.sh` built for the labs and refuse it with the halves exchanged. All of this runs against the simulated Echo.
+The web flasher and its companion pass their suites with the stamped pair and with the real `opendot-flash.sh` of `799b3ab6`: 192 unit tests, 209 device tests, 246 tests of the companion, 18 browser tests of the page and 7 of the companion in three browsers. A session that the page began opens in the companion, with one U-Boot file and with a pair. Both engines accept the pair that `make-uboot-pair.sh` built for the labs and refuse it with the halves exchanged. All of this runs against the simulated Echo.
 
 The watchdog restart lab (`tools/watchdog-restart/`, not in the image) passes in QEMU as well.
 
@@ -131,7 +166,7 @@ The image and the labs cannot answer these. Each step runs on a unit with a veri
 
 The flasher now has the commands for the raw blocks of H4, H6 and H7 and for check 7, with [a procedure for each](usb-flasher-kit.md#check-7-the-volume-table). They have run only on synthetic NAND. The run on a unit needs its own `risk-reviewer` pass and Jakub's written approval.
 
-The backup and the images have to get to and from the flasher over its serial port. [`tools/usb-flasher/transfer.py`](usb-flasher-kit.md#transfer) does this on the command line, takes the raw NAND dump and saves the volumes for the way back. Its 70 tests pass, and it ran in QEMU against the flasher's own init and shell: a full dump of 566,525,952 bytes, and a save of the five volumes with a [complete rollback from the saved files](usb-flasher-kit.md#what-was-tested). Two things are open:
+The backup and the images have to get to and from the flasher over its serial port. [`tools/usb-flasher/transfer.py`](usb-flasher-kit.md#transfer) does this on the command line, takes the raw NAND dump and saves the volumes for the way back. Its 73 tests pass, also on Python 3.9.25, and it ran in QEMU against the flasher's own init and shell: a full dump of 566,525,952 bytes, and a save of the five volumes with a [complete rollback from the saved files](usb-flasher-kit.md#what-was-tested). Two things are open:
 
 - It has never talked to an Echo, to its USB serial port or from a Mac. Run `transfer.py check` first, on the computer of the session.
 - That an interrupted dump goes on where it stopped is shown by unit tests, not in QEMU.
