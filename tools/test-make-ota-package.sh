@@ -15,6 +15,7 @@ name=opendot-ota-test
 phrase="open sesame 7"
 fit=cannoli-612.itb
 system="system-cannoli-base"
+ram=mt8519-amazon-cannoli-ram.dtb
 commit_a=1111111111111111111111111111111111111111
 commit_b=2222222222222222222222222222222222222222
 OPENDOT_TOOLS_COMMIT=$(git -C "$repo" rev-parse HEAD)
@@ -68,6 +69,8 @@ for pair in 0:1.0:$commit_a 1:1.1:$commit_b; do
 	echo "commit $commit" >"$work/build$n/ORIGIN"
 	(cd "$work/build$n" && sha256sum cannoli-612-Image mt8519-amazon-cannoli-ro.dtb "$system.sqfs" "$system.manifest" >SHA256SUMS)
 done
+echo "a RAM device tree" >"$work/build0/$ram"
+(cd "$work/build0" && sha256sum "$ram" >>SHA256SUMS)
 
 keydir=$keys/own
 
@@ -126,7 +129,8 @@ grep -q "^1.0 commit $commit_a\$" "$work/log"
 grep -qE "^[0-9a-f]{64}  1.0/$fit\$" "$work/log"
 grep -qE "^[0-9a-f]{64}  1.0/$system.sqfs\$" "$work/log"
 [ "$(wc -l <"$work/p1/SHA256SUMS")" = 6 ]
-echo "ok: a package of one build is made, with the fingerprint and the hashes"
+[ ! -e "$work/p1/1.0/$ram" ]
+echo "ok: a package of one build is made, with the fingerprint and the hashes, and without the RAM device tree that the build lists"
 
 refused approve "a build of a commit other than the default" "1.0 is not of commit $OPENDOT_TOOLS_COMMIT" "$work/p1" 1 "$work/out/a1"
 OPENDOT_BUILD_COMMITS=$commit_a must approve "$work/p1" 1 "$work/out/a1"
@@ -196,6 +200,14 @@ OPENDOT_BUILD_COMMIT=$commit_b refused make "OPENDOT_BUILD_COMMIT against the OR
 printf 'commit %s\n' "$commit_b" >>"$work/build0/ORIGIN"
 refused make "a build with two commit lines" "has not exactly one commit line" "$work/out/r/y" "1.0=$work/build0"
 echo "commit $commit_a" >"$work/build0/ORIGIN"
+
+cp -R "$work/build0" "$work/listed"
+rm "$work/listed/$ram"
+refused make "a RAM device tree that is listed and missing" "$ram: FAILED open or read" "$work/out/r/y" "1.0=$work/listed"
+cp "$work/build0/$ram" "$work/listed/$ram"
+echo other >"$work/listed/other"
+(cd "$work/listed" && sha256sum other >>SHA256SUMS)
+refused make "a build that lists another file" "does not list the four files of a build" "$work/out/r/y" "1.0=$work/listed"
 
 cp -R "$work/build1" "$work/mismatch"
 chmod -R u+w "$work/mismatch"

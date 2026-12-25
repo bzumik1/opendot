@@ -163,6 +163,7 @@ umask 077
 PATH=/handover/uboot:$PATH
 image=cannoli-612-Image
 dtb=mt8519-amazon-cannoli-ro.dtb
+ram_dtb=mt8519-amazon-cannoli-ram.dtb
 system="system-cannoli-base.sqfs"
 manifest="system-cannoli-base.manifest"
 mkdir /private/tmp
@@ -179,9 +180,9 @@ while read -r version kind epoch; do
 		continue
 	fi
 	printf '%s\n' "$image" "$dtb" "$manifest" "$system" | LC_ALL=C sort >/private/want
-	sed 's/^[0-9a-f]\{64\} [ *]//' "$in/SHA256SUMS" | LC_ALL=C sort >/private/have
+	sed 's/^[0-9a-f]\{64\} [ *]//' "$in/SHA256SUMS" | grep -vxF "$ram_dtb" | LC_ALL=C sort >/private/have
 	cmp -s /private/want /private/have || {
-		echo "$in/SHA256SUMS does not list exactly the four files of a build" >&2
+		echo "$in/SHA256SUMS does not list the four files of a build and at most its RAM device tree" >&2
 		exit 1
 	}
 	(cd "$in" && sha256sum -c --quiet SHA256SUMS) >&2
