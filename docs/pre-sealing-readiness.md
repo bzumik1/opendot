@@ -2,13 +2,13 @@
 
 State of 23 December 2026 for the branch `t3-hp/integrated-v1-complete`. It answers the [OTA and NAND safety audit](ota-safety-audit.md): what is ready, what was only shown in QEMU, and what still needs a unit with USB.
 
-**The software is ready for the bench session. The port must not be sealed yet, and no unit without USB may get a slot write.** Nothing on this page was tried on an Echo. No unit has USB today ([recovery limits](recovery-limits.md)), so every hardware item below is open.
+**The image has passed the labs, but the bench session cannot start yet.** Still missing: the [signing decision, signed builds, the stamped pair and the approved package](#decisions-and-preparations-left-to-jakub), the wiring, [the RAM U-Boot image for BL2](usb-session-procedures.md#the-ram-u-boot-image-is-missing), which nobody has found, and the risk review of the session. **The port must not be sealed yet, and no unit without USB may get a slot write.** Nothing on this page was tried on an Echo. No unit has USB today ([recovery limits](recovery-limits.md)), so every hardware item below is open.
 
 | Question | Answer |
 |---|---|
 | Can the merged tree be built into a release image? | Yes, see [the image](#the-image) |
 | Do all labs of the audit pass on it? | Yes, in QEMU on synthetic NAND, with two limits: the runs are spread over several commits, and no run writes a complete real loader next to a system update. See [the matrix](#test-matrix) |
-| May the image be flashed over USB on a unit with a verified way back? | Yes, after gate section A, with [Jakub's approval and the review](../CLAUDE.md#the-echos) |
+| May the image be flashed over USB on a unit with a verified way back? | Not these files: they are not signed. The signed builds of the same commit may, after gate section A, with the stamped pair and the approved package, and with [Jakub's approval and the review](../CLAUDE.md#the-echos) |
 | May the image go to a unit without USB? | No. The hardware checks 0 to 7 come first |
 | May the port be sealed? | No. Sections A to E of the [gate checklist](ota-safety-audit.md#7-pre-sealing-gate-checklist) are open |
 | May U-Boot updates be switched on? | No. H1 to H8 come first, and H-6 stays a risk that Jakub has to accept in writing |
@@ -131,7 +131,7 @@ The image and the labs cannot answer these. Each step runs on a unit with a veri
 
 The flasher now has the commands for the raw blocks of H4, H6 and H7 and for check 7, with [a procedure for each](usb-flasher-kit.md#check-7-the-volume-table). They have run only on synthetic NAND. The run on a unit needs its own `risk-reviewer` pass and Jakub's written approval.
 
-The backup and the images have to get to and from the flasher over its serial port. [`tools/usb-flasher/transfer.py`](usb-flasher-kit.md#transfer) does this on the command line and takes the raw NAND dump. Its 34 tests pass on the Python of the tools image and on Python 3.9.25, and it ran in QEMU against the flasher's own init and shell, with a full dump of 566,525,952 bytes. Two things are open:
+The backup and the images have to get to and from the flasher over its serial port. [`tools/usb-flasher/transfer.py`](usb-flasher-kit.md#transfer) does this on the command line, takes the raw NAND dump and saves the volumes for the way back. Its 58 tests pass, and it ran in QEMU against the flasher's own init and shell: a full dump of 566,525,952 bytes, and a save of the five volumes with a [complete rollback from the saved files](usb-flasher-kit.md#what-was-tested). Two things are open:
 
 - It has never talked to an Echo, to its USB serial port or from a Mac. Run `transfer.py check` first, on the computer of the session.
 - That an interrupted dump goes on where it stopped is shown by unit tests, not in QEMU.

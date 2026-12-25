@@ -16,10 +16,11 @@ Tools for the one USB session of [non-usb-update-plan.md](non-usb-update-plan.md
 | `tools/usb-flasher/make_record.py` | writes slot records with build ids on the workstation |
 | `tools/usb-flasher/check_uboot.py` | checks on the workstation that every configuration of a U-Boot container declares `anti-rollback-version` 2, its hashes and its slot stamp; with `--pair` also that two containers are one build |
 | `tools/usb-flasher/check_fit.py` | checks a finished FIT byte by byte |
-| `tools/usb-flasher/transfer.py` | moves files between the computer and the RAM of the flasher and fetches the raw NAND dump, see [Transfer](#transfer) |
+| `tools/usb-flasher/transfer.py` | moves files between the computer and the RAM of the flasher, fetches the raw NAND dump and saves the volumes that a rollback needs, see [Transfer](#transfer) |
 | `tools/usb-flasher/scan.py` | looks for binaries, addresses, serial numbers, keys and tokens in the kit's files |
 | `tools/usb-flasher/test-offline.sh` | the tests that need no Buildroot output; `.github/workflows/usb-flasher.yml` runs them |
 | `tools/usb-flasher/lab/` | QEMU guests, fixtures and the lab kernel configuration |
+| `tools/nand-checks/` | not part of the flasher: the program for the forced moves and the power cuts on the installed system, and the comparison of two raw dumps, see [its page](../tools/nand-checks/README.md) and the [procedures of the session](usb-session-procedures.md) |
 
 `make_record.py` and `opendot-flash.sh` implement the record format of `bootctl/src/record.rs` again, because the flasher has no Rust program and the encoder has no command. The tests compare both with the golden record there and with U-Boot's own reader.
 
@@ -194,9 +195,25 @@ This is the procedure for step 7 of [Writes to NAND](buildroot.md#writes-to-nand
 
 **Status:** tested on the synthetic NAND (`raw_table`), never on an Echo. A run needs USB on the bench unit, a full NAND dump from the same session, a finished review by `risk-reviewer`, Jakub's approval in the executing thread, and the Echo lock.
 
-**This check can cost the unit.** The way back needs the USB download mode of BL2, and nobody has shown that BL2 opens it before it reads the volume table. What is known: the window opens on every cold start and warm reset seen so far, and it does not depend on `misc` or `uboot_*`. All those starts had a whole table. If BL2 stopped at the table first, nothing could repair the unit. So the check runs only after one of these two:
+**This check can cost the unit.** The way back needs the USB download mode of BL2, and nobody has shown that BL2 opens it before it reads the volume table. What is known: the window opens on every cold start and warm reset seen so far, and it does not depend on `misc` or `uboot_*`. All those starts had a whole table. If BL2 stopped at the table first, nothing could repair the unit.
 
-- evidence that BL2 opens the window first, for example a serial log of BL2 that shows the handshake before the first UBI message;
+**Static evidence, not a proof.** An earlier static analysis of the BL2 binary, made on Jakub's Mac, lists this order:
+
+| Step of BL2 | What it does |
+|---|---|
+| 10 | starts the thread for the USB download, in parallel with step 11 |
+| 11 | NAND, bad-block table, partitions, UBI attach |
+| 12 | waits for the USB thread to end |
+
+The USB thread waits at most 1000 ms for the host. By this order the window would open before BL2 depends on the volume table. The limits of this evidence:
+
+- It was never tried on hardware.
+- It does not say what happens to the window if step 11 fails or resets the unit early. That is exactly the case this check can create.
+- The analysis itself is not in this repository, and nobody repeated it for this page.
+
+So it does **not** make this check safe, and it does not count as the evidence below. The check runs only after one of these two:
+
+- evidence that BL2 opens the window first, for example a serial log of BL2 that shows the handshake before the first UBI message, and that the window stays usable when the attach fails. Such a log needs UART0 of the board to be wired (1.8 V). No unit has that today, and the USB serial console of OpenDot shows nothing of BL2;
 - Jakub has written in the executing thread that this unit may be lost.
 
 **Before the first round:** the flasher has started over the USB download mode of BL2 in this session, `attach UNIT_SHA256` and `status` show the expected unit, both loaders are the pair that will stay on the unit, and OpenDot has started cold with it. Do H1 to H8 first: they show that BL2 reads the raw blocks as expected.
@@ -207,7 +224,7 @@ One round:
 2. `table status UNIT_SHA256`. It must find each table block exactly once, both with the same content, both loaders sound, and in `misc` a loader slot that is marked successful. Note the two block numbers and the free blocks in front and behind.
 3. `table add UNIT_SHA256 0|1 whole|torn front|behind`, as in the table below. Go on only after `VERIFIED`. After `FAILED` do **not** attach UBI: run `table drop UNIT_SHA256 0|1`. After `DROPPED`, or if it finds no second copy, go back to step 1. For any other refusal see the way back below.
 4. **Do not attach UBI and do not reboot.** The tool has already run `sync`. Remove the power for 10 s and start cold, without the USB download mode. A `reboot` would be a warm start first: it would use up the state, and the cold start after it would show nothing.
-5. Watch the serial console from this first start. Note whether BL2 loads U-Boot, which loader it takes, and how far the start gets. OpenDot attaches UBI and cleans up, so the state exists for one start only.
+5. Watch this first start from power-on. With UART0 wired, save the log of BL2. Without it only the result can be seen: whether OpenDot comes up over USB and Wi-Fi, and in `/chosen` which loader started it (`opendot,fit-sha256`, the id of the stamped pair). OpenDot attaches UBI and cleans up, so the state exists for one start only.
 6. Start the flasher again, `attach`, `detach`, `table status`. Each table block must be there once again, and both loaders sound. UBI erases the copy it did not keep in the background, so if `table status` still finds two, `attach`, wait 10 s, `detach` and look again.
 7. Start OpenDot cold once more, now with the table that UBI has cleaned up. After a whole copy the table block has moved, and this start shows that BL2 finds it in its new place. Only then begin the next round.
 
@@ -244,11 +261,13 @@ In cases 5 and 6, and if step 4 fails, stop: write nothing more, do not run `att
 - A cut while the old copy is erased leaves the new copy and a half erased block.
 - `table add` erases the free block and writes its old erase counter back, so one erase of that block is not counted.
 
+**If this check is not done.** It can cost the unit, so leaving it out is a valid decision, but not a pass. Then only the other proof of the [plan](non-usb-update-plan.md#before-closing-the-case) can stand in for it, the same one as after a failure. It needs no damaged table: checks 0 to 6 pass, and the raw dumps show with `tools/nand-checks/nand-dump-compare.py` that no update from the installed system ever writes the two blocks of the table.
+
 A whole round moves the table block for good, so the table is not where the dump of step 6 in `buildroot.md` had it. Do step 6 before check 7, or compare with a dump taken after it.
 
 ## Slot records
 
-Make all of them before the session, from the exact SquashFS files. `OLD_A` and `OLD_B` are the systems now on the unit, as files or as the full volumes saved in step 2.
+Make them from the exact SquashFS files. `OLD_A` and `OLD_B` are the systems now on the unit: `system_a.bin` and `system_b.bin`, the full volumes that [step 2](usb-session-procedures.md#step-2-backup) saves. So the records with `OLD_A` or `OLD_B` can only be made then, before step 3. Make the other two before the session. A file from another place is good enough only for a rehearsal, because nothing shows before step 2 what the unit really holds.
 
 ```sh
 R=tools/usb-flasher/make_record.py
@@ -269,7 +288,7 @@ Note the commit of the kit, the SHA-256 of the flasher FIT that passed, and the 
 
 ## Transfer
 
-The flasher has no network, only a shell on a USB serial port. `tools/usb-flasher/transfer.py` moves files over it: images and settings to the RAM of the Echo, saved files and the raw NAND dump back. It runs on Linux and macOS with Python 3.9 or newer and needs no other package. It never writes the flash.
+The flasher has no network, only a shell on a USB serial port. `tools/usb-flasher/transfer.py` moves files over it: images and settings to the RAM of the Echo, saved files, the raw NAND dump and whole volumes back. It runs on Linux and macOS with Python 3.9 or newer and needs no other package. It never writes the flash.
 
 It does not need another flasher. It sends the helper that the web flasher uses, `web-flasher/shared/od1.sh`, to `/run/od1` itself and compares its SHA-256 before it uses it. Everything else that it needs is in the FIT.
 
@@ -284,6 +303,7 @@ python3 $T dump ~/opendot-dump
 python3 $T put cannoli-612.itb
 python3 $T put stage
 python3 $T get /run/before.tar ~/opendot-dump/before.tar
+python3 $T save ~/opendot-volumes
 ```
 
 | Command | What it does |
@@ -292,6 +312,7 @@ python3 $T get /run/before.tar ~/opendot-dump/before.tar
 | `put SOURCE [NAME]` | Sends a file or a folder to `/run/kit/NAME`. Without `NAME` it keeps its own name. For a folder it also checks that the Echo holds exactly the same files |
 | `get SOURCE [TARGET]` | Fetches a file or a folder. A `SOURCE` that does not start with `/` is a name under `/run/kit` |
 | `dump FOLDER` | Fetches all 8 MTD partitions with OOB as `mtd0.bin` to `mtd7.bin`. `--mtd 7` fetches only one |
+| `save FOLDER [VOLUME...]` | After `opendot-flash attach`: fetches `boot_a`, `boot_b`, `system_a`, `system_b` and `cache` as whole volumes, `boot_a.bin` and so on. It only reads. Name volumes to fetch only those |
 
 On Linux it finds the port by the USB ids `0525:a4a7`. On macOS it takes the only `/dev/cu.usbmodem*`, whatever device that is, so **unplug other USB serial devices on a Mac** or name the port before the command: `python3 $T --port /dev/cu.usbmodem101 check`. The first line shows which port it uses.
 
@@ -308,17 +329,17 @@ The first line is for Linux, the second for macOS.
 
 ### Order and care
 
-- **Make the dump before the first `attach`.** Attaching writable UBI may already move or erase blocks, so `dump` refuses while UBI is attached. After a `detach` it cannot know that UBI was attached before.
+- **Make the dump before the first `attach`, and `save` after it.** Attaching writable UBI may already move or erase blocks, so `dump` refuses while UBI is attached. After a `detach` it cannot know that UBI was attached before.
 - **Close every other program that uses the port**, for example `screen`. The tool locks the port, and a second program would take part of the answers.
 - **On Linux, stop ModemManager from probing the port** and give yourself access to it. `tools/opendot-flasher/70-opendot-flasher.rules` does both.
-- **Keep the dump private.** It holds the Wi-Fi password, the keys and the serial number of the unit. `dump` and `get` refuse a folder inside a git work tree and make files that only you can read.
+- **Keep the dump private.** It holds the Wi-Fi password, the keys and the serial number of the unit. `dump`, `get` and `save` refuse a folder inside a git work tree, also when a symbolic link leads there, and make files that only you can read.
 - **The RAM of the Echo is empty after every restart.** Run the same `put` again.
 
 ### After an error
 
 Every block has its own SHA-256. A block that arrives damaged, cut or not at all is sent again, up to five times. If the port disappears, the tool waits a minute for it and goes on.
 
-After a longer break, or after Ctrl-C, **run the same command again**. It goes on where it stopped, but only after both sides have hashed what is already there. If the hashes differ, that part starts over. After a restart of the Echo, `put` starts over and `dump` goes on.
+After a longer break, or after Ctrl-C, **run the same command again**. It goes on where it stopped, but only after both sides have hashed what is already there. If the hashes differ, that part starts over. After a restart of the Echo, `put` starts over, `dump` goes on, and `save` needs a new folder.
 
 `put` builds the file under another name, compares the SHA-256 of the whole file and only then moves it into place. `get` does the same on the computer.
 
@@ -329,9 +350,32 @@ After a longer break, or after Ctrl-C, **run the same command again**. It goes o
 - A piece that changes **without** a reported error is refused.
 - `is not what an earlier run saved` means that the folder holds pieces of another Echo, or that the NAND was written in between, for example by `attach`. The earlier pieces stay as they were. Use a new folder.
 
+### Saving the volumes
+
+`save` fetches the files that `opendot-flash rollback` and `make_record.py` need, 294,690,816 bytes for all five. The Echo must be attached to the confirmed unit. Before it reads, and again at the end, the tool checks the id, size, `upd_marker` and `corrupted` of every volume, and that `idme_nand` is still the unit of `attach`. The fingerprint itself does not leave the Echo; `save.json` holds only a hash made from it.
+
+It reads pieces of 16 LEBs. When a volume is complete, the Echo reads and hashes all of it a second time, and this must match the file. `SHA256SUMS` is written last: **a folder without it is not a finished save.** `save.json` stays in the folder and is only the note of the pieces.
+
+After Ctrl-C or a lost connection the same command goes on, as long as the Echo has not restarted. After a restart it refuses the folder, because the volumes could have changed in between. A volume that reads differently the second time was probably written during the save: nothing is finished, so begin again in a new folder.
+
+### Large files to the Echo
+
+**`put` gets slower the longer a file is.** For every block of 256 KiB the Echo counts the whole file twice to see that nothing is missing, so the time for that grows with the square of the size. A full `system_*` volume (131,088,384 bytes) makes it read about 65 GB from its RAM. In the emulator this would have taken over 40 minutes, so the lab sent it in pieces. On an Echo it is probably a few minutes for each system volume, but nobody has measured it. New systems are smaller, so mainly the way back is affected.
+
+If it is too slow, send pieces and join them on the Echo. `opendot-flash` compares the SHA-256 of the whole file before it writes, so a wrong join is refused:
+
+```sh
+mkdir pieces && split -b 8388608 ~/opendot-volumes/system_a.bin pieces/
+python3 $T put pieces
+```
+
+```sh
+cd /run/kit && for p in pieces/*; do busybox cat $p >> system_a.bin && busybox rm $p || break; done; busybox rmdir pieces
+```
+
 ### What was tested
 
-`test_transfer.py` runs the tool against a simulated Echo: a pseudo-terminal, a BusyBox shell and the real helper. It covers uploads, downloads and dumps with flipped, missing and added bytes, damaged answers about partitions and bit errors, a lost connection, a restart of the Echo, a second run that continues, wrong hashes on either side, too little space, and NAND that reads differently each time.
+`test_transfer.py` runs the tool against a simulated Echo: a pseudo-terminal, a BusyBox shell and the real helper. It covers uploads, downloads and dumps with flipped, missing and added bytes, damaged answers about partitions and bit errors, a lost connection, a restart of the Echo, a second run that continues, wrong hashes on either side, too little space, and NAND that reads differently each time. For `get` it covers symbolic links into a repository, in the target itself and in the folders above it. `dump` refuses a folder that holds any link. For `save` it covers an interrupted run, a restart, another unit, a volume that changes during the save, and folders with foreign content.
 
 `lab/run_transfer.py` runs it against the real initramfs of the flasher in QEMU, with the init, the shell and the `nanddump` that will run on the Echo. The NAND is the synthetic one, in full size and filled with random data, with a bad block and a page that cannot be corrected. The script compares the dump with what it put into the NAND. It needs `lab/kernel` and `lab/parts` of a kit that `verify-option-b-kit.sh` has checked:
 
@@ -344,5 +388,23 @@ docker run --rm --init --network=none -v "$PWD:/repo:ro" -v "$PWD/out/kit/lab:/l
 It passed on 23 December 2026 with the FIT `2d2929797e9834b711dd04537dfbf2ce99644125108cd80ce0eeeeba8a3955c2`: all 566,525,952 bytes of the 8 partitions were right, and the dump took 23 minutes on one emulated CPU. That FIT is older than the `table` commands. The final one differs in the script `opendot-flash` and was not used for this run. This says nothing about the speed of an Echo.
 
 That run also found an error that the simulated Echo had hidden. The BusyBox of the flasher has no `timeout`, which `od1.sh` used for every upload, so no upload could work. `od1.sh` no longer needs it, the simulated Echo now has only the commands that the tool uses, and `run_transfer.py` checks that the real BusyBox has them all.
+
+`lab/run_save.py` takes the whole way there and back, also in QEMU with the init, the shell and the `opendot-flash` of the flasher:
+
+| Phase | What it shows | Result on 24 December 2026 |
+|---|---|---|
+| `prepare` | fills the synthetic NAND with known contents | 8 s |
+| `cut` | the Echo is killed in the middle of a `save`: the command fails and the folder does not look finished | passed, 258 s |
+| `save` | that folder is refused after the restart; a new `save` is stopped with Ctrl-C and goes on; the five files are byte for byte what the fixture wrote; **no write and no erase, and the NAND is bit for bit the same** | passed, 1100 s |
+| `forward` | new systems, boot images, records, the stamped loader pair and `userdata` are written | passed, 249 s |
+| `restore` | `opendot-flash rollback` puts all of it back from the saved files, in its fixed order, with a record made from the saved `system_a.bin`; every volume has its old hash and the pinned volumes did not change | passed, 1041 s |
+
+```sh
+mkdir -p out/save
+docker run --rm --init --network=none -v "$PWD:/repo:ro" -v "$PWD/out/kit/lab:/lab:ro" -v "$PWD/out/save:/work" -w /repo \
+  opendot-usb-flasher-tools tools/usb-flasher/lab/run_save.py /lab /work
+```
+
+The first `restore` ran into its time limit while it sent `system_a`, because of the slow `put` above. `forward` and `restore` then ran with `--virtio-kernel`, an `Image` of `lab/build-save-kernel.sh` that has a virtio console in place of the emulated UART, and `restore` sent the two system volumes in pieces of 8 MiB. **So nobody has sent a full system volume as one file.** The flasher FIT is the final one of [the record](#record-of-the-session) in its scripts and programs, but the lab boots the lab kernel, not the kernel of the FIT.
 
 **Not tested:** a real Echo, its USB serial port and its speed, and macOS. The lab kernel has a UART instead of the USB gadget. So run `check` on the Mac or PC of the session, with the Echo in the flasher, before anything depends on it.

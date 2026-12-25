@@ -31,6 +31,10 @@ APPLETS = "cat mkdir mv rm".split()
 MIB = 1 << 20
 PAGE, OOB, PEB = 4096, 256, 262144
 BLOCKS = {0: 1, 1: 2, 2: 1, 3: 1, 4: 1, 5: 1, 6: 1, 7: 37}
+SCRIPT = (HERE / "opendot-flash.sh").read_text()
+VOLUMES = {name: (int(index), int(blocks)) for name, index, blocks in
+           (item.split(":") for item in re.search(r'VOLUMES="([^"]+)"', SCRIPT)[1].split())}
+SMALL_LEB = 1024
 USED_APPLETS = "awk base64 cat cut dd find grep head kill ln mkdir mv rm sed setsid sha256sum sort stty sync tail tr usleep wc".split()
 BUSYBOX = """#!/bin/sh
 case $1 in
@@ -80,6 +84,7 @@ class Device:
         self.faults = {"up": [], "down": []}
         self.count = {"up": 0, "down": 0}
         self.damages = []
+        self.held = b""
         self.returns = True
         self.stopping = False
         self.child = self.thread = None
@@ -105,7 +110,35 @@ class Device:
             (self.root / f"dev/mtd{index}").write_bytes(self.nand[index])
         self.power()
 
+    def volume(self, name):
+        return self.root / f"dev/ubi0_{VOLUMES[name][0]}"
+
+    def entry(self, name):
+        return self.root / f"sys/class/ubi/ubi0_{VOLUMES[name][0]}"
+
+    def attach(self, leb, confirm=True):
+        (self.root / "sys/class/ubi/ubi0").mkdir(parents=True, exist_ok=True)
+        for name, (index, blocks) in VOLUMES.items():
+            entry = self.entry(name)
+            entry.mkdir(exist_ok=True)
+            for key, value in (("name", name), ("reserved_ebs", blocks), ("usable_eb_size", leb), ("upd_marker", 0), ("corrupted", 0)):
+                (entry / key).write_text(f"{value}\n")
+            node = self.volume(name)
+            if name != "userdata" and (not node.exists() or node.stat().st_size != blocks * leb):
+                node.write_bytes(noise(name, blocks * leb))
+        if confirm:
+            self.confirm()
+
+    def confirm(self, unit=None):
+        folder = self.root / "run/opendot-flash"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "unit").write_text(f"{unit or self.fingerprint()}\n")
+
+    def fingerprint(self):
+        return hashlib.sha256(self.volume("idme_nand").read_bytes()).hexdigest()
+
     def power(self):
+        shutil.rmtree(self.root / "sys/class/ubi", ignore_errors=True)
         shutil.rmtree(self.root / "run")
         (self.root / "run").mkdir()
         (self.root / "proc/sys/kernel/random/boot_id").write_text(f"{random.SystemRandom().randrange(1 << 64):016x}\n")
@@ -178,7 +211,11 @@ class Device:
                 at = max(at - start, 0)
                 self.faults[way].remove(fault)
                 data = action(data, at)
+        if way == "down":
+            data, self.held = self.held + data, b""
         if way == "down" and self.damages:
+            end = data.rfind(b"\n") + 1
+            data, self.held = data[:end], data[end:]
             pattern, change, times = self.damages[0]
             data, hits = re.subn(pattern, change, data, count=1)
             if hits:
@@ -208,7 +245,7 @@ def drop(_data, _at):
     raise EOFError
 
 
-class TransferTest(unittest.TestCase):
+class Bench(unittest.TestCase):
     def setUp(self):
         self.base = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.base)
@@ -241,6 +278,9 @@ class TransferTest(unittest.TestCase):
     def remote(self, name):
         return self.device.root / "run/kit" / name
 
+    def tree(self, folder):
+        return sorted(path.relative_to(folder).as_posix() for path in folder.rglob("*"))
+
     def parts(self):
         folder = self.device.root / "run/od1/files/up"
         return list(folder.iterdir()) if folder.is_dir() else []
@@ -250,6 +290,11 @@ class TransferTest(unittest.TestCase):
         self.assertEqual(self.remote(source.name).read_bytes(), data)
         self.assertIn(f"VERIFIED /run/kit/{source.name} {len(data)} bytes {hashlib.sha256(data).hexdigest()}", out)
         self.assertEqual(self.parts(), [])
+
+    def big_remote(self, size=5 * MIB + 77):
+        path = self.device.root / "run/before.tar"
+        path.write_bytes(noise(size, size))
+        return path.read_bytes()
 
     def dump_folder(self):
         return self.base / "dump"
@@ -262,6 +307,8 @@ class TransferTest(unittest.TestCase):
             self.assertEqual((folder / f"mtd{index}.bin").read_bytes(), (self.device.root / f"dev/mtd{index}").read_bytes())
         subprocess.run(["sha256sum", "--quiet", "-c", "SHA256SUMS"], cwd=folder, check=True)
 
+
+class TransferTest(Bench):
     def test_the_echo_has_only_the_applets_of_the_flasher(self):
         echo = transfer.Echo(str(self.device.port))
         echo.connect()
@@ -431,11 +478,6 @@ class TransferTest(unittest.TestCase):
         (stage / "link").symlink_to("name")
         self.assertIn("is not a regular file", self.run_tool("put", stage, status=1))
 
-    def big_remote(self, size=5 * MIB + 77):
-        path = self.device.root / "run/before.tar"
-        path.write_bytes(noise(size, size))
-        return path.read_bytes()
-
     def test_download(self):
         data = self.big_remote()
         target = self.base / "before.tar"
@@ -486,6 +528,126 @@ class TransferTest(unittest.TestCase):
         self.assertEqual([path.name for path in self.base.iterdir() if "before" in path.name], [])
         (self.base / ".git").mkdir()
         self.assertIn("inside the git work tree", self.run_tool("get", "/run/before.tar", target, status=1))
+
+    def repository(self):
+        repo = self.base / "repo"
+        (repo / ".git").mkdir(parents=True)
+        (repo / "folder").mkdir()
+        (repo / "file").write_bytes(b"kept")
+        return repo
+
+    def stage(self):
+        stage = self.base / "stage"
+        (stage / "ota").mkdir(parents=True)
+        for name in ("api.key", "ota/device.seed"):
+            (stage / name).write_bytes(noise(name, 65))
+        self.run_tool("put", stage)
+
+    def assert_kept_out(self, repo, source, target):
+        before = self.tree(repo)
+        local = self.tree(self.base)
+        self.assertIn("inside the git work tree", self.run_tool("get", source, target, status=1))
+        self.assertEqual(self.tree(repo), before)
+        self.assertEqual(self.tree(self.base), local)
+        self.assertEqual((repo / "file").read_bytes(), b"kept")
+        self.assertFalse((self.device.root / "run/od1/files/out").is_symlink())
+
+    def test_download_never_writes_into_a_repository_through_a_link(self):
+        self.big_remote(1000)
+        repo = self.repository()
+        link = self.base / "link"
+        for name, pointed, target in (
+                ("a link in the parent", repo / "folder", link / "before.tar"),
+                ("a link higher up", repo, link / "folder/new/before.tar"),
+                ("the target is a link to a file", repo / "file", link),
+                ("the target is a dangling link", repo / "missing", link),
+                ("the target is a link to a folder", repo / "folder", link),
+                ("the part is a link to a file", repo / "file", self.base / ".before.tar.part"),
+                ("the part is a dangling link", repo / "missing", self.base / ".before.tar.part")):
+            with self.subTest(name):
+                made = target if target.name.startswith(".") else link
+                made.symlink_to(pointed)
+                self.assert_kept_out(repo, "/run/before.tar", self.base / "before.tar" if target.name.startswith(".") else target)
+                made.unlink()
+        inside = repo / "outward"
+        inside.mkdir()
+        (inside / "before.tar").symlink_to(self.base / "elsewhere")
+        self.assert_kept_out(repo, "/run/before.tar", inside / "before.tar")
+
+    def test_folder_download_never_writes_into_a_repository_through_a_link(self):
+        self.stage()
+        repo = self.repository()
+        target, harmless = self.base / "back", self.base / "harmless"
+        for name, path, pointed in (
+                ("the target is a link to a folder", target, repo / "folder"),
+                ("the target is a dangling link", target, repo / "missing"),
+                ("a folder below is a link", target / "ota", repo / "folder"),
+                ("a file is a link", target / "api.key", repo / "file"),
+                ("a file is a dangling link", target / "ota/device.seed", repo / "missing"),
+                ("a part is a link", target / ".api.key.part", repo / "file"),
+                ("a part below is a dangling link", target / "ota/.device.seed.part", repo / "missing"),
+                ("a link that the download does not need", target / "other", repo / "folder"),
+                ("a link behind a harmless link", harmless / "device.seed", repo / "file")):
+            with self.subTest(name):
+                shutil.rmtree(target, ignore_errors=True)
+                shutil.rmtree(harmless, ignore_errors=True)
+                path.parent.mkdir(parents=True, exist_ok=True)
+                if path.parent == harmless:
+                    target.mkdir()
+                    (target / "ota").symlink_to(harmless)
+                path.symlink_to(pointed)
+                self.assert_kept_out(repo, "stage", target)
+                if path == target:
+                    target.unlink()
+
+    def test_download_through_links_to_harmless_places(self):
+        data = self.big_remote(1000)
+        self.stage()
+        for name in ("real", "kept", "below"):
+            (self.base / name).mkdir()
+        (self.base / "link").symlink_to(self.base / "real")
+        self.run_tool("get", "/run/before.tar", self.base / "link/before.tar")
+        self.assertEqual((self.base / "real/before.tar").read_bytes(), data)
+        (self.base / "folder").symlink_to(self.base / "kept")
+        (self.base / "kept/ota").symlink_to(self.base / "below")
+        self.run_tool("get", "stage", self.base / "folder")
+        self.assertEqual((self.base / "kept/api.key").read_bytes(), noise("api.key", 65))
+        self.assertEqual((self.base / "below/device.seed").read_bytes(), noise("ota/device.seed", 65))
+
+    def test_download_does_not_write_into_a_part_with_another_name(self):
+        self.big_remote(1000)
+        (self.base / "other").write_bytes(b"kept")
+        os.link(self.base / "other", self.base / ".before.tar.part")
+        self.assertIn("is not a regular file", self.run_tool("get", "/run/before.tar", self.base / "before.tar", status=1))
+        self.assertEqual((self.base / "other").read_bytes(), b"kept")
+
+    def test_dump_never_writes_into_a_repository_through_a_link(self):
+        repo, folder = self.repository(), self.dump_folder()
+        folder.mkdir(parents=True, exist_ok=True)
+        for name in ("mtd0.bin.part", "mtd0.bin", "manifest.json", "manifest.json.new"):
+            for pointed in ("file", "missing"):
+                with self.subTest(name=name, pointed=pointed):
+                    (folder / name).symlink_to(repo / pointed)
+                    kept = {str(path): path.is_file() and path.read_bytes() for path in repo.rglob("*")}
+                    self.assertIn("holds a symbolic link", self.run_tool("dump", folder, status=1))
+                    self.assertEqual({str(path): path.is_file() and path.read_bytes() for path in repo.rglob("*")}, kept)
+                    (folder / name).unlink()
+
+    def test_unfinished_dump_never_continues_through_a_link(self):
+        repo, folder = self.repository(), self.dump_folder()
+        self.run_tool("dump", folder)
+        (folder / "SHA256SUMS").unlink()
+        (folder / "mtd0.bin").unlink()
+        for name in ("mtd0.bin.part", "mtd0.bin"):
+            for pointed in ("file", "missing"):
+                with self.subTest(name=name, pointed=pointed):
+                    (folder / name).symlink_to(repo / pointed)
+                    kept = {str(path): path.is_file() and path.read_bytes() for path in repo.rglob("*")}
+                    self.assertIn("holds a symbolic link", self.run_tool("dump", folder, status=1))
+                    self.assertEqual({str(path): path.is_file() and path.read_bytes() for path in repo.rglob("*")}, kept)
+                    (folder / name).unlink()
+        self.run_tool("dump", folder)
+        self.assert_dumped()
 
     def test_dump(self):
         out = self.run_tool("dump", self.dump_folder())
@@ -691,6 +853,323 @@ class TransferTest(unittest.TestCase):
         self.assertEqual(tool.returncode, 130)
         self.assertIn("the same command continues", errors)
         self.assert_uploaded(source, self.run_tool("put", source))
+
+
+class SaveBench(Bench):
+    leb, piece = SMALL_LEB, 64
+
+    def setUp(self):
+        super().setUp()
+        for name, value in (("LEB", self.leb), ("SAVE_LEBS", self.piece)):
+            patch = mock.patch.object(transfer, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.device.attach(self.leb)
+        self.folder = self.base / "save"
+        self.original = self.contents()
+
+    def contents(self):
+        return {name: self.device.volume(name).read_bytes() for name in VOLUMES if name != "userdata"}
+
+    def chunk(self):
+        return self.device.root / "run/od1/files/chunk"
+
+    def assert_saved(self, names=transfer.SAVED, folder=None):
+        folder = folder or self.folder
+        self.assertEqual(sorted(path.name for path in folder.iterdir()), sorted(["SHA256SUMS", "save.json", *(f"{name}.bin" for name in names)]))
+        for name in names:
+            self.assertEqual((folder / f"{name}.bin").read_bytes(), self.original[name], name)
+        listed = [line.split("  ")[1] for line in (folder / "SHA256SUMS").read_text().splitlines()]
+        self.assertEqual(listed, [f"{name}.bin" for name in names])
+        subprocess.run(["sha256sum", "--quiet", "-c", "SHA256SUMS"], cwd=folder, check=True)
+        self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
+        for path in folder.iterdir():
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600, path.name)
+        self.assertFalse(self.chunk().exists())
+
+    def assert_refused(self, reason, *arguments, folder=None):
+        folder = folder or self.folder
+        before = self.tree(folder) if folder.is_dir() else None
+        self.chunk().unlink(missing_ok=True)
+        self.assertIn(reason, self.run_tool("save", folder, *arguments, status=1))
+        self.assertEqual(self.tree(folder) if folder.is_dir() else None, before)
+        self.assertFalse(self.chunk().exists())
+
+
+class SaveTest(SaveBench):
+    def test_the_layout_is_the_one_of_opendot_flash(self):
+        self.assertEqual(transfer.LAYOUT, {name: VOLUMES[name] for name in ("idme_nand", *transfer.SAVED)})
+        self.assertIn("\nLEB=258048\n", SCRIPT)
+        self.assertIn("\nUNIT=$RUN/unit\n", SCRIPT)
+        self.assertEqual(transfer.SAVED, ("boot_a", "boot_b", "system_a", "system_b", "cache"))
+
+    def test_save(self):
+        stamps = {name: self.device.volume(name).stat().st_mtime_ns for name in self.original}
+        out = self.run_tool("save", self.folder)
+        self.assert_saved()
+        self.assertEqual(out.splitlines(), [f"VERIFIED {name} {len(self.original[name])} {hashlib.sha256(self.original[name]).hexdigest()}"
+                                            for name in transfer.SAVED])
+        self.assertEqual(self.contents(), self.original)
+        self.assertEqual({name: self.device.volume(name).stat().st_mtime_ns for name in self.original}, stamps)
+        unit = self.device.fingerprint()
+        for text in (out, self.errors, *(path.read_bytes().decode("latin-1") for path in self.folder.iterdir())):
+            self.assertNotIn(unit, text)
+        self.assertEqual(json.loads((self.folder / "save.json").read_text())["unit"],
+                         hashlib.sha256(f"opendot-save {unit}".encode()).hexdigest())
+        self.assert_refused("already holds a finished save")
+
+    def test_save_of_named_volumes(self):
+        out = self.run_tool("save", self.folder, "cache", "boot_a", "cache")
+        self.assert_saved(("boot_a", "cache"))
+        self.assertEqual(out.count("VERIFIED"), 2)
+        for name in ("userdata", "uboot_a", "nothing"):
+            self.assert_refused(f"not {name}", name, folder=self.base / "other")
+
+    def cut_save(self, *arguments, after=300000):
+        self.run_tool("check")
+        self.device.returns = False
+        self.device.fault("down", after, drop)
+        with mock.patch.object(transfer, "RECONNECT_WAIT", 1):
+            self.assertIn("run the same command again", self.run_tool("save", self.folder, *arguments, status=1))
+        self.assertFalse((self.folder / "SHA256SUMS").exists())
+        self.device.returns = True
+        self.device.start()
+
+    def test_save_goes_on_after_a_lost_line(self):
+        self.run_tool("check")
+        self.device.fault("down", 300000, drop)
+        self.run_tool("save", self.folder)
+        self.assertIn("is gone, waiting", self.errors)
+        self.assert_saved()
+
+    def test_save_continues_in_a_new_run(self):
+        self.cut_save()
+        self.assertTrue(list(self.folder.glob("*.part")))
+        self.run_tool("save", self.folder)
+        self.assertGreater(int(re.search(r"continuing at (\d+) of", self.errors)[1]), 100000)
+        self.assert_saved()
+
+    def test_save_continues_after_ctrl_c(self):
+        write_at, calls = transfer.write_at, []
+
+        def stop(*arguments):
+            calls.append(arguments)
+            if len(calls) == 8:
+                raise KeyboardInterrupt
+            write_at(*arguments)
+        with mock.patch.object(transfer, "write_at", stop):
+            self.run_tool("save", self.folder, status=130)
+        self.assertIn("the same command continues", self.errors)
+        self.assertFalse(self.chunk().exists())
+        self.assertFalse((self.folder / "SHA256SUMS").exists())
+        self.run_tool("save", self.folder)
+        self.assertIn("continuing at", self.errors)
+        self.assert_saved()
+
+    def test_save_does_not_trust_what_it_continues(self):
+        self.cut_save()
+        part = self.folder / "boot_a.bin"
+        if not part.exists():
+            part = self.folder / "boot_a.bin.part"
+        with open(part, "r+b") as file:
+            file.seek(20000)
+            file.write(b"changed")
+        self.run_tool("save", self.folder)
+        self.assert_saved()
+
+    def test_damaged_save_is_repeated(self):
+        self.run_tool("check")
+        for at, fault in ((30000, flip), (200000, lose), (500000, garbage), (900000, drop)):
+            self.device.fault("down", at, fault)
+        self.run_tool("save", self.folder)
+        self.assertEqual(self.device.faults["down"], [])
+        self.assertIn("were repeated", self.errors)
+        self.assert_saved()
+
+    def test_save_repeats_a_piece_that_changed_in_ram(self):
+        fetch, spoiled = transfer.fetch, []
+
+        def spoil(echo, name, size):
+            if not spoiled:
+                spoiled.append(name)
+                with open(self.chunk(), "r+b") as file:
+                    file.write(b"changed")
+            return fetch(echo, name, size)
+        with mock.patch.object(transfer, "fetch", spoil):
+            self.run_tool("save", self.folder)
+        self.assertEqual(spoiled, ["chunk"])
+        self.assertIn("were repeated", self.errors)
+        self.assert_saved()
+
+    def test_save_never_mixes_two_starts_of_the_echo(self):
+        def restart(attached):
+            def action(_data, _at):
+                self.device.power()
+                if attached:
+                    self.device.attach(self.leb)
+                raise EOFError
+            return action
+        for attached, reason in ((True, "from an earlier start of the Echo"), (False, "UBI is not attached")):
+            with self.subTest(attached=attached):
+                self.device.attach(self.leb)
+                folder = self.base / f"restart-{attached}"
+                self.run_tool("check")
+                self.device.fault("down", 300000, restart(attached))
+                self.assertIn(reason, self.run_tool("save", folder, status=1))
+                self.assertFalse((folder / "SHA256SUMS").exists())
+                self.device.attach(self.leb)
+                before = self.tree(folder)
+                self.assertIn("from an earlier start of the Echo", self.run_tool("save", folder, status=1))
+                self.assertEqual(self.tree(folder), before)
+                self.run_tool("save", self.base / f"new-{attached}")
+                self.assert_saved(folder=self.base / f"new-{attached}")
+
+    def during(self, action, name="cache"):
+        volume_hash = transfer.volume_hash
+
+        def changed(echo, volume):
+            if volume == name:
+                action()
+            return volume_hash(echo, volume)
+        return mock.patch.object(transfer, "volume_hash", changed)
+
+    def test_save_notices_a_restart_that_kept_the_line(self):
+        boot = self.device.root / "proc/sys/kernel/random/boot_id"
+        with self.during(lambda: boot.write_text("0123456789abcdef\n")):
+            self.assertIn("the Echo restarted during the save", self.run_tool("save", self.folder, status=1))
+        self.assertFalse((self.folder / "SHA256SUMS").exists())
+
+    def test_save_refuses_a_volume_that_reads_differently_the_second_time(self):
+        node = self.device.volume("system_b")
+        with self.during(lambda: node.write_bytes(noise("written", len(self.original["system_b"]))), "system_b"):
+            self.assertIn("system_b on the Echo does not read the same", self.run_tool("save", self.folder, status=1))
+        self.assertFalse((self.folder / "SHA256SUMS").exists())
+        self.assertFalse((self.folder / "system_b.bin").exists())
+        self.assertEqual((self.folder / "system_b.bin.part").read_bytes(), self.original["system_b"])
+        self.assertFalse(self.chunk().exists())
+        self.assertIn("system_b on the Echo does not read the same", self.run_tool("save", self.folder, status=1))
+        self.original = self.contents()
+        self.run_tool("save", self.base / "new")
+        self.assert_saved(folder=self.base / "new")
+
+    def test_save_repeats_a_damaged_hash_of_a_volume(self):
+        self.run_tool("check")
+        damaged = []
+
+        def spoil():
+            if not damaged:
+                damaged.append(True)
+                self.device.damage(rb"(OD1C\w+\.0\.)[0-9a-f]{64}\.", rb"\g<1>" + b"0" * 64 + b".")
+        with self.during(spoil, "boot_a"):
+            self.run_tool("save", self.folder)
+        self.assertEqual(self.device.damages, [])
+        self.assert_saved()
+
+    def test_save_checks_an_earlier_volume_again(self):
+        self.cut_save(after=900000)
+        self.assertTrue((self.folder / "boot_a.bin.part").exists())
+        self.device.volume("boot_a").write_bytes(noise("written", len(self.original["boot_a"])))
+        self.assertIn("boot_a on the Echo does not read the same", self.run_tool("save", self.folder, status=1))
+        self.assertFalse((self.folder / "SHA256SUMS").exists())
+
+    def test_save_notices_a_marker_at_the_end(self):
+        marker = self.device.entry("boot_a") / "upd_marker"
+        with self.during(lambda: marker.write_text("1\n")):
+            self.assertIn("upd_marker of boot_a is 1", self.run_tool("save", self.folder, status=1))
+        self.assertFalse((self.folder / "SHA256SUMS").exists())
+
+    def test_save_refuses_the_state_of_the_echo(self):
+        ubi = self.device.root / "sys/class/ubi"
+        job = self.device.root / "run/od1/job"
+
+        def write(name, key, value):
+            (self.device.entry(name) / key).write_text(f"{value}\n")
+        for reason, spoil in (
+                ("UBI is not attached", lambda: shutil.rmtree(ubi)),
+                ("its result was not collected", lambda: job.mkdir(parents=True)),
+                ("no unit is confirmed", lambda: (self.device.root / "run/opendot-flash/unit").unlink()),
+                ("not the unit that was confirmed", lambda: self.device.confirm("0" * 64)),
+                ("not the unit that was confirmed", lambda: self.device.volume("idme_nand").write_bytes(noise("other", self.leb))),
+                ("idme_nand cannot be read in full", lambda: self.device.volume("idme_nand").write_bytes(b"short")),
+                ("0 volumes named boot_b", lambda: write("boot_b", "name", "other")),
+                ("2 volumes named cache", lambda: write("persist", "name", "cache")),
+                ("0 volumes named idme_nand", lambda: write("idme_nand", "name", "other")),
+                ("the id of boot_a is 8, not 7", lambda: (write("boot_a", "name", "boot_b"), write("boot_b", "name", "boot_a"))),
+                ("reserved_ebs of system_a is 507, not 508", lambda: write("system_a", "reserved_ebs", 507)),
+                ("usable_eb_size of cache is 4096, not 1024", lambda: write("cache", "usable_eb_size", 4096)),
+                ("upd_marker of system_b is 1, not 0", lambda: write("system_b", "upd_marker", 1)),
+                ("corrupted of boot_b is 1, not 0", lambda: write("boot_b", "corrupted", 1))):
+            with self.subTest(reason):
+                shutil.rmtree(ubi, ignore_errors=True)
+                shutil.rmtree(job, ignore_errors=True)
+                self.device.volume("idme_nand").write_bytes(self.original["idme_nand"])
+                self.device.attach(self.leb)
+                self.device.confirm()
+                spoil()
+                self.assert_refused(reason)
+                self.assertFalse(self.folder.exists())
+
+    def test_save_refuses_the_folder(self):
+        repo = self.base / "repo"
+        (repo / ".git").mkdir(parents=True)
+        (self.base / "into").symlink_to(repo)
+        (self.base / "dangling").symlink_to(repo / "missing")
+        for folder in (repo / "save", self.base / "into", self.base / "into/save", self.base / "dangling"):
+            with self.subTest(folder):
+                self.assert_refused("inside the git work tree", folder=folder)
+        self.assertEqual(self.tree(repo), [".git"])
+        self.folder.mkdir()
+        (self.folder / "file").write_bytes(b"x")
+        self.assert_refused("is not empty and holds no unfinished save")
+        (self.base / "a-file").write_bytes(b"x")
+        self.assert_refused("is not a folder", folder=self.base / "a-file")
+        (self.folder / "file").unlink()
+        with mock.patch.object(shutil, "disk_usage", return_value=mock.Mock(free=64 * MIB + 1000)):
+            self.assert_refused("MiB are needed")
+            self.assert_refused("MiB are needed", folder=self.base / "new")
+        self.assertFalse((self.base / "new").exists())
+        self.folder.chmod(0o755)
+        self.run_tool("save", self.folder)
+        self.assert_saved()
+
+    def test_save_refuses_an_unfinished_save_that_is_not_its_own(self):
+        self.cut_save()
+        self.device.fault("down", 0, lambda data, _at: data)
+        repo = self.base / "repo"
+        (repo / ".git").mkdir(parents=True)
+        (repo / "file").write_bytes(b"kept")
+        for name in ("system_b.bin.part", "cache.bin", "save.json.new", "SHA256SUMS.new", "SHA256SUMS"):
+            with self.subTest(name):
+                (self.folder / name).unlink(missing_ok=True)
+                (self.folder / name).symlink_to(repo / "file")
+                self.assert_refused("already holds a finished save" if name == "SHA256SUMS" else "holds no unfinished save")
+                (self.folder / name).unlink()
+        self.assertEqual((repo / "file").read_bytes(), b"kept")
+        (self.folder / "stranger").write_bytes(b"x")
+        self.assert_refused("holds no unfinished save")
+        (self.folder / "stranger").unlink()
+        self.assert_refused("of other volumes", "cache")
+        manifest = (self.folder / "save.json").read_bytes()
+        for damaged in (b"{", b"[]", b"{}", manifest.replace(b'"cache": []', b'"cache": ["x"]')):
+            (self.folder / "save.json").write_bytes(damaged)
+            self.assert_refused("is damaged")
+        (self.folder / "save.json").write_bytes(manifest)
+        self.device.volume("idme_nand").write_bytes(noise("other unit", self.leb))
+        self.device.confirm()
+        self.assert_refused("of another unit")
+        self.device.volume("idme_nand").write_bytes(self.original["idme_nand"])
+        self.device.confirm()
+        self.run_tool("save", self.folder)
+        self.assert_saved()
+
+
+class RealSizeSaveTest(SaveBench):
+    leb, piece = 258048, 16
+
+    def test_save_with_the_real_sizes(self):
+        self.run_tool("save", self.folder, "cache")
+        self.assert_saved(("cache",))
+        self.assertEqual((self.folder / "cache.bin").stat().st_size, 20 * self.leb)
 
 
 if __name__ == "__main__":
