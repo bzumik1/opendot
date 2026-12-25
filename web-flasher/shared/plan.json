@@ -21,8 +21,8 @@
     "mtdCount": 8,
     "ubiMtd": 7
   },
-  "flasherFits": ["bba7f7defd094ada7a88b44ea0939b7e52bd7c779d6f807e55d7e834d8a22121"],
-  "flashTools": ["af68b19e121f669d458985bd7ad1fc8ae997a0f1d5bd9c865fbdb99a76dad7cf"],
+  "flasherFits": ["59be50812f25fd544dba6285282bda1526e2f37f0161559d820068514caf09dc"],
+  "flashTools": ["76ae0945ddf8f6ced37e2b0f32ae99c38e8ed940d17c21ded14e1062ed09607a"],
   "rebootTools": ["1c0db1456ddb93788e1c7bc4f5fbc16e9649d2356cb881af228436603531bbe0"],
   "knownUboot": ["0386851fb455cfcaedf6e580db93981c9fe095ceb0c0fd818071e7fb5e675cd9"],
   "antiRollbackVersion": 2,

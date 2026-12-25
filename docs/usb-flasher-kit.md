@@ -402,7 +402,7 @@ docker run --rm --init --network=none -v "$PWD:/repo:ro" -v "$PWD/out/kit/lab:/l
 
 It passed on 23 December 2026 with the FIT `2d2929797e9834b711dd04537dfbf2ce99644125108cd80ce0eeeeba8a3955c2`: all 566,525,952 bytes of the 8 partitions were right, and the dump took 23 minutes on one emulated CPU. That FIT is older than the `table` commands. The final one differs in the script `opendot-flash` and was not used for that run.
 
-It passed again on 25 December 2026 at commit `424c4d3e`, with the limits against damaged answers in `transfer.py` and the final FIT `bba7f7defd094ada7a88b44ea0939b7e52bd7c779d6f807e55d7e834d8a22121`. All bytes were right again, and the dump took 26 minutes on a busy host. Neither time says anything about the speed of an Echo.
+It passed again on 25 December 2026 at commit `424c4d3e`, with the limits against damaged answers in `transfer.py` and the FIT of 23 December `bba7f7defd094ada7a88b44ea0939b7e52bd7c779d6f807e55d7e834d8a22121`. All bytes were right again, and the dump took 26 minutes on a busy host. Neither time says anything about the speed of an Echo.
 
 The first run also found an error that the simulated Echo had hidden. The BusyBox of the flasher has no `timeout`, which `od1.sh` used for every upload, so no upload could work. `od1.sh` no longer needs it, the simulated Echo now has only the commands that the tool uses, and `run_transfer.py` checks that the real BusyBox has them all.
 

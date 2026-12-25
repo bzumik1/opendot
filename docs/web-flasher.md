@@ -345,7 +345,7 @@ With `OPENDOT_KIT_DIR` set to the directory `tools/usb-flasher` of the flasher k
 
 ## Tie to the flasher kit
 
-`plan.json` pins SHA-256 values of the kit: `flasherFits`, `flashTools` and `rebootTools`. They belong to the kit of `d965a5a`, built with the kernel of `6d320f7` as [usb-flasher-kit.md](usb-flasher-kit.md) describes. A unit test fails if `opendot-flash.sh` changes without its new value here; the value of the FIT needs a kit build. A new kit build needs its new values there, in one commit with a run of all suites with `OPENDOT_KIT_DIR`; until then the tool refuses the new flasher.
+`plan.json` pins SHA-256 values of the kit: `flasherFits`, `flashTools` and `rebootTools`. They belong to the kit of `88c24c19`, built with the kernel of `6d320f7` as [usb-flasher-kit.md](usb-flasher-kit.md) describes. A unit test fails if `opendot-flash.sh` changes without its new value here; the value of the FIT needs a kit build. A new kit build needs its new values there, in one commit with a run of all suites with `OPENDOT_KIT_DIR`; until then the tool refuses the new flasher.
 
 This is what the tool uses of that kit beyond plain writes and reads:
 

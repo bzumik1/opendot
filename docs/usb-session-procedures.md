@@ -25,7 +25,7 @@ Run the commands in a checkout of the commit from which the flasher was checked.
 | File | Size | SHA-256 |
 |---|---|---|
 | `uboot-phase4b-ram-bl2.img`, the RAM U-Boot as BL2 downloads it | 434,176 | `c7cf1a31305a6662a1c30c1c752e01e78ec150366d96b2ca7baef6a2ccaf832a` |
-| `opendot-usb-flasher.itb`, the RAM flasher | 5,813,460 | `bba7f7defd094ada7a88b44ea0939b7e52bd7c779d6f807e55d7e834d8a22121` |
+| `opendot-usb-flasher.itb`, the RAM flasher | 5,816,380 | `59be50812f25fd544dba6285282bda1526e2f37f0161559d820068514caf09dc` |
 
 The first file holds `u-boot-phase3-ram-linux.bin` (430,096 bytes, `1703c46201365eae4e7abd45632fca7ec458efd85be5e56ea865448f7b2c2a21`) at offset 204. It was used in the December sessions ([audio.md](audio.md#session-a-cold-silent-start-reads-only)). **The image itself is missing**, see [below](#the-ram-u-boot-image-is-missing).
 
@@ -121,7 +121,7 @@ Do this **twice from a cold start** (gate A2 of the [safety audit](ota-safety-au
 5. Start the flasher. Compare the hash of the file once more in the same command:
 
    ```sh
-   echo "bba7f7defd094ada7a88b44ea0939b7e52bd7c779d6f807e55d7e834d8a22121  opendot-usb-flasher.itb" | sha256sum -c - &&
+   echo "59be50812f25fd544dba6285282bda1526e2f37f0161559d820068514caf09dc  opendot-usb-flasher.itb" | sha256sum -c - &&
      fastboot boot opendot-usb-flasher.itb
    ```
 
