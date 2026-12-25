@@ -94,9 +94,9 @@ Any start of the unit from its NAND that no step here asks for counts: a missed 
 1. Stop, and remove the power.
 2. Start the flasher and take a raw dump into a new folder **before** `attach`.
 3. Run `identify` on it. The line `misc:` must name the same first loader as before, marked successful. Allowed are only these failures, and only if a write was interrupted:
-   - `volume table:` with `upd_marker 1` for the volume that was being written, and nothing else in that line;
+   - `volume table:` with `upd_marker 1` for the volume that was being written, or for `boot_a` or `boot_b` if the system of the same slot was being written, because that command empties the FIT first. Nothing else in that line;
    - for `uboot_a` or `uboot_b`, if that was the volume, its own line `anti-rollback-version not readable`.
-4. **Anything else is a stop:** another failure, another first loader, `REFUSED`, no `misc:` line, or a dump that is not stable. Write nothing more, leave the power off, and take the output to Jakub and the risk review, also when the unit is half written.
+4. **Anything else is a stop:** another failure, another first loader, `REFUSED`, no `misc:` line, or a dump that is not stable. Write nothing more, leave the power off, and take the output to Jakub and the risk review, also when the unit is half written. After a real power cut an unstable dump or `cannot be read soundly` may be only the page that was being written; the saved files and the way back are not lost by this stop.
 5. Then go on, depending on how far the session was. `/run` is empty after a start of the flasher, so send the files again first.
 
 | Where the session was | How it goes on |
@@ -104,10 +104,10 @@ Any start of the unit from its NAND that no step here asks for counts: a missed 
 | nothing written yet | from step 1 with the new dump, and with new saved volumes |
 | `access` or `provision` had begun | keep the first dump and the first saved volumes, which are the way back. Give both commands again from the first: they check what is there and write what is missing. If `access` refuses the folder it finds, stop: `access undo` refuses it too |
 | practice of step 4 | the same, then step 4 again from its beginning |
-| step 5 | the same, then `opendot-flash status` and `opendot-flash verify` for every system and FIT that was already written. The record must be the last one that was written. If one differs, go the way back. If all agree, repeat **the command that was interrupted** and go on from there. Do not begin step 5 again: once the first record is written, the tool refuses to write slot B |
+| step 5 | the same, then `opendot-flash status` and `opendot-flash verify` for every system and FIT that was already written. The record must be the last one that was written. If one differs, go the way back. **Exception:** if `write cache` was the interrupted command, `no valid record` is expected, because the command empties `cache` first: repeat it. If `status` already shows the new record in both copies, that write is complete: go on with the next command. If all agree, repeat **the command that was interrupted** and go on from there. Do not begin step 5 again: once the first record is written, the tool refuses to write slot B |
 | way back | `attach` and `rollback factory` again, as after any power cut |
 
-After the first start of step 6 the unit runs OpenDot, and its starts are no longer unplanned in this sense. The dump before `attach` and the `misc:` line of `identify` are still needed before a way back from there.
+After the first start of step 6 the unit runs OpenDot, and its starts are no longer unplanned in this sense. Before a way back from there make the dump before `attach` and run `identify` all the same: if its `misc:` line does not name the first loader as marked successful, stop as in point 4.
 
 ## 2. Save the volumes
 
@@ -151,7 +151,7 @@ opendot-flash provision /run/kit/stage /run/backup.tar
 
 ## 4. Practise the way back
 
-Gate B2, while the factory loader and slot A are untouched. **Do not leave the practice half done:** after an interruption finish the restore of `system_b` and `boot_b` before anything else, also before a break or a stop that does not forbid writing.
+Gate B2, while the factory loader and slot A are untouched. **Do not leave the practice half done:** after an interruption finish the restore of `system_b` and `boot_b` before anything else, also before a break. Only the rule for an [unplanned start](#an-unplanned-start-from-the-nand) comes first.
 
 1. Write `system_b` and `boot_b` of v1.0 as in the next step.
 2. `opendot-flash rollback factory /run/kit/back/SHA256SUMS SUMS_SHA256`, then its first two steps, `system_b` and `boot_b`, with the saved files. Both must print `writing` and `VERIFIED` with the full size of the volume.
@@ -195,7 +195,7 @@ In all four cases the flasher over USB is the repair. That is why the session mu
 
 ## 6. The first starts
 
-1. Leave the flasher, remove the power for 10 s, start cold with no loader armed. The unit must start slot B, reason `normal`, not a trial. This is also the first start on hardware of a loader that checks signatures. **Slot A or another reason is a stop:** the records were not read as written. Start the flasher, take a dump before `attach`, and go the way back or ask Jakub.
+1. Leave the flasher, remove the power for 10 s, start cold with no loader armed. The unit must start slot B, reason `normal`, not a trial. This is also the first start on hardware of a loader that checks signatures. **Slot A or another reason is a stop:** the records were not read as written. Start the flasher, take a dump before `attach`, check its [`misc:` line](#an-unplanned-start-from-the-nand), and go the way back or ask Jakub.
 2. Log in with the pin made in advance:
 
    ```sh
@@ -204,7 +204,7 @@ In all four cases the flasher over USB is the repair. That is why the session mu
 
    Another host key means another device: stop.
 3. Check slot, sequence 2, kernel, build id, the `opendot,fit-sha256` of the FIT, the guard text, Wi-Fi, API, microphones, and that nothing opened the speaker.
-4. If the unit cannot be reached within 10 minutes: remove the power for 10 s and start cold once more. No third start: one possible reason is that BL2 refuses the new loaders ([the largest open risk](first-flash.md#the-largest-open-risk)), and more starts repair nothing. If the second start fails too, start the flasher, take a dump **before** `attach`, and go the [way back](#way-back-to-the-factory-state). Do not try other containers in this session.
+4. If the unit cannot be reached within 10 minutes: remove the power for 10 s and start cold once more. No third start: one possible reason is that BL2 refuses the new loaders ([the largest open risk](first-flash.md#the-largest-open-risk)), and more starts repair nothing. If the second start fails too, start the flasher, take a dump **before** `attach`, check its [`misc:` line](#an-unplanned-start-from-the-nand), and go the [way back](#way-back-to-the-factory-state). Do not try other containers in this session.
 5. Two more cold starts of slot B.
 6. `/usr/sbin/opendot-ota-restart try-a`. Make the same checks in slot A, let the trial end, and see that the unit comes back in slot B. A cold start after it must give slot B too. **If the trial does not start slot A, or the unit does not come back in slot B, stop.** The unit then has one working slot, not two: it still has no way back but USB. Keep the logs, do not repeat the trial, and take it to Jakub and the risk review.
 
