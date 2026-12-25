@@ -41,7 +41,7 @@ for req in init sbin/opendot-watchdogd bin/busybox usr/sbin/ubiattach usr/sbin/u
 	lib/firmware/mediatek/mt7663_n9_v3.bin lib/firmware/regulatory.db; do
 	printf '%s\n' "$list" | grep -qx "$req" || fail "the built-in initramfs lacks $req"
 done
-[ "$LINUX_DIR/usr/initramfs_inc_data" -nt "$BINARIES_DIR/opendot-stage1.list" ] ||
+[ -n "$(find "$LINUX_DIR/usr/initramfs_inc_data" -newer "$BINARIES_DIR/opendot-stage1.list")" ] ||
 	fail "the kernel was built before the current stage-1 list; run make linux-rebuild"
 [ "$(head -c 4 "$LINUX_DIR/usr/initramfs_inc_data" | od -An -tx1 | tr -d ' \n')" = 28b52ffd ] ||
 	fail "the built-in initramfs is not zstd"
