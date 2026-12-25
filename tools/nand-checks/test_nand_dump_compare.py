@@ -678,5 +678,116 @@ class Volumes(Case):
                 self.assertRegex(err, text)
 
 
+def fit(*versions, extra=b""):
+    strings = b"description\0anti-rollback-version\0"
+    body = struct.pack(">I4x", 1)
+    for index, version in enumerate(versions):
+        body += struct.pack(">I", 1) + (b"conf-%d\0" % index).ljust(8, b"\0")
+        body += struct.pack(">3I", 3, 5, 0) + b"text\0\0\0\0" + struct.pack(">I", 4)
+        body += struct.pack(">3I", 3, len(version), 12) + version + struct.pack(">I", 2)
+    body += extra + struct.pack(">2I", 2, 9)
+    size = 40 + len(body) + len(strings)
+    return struct.pack(">10I", 0xD00DFEED, size, 40, 40 + len(body), 40, 17, 16, 0, len(strings), len(body)) + body + strings
+
+
+TWO = struct.pack(">I", 2)
+
+
+class Identify(Case):
+    def setUp(self):
+        super().setUp()
+        for name in ("uboot_a", "uboot_b", "tee1", "tee2"):
+            self.fill(name, fit(TWO))
+        for name in ("scp", "mcupm"):
+            self.new.block(name + "_b", 0).data[:] = self.new.block(name + "_a", 0).data
+            self.new.block(name + "_b", 1).data[:] = self.new.block(name + "_a", 1).data
+        for mtd in tool.BL2_MTDS:
+            self.new.low[mtd][:] = self.new.low[0]
+        self.saved = {key: getattr(tool, key) for key in ("PARTITIONS", "BL2_PREFIX", "KNOWN")}
+        tool.PARTITIONS = tuple(("p%d" % mtd, (2 * PAGE if mtd < 7 else PEBS * PEB)) for mtd in range(8))
+        tool.BL2_PREFIX = hashlib.sha256(self.new.low[0]).hexdigest()[:16]
+        tool.KNOWN = {name: self.volume(name) for name in ("tee1", "scp_a", "mcupm_a")}
+
+    def tearDown(self):
+        for key, value in self.saved.items():
+            setattr(tool, key, value)
+        super().tearDown()
+
+    def fill(self, name, data):
+        self.new.block(name).data[:] = data.ljust(LEB, b"\0")
+
+    def volume(self, name):
+        return hashlib.sha256(b"".join(bytes(self.new.block(name, n).data) for n in range(dict(SMALL)[name]))).hexdigest()
+
+    def identify(self):
+        dump = self.folders()[1]
+        before = state(dump)
+        code, out, err = run("identify", dump)
+        self.assertEqual(before, state(dump), "the dump folder was written")
+        self.assertNotIn("SERIAL", out + err)
+        return code, out, err
+
+    def stops(self, text):
+        code, out, err = self.identify()
+        self.assertEqual(code, 1, out + err)
+        self.assertRegex(out, "(?m)^FAIL " + text)
+        self.assertRegex(out.splitlines()[-1], r"^FAIL: [1-9]")
+
+    def test_known_unit(self):
+        for change in (lambda: None, lambda: self.fill("uboot_b", fit(TWO, TWO))):
+            change()
+            for name, lnum in (("tee2", 1), ("tee2", 2)):
+                self.new.block(name, lnum).data[:] = self.new.block("tee1", lnum).data
+            code, out, err = self.identify()
+            self.assertEqual(code, 0, out + err)
+            self.assertNotIn("FAIL", out)
+            self.assertIn("NOTE BL2: %s, the known build" % hashlib.sha256(self.new.low[0]).hexdigest(), out)
+            self.assertNotIn(self.volume("idme_nand"), out)
+
+    def test_rollback_version(self):
+        for data, text in (
+                (fit(struct.pack(">I", 3)), "3"), (fit(struct.pack(">I", 1)), "1"), (fit(TWO, struct.pack(">I", 3)), "2 3"),
+                (fit(), "not readable"), (fit(b"\0" * 3 + b"\2" + bytes(4)), "not readable"), (b"", "not readable"),
+                (fit(TWO)[:90], "not readable"), (fit(TWO, extra=struct.pack(">I", 7)), "not readable"),
+                (fit(TWO, extra=struct.pack(">I", 1) + b"x\0\0\0"), "not readable")):
+            for name in ("uboot_a", "uboot_b", "tee1", "tee2"):
+                with self.subTest(name=name, text=text):
+                    held = bytes(self.new.block(name).data)
+                    self.fill(name, data)
+                    self.stops("%s: anti-rollback-version %s$" % (name, text))
+                    self.new.block(name).data[:] = held
+
+    def test_bl2(self):
+        self.new.low[4][9] ^= 1
+        self.stops("BL2: 2 different contents")
+        for mtd in tool.BL2_MTDS:
+            self.new.low[mtd][:] = self.new.low[4]
+        self.stops("BL2: [0-9a-f]{64}, an unknown build")
+
+    def test_firmware(self):
+        for name, twin in tool.TWINS:
+            with self.subTest(name):
+                self.new.block(twin, 1).data[5] ^= 1
+                self.stops("%s and %s: different" % (name, twin))
+                self.new.block(name, 1).data[5] ^= 1
+                self.stops("%s: [0-9a-f]{64}, an unknown version" % name)
+
+    def test_layout(self):
+        tool.PARTITIONS = tool.PARTITIONS[:7] + (("ubi1", tool.PARTITIONS[7][1]),)
+        self.stops("partitions: not the names and sizes")
+        tool.PARTITIONS = self.saved["PARTITIONS"]
+        for lnum in range(2):
+            self.new.block("table", lnum).data[:] = table_bytes({7: dict(marker=1)})
+        self.stops("volume table: volume boot_a has upd_marker 1")
+
+    def test_refusals(self):
+        self.new.block("table", 1).data[3] ^= 1
+        code, out, err = self.identify()
+        self.assertEqual((code, "PASS" in out), (2, False), out + err)
+        self.new = copy.deepcopy(BASE)
+        self.new.erase(self.new.where("uboot_a"))
+        self.stops("uboot_a: anti-rollback-version not readable")
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -28,6 +28,20 @@ VOLUMES = (
 MOVABLE = ("boot_a", "boot_b", "system_a", "system_b", "cache", "userdata")
 PINNED = tuple(name for name, _ in VOLUMES if name not in MOVABLE)
 FLASHABLE = ("uboot_a", "uboot_b", "table")
+PARTITIONS = (
+    ("brhgptlk_0", 0x40000), ("reserve_0", 0xC0000), ("brhgptlk_1", 0x40000), ("reserve_1", 0xC0000),
+    ("brhgptlk_2", 0x40000), ("reserve_2", 0xC0000), ("brhgptlk_3", 0x40000), ("ubi0", 0x1FAC0000),
+)
+BL2_MTDS = (0, 2, 4, 6)
+BL2_PREFIX = "376f67abac5b3027"
+TWINS = (("tee1", "tee2"), ("scp_a", "scp_b"), ("mcupm_a", "mcupm_b"))
+KNOWN = {
+    "tee1": "b91f0c7e15fac777beff60ef319a6850f595a6345184bf842389edd75ae664a7",
+    "scp_a": "eee02d31595afa378f94a76ea08c160fe434bb2e5616bc5f76599af9146f8502",
+    "mcupm_a": "054cee5afda7a34af6de4a822b9cb49d0bade1386aca42b464a0fa63733ecc6f",
+}
+ROLLBACK = b"anti-rollback-version"
+ROLLBACK_WANTED = 2
 SUM_LINE = re.compile(r"([0-9a-f]{64})  ([A-Za-z0-9_][A-Za-z0-9_.]*)")
 
 
@@ -484,24 +498,97 @@ def ubi_only(folder, allow_unstable):
     return flash
 
 
-def fingerprint(options):
-    flash = ubi_only(options.dump, options.allow_unstable)
-    volume = GEOMETRY.ids["idme_nand"]
-    total = hashlib.sha256()
-    for lnum in range(GEOMETRY.lebs["idme_nand"]):
+def content(flash, name):
+    parts = []
+    for volume, lnum in keys_of(name):
         block = flash.leb(volume, lnum)
         if not block:
-            print("idme_nand LEB %d is not mapped" % lnum, file=sys.stderr)
-            total.update(b"\xff" * GEOMETRY.leb)
+            parts.append(b"\xff" * GEOMETRY.leb)
             continue
         if not block.whole_copy or block.peb in flash.uncorrectable():
-            raise Refused("idme_nand cannot be read soundly from this dump")
+            raise Refused("%s cannot be read soundly from this dump" % name)
         with open(flash.dump.path(UBI_MTD), "rb") as source:
             source.seek(block.peb * GEOMETRY.raw_peb)
             raw = source.read(GEOMETRY.raw_peb)
-        total.update(b"".join(raw[at:at + PAGE] for at in range(PAGE + OOB, len(raw), PAGE + OOB)))
-    print(total.hexdigest())
+        parts.append(b"".join(raw[at:at + PAGE] for at in range(PAGE + OOB, len(raw), PAGE + OOB)))
+    return b"".join(parts)
+
+
+def fingerprint(options):
+    flash = ubi_only(options.dump, options.allow_unstable)
+    for volume, lnum in keys_of("idme_nand"):
+        if not flash.leb(volume, lnum):
+            print("idme_nand LEB %d is not mapped" % lnum, file=sys.stderr)
+    print(hashlib.sha256(content(flash, "idme_nand")).hexdigest())
     return 0
+
+
+def rollback_versions(data):
+    try:
+        magic, total, at, strings = struct.unpack_from(">4I", data)
+        if magic != 0xD00DFEED or total > len(data):
+            return None
+        data, found, depth = data[:total], [], 0
+        while True:
+            token, = struct.unpack_from(">I", data, at)
+            at += 4
+            if token == 1:
+                at = (data.index(b"\0", at) + 4) & ~3
+                depth += 1
+            elif token == 2:
+                depth -= 1
+            elif token == 3:
+                size, name = struct.unpack_from(">2I", data, at)
+                at += 8
+                if data[strings + name:data.index(b"\0", strings + name)] == ROLLBACK:
+                    if size != 4:
+                        return None
+                    found.append(struct.unpack_from(">I", data, at)[0])
+                at = (at + size + 3) & ~3
+            elif token == 9:
+                return None if depth else found
+            elif token != 4:
+                return None
+    except (struct.error, ValueError):
+        return None
+
+
+def data_sha(dump, mtd):
+    total = hashlib.sha256()
+    with open(dump.path(mtd), "rb") as source:
+        for raw in iter(lambda: source.read(PAGE + OOB), b""):
+            total.update(raw[:PAGE])
+    return total.hexdigest()
+
+
+def identify(options):
+    dump = Dump(options.dump, "DUMP", range(UBI_MTD + 1))
+    report = Report()
+    found = tuple((dump.partitions[mtd]["name"], dump.partitions[mtd]["size"]) for mtd in range(UBI_MTD + 1))
+    report.judge(found != PARTITIONS or len(dump.partitions) != len(PARTITIONS), "partitions: %s" % (
+        "the eight known ones" if found == PARTITIONS else "not the names and sizes of this Echo"))
+    copies = [data_sha(dump, mtd) for mtd in BL2_MTDS]
+    report.judge(len(set(copies)) != 1, "BL2: %d different contents in four copies" % len(set(copies)))
+    report.judge(not copies[0].startswith(BL2_PREFIX), "BL2: %s, %s build" % (
+        copies[0], "the known" if copies[0].startswith(BL2_PREFIX) else "an unknown"))
+    flash = Flash(dump)
+    baseline(flash)
+    problems = table_problems(flash.table(0))
+    report.judge(problems, "volume table: %s" % ("; ".join(problems) or "17 volumes, two equal copies, no upd_marker"))
+    data = {}
+    for name in ("uboot_a", "uboot_b") + tuple(name for pair in TWINS for name in pair):
+        data[name] = content(flash, name)
+    for first, second in TWINS:
+        report.judge(data[first] != data[second], "%s and %s: %s" % (
+            first, second, "equal" if data[first] == data[second] else "different"))
+        digest = hashlib.sha256(data[first]).hexdigest()
+        report.judge(digest != KNOWN[first], "%s: %s, %s version" % (
+            first, digest, "the known" if digest == KNOWN[first] else "an unknown"))
+    for name in ("uboot_a", "uboot_b", "tee1", "tee2"):
+        versions = rollback_versions(data[name])
+        report.judge(not versions or set(versions) != {ROLLBACK_WANTED}, "%s: anti-rollback-version %s" % (
+            name, "not readable" if not versions else " ".join(str(version) for version in versions)))
+    return report.end()
 
 
 def saved_files(folder):
@@ -577,6 +664,9 @@ def parser():
     three.add_argument("--changed")
     three.add_argument("--flashed")
     three.set_defaults(run=compare)
+    four = commands.add_parser("identify", allow_abbrev=False)
+    four.add_argument("dump")
+    four.set_defaults(run=identify)
     for command in (one, two, three):
         command.add_argument("--allow-unstable", action="store_true")
     return top
