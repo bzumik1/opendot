@@ -31,7 +31,7 @@ TARGET_SPARE = 64 * MIB
 HOST_SPARE = 64 * MIB
 RETRIES = 5
 REPEATED = {"E_HASH", "E_LINE", "E_TIMEOUT"}
-SYNC_WAIT, REPLY_WAIT, HASH_WAIT, NAND_WAIT = 3, 30, 120, 1800
+ABORT_WAIT, SYNC_WAIT, REPLY_WAIT, HASH_WAIT, NAND_WAIT = 3, 3, 30, 120, 1800
 RECONNECT_WAIT = 60
 NAME = re.compile(r"[A-Za-z0-9_+-][A-Za-z0-9._+-]*(?:/[A-Za-z0-9_+-][A-Za-z0-9._+-]*)*")
 SHA = re.compile(r"[0-9a-f]{64}")
@@ -208,7 +208,7 @@ class Progress:
 
 class Line:
     def __init__(self, name):
-        self.name, self.lines, self.tail = name, deque(), b""
+        self.name, self.lines, self.tail, self.taken = name, deque(), b"", 0
         try:
             self.fd = os.open(name, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
         except OSError as error:
@@ -251,23 +251,28 @@ class Line:
             raise Lost(f"{self.name} is gone") from error
         if not data:
             raise Lost(f"{self.name} is gone")
+        self.taken += len(data)
         *whole, self.tail = (self.tail + data).split(b"\n")
         self.lines.extend(whole)
         if len(self.tail) > MIB:
             raise Noise("a line without an end")
 
-    def send(self, data):
-        view, deadline = memoryview(data), time.monotonic() + REPLY_WAIT
+    def send(self, data, timeout=None):
+        timeout = timeout or REPLY_WAIT
+        view, deadline = memoryview(data), time.monotonic() + timeout
+        most = self.taken + len(data) + MIB
         while view:
-            readable, writable = self.wait(True, REPLY_WAIT)
+            readable, writable = self.wait(True, timeout)
             if not writable and (not readable or time.monotonic() > deadline):
                 raise Noise("the Echo takes no more data")
             if readable:
                 self.take()
+                if self.taken > most:
+                    raise Noise("the Echo sends without being asked")
             if writable:
                 try:
                     view = view[os.write(self.fd, view[:4096]):]
-                    deadline = time.monotonic() + REPLY_WAIT
+                    deadline = time.monotonic() + timeout
                 except BlockingIOError:
                     continue
                 except OSError as error:
@@ -282,8 +287,8 @@ class Line:
                 self.take()
         return self.lines.popleft().rstrip(b"\r").decode("latin-1")
 
-    def drain(self):
-        deadline = time.monotonic() + REPLY_WAIT
+    def drain(self, timeout=None):
+        deadline = time.monotonic() + (timeout or REPLY_WAIT)
         while self.wait(False, 0)[0]:
             self.take()
             self.lines.clear()
@@ -329,10 +334,10 @@ class Echo:
     def abort(self):
         if self.line:
             with contextlib.suppress(Lost, Noise, Refused):
-                self.line.send(b"\x03\n")
+                self.line.send(b"\x03\n", ABORT_WAIT)
                 time.sleep(0.1)
-                self.line.send(b"busybox stty sane\n")
-                self.line.drain()
+                self.line.send(b"busybox stty sane\n", ABORT_WAIT)
+                self.line.drain(ABORT_WAIT)
 
     def lasting(self, work):
         losses, before = 0, self.moved
@@ -1166,7 +1171,7 @@ def check(echo):
         print(f"flasher on {echo.line.name}, {int(state['mem']) // 1024} MiB of RAM free, "
               f"UBI {'attached' if state['attached'] != '0' else 'detached'}, opendot-flash {'is' if known else 'is NOT'} the one of this checkout")
         for entry in echo.partitions():
-            print(f"mtd{entry['mtd']} {entry['name']}: {entry['size']} bytes, {raw_size(entry, entry['size'])} with OOB")
+            print(f"mtd{entry['mtd']} {printable(entry['name'])}: {entry['size']} bytes, {raw_size(entry, entry['size'])} with OOB")
         data, times = os.urandom(MIB), []
         echo.remove("up/check")
         began = time.monotonic()

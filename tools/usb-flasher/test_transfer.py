@@ -1243,7 +1243,7 @@ class FloodTest(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
         self.line = transfer.Line.__new__(transfer.Line)
-        self.line.name, self.line.lines, self.line.tail = "fake", transfer.deque(), b""
+        self.line.name, self.line.lines, self.line.tail, self.line.taken = "fake", transfer.deque(), b"", 0
         self.line.fd, self.far = os.pipe()
         for end in (self.line.fd, self.far):
             self.addCleanup(os.close, end)
@@ -1266,8 +1266,23 @@ class FloodTest(unittest.TestCase):
         self.assertEqual(self.most, 0)
 
     def test_send_ends(self):
-        with self.assertRaisesRegex(transfer.Noise, "takes no more data"):
+        with mock.patch.object(transfer, "MIB", 1 << 30), \
+                self.assertRaisesRegex(transfer.Noise, "takes no more data"):
             self.line.send(b"text\n")
+
+    def test_send_keeps_a_limited_amount(self):
+        with mock.patch.object(transfer, "MIB", 5000), \
+                self.assertRaisesRegex(transfer.Noise, "sends without being asked"):
+            self.line.send(b"text\n")
+        self.assertLess(self.most, 1100)
+
+    def test_abort_is_short(self):
+        echo = transfer.Echo()
+        echo.line = self.line
+        began = time.monotonic()
+        with mock.patch.object(transfer, "REPLY_WAIT", 30), mock.patch.object(transfer, "ABORT_WAIT", 0.2):
+            echo.abort()
+        self.assertLess(time.monotonic() - began, 5)
 
     def test_no_shell_answers(self):
         echo = transfer.Echo()

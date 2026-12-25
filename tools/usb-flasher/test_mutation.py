@@ -250,7 +250,7 @@ class FakeLine:
         lines, self.endless = garble(rng, lines) if rng else (lines, None)
         self.queue.extend(lines)
 
-    def send(self, data):
+    def send(self, data, timeout=None):
         text = data.decode("latin-1")
         if mark := re.match(r"echo OD1B''(\w+)", text):
             self.drain()
@@ -276,7 +276,7 @@ class FakeLine:
             return self.endless
         raise transfer.Noise("no answer in time")
 
-    def drain(self):
+    def drain(self, timeout=None):
         self.queue.clear()
         self.endless = None
 
@@ -567,7 +567,7 @@ class SerialMutationTest(unittest.TestCase):
             return found
 
         self.rounds(transfer.confirmed_unit, lambda found: self.assertEqual(found, SHA), 1000, shell=save_answer, stuck=False)
-        self.rounds(volume, lambda found: self.assertRegex(found, transfer.SHA), shell=save_answer)
+        self.rounds(volume, lambda found: self.assertTrue(transfer.SHA.fullmatch(found), found), shell=save_answer)
 
 
 if __name__ == "__main__":

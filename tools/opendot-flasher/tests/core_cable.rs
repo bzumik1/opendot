@@ -23,7 +23,8 @@ fn flipped_bits_in_both_directions_are_found_and_sent_again() {
     let mut refused = 0;
     while let Err(stop) = bench.drive(&engine, Some("cold-a")) {
         assert!(
-            matches!(stop.code.as_str(), "E_LINE" | "E_NOJOB") && refused < 6,
+            (stop.code == "E_LINE" || stop.text == "The Echo did not start the command.")
+                && refused < 6,
             "{stop:?}"
         );
         refused += 1;
@@ -40,7 +41,7 @@ fn a_damaged_write_command_is_refused_and_the_step_can_be_repeated() {
     let bench = stages().from("attach-1");
     let engine = bench.engine().unwrap();
     link(&engine, LinkKind::Serial).unwrap();
-    bench.wire().damage = Some("flash ");
+    bench.wire().damage = Some("flash write ");
     let stop = bench.drive(&engine, Some("cold-a")).unwrap_err();
     assert_eq!((stop.code.as_str(), bench.wire().flipped), ("E_LINE", 1));
     assert!(written(&engine.snapshot().verified).is_empty());
