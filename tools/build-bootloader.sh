@@ -15,6 +15,7 @@ SNAND_COMMIT=99042fe2c08ef835b088e906d07495ab74324ed0
 
 TEXT_BASE=0x44e00000
 SIZE_LIMIT=921600
+UBOOT_VOLUME_SIZE=1032192
 BSS_LIMIT=0x44f40000
 EARLY_STACK_LIMIT=0x47000000
 CFG_SDRAM_BASE=0x40000000
@@ -522,6 +523,74 @@ gate_ram_linux_fit() {
 	echo "make-ram-linux-fit.sh with the built mkimage: conf-1, kernel gzip at 0x40200000, fdt at 0x46000000, ramdisk at 0x52000000, SHA-256 on each, reproducible; rejects text_offset 0x80000 and flags without bit 3; --deadman 300 adds the /keepalive timer with a sysrq reset to /init, --extra-bin packs usr, usr/sbin (0755) and usr/sbin/ubiupdatevol (0100755), both reproducible, and takes a static ELF and a musl ELF that needs only libc.so; rejects --deadman outside 0 and 30 to 86400, bad, repeated and colliding guest paths, and ELFs needing another interpreter or library"
 }
 
+reject_uboot_fit() {
+	what=$1
+	reason=$2
+	shift 2
+	rm -f "$fit/bad.img"
+	! sh "$pack" "$@" --out "$fit/bad.img" >"$fit/log" 2>&1 || fail "pack-uboot-fit.sh accepted $what"
+	grep -qF "$reason" "$fit/log" || fail "pack-uboot-fit.sh rejected $what for another reason: $(cat "$fit/log")"
+	[ ! -e "$fit/bad.img" ] || fail "pack-uboot-fit.sh left an image for $what"
+}
+
+gate_uboot_fit() {
+	ub=$1
+	again=$2
+	fit=$work/uboot-fit
+	mkdir -p "$fit"
+	pack=$repo/tools/pack-uboot-fit.sh
+	its=$bl/its/opendot-uboot.its
+	sh "$pack" --uboot "$ub/u-boot.bin" --mkimage "$ub/tools/mkimage" --out "$fit/u-boot-fit.img" >"$fit/log" 2>&1 ||
+		fail "pack-uboot-fit.sh failed on $ub/u-boot.bin: $(cat "$fit/log")"
+	[ "$(wc -c <"$fit/u-boot-fit.img")" -eq "$UBOOT_VOLUME_SIZE" ] || fail "u-boot-fit.img is not $UBOOT_VOLUME_SIZE B"
+	[ "$(fdtget -t bx "$fit/u-boot-fit.img" /configurations/conf-1 anti-rollback-version)" = "0 0 0 2" ] ||
+		fail "u-boot-fit.img anti-rollback-version is not exactly 2"
+	for p in load entry; do
+		[ "0x$(fdtget -t x "$fit/u-boot-fit.img" /images/kernel-1 "$p")" = "$TEXT_BASE" ] || fail "u-boot-fit.img $p is not $TEXT_BASE"
+	done
+	"$ub/tools/dumpimage" -T flat_dt -p 0 -o "$fit/payload" "$fit/u-boot-fit.img" >/dev/null || fail "no payload in u-boot-fit.img"
+	cmp -s "$fit/payload" "$ub/u-boot.bin" || fail "the u-boot-fit.img payload is not u-boot.bin"
+	sh "$pack" --uboot "$again/u-boot.bin" --mkimage "$again/tools/mkimage" --out "$fit/again.img" >/dev/null 2>&1 ||
+		fail "pack-uboot-fit.sh failed on $again/u-boot.bin"
+	cmp -s "$fit/u-boot-fit.img" "$fit/again.img" || fail "the FITs of two clean builds differ"
+
+	while IFS='|' read -r edit reason; do
+		sed "$edit" "$its" >"$fit/bad.its"
+		! cmp -s "$its" "$fit/bad.its" || fail "'$edit' does not change $its"
+		reject_uboot_fit "template edit '$edit'" "$reason" --uboot "$ub/u-boot.bin" --mkimage "$ub/tools/mkimage" --its "$fit/bad.its"
+	done <<'EOF'
+s/anti-rollback-version = <2>/anti-rollback-version = <1>/|anti-rollback-version is '1'
+s/anti-rollback-version = <2>/anti-rollback-version = <3>/|anti-rollback-version is '3'
+s/anti-rollback-version = <2>/anti-rollback-version = <2 2>/|anti-rollback-version is '2 2'
+s/anti-rollback-version = <2>/anti-rollback-version = [02]/|anti-rollback-version is '2', not '0 0 0 2'
+/anti-rollback-version/d|/configurations/conf-1 properties
+s/load = <0x44e00000>/load = <0x40200000>/|/images/kernel-1 load is '40200000'
+s/entry = <0x44e00000>/entry = <0x44e00040>/|/images/kernel-1 entry is '44e00040'
+s/arch = "arm64"/arch = "arm"/|/images/kernel-1 arch is 'arm'
+s/os = "linux"/os = "u-boot"/|/images/kernel-1 os is 'u-boot'
+s/compression = "none"/compression = "gzip"/|/images/kernel-1 compression is 'gzip'
+s/algo = "sha256"/algo = "sha1"/|/images/kernel-1/hash-1 algo is 'sha1'
+/hash-1 {/,/};/d|/images/kernel-1 subnodes
+EOF
+	head -c 4096 /dev/zero >"$fit/not-image"
+	reject_uboot_fit "a payload without an Image header" "no arm64 Image header" --uboot "$fit/not-image" --mkimage "$ub/tools/mkimage"
+	: >"$fit/empty"
+	reject_uboot_fit "an empty payload" "no such u-boot.bin" --uboot "$fit/empty" --mkimage "$ub/tools/mkimage"
+	payload=$(wc -c <"$ub/u-boot.bin")
+	fit_size=$(od -An -tu1 -j4 -N4 "$fit/u-boot-fit.img" | awk 'NF { print (($1 * 256 + $2) * 256 + $3) * 256 + $4 }')
+	largest=$(((UBOOT_VOLUME_SIZE - (fit_size - (payload + 3) / 4 * 4)) / 4 * 4))
+	{
+		cat "$ub/u-boot.bin"
+		head -c "$UBOOT_VOLUME_SIZE" /dev/zero
+	} >"$fit/long"
+	head -c "$largest" "$fit/long" >"$fit/largest"
+	sh "$pack" --uboot "$fit/largest" --mkimage "$ub/tools/mkimage" --out "$fit/largest.img" >"$fit/log" 2>&1 ||
+		fail "pack-uboot-fit.sh refused a $largest B payload: $(cat "$fit/log")"
+	head -c $((largest + 1)) "$fit/long" >"$fit/oversize"
+	reject_uboot_fit "a payload of $((largest + 1)) B" "more than the $UBOOT_VOLUME_SIZE B volume" --uboot "$fit/oversize" --mkimage "$ub/tools/mkimage"
+	echo "pack-uboot-fit.sh with the built mkimage: conf-1 with anti-rollback-version exactly 2, kernel-1 arm64, uncompressed, load and entry $TEXT_BASE, SHA-256, payload identical to u-boot.bin, FIT $fit_size B zero-padded to $UBOOT_VOLUME_SIZE B, identical for two clean builds; rejects anti-rollback-version 1, 3, two cells, one byte or none, a wrong load, entry, arch, os, compression or hash algorithm, no hash, a payload without an Image header, an empty payload and one of $((largest + 1)) B, one byte too long"
+}
+
 gate_telemetry() {
 	ub=$1
 	dtb=$ub/u-boot.dtb
@@ -665,7 +734,11 @@ cmp "$work/main-a/u-boot.bin" "$work/main-b/u-boot.bin" ||
 	fail "two clean builds differ"
 echo "main-a and main-b u-boot.bin are identical"
 
+step "gates main-a BL2 FIT"
+gate_uboot_fit "$work/main-a" "$work/main-b"
+
 cp "$work/main-a/u-boot.bin" "$out/u-boot.bin"
+cp "$work/uboot-fit/u-boot-fit.img" "$out/u-boot-fit.img"
 cp "$work/main-a/u-boot" "$out/u-boot.elf"
 cp "$work/main-a/u-boot.dtb" "$out/u-boot.dtb"
 cp "$work/main-a/.config" "$out/u-boot.config"
@@ -679,5 +752,5 @@ cp "$work/phase2-ro-ubi/.config" "$out/u-boot-phase2-ro-ubi.config"
 cp "$work/phase3-ram-linux/u-boot.bin" "$out/u-boot-phase3-ram-linux.bin"
 cp "$work/phase3-ram-linux/u-boot.dtb" "$out/u-boot-phase3-ram-linux.dtb"
 cp "$work/phase3-ram-linux/.config" "$out/u-boot-phase3-ram-linux.config"
-(cd "$out" && sha256sum u-boot.bin u-boot-ram-bringup.bin u-boot-phase1-usb.bin u-boot-phase2-ro-ubi.bin u-boot-phase3-ram-linux.bin u-boot.dtb u-boot-phase2-ro-ubi.dtb u-boot-phase3-ram-linux.dtb u-boot.config u-boot-ram-bringup.config u-boot-phase1-usb.config u-boot-phase2-ro-ubi.config u-boot-phase3-ram-linux.config >SHA256SUMS)
+(cd "$out" && sha256sum u-boot.bin u-boot-fit.img u-boot-ram-bringup.bin u-boot-phase1-usb.bin u-boot-phase2-ro-ubi.bin u-boot-phase3-ram-linux.bin u-boot.dtb u-boot-phase2-ro-ubi.dtb u-boot-phase3-ram-linux.dtb u-boot.config u-boot-ram-bringup.config u-boot-phase1-usb.config u-boot-phase2-ro-ubi.config u-boot-phase3-ram-linux.config >SHA256SUMS)
 cat "$out/SHA256SUMS"

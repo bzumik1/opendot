@@ -7,12 +7,14 @@ on:
       - bootloader/**
       - tools/build-bootloader.sh
       - tools/make-ram-linux-fit.sh
+      - tools/pack-uboot-fit.sh
       - .github/workflows/bootloader.yml
   pull_request:
     paths:
       - bootloader/**
       - tools/build-bootloader.sh
       - tools/make-ram-linux-fit.sh
+      - tools/pack-uboot-fit.sh
       - .github/workflows/bootloader.yml
 permissions:
   contents: read
@@ -33,7 +35,8 @@ jobs:
         run: |
           sh -n tools/build-bootloader.sh
           sh -n tools/make-ram-linux-fit.sh
-          shellcheck -S warning tools/build-bootloader.sh tools/make-ram-linux-fit.sh
+          sh -n tools/pack-uboot-fit.sh
+          shellcheck -S warning tools/build-bootloader.sh tools/make-ram-linux-fit.sh tools/pack-uboot-fit.sh
       - name: Build and run the gates
         run: |
           set -o pipefail
@@ -47,6 +50,7 @@ jobs:
           name: opendot-u-boot-cannoli
           path: |
             out/bootloader/u-boot.bin
+            out/bootloader/u-boot-fit.img
             out/bootloader/u-boot-ram-bringup.bin
             out/bootloader/u-boot-phase1-usb.bin
             out/bootloader/u-boot-phase2-ro-ubi.bin
