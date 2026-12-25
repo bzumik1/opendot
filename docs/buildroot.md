@@ -7,8 +7,9 @@
 | `cannoli-612-Image` | arm64 Linux 6.12.120 `Image` with the stage-1 initramfs built in (zstd) | the kernel of the `boot_a` image |
 | `mt8519-amazon-cannoli-ro.dtb` | echo64's `mt8519-amazon-cannoli` DTB with every MTD partition `read-only` | the DTB of the `boot_a` image |
 | `system-cannoli-base.sqfs` | zstd SquashFS root file system | `system_a` (checked at 24 MiB; the volume itself holds 508 LEBs of 258048 bytes) |
+| `cannoli-612-ram-dryrun.itb` | the `Image` and the DTB above in a FIT for a RAM-only, read-only dry run, see below | RAM only, by `fastboot boot`; never a volume, never `echo1` |
 
-`SHA256SUMS` lists all three. These names stay stable: the `boot_a` packaging for the vendor loader is built elsewhere (a separate branch stacked on this one) from `cannoli-612-Image` and `mt8519-amazon-cannoli-ro.dtb`, and the whole `boot_a` image must stay at or below 12,697,600 bytes, the most the loader reads (`docs/echo1-no-usb.md`, PR #5). `post-image.sh` fails when `Image` and DTB alone exceed that and prints what is left for the packaging.
+`SHA256SUMS` lists all four. These names stay stable: the `boot_a` packaging for the vendor loader is built elsewhere (a separate branch stacked on this one) from `cannoli-612-Image` and `mt8519-amazon-cannoli-ro.dtb`, and the whole `boot_a` image must stay at or below 12,697,600 bytes, the most the loader reads (`docs/echo1-no-usb.md`, PR #5). `post-image.sh` fails when `Image` and DTB alone exceed that and prints what is left for the packaging.
 
 Nothing here has run on an Echo yet.
 
@@ -25,7 +26,19 @@ The remaining way back is Jakub cutting the power, for a hang the watchdog canno
 
 Nothing in this tree writes `boot_b`, `system_b`, `uboot_a` or `uboot_b`, and the image has no `echo64-ota` or other A/B slot switching. OpenDot does not write NAND at all: the DTB marks every partition read-only, so UBI attaches read-only (see below). The 24 MiB limit on the SquashFS comes from staging the image in TECHO5's 32 MiB `/tmp` before it is written to `system_a`.
 
-The RAM-only FIT of earlier revisions is gone: it needs echo64's flasher over USB, which `echo1` does not have.
+## RAM dry-run FIT
+
+`cannoli-612-ram-dryrun.itb` starts this build's kernel from RAM on the USB test unit, through `u-boot-phase3-ram-linux.bin` of the `Bootloader` workflow (`docs/mainline-uboot.md` section 3.9). `echo1` has no USB and cannot use it. `post-image.sh` packs it with `tools/make-ram-linux-fit.sh --deadman 180` from `cannoli-612-Image`, whose built-in stage-1 initramfs supplies BusyBox, and `mt8519-amazon-cannoli-ro.dtb`; the FIT ramdisk replaces only stage 1's `/init`. That `/init` attaches no UBI, mounts no volume and gives a shell on the USB serial port. The FIT carries no `--extra-bin`, so it is not a flasher.
+
+**Deadman.** After 180 s the session resets with sysrq `b` unless the operator has run `: > /keepalive` in the shell. 180 s is the value of the RAM bench run in `docs/mainline-uboot.md` section 3.11 and equals the supervisor's grace period above; it leaves time to open the serial port and to pass the 60 s uptime check of bench test T1, and a boot whose USB gadget never appears still ends by itself. The timer needs a running `/init`: a hang before that is left to the hardware watchdog. `/init` never opens `/dev/watchdog`, so the kernel feeds it without limit; if `CONFIG_WATCHDOG_OPEN_TIMEOUT=120` of the U-Boot design (`docs/mainline-uboot.md` section 5.5) is ever set, that would end the session at 120 s, before the deadman and despite `/keepalive`.
+
+**Gates.** `post-image.sh` packs the FIT twice and requires identical bytes, then runs `tools/check-ram-linux-fit.sh`, which checks with `fdtget` and `dumpimage`:
+- exactly `kernel-1`, `fdt-1`, `ramdisk-1` and `conf-1`, the default, with the load addresses `0x40200000`, `0x46000000` and `0x52000000` and the kernel entry `0x40200000`;
+- each `hash-1` against the SHA-256 of the extracted data;
+- the unpacked kernel and the DTB byte for byte against the two input files, and every MTD partition of the embedded DTB `read-only`;
+- a ramdisk that holds only `/init`, which names no NAND tool, MTD, UBI or watchdog device and has the 180 s deadman.
+
+The packing sets `SOURCE_DATE_EPOCH=0`, the default of `make-ram-linux-fit.sh`, because Buildroot exports its own value. This FIT has not run on hardware.
 
 ## Building
 
@@ -35,9 +48,9 @@ The build runs in a container (`buildroot/Containerfile`: Ubuntu 24.04 pinned by
 tools/build-image.sh
 ```
 
-It clones Buildroot 2026.02.3 (checked against commit `679b9ead`) into `out/`, runs `opendot_cannoli_defconfig` and `make` with `BR2_JLEVEL=8` (`OPENDOT_JOBS` changes it), and leaves the images, with `SHA256SUMS`, in `out/build/images/`. Downloads are kept in `out/dl/`; `out/` is ignored by git. The repository is mounted read-only. Buildroot targets can be given as arguments, for example `tools/build-image.sh linux-rebuild all`.
+It clones Buildroot 2026.02.3 (checked against commit `679b9ead`) into `out/`, runs `opendot_cannoli_defconfig` and `make` with `BR2_JLEVEL=8` (`OPENDOT_JOBS` changes it), and leaves the images, with `SHA256SUMS`, in `out/build/images/`. Downloads are kept in `out/dl/`; `out/` is ignored by git. The repository is mounted read-only. The container first runs `sh -n` and `shellcheck -S warning` on the build, packing and gate scripts. Buildroot targets can be given as arguments, for example `tools/build-image.sh linux-rebuild all`.
 
-A clean build on the HP Prodesk (10 CPUs, 8 GB, `-j8`) takes about 9 to 12 minutes with the downloads already in `out/dl/`. The `Image` workflow builds the same on GitHub for pull requests that touch the image and uploads the three files and `SHA256SUMS` for 14 days.
+A clean build on the HP Prodesk (10 CPUs, 8 GB, `-j8`) takes about 9 to 12 minutes with the downloads already in `out/dl/`. The `Image` workflow builds the same on GitHub for pull requests and pushes to `main` that touch the image, repeats the FIT gates with Ubuntu's `dtc` and `u-boot-tools`, and uploads the four files and `SHA256SUMS` as `opendot-cannoli` for 14 days. The run on `main` also saves the download cache where every pull request can read it.
 
 ### Per-device files
 

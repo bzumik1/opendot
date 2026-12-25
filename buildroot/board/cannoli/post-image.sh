@@ -4,10 +4,13 @@ set -eu
 
 BOARD_DIR=$(cd "$(dirname "$0")" && pwd)
 ECHO64=$BOARD_DIR/echo64
+TOOLS_DIR=$BOARD_DIR/../../../tools
 BOARD=cannoli
 IMAGE_OUT=$BINARIES_DIR/$BOARD-612-Image
 DTB_OUT=$BINARIES_DIR/mt8519-amazon-$BOARD-ro.dtb
 SQFS_OUT=$BINARIES_DIR/system-$BOARD-base.sqfs
+FIT_OUT=$BINARIES_DIR/$BOARD-612-ram-dryrun.itb
+FIT_DEADMAN=180
 MAX_BOOT_A_BYTES=12697600
 MAX_SQFS_BYTES=$((24 * 1024 * 1024))
 
@@ -88,7 +91,19 @@ sqfs_bytes=$(stat -c %s "$SQFS_OUT")
 [ "$sqfs_bytes" -le "$MAX_SQFS_BYTES" ] || fail "$SQFS_OUT is $sqfs_bytes bytes, the limit is $MAX_SQFS_BYTES"
 echo "post-image: $SQFS_OUT $sqfs_bytes bytes (limit $MAX_SQFS_BYTES)"
 
+PATH=$HOST_DIR/bin:$PATH
+for out in "$FIT_OUT" "$FIT_OUT.again"; do
+	SOURCE_DATE_EPOCH=0 "$TOOLS_DIR/make-ram-linux-fit.sh" --image "$IMAGE_OUT" --dtb "$DTB_OUT" --out "$out" --deadman "$FIT_DEADMAN" ||
+		fail "cannot pack $out"
+done
+cmp "$FIT_OUT" "$FIT_OUT.again" || fail "two RAM dry-run FITs from the same inputs differ"
+rm "$FIT_OUT.again"
+fit_summary=$("$TOOLS_DIR/check-ram-linux-fit.sh" --fit "$FIT_OUT" --image "$IMAGE_OUT" --dtb "$DTB_OUT" --deadman "$FIT_DEADMAN") ||
+	fail "$FIT_OUT did not pass its gates"
+echo "post-image: $fit_summary, reproducible, $(stat -c %s "$FIT_OUT") bytes"
+
 (
 	cd "$BINARIES_DIR"
-	sha256sum "$(basename "$IMAGE_OUT")" "$(basename "$DTB_OUT")" "$(basename "$SQFS_OUT")" > SHA256SUMS
+	sha256sum "$(basename "$IMAGE_OUT")" "$(basename "$DTB_OUT")" "$(basename "$SQFS_OUT")" "$(basename "$FIT_OUT")" > SHA256SUMS
+	sha256sum -c --quiet SHA256SUMS
 )

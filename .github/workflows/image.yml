@@ -1,6 +1,17 @@
 name: Image
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - buildroot/**
+      - agent/**
+      - Cargo.toml
+      - Cargo.lock
+      - tools/build-image.sh
+      - tools/check-ram-linux-fit.sh
+      - tools/make-ram-linux-fit.sh
+      - .github/workflows/image.yml
   pull_request:
     paths:
       - buildroot/**
@@ -8,6 +19,8 @@ on:
       - Cargo.toml
       - Cargo.lock
       - tools/build-image.sh
+      - tools/check-ram-linux-fit.sh
+      - tools/make-ram-linux-fit.sh
       - .github/workflows/image.yml
 permissions:
   contents: read
@@ -38,7 +51,12 @@ jobs:
         run: |
           cd out/build/images
           sha256sum -c SHA256SUMS
-          ls -l cannoli-612-Image mt8519-amazon-cannoli-ro.dtb system-cannoli-base.sqfs
+          ls -l cannoli-612-Image mt8519-amazon-cannoli-ro.dtb system-cannoli-base.sqfs cannoli-612-ram-dryrun.itb
+      - name: Check the RAM dry-run FIT with the distribution tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends cpio device-tree-compiler u-boot-tools
+          tools/check-ram-linux-fit.sh --fit out/build/images/cannoli-612-ram-dryrun.itb --image out/build/images/cannoli-612-Image --dtb out/build/images/mt8519-amazon-cannoli-ro.dtb --deadman 180
       - uses: actions/upload-artifact@v7
         with:
           name: opendot-cannoli
@@ -46,6 +64,7 @@ jobs:
             out/build/images/cannoli-612-Image
             out/build/images/mt8519-amazon-cannoli-ro.dtb
             out/build/images/system-cannoli-base.sqfs
+            out/build/images/cannoli-612-ram-dryrun.itb
             out/build/images/SHA256SUMS
           retention-days: 14
       - uses: actions/upload-artifact@v7
