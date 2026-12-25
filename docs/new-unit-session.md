@@ -170,7 +170,7 @@ In all four cases the flasher over USB is the repair. That is why the session mu
 
    Another host key means another device: stop.
 3. Check slot, sequence 2, kernel, build id, the `opendot,fit-sha256` of the FIT, the guard text, Wi-Fi, API, microphones, and that nothing opened the speaker.
-4. If the unit cannot be reached within 10 minutes: remove the power for 10 s and start cold once more. If that fails too, start the flasher, take a dump **before** `attach`, and decide between a repair and the way back.
+4. If the unit cannot be reached within 10 minutes: remove the power for 10 s and start cold once more. No third start: one possible reason is that BL2 refuses the new loaders ([the largest open risk](first-flash.md#the-largest-open-risk)), and more starts repair nothing. If the second start fails too, start the flasher, take a dump **before** `attach`, and decide between a repair and the way back.
 5. Two more cold starts of slot B.
 6. `/usr/sbin/opendot-ota-restart try-a`. Make the same checks in slot A, let the trial end, and see that the unit comes back in slot B. A cold start after it must give slot B too.
 
@@ -195,4 +195,4 @@ After `userdata`:
 opendot-flash access undo /run/kit/access
 ```
 
-Then all seven volumes are as saved, `opendot/` and `techo5-linux/` are gone, and a cold start must give the factory system. **This returns the contents, not each block of the NAND**: places, erase counters and the volume table differ from the dump. `tee*`, `scp_*`, `mcupm_*`, `idme_nand`, `persist`, `misc` and BL2 are never written in this session, so they need no way back, and there is no tool for them.
+Then all seven volumes are as saved, `opendot/` and `techo5-linux/` are gone, and a cold start must give the factory system. **This returns the contents, not each block of the NAND**: places, erase counters and the volume table differ from the dump. `tee*`, `scp_*`, `mcupm_*`, `idme_nand`, `persist`, `misc` and BL2 are never written by the tools of this session, so they need no way back, and there is no tool for them. For `misc` and `reserve_*` this holds only because `identify` has found the first loader marked successful: BL2 then does not count its starts.

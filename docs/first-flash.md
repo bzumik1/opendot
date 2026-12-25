@@ -38,9 +38,9 @@ Stop, write nothing more and keep the output, if:
 
 Before step 6 a stop costs nothing: the unit has only two new folders in `userdata`, and slot B is as saved. From step 6 on do not leave the unit there: finish the step, or go the way back.
 
-## The largest open risk: does BL2 start the new loader pair?
+## The largest open risk
 
-BL2 reads the pair from the NAND for the first time in step 8, and until then nothing can show whether it accepts it. This is question Q2b in [mainline U-Boot](mainline-uboot.md#8-open-questions).
+It is not known whether BL2 starts the new pair of loaders. BL2 reads the pair from the NAND for the first time in step 8, and until then nothing can show whether it accepts it. This is question Q2b in [mainline U-Boot](mainline-uboot.md#8-open-questions).
 
 - **Known:** on 18 December 2026 BL2 of the USB test unit started a container with OpenDot's U-Boot from `uboot_a`, from cold. The older pack script had copied its structure from Amazon's container, with any signature node in it.
 - **Not known:** whether BL2 accepts the containers of today. `opendot-uboot pack` builds them from its own plain template, with hashes and without a signature. No Echo has started one. It is also not known which signature BL2 checks, or whether a unit from the factory that was never unlocked is stricter than the test unit.
