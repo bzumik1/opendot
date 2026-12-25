@@ -1,7 +1,7 @@
 import helper from '../../shared/od1.sh?raw'
 import { base64, nonce, sha, unbase64, utf8, type Bytes } from './bytes'
 import { plan } from './plan'
-import { prefixDigest, type Source } from './store'
+import { prefixDigest, READ_LIMIT, type Source } from './store'
 import { LinkLost, Stop } from './stop'
 
 export interface Port {
@@ -43,14 +43,47 @@ export interface Tuning {
 
 const LINE = plan.limits.lineBytes
 const DATA_CHARS = 508
+const INFO_LINES = 64
+const NOISE_LINES = 65536
+const NOISE_BYTES = 1048576
+const JOB_STATES = ['none', 'running', 'done', 'lost']
 
 class Failed extends Stop {}
+
+const damaged = (): Failed => new Failed('E_HASH', 'The Echo sent a damaged answer.')
+
+const silent = (): Failed => new Failed('E_TIMEOUT', 'The Echo did not answer in time.')
+
+const decimal = (word = ''): number => (/^\+?\d+$/.test(word) ? Number(word) : -1)
+
+const number = (word?: string): number => {
+  const value = decimal(word)
+  if (value < 0 || value >= 2 ** 64) throw damaged()
+  return value
+}
+
+const memoryOf = (word: string): number => {
+  const value = decimal(word)
+  return value >= 0 && value < 2 ** 64 ? value : 0
+}
+
+const hexOffset = (word = ''): number => {
+  const value = /^0x[0-9a-fA-F]+$/.test(word) ? Number(word) : -1
+  if (value < 0 || !Number.isSafeInteger(value)) throw damaged()
+  return value
+}
+
+const exitCode = (word: string): number | null => {
+  const value = /^[+-]?\d+$/.test(word) ? Number(word) : NaN
+  return value >= -(2 ** 31) && value < 2 ** 31 ? value : null
+}
 
 export class Od1 {
   private readonly port: Port
   private readonly tuning: Tuning
   private lines: string[] = []
   private partial = ''
+  private received = 0
   private wake: () => void = () => {}
   private lost = false
   private readonly dir: string
@@ -67,6 +100,7 @@ export class Od1 {
   }
 
   private take(data: Uint8Array): void {
+    this.received += data.length
     let chunk = ''
     for (let i = 0; i < data.length; i += 8192) chunk += String.fromCharCode(...data.subarray(i, i + 8192))
     const pieces = (this.partial + chunk).split(/[\r\n]+/)
@@ -76,10 +110,12 @@ export class Od1 {
   }
 
   private async line(idle = this.tuning.idle): Promise<string> {
+    const from = this.received
     for (;;) {
       const next = this.lines.shift()
       if (next !== undefined) return next
       if (this.lost) throw new LinkLost()
+      if (this.received - from > NOISE_BYTES) throw silent()
       const before = this.partial.length
       const timedOut = await new Promise<boolean>((resolve) => {
         const timer = setTimeout(() => resolve(true), idle)
@@ -89,7 +125,7 @@ export class Od1 {
         }
       })
       if (timedOut && this.lines.length === 0 && this.partial.length === before) {
-        throw new Failed('E_TIMEOUT', 'The Echo did not answer in time.')
+        throw silent()
       }
     }
   }
@@ -112,11 +148,12 @@ export class Od1 {
   }
 
   private async until(marker: string, idle?: number): Promise<string> {
-    for (;;) {
+    for (let skipped = 0; skipped <= NOISE_LINES; skipped++) {
       const line = await this.line(idle)
       const at = line.indexOf(marker)
       if (at >= 0) return line.slice(at + marker.length)
     }
+    throw silent()
   }
 
   async sync(): Promise<void> {
@@ -207,12 +244,12 @@ export class Od1 {
         return value
       }
       const job = get('job')
-      if (!/^[0-9a-f-]{36}$/.test(get('boot')) || !['none', 'running', 'done', 'lost'].includes(job)) {
+      if (!/^[0-9a-f-]{36}$/.test(get('boot')) || !JOB_STATES.includes(job)) {
         throw new Failed('E_HASH', 'The Echo sent a damaged answer.')
       }
       return {
         boot: get('boot'),
-        memory: Number(get('mem')),
+        memory: memoryOf(get('mem')),
         flash: get('flash'),
         attached: get('attached') === '1',
         rolling: get('rolling') === 'none' ? null : get('rolling').replaceAll('+', ' '),
@@ -228,14 +265,14 @@ export class Od1 {
       for (;;) {
         const reply = await next()
         if (reply[0] === 'OK') break
+        if (out.length >= INFO_LINES) throw damaged()
         const [, index, size, erase, write, oob, flags, name] = reply
+        const at = number(index)
+        if (at > 0xffffffff) throw damaged()
         out.push({
-          index: Number(index), size: Number(size), erase: Number(erase), write: Number(write), oob: Number(oob),
+          index: at, size: number(size), erase: number(erase), write: number(write), oob: number(oob),
           flags: flags ?? '', name: name ?? '',
         })
-      }
-      if (out.some((mtd) => ![mtd.index, mtd.size, mtd.erase, mtd.write, mtd.oob].every(Number.isInteger))) {
-        throw new Failed('E_HASH', 'The Echo sent a damaged answer.')
       }
       return out.sort((a, b) => a.index - b.index)
     })
@@ -245,7 +282,7 @@ export class Od1 {
     try {
       return await this.retry(async () => {
         const reply = await (await this.request(length === undefined ? ['stat', file] : ['stat', file, length], 120000)).next()
-        return { size: Number(reply[1]), sha256: reply[2] ?? '' }
+        return { size: number(reply[1]), sha256: reply[2] ?? '' }
       })
     } catch (error) {
       if (error instanceof Stop && error.code === 'E_NOFILE') return null
@@ -273,7 +310,7 @@ export class Od1 {
     }
     await this.send(utf8(`${block}.\n`))
     const reply = await next()
-    if (Number(reply[1]) !== offset + data.length) throw new Failed('E_HASH', 'The Echo sent a damaged answer.')
+    if (number(reply[1]) !== offset + data.length) throw damaged()
   }
 
   async put(file: string, source: Source, progress?: (done: number) => void): Promise<string> {
@@ -294,7 +331,7 @@ export class Od1 {
           try {
             await this.putChunk(file, offset, data)
           } catch (error) {
-            const have = error instanceof Failed && error.code === 'E_OFFSET' ? Number(error.message.split(' ').pop()) : -1
+            const have = error instanceof Failed && error.code === 'E_OFFSET' ? decimal(error.message.split(' ').pop()) : -1
             if (have !== offset + data.length) throw error
           }
           return offset + data.length
@@ -308,6 +345,8 @@ export class Od1 {
   }
 
   async get(file: string, size: number, sha256: string, progress?: (done: number) => void): Promise<Bytes> {
+    if (!Number.isInteger(size) || size < 0) throw damaged()
+    if (size > READ_LIMIT) throw new Failed('E_SIZE', 'The file on the Echo is larger than the program can save.')
     for (let round = 1; ; round++) {
       const out = new Uint8Array(size)
       for (let at = 0; at < size; ) {
@@ -318,11 +357,13 @@ export class Od1 {
           const [kind, , sum] = await next()
           if (kind !== 'DATA') throw new Failed('E_HASH', 'The Echo sent a damaged answer.')
           const parts: string[] = []
+          let room = Math.ceil(length / 3) * 4
           for (;;) {
             const line = await this.line()
             const end = line.indexOf(`OD1 ${mark} `)
             if (end >= 0) break
-            if (!/^[A-Za-z0-9+/]+={0,2}$/.test(line)) throw new Failed('E_HASH', 'Data from the Echo was damaged.')
+            room -= line.length
+            if (room < 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(line)) throw new Failed('E_HASH', 'Data from the Echo was damaged.')
             parts.push(line)
           }
           let decoded: Bytes
@@ -349,8 +390,9 @@ export class Od1 {
       const ecc: number[] = []
       for (;;) {
         const reply = await next()
-        if (reply[0] === 'ECC') ecc.push(Number(reply[1]))
-        else return { size: Number(reply[1]), sha256: reply[2] ?? '', ecc }
+        if (reply[0] !== 'ECC') return { size: number(reply[1]), sha256: reply[2] ?? '', ecc }
+        if (ecc.length >= Math.ceil(length / plan.limits.page)) throw damaged()
+        ecc.push(hexOffset(reply[1]))
       }
     })
   }
@@ -362,23 +404,28 @@ export class Od1 {
       const polled = await this.retry(async () => {
         const { next } = await this.request(['poll'])
         let last = ''
-        for (;;) {
+        for (let logged = 0; ; logged++) {
           const reply = await next()
-          if (reply[0] === 'LOG') last = reply.slice(1).join(' ')
-          else return { state: reply[1] ?? '', code: reply[2] ?? '-', last }
+          if (reply[0] !== 'LOG') {
+            const state = reply[1] ?? ''
+            if (!JOB_STATES.includes(state)) throw damaged()
+            return { state, code: reply[2] ?? '-', last }
+          }
+          if (logged >= INFO_LINES) throw damaged()
+          last = reply.slice(1).join(' ')
         }
       })
       state = polled.state
       if (state === 'none') return null
       if (polled.last) onLine?.(polled.last)
       if (state === 'done' || state === 'lost') {
-        code = state === 'done' ? Number(polled.code) : null
+        code = state === 'done' ? exitCode(polled.code) : null
         break
       }
       await new Promise((resolve) => setTimeout(resolve, this.tuning.poll))
     }
-    const info = await this.retry(async () => (await this.request(['log'])).next())
-    const data = await this.get('log', Number(info[1]), info[2] ?? '')
+    const info = await this.announced('log')
+    const data = await this.get('log', info.size, info.sha256)
     await this.retry(async () => (await this.request(['reap'])).next())
     const lines = new TextDecoder().decode(data).split('\n').filter((line) => line !== '')
     return { code, lines }
@@ -404,13 +451,20 @@ export class Od1 {
   async presave(): Promise<{ size: number; sha256: string; ota: boolean; mac: string | null }> {
     return this.retry(async () => {
       const reply = await (await this.request(['presave'], 60000)).next()
-      return { size: Number(reply[1]), sha256: reply[2] ?? '', ota: reply[3] === '1', mac: reply[4] === '-' ? null : (reply[4] ?? '') }
+      return { size: number(reply[1]), sha256: reply[2] ?? '', ota: reply[3] === '1', mac: reply[4] === '-' ? null : (reply[4] ?? '') }
     })
   }
 
   async helper(): Promise<Bytes> {
-    const reply = await this.retry(async () => (await this.request(['helper'])).next())
-    return this.get('reboot_arg', Number(reply[1]), reply[2] ?? '')
+    const info = await this.announced('helper')
+    return this.get('reboot_arg', info.size, info.sha256)
+  }
+
+  private async announced(command: string): Promise<{ size: number; sha256: string }> {
+    return this.retry(async () => {
+      const reply = await (await this.request([command])).next()
+      return { size: number(reply[1]), sha256: reply[2] ?? '' }
+    })
   }
 
   async reboot(): Promise<void> {

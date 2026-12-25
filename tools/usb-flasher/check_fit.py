@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-2.0-or-later
 import argparse
-import gzip
 import hashlib
 import os
 from pathlib import Path
+import re
 import runpy
 import stat
 import struct
 import subprocess
 import sys
 import tempfile
+import zlib
 
 HERE = Path(__file__).resolve().parent
 RAM_FIT = runpy.run_path(str(HERE.parent / "check-ram-audio-fit.py"))
@@ -30,9 +31,12 @@ def entries(archive):
     while True:
         header = archive[offset:offset + 110]
         require(header[:6] == b"070701" and len(header) == 110, "the initramfs is not a newc archive")
+        require(re.fullmatch(rb"[0-9a-fA-F]{104}", header[6:]), "a damaged initramfs header")
         field = [int(header[6 + 8 * index:14 + 8 * index], 16) for index in range(13)]
         start = offset + 110
-        name = archive[start:start + field[11] - 1].decode("ascii")
+        name = archive[start:start + field[11]]
+        require(name[-1:] == b"\0" and name.count(b"\0") == 1, "a damaged name in the initramfs")
+        name = name[:-1].decode("ascii")
         start = (start + field[11] + 3) // 4 * 4
         data = archive[start:start + field[6]]
         require(len(data) == field[6], f"{name} is cut")
@@ -64,10 +68,19 @@ def elf(name, data, static):
     require(machine == 183, f"{name} is not AArch64")
     table, = struct.unpack_from("<Q", data, 32)
     size, count = struct.unpack_from("<HH", data, 54)
+    require(table + size * count <= len(data), f"{name} is cut in its program headers")
     kinds = [struct.unpack_from("<I", data, table + size * index)[0] for index in range(count)]
     require(1 in kinds, f"{name} has no loadable segment")
     if static:
         require(kind == 2 and not {2, 3} & set(kinds), f"{name} is not a static program")
+
+
+def unpack(data, name):
+    decoder = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    found = decoder.decompress(data, IMAGE_LIMIT + 1)
+    require(len(found) <= IMAGE_LIMIT, f"the {name} is too large")
+    require(decoder.eof and not decoder.unused_data, f"the {name} is not one whole gzip stream")
+    return found
 
 
 def properties(blob, path, option="-p"):
@@ -112,8 +125,7 @@ def check(fit_path, build, reboot_arg):
         value = subprocess.check_output(["fdtget", fit, "/configurations/conf-1", name], text=True).strip()
         require(value == name + "-1", f"conf-1 uses {value}")
 
-    image = gzip.decompress(kernel)
-    require(len(image) <= IMAGE_LIMIT, "the kernel is too large")
+    image = unpack(kernel, "kernel")
     require(image == read(build / "images/cannoli-612-Image", IMAGE_LIMIT), "the kernel is not the one of the build")
     require(b"opendot_guard" not in image, "the kernel has the slot write guard")
     check_dtb(dtb, build / "images/mt8519-amazon-cannoli-ro.dtb")
@@ -123,7 +135,7 @@ def check(fit_path, build, reboot_arg):
     wanted["usr/sbin/sha256sum"] = (HERE / "sha256sum.sh").read_bytes()
     wanted["usr/sbin/opendot-flash"] = (HERE / "opendot-flash.sh").read_bytes()
     wanted["usr/sbin/reboot_arg"] = reboot_arg.read_bytes()
-    archive = gzip.decompress(ramdisk)
+    archive = unpack(ramdisk, "initramfs")
     overlay = entries(archive)
     require(set(overlay) == set(wanted) | {"init", "usr", "usr/sbin"},
             f"the overlay has other files: {sorted(set(overlay) ^ (set(wanted) | {'init', 'usr', 'usr/sbin'}))}")
@@ -160,7 +172,7 @@ def main():
     args = parser.parse_args()
     try:
         parts, report = check(args.fit, args.build, args.reboot_arg)
-    except (OSError, ValueError, struct.error, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, struct.error, zlib.error, subprocess.CalledProcessError) as error:
         sys.exit(f"check_fit: REJECTED: {error}")
     if args.extract:
         args.extract.mkdir(parents=True, exist_ok=True)

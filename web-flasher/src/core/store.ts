@@ -20,7 +20,9 @@ export interface Store {
 
 const BLOCK = 4194304
 
-export const readAll = async (source: Source, limit = 33554432): Promise<Bytes> => {
+export const READ_LIMIT = 33554432
+
+export const readAll = async (source: Source, limit = READ_LIMIT): Promise<Bytes> => {
   if (source.size > limit) throw new Stop('E_SIZE', 'A file is larger than expected.')
   return source.read(0, source.size)
 }

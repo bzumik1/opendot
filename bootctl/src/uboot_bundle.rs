@@ -4,6 +4,7 @@ use crate::Slot;
 use crate::confirm::{SIGNATURE_BYTES, Signature, VerifyingKey};
 use crate::identity::{hex, unhex};
 use crate::uboot_fit::{Fit, FitError, LABEL_LEN, SIZE};
+use sha2::{Digest, Sha256};
 
 pub const HEADER: &str = "opendot-uboot-bundle 1";
 pub const MAX_MANIFEST: usize = 2048;
@@ -238,6 +239,13 @@ impl Manifest {
     }
 
     pub fn check(&self, image: &[u8]) -> Result<Fit, BundleError> {
+        let sha256: [u8; 32] = Sha256::digest(image).into();
+        if sha256 == self.a.sha256 {
+            return Err(BundleError::Mismatch("the image is not the b variant"));
+        }
+        if sha256 != self.b.sha256 {
+            return Err(BundleError::Mismatch("the image is not the signed one"));
+        }
         let found = Manifest::describe(image, self.bl2.clone())?;
         if found != *self {
             return Err(BundleError::Mismatch("the image is not the signed one"));
@@ -349,10 +357,10 @@ mod tests {
         let mut other = bundle;
         let last = other.len() - 1;
         other[last] = 1;
-        assert!(matches!(
-            open(&key().verifying_key(), &other),
-            Err(BundleError::Image(FitError::Padding))
-        ));
+        assert_eq!(
+            open(&key().verifying_key(), &other).err(),
+            Some(BundleError::Mismatch("the image is not the signed one"))
+        );
     }
 
     #[test]
@@ -446,6 +454,23 @@ mod tests {
             Err(BundleError::Mismatch(_))
         ));
         assert!(Manifest::describe(&image, vec![]).is_err());
+    }
+
+    #[test]
+    fn an_image_is_compared_with_the_signed_digest_before_it_is_read() {
+        let (manifest, image) = good();
+        for unread in [vec![0; SIZE], vec![0xff; SIZE], image[..SIZE - 1].to_vec()] {
+            assert_eq!(
+                manifest.check(&unread),
+                Err(BundleError::Mismatch("the image is not the signed one"))
+            );
+        }
+        let mut padded = image.clone();
+        padded[SIZE - 1] ^= 1;
+        assert_eq!(
+            manifest.check(&padded),
+            Err(BundleError::Mismatch("the image is not the signed one"))
+        );
     }
 
     #[test]

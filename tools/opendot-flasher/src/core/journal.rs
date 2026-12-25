@@ -203,6 +203,7 @@ fn sound(plan: &Plan, journal: &Journal) -> bool {
             .as_ref()
             .is_none_or(PackageChoice::one_uboot)
         && reported(plan, journal)
+        && journal.resume.is_none_or(|at| at < plan.forward.len())
         && (!journal.attached
             || (journal
                 .volumes

@@ -10,6 +10,7 @@ export interface UsbPipe {
 }
 
 const BLOCK = 262144
+const MAX_INFO = 1024
 
 export interface FastbootInfo {
   product: string
@@ -25,7 +26,7 @@ export class Fastboot {
   }
 
   private async reply(limit = 60000): Promise<{ kind: string; value: string }> {
-    for (;;) {
+    for (let infos = 0; infos <= MAX_INFO; infos++) {
       let timer: ReturnType<typeof setTimeout> | undefined
       const timeout = new Promise<never>((_, reject) => {
         timer = setTimeout(() => reject(new LinkLost('U-Boot did not answer.')), limit)
@@ -42,6 +43,7 @@ export class Fastboot {
         clearTimeout(timer)
       }
     }
+    throw new Stop('E_FASTBOOT', 'U-Boot sent too many messages.')
   }
 
   async command(line: string, limit?: number): Promise<string> {

@@ -44,6 +44,10 @@ python3 "$here/test_transfer.py"
 step "NAND comparison"
 python3 -I "$repo/tools/nand-checks/test_nand_dump_compare.py"
 
+step "mutated inputs"
+python3 "$here/test_check_fit.py"
+python3 "$here/test_mutation.py"
+
 step "slot records"
 oracle gcc oracle-host
 oracle aarch64-linux-gnu-gcc oracle -static

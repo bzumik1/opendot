@@ -15,6 +15,7 @@ const PEB: u64 = 262144;
 const PAGE: u64 = 4096;
 const OOB: u64 = 256;
 
+#[derive(Default)]
 struct Dev {
     sizes: Vec<u64>,
     out: VecDeque<u8>,
@@ -170,6 +171,55 @@ fn start(dev: &Arc<Mutex<Dev>>) {
     dev.gets = 0;
     dev.out.clear();
     dev.typed.clear();
+}
+
+#[test]
+fn partitions_of_more_than_4_gib_together_are_refused() {
+    let plan = Arc::new(Plan::shipped());
+    let folder = std::env::temp_dir().join(format!("opendot-r1-claim-{}", std::process::id()));
+    let small = 4 * PEB;
+    let rest = (1u64 << 32) - 7 * small;
+    let refused = |mtd: usize| {
+        (
+            "E_DEVICE",
+            format!("The flash partition mtd{mtd} is not the one this kit knows."),
+        )
+    };
+    for (name, changes, wanted) in [
+        ("exactly", vec![(7, rest)], None),
+        ("over", vec![(7, rest + PEB)], Some(refused(7))),
+        (
+            "wrapping",
+            vec![(1, 0u64.wrapping_sub(PEB))],
+            Some(refused(1)),
+        ),
+    ] {
+        let mut sizes = vec![small; 8];
+        for (mtd, size) in changes {
+            sizes[mtd] = size;
+        }
+        let dev = Arc::new(Mutex::new(Dev {
+            sizes,
+            cut_at_get: Some(1),
+            ..Dev::default()
+        }));
+        let _ = std::fs::remove_dir_all(&folder);
+        let store = Store::open_session(&folder.join("session")).unwrap();
+        let stop = run_backup(
+            &plan,
+            &mut od(&dev, &plan),
+            &store,
+            "boot-one",
+            &mut |_, _| {},
+            &mut || Ok(()),
+        )
+        .unwrap_err();
+        match wanted {
+            Some(wanted) => assert_eq!((stop.code.as_str(), stop.text), wanted, "{name}"),
+            None => assert_eq!(stop.code, "E_LINK", "{name}"),
+        }
+    }
+    let _ = std::fs::remove_dir_all(&folder);
 }
 
 #[test]

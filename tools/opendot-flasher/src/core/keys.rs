@@ -201,7 +201,8 @@ pub fn check_ssh_key(data: &[u8], name: &str) -> Outcome<String> {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/');
         let decoded = STANDARD.decode(body).ok()?;
-        (good && decoded.len() == 51).then(|| body.to_owned())
+        let head = ssh_blob(&[0; 32]);
+        (good && decoded.len() == 51 && decoded[..19] == head[..19]).then(|| body.to_owned())
     })();
     match found {
         Some(found) => Ok(found),
@@ -320,6 +321,22 @@ mod tests {
         let public = ssh_public(&seed);
         assert!(check_ssh_key(public.as_bytes(), "x").is_ok());
         assert!(check_ssh_key(public.replace('\n', " me\n").as_bytes(), "x").is_err());
+    }
+
+    #[test]
+    fn an_ssh_key_of_another_length_field_is_refused() {
+        let public = ssh_public(&Seed::from_bytes(&[7; 32]).unwrap());
+        let at = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI".len();
+        for letter in ["Q", "g", "w", "/"] {
+            let mut bent = public.clone();
+            bent.replace_range(at..at + 1, letter);
+            assert!(check_ssh_key(bent.as_bytes(), "x").is_err(), "{letter}");
+        }
+        for letter in ["A", "P"] {
+            let mut kept = public.clone();
+            kept.replace_range(at..at + 1, letter);
+            assert!(check_ssh_key(kept.as_bytes(), "x").is_ok(), "{letter}");
+        }
     }
 
     #[test]

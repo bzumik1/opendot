@@ -2,7 +2,7 @@
 mod synthetic;
 
 use crate::source::Source;
-use synthetic::{Graph, Tensor, encode, graphs};
+use synthetic::{Graph, INT8, Tensor, encode, graphs, held};
 use wake_word::{Detector, Model};
 
 const MOST: usize = 8 << 20;
@@ -154,6 +154,26 @@ pub fn shaped(data: &[u8]) {
     }
     let valid = exercise(&encode(&graphs));
     assert!(changes > 0 || valid, "the untouched model must load");
+}
+
+pub fn budget(data: &[u8]) {
+    let mut source = Source::new(data);
+    let mut graphs = graphs();
+    let count = source.below(161);
+    let mut added = 0;
+    for _ in 0..count {
+        let rows = 256 - source.below(256);
+        graphs[0]
+            .tensors
+            .push(held(&[256, rows as i32], INT8, 1.0, 0));
+        added += 256 * rows;
+    }
+    let loaded = exercise(&encode(&graphs));
+    assert!(count > 0 || loaded, "the untouched model must load");
+    assert!(
+        !loaded || added <= MOST,
+        "a model past the memory limit must not load"
+    );
 }
 
 pub fn bytes(data: &[u8]) {

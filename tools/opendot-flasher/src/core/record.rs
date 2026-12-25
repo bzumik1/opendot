@@ -28,6 +28,11 @@ pub fn encode_record(record: &SlotRecord, commit_time: u64) -> Outcome<Vec<u8>> 
     if record.seq < 1 || record.seq > 0xffff_fffe {
         return Err(plain("bad sequence"));
     }
+    let build_a = unhex(&record.build_a)?;
+    let build_b = unhex(&record.build_b)?;
+    if build_a.len() != 8 || build_b.len() != 8 {
+        return Err(plain("bad build"));
+    }
     let mut out = vec![0u8; 64];
     out[0..4].copy_from_slice(&MAGIC.to_le_bytes());
     out[4..6].copy_from_slice(&1u16.to_le_bytes());
@@ -37,8 +42,8 @@ pub fn encode_record(record: &SlotRecord, commit_time: u64) -> Outcome<Vec<u8>> 
     out[13] = record.flags;
     out[14] = record.max_fail;
     out[16..24].copy_from_slice(&commit_time.to_le_bytes());
-    out[24..32].copy_from_slice(&unhex(&record.build_a)?);
-    out[32..40].copy_from_slice(&unhex(&record.build_b)?);
+    out[24..32].copy_from_slice(&build_a);
+    out[32..40].copy_from_slice(&build_b);
     let sum = crc32(&out[..60]);
     out[60..64].copy_from_slice(&sum.to_le_bytes());
     Ok(out)
@@ -125,7 +130,7 @@ pub fn plan_record(spec: &RecordSpec, present: u32, builds: &Builds) -> SlotReco
         None => NO_BUILD.to_owned(),
     };
     SlotRecord {
-        seq: present + spec.offset,
+        seq: present.saturating_add(spec.offset),
         active: spec.active,
         flags: 4 | u8::from(spec.a.is_some()) | (u8::from(spec.b.is_some()) << 1),
         max_fail: 3,
@@ -195,6 +200,46 @@ mod tests {
         assert!(encode_record(&r, 0).is_err());
         r.seq = 0xffff_ffff;
         assert!(encode_record(&r, 0).is_err());
+    }
+
+    #[test]
+    fn encode_refuses_builds_of_another_length() {
+        for build in [
+            "",
+            "00",
+            "67452301000000",
+            "674523010000000000",
+            "6745230100000g00",
+        ] {
+            let mut r = golden();
+            r.build_a = build.to_owned();
+            assert!(encode_record(&r, 0).is_err());
+            let mut r = golden();
+            r.build_b = build.to_owned();
+            assert!(record_image(&r, 4096).is_err());
+        }
+    }
+
+    #[test]
+    fn a_sequence_past_the_end_is_refused_not_wrapped() {
+        let spec = RecordSpec {
+            offset: 3,
+            active: Slot::A,
+            a: Some(Which::Old),
+            b: None,
+        };
+        let builds = Builds {
+            old_a: "6745230100000000".to_owned(),
+            old_b: NO_BUILD.to_owned(),
+            new_a: NO_BUILD.to_owned(),
+            new_b: NO_BUILD.to_owned(),
+        };
+        let last = plan_record(&spec, 0xffff_fffb, &builds);
+        assert_eq!(last.seq, 0xffff_fffe);
+        assert!(encode_record(&last, 0).is_ok());
+        let past = plan_record(&spec, 0xffff_fffe, &builds);
+        assert_eq!(past.seq, 0xffff_ffff);
+        assert!(encode_record(&past, 0).is_err());
     }
 
     #[test]

@@ -59,12 +59,17 @@ mod mounted {
     pub mod timers;
 }
 
+mod control;
+mod flasher;
 mod improv;
 mod mic;
 mod peripherals;
+mod speaker_engine;
 mod speaker_profile;
 mod timer_input;
 mod ubi;
+mod uboot;
+mod ultrasound;
 mod wake_word_model;
 
 use bootctl_ubi::UbiError;
@@ -176,10 +181,23 @@ pub const TARGETS: &[Target] = &[
     target("boot_supervisor", boot::supervisor, 64 * KIB, KIB),
     target("boot_ledger", boot::ledger, 256 * KIB, KIB),
     target("boot_statement", boot::statement, 64 * KIB, 256),
-    target("control_lines", ubi::commands, 256 * KIB, 5 * KIB),
     target("ubi_schedule", ubi::schedule, 64 * KIB, 256),
     target("ubi_identity", ubi::identity, 64 * KIB, KIB),
     target("ubi_pair", ubi::pair, 64 * KIB, 64),
+    target("uboot_fdt", uboot::fdt::raw, 512 * KIB, 4 * KIB),
+    target("uboot_fdt_tree", uboot::fdt::tree, 8192 * KIB, 2 * KIB),
+    target("uboot_fit", uboot::fit::run, 12 * 1024 * KIB, 512),
+    target("uboot_bundle", uboot::bundle::run, 512 * KIB, 2560),
+    target("uboot_bl2", uboot::bl2::run, 512 * KIB, 64),
+    target("uboot_status", uboot::status::run, 512 * KIB, 2 * KIB),
+    target("uboot_wire", uboot::wire::run, 1024 * KIB, 6 * KIB),
+    target("control_keys", control::keys::run, 1024 * KIB, KIB),
+    target("control_listfile", control::listfile::run, 1024 * KIB, KIB),
+    target("control_relay", control::relay::run, 1024 * KIB, 6 * KIB),
+    target("control_serve", control::serve::run, 1024 * KIB, 4 * KIB),
+    target("control_daemon", control::daemon::run, 8192 * KIB, 2 * KIB),
+    target("control_loader", control::loader::run, 32 * 1024 * KIB, 64),
+    target("uboot_receive", uboot::receive::run, 32 * 1024 * KIB, 16),
     target("console_lines", console::probe::lines, 256 * KIB, 2 * KIB),
     target("name_file", name_file::probe::contents, 64 * KIB, 256),
     target(
@@ -216,6 +234,35 @@ pub const TARGETS: &[Target] = &[
     target("improv_gestures", improv::gestures, 64 * KIB, KIB),
     target("improv_server", improv::server, 64 * KIB, 2 * KIB),
     target("improv_store", improv::store, 64 * KIB, 512),
+    target("flasher_fdt", flasher::images::fdt, 12288 * KIB, 4096),
+    target("flasher_record", flasher::images::record, 256 * KIB, 8192),
+    target("flasher_report", flasher::texts::report, 256 * KIB, 2048),
+    target("flasher_package", flasher::texts::package, 512 * KIB, 4096),
+    target("flasher_keys", flasher::texts::keys, 256 * KIB, 2048),
+    target("flasher_action", flasher::messages::action, 256 * KIB, 2048),
+    target("flasher_request", flasher::server::request, 256 * KIB, 2048),
+    target("flasher_http", flasher::server::http, 1024 * KIB, 4096),
+    target("flasher_od1", flasher::device::od1, 1024 * KIB, 2048),
+    target(
+        "flasher_fastboot",
+        flasher::links::fastboot,
+        256 * KIB,
+        1024,
+    ),
+    target("flasher_improv", flasher::links::improv, 256 * KIB, 1024),
+    target(
+        "flasher_manifest",
+        flasher::files::manifest,
+        512 * KIB,
+        1024,
+    ),
+    target("flasher_journal", flasher::files::journal, 512 * KIB, 1024),
+    target("flasher_ubi", flasher::blocks::ubi, 2048 * KIB, 1024),
+    target("flasher_ws", flasher::frames::socket, 8192 * KIB, 4096),
+    target("speaker_engine", speaker_engine::calls, 1024 * KIB, 512),
+    target("ultrasound_config", ultrasound::config, 64 * KIB, 128),
+    target("ultrasound_session", ultrasound::session, 4096 * KIB, 512),
+    target("wake_memory", wake_word_model::budget, 32 * KIB * KIB, 256),
 ];
 
 impl Target {

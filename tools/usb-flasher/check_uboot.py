@@ -16,6 +16,7 @@ KERNEL = "/images/kernel-1"
 LOAD = 0x44E00000
 STAMP = b"OpenDot U-Boot 1"
 LIMIT = 921600
+NODE_LIMIT = 32
 KINDS = (b"sha256\0", b"sha1\0", b"crc32\0")
 SHAPE = {
     "/": {"timestamp", "description", "#address-cells"},
@@ -108,6 +109,8 @@ def check(path):
     while nodes:
         node = nodes.pop()
         nodes += [node.rstrip("/") + "/" + child for child in fdtget(path, "-l", [node]).splitlines()]
+        require(len(tree) + len(nodes) < NODE_LIMIT, f"more than {NODE_LIMIT} nodes")
+        require("@" not in node, f"{node} has a unit address")
         names = fdtget(path, "-p", [node]).splitlines()
         require(node not in tree, f"{node} is there twice")
         tree[node] = set(names)

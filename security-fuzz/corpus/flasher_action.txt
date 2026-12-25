@@ -1,0 +1,17 @@
+refused-invalid-type 00
+refused-missing-field 00e7
+action-link 63
+action-reveal 32caf7
+action-null 66dc72a05c
+action-rollback 40a06e
+action-step ffff4b
+action-boot a51e52
+action-unlink ca8419
+action-back dd764d
+action-keys 66c7ec
+refused-unknown-variant 00551189
+refused-unknown-field 6381ed6af1
+refused-invalid-length 0075113e54
+refused-invalid-value 02056f1fa117
+step-input-as-a-list-with-u-boot-copy-hashes 20090300000020090000000000000000000000200900200a00200b0000000000000105
+step-with-a-hash-for-each-u-boot-copy 0006030004747970650900047374657000026174090001610005696e7075740602000975626f6f745368614109000161000975626f6f745368614209000162

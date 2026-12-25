@@ -238,7 +238,7 @@ host    od1 NONCE SUM COMMAND ARGUMENTS
 device  OD1 NONCE TYPE FIELDS
 ```
 
-`NONCE` is new for each request, so an answer to an older request is ignored. `SUM` is the first 8 hex digits of the SHA-256 of the command with its arguments; a damaged line is refused with `E_LINE` and changes nothing. The last answer line is `OK …` or `ERR CODE …`. Everything else on the line, such as kernel messages, is ignored.
+`NONCE` is new for each request, so an answer to an older request is ignored. `SUM` is the first 8 hex digits of the SHA-256 of the command with its arguments; a damaged line is refused with `E_LINE` and changes nothing. The last answer line is `OK …` or `ERR CODE …`. Everything else on the line, such as kernel messages, is ignored. The wait for a line with the answer also ends with `E_TIMEOUT` when 65536 other lines pass, or when more than 1 MiB arrives without an end of line, so that noise without a pause cannot hold the host.
 
 Start: the host sends Ctrl-C and resets the terminal, writes the script in short `printf` lines, compares its SHA-256 and only then uses it.
 
@@ -268,6 +268,8 @@ A wrong hash or a silent line repeats the piece, up to 5 times. After a lost cab
 ### Jobs
 
 `opendot-flash` runs in its own session through `setsid`, with a log and an exit code in files. A lost cable or a closed tab does not stop a write that has begun. After reconnecting, the host finds the job, waits for its end and judges the result. Only one job can exist. A write counts only with exit code 0 **and** the line `VERIFIED VOLUME BYTES bytes SHA256, upd_marker 0, corrupted 0` with exactly the expected values. `write-pair` must print that line for each copy and then `VERIFIED PAIR uboot_a SHA256 uboot_b SHA256, one build for both slots`; `verify-pair` prints only the last one.
+
+A job has no known length, so neither host sets an end to it. An Echo that answers `running` for ever is polled for ever. The page shows the action as still running, with a bar without a value. Its label is the command, or the last line of the job's log once there is one. For a job that writes, and for a job found after a reconnect that has a log line, it also warns not to disconnect or cut the power. Every other action is refused, and the page has no cancel. Only the user ends the wait: close the tab in the direct mode, or press Ctrl-C twice at the companion. Neither stops a job on the Echo, and the next connection waits for it again. A job state other than `none`, `running`, `done` or `lost` is a damaged answer and is asked again.
 
 After a power cut the flasher is gone. The host first checks which content the volume of the present step has, and repeats the write if it is not the new one.
 

@@ -131,6 +131,25 @@ fn a_damaged_journal_is_refused() {
     }
 }
 
+#[test]
+fn a_step_to_go_back_to_stays_inside_the_plan() {
+    let plan = Plan::shipped();
+    let steps = plan.forward.len();
+    for (at, kept) in [(steps - 1, true), (steps, false), (usize::MAX, false)] {
+        let content = journal_with(|j| j["resume"] = json!(at));
+        let (store, root) = store_with("resume", "session.json", Some(&content));
+        let result = read_journal(&plan, &store);
+        if kept {
+            assert_eq!(result.unwrap().unwrap().resume, Some(at));
+        } else {
+            let stop = result.unwrap_err();
+            assert_eq!(stop.code, "E_SESSION", "{at}");
+            assert_eq!(stop.text, "session.json in this folder is damaged.");
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+}
+
 fn part() -> Value {
     json!({"mtd": 0, "index": 0, "offset": 0, "length": 4, "bytes": 4,
         "sha256": "0".repeat(64), "ecc": [], "boot": "x"})

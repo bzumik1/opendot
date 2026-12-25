@@ -1,0 +1,7 @@
+sound 0000000000a3ff0000ffff
+e-backup-the-backup-is-not-complete-nothing-is-written-witho 00
+e-session-the-backup-list-is-damaged 0000000000a3ff00000000000041
+e-file-backup-mtd0-0-is-missing-in-the-session-folder 0000000000a3ff0000ffffff
+e-backup-the-backup-part-backup-mtd0-0-is-missing-or-damaged 0055220187f2d2056de314740e847c6b
+e-backup-the-backup-is-cut-off 56587f0000000002001c1c31
+partition-size-that-cannot-be-walked df0000a30000003a0000000000e3000000470000003bb400004e00c70b

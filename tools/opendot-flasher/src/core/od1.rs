@@ -2,7 +2,7 @@ use crate::api::{Outcome, Port, Stop};
 use crate::core::bytes::{nonce, sha};
 use crate::core::plan::Plan;
 use crate::core::stop::link_lost;
-use crate::core::store::{Source, prefix_digest};
+use crate::core::store::{READ_LIMIT, Source, prefix_digest};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use std::collections::VecDeque;
@@ -12,6 +12,10 @@ use std::time::Duration;
 
 pub const HELPER: &str = include_str!("../../../../web-flasher/shared/od1.sh");
 const DATA_CHARS: usize = 508;
+const INFO_LINES: usize = 64;
+const NOISE_LINES: usize = 65536;
+const NOISE_BYTES: usize = 1048576;
+const JOB_STATES: [&str; 4] = ["none", "running", "done", "lost"];
 
 #[derive(Clone, Debug)]
 pub struct Hello {
@@ -90,12 +94,17 @@ fn damaged() -> Stop {
     Stop::new("E_HASH", "The Echo sent a damaged answer.")
 }
 
+fn silent() -> Stop {
+    Stop::new("E_TIMEOUT", "The Echo did not answer in time.")
+}
+
 fn number(word: Option<&String>) -> Outcome<u64> {
     word.and_then(|word| word.parse().ok()).ok_or_else(damaged)
 }
 
 fn hex_offset(word: Option<&String>) -> Outcome<u64> {
     word.and_then(|word| word.strip_prefix("0x"))
+        .filter(|digits| digits.bytes().all(|b| b.is_ascii_hexdigit()))
         .and_then(|digits| u64::from_str_radix(digits, 16).ok())
         .ok_or_else(damaged)
 }
@@ -146,6 +155,7 @@ impl Od1 {
     fn line(&mut self, idle: Option<Duration>) -> Outcome<String> {
         let idle = idle.unwrap_or(self.tuning.idle);
         let mut buffer = vec![0u8; 16384];
+        let mut received = 0;
         loop {
             if let Some(next) = self.lines.pop_front() {
                 return Ok(next);
@@ -153,15 +163,19 @@ impl Od1 {
             if self.lost {
                 return Err(link_lost());
             }
+            if received > NOISE_BYTES {
+                return Err(silent());
+            }
             match self.port.receive(&mut buffer, idle) {
                 Err(_) => {
                     self.lost = true;
                     return Err(link_lost());
                 }
-                Ok(0) => {
-                    return Err(Stop::new("E_TIMEOUT", "The Echo did not answer in time."));
+                Ok(0) => return Err(silent()),
+                Ok(count) => {
+                    received += count;
+                    self.take(&buffer[..count]);
                 }
-                Ok(count) => self.take(&buffer[..count]),
             }
         }
     }
@@ -192,12 +206,13 @@ impl Od1 {
     }
 
     fn until(&mut self, marker: &str, idle: Option<Duration>) -> Outcome<String> {
-        loop {
+        for _ in 0..=NOISE_LINES {
             let line = self.line(idle)?;
             if let Some(at) = line.find(marker) {
                 return Ok(line[at + marker.len()..].to_owned());
             }
         }
+        Err(silent())
     }
 
     pub fn sync(&mut self) -> Outcome<()> {
@@ -359,7 +374,7 @@ impl Od1 {
                 && boot
                     .bytes()
                     .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f' | b'-'));
-            if !boot_ok || !["none", "running", "done", "lost"].contains(&job.as_str()) {
+            if !boot_ok || !JOB_STATES.contains(&job.as_str()) {
                 return Err(damaged());
             }
             let rolling = get("rolling")?;
@@ -387,8 +402,11 @@ impl Od1 {
                 if reply[0] == "OK" {
                     break;
                 }
+                if out.len() >= INFO_LINES {
+                    return Err(damaged());
+                }
                 out.push(Mtd {
-                    index: number(reply.get(1))? as u32,
+                    index: u32::try_from(number(reply.get(1))?).map_err(|_| damaged())?,
                     size: number(reply.get(2))?,
                     erase: number(reply.get(3))?,
                     write: number(reply.get(4))?,
@@ -528,8 +546,14 @@ impl Od1 {
         progress: &mut dyn FnMut(u64),
     ) -> Outcome<Vec<u8>> {
         let chunk = self.plan.limits.get_chunk as u64;
+        if size > READ_LIMIT {
+            return Err(Stop::new(
+                "E_SIZE",
+                "The file on the Echo is larger than the program can save.",
+            ));
+        }
         for round in 1.. {
-            let mut out = Vec::with_capacity(size as usize);
+            let mut out = Vec::new();
             while (out.len() as u64) < size {
                 let offset = out.len() as u64;
                 let length = chunk.min(size - offset);
@@ -564,6 +588,9 @@ impl Od1 {
                             return Err(broken());
                         }
                         body.push_str(&line);
+                        if body.len() as u64 > length.div_ceil(3) * 4 {
+                            return Err(broken());
+                        }
                     }
                     let decoded = STANDARD.decode(body.as_bytes()).map_err(|_| broken())?;
                     if decoded.len() as u64 != length || sha(&decoded) != sum {
@@ -596,10 +623,14 @@ impl Od1 {
                 length.to_string(),
             ];
             let pending = od.request(&words, Some(Duration::from_secs(120)))?;
+            let pages = length.div_ceil(od.plan.limits.page as u64);
             let mut ecc = Vec::new();
             loop {
                 let reply = od.next(&pending)?;
                 if reply[0] == "ECC" {
+                    if ecc.len() as u64 >= pages {
+                        return Err(damaged());
+                    }
                     ecc.push(hex_offset(reply.get(1))?);
                 } else {
                     return Ok(NandRead {
@@ -618,13 +649,22 @@ impl Od1 {
             let (state, finished, last) = self.retry(|od| {
                 let pending = od.request(&["poll".to_owned()], None)?;
                 let mut last = String::new();
+                let mut logged = 0;
                 loop {
                     let reply = od.next(&pending)?;
                     if reply[0] == "LOG" {
+                        if logged >= INFO_LINES {
+                            return Err(damaged());
+                        }
+                        logged += 1;
                         last = reply[1..].join(" ");
                     } else {
+                        let state = reply.get(1).cloned().unwrap_or_default();
+                        if !JOB_STATES.contains(&state.as_str()) {
+                            return Err(damaged());
+                        }
                         return Ok((
-                            reply.get(1).cloned().unwrap_or_default(),
+                            state,
                             reply.get(2).cloned().unwrap_or_else(|| "-".to_owned()),
                             last,
                         ));
@@ -647,13 +687,8 @@ impl Od1 {
             }
             sleep(self.tuning.poll);
         }
-        let info = self.retry(|od| od.ask(&["log"], None))?;
-        let data = self.get(
-            "log",
-            number(info.get(1))?,
-            info.get(2).map(String::as_str).unwrap_or(""),
-            &mut |_| {},
-        )?;
+        let (size, sha256) = self.announced("log")?;
+        let data = self.get("log", size, &sha256, &mut |_| {})?;
         self.retry(|od| od.ask(&["reap"], None))?;
         let lines = String::from_utf8_lossy(&data)
             .split('\n')
@@ -702,16 +737,222 @@ impl Od1 {
     }
 
     pub fn helper(&mut self) -> Outcome<Vec<u8>> {
-        let reply = self.retry(|od| od.ask(&["helper"], None))?;
-        self.get(
-            "reboot_arg",
-            number(reply.get(1))?,
-            reply.get(2).map(String::as_str).unwrap_or(""),
-            &mut |_| {},
-        )
+        let (size, sha256) = self.announced("helper")?;
+        self.get("reboot_arg", size, &sha256, &mut |_| {})
+    }
+
+    fn announced(&mut self, command: &str) -> Outcome<(u64, String)> {
+        self.retry(|od| {
+            let reply = od.ask(&[command], None)?;
+            Ok((
+                number(reply.get(1))?,
+                reply.get(2).cloned().unwrap_or_default(),
+            ))
+        })
     }
 
     pub fn reboot(&mut self) -> Outcome<()> {
         self.ask(&["reboot"], None).map(|_| ())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+
+    struct Silent;
+
+    impl Port for Silent {
+        fn send(&mut self, _data: &[u8]) -> io::Result<()> {
+            panic!("nothing may be asked for a file of an impossible size");
+        }
+
+        fn receive(&mut self, _buffer: &mut [u8], _limit: Duration) -> io::Result<usize> {
+            Ok(0)
+        }
+    }
+
+    struct Canned {
+        answers: VecDeque<Vec<String>>,
+        out: VecDeque<u8>,
+    }
+
+    impl Port for Canned {
+        fn send(&mut self, data: &[u8]) -> io::Result<()> {
+            let text = String::from_utf8_lossy(data);
+            let echo = text.strip_prefix("echo OD1B''");
+            let command = text.strip_prefix("sh /run/od1/od1.sh ");
+            let Some(mark) = echo.map(str::trim_end).or(command.map(|rest| &rest[..16])) else {
+                return Ok(());
+            };
+            for line in &self.answers[0] {
+                let line = match line.strip_prefix(':') {
+                    Some(raw) => format!("{raw}\n"),
+                    None => format!("OD1 {mark} {line}\n"),
+                };
+                self.out.extend(line.bytes());
+            }
+            if echo.is_some() {
+                self.out.extend(format!("OD1B{mark}\n").bytes());
+            } else if self.answers.len() > 1 {
+                self.answers.pop_front();
+            }
+            Ok(())
+        }
+
+        fn receive(&mut self, buffer: &mut [u8], _limit: Duration) -> io::Result<usize> {
+            let count = self.out.len().min(buffer.len());
+            for (slot, byte) in buffer.iter_mut().zip(self.out.drain(..count)) {
+                *slot = byte;
+            }
+            Ok(count)
+        }
+    }
+
+    fn canned(head: &[&str], count: usize, line: &str, tail: &[&str]) -> Od1 {
+        let mut answer: Vec<String> = head.iter().map(|line| (*line).to_owned()).collect();
+        answer.extend(std::iter::repeat_n(line.to_owned(), count));
+        answer.extend(tail.iter().map(|line| (*line).to_owned()));
+        let mut plan = Plan::shipped();
+        plan.limits.retries = 1;
+        scripted(vec![answer], plan)
+    }
+
+    fn scripted(answers: Vec<Vec<String>>, plan: Plan) -> Od1 {
+        let port = Canned {
+            answers: answers.into(),
+            out: VecDeque::new(),
+        };
+        Od1::new(Box::new(port), Arc::new(plan), Tuning::default())
+    }
+
+    #[test]
+    fn no_more_than_64_mtd_lines() {
+        let answer = |count| canned(&[], count, "MTD 0 100 10 1 0 0x400 ubi0", &["OK"]).mtds();
+        assert_eq!(answer(64).unwrap().len(), 64);
+        assert_eq!(answer(65).unwrap_err().code, "E_HASH");
+    }
+
+    #[test]
+    fn no_more_ecc_lines_than_the_range_has_pages() {
+        let page = Plan::shipped().limits.page as u64;
+        let answer =
+            |count| canned(&[], count, "ECC 0x00001000", &["OK 8 aa"]).nand(7, 0, 2 * page);
+        assert_eq!(answer(2).unwrap().ecc, [4096, 4096]);
+        assert_eq!(answer(3).err().unwrap().code, "E_HASH");
+    }
+
+    #[test]
+    fn no_more_than_64_log_lines_before_the_state() {
+        let answer = |count| canned(&[], count, "LOG busy", &["OK none - 0"]).drain(&mut |_| {});
+        assert!(answer(64).unwrap().is_none());
+        assert_eq!(answer(65).unwrap_err().code, "E_HASH");
+    }
+
+    #[test]
+    fn a_job_state_outside_of_the_protocol_is_a_damaged_answer() {
+        let retries = Plan::shipped().limits.retries;
+        for bad in ["OK", "OK idle - 0"] {
+            let answer = |count| {
+                let mut answers = vec![vec![bad.to_owned()]; count];
+                answers.push(vec!["OK none - 0".to_owned()]);
+                scripted(answers, Plan::shipped()).drain(&mut |_| {})
+            };
+            assert!(answer(1).unwrap().is_none());
+            assert_eq!(answer(retries).unwrap_err().code, "E_HASH");
+        }
+    }
+
+    #[test]
+    fn no_more_data_lines_than_the_asked_bytes_need() {
+        let sum = sha(b"ABCDEF");
+        let head = format!("DATA 6 {sum}");
+        let whole =
+            canned(&[&head, ":QUJD", ":REVG"], 0, "", &["OK"]).get("f", 6, &sum, &mut |_| {});
+        assert_eq!(whole.unwrap(), b"ABCDEF");
+        let endless = canned(&[&head], 1000, ":QUJD", &[]).get("f", 6, &sum, &mut |_| {});
+        assert_eq!(endless.unwrap_err().code, "E_HASH");
+    }
+
+    #[test]
+    fn lines_without_the_answer_end_the_wait() {
+        let mtds = |count| canned(&[], count, ":noise", &["OK"]).mtds();
+        assert!(mtds(NOISE_LINES).unwrap().is_empty());
+        assert_eq!(mtds(NOISE_LINES + 1).unwrap_err().code, "E_TIMEOUT");
+        let sync = |count| canned(&[], count, ":noise", &[]).sync();
+        sync(NOISE_LINES).unwrap();
+        assert_eq!(sync(NOISE_LINES + 1).unwrap_err().code, "E_SHELL");
+    }
+
+    #[test]
+    fn bytes_without_an_end_of_line_end_the_wait() {
+        let endless = |count| format!(":{}", "x".repeat(count));
+        let mtds = |count| canned(&[&endless(count)], 0, "", &["OK"]).mtds();
+        assert!(mtds(NOISE_BYTES).unwrap().is_empty());
+        let over = NOISE_BYTES + 2 * 16384;
+        assert_eq!(mtds(over).unwrap_err().code, "E_TIMEOUT");
+        let sync = |count| canned(&[&endless(count)], 0, "", &[]).sync();
+        sync(NOISE_BYTES).unwrap();
+        assert_eq!(sync(over).unwrap_err().code, "E_SHELL");
+    }
+
+    #[test]
+    fn an_ecc_offset_with_a_sign_is_refused() {
+        let page = Plan::shipped().limits.page as u64;
+        for offset in ["ECC 0x+1f", "ECC 0x-1f"] {
+            let stop = canned(&[offset], 0, "", &["OK 8 aa"]).nand(7, 0, page);
+            assert_eq!(stop.err().unwrap().code, "E_HASH");
+        }
+    }
+
+    #[test]
+    fn a_file_of_an_impossible_size_is_refused_before_any_memory_is_taken() {
+        let mut od = Od1::new(
+            Box::new(Silent),
+            Arc::new(Plan::shipped()),
+            Tuning::default(),
+        );
+        for size in [READ_LIMIT + 1, 1 << 40, u64::MAX] {
+            let stop = od.get("log", size, "", &mut |_| {}).unwrap_err();
+            assert_eq!(stop.code, "E_SIZE");
+        }
+    }
+
+    #[test]
+    fn a_file_that_is_too_large_to_save_is_not_asked_for_again() {
+        let large = format!("OK {} aa", READ_LIMIT + 1);
+        let once = |first: &str| {
+            let answers = vec![vec![first.to_owned()], vec![large.clone()], Vec::new()];
+            scripted(answers, Plan::shipped())
+        };
+        let stop = once("OK done 0 0").drain(&mut |_| {}).unwrap_err();
+        assert_eq!(stop.code, "E_SIZE");
+        let answers = vec![vec![large.clone()], vec![format!("OK 0 {}", sha(b""))]];
+        let stop = scripted(answers, Plan::shipped()).helper().unwrap_err();
+        assert_eq!(stop.code, "E_SIZE");
+    }
+
+    #[test]
+    fn a_damaged_size_of_an_announced_file_is_asked_for_again() {
+        let empty = format!("OK 0 {}", sha(b""));
+        let script = |answers: &[&str]| {
+            let answers = answers.iter().map(|line| vec![(*line).to_owned()]);
+            scripted(answers.collect(), Plan::shipped())
+        };
+        let helper = script(&["OK 0x0 aa", &empty]).helper();
+        assert!(helper.unwrap().is_empty());
+        let log = script(&["OK done 0 0", "OK 0x0 aa", &empty, "OK"]).drain(&mut |_| {});
+        assert!(log.unwrap().unwrap().lines.is_empty());
+    }
+
+    #[test]
+    fn an_mtd_index_that_does_not_fit_is_a_damaged_answer() {
+        let answer = |index: u64| {
+            let line = format!("MTD {index} 100 10 1 0 0x400 ubi0");
+            canned(&[&line], 0, "", &["OK"]).mtds()
+        };
+        assert_eq!(answer(u64::from(u32::MAX)).unwrap()[0].index, u32::MAX);
+        assert_eq!(answer(u64::from(u32::MAX) + 1).unwrap_err().code, "E_HASH");
     }
 }
