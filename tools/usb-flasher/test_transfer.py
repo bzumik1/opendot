@@ -13,6 +13,7 @@ import re
 import select
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -1244,21 +1245,23 @@ class FloodTest(unittest.TestCase):
         self.addCleanup(patch.stop)
         self.line = transfer.Line.__new__(transfer.Line)
         self.line.name, self.line.lines, self.line.tail, self.line.taken = "fake", transfer.deque(), b"", 0
-        self.line.fd, self.far = os.pipe()
+        self.line.fd, self.far = (end.detach() for end in socket.socketpair())
         for end in (self.line.fd, self.far):
             self.addCleanup(os.close, end)
         os.set_blocking(self.line.fd, False)
         os.set_blocking(self.far, False)
-        self.most, self.stop = 0, time.monotonic() + 10
+        self.most, self.writes, self.stop = 0, 0, time.monotonic() + 10
         self.wait = self.line.wait
         self.line.wait = self.flood
 
     def flood(self, writing, timeout):
         self.assertLess(time.monotonic(), self.stop, "the call has no end")
         self.most = max(self.most, len(self.line.lines))
+        time.sleep(0.001)
         with contextlib.suppress(BlockingIOError):
             os.write(self.far, b"noise\n" * 100)
-        return self.wait(False, timeout)[0], []
+        self.writes -= writing
+        return self.wait(False, timeout)[0], [self.line.fd] if writing and self.writes >= 0 else []
 
     def test_drain_ends(self):
         with self.assertRaisesRegex(transfer.Noise, "does not stop sending"):
@@ -1279,10 +1282,12 @@ class FloodTest(unittest.TestCase):
     def test_abort_is_short(self):
         echo = transfer.Echo()
         echo.line = self.line
-        began = time.monotonic()
-        with mock.patch.object(transfer, "REPLY_WAIT", 30), mock.patch.object(transfer, "ABORT_WAIT", 0.2):
-            echo.abort()
-        self.assertLess(time.monotonic() - began, 5)
+        for writes in range(3):
+            self.writes, began = writes, time.monotonic()
+            with self.subTest(writes), mock.patch.object(transfer, "MIB", 1 << 30), \
+                    mock.patch.object(transfer, "REPLY_WAIT", 30), mock.patch.object(transfer, "ABORT_WAIT", 0.2):
+                echo.abort()
+                self.assertLess(time.monotonic() - began, 3)
 
     def test_no_shell_answers(self):
         echo = transfer.Echo()
@@ -1293,6 +1298,16 @@ class FloodTest(unittest.TestCase):
 
 
 class PrintableTest(unittest.TestCase):
+    def test_no_control_characters_in_a_partition_name(self):
+        echo = mock.Mock()
+        echo.lasting.side_effect = lambda work: work()
+        echo.hello.return_value = {"flash": "", "mem": "2048", "attached": "0"}
+        echo.partitions.return_value = [{"mtd": 1, "name": "\x1b]0;x\x07", "size": 131072, "write": 2048, "oob": 64}]
+        echo.remove.side_effect = transfer.Refused("enough")
+        with contextlib.redirect_stdout(io.StringIO()) as shown, self.assertRaisesRegex(transfer.Refused, "enough"):
+            transfer.check(echo)
+        self.assertIn("mtd1 ?]0;x?: 131072 bytes", shown.getvalue())
+
     def test_no_control_characters_of_the_echo(self):
         with mock.patch.object(transfer, "check", side_effect=transfer.Refused("the id is \x1b]0;x\x07\x9b2J\r\n, not 4")), \
                 self.assertRaises(SystemExit) as stopped:
