@@ -169,7 +169,7 @@ Still in the second start, and **UBI has not been attached since power-on**.
    ```
 
    Required: `ro_mode 0`, the known number of bad blocks, `upd_marker 0 corrupted 0` for all 17 volumes, the expected `unit`, and a `cache:` line with a record. `no valid record` is normal only for a unit that never had OpenDot; note what it says. From this moment the raw NAND may differ from the dump: UBI may move and erase blocks by itself.
-4. **The loaders and `misc`**, still on the Echo. A [new unit](new-unit-session.md#2-save-the-volumes) skips `bench save`, because it has no known loaders to compare with; the copies of `uboot_*` from step 5 are enough:
+4. **The loaders and `misc`**, still on the Echo. A [new unit](new-unit-session.md#2-save-the-volumes) skips `bench save`, `get /run/bench` and the check of `$S/bench` in step 6, because it has no known loaders to compare with; the copies of `uboot_*` from step 5 are enough:
 
    ```sh
    opendot-flash bench save /run/bench

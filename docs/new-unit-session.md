@@ -22,7 +22,7 @@ The [plan](non-usb-update-plan.md#36-option-b-one-usb-session) and the [session 
 ## Before the unit is opened
 
 - **Do not set it up.** No Wi-Fi, no Alexa app, no account. A unit that has been online may have updated itself, and a newer firmware can carry a higher `anti-rollback-version`, which no loader of OpenDot has. A unit that has never been online also has no credentials in its dump.
-- **A start of the factory system changes the NAND.** It may format `userdata`, write `misc` or mark a slot. It is harmless before the dump, but the dump counts only while no such start has come after it. If the Echo starts from its NAND after the dump, also through a missed window of BL2, the rule for an [unplanned start](#an-unplanned-start-from-the-nand) applies.
+- **A start of the factory system changes the NAND.** It may format `userdata`, write `misc` or mark a slot. Before the dump that is harmless as long as `identify` passes afterwards, but the dump counts only while no such start has come after it. If the Echo starts from its NAND after the dump, also through a missed window of BL2, the rule for an [unplanned start](#an-unplanned-start-from-the-nand) applies.
 - **Approval.** The session removes Fire OS from both slots of a unit that has no other system. `CLAUDE.md` asks for Jakub's approval of exactly this, for this unit, in the thread that runs the session.
 
 ## Files made in advance
@@ -87,13 +87,27 @@ The second reading of gate A4: `dump` reads every partition twice and compares. 
 
 ### An unplanned start from the NAND
 
-Any start of the unit from its NAND that no step here asks for counts: a missed window of BL2, a power cut with the loader not armed, a cable that was moved. The factory system or its loader may then have written `misc`, and the mark that `identify` checked may be gone. Without it BL2 uses up tries and writes `reserve_*`, which no tool of the session restores. The rule holds at every step until the first start of step 6, also after the writes have begun:
+Any start of the unit from its NAND that no step here asks for counts: a missed window of BL2, a power cut with the loader not armed, a cable that was moved. The factory system or its loader may then have changed `misc`, `userdata`, `cache` or a slot. If the mark that `identify` checked is gone, BL2 uses up tries and writes `reserve_*`, which no tool of the session restores.
 
-1. Stop, and remove the power. Do not repeat the step that was running.
+**Before the first dump** nothing is lost: make the dump and go on with step 1. **After it**, until the first start of step 6 and also during the way back:
+
+1. Stop, and remove the power.
 2. Start the flasher and take a raw dump into a new folder **before** `attach`.
-3. Run `identify` on it. It must end with `PASS: 0 failures` and name the same first loader.
-4. If nothing has been written yet, begin again with this dump at step 1, also with new saved volumes. If something has been written, keep the first dump and the first saved volumes, because they are the way back, and repeat the step that was running.
-5. If `identify` fails, write nothing more and take the output to Jakub and the risk review, also when the unit is half written. An interrupted write of `uboot_*` makes it fail as well: that is the same stop, with the power left off.
+3. Run `identify` on it. The line `misc:` must name the same first loader as before, marked successful. Allowed are only these failures, and only if a write was interrupted:
+   - `volume table:` with `upd_marker 1` for the volume that was being written, and nothing else in that line;
+   - for `uboot_a` or `uboot_b`, if that was the volume, its own line `anti-rollback-version not readable`.
+4. **Anything else is a stop:** another failure, another first loader, `REFUSED`, no `misc:` line, or a dump that is not stable. Write nothing more, leave the power off, and take the output to Jakub and the risk review, also when the unit is half written.
+5. Then go on, depending on how far the session was. `/run` is empty after a start of the flasher, so send the files again first.
+
+| Where the session was | How it goes on |
+|---|---|
+| nothing written yet | from step 1 with the new dump, and with new saved volumes |
+| `access` or `provision` had begun | keep the first dump and the first saved volumes, which are the way back. Give both commands again from the first: they check what is there and write what is missing. If `access` refuses the folder it finds, stop: `access undo` refuses it too |
+| practice of step 4 | the same, then step 4 again from its beginning |
+| step 5 | the same, then `opendot-flash status` and `opendot-flash verify` for every system and FIT that was already written. The record must be the last one that was written. If one differs, go the way back. If all agree, repeat **the command that was interrupted** and go on from there. Do not begin step 5 again: once the first record is written, the tool refuses to write slot B |
+| way back | `attach` and `rollback factory` again, as after any power cut |
+
+After the first start of step 6 the unit runs OpenDot, and its starts are no longer unplanned in this sense. The dump before `attach` and the `misc:` line of `identify` are still needed before a way back from there.
 
 ## 2. Save the volumes
 
@@ -137,7 +151,7 @@ opendot-flash provision /run/kit/stage /run/backup.tar
 
 ## 4. Practise the way back
 
-Gate B2, while the factory loader and slot A are untouched:
+Gate B2, while the factory loader and slot A are untouched. **Do not leave the practice half done:** after an interruption finish the restore of `system_b` and `boot_b` before anything else, also before a break or a stop that does not forbid writing.
 
 1. Write `system_b` and `boot_b` of v1.0 as in the next step.
 2. `opendot-flash rollback factory /run/kit/back/SHA256SUMS SUMS_SHA256`, then its first two steps, `system_b` and `boot_b`, with the saved files. Both must print `writing` and `VERIFIED` with the full size of the volume.
@@ -174,7 +188,7 @@ opendot-flash write-pair /run/kit/uboot_a.fit UBOOT_A_SHA256 /run/kit/uboot_b.fi
 |---|---|---|
 | slot B, or the first record | the factory loader starts what its own record in `misc` names. That can be the damaged slot | start the flasher and repeat the command |
 | slot A, or the second record | the factory loader meets OpenDot slots. Not tested, assume that it does not start | the same |
-| `uboot_a` | nothing starts. BL2 starts `uboot_a`, which is marked successful, again and again and does not fall back to `uboot_b` ([what BL2 does](uboot-wifi-ota.md)) | the same, `write-pair` begins again |
+| `uboot_a` | assume that nothing starts. By the static analysis BL2 starts `uboot_a`, which is marked successful, again and again and does not fall back to `uboot_b` ([what BL2 does](uboot-wifi-ota.md#what-bl2-does)). Not shown on hardware | the same, `write-pair` begins again |
 | `uboot_b` | `uboot_a` is complete, OpenDot may start | the same, before anything else |
 
 In all four cases the flasher over USB is the repair. That is why the session must not begin with a USB path that works only sometimes. After a cut do not let the unit start from its NAND to see what happens: arm the loader for BL2 first. If it has started all the same, the rule for an [unplanned start](#an-unplanned-start-from-the-nand) applies.
@@ -200,7 +214,7 @@ For the comparisons of raw dumps in those checks use the names in this session: 
 
 ## Way back to the factory state
 
-It is made to work from any point of the session, as long as the RAM flasher starts. **It has been shown only on the synthetic NAND of the [lab](usb-flasher-kit.md#the-dry-run)**, with power cuts at every kind of step. On a real Echo only the restores of the stock `boot_a` and `boot_b` have been done ([Drill B and T10](mainline-uboot.md)), by hand and not with this command; no Echo has got back `uboot_*`, `system_*` or a whole factory state.
+It is made to work from any point of the session, as long as the RAM flasher starts. **It has been shown only on the synthetic NAND of the [lab](usb-flasher-kit.md#the-dry-run)**, with power cuts in `system_a`, `uboot_b`, `uboot_a` and `access undo`, but not in `cache` or `userdata`. On a real Echo only the restores of the stock `boot_a`, `boot_b` and `cache` have been done ([Drill B and T10](mainline-uboot.md)), by hand and not with this command; no Echo has got back `uboot_*`, `system_*` or a whole factory state.
 
 ```sh
 opendot-flash attach UNIT_SHA256
@@ -209,7 +223,7 @@ opendot-flash rollback factory /run/kit/back/SHA256SUMS SUMS_SHA256
 
 `uboot_a.bin` and `uboot_b.bin` must lie beside the list. Then the command names each volume and its order: `system_b`, `boot_b`, `system_a`, `boot_a`, `cache`, `uboot_b`, `uboot_a`, `userdata`. If only `uboot_b` holds a sound loader, `uboot_a` comes before it: follow the order that the command prints. The loaders come last: until then OpenDot's loader is the one that BL2 finds. Send each saved file and give `opendot-flash rollback NAME FILE SHA256`. After a power cut begin again with the first line.
 
-**Before the first `provision`** there is no backup of `userdata/opendot`, so the rollback cannot do its last step, `userdata`, and `access undo` is refused while a rollback is in progress. When `uboot_*` are done, leave the flasher, start it again from power off, `attach`, and go on with `access undo`.
+**Before the first `provision`** there is no backup of `userdata/opendot`, so the rollback cannot do its last step, `userdata`, and `access undo` is refused while a rollback is in progress. When `uboot_*` are done, leave the flasher, start it again from power off, `attach`, and go on with `access undo`. If the first `provision` was interrupted while it made its backup, `access undo` refuses. Then give `provision` once more, fetch its backup, and begin the way back again with `userdata` as its last step.
 
 After `userdata`:
 
