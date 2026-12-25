@@ -174,6 +174,12 @@ class Device:
         waiting = {outer: b"", inner: b""}
         opened = False
         try:
+            started = b""
+            while b"~ # " not in started:
+                try:
+                    started += os.read(inner, 65536)
+                except OSError as error:
+                    raise EOFError from error
             fresh.replace(self.port)
             while not self.stopping:
                 readable, writable, _ = select.select([fd for fd, other in ((outer, inner), (inner, outer)) if len(waiting[other]) < 65536],
