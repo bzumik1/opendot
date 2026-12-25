@@ -1,0 +1,79 @@
+# The first flash of v1.0
+
+One page for the day of the session. Details and commands: [new unit](new-unit-session.md), [session procedures](usb-session-procedures.md), [signing ceremony](signing-ceremony.md), [flasher kit](usb-flasher-kit.md). Where the pages differ, the page for the new unit is right.
+
+**Status: no-go, and no date.** The documented USB path starts with `uboot-phase4b-ram-bl2.img`. The file is lost: nobody has found it, and Jakub confirmed on 25 December 2026 that no backup exists ([record](usb-session-procedures.md#the-ram-u-boot-image-is-missing)). Without it neither the RAM flasher nor the way back can start, so nothing on this page can begin. The rest is prepared for the case that a reviewed way is found later. That way would need its own review, and this page would have to be reviewed again with it. See the [list](#go-or-no-go) at the end. No unit has run this release or been written with this kit.
+
+## At hand
+
+- One Echo on the bench, wired for USB and with a switch for its power. No other Echo near it that could be mistaken for it.
+- The Mac with the RAM U-Boot image (**does not exist any more**), the flasher kit, the approved package, the packed loader pair, the two records and the folders `access` and `stage` of the unit, each with its SHA-256 on paper or on a second screen.
+- An encrypted second disk for the dump and the saved volumes.
+- The Echo lock text, and the thread with the approvals of the last table.
+- Time without a deadline. Between step 5 and step 7 the unit must not be left half written.
+
+## Order
+
+1. Compare the SHA-256 of every file with the notes. Start the RAM flasher twice from cold.
+2. Dump the NAND, run `identify` and note the fingerprint.
+3. `attach`, `status`, save the volumes, compare them with the dump, copy everything to the second disk and check it there.
+4. Send the files of the unit: `access`, then `provision`. No speaker in `satellite.args`.
+5. Practise the way back on slot B, then remove the power.
+6. Write slot B, record 1, slot A, record 2. Read both back. Dry run of the loader from RAM.
+7. Write the pair of loaders. Remove the power for 10 s.
+8. Start slot B from cold three times, then try slot A once and see the unit return to slot B.
+9. Leave USB connected. The checks 0 to 7, the updates over Wi-Fi and sealing are other sessions.
+
+## Stop rules
+
+Stop, write nothing more and keep the output, if:
+
+- a SHA-256, a `VERIFIED` line or the comparison of a dump is missing or different;
+- `identify` reports any failure, above all another `anti-rollback-version`, BL2, TEE, SCP or MCUPM;
+- the RAM flasher does not start twice in a row from cold, or a step needs a second attempt for a reason that nobody can name;
+- `cache` already has an OpenDot record, `userdata` does not mount, or `upd_marker` or `corrupted` is not 0;
+- the second copy of the backup has not been checked;
+- the host key at the first login is not the one made in advance;
+- someone proposes a command that is not in these pages.
+
+Before step 6 a stop costs nothing: the unit has only two new folders in `userdata`, and slot B is as saved. From step 6 on do not leave the unit there: finish the step, or go the way back.
+
+## Way back
+
+`opendot-flash rollback factory` with the saved volumes, then `opendot-flash access undo` ([commands](new-unit-session.md#way-back-to-the-factory-state)). It needs the RAM flasher, so USB, until both slots have started. Afterwards the second slot, the trial and the boot counters are the first way back.
+
+## Files that stay private
+
+Never in a repository, a message, an issue or a chat: the dump and the saved volumes, the fingerprint, serial numbers and MAC addresses, `access/` with the Wi-Fi key, the login key, the host key, the state folder of the controller, the backup of `userdata`, the approver key, the FIT key and their passphrases. Private keys of the FIT and of the approver do not come to the Mac at all.
+
+## Decisions for Jakub
+
+| Decision | Options | Recommendation |
+|---|---|---|
+| Source of v1.0 | `next`, or the frozen `799b3ab6` | `next`: it has the later fixes of the transfer tool, the checks of the dump and the commands for a new unit. With `799b3ab6` the tools of the session still come from `next`, and image, package, approval and matrix are repeated |
+| FIT key of the first flash | a development key; the release key at once. The loader checks it in both cases, because the tools pack no loader without a key ([details](signing-ceremony.md#the-choices)) | the development key: test builds must never carry the release key, because sealed units would start them for good. The price is a second USB session before sealing |
+| Where to sign | an offline x86-64 computer from a live USB stick; a Linux VM on the Mac; the container | the offline computer. Real keys never go into the container |
+| Which Echo | the new one; the unit of 23 December | the new one: its state is known, and its dump is a clean way back. The other one only after its own dump and `identify` |
+| Fire OS in both slots | remove it, with the saved volumes as the way back; keep it in slot A | remove it: how OpenDot's loader treats a factory slot has not been tested, so a kept one is not a fallback that counts |
+| Firmware of the new unit is not the known one (`identify` fails) | send the unit back or keep it closed; let the factory system update itself and dump again; review the difference | decide only with the output in hand. The former unit had the firmware of June 2026, so a unit from the shelf can well be older. An update can also bring a version that is too new |
+| Speaker, writable data, U-Boot updates, kernel hardening | off; on | all off in v1.0 |
+| Check 7 and sealing | in the same session; later | later, after gates A to E |
+
+## Go or no-go
+
+| Item | Owner | State |
+|---|---|---|
+| Release commit reviewed, matrix and two equal image builds | thread | open |
+| Signing rehearsed with throwaway keys, keys deleted | thread | open |
+| Flasher kit built and verified in both parts | thread | open |
+| Risk review of gates A and B without an open blocker | thread | open |
+| RAM U-Boot image for the documented USB path | nobody | **blocked. The file is lost and has no backup. No owner until a reviewed way exists** |
+| How the RAM flasher gets onto a locked factory unit | Jakub | **blocked, not worked on** |
+| The decisions above | Jakub | open |
+| USB wiring, two cold starts of the flasher (gates A1 and A2) | Jakub | open |
+| Dump, `identify`, saved volumes, second copy (gates A3 and A4) | Jakub | open |
+| Keys made, build signed and approved, loader pair packed | Jakub | open |
+| Wi-Fi, login and host key files, first enrolment | Jakub | open |
+| Approval in the thread of the session: this unit, Fire OS removed from both slots, the unit may be lost | Jakub | open |
+
+**Go** only when every line is closed.

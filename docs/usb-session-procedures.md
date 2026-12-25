@@ -4,6 +4,8 @@ The exact commands for steps 1 and 2 of the [session checklist](non-usb-update-p
 
 **Status:** the tools ran on synthetic NAND in QEMU, never on an Echo. Every command below runs under the Echo lock, on the unit with USB, after the reviews and approvals that [CLAUDE.md](../CLAUDE.md#the-echos) asks for. This page is not an approval.
 
+**A unit that comes from the factory** has no OpenDot, no SSH and no known hashes. For it [the USB session on a new unit](new-unit-session.md) replaces some of these steps.
+
 **One session, one tool.** Use `transfer.py` and `opendot-flash` from this repository for the whole session. The [web flasher](web-flasher.md) keeps its own record of the session, so do not mix the two.
 
 ## Files of the session
@@ -58,7 +60,7 @@ The boot records speak of a "Phase 1 USB loader". That this is the same program 
 
 ### The RAM U-Boot image is missing
 
-State of 24 December 2026: nobody has found `uboot-phase4b-ram-bl2.img`. A time-limited search on the Mac and a search by size, name and hash in the worktrees, build outputs, backups and readable archives on HP had no result. The session cannot start without it.
+State of 24 December 2026: nobody has found `uboot-phase4b-ram-bl2.img`. A time-limited search on the Mac and a search by size, name and hash in the worktrees, build outputs, backups and readable archives on HP had no result. On 25 December 2026 Jakub confirmed that they have no backup of it or of the folder `out-phase4b`. The session cannot start without it.
 
 **The U-Boot inside it is safe.** The CI build of commit `096deb0` (PR #17) contains exactly `1703c462...`:
 
@@ -158,7 +160,7 @@ Still in the second start, and **UBI has not been attached since power-on**.
    python3 $C fingerprint "$S/dump"
    ```
 
-   Another value means another Echo: stop, before anything is attached. The value identifies the unit. Never commit or post it.
+   Another value means another Echo: stop, before anything is attached. A unit without an earlier value goes through [`identify`](new-unit-session.md#1-identify-the-unit) first. The value identifies the unit. Never commit or post it.
 3. **Attach.** In the terminal on the Echo, with the fingerprint from 2:
 
    ```sh

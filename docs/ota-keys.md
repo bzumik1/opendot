@@ -2,6 +2,8 @@
 
 This page covers the keys behind signed OTA updates of an OpenDot Echo. No key is ever stored in git, in CI, in an image or in an Echo backup. Every agent writes on GitHub as the same account, so a key that reaches GitHub is a key every agent could use. `tools/ota-keys.sh` refuses to write inside a git work tree.
 
+The exact commands for the first real keys, their copies and their checks are in the [signing ceremony](signing-ceremony.md).
+
 ## Roles
 
 | Role | Held by | A leak allows |
@@ -24,7 +26,7 @@ Use a private directory outside every repository. Placeholders are in capitals.
 
 1. `tools/ota-keys.sh approver APPROVER_DIR` writes the approver key and prints the public key.
 2. `tools/ota-keys.sh device DEVICE_DIR` writes `device.seed` and `device.pub`.
-3. Read the Echo's SSH host key (public part) and save it as `HOSTKEY_FILE`.
+3. Read the Echo's SSH host key (public part) and save it as `HOSTKEY_FILE`. For a new unit it is [made in advance](new-unit-session.md#files-made-in-advance).
 4. `mkdir -m 700 STATE_DIR OUT_DIR`, then `opendot-ota-controller init STATE_DIR`. It makes the controller key, once for all units, and prints its public half. Neither `init` nor `enrol` creates a directory.
 5. `opendot-ota-controller enrol STATE_DIR ID IPV4 PORT HOSTKEY_FILE DEVICE_PUB_HEX OUT_DIR` creates the keys of this unit in `STATE_DIR` and writes `install.pub`, `control.pub` and `controller.pub` to `OUT_DIR`. It prints a `device` line. Complete it and add it to `STATE_DIR/registry` ([registry format](ota-controller-placement.md)).
 6. `tools/ota-keys.sh bundle DEVICE_DIR APPROVER_PUB OUT_DIR OUT_TAR` checks everything and writes a deterministic tar with `opendot/`, `opendot/ota/` (both 0700, root) and the five files.
@@ -61,11 +63,11 @@ Keys, seeds, bundles, controller state, host keys, addresses and device identifi
 
 ## Production FIT key: a decision for Jakub
 
-No production FIT key exists and this page does not create one. The development loader has no key and boots any FIT whose hashes match. What the repository already says: [FIT signatures](fit-signatures.md) §4 forbids a key on GitHub, in CI or in Echo backups. The proposal in [FIT key lifecycle](fit-key-lifecycle.md) has no authority yet. It wants an RSA-4096 key made with `tools/fit-key.sh new` (aes-256-cbc), no `PASS_FILE` for release keys, two rehearsed encrypted copies and a recorded public fingerprint. A production loader trusts one key and cannot revoke it, and replacing a deployed loader is blocked without USB.
+No production FIT key exists and this page does not create one. The development loader has no key and boots any FIT whose hashes match, but no tool packs it for an Echo any more: `opendot-uboot pack` refuses a loader without a key. What the repository already says: [FIT signatures](fit-signatures.md) §4 forbids a key on GitHub, in CI or in Echo backups. The proposal in [FIT key lifecycle](fit-key-lifecycle.md) has no authority yet. It wants an RSA-4096 key made with `tools/fit-key.sh new` (aes-256-cbc), no `PASS_FILE` for release keys, two rehearsed encrypted copies and a recorded public fingerprint. A production loader trusts one key and cannot revoke it, and replacing a deployed loader is blocked without USB.
 
 Options:
 
-1. **A development key only, with the hash-only development loader.** The loader checks hashes and ignores signatures, so nothing on the Echo depends on the key and losing it costs only a new one. A key is still needed: `tools/approve-package.sh` refuses a package whose RSA-4096 FIT signature it cannot check. Anyone who can write a boot slot can boot their own image. This is enough for the first flash and for updates.
+1. **A development key, with a loader that enforces it.** Enough for the first flash, the test builds and their updates over Wi-Fi. The loader depends on the key, so losing it, or replacing it with the release key before sealing, costs a USB session that writes both slots and the pair. Recommended for the first flash, with the reasons in the [signing ceremony](signing-ceremony.md#the-choices).
 2. **Production software key on an offline machine.** Cheap, and it fits `fit-key.sh` and the lifecycle proposal. The cost is that one disk or passphrase loss ends the signing ability, and a malware on that machine can sign. Needs two tested encrypted copies.
 3. **Hardware token or smartcard.** The private key never leaves the device, which is the best protection against theft. The cost is that `approve-package.sh` and `fit-key.sh` do not support it today, so tooling work is needed, and a lost token with no copy is the same as a lost key.
 4. **CI secret.** Automatic signing, but every agent writes as the same account and could use or leak the secret. Not recommended.

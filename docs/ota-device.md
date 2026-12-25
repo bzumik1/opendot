@@ -43,7 +43,7 @@ The kernel guard is patch `0018` of this repository. It allows the atomic change
 
 An update needs a running build that the approval list knows and a boot record that names it. A unit flashed by hand has neither, so the first flash over USB must prepare both:
 
-1. Sign the FIT with a development key and make a package from the build with `tools/make-ota-package.sh`. The development loader ignores the signature, but `tools/approve-package.sh` does not approve a package without one.
+1. Sign the FIT with the key that the loader of the unit enforces ([the choices](signing-ceremony.md#the-choices)) and make a package from the build with `tools/make-ota-package.sh`.
 2. Approve the package as sequence 1 with `tools/approve-package.sh`.
 3. Make the first boot record from the same system:
 
