@@ -1,0 +1,33 @@
+/dts-v1/;
+
+/ {
+	description = "OpenDot U-Boot for cannoli";
+	#address-cells = <1>;
+
+	images {
+		kernel-1 {
+			description = "OpenDot U-Boot";
+			data = /incbin/("u-boot.bin");
+			type = "kernel";
+			arch = "arm64";
+			os = "linux";
+			compression = "none";
+			load = <0x44e00000>;
+			entry = <0x44e00000>;
+
+			hash-1 {
+				algo = "sha256";
+			};
+		};
+	};
+
+	configurations {
+		default = "conf-1";
+
+		conf-1 {
+			description = "OpenDot U-Boot for cannoli";
+			kernel = "kernel-1";
+			anti-rollback-version = <2>;
+		};
+	};
+};
