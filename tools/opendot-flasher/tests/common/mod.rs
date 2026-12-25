@@ -82,6 +82,7 @@ pub fn copy_tree(from: &Path, to: &Path) {
 #[derive(Default)]
 pub struct Wire {
     pub corrupt: Vec<(u64, bool)>,
+    pub damage: Option<&'static str>,
     pub drop_after: Option<u64>,
     pub sent: u64,
     pub received: u64,
@@ -152,6 +153,13 @@ impl Port for PtyPort {
                     copy[(*at - sent) as usize] ^= 1;
                     flips += 1;
                 }
+            }
+            if let Some(text) = wire.damage
+                && let Some(at) = copy.windows(text.len()).position(|w| w == text.as_bytes())
+            {
+                copy[at + text.len() / 2] ^= 1;
+                flips += 1;
+                wire.damage = None;
             }
             wire.flipped += flips;
             wire.sent += copy.len() as u64;

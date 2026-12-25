@@ -20,8 +20,31 @@ fn flipped_bits_in_both_directions_are_found_and_sent_again() {
         }
     }
     let engine = bench.engine().unwrap();
-    bench.drive(&engine, Some("cold-a")).unwrap();
+    let mut refused = 0;
+    while let Err(stop) = bench.drive(&engine, Some("cold-a")) {
+        assert!(
+            matches!(stop.code.as_str(), "E_LINE" | "E_NOJOB") && refused < 6,
+            "{stop:?}"
+        );
+        refused += 1;
+    }
     assert!(bench.wire().flipped > 10, "{}", bench.wire().flipped);
+    assert_eq!(
+        written(&engine.snapshot().verified),
+        ["system_b", "boot_b", "cache"]
+    );
+}
+
+#[test]
+fn a_damaged_write_command_is_refused_and_the_step_can_be_repeated() {
+    let bench = stages().from("attach-1");
+    let engine = bench.engine().unwrap();
+    link(&engine, LinkKind::Serial).unwrap();
+    bench.wire().damage = Some("flash ");
+    let stop = bench.drive(&engine, Some("cold-a")).unwrap_err();
+    assert_eq!((stop.code.as_str(), bench.wire().flipped), ("E_LINE", 1));
+    assert!(written(&engine.snapshot().verified).is_empty());
+    bench.drive(&engine, Some("cold-a")).unwrap();
     assert_eq!(
         written(&engine.snapshot().verified),
         ["system_b", "boot_b", "cache"]
