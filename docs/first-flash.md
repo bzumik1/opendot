@@ -29,14 +29,17 @@ One page for the day of the session. Details and commands: [new unit](new-unit-s
 Stop, write nothing more and keep the output, if:
 
 - a SHA-256, a `VERIFIED` line or the comparison of a dump is missing or different;
-- `identify` reports any failure, above all another `anti-rollback-version`, BL2, TEE, SCP or MCUPM, or a `misc` whose first loader is not marked successful;
+- `identify` reports any failure, above all another `anti-rollback-version`, BL2, TEE, SCP or MCUPM, or a `misc` whose first loader is not marked successful, or names `b` as the first loader;
+- the unit has started from its NAND without a step that asks for it. Then the [rule for that](new-unit-session.md#an-unplanned-start-from-the-nand) comes first: a dump before `attach`, and `identify` again;
+- the dry run does not give slot B and `fit=ok`. Then the loaders are not written;
+- the first start is not slot B with the reason `normal`, `try-a` does not start slot A, or the unit does not come back in slot B. A unit with one working slot does not count as one with two;
 - the RAM flasher does not start twice in a row from cold, or a step needs a second attempt for a reason that nobody can name;
 - `cache` already has an OpenDot record, `userdata` does not mount, or `upd_marker` or `corrupted` is not 0;
 - the second copy of the backup has not been checked;
 - the host key at the first login is not the one made in advance;
 - someone proposes a command that is not in these pages.
 
-Before step 6 a stop costs nothing: the unit has only two new folders in `userdata`, and slot B is as saved. From step 6 on do not leave the unit there: finish the step, or go the way back.
+Before step 6 a stop costs nothing: the unit has only two new folders in `userdata`, and slot B is as saved. The exception is the practice in step 5: if it is interrupted, first finish the restore of `system_b` and `boot_b`. From step 6 on do not leave the unit there: finish the step, or go the way back.
 
 ## The largest open risk
 
@@ -46,10 +49,11 @@ It is not known whether BL2 starts the new pair of loaders. BL2 reads the pair f
 - **Not known:** whether BL2 accepts the containers of today. `opendot-uboot pack` builds them from its own plain template, with hashes and without a signature. No Echo has started one. It is also not known which signature BL2 checks, or whether a unit from the factory that was never unlocked is stricter than the test unit.
 - **If BL2 refuses the pair:** both loaders are OpenDot's, so nothing starts from the NAND, on any slot. There is no fallback. Only the RAM flasher over USB can repair the unit. Its window did not depend on `uboot_*` in any start seen so far.
 - **What to do then:** no more than two cold starts. Then start the flasher, take a dump before `attach`, and go the way back. Do not try other containers in this session.
+- **What it would mean for v1.0:** the package tools accept only a stamped pair of one fixed structure (`check_uboot.py`, `opendot-uboot`). If BL2 needs another structure, they cannot make such a pair. v1.0 can then not be installed until a separate change has been made, tested and reviewed, and both images have been built again.
 
 ## Way back
 
-`opendot-flash rollback factory` with the saved volumes, then `opendot-flash access undo` ([commands](new-unit-session.md#way-back-to-the-factory-state)). It needs the RAM flasher, so USB, until both slots have started. Afterwards the second slot, the trial and the boot counters are the first way back.
+`opendot-flash rollback factory` with the saved volumes, then `opendot-flash access undo` ([commands](new-unit-session.md#way-back-to-the-factory-state)). It needs the RAM flasher, so USB, until both slots have started. It has been shown on a synthetic NAND only, never on an Echo. Afterwards the second slot, the trial and the boot counters are the first way back.
 
 ## Files that stay private
 

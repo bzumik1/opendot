@@ -22,7 +22,7 @@ The [plan](non-usb-update-plan.md#36-option-b-one-usb-session) and the [session 
 ## Before the unit is opened
 
 - **Do not set it up.** No Wi-Fi, no Alexa app, no account. A unit that has been online may have updated itself, and a newer firmware can carry a higher `anti-rollback-version`, which no loader of OpenDot has. A unit that has never been online also has no credentials in its dump.
-- **A start of the factory system changes the NAND.** It may format `userdata`, write `misc` or mark a slot. It is harmless before the dump, but the dump counts only while no such start has come after it. If the Echo starts from its NAND after the dump, also through a missed window of BL2, make a new dump into a new folder.
+- **A start of the factory system changes the NAND.** It may format `userdata`, write `misc` or mark a slot. It is harmless before the dump, but the dump counts only while no such start has come after it. If the Echo starts from its NAND after the dump, also through a missed window of BL2, the rule for an [unplanned start](#an-unplanned-start-from-the-nand) applies.
 - **Approval.** The session removes Fire OS from both slots of a unit that has no other system. `CLAUDE.md` asks for Jakub's approval of exactly this, for this unit, in the thread that runs the session.
 
 ## Files made in advance
@@ -77,11 +77,23 @@ python3 $C fingerprint "$S/dump"
 | `anti-rollback-version` is 2, and nothing else, in both `uboot_*` and both `tee*` | with a higher one BL2 may refuse OpenDot's loader, which has 2. With a lower one the start of OpenDot's loader may burn the eFuse up to 2, a one-way step that needs its own approval |
 | `misc` has a record, and the loader that BL2 starts first is marked successful | only then does BL2 leave its counters alone. Otherwise every start uses up one of a few tries and is noted in `reserve_*`. OpenDot v1.0 never marks a loader, so even a good unit could run out of tries, and the way back does not restore `reserve_*` |
 
-**A failure is a stop, not a warning.** Nothing has been written, so close the unit or leave it as it is, keep the dump, and take the output to Jakub and the risk review. An unknown version is not known to be bad, but it is not tested either.
+**A failure is a stop, not a warning.** The tools have written nothing, but if the loader is not marked successful, each start from the NAND so far may have used a try and written `reserve_*`. So do not connect the power again until this is decided. Close the unit or leave it as it is, keep the dump, and take the output to Jakub and the risk review. An unknown version is not known to be bad, but it is not tested either.
+
+The line `misc: BL2 starts loader a` or `b` names the first loader. Note it: step 5 depends on it. `uboot_a` is the usual one. **With `b` stop as well** and take it to Jakub and the risk review: no unit has been seen that starts from `uboot_b`.
 
 Note the fingerprint. It identifies the unit: never commit or post it.
 
 The second reading of gate A4: `dump` reads every partition twice and compares. In addition the volumes of the next step are compared with the dump.
+
+### An unplanned start from the NAND
+
+Any start of the unit from its NAND that no step here asks for counts: a missed window of BL2, a power cut with the loader not armed, a cable that was moved. The factory system or its loader may then have written `misc`, and the mark that `identify` checked may be gone. Without it BL2 uses up tries and writes `reserve_*`, which no tool of the session restores. The rule holds at every step until the first start of step 6, also after the writes have begun:
+
+1. Stop, and remove the power. Do not repeat the step that was running.
+2. Start the flasher and take a raw dump into a new folder **before** `attach`.
+3. Run `identify` on it. It must end with `PASS: 0 failures` and name the same first loader.
+4. If nothing has been written yet, begin again with this dump at step 1, also with new saved volumes. If something has been written, keep the first dump and the first saved volumes, because they are the way back, and repeat the step that was running.
+5. If `identify` fails, write nothing more and take the output to Jakub and the risk review, also when the unit is half written. An interrupted write of `uboot_*` makes it fail as well: that is the same stop, with the power left off.
 
 ## 2. Save the volumes
 
@@ -149,7 +161,7 @@ opendot-flash write cache /run/kit/both BOTH_SHA256
 
 Then read both slots back once more with `opendot-flash verify`, and look at both copies of the record with `opendot-flash status`: sequence 2, active b, both bootable.
 
-**The dry run.** Leave the flasher and start the RAM build of the loader as in step 8 of the plan. `oem board:ab-dryrun` must give slot B and `fit=ok`. The RAM build carries no key, so this checks the hashes and not the signature. The signature was checked [before the session](signing-ceremony.md#7-build-and-pack-the-loader), against the loader that is written next: without that result do not go on. Start the flasher once more from power off. This also proves the USB path again directly before the loaders are written.
+**The dry run.** Leave the flasher and start the RAM build of the loader as in step 8 of the plan. `oem board:ab-dryrun` must give slot B and `fit=ok`. **Anything else is a stop: do not write the loaders.** The factory loaders are still in place, so go the [way back](#way-back-to-the-factory-state). The RAM build carries no key, so this checks the hashes and not the signature. The signature was checked [before the session](signing-ceremony.md#7-build-and-pack-the-loader), against the loader that is written next: without that result do not go on. Start the flasher once more from power off. This also proves the USB path again directly before the loaders are written.
 
 ```sh
 opendot-flash attach UNIT_SHA256
@@ -162,14 +174,14 @@ opendot-flash write-pair /run/kit/uboot_a.fit UBOOT_A_SHA256 /run/kit/uboot_b.fi
 |---|---|---|
 | slot B, or the first record | the factory loader starts what its own record in `misc` names. That can be the damaged slot | start the flasher and repeat the command |
 | slot A, or the second record | the factory loader meets OpenDot slots. Not tested, assume that it does not start | the same |
-| `uboot_a` | BL2 may use `uboot_b`, the factory loader, or nothing | the same, `write-pair` begins again |
+| `uboot_a` | nothing starts. BL2 starts `uboot_a`, which is marked successful, again and again and does not fall back to `uboot_b` ([what BL2 does](uboot-wifi-ota.md)) | the same, `write-pair` begins again |
 | `uboot_b` | `uboot_a` is complete, OpenDot may start | the same, before anything else |
 
-In all four cases the flasher over USB is the repair. That is why the session must not begin with a USB path that works only sometimes. After a cut do not let the unit start from its NAND to see what happens: arm the loader for BL2 first.
+In all four cases the flasher over USB is the repair. That is why the session must not begin with a USB path that works only sometimes. After a cut do not let the unit start from its NAND to see what happens: arm the loader for BL2 first. If it has started all the same, the rule for an [unplanned start](#an-unplanned-start-from-the-nand) applies.
 
 ## 6. The first starts
 
-1. Leave the flasher, remove the power for 10 s, start cold with no loader armed. The unit must start slot B, reason `normal`, not a trial. This is also the first start on hardware of a loader that checks signatures.
+1. Leave the flasher, remove the power for 10 s, start cold with no loader armed. The unit must start slot B, reason `normal`, not a trial. This is also the first start on hardware of a loader that checks signatures. **Slot A or another reason is a stop:** the records were not read as written. Start the flasher, take a dump before `attach`, and go the way back or ask Jakub.
 2. Log in with the pin made in advance:
 
    ```sh
@@ -178,17 +190,17 @@ In all four cases the flasher over USB is the repair. That is why the session mu
 
    Another host key means another device: stop.
 3. Check slot, sequence 2, kernel, build id, the `opendot,fit-sha256` of the FIT, the guard text, Wi-Fi, API, microphones, and that nothing opened the speaker.
-4. If the unit cannot be reached within 10 minutes: remove the power for 10 s and start cold once more. No third start: one possible reason is that BL2 refuses the new loaders ([the largest open risk](first-flash.md#the-largest-open-risk)), and more starts repair nothing. If the second start fails too, start the flasher, take a dump **before** `attach`, and decide between a repair and the way back.
+4. If the unit cannot be reached within 10 minutes: remove the power for 10 s and start cold once more. No third start: one possible reason is that BL2 refuses the new loaders ([the largest open risk](first-flash.md#the-largest-open-risk)), and more starts repair nothing. If the second start fails too, start the flasher, take a dump **before** `attach`, and go the [way back](#way-back-to-the-factory-state). Do not try other containers in this session.
 5. Two more cold starts of slot B.
-6. `/usr/sbin/opendot-ota-restart try-a`. Make the same checks in slot A, let the trial end, and see that the unit comes back in slot B. A cold start after it must give slot B too.
+6. `/usr/sbin/opendot-ota-restart try-a`. Make the same checks in slot A, let the trial end, and see that the unit comes back in slot B. A cold start after it must give slot B too. **If the trial does not start slot A, or the unit does not come back in slot B, stop.** The unit then has one working slot, not two: it still has no way back but USB. Keep the logs, do not repeat the trial, and take it to Jakub and the risk review.
 
-Now both slots have started, and the unit has its first fallback without USB. **Keep USB connected.** [Checks 0 to 7](usb-session-procedures.md#checks-0-to-6), the updates over Wi-Fi and gates C to E come after that and decide about sealing.
+Only when all of this has passed have both slots started, and the unit has its first fallback without USB. **Keep USB connected.** [Checks 0 to 7](usb-session-procedures.md#checks-0-to-6), the updates over Wi-Fi and gates C to E come after that and decide about sealing.
 
 For the comparisons of raw dumps in those checks use the names in this session: the backup is `$S/dump`, and the option `--flashed uboot_a,uboot_b,table` stands for the writes of step 5.
 
 ## Way back to the factory state
 
-It works from any point of the session, as long as the RAM flasher starts.
+It is made to work from any point of the session, as long as the RAM flasher starts. **It has been shown only on the synthetic NAND of the [lab](usb-flasher-kit.md#the-dry-run)**, with power cuts at every kind of step. On a real Echo only the restores of the stock `boot_a` and `boot_b` have been done ([Drill B and T10](mainline-uboot.md)), by hand and not with this command; no Echo has got back `uboot_*`, `system_*` or a whole factory state.
 
 ```sh
 opendot-flash attach UNIT_SHA256
@@ -197,10 +209,12 @@ opendot-flash rollback factory /run/kit/back/SHA256SUMS SUMS_SHA256
 
 `uboot_a.bin` and `uboot_b.bin` must lie beside the list. Then the command names each volume and its order: `system_b`, `boot_b`, `system_a`, `boot_a`, `cache`, `uboot_b`, `uboot_a`, `userdata`. If only `uboot_b` holds a sound loader, `uboot_a` comes before it: follow the order that the command prints. The loaders come last: until then OpenDot's loader is the one that BL2 finds. Send each saved file and give `opendot-flash rollback NAME FILE SHA256`. After a power cut begin again with the first line.
 
+**Before the first `provision`** there is no backup of `userdata/opendot`, so the rollback cannot do its last step, `userdata`, and `access undo` is refused while a rollback is in progress. When `uboot_*` are done, leave the flasher, start it again from power off, `attach`, and go on with `access undo`.
+
 After `userdata`:
 
 ```sh
 opendot-flash access undo /run/kit/access
 ```
 
-Then all seven volumes are as saved, `opendot/` and `techo5-linux/` are gone, and a cold start must give the factory system. **This returns the contents, not each block of the NAND**: places, erase counters and the volume table differ from the dump. `tee*`, `scp_*`, `mcupm_*`, `idme_nand`, `persist`, `misc` and BL2 are never written by the tools of this session, so they need no way back, and there is no tool for them. For `misc` and `reserve_*` this holds only because `identify` has found the first loader marked successful: BL2 then does not count its starts.
+Then all seven volumes are as saved, `opendot/` and `techo5-linux/` are gone, and a cold start should give the factory system; no Echo has shown this yet. **This returns the contents, not each block of the NAND**: places, erase counters and the volume table differ from the dump. `tee*`, `scp_*`, `mcupm_*`, `idme_nand`, `persist`, `misc` and BL2 are never written by the tools of this session, so they need no way back, and there is no tool for them. For `misc` and `reserve_*` this holds only because `identify` has found the first loader marked successful: BL2 then does not count its starts.

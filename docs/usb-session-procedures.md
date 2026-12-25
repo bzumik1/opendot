@@ -98,7 +98,7 @@ Do this **twice from a cold start** (gate A2 of the [safety audit](ota-safety-au
    python3 send_bl2_ram.py uboot-phase4b-ram-bl2.img; echo "exit $?"
    ```
 
-3. **Connect the power within 25 s.** The loader waits only 35 s, and the window of BL2 opens about 5 s after power-on and stays for only 0.6 s. If the time has run out, remove the power, wait 10 s and start the loader again. Required at the end: `[bl2] D5 accepted! Image running in RAM.` and `exit 0`. On a Mac allow the new accessory when macOS asks. If the loader has sent nothing, cut the power and begin again at 1: the Echo has then started from its NAND, and nothing has changed.
+3. **Connect the power within 25 s.** The loader waits only 35 s, and the window of BL2 opens about 5 s after power-on and stays for only 0.6 s. If the time has run out, remove the power, wait 10 s and start the loader again. Required at the end: `[bl2] D5 accepted! Image running in RAM.` and `exit 0`. On a Mac allow the new accessory when macOS asks. If the loader has sent nothing, cut the power and begin again at 1: the Echo has then started from its NAND. On a unit that already runs OpenDot this changes nothing that matters here. On a new unit it is an [unplanned start](new-unit-session.md#an-unplanned-start-from-the-nand), with a rule of its own.
 4. The RAM U-Boot appears as `18d1:4ee0`. Look before you start anything:
 
    ```sh
@@ -169,7 +169,7 @@ Still in the second start, and **UBI has not been attached since power-on**.
    ```
 
    Required: `ro_mode 0`, the known number of bad blocks, `upd_marker 0 corrupted 0` for all 17 volumes, the expected `unit`, and a `cache:` line with a record. `no valid record` is normal only for a unit that never had OpenDot; note what it says. From this moment the raw NAND may differ from the dump: UBI may move and erase blocks by itself.
-4. **The loaders and `misc`**, still on the Echo:
+4. **The loaders and `misc`**, still on the Echo. A [new unit](new-unit-session.md#2-save-the-volumes) skips `bench save`, because it has no known loaders to compare with; the copies of `uboot_*` from step 5 are enough:
 
    ```sh
    opendot-flash bench save /run/bench
@@ -183,7 +183,7 @@ Still in the second start, and **UBI has not been attached since power-on**.
    python3 $T save "$S/volumes"
    ```
 
-   `save` only reads. It fetches `boot_a`, `boot_b`, `system_a`, `system_b` and `cache` as whole volumes, about 295 MB, and the Echo hashes each one a second time. It must print `VERIFIED` for all five. If it is interrupted, run the same command again; after a restart of the Echo it wants a new folder.
+   `save` only reads. It fetches `boot_a`, `boot_b`, `system_a`, `system_b`, `cache`, `uboot_a` and `uboot_b` as whole volumes, about 300 MB, and the Echo hashes each one a second time. It must print `VERIFIED` for all seven. If it is interrupted, run the same command again; after a restart of the Echo it wants a new folder.
 6. **Compare the files with the dump.** They were read in two different ways, the dump without UBI and the volumes through it:
 
    ```sh
@@ -193,7 +193,7 @@ Still in the second start, and **UBI has not been attached since power-on**.
    (cd "$S/bench" && grep -v idme_nand SHA256SUMS | sha256sum -c -)
    ```
 
-   The five volumes must be `SAME` and every line `OK`. Compare `boot_*`, `system_*` and `uboot_*` with the known hashes too; those of the images cover only the first part of a volume ([recovery limits](recovery-limits.md)).
+   The seven volumes must be `SAME` and every line `OK`. Compare `boot_*`, `system_*` and `uboot_*` with the known hashes too; those of the images cover only the first part of a volume ([recovery limits](recovery-limits.md)).
 7. **A copy on a second disk**, checked there:
 
    ```sh
@@ -269,7 +269,7 @@ Required: the guard text of a committed boot (`cache boot_X system_X`, X the slo
 
 ### Check 0: USB works
 
-Steps 1 and 2 above, and the [practised restore](#practise-one-restore) in step 4 of the plan. It passes with two cold starts of the flasher, a verified dump, five volumes that are the same in the dump, and one system and boot volume that were really written back and read back, after which the unit started.
+Steps 1 and 2 above, and the [practised restore](#practise-one-restore) in step 4 of the plan. It passes with two cold starts of the flasher, a verified dump, seven volumes that are the same in the dump, and one system and boot volume that were really written back and read back, after which the unit started.
 
 ### Check 1: install and start
 
