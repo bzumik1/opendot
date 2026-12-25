@@ -17,7 +17,7 @@ The [plan](non-usb-update-plan.md#36-option-b-one-usb-session) and the [session 
 | the trial of B with a return after 900 s | needs the OpenDot loader | the first start is a normal start of B. The trial comes after it, with slot A |
 | records with sequence 8, 9, 10 and 1000 | `cache` has no OpenDot record | sequence 1 and 2, both only with v1.0 |
 | `rollback begin`, which reads a record | no record | `opendot-flash rollback factory` with the saved volumes of this unit |
-| `bench save` for the loaders | may refuse, because the BL2 record of a unit that never started is not marked successful | `transfer.py save` saves the loaders too |
+| `bench save` for the loaders | not used here | `transfer.py save` saves the loaders too. A unit whose BL2 record is not marked successful, for which `bench save` refuses, already stops at `identify` |
 
 ## Before the unit is opened
 
@@ -101,6 +101,14 @@ python3 $C volumes "$S/dump" "$S/volumes"
 
 All seven volumes must be `SAME`: `boot_*`, `system_*`, `uboot_*` and `cache`. Copy the whole folder to an encrypted second disk and check it there. **Go on only when both copies have been checked: these files are the only way back to the factory system.**
 
+Then let the tool check that it would accept them, before anything is written. Send `SHA256SUMS`, `uboot_a.bin` and `uboot_b.bin` of the save into one folder with `transfer.py put`:
+
+```sh
+opendot-flash rollback factory /run/kit/back/SHA256SUMS SUMS_SHA256
+```
+
+It must print `factory rollback order`. It has then checked the unit and both factory loaders, and has written nothing to the NAND. **`REFUSED` is a stop:** without this command there is no way back. Afterwards leave the flasher and start it again from power off, which ends the rollback, and attach once more. Do not let the unit start from its NAND in between.
+
 ## 3. Files of the unit
 
 Send the two folders with `transfer.py put`, then on the Echo:
@@ -120,7 +128,7 @@ opendot-flash provision /run/kit/stage /run/backup.tar
 Gate B2, while the factory loader and slot A are untouched:
 
 1. Write `system_b` and `boot_b` of v1.0 as in the next step.
-2. `opendot-flash rollback factory SUMS SHA256`, then its first two steps, `system_b` and `boot_b`, with the saved files. Both must print `writing` and `VERIFIED` with the full size of the volume.
+2. `opendot-flash rollback factory /run/kit/back/SHA256SUMS SUMS_SHA256`, then its first two steps, `system_b` and `boot_b`, with the saved files. Both must print `writing` and `VERIFIED` with the full size of the volume.
 3. Leave the flasher, remove the power for 10 s and start the flasher again. This ends the rollback that has begun.
 
 The old plan starts the unit after this. **Here it is not started:** that start would run the factory system, change the NAND and show only that slot A, which was not touched, still works. What is shown is that the saved files can be written and read back.
@@ -184,10 +192,10 @@ It works from any point of the session, as long as the RAM flasher starts.
 
 ```sh
 opendot-flash attach UNIT_SHA256
-opendot-flash rollback factory /run/kit/SHA256SUMS SUMS_SHA256
+opendot-flash rollback factory /run/kit/back/SHA256SUMS SUMS_SHA256
 ```
 
-Then the command names each volume and its order: `system_b`, `boot_b`, `system_a`, `boot_a`, `cache`, `uboot_b`, `uboot_a`, `userdata`. The loaders come last: until then OpenDot's loader is the one that BL2 finds. Send each saved file and give `opendot-flash rollback NAME FILE SHA256`. After a power cut begin again with the first line.
+`uboot_a.bin` and `uboot_b.bin` must lie beside the list. Then the command names each volume and its order: `system_b`, `boot_b`, `system_a`, `boot_a`, `cache`, `uboot_b`, `uboot_a`, `userdata`. The loaders come last: until then OpenDot's loader is the one that BL2 finds. Send each saved file and give `opendot-flash rollback NAME FILE SHA256`. After a power cut begin again with the first line.
 
 After `userdata`:
 
