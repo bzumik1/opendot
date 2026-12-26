@@ -1,5 +1,4 @@
 #!/bin/sh
-# SPDX-License-Identifier: GPL-2.0-only
 
 CARD=0
 
@@ -12,7 +11,7 @@ value() {
 }
 
 start() {
-	if ! grep -q 'mt-snd-card' /proc/asound/cards 2> /dev/null; then
+	if ! grep -q '^[[:space:]]*0[[:space:]].*mt-snd-card' /proc/asound/cards 2> /dev/null; then
 		log "no sound card, playback stays off"
 		return 0
 	fi

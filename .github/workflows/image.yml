@@ -73,6 +73,8 @@ jobs:
           fit=$images/cannoli-612-unsigned.itb
           python tools/check_boot_a.py "$fit" --image "$images/cannoli-612-Image" --dtb "$images/mt8519-amazon-cannoli-ro.dtb"
           python -B tools/test_check_boot_a.py "$fit"
+      - name: Test amplifier limits and mixer helper
+        run: tools/test-audio.sh
       - uses: actions/upload-artifact@v7
         with:
           name: opendot-cannoli
