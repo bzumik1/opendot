@@ -1,8 +1,10 @@
 # Wi-Fi recovery without a reboot
 
+The `S42wifirecover` and `opendot-wifi-recover` scripts are licensed under GPL-2.0-only.
+
 `opendot-wifi-recover` (started by `S42wifirecover`) brings `wlan0` back after a lost association and refreshes the DHCP lease afterwards, without rebooting, without restart loops and without writing any Wi-Fi configuration. It does not change `opendot-watchdogd`.
 
-**Depends on PR #22** (`8810a57` or later): PR #22's watchdog feeds committed boots on local liveness (`wlan0` exists, `wpa_supplicant` and `udhcpc` run, port 22 listens) and reboots once after 3600 s without the network. The watchdog on `main` (`a4838b5`) resets 60 s after the network goes, so with it a Wi-Fi outage reboots the unit before recovery could act, and recovery has nothing to add. This PR is therefore stacked on PR #22's branch and must not merge before it. At run time the supervisor checks that the running `opendot-watchdogd` carries PR #22's message `network lost for … s, rebooting once` (read from `/proc/<pid>/exe`); without it, it only logs (`watchdog with AP-independent feeding (PR #22) not found; observing only`).
+**Watchdog dependency.** PR #22 changed committed boots to feed the watchdog on local liveness. After the network has been up and then gone for 3600 s the supervisor requests an orderly reboot. At run time the supervisor checks that the running `opendot-watchdogd` carries PR #22's message `network lost for … s, rebooting once` (read from `/proc/<pid>/exe`); without it, it only logs (`watchdog with AP-independent feeding (PR #22) not found; observing only`).
 
 ## The bench runs (2026-12-18, USB bench unit)
 
@@ -75,6 +77,8 @@ The supervisor checks every 15 s. It acts only when `S41wifi`'s connect step has
 | `wpa_cli reassociate` | 120 s | every 300 s | none (no-op cost) |
 | `wpa_cli scan` (reply logged: `OK` or `FAIL-BUSY`) | 60 s | every 60 s | none (no-op cost) |
 
+Before bringing the interface down, the supervisor records a pending restoration in the state file. If bringing it up fails, it retries on later checks even if the supplicant now reports `INTERFACE_DISABLED`. A hold defers that retry. An interface disabled independently of a cycle stays disabled.
+
 An episode ends when `wlan0` is associated again. Because the cheap actions repeat, a radio that comes back during a long outage is retried within 300 s at the latest, even after the restart budget is spent: in the offline test of the bench case, an access point returning 900 s into a stuck scan is associated again 300 s later. PR #22's reboot after 3600 s stays the last resort.
 
 **Restarts.** A restart is skipped, and logged with its reason, when:
@@ -83,11 +87,11 @@ An episode ends when `wlan0` is associated again. Because the cheap actions repe
 - `wpa_supplicant` is not running;
 - the networks in memory differ from `/run/wifi/wpa_supplicant.conf` in number, quoted SSIDs or `[DISABLED]` flags.
 
-The last check means a change made at run time (`set_network`, `disable_network`, a simulation like c1) is never undone by a restart. Otherwise the old process is stopped by its PID file (checked against `/proc/<pid>/comm`), awaited for up to 10 s, and a new one is started from the unchanged runtime file with `S41wifi`'s command line. Up to 3 attempts are made, each bounded to 5 s plus 1 s for its PID file, so `wpa_supplicant` is missing for at most about 20 s (the bounded polls add up to a second per attempt). That is inside the watchdog's 60 s tolerance with its 5 s checks. `udhcpc` is never stopped.
+The comparison pairs each unique quoted SSID with its disabled flag. Duplicate or unsupported entries prevent a restart. If status stops responding, the supervisor requires a match at its last successful status check. This protects changes it has already observed. A runtime change made after that check can still be lost on restart. A hold is needed before changing runtime settings. Otherwise the old process is stopped by its PID file (checked against `/proc/<pid>/comm`), awaited for up to 10 s, and a new one is started from the unchanged runtime file with `S41wifi`'s command line. Up to 3 attempts are made, each bounded to 5 s plus 1 s for its PID file, so `wpa_supplicant` is missing for at most about 20 s (the bounded polls add up to a second per attempt). That is inside the watchdog's 60 s tolerance with its 5 s checks. `udhcpc` is never stopped.
 
 **Remaining risk of a restart.** If all three starts fail, `wpa_supplicant` is missing; PR #22's watchdog stops feeding 60 s later and the hardware watchdog resets the unit. The supervisor logs this to the kernel log (and so to pstore), spends the boot's restart budget so it never tries again in that boot, and does not try to start `wpa_supplicant` itself any further, because that would weaken the watchdog's check. Such a reset counts as a failed boot for Design A (`FAIL_COUNT` + 1, cleared after 600 s with the network up in a later boot). It needs a stuck Wi-Fi episode of at least 600 s and a `wpa_supplicant` that then cannot start, a state in which the unit is unreachable anyway. If it repeats on every boot, Design A falls back to the other slot, which is the intended outcome for a slot whose `wpa_supplicant` cannot start.
 
-**DHCP.** When `wlan0` becomes associated again after a disassociated check, `udhcpc` gets `SIGUSR1` (renew) once, so a lease from before the outage is confirmed or replaced and a default route removed by a link cycle comes back. While associated without a usable lease (IPv4 address, default route on `wlan0`, and the gateway answering ARP when BusyBox `arping` exists): `SIGUSR1` after 60 s, `SIGUSR2` + `SIGUSR1` (release and discover) after 180 s (this covers a lost ACK), then `SIGUSR1` every 30 min.
+**DHCP.** When `wlan0` becomes associated again after a disassociated check, `udhcpc` gets `SIGUSR1` (renew) once, so a lease from before the outage is confirmed or replaced and a default route removed by a link cycle comes back. While associated without a usable lease (IPv4 address, default route on `wlan0`, and the gateway answering ARP when BusyBox `arping` exists): `SIGUSR1` after 60 s, `SIGUSR2` after 180 s and `SIGUSR1` on the next check (release and discover in separate steps so both signals are not pending together), then `SIGUSR1` every 30 min.
 
 **What it never does:** reboot, reload or unbind the driver, write `/etc/wpa_supplicant/wpa_supplicant.conf` or the runtime copy, use `set_network`, `add_network`, `remove_network`, `enable_network`, `disable_network`, `reconfigure` or `save_config`, start a second `udhcpc`, restart a daemon that died on its own, or touch `/run/opendot/reachable`.
 
@@ -125,7 +129,8 @@ The cases:
 - empty air;
 - a 2 h access-point outage;
 - a visible network that does not associate;
-- the c1 simulation (an in-memory change; no restart);
+- the c1 simulation, a known runtime change followed by a silent supplicant, and disabled flags swapped between two networks (no restart);
+- a failed link restoration and a retry after the hold clears;
 - a file-swap simulation (restarts allowed, the outage survives them);
 - a disabled or disconnected network, and an interface taken down;
 - three failed starts, and a `wpa_supplicant` that does not stop;

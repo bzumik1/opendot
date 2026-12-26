@@ -41,6 +41,11 @@ case "\$*" in
 "-4 addr show dev wlan0") [ -e "\$T/ipv4" ] && echo "    inet 192.0.2.10/24 brd 192.0.2.255 scope global wlan0" ;;
 "link set wlan0 down") printf 'Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\n' > "\$T/proc/net/route" ;;
 "link set wlan0 up")
+	if [ -e "\$T/fail_once" ]; then
+		rm "\$T/fail_once"
+		echo INTERFACE_DISABLED > "\$T/wpa/state"
+		exit 1
+	fi
 	if [ -e "\$T/ap_back" ]; then
 		echo COMPLETED > "\$T/wpa/state"
 		printf '00:11:22:33:44:55\t2412\t-50\t[WPA2-PSK-CCMP][ESS]\t%s\n' "$SSID" > "\$T/wpa/scan"
@@ -111,7 +116,7 @@ setup() {
 	mkdir -p "$T/run" "$T/proc/net" "$T/proc/1" "$T/proc/100" "$T/proc/200" "$T/wpa" "$T/sys/wlan0"
 	export T
 	echo opendot-watchdo > "$T/proc/1/comm"
-	printf 'ELF...opendot-watchdogd: network lost for %%d s, rebooting once...' > "$T/proc/1/exe"
+	printf 'ELF\000opendot-watchdogd: network lost for %%d s, rebooting once...' > "$T/proc/1/exe"
 	echo wpa_supplicant > "$T/proc/100/comm"
 	echo udhcpc > "$T/proc/200/comm"
 	echo 100 > "$T/run/wpa_supplicant.pid"
@@ -305,6 +310,45 @@ check "reason logged" "$(logged 'networks in memory differ from the runtime file
 check_le "link cycles still run" 9 "$(count '^ip link set wlan0 down')"
 common_checks
 
+CASE=failed-link-restoration
+setup
+scans_stuck
+touch "$T/fail_once" "$T/ap_back"
+at 615
+at 915
+check "failed to restore the link" "$(cat "$T/wpa/state")" INTERFACE_DISABLED
+touch "$T/run/recover-hold"
+at 930
+check "hold defers the retry" "$(count '^ip link set wlan0 up')" 1
+rm "$T/run/recover-hold"
+at 945
+at 960
+check "restore retried" "$(count '^ip link set wlan0 up')" 2
+check "connected after retry" "$(cat "$T/wpa/state")" COMPLETED
+check "lease renewed" "$(count '^kill -USR1 200$')" 1
+common_checks
+
+CASE=changed-network-then-unresponsive
+setup
+scans_stuck
+printf '0\t%s\tany\t\n' "$ABSENT" > "$T/wpa/networks"
+at 615
+touch "$T/wpa/hung"
+at 1215
+check "no restart after a known runtime change" "$(count '^kill 100$')" 0
+common_checks
+
+CASE=swapped-disabled-flags
+setup
+echo ASSOCIATING > "$T/wpa/state"
+printf 'network={\nssid="%s"\ndisabled=1\n}\nnetwork={\nssid="%s"\n}\n' "$SSID" "$OTHER" > "$T/run/wpa_supplicant.conf"
+cfg_sum=$(cksum < "$T/run/wpa_supplicant.conf")
+printf '0\t%s\tany\t\n1\t%s\tany\t[DISABLED]\n' "$SSID" "$OTHER" > "$T/wpa/networks"
+at 615
+at 1215
+check "disabled flag must match each network" "$(count '^kill 100$')" 0
+common_checks
+
 CASE=file-swap-simulation-survives-restart
 setup
 write_conf "$ABSENT"
@@ -380,7 +424,9 @@ renewed=$(cut -d' ' -f1 "$T/run/recover.log" | sed -n "$(grep -n 'renewing the l
 run_until 990 $((renewed + 165)) 15
 check "no release before 180 s" "$(count '^kill -USR2 200$')" 0
 touch "$T/dhcp_ack"
-run_until $((renewed + 180)) $((renewed + 240)) 15
+at $((renewed + 180))
+check "renew waits for a separate step after release" "$(count '^kill -USR1 200$')" 1
+run_until $((renewed + 195)) $((renewed + 240)) 15
 check "release and renew after the lost ACK" "$(count '^kill -USR2 200$')" 1
 check "route restored" "$(grep -c '^wlan0' "$T/proc/net/route")" 1
 check "recovery logged" "$(logged 'lease and gateway usable again')" 1
