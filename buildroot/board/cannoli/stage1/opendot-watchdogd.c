@@ -13,13 +13,18 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/ioctl.h>
+#include <sys/reboot.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
 enum {
 	GRACE_SECONDS = 180,
 	TOLERANCE_SECONDS = 60,
+	TRIAL_DEADLINE_SECONDS = 300,
+	CLEAR_AFTER_SECONDS = 600,
+	NET_LOST_SECONDS = 3600,
 	CHECK_SECONDS = 5,
 	TIMEOUT_SECONDS = 30,
 	SSH_PORT = 22,
@@ -28,6 +33,9 @@ enum {
 
 static const char *const IFACE = "wlan0";
 static const char *const FAIL_COUNT_PATH = "firmware/devicetree/base/chosen/opendot,fail-count";
+static const char *const TRIAL_PATH = "firmware/devicetree/base/chosen/opendot,trial";
+static const char *const SLOT_PATH = "firmware/devicetree/base/chosen/opendot,slot";
+static const char *const CONFIRM_PATH = "1/root/run/opendot/reachable";
 static const char *const BOOTSTATE_DRIVER_PATH = "bus/platform/drivers/opendot-bootstate";
 static int kmsg = -1;
 
@@ -124,35 +132,91 @@ static bool listens(int proc, const char *path, unsigned int port)
 	return found;
 }
 
-static const char *health(int proc)
+static bool iface_exists(void)
 {
-	if (!link_up())
-		return "wlan0 is down or has no carrier";
-	if (!has_ipv4())
-		return "wlan0 has no IPv4 address";
-	if (!has_default_route(proc))
-		return "no default route on wlan0";
+	struct ifreq ifr;
+
+	return iface_ioctl(SIOCGIFFLAGS, &ifr);
+}
+
+static bool process_running(int proc, const char *name)
+{
+	char path[32], comm[32];
+	struct dirent *entry;
+	bool found = false;
+	DIR *dir;
+	FILE *f;
+	int fd;
+
+	fd = dup(proc);
+	if (fd < 0)
+		return false;
+	dir = fdopendir(fd);
+	if (!dir) {
+		close(fd);
+		return false;
+	}
+	rewinddir(dir);
+	while (!found && (entry = readdir(dir))) {
+		if (entry->d_name[0] < '1' || entry->d_name[0] > '9')
+			continue;
+		if (snprintf(path, sizeof(path), "%s/comm", entry->d_name) >= (int)sizeof(path))
+			continue;
+		f = open_proc(proc, path);
+		if (!f)
+			continue;
+		if (fgets(comm, sizeof(comm), f)) {
+			comm[strcspn(comm, "\n")] = '\0';
+			found = strcmp(comm, name) == 0;
+		}
+		fclose(f);
+	}
+	closedir(dir);
+	return found;
+}
+
+static const char *alive(int proc)
+{
+	if (!iface_exists())
+		return "wlan0 does not exist";
+	if (!process_running(proc, "wpa_supplicant"))
+		return "wpa_supplicant is not running";
+	if (!process_running(proc, "udhcpc"))
+		return "udhcpc is not running";
 	if (!listens(proc, "net/tcp", SSH_PORT) && !listens(proc, "net/tcp6", SSH_PORT))
 		return "nothing listens on port 22";
 	return NULL;
 }
 
-static uint32_t read_fail_count(int sys)
+static bool network_up(int proc)
+{
+	return link_up() && has_ipv4() && has_default_route(proc);
+}
+
+static bool confirmed(int proc)
+{
+	struct stat st;
+
+	return fstatat(proc, CONFIRM_PATH, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(st.st_mode);
+}
+
+static bool read_chosen_u32(int sys, const char *path, uint32_t *value)
 {
 	unsigned char cell[5];
 	ssize_t n;
 	int fd;
 
 	if (sys < 0)
-		return 0;
-	fd = openat(sys, FAIL_COUNT_PATH, O_RDONLY | O_CLOEXEC);
+		return false;
+	fd = openat(sys, path, O_RDONLY | O_CLOEXEC);
 	if (fd < 0)
-		return 0;
+		return false;
 	n = read(fd, cell, sizeof(cell));
 	close(fd);
 	if (n != 4)
-		return 0;
-	return (uint32_t)cell[0] << 24 | (uint32_t)cell[1] << 16 | (uint32_t)cell[2] << 8 | (uint32_t)cell[3];
+		return false;
+	*value = (uint32_t)cell[0] << 24 | (uint32_t)cell[1] << 16 | (uint32_t)cell[2] << 8 | (uint32_t)cell[3];
+	return true;
 }
 
 static bool skip_driver_entry(const char *name)
@@ -201,8 +265,9 @@ int main(void)
 	int timeout = TIMEOUT_SECONDS;
 	int wdt, proc, sys, null;
 	const char *last = "";
-	long last_healthy = 0;
-	uint32_t fail_count;
+	long last_alive = 0, net_since = -1, net_lost_since = -1;
+	uint32_t fail_count = 0, trial_cell;
+	bool trial, trial_valid, is_confirmed = false, expired = false, net_seen = false;
 	bool clear_pending, clear_failed = false;
 	pid_t pid;
 
@@ -220,8 +285,12 @@ int main(void)
 	sys = open("/sys", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 	if (sys < 0)
 		say("cannot open /sys");
-	fail_count = read_fail_count(sys);
+	read_chosen_u32(sys, FAIL_COUNT_PATH, &fail_count);
 	clear_pending = fail_count > 0;
+	trial_valid = read_chosen_u32(sys, TRIAL_PATH, &trial_cell) && trial_cell <= 1;
+	trial = !trial_valid || trial_cell != 0;
+	if (!trial_valid && sys >= 0 && faccessat(sys, SLOT_PATH, F_OK, 0) == 0)
+		say("WARNING: /chosen has opendot,slot but no valid opendot,trial; treating this boot as a trial");
 	if (ioctl(wdt, WDIOC_SETTIMEOUT, &timeout) != 0)
 		ioctl(wdt, WDIOC_GETTIMEOUT, &timeout);
 	ioctl(wdt, WDIOC_KEEPALIVE, 0);
@@ -248,41 +317,81 @@ int main(void)
 	}
 	if (chdir("/") != 0)
 		say("cannot change to /");
-	say("timeout %d s; fed for %d s after boot, then while wlan0 has carrier, IPv4 and a default route and port 22 listens, "
-	    "with %d s of tolerance", timeout, GRACE_SECONDS, TOLERANCE_SECONDS);
+	say("timeout %d s; fed for %d s after boot, then while wlan0 exists, wpa_supplicant and udhcpc run and port 22 "
+	    "listens, with %d s of tolerance", timeout, GRACE_SECONDS, TOLERANCE_SECONDS);
+	if (trial)
+		say("trial boot: needs a remote confirmation within %d s", TRIAL_DEADLINE_SECONDS);
+	else
+		say("committed boot");
 
 	for (;;) {
-		long now = uptime_seconds();
-		const char *problem = health(proc);
+		long now;
+		const char *problem = alive(proc);
+		bool net = !problem && network_up(proc);
+		bool marker = trial && !is_confirmed && !expired && confirmed(proc);
+		bool feed;
 		const char *state;
 
+		now = uptime_seconds();
 		if (!problem)
-			last_healthy = now;
-		if (!problem && clear_pending) {
+			last_alive = now;
+		if (marker && now < TRIAL_DEADLINE_SECONDS) {
+			is_confirmed = true;
+			say("confirmed at %ld s", now);
+		}
+		if (net) {
+			if (net_since < 0) {
+				net_since = now;
+				say("network up");
+			}
+			net_seen = true;
+			net_lost_since = -1;
+		} else {
+			if (net_since >= 0)
+				say("network lost");
+			net_since = -1;
+			if (net_seen && net_lost_since < 0)
+				net_lost_since = now;
+		}
+		if (clear_pending && net && now - net_since >= CLEAR_AFTER_SECONDS && (!trial || is_confirmed)) {
 			if (clear_fail_count(sys)) {
 				say("cleared fail count %u", (unsigned int)fail_count);
 				clear_pending = false;
 			} else if (!clear_failed) {
-				say("cannot clear fail count %u, retrying while healthy", (unsigned int)fail_count);
+				say("cannot clear fail count %u, retrying while the network is up", (unsigned int)fail_count);
 				clear_failed = true;
 			}
 		}
-		if (now < GRACE_SECONDS)
-			state = problem ? "starting" : "healthy";
-		else if (!problem)
-			state = "healthy";
-		else if (now - last_healthy < TOLERANCE_SECONDS)
-			state = problem;
-		else
-			state = NULL;
+		if (trial && !is_confirmed && now >= TRIAL_DEADLINE_SECONDS)
+			expired = true;
 
-		if (state)
+		if (expired) {
+			feed = false;
+			state = "trial not confirmed by 300 s, not feeding";
+		} else if (now < GRACE_SECONDS) {
+			feed = true;
+			state = problem ? "starting" : "alive";
+		} else if (!problem) {
+			feed = true;
+			state = "alive";
+		} else if (now - last_alive < TOLERANCE_SECONDS) {
+			feed = true;
+			state = problem;
+		} else {
+			feed = false;
+			state = "not alive too long, not feeding";
+		}
+
+		if (feed)
 			ioctl(wdt, WDIOC_KEEPALIVE, 0);
-		else
-			state = "unhealthy too long, not feeding";
 		if (strcmp(state, last) != 0) {
 			say("%s", state);
 			last = state;
+		}
+		if (feed && net_lost_since >= 0 && now - net_lost_since >= NET_LOST_SECONDS) {
+			say("network lost for %d s, rebooting once", NET_LOST_SECONDS);
+			sync();
+			reboot(RB_AUTOBOOT);
 		}
 		sleep(CHECK_SECONDS);
 	}
