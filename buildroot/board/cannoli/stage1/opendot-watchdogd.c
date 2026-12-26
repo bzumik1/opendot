@@ -197,7 +197,7 @@ static bool confirmed(int proc)
 {
 	struct stat st;
 
-	return fstatat(proc, CONFIRM_PATH, &st, 0) == 0 && S_ISREG(st.st_mode);
+	return fstatat(proc, CONFIRM_PATH, &st, AT_SYMLINK_NOFOLLOW) == 0 && S_ISREG(st.st_mode);
 }
 
 static bool read_chosen_u32(int sys, const char *path, uint32_t *value)
@@ -325,15 +325,17 @@ int main(void)
 		say("committed boot");
 
 	for (;;) {
-		long now = uptime_seconds();
+		long now;
 		const char *problem = alive(proc);
 		bool net = !problem && network_up(proc);
+		bool marker = trial && !is_confirmed && !expired && confirmed(proc);
 		bool feed;
 		const char *state;
 
+		now = uptime_seconds();
 		if (!problem)
 			last_alive = now;
-		if (trial && !is_confirmed && !expired && confirmed(proc)) {
+		if (marker && now < TRIAL_DEADLINE_SECONDS) {
 			is_confirmed = true;
 			say("confirmed at %ld s", now);
 		}
