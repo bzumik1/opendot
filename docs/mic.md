@@ -1,6 +1,8 @@
 # Microphones
 
-Part of #21 ("Hardware: Microphones: both SKUs"). This is the first part of the capture path for `cannoli`: what the UL9 capture should hold on the TLV320ADC5140 board (the bench unit and `echo1`) and on the AK5704 board, a host tool that checks a capture against that, and the tests that a future AEC and an optional ultrasonic presence detector need. **Offline only:** nothing here ran on an Echo, no PCM was opened, nothing played, no mute state was read or changed, and no real sound was recorded or stored. The tool lives apart from the agent (`agent/`) and from the audio output work (#26): `tools/micprobe/` is its own Cargo workspace, and this page is its only document.
+Part of #21 ("Hardware: Microphones: both SKUs"). This is the first part of the capture path for `cannoli`: what the UL9 capture should hold on the TLV320ADC5140 board (the bench unit and `echo1`) and on the AK5704 board, a host tool that checks a capture against that, and the tests that a future AEC and an optional ultrasonic presence detector need. **Offline only:** this part was written and tested without an Echo: no PCM was opened, nothing played, no mute state was read or changed, and no real sound was recorded or stored. Later bench tests on #21 did capture and mute; the rows below that cite #1 carry their results. The tool lives apart from the agent (`agent/`) and from the audio output work: `tools/micprobe/` is its own Cargo workspace, and this page is its only document. The board itself is described in the [hardware reference](hardware.md).
+
+**Speaker limits are not on `main`.** Where this page says #26, it means the open draft [PR #26](https://github.com/bzumik1/opendot/pull/26), which proposes the MAX98396's safe start, its volume limits and the DL2 route to the speaker. It is not merged, so `main` has no speaker or amplifier volume limit ([hardware reference](hardware.md#speaker)).
 
 ## What is known, and how
 
@@ -22,11 +24,11 @@ Each row says where the fact comes from. **Measured (OpenDot)** is evidence from
 | `O30 I40` and `O31 I41` put DL2's two channels on UL9 channels 4 and 5: the digital playback before the MAX98396, on the microphones' own memory interface and clock | Measured (TECHO5, 2026-11-22) on 5.4; Source on mainline (`{"O30", "I40 Switch", "I40V"}`, `{"O31", "I41 Switch", "I41V"}` through the virtual DL source) | `cannoliStreamRef`, `cannoliRefControls`; `mt8519-afe-pcm.c` |
 | The microphones hear the speaker 8 samples at 16 kHz (0.5 ms) after that reference, ch2 9 samples; same polarity; ch2 hears the speaker 6 dB less than ch0/ch1 | Measured (TECHO5, five runs) | `device_cannoli.go` |
 | Mute state on mainline: CPLD line 4 as `gpio-keys` switch `SW_MUTE_DEVICE` (`0x0e`), active-low (`MUTE_STATE_L`); the button is `KEY_MUTE` on CPLD line 3 | Source (DTS `mute_switch`, `mute_button`) | `mt8519-amazon-cannoli.dts` |
-| The switch reads 1 while muted | Assumption (follows from active-low and TECHO5's reading of the same latch on 5.4; not read under OpenDot) | |
+| The switch reads 1 while muted | Measured (OpenDot): two presses gave 0, 1, 0 with the top light off, on, off | [#1](https://github.com/bzumik1/opendot/issues/1#issuecomment-7912335073) |
 | The latch cuts the microphones in hardware, before software sees the key | TECHO5 statement for the 5.4 driver (`HardwareActs`), not measured; the latency TECHO5 uses (500 ms) is marked there as unmeasured | `privacy/platform_donut.go` |
-| What a cut looks like in the UL9 data (digital zero, the converter's noise floor, or nothing) | Unknown | |
-| Whether the MEMS microphones and the ADC pass anything above 20 kHz | Unknown | |
-| The mainline AFE accepts a 6-channel UL9 open with the switches above, and no channel is shifted | Unknown | |
+| While muted, UL9 holds digital zero on all six channels. Whether the microphones, the converter or its clock is cut, and how fast, is unknown | Measured (OpenDot) for the zeros | [#1](https://github.com/bzumik1/opendot/issues/1#issuecomment-7912335073) |
+| How well the MEMS microphones and the ADC pass sound above 20 kHz | Unknown under OpenDot. TECHO5's motion detection hears its own 28–40 kHz tone with them on 5.4, with no published level | TECHO5 `echod/internal/feature/ultrasound/ultrasound_cannoli.go` |
+| The mainline AFE delivers all six UL9 channels. In a quiet room ch0–2 are 15.6–19.5 dB above ch3, and ch4–5 are zero with nothing playing, as the layout below expects | Measured (OpenDot). Port order and the DL2 reference are not shown by this | [#1](https://github.com/bzumik1/opendot/issues/1#issuecomment-7911258536), [#1](https://github.com/bzumik1/opendot/issues/1#issuecomment-7912335073) |
 
 The full UL9 layout the tool checks against (`Layout::ul9`):
 
@@ -47,11 +49,11 @@ WallView's canceller (`docs/aec.md` there, #165/#334) had to take its reference 
 
 Capturing DL2 in UL9 makes the reference **sample-synchronous** with the microphones: one clock, one memory interface, one frame counter. It does not make the echo arrive at the same time as the reference. The reference is tapped at the AFE interconnect (`O30`/`O31` from `I40`/`I41`), before `ETDM2_OUT`. Everything after that tap delays the echo and is not in the reference:
 
-- the `ETDM2_OUT` serialiser and the MAX98396's input stage, its interpolation and its own DSP (the safe mode and ramps that #26 sets are part of this path);
+- the `ETDM2_OUT` serialiser and the MAX98396's input stage, its interpolation and its own DSP (the safe mode and ramps that #26 proposes would be part of this path);
 - the class-D stage, the driver and the enclosure, then a few centimetres of air to each port (about 0.1 ms per 3.4 cm);
 - the TLV320ADC5140's (or AK5704's) decimation filter and the `ETDM1_IN` deserialiser before the AFE.
 
-TECHO5 measured the sum as 8–9 samples at 16 kHz (0.5 ms) under Amazon's 5.4 kernel. Under OpenDot the AFE configuration, the amplifier settings of #26 and the converter driver all differ, so that number is a starting point, not a constant. What the synchronous capture removes is everything WallView had to fight: start skew between two streams, drift between two clocks, realignment after every overrun, and a FIFO between threads. What remains:
+TECHO5 measured the sum as 8–9 samples at 16 kHz (0.5 ms) under Amazon's 5.4 kernel. Under OpenDot the AFE configuration, the amplifier settings (those #26 proposes, once merged) and the converter driver all differ, so that number is a starting point, not a constant. What the synchronous capture removes is everything WallView had to fight: start skew between two streams, drift between two clocks, realignment after every overrun, and a FIFO between threads. What remains:
 
 - **A bulk delay still has to be estimated**, once per configuration: on the first playback after the capture opens, by the same cross-correlation `micprobe` uses (`sync.rs`, refined at 96 kHz), and the AEC's filter starts that many samples back minus a margin of a few samples, so it never has to model a non-causal tap.
 - **It must be checked, not tracked.** With one clock the lag cannot drift; a lag that changes while the stream runs is a fault (a slot or sample shift, a changed amplifier setting, a reopened stream with another configuration), so the AEC resets and re-estimates rather than following it. `micprobe`'s lag track reports exactly that as a `jump`.
@@ -96,7 +98,7 @@ The mute gate comes first, so neither branch ever sees a sample the gate has not
   - `converter=` (`consistent`, `unverifiable`, `mismatch`): every mic slot live; the quiet converter slots are exactly the unwired ones, a slot being quiet when it is digital zero or at least 12 dB under the loudest mic slot (TECHO5's room shows about 20 dB); a single quiet slot elsewhere is reported as a slot rotation with its offset. All mic slots silent is `unverifiable` (a mute cut, routes off, converter asleep or no clock), not a pass.
   - `reference=` (`silent`, `partly-silent`, `live-unproven`) and `reference_proof=`: a live ch4/ch5 is not yet DL2. It is `proven` only when every live microphone has a confident lag behind it at 16 kHz and at 96 kHz, that lag is at least one sample (causal: the speaker comes after the reference), and the full-rate peak is under 0.98 (a copy of a microphone, or a microphone routed into the reference slot, matches almost perfectly and is refused). Otherwise `unproven` with the reason.
   - `identification=` is `consistent` only when the converter is consistent **and** the reference is proven; a converter mismatch is a `mismatch`; everything else is `unverifiable`.
-  - `mic_order=assumed`: which physical port feeds which slot (ch0 front right, ch1 front left, ch2 rear left) is TECHO5's statement for one unit on Fire OS 5.4. Nothing in one capture can tell the ports apart (swapping two microphone slots leaves every check above `consistent`), so the report never calls the order verified; that needs a known source at a known position on the bench.
+  - `mic_order=assumed`: which physical port feeds which slot (ch0 front right, ch1 front left, ch2 rear left) is TECHO5's statement for one unit on Amazon's 5.4 kernel (Fire OS 6.5.7.5). Nothing in one capture can tell the ports apart (swapping two microphone slots leaves every check above `consistent`), so the report never calls the order verified; that needs a known source at a known position on the bench.
 - **Synchronisation**, only with a live reference: per microphone, the lag behind the reference at 16 kHz (search 0–320 samples, 0–20 ms), refined at 96 kHz within ±8 voice samples; peak, peak-to-sidelobe ratio and polarity; a lag track over 0.5 s windows with every jump. The estimator is normalised cross-correlation of first differences (a cheap whitening). A lag is confident only if all of these hold: at least 1024 overlapping samples, at least 16 sidelobe lags to compare against, a finite peak-to-sidelobe ratio ≥ 2 (with no sidelobes it is reported as 0, never infinite), and a peak ≥ max(0.05, 6/√overlap), so two independent noises cannot pass by chance on a short window. Between microphones, the lag against mic0 within ±16 samples at 96 kHz: the L is 31 mm at its longest, 0.09 ms or 9 samples, so a confident larger lag points at a slot or sample shift. The synthetic lags (48/48/54 at 96 kHz) are test inputs taken from TECHO5's 8/8/9; no test treats them as OpenDot's values.
 - **Continuity**: leading zero frames (the stream start, not counted as a loss); `missing_frames` against `--expect-frames`; and every run of at least 1 ms of exact zeros, with its kind:
 
@@ -150,7 +152,7 @@ Every way it can fail gives `Unknown`, which the gate treats as closed:
 | next read after any failure | opens and verifies again | |
 | no read for 100 ms | the gate goes `stale` and forgets the hold | |
 
-**Polarity.** Until a bench step has shown which value the line takes while muted (step 1 below), the polarity stays `unverified`, so the gate never opens on a real device. A declared polarity (`set-is-muted` or `set-is-unmuted`) is a flag for that test, not a default.
+**Polarity.** The bench unit reads 1 while muted ([#1](https://github.com/bzumik1/opendot/issues/1#issuecomment-7912335073)). The tool's default predates that and stays `unverified`, so without a declared polarity the gate never opens on a real device. A declared polarity (`set-is-muted` or `set-is-unmuted`) is a flag for that test, not a default.
 
 **State, not events.** The sensor asks for the current state on every read and never reads the evdev event queue, so an overflow of the kernel's queue (`SYN_DROPPED`) cannot give it an old state. The cost: a change and its reversal inside one polling interval would go unseen. Polling once per 10 ms capture block is far shorter than a press and a second press of the button.
 
@@ -193,7 +195,7 @@ The canceller itself is later work. With the reference in the same stream, WallV
 4. **Regression:** silence in gives the microphone out; near-end with a silent reference is not attenuated; a silent prefix does not change later ERLE by more than 0.2 dB; inputs scaled by 0, +6 and +18 dB, and microphone and reference scaled separately, give the same ERLE.
 5. **Stream faults:** a dropout (all channels zero), an overrun restart and a slot rotation in the middle of playback; the canceller must not diverge, and a rotation must stop it (the reference would land on a microphone slot).
 6. **Gate interplay:** the canceller runs after the gate; a mute must not leave adapted state that later releases echo of what was played while muted (reset or freeze on close).
-7. **Distortion:** the MAX98396 limits of #26 are a ceiling; the echo path's nonlinearity at those levels needs its own sweep before any claim about two-tone cancellation (WallView: 0–8 dB linear on its speaker).
+7. **Distortion:** the MAX98396 limits that #26 proposes would be a ceiling; the echo path's nonlinearity at those levels needs its own sweep before any claim about two-tone cancellation (WallView: 0–8 dB linear on its speaker).
 8. **Which microphone or mix:** ch2 hears the speaker 6 dB less (TECHO5); the AEC input choice (ch2, average, beam) is decided on bench captures, with a person speaking at 1 m and 3 m, not on replayed speech.
 
 ### Ultrasonic presence, later and optional
@@ -202,26 +204,26 @@ Passive first: the wideband tap and `micprobe`'s probes show whether anything ab
 
 ## Before any device step
 
-Nothing below has run. Each step is for the USB bench unit only, never `echo1`, needs its own `reviewer` pass, Jakub's go and the Echo lock, and stores no sound: the capture goes through a pipe into `micprobe analyze` and only its text report is kept.
+These are the steps as planned. Since then the bench unit has shown the mute polarity and captured UL9 both unmuted and muted (table above); the switch-to-silence latency and step 4 are still open. Each step is for the USB bench unit only, never `echo1`, needs its own `reviewer` pass, Jakub's go and the Echo lock, and stores no sound: the capture goes through a pipe into `micprobe analyze` and only its text report is kept.
 
 1. Read-only: `cat /proc/asound/pcm`, `tinymix`-style list of the controls named above, `micprobe mute --input /dev/input/eventN --samples 50` on the `gpio-keys` input (with the button untouched, then pressed by Jakub), so the raw bit sets the polarity, and `dmesg | grep -iE 'adcx140|ak5704|mt8519-afe'`. No PCM.
 2. A RAM-only capture of a few seconds from UL9 with the six routes on, through the pipe, mute unmuted, nobody speaking, nothing playing: identification (expect `unverifiable` for the reference, `consistent` otherwise), levels, continuity.
 3. The same with Jakub pressing mute during the capture: what a cut looks like in the data (`NonZeroWhileMuted` or a `digital-zero` microphone set), and the time from the switch event to the change in the data, which replaces the assumed 70 ms switch latency with a measured one and shows whether the hardware cut removes the signal at all.
-4. Proving ch4/ch5 needs DL2 to run. #26 disables speaker playback, so this waits for its playback conditions; it does not change #26.
+4. Proving ch4/ch5 needs DL2 to run. #26, still a draft, keeps speaker playback disabled and `main` has no volume limit, so this waits for #26 and its playback conditions; it does not change #26.
 
 ## Limits
 
-- Every channel role on mainline is an assumption carried over from TECHO5's 5.4 measurements and echo64's source; OpenDot has measured only that the TLV320ADC5140 probes.
-- The AK5704 layout is TECHO5's statement; no AK5704 unit has been seen.
+- Every channel role on mainline is an assumption carried over from TECHO5's 5.4 measurements and echo64's source; OpenDot has measured that the TLV320ADC5140 board captures, with ch3 quiet and ch4–5 silent (table above), but not which microphone is on which channel.
+- The AK5704 layout is TECHO5's statement; OpenDot has seen no AK5704 unit (echo64 has one).
 - Synthetic data prove the tool's logic, not the hardware: the thresholds (12 dB quiet slot, 1 ms dropout, 50 ms suspect cut, 100 ms reading age, 70 ms switch latency, 250 ms hold, the confidence limits of the lag estimator) are engineering choices to be checked against the first bench reports.
 - The synthetic capture is the same for both SKUs: `synth` writes every role into its UL9 slot, and only `--sku` tells `analyze` which layout to expect. The AK5704's reversed routes are tested in the layout, never with AK5704-like signals (its noise floor, its zero-fill behaviour or its start-up are unknown).
 - `analyze` reads the capture before the gate; its statistics are not what the agent would pass on, and it must not become an audio path.
-- Mic order is TECHO5's assumption for one unit; a capture cannot verify it.
+- TECHO5 measured the microphone order on one unit. OpenDot has not verified it, and a capture alone cannot.
 - Polling can miss a mute and unmute between reads. The model assumes a persistent transition, fresh readings and at most 70 ms of switch latency including delivery. A live implementation must account for queue age and missed transitions before relying on this gate.
 - A dropout that the kernel does not zero-fill (an `arecord` restart, a lost period) leaves no trace in the samples; on the device that needs the ALSA status (`hw_ptr`, xrun count) next to the data, which this crate does not read yet. `--expect-frames` covers it only when the duration is known.
 - The lag estimator needs broadband playback; on pure tones it can lock to the wrong period, and its peak-to-sidelobe threshold has only been tried on synthetic signals.
 - `micprobe` holds the whole capture in memory: 23 MB of raw frames per 10 s, about 60 MB at its peak with the parsed and normalised copies, so bench checks stay short (a few seconds); it is not the streaming path the agent will need.
 - The bulk delay of the echo path on OpenDot is unmeasured; 0.5 ms is TECHO5's figure under another kernel and other amplifier settings.
-- The real `EVIOCGSW` path has run only against a missing path, a regular file and `/dev/null`, never against an evdev device; the polarity is unverified, so on a device the gate stays closed until step 1 is done.
+- The real `EVIOCGSW` path has run only against a missing path, a regular file and `/dev/null`, never against an evdev device; the default polarity is still `unverified`, so on a device the gate stays closed until one is declared.
 - The sensor runs in the calling thread; `ReadingQueue` is a plain struct that a threaded caller must put behind a lock. The agent will need its own wiring.
 - The CI workflow first runs on this PR; its results are the Linux evidence.

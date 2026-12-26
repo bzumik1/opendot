@@ -1,5 +1,9 @@
 # OpenDot documentation
 
+## Hardware
+
+- [Hardware reference](hardware.md) lists every known part, address and pin of `cannoli`, and how each fact is known.
+
 ## Boot and recovery
 
 - [Boot chain](boot-chain.md) explains the shared loader and the proposed second stage on echo1.

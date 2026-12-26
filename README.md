@@ -18,7 +18,7 @@ and an uptime sensor. It listens on loopback by default and in plaintext only
 there; with `--encryption-key-file` it uses ESPHome's Noise encryption and may
 listen on the LAN ([docs/home-assistant.md](docs/home-assistant.md)).
 
-A Buildroot image for the Echo Dot 5 builds from `buildroot/` ([docs/buildroot.md](docs/buildroot.md)); it has not run on an Echo yet.
+A Buildroot image for the Echo Dot 5 builds from `buildroot/` ([docs/buildroot.md](docs/buildroot.md)). It has booted from NAND on one bench unit, where Wi-Fi, SSH, the buttons and microphone capture work. It has never run on `echo1`, the development Echo, and OpenDot has not yet tested the speaker, the LED ring or the Bluetooth radio. The hardware is described in [docs/hardware.md](docs/hardware.md).
 
 ## Development
 
