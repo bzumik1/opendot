@@ -7,7 +7,10 @@ usage() {
 	exit 2
 }
 
-[ $# -ge 1 ] || usage
+if [ "$#" -lt 1 ]; then
+	echo "optional production build: OPENDOT_FIT_PUBKEY=name.crt OPENDOT_FIT_PUBKEY_SHA256=modulus-sha256" >&2
+	usage
+fi
 
 UBOOT_TAG=v2026.10
 UBOOT_COMMIT=5508406582f6f7120dce0c4b3059819a41788db2
@@ -29,6 +32,7 @@ BASE_SOC="i2c@11008000 interrupt-controller@c000000 serial@11002000 snand@110180
 USB_SOC="syscon@10000000 syscon@10001000 syscon@10006000 t-phy@11e00000 usb@11211000"
 DTB_POINTER=0x444f0020
 DTB_POINTER_END=0x444f0028
+FIT_ALGO=sha256,rsa4096
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
 bl=$repo/bootloader/u-boot
@@ -48,6 +52,18 @@ absolute() {
 	echo "$(cd "$(dirname "$1")" && pwd)/$(basename "$1")"
 }
 
+[ -n "$out" ] || usage
+mkdir -p "$out"
+out=$(cd "$out" && pwd -P)
+[ "$out" != / ] || fail "OUT_DIR must not be the filesystem root"
+prod=$out/production
+[ ! -L "$prod" ] || fail "refusing a symlink at $prod"
+if [ -d "$prod" ]; then
+	rm -f "$prod/u-boot-signed.bin" "$prod/u-boot-signed.dtb" "$prod/KEY" "$prod/SHA256SUMS"
+	rmdir "$prod" || fail "unexpected files in $prod"
+fi
+rm -f "$out/u-boot-signed.bin" "$out/u-boot-signed.dtb" "$out/SHA256SUMS-signed" "$out/main-signed.log"
+
 trial_patches=
 for p in ${UBOOT_TRIAL_PATCH:-}; do
 	trial_patches="$trial_patches $(absolute "$p")" || exit 1
@@ -57,8 +73,29 @@ if [ -n "${UBOOT_FRAGMENT:-}" ]; then
 	fragment_main=$(absolute "$UBOOT_FRAGMENT") || exit 1
 fi
 
-mkdir -p "$out"
-out=$(cd "$out" && pwd)
+fit_pubkey=
+if [ -n "${OPENDOT_FIT_PUBKEY:-}" ]; then
+	fit_pubkey=$(absolute "$OPENDOT_FIT_PUBKEY") || exit 1
+	case $(basename "$fit_pubkey") in
+	*.crt) ;;
+	*) fail "OPENDOT_FIT_PUBKEY is not a .crt file: $fit_pubkey" ;;
+	esac
+fi
+
+if [ -z "$fit_pubkey" ] && [ -n "${OPENDOT_FIT_PUBKEY_SHA256:-}" ]; then
+	fail "OPENDOT_FIT_PUBKEY_SHA256 needs OPENDOT_FIT_PUBKEY"
+fi
+if [ -n "$fit_pubkey" ]; then
+	want=${OPENDOT_FIT_PUBKEY_SHA256:-}
+	case $want in
+	'') fail "OPENDOT_FIT_PUBKEY needs OPENDOT_FIT_PUBKEY_SHA256, the expected modulus SHA-256 (tools/fit-key.sh fingerprint)" ;;
+	*[!0-9a-f]*) fail "OPENDOT_FIT_PUBKEY_SHA256 is not lowercase hex: $want" ;;
+	esac
+	[ ${#want} -eq 64 ] || fail "OPENDOT_FIT_PUBKEY_SHA256 is not 64 hex digits: $want"
+	got=$(OPENSSL=openssl "$repo/tools/fit-key.sh" fingerprint "$fit_pubkey") || fail "cannot read the modulus of $fit_pubkey"
+	[ "$got" = "$want" ] || fail "$fit_pubkey has modulus SHA-256 $got, not the expected $want"
+fi
+
 work=$out/work
 rm -rf "$work"
 mkdir -p "$work/src"
@@ -674,6 +711,68 @@ fastboot:$fb_addr:$fb_end"
 	echo "clear of reserved-memory; relocation needs $(hex "$reloc_need") B"
 }
 
+make_signed() {
+	ub=$1
+	crt=$2
+	signed=$work/main-signed
+	name=$(basename "$crt" .crt)
+	case $name in
+	'' | *[!A-Za-z0-9_-]*) fail "key name '$name' is not [A-Za-z0-9_-]+" ;;
+	esac
+	rm -rf "$signed"
+	mkdir -p "$signed/keys"
+	cp "$crt" "$signed/keys/$name.crt"
+	cat "$ub/u-boot-nodtb.bin" "$ub/u-boot.dtb" | cmp -s - "$ub/u-boot.bin" ||
+		fail "$ub: u-boot.bin is not u-boot-nodtb.bin followed by u-boot.dtb"
+	cp "$ub/u-boot.dtb" "$signed/u-boot.dtb"
+	"$ub/tools/fdt_add_pubkey" -a "$FIT_ALGO" -k "$signed/keys" -n "$name" -r conf \
+		"$signed/u-boot.dtb" >"$signed/fdt_add_pubkey.log" 2>&1 || {
+		cat "$signed/fdt_add_pubkey.log" >&2
+		fail "fdt_add_pubkey failed"
+	}
+	cat "$ub/u-boot-nodtb.bin" "$signed/u-boot.dtb" >"$signed/u-boot.bin"
+}
+
+gate_signed() {
+	ub=$1
+	signed=$2
+	crt=$3
+	name=$(basename "$crt" .crt)
+	dtb=$signed/u-boot.dtb
+	size=$(wc -c <"$signed/u-boot.bin")
+	[ "$size" -le "$SIZE_LIMIT" ] || fail "$signed: u-boot.bin is $size B"
+	nodtb=$(wc -c <"$ub/u-boot-nodtb.bin")
+	head -c "$nodtb" "$signed/u-boot.bin" | cmp -s - "$ub/u-boot-nodtb.bin" ||
+		fail "$signed: code differs from the development build"
+	early_top=$(early_stack_top "$ub") || exit 1
+	malloc_f=$(config_hex "$ub" SYS_MALLOC_F_LEN) || exit 1
+	dtb_end=$((TEXT_BASE + size))
+	[ "$dtb_end" -lt $((early_top - malloc_f)) ] ||
+		fail "$signed: the control DTB ends at $(hex "$dtb_end"), into the early stack and malloc_f below $early_top"
+	[ "$(fdtget -l "$dtb" /signature)" = "key-$name" ] ||
+		fail "$signed: /signature is not exactly key-$name"
+	key=/signature/key-$name
+	[ "$(fdtget -t s "$dtb" "$key" required)" = conf ] || fail "$signed: $key is not required = conf"
+	[ "$(fdtget -t s "$dtb" "$key" algo)" = "$FIT_ALGO" ] || fail "$signed: $key algo is not $FIT_ALGO"
+	[ "$(fdtget -t s "$dtb" "$key" key-name-hint)" = "$name" ] || fail "$signed: $key key-name-hint"
+	[ "$(fdtget -t u "$dtb" "$key" rsa,num-bits)" = 4096 ] || fail "$signed: $key is not RSA-4096"
+	! fdtget -p "$dtb" /signature | grep -qx required-mode || fail "$signed: /signature has a required-mode"
+	fdtget -t x "$dtb" "$key" rsa,modulus >"$work/modulus.txt" || fail "$signed: cannot read $key rsa,modulus"
+	modulus=$(tr ' ' '\n' <"$work/modulus.txt" | while read -r w; do printf '%08x' "0x$w"; done)
+	expected=$(openssl x509 -noout -modulus -in "$crt" | sed 's/^Modulus=//' | tr 'A-F' 'a-f')
+	[ "$modulus" = "$expected" ] || fail "$signed: $key modulus is not the modulus of $crt"
+	cp "$dtb" "$work/signed-stripped.dtb"
+	fdtput -r "$work/signed-stripped.dtb" /signature
+	dtc -I dtb -O dts -o "$work/signed-stripped.dts" "$work/signed-stripped.dtb" 2>/dev/null
+	dtc -I dtb -O dts -o "$work/main.dts" "$ub/u-boot.dtb" 2>/dev/null
+	cmp -s "$work/signed-stripped.dts" "$work/main.dts" ||
+		fail "$signed: the control DTB differs from the development one in more than /signature"
+	fingerprint=$(printf '%s' "$expected" | sha256sum | cut -d' ' -f1)
+	[ "$fingerprint" = "$OPENDOT_FIT_PUBKEY_SHA256" ] ||
+		fail "$signed: key modulus SHA-256 $fingerprint is not the expected $OPENDOT_FIT_PUBKEY_SHA256"
+	echo "u-boot-signed.bin $size B: the development code and control DTB plus /signature/key-$name (required = conf, $FIT_ALGO), DTB ends at $(hex "$dtb_end"); modulus SHA-256 $fingerprint"
+}
+
 gate_read_only() {
 	ub=$1
 	bad=$(grep -E '^CONFIG_(ENV_IS_IN_UBI|ENV_IS_IN_MTD|CMD_SAVEENV|BOOTCOUNT_ENV|CMD_NAND|CMD_MTD|CMD_UBI|CMD_UBIFS|MTD_UBI_FASTMAP|FASTBOOT_FLASH|MTK_SPI_NAND_WRITE|MTD_SPI_NAND|MTD_RAW_NAND)=y' "$ub/.config" || true)
@@ -709,6 +808,7 @@ done
 step "gates main-a I2C4, autoboot, telemetry and Linux DT"
 gate_main "$work/main-a"
 gate_telemetry "$work/main-a"
+"$repo/tools/check-uboot-fit-signature.sh" "$work/main-a/.config" "$work/main-a/u-boot-nodtb.bin"
 
 step "gates ram-bringup telemetry"
 gate_telemetry "$work/ram-bringup"
@@ -750,6 +850,13 @@ gate_uboot_fit "$work/main-a" "$work/main-b"
 step "gates phase3-ram-linux BL2 FIT"
 pack_uboot_fit "$work/phase3-ram-linux" "$work/phase3-ram-linux-b" u-boot-phase3-ram-linux-fit.img
 
+if [ -n "$fit_pubkey" ]; then
+	step "production main-signed with $(basename "$fit_pubkey")"
+	make_signed "$work/main-a" "$fit_pubkey"
+	gate_dtb "$work/main-signed" ""
+	gate_signed "$work/main-a" "$work/main-signed" "$fit_pubkey"
+fi
+
 cp "$work/main-a/u-boot.bin" "$out/u-boot.bin"
 cp "$work/uboot-fit/u-boot-fit.img" "$out/u-boot-fit.img"
 cp "$work/main-a/u-boot" "$out/u-boot.elf"
@@ -768,3 +875,14 @@ cp "$work/phase3-ram-linux/u-boot.dtb" "$out/u-boot-phase3-ram-linux.dtb"
 cp "$work/phase3-ram-linux/.config" "$out/u-boot-phase3-ram-linux.config"
 (cd "$out" && sha256sum u-boot.bin u-boot-fit.img u-boot-ram-bringup.bin u-boot-phase1-usb.bin u-boot-phase2-ro-ubi.bin u-boot-phase3-ram-linux.bin u-boot-phase3-ram-linux-fit.img u-boot.dtb u-boot-phase2-ro-ubi.dtb u-boot-phase3-ram-linux.dtb u-boot.config u-boot-ram-bringup.config u-boot-phase1-usb.config u-boot-phase2-ro-ubi.config u-boot-phase3-ram-linux.config >SHA256SUMS)
 cat "$out/SHA256SUMS"
+if [ -n "$fit_pubkey" ]; then
+	prod=$out/production
+	mkdir "$prod"
+	cp "$work/main-signed/u-boot.bin" "$prod/u-boot-signed.bin"
+	cp "$work/main-signed/u-boot.dtb" "$prod/u-boot-signed.dtb"
+	printf 'key-name %s\nmodulus-sha256 %s\nrequired conf\nalgo %s\n' \
+		"$(basename "$fit_pubkey" .crt)" "$OPENDOT_FIT_PUBKEY_SHA256" "$FIT_ALGO" >"$prod/KEY"
+	(cd "$prod" && sha256sum u-boot-signed.bin u-boot-signed.dtb KEY >SHA256SUMS)
+	echo "production:"
+	cat "$prod/SHA256SUMS"
+fi
