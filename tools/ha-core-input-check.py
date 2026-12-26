@@ -26,6 +26,7 @@ CLOCKS = {
     "simulated-ul9:age50": "real",
     "simulated-ul9:age50:stepped": "stepped",
 }
+GAP_REASONS = {"simulated-ul9:age50": ["unsynced", "rate-unqualified"]}
 
 
 def retained(source):
@@ -226,7 +227,7 @@ async def scenario(hass, binary, key_file, key, wrong_key):
         for latency in (100, chain.ASSUMED_LATENCY_MS):
             await press(hass, agent, satellite, content, latency)
         await doubt(hass, agent, satellite, content, "xrun", ["xrun"])
-        await doubt(hass, agent, satellite, content, "gap", ["unsynced"])
+        await doubt(hass, agent, satellite, content, "gap", GAP_REASONS.get(agent.source, ["unsynced"]))
         await doubt(hass, agent, satellite, content, "events", ["events-lost"])
         await doubt(hass, agent, satellite, content, "unplug", ["query-failed:Uncategorized", "open-failed:NotFound"])
         await doubt(hass, agent, satellite, content, "pulse 30", ["muted", "changed"])
