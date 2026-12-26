@@ -14,7 +14,7 @@ pub struct Listener {
     detector: Detector,
     tap: Tap,
     heard: Option<Heard>,
-    #[cfg(all(test, feature = "announce"))]
+    #[cfg(all(test, feature = "simulated-voice-input"))]
     pub(crate) trace: Option<Vec<i16>>,
 }
 
@@ -55,7 +55,7 @@ impl Listener {
             detector,
             tap,
             heard: None,
-            #[cfg(all(test, feature = "announce"))]
+            #[cfg(all(test, feature = "simulated-voice-input"))]
             trace: None,
         }
     }
@@ -107,7 +107,7 @@ impl Listener {
             for (out, sample) in chunk.iter_mut().zip(part) {
                 *out = pcm(*sample);
             }
-            #[cfg(all(test, feature = "announce"))]
+            #[cfg(all(test, feature = "simulated-voice-input"))]
             if let Some(trace) = &mut self.trace {
                 trace.extend_from_slice(&chunk[..part.len()]);
             }
@@ -149,6 +149,7 @@ impl Listener {
 #[cfg(all(test, feature = "simulated-voice-input"))]
 mod tests {
     use super::*;
+    use crate::voice::AudioSource;
     use crate::{
         api::tests::NoiseClient,
         proto::{Fields, Message, Value},
@@ -436,12 +437,18 @@ mod tests {
 
     impl Told {
         fn new(model: &[u8], flags: u64, frames: u64) -> Self {
-            let (voice, addr) = serve(timing());
             let detector = Detector::load(model).unwrap();
+            let mut told = Self::with(detector, HISTORY, flags, frames);
+            assert!(!told.hear(LEAD));
+            told
+        }
+
+        fn with(detector: Detector, history: usize, flags: u64, frames: u64) -> Self {
+            let (voice, addr) = serve(timing());
             assert!(voice.offer_wake_word(WakeWord {
                 id: "okay_nabu",
                 phrase: detector.known().phrase,
-                history: HISTORY,
+                history,
             }));
             let mut client = connect(addr);
             ask(&mut client, flags);
@@ -472,7 +479,6 @@ mod tests {
                 fed: Vec::new(),
             };
             told.settle(true);
-            assert!(!told.hear(LEAD));
             told
         }
 
@@ -577,13 +583,25 @@ mod tests {
         let model = file("OPENDOT_WAKE_WORD_MODEL");
         for frames in [480, 291, 1920, 4800] {
             let mut told = Told::new(&model, 1 | 8, frames);
+            told.listener.trace = Some(Vec::new());
             told.word();
-            let decided = told.fed.len();
+            let begins = told.fed.len() - HISTORY;
+            let trace = told.listener.trace.take().unwrap();
+            let decided = trace.len() - 4_000;
+            let decided = place(&told.fed, &trace[decided..]).unwrap() + 4_000;
             let (length, sent) = told.sent();
-            let block = frames as usize / FACTOR + 1;
-            assert!(length <= HISTORY && length + block >= HISTORY, "{length}");
-            assert_eq!(place(&told.fed, &sent), Some(decided - HISTORY), "{frames}");
+            assert_eq!(length, decided - begins, "{frames}");
+            assert_eq!(place(&told.fed, &sent), Some(begins), "{frames}");
         }
+        let told = Told::new(&model, 1 | 8, 480);
+        let (session, length) = told
+            .listener
+            .tap
+            .start_with_history(RUN_SAMPLES, 0)
+            .unwrap();
+        assert_eq!(length, HISTORY);
+        let queued = TapSource(session).queued() as usize;
+        assert_eq!(queued, HISTORY / FRAME_SAMPLES);
     }
 
     #[test]
@@ -638,15 +656,18 @@ mod tests {
             }),
         ];
         for (name, event) in events {
-            let mut told = Told::new(&model, 1 | 8, 480);
+            let detector = Detector::load(&model).unwrap();
+            let mut told = Told::with(detector, 2 * HISTORY, 1 | 8, 480);
+            assert!(!told.hear(LEAD));
             event(&mut told);
+            told.listener.trace = Some(Vec::new());
             let before = told.fed.len();
             assert!(!told.hear(4_000), "{name}");
             told.word();
-            let since = told.fed.len() - before;
+            let heard = told.listener.trace.take().unwrap().len();
             let (length, sent) = told.sent();
-            eprintln!("{name}: {length} of {since} samples");
-            assert!(length > 8_000 && length < since, "{name} {length} {since}");
+            assert!(heard < 2 * HISTORY, "{name} {heard}");
+            assert_eq!(length, heard, "{name}");
             let at = place(&told.fed, &sent).unwrap();
             assert!(at >= before, "{name} {at} {before}");
         }

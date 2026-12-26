@@ -5094,6 +5094,7 @@ pub(crate) mod tests {
             wait_phase(&voice, "idle");
             full_run(&voice, &mut client, 2);
             assert!(voice.lock().audio.is_none());
+            assert_eq!(voice.lock().lead, 0);
         }
 
         #[test]
