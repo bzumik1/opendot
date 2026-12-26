@@ -1,0 +1,386 @@
+Subject: [PATCH] ASoC: mt8519: mendocino: enforce OpenDot amplifier limits
+
+---
+diff --git a/sound/soc/mediatek/mt8519/mendocino.c b/sound/soc/mediatek/mt8519/mendocino.c
+index d70e8ac..ae9113e 100644
+--- a/sound/soc/mediatek/mt8519/mendocino.c
++++ b/sound/soc/mediatek/mt8519/mendocino.c
+@@ -13,11 +13,19 @@
+ #include <linux/of.h>
+ #include <linux/pinctrl/consumer.h>
+ #include <linux/platform_device.h>
++#include <linux/regmap.h>
++#include <linux/slab.h>
+ #include <linux/string.h>
+ #include <sound/pcm_params.h>
+ #include <sound/soc.h>
+ 
+ #define PREFIX "mediatek,"
++#define OPENDOT_CONTROL_NAMES "opendot,control-names"
++#define OPENDOT_CONTROL_INITIAL "opendot,control-initial"
++#define OPENDOT_CONTROL_MAX "opendot,control-max"
++#define OPENDOT_AMP_REGISTERS "opendot,amp-registers"
++#define OPENDOT_PLAYBACK_ENABLED "opendot,playback-enabled"
++#define OPENDOT_MAX_CONTROLS 5
+ 
+ enum {
+ 	MENDOCINO_ETDM1 = 0,
+@@ -41,9 +49,18 @@ struct mendocino_etdm_data {
+ 	unsigned int fix_channels_out;
+ };
+ 
++struct mendocino_limit {
++	struct snd_kcontrol *kctl;
++	const char *name;
++	u32 max;
++};
++
+ struct mendocino_priv {
+ 	struct mendocino_etdm_data etdm_data[MENDOCINO_ETDM_SETS];
+ 	struct device_node *platform_node;
++	struct snd_soc_component *amp;
++	struct mendocino_limit limits[OPENDOT_MAX_CONTROLS];
++	unsigned int num_limits;
+ };
+ 
+ enum {
+@@ -173,7 +190,140 @@ static int mendocino_etdm_hw_params(struct snd_pcm_substream *substream,
+ 	return 0;
+ }
+ 
++static int mendocino_control_info(struct snd_kcontrol *kctl,
++				  struct snd_ctl_elem_info *info)
++{
++	int ret;
++
++	memset(info, 0, sizeof(*info));
++	ret = kctl->info(kctl, info);
++	if (ret < 0)
++		return ret;
++
++	if ((info->type != SNDRV_CTL_ELEM_TYPE_INTEGER &&
++	     info->type != SNDRV_CTL_ELEM_TYPE_BOOLEAN) ||
++	    info->count != 1)
++		return -EINVAL;
++
++	return 0;
++}
++
++static int mendocino_control_get(struct snd_kcontrol *kctl, long *value)
++{
++	struct snd_ctl_elem_value *val;
++	int ret;
++
++	val = kzalloc(sizeof(*val), GFP_KERNEL);
++	if (!val)
++		return -ENOMEM;
++
++	ret = kctl->get(kctl, val);
++	if (!ret)
++		*value = val->value.integer.value[0];
++
++	kfree(val);
++	return ret;
++}
++
++static int mendocino_control_put(struct snd_kcontrol *kctl, long value)
++{
++	struct snd_ctl_elem_value *val;
++	int ret;
++
++	val = kzalloc(sizeof(*val), GFP_KERNEL);
++	if (!val)
++		return -ENOMEM;
++
++	val->value.integer.value[0] = value;
++	ret = kctl->put(kctl, val);
++
++	kfree(val);
++	return ret;
++}
++
++static int mendocino_control_hw(struct snd_soc_component *amp,
++				struct snd_kcontrol *kctl, long *value)
++{
++	struct soc_mixer_control *mc =
++		(struct soc_mixer_control *)kctl->private_value;
++	unsigned int mask = (1U << fls(mc->max)) - 1;
++	unsigned int reg;
++	int ret;
++
++	ret = regmap_read_bypassed(amp->regmap, mc->reg, &reg);
++	if (ret)
++		return ret;
++
++	reg = (reg >> mc->shift) & mask;
++	if (mc->invert)
++		reg = mc->max - reg;
++
++	*value = reg;
++	return 0;
++}
++
++static int mendocino_check_limits(struct device *dev,
++				  struct mendocino_priv *priv)
++{
++	struct mendocino_limit *limit;
++	long cached, hw;
++	unsigned int i;
++	int ret;
++
++	if (!priv->amp || !priv->num_limits)
++		return -ENODEV;
++
++	for (i = 0; i < priv->num_limits; i++) {
++		limit = &priv->limits[i];
++
++		ret = mendocino_control_get(limit->kctl, &cached);
++		if (ret)
++			return ret;
++
++		ret = mendocino_control_hw(priv->amp, limit->kctl, &hw);
++		if (ret) {
++			dev_err(dev, "cannot read '%s' from the amplifier: %d\n",
++				limit->name, ret);
++			return ret;
++		}
++
++		if (hw != cached || cached < 0 || cached > limit->max) {
++			dev_err(dev, "'%s' is %ld in the amplifier, %ld cached, limit %u\n",
++				limit->name, hw, cached, limit->max);
++			return -EIO;
++		}
++	}
++
++	return 0;
++}
++
++static int mendocino_etdm_startup(struct snd_pcm_substream *substream)
++{
++	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
++
++	if (rtd->dai_link->id != DAI_LINK_ETDM2_OUT)
++		return 0;
++
++	dev_warn_ratelimited(rtd->card->dev, "speaker playback is disabled\n");
++	return -EPERM;
++}
++
++static int mendocino_etdm_prepare(struct snd_pcm_substream *substream)
++{
++	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
++	struct mendocino_priv *priv = snd_soc_card_get_drvdata(rtd->card);
++	int ret;
++
++	if (rtd->dai_link->id != DAI_LINK_ETDM2_OUT)
++		return 0;
++
++	ret = mendocino_check_limits(rtd->card->dev, priv);
++	return ret ?: -EPERM;
++}
++
+ static const struct snd_soc_ops mendocino_etdm_ops = {
++	.startup = mendocino_etdm_startup,
++	.prepare = mendocino_etdm_prepare,
+ 	.hw_params = mendocino_etdm_hw_params,
+ };
+ 
+@@ -537,11 +687,198 @@ static void mendocino_parse_of(struct snd_soc_card *card,
+ 	}
+ }
+ 
++static int mendocino_add_limit(struct snd_soc_card *card,
++			       struct mendocino_priv *priv,
++			       const char *name, u32 initial, u32 max)
++{
++	struct device *dev = card->dev;
++	struct snd_soc_component *component;
++	struct snd_ctl_elem_info *info;
++	struct soc_mixer_control *mc;
++	struct snd_kcontrol *kctl;
++	long value;
++	int ret;
++
++	kctl = snd_soc_card_get_kcontrol(card, name);
++	if (!kctl)
++		return dev_err_probe(dev, -ENOENT, "control '%s' not found\n",
++				     name);
++
++	mc = (struct soc_mixer_control *)kctl->private_value;
++	if (kctl->info != snd_soc_info_volsw || kctl->get != snd_soc_get_volsw ||
++	    kctl->put != snd_soc_put_volsw || snd_soc_volsw_is_stereo(mc) ||
++	    mc->min || mc->sign_bit || mc->max <= 0)
++		return dev_err_probe(dev, -EINVAL,
++				     "control '%s' is not a single register control\n",
++				     name);
++
++	component = snd_kcontrol_chip(kctl);
++	if (!component || !component->regmap ||
++	    (priv->amp && priv->amp != component))
++		return dev_err_probe(dev, -EINVAL,
++				     "control '%s' is not on the amplifier's regmap\n",
++				     name);
++	priv->amp = component;
++
++	ret = snd_soc_limit_volume(card, name, max);
++	if (ret < 0)
++		return dev_err_probe(dev, ret, "cannot limit '%s' to %u\n",
++				     name, max);
++
++	info = kzalloc(sizeof(*info), GFP_KERNEL);
++	if (!info)
++		return -ENOMEM;
++	ret = mendocino_control_info(kctl, info);
++	if (!ret && (info->value.integer.min != 0 ||
++		     info->value.integer.max != max))
++		ret = -EINVAL;
++	kfree(info);
++	if (ret)
++		return dev_err_probe(dev, ret, "'%s' does not report 0..%u\n",
++				     name, max);
++
++	ret = mendocino_control_put(kctl, initial);
++	if (ret < 0)
++		return dev_err_probe(dev, ret, "cannot set '%s' to %u\n",
++				     name, initial);
++
++	ret = mendocino_control_put(kctl, (long)max + 1);
++	if (ret != -EINVAL)
++		return dev_err_probe(dev, ret < 0 ? ret : -EIO,
++				     "'%s' accepted %u above its limit\n",
++				     name, max + 1);
++
++	ret = mendocino_control_get(kctl, &value);
++	if (ret)
++		return ret;
++	if (value != initial)
++		return dev_err_probe(dev, -EIO, "'%s' reads %ld, not %u\n",
++				     name, value, initial);
++
++	priv->limits[priv->num_limits].kctl = kctl;
++	priv->limits[priv->num_limits].name = name;
++	priv->limits[priv->num_limits].max = max;
++	priv->num_limits++;
++
++	dev_info(dev, "%s: %u, limit %u\n", name, initial, max);
++	return 0;
++}
++
++static int mendocino_check_amp_registers(struct device *dev,
++					 struct mendocino_priv *priv)
++{
++	struct device_node *np = dev->of_node;
++	static const u32 required[] = {
++		0x21ff, 0xff, 0x41, 0x20af, 1, 0, 0x210f, 1, 0,
++	};
++	u32 reg, mask, expected;
++	unsigned int val;
++	int count, i, ret;
++
++	count = of_property_count_u32_elems(np, OPENDOT_AMP_REGISTERS);
++	if (count != ARRAY_SIZE(required))
++		return dev_err_probe(dev, -EINVAL,
++				     "missing or malformed %s\n",
++				     OPENDOT_AMP_REGISTERS);
++
++	for (i = 0; i < count; i += 3) {
++		if (of_property_read_u32_index(np, OPENDOT_AMP_REGISTERS, i, &reg) ||
++		    of_property_read_u32_index(np, OPENDOT_AMP_REGISTERS, i + 1, &mask) ||
++		    of_property_read_u32_index(np, OPENDOT_AMP_REGISTERS, i + 2, &expected) ||
++		    reg != required[i] || mask != required[i + 1] ||
++		    expected != required[i + 2])
++			return dev_err_probe(dev, -EINVAL,
++					     "bad %s entry %d\n",
++					     OPENDOT_AMP_REGISTERS, i / 3);
++
++		ret = regmap_read_bypassed(priv->amp->regmap, reg, &val);
++		if (ret)
++			return dev_err_probe(dev, ret,
++					     "cannot read amplifier register 0x%x\n",
++					     reg);
++
++		if ((val & mask) != expected)
++			return dev_err_probe(dev, -EIO,
++					     "amplifier register 0x%x is 0x%x, expected 0x%x under mask 0x%x\n",
++					     reg, val, expected, mask);
++
++		dev_info(dev, "amplifier register 0x%x: 0x%x\n", reg, val);
++	}
++
++	return 0;
++}
++
++static int mendocino_late_probe(struct snd_soc_card *card)
++{
++	struct mendocino_priv *priv = snd_soc_card_get_drvdata(card);
++	struct device *dev = card->dev;
++	struct device_node *np = dev->of_node;
++	const char *name;
++	u32 initial, max;
++	int count, i, ret;
++
++	static const struct {
++		const char *name;
++		u32 initial;
++		u32 max;
++	} required[] = {
++		{ "Digital Volume", 0, 67 },
++		{ "Speaker Volume", 0, 1 },
++		{ "Safe Mode Switch", 1, 1 },
++		{ "Ramp Up Switch", 1, 1 },
++		{ "Ramp Down Switch", 1, 1 },
++	};
++
++	if (of_property_present(np, OPENDOT_PLAYBACK_ENABLED))
++		return dev_err_probe(dev, -EPERM, "speaker playback is disabled\n");
++
++	count = of_property_count_strings(np, OPENDOT_CONTROL_NAMES);
++	if (count != ARRAY_SIZE(required) || count > OPENDOT_MAX_CONTROLS ||
++	    of_property_count_u32_elems(np, OPENDOT_CONTROL_INITIAL) != count ||
++	    of_property_count_u32_elems(np, OPENDOT_CONTROL_MAX) != count)
++		return dev_err_probe(dev, -EINVAL,
++				     "missing or malformed OpenDot control limits\n");
++
++	priv->amp = NULL;
++	priv->num_limits = 0;
++
++	for (i = 0; i < count; i++) {
++		if (of_property_read_string_index(np, OPENDOT_CONTROL_NAMES, i,
++						  &name) ||
++		    of_property_read_u32_index(np, OPENDOT_CONTROL_INITIAL, i,
++					       &initial) ||
++		    of_property_read_u32_index(np, OPENDOT_CONTROL_MAX, i,
++					       &max) ||
++		    strcmp(name, required[i].name) ||
++		    initial != required[i].initial || max != required[i].max)
++			return dev_err_probe(dev, -EINVAL,
++					     "bad OpenDot control limit %d\n", i);
++
++		ret = mendocino_add_limit(card, priv, name, initial, max);
++		if (ret)
++			return ret;
++	}
++
++	ret = mendocino_check_limits(dev, priv);
++	if (ret)
++		return dev_err_probe(dev, ret,
++				     "amplifier does not match its limits\n");
++
++	ret = mendocino_check_amp_registers(dev, priv);
++	if (ret)
++		return ret;
++
++	dev_info(dev, "OpenDot limits verified on %s, speaker playback disabled\n",
++		 dev_name(priv->amp->dev));
++	return 0;
++}
++
+ static struct snd_soc_card mendocino_card = {
+ 	.name = "mt-snd-card",
+ 	.owner = THIS_MODULE,
+ 	.dai_link = mendocino_dai_links,
+ 	.num_links = ARRAY_SIZE(mendocino_dai_links),
++	.late_probe = mendocino_late_probe,
+ };
+ 
+ static void mendocino_put_of_nodes(void *data)
