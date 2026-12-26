@@ -1,0 +1,28 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+
+DAEMON=/usr/sbin/opendot-wifi-recover
+RUN=/run/wifi
+PID=$RUN/recover.pid
+
+start() {
+	printf "Starting Wi-Fi recovery: "
+	umask 077
+	[ -d "$RUN" ] || mkdir -m 0700 "$RUN"
+	start-stop-daemon -S -q -b -m -p "$PID" -x "$DAEMON" -- run
+	echo "OK"
+}
+
+stop() {
+	printf "Stopping Wi-Fi recovery: "
+	start-stop-daemon -K -q -p "$PID"
+	rm -f "$PID"
+	echo "OK"
+}
+
+case "$1" in
+start) start ;;
+stop) stop ;;
+restart | reload) stop; start ;;
+*) echo "Usage: $0 {start|stop|restart}"; exit 1 ;;
+esac
