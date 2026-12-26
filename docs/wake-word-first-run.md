@@ -78,21 +78,21 @@ Mute is a switch that turns over with each press, so the log decides which state
 
 Steps 5 to 7 are repeated for "new, with a check", because only there is sound from before the word sent at all. Between the two rows the unit is brought into the same state: microphone open, no run in progress, two seconds of silence.
 
-**Is the check really on?** Before the first row with a check the log must have `wake audio: up to 1500 ms before the decision on request`, the device page must show the selection "Wake word", and the debug view of the first run in Home Assistant must have a "wake word" stage. If one is missing, Home Assistant did not ask for the sound, and the row counts as "alone". These three say that the check is possible, not that it happened. For a single run the log distinguishes three things, each on a line of its own with the number of the run: the word was *kept* for the check, it was *handed over* to the connection, and Home Assistant *reported* on it. Only runs with all three count for a row with a check; the others are listed apart, with the step they reached. Even then the unit cannot know that the word was verified: Home Assistant sends the same `wake-word-end` when its check gives no answer within 2 seconds. The debug view of the run shows it. Without that view such a run is called "reported, verification unknown". How often each of these happened belongs in the report.
+**Is the check really on?** Before the first row with a check the log must have `wake audio: up to 1500 ms before the decision on request`, the device page must show the selection "Wake word", and the debug view of the first run in Home Assistant must have a "wake word" stage. If one is missing, nothing shows whether Home Assistant asked for the sound, and the row counts as "unknown". "Alone" is only a row whose unit was started without `--wake-audio`, so that no such sound can leave it. These three say that the check is possible, not that it happened. For a single run the log distinguishes three things, each on a line of its own with the number of the run: the word was *kept* for the check, it was *handed over* to the connection, and Home Assistant *reported* on it. Only runs with all three count for a row with a check; the others are listed apart, with the step they reached. Even then the unit cannot know that the word was verified: Home Assistant sends the same `wake-word-end` when its check gives no answer within 2 seconds. So every such run is called "reported, verification unknown". It is called verified, or not answered in time, only if Home Assistant itself shows for this run which of the two it was, and only after a try with the check switched off has shown that the two really look different there. How often each of these happened belongs in the report.
 
 **What the log gives.**
 
 | Line | Meaning |
 |---|---|
 | `wake: listening` | the detector starts with nothing. It drops the sound that is still from before, fills its window, and only then can it hear a word. That takes a little over a second |
-| `wake: not listening, armed for N ms` | it stopped: Mute, a run, a sound being played, no Home Assistant, a gap in the input, or its own hit. N is the length of the sound in which it could have heard a word since it started, counted in samples. 0 is common for short stretches |
+| `wake: not listening, armed for N ms` | it stopped: Mute, a run, a sound being played, no Home Assistant, a gap in the input, or its own hit. N is the length of the sound in which it could have heard a word since it started, counted in samples. 0 is common for short stretches. Less than one millisecond of each stretch is cut off |
 | `wake: heard …, started` or `…, refused, …` | the detector decided. A refused one starts nothing and lights nothing |
 | `wake: run N` | the wake word, and not the button, started run N |
-| `voice: run N blue written after …` | the ring was switched to blue for that run and read back. The end of the line says which kind of run it is: `the wake word is kept for the check`, or `earlier audio discarded` for one without a check. The line can come after `wake: not listening` of the same hit |
+| `voice: run N blue written after …` | the driver of the ring took the order to show blue for that run. It is not read back at that moment, and it is not proof that somebody saw it. The end of the line says which kind of run it is: `the wake word is kept for the check`, or `earlier audio discarded` for one without a check. The line comes some time after `wake: heard`, also after the next `wake: listening` |
 | `voice: run N wake word handed over` | the last piece of the kept word went to the connection of Home Assistant. Without this line the run ended before |
 | `voice: run N event wake-word-end` or `… wake-word-rejected` | Home Assistant's report: it goes on with the run, or it turned the word away |
 
-A **light-up** below is a run that has both `wake: run N` and `voice: run N blue written`, with the same N. N starts again when the agent does, so the numbers are compared only within one life of the agent. The delay is judged by eye here. A measured one needs a second microphone and is not part of this page.
+A **light-up** below is a run that has both `wake: run N` and `voice: run N blue written`, with the same N. A hit writes `wake: run N`, then the `wake: not listening` of its own stretch, then `wake: heard`, and the blue line last. N starts again when the agent does, so the numbers are compared only within one life of the agent. The delay is judged by eye here. A measured one needs a second microphone and is not part of this page.
 
 ### If it does not hear
 
@@ -104,17 +104,29 @@ The unit stands where it will be used and life goes on: conversations in Czech, 
 
 Nobody sees every light-up, at night for example. So the count comes from the log and not from what somebody noticed:
 
-- **All light-ups** come from the [lines above](#part-1-first-words). Hits that were refused are counted too, on a line of their own: they are not light-ups, but many of them say that something is wrong. The log is in memory, has a limited size and is lost at a restart. So at least once a day somebody presses Mute twice, with a few seconds between, and then the thread saves these lines with their times, from `/var/log/messages` and `/var/log/messages.0`, together with the time since the start of the system and of the agent, and any `gap`, `stalled`, `microphone: muted` and `microphone: open`. The saved pieces have to overlap, otherwise the time between them is missing. No text of anything said is saved.
+- **All light-ups** come from the [lines above](#part-1-first-words). Hits that were refused are counted too, on a line of their own: they are not light-ups, but many of them say that something is wrong. The log is in memory, has a limited size and is lost at a restart. So at least once a day somebody presses Mute twice, with a few seconds between, and then the thread saves a piece of the log ([below](#counted-hours)). No text of anything said is saved.
 - **The wanted ones.** Everybody who says "Okay Nabu" on purpose makes a tick with the time on a list next to the unit. Whoever sees a light-up for nothing writes down what was going on (television, talk, music, nothing).
 - **The rest.** Each tick explains **one** light-up, the nearest one within a minute, and no light-up is explained twice. What is left over is a false light-up. If somebody may have forgotten a tick, it is **unclear**. It is counted as false, and the report gives both numbers.
 
-**Counted hours** are the sum of the numbers in `wake: not listening, armed for N ms`. The agent counts them from the sound itself, so the time to fill the window is already left out. The two presses of Mute before each saving end the stretch that is still running; otherwise it has no number yet. From the saved pieces, on the computer:
+### Counted hours
+
+They are the sum of the numbers in `wake: not listening, armed for N ms`. The agent counts them from the sound itself, to the sample, so the time to fill the window is already left out. The two presses of Mute before each saving end the stretch that is still running; otherwise it has no number yet. Each piece is saved whole, the older file first:
 
 ```sh
-grep -h 'wake: not listening, armed for' pieces/* | sort -u | awk '{ ms += $(NF - 1) } END { printf "%.2f hours\n", ms / 3600000 }'
+ssh root@ECHO 'cd /var/log; a=$(ls -i messages); grep -hs opendot-agent messages.0 messages | grep -e wake -e supervisor -e "blue written" -e microphone -e gap -e stalled; [ "$a" = "$(ls -i messages)" ] || echo "the log changed files, save again" >&2' > pieces/01
 ```
 
-`sort -u` removes the lines that two overlapping pieces share. A stretch whose end is missing, because the agent was restarted or the log has a hole there, has no number and does not count. A hit always ends its own stretch, so a light-up belongs to the first `wake: not listening` that follows its `wake: heard`, and it counts only if that line was saved. Being switched on is not listening: with the microphone open and no Home Assistant the detector can stand still for hours. A quiet day without a log is not a day with zero; the week gets longer instead.
+If it says "save again", the piece is thrown away and saved once more. The pieces are numbered in the order in which they were saved, and each has to begin before the previous one ends. On the computer:
+
+```sh
+python3 -I tools/wake-word-first-run.py hours pieces/*
+```
+
+The program puts the pieces together where they overlap and counts what they share once. A stretch counts only if both its beginning and its end are in the log without a break between them. If two pieces do not overlap there is a hole, and what was running at either edge of it does not count, nor does a hit whose blue line may be in the hole. The same holds for a start of the agent. A hit ends its own stretch, so a light-up counts exactly when its stretch does. The program lists the light-ups with their times, the runs without a light, the refused hits, the hours of each day (a stretch belongs to the day on which it ended), and what it left out and why. The numbers below are compared with its whole milliseconds, not with the rounded hours.
+
+With `--stop 168` it stops at exactly 168 hours: the stretch that crosses the line counts up to it, and the hit at the end of that stretch came later and is left out.
+
+Being switched on is not listening: with the microphone open and no Home Assistant the detector can stand still for hours. A quiet day without a log is not a day with zero; the week gets longer instead.
 
 | Result over 168 counted hours | Meaning |
 |---|---|
@@ -166,7 +178,7 @@ Three things are different and are not mixed: the **light-up** is the reaction o
 
 **False light-ups.** Both devices listen in the same room, to the same television and conversations, until **both have 336 counted hours**. An hour counts only if both were on, both microphones were open and the light-ups of both are known: from the log and the list of wanted uses for OpenDot, counted as in [part 2](#part-2-a-quiet-week), and for the Echo from the list in the Alexa app if the pilot showed that it is complete. Without such a list only hours count in which somebody sits with both devices and writes down each light-up, and 336 of those are hardly possible. Then the comparison ends without a verdict, and that is what the report says. Unknown time is never counted as quiet time.
 
-Counting stops at 336 hours, not earlier and not later. Several reactions to one sound count once. The numbers go into a file:
+Counting stops at 336 hours, not earlier and not later (`hours --stop 336` for OpenDot). Several reactions to one sound count once. The numbers go into a file:
 
 ```csv
 device,hours,accepts,unclear

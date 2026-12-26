@@ -25,6 +25,139 @@ def filled(misses, people=20, repeats=6, seed=1):
     return rows
 
 
+def log(*texts, day="Dec 26", first=0):
+    return [
+        f"{day} 21:{at // 60:02}:{at % 60:02} opendot daemon.info opendot-agent: {text}\n"
+        for at, text in enumerate(texts, first)
+    ]
+
+
+START = "wake: listening"
+HEARD = 'wake: heard "Okay Nabu", probability 249 of 255, started'
+AGENT = "supervisor: starting with the key in /etc/opendot/api.key, encrypted and reachable on the network"
+
+
+def stop(ms):
+    return f"wake: not listening, armed for {ms} ms"
+
+
+def blue(number):
+    return f"voice: run {number} blue written after 41 ms, the wake word is kept for the check"
+
+
+def hit(number, ms, *after):
+    return [START, f"wake: run {number}", stop(ms), HEARD, blue(number), *after]
+
+
+def count(*pieces, most=None):
+    lines = run.hours([(str(at), piece) for at, piece in enumerate(pieces)], most)
+    found = {}
+    for line in lines:
+        name, text = line.split(": ", 1)
+        found.setdefault(name, []).append(text)
+    total = found.pop("total")[0]
+    numbers = [int(word) for word in total.replace(",", "").split() if word.isdigit()]
+    return (
+        numbers[0],
+        len(found.get("light-up", [])),
+        found,
+        dict(zip(("lit", "dark", "refused", "holes", "lives"), numbers[1:])),
+    )
+
+
+class Hours(unittest.TestCase):
+    def test_a_hit_ends_its_own_stretch_wherever_its_blue_line_arrives(self):
+        texts = [START, "wake: run 1", stop(400), HEARD, START, blue(1), stop(70)]
+        for at in (3, 4, 5, 6):
+            moved = [text for text in texts if text != blue(1)]
+            moved.insert(at, blue(1))
+            ms, lit, found, _ = count(log(AGENT, *moved, START, stop(0)))
+            self.assertEqual((ms, lit), (470, 1))
+            self.assertEqual(found["light-up"], ["Dec 26 21:00:03, run 1"])
+
+    def test_the_last_hit_before_a_restart_keeps_its_own_duration(self):
+        for end in (AGENT, "supervisor: agent exited with status 1 after 90 s; starting again in 2 s"):
+            ms, lit, _, totals = count(log(*hit(1, 400), end, *hit(1, 5000), START, stop(1)))
+            self.assertEqual((ms, lit, totals["lives"]), (5401, 2, 1))
+
+    def test_a_stretch_without_its_beginning_or_its_end_does_not_count(self):
+        ms, _, found, _ = count(log(stop(9000), START, stop(5), START, START, stop(6), START, AGENT, START))
+        self.assertEqual(ms, 11)
+        self.assertEqual(len(found["not counted"]), 4)
+        self.assertIn("21:00:00: no beginning", found["not counted"][0])
+
+    def test_overlapping_pieces_count_once(self):
+        whole = log(AGENT, *hit(1, 100), START, stop(20), START, stop(20), *hit(2, 3), START, stop(7))
+        expected = count(whole)
+        self.assertEqual(expected[:2], (150, 2))
+        for begin in range(1, len(whole)):
+            for end in range(begin + 1, len(whole) + 1):
+                self.assertEqual(count(whole[:end], whole[begin:]), expected, (begin, end))
+        self.assertEqual(count(whole, whole), expected)
+        self.assertEqual(count(whole, whole[-3:]), expected)
+
+    def test_time_between_pieces_that_do_not_overlap_is_a_hole(self):
+        whole = log(AGENT, START, stop(3_600_000), START, stop(3_600_000), START, stop(8))
+        ms, _, found, totals = count(whole[:4], whole[4:])
+        self.assertEqual((ms, totals["holes"]), (3_600_008, 1))
+        self.assertEqual(len(found["not counted"]), 2)
+        self.assertEqual(count(whole[:4], whole[3:])[0], 7_200_008)
+
+    def test_a_run_is_not_joined_over_a_hole_or_a_restart(self):
+        whole = log(*hit(1, 400), START, stop(5))
+        ms, lit, found, _ = count(whole[:4], whole[4:])
+        self.assertEqual((ms, lit), (5, 0))
+        self.assertIn("whether run 1 lit", found["not counted"][0])
+        ms, lit, _, totals = count(log(START, "wake: run 1", stop(9), HEARD, AGENT, blue(1), START, stop(5)))
+        self.assertEqual((ms, lit, totals["dark"]), (14, 0, 1))
+        ms, _, found, totals = count(log(START, "wake: run 1", stop(9), HEARD, AGENT))
+        self.assertEqual((ms, totals["dark"], "not counted" in found), (9, 1, False))
+
+    def test_a_run_without_a_light_and_a_refused_hit_are_listed_apart(self):
+        refused = 'wake: heard "Okay Nabu", probability 249 of 255, refused, busy'
+        ms, lit, found, totals = count(
+            log(
+                START,
+                "wake: run 4",
+                stop(9),
+                HEARD,
+                START,
+                stop(8),
+                refused,
+                "voice: run 5 blue written after 3 ms, x",
+                START,
+                stop(1),
+            )
+        )
+        self.assertEqual((ms, lit, totals["dark"], totals["refused"]), (18, 0, 1, 1))
+        self.assertEqual(found["refused"], ["Dec 26 21:00:06"])
+
+    def test_counting_stops_at_the_planned_hour_and_leaves_out_what_came_after(self):
+        texts = [*hit(1, 1_800_000), *hit(2, 1_800_000), *hit(3, 10), START, stop(5)]
+        self.assertEqual(count(log(*texts), most=1)[:2], (3_600_000, 2))
+        texts = [*hit(1, 1_800_000), *hit(2, 1_800_001), START, stop(5)]
+        self.assertEqual(count(log(*texts), most=1)[:2], (3_600_000, 1))
+        self.assertEqual(count(log(*texts), most=2)[:2], (3_600_006, 2))
+
+    def test_days_are_listed_and_other_lines_are_left_out(self):
+        other = ["Dec 26 21:00:00 opendot daemon.info sshd: wake: listening\n", "text\n"]
+        lines = log(*hit(1, 1_800_000)) + other + log(START, stop(3_600_000), "voice: run 1 idle", day="Dec 27")
+        ms, _, found, _ = count(lines)
+        self.assertEqual(ms, 5_400_000)
+        self.assertEqual(found["day"], ["Dec 26, 0.50 hours, 1 light-ups", "Dec 27, 1.00 hours, 0 light-ups"])
+        with self.assertRaises(SystemExit):
+            run.hours([("empty", other)])
+
+    def test_the_program_reads_the_pieces(self):
+        with tempfile.TemporaryDirectory() as folder:
+            name = pathlib.Path(folder) / "piece"
+            name.write_text("".join(log(*hit(1, 7_200_000), START, stop(1))))
+            done = subprocess.run(
+                [sys.executable, "-I", path, "hours", "--stop", "2", name], capture_output=True, text=True, check=True
+            )
+        self.assertIn("total: 7200000 ms = 2.00 hours, 1 light-ups", done.stdout)
+
+
 class Plan(unittest.TestCase):
     def test_every_person_gets_each_condition_equally_on_both_devices_and_places(self):
         for repeats in (2, 5, 6):

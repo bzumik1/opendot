@@ -276,6 +276,7 @@ pub struct Detector {
     frontend: Frontend,
     engine: Engine,
     peak: u8,
+    armed: u64,
 }
 
 impl Detector {
@@ -327,6 +328,7 @@ impl Detector {
             frontend: Frontend::new(),
             engine: Engine::parse(data)?,
             peak: 0,
+            armed: 0,
         })
     }
 
@@ -343,8 +345,8 @@ impl Detector {
         self.known
     }
 
-    pub fn armed(&self) -> bool {
-        self.engine.warm()
+    pub fn take_armed(&mut self) -> u64 {
+        std::mem::take(&mut self.armed)
     }
 
     pub fn peak(&self) -> u8 {
@@ -372,7 +374,12 @@ impl Detector {
 
     pub fn push(&mut self, mut samples: &[i16]) -> Option<Detection> {
         while !samples.is_empty() {
-            let Some(features) = self.frontend.push(&mut samples) else {
+            let before = samples.len();
+            let features = self.frontend.push(&mut samples);
+            if self.engine.warm() {
+                self.armed += (before - samples.len()) as u64;
+            }
+            let Some(features) = features else {
                 continue;
             };
             let features = quantize(&features);
@@ -508,30 +515,35 @@ mod tests {
     }
 
     #[test]
-    fn a_detector_is_armed_from_the_first_sound_that_can_be_accepted() {
+    fn armed_sound_is_counted_to_the_sample() {
+        const WARM: u64 = 480 + 99 * 160;
         let samples = noise(20);
-        for block in [1, 7, 160] {
-            let mut detector = stepped(0, None);
-            let mut armed = Vec::new();
-            let mut hits = Vec::new();
-            for (at, part) in samples.chunks(block).enumerate() {
-                if detector.armed() && armed.len() == hits.len() {
-                    armed.push(at * block);
-                }
-                if detector.push(part).is_some() {
-                    assert!(!detector.armed());
-                    hits.push((at + 1) * block);
-                }
+        for cutoff in [0, 90, 120, 254] {
+            let mut each = stepped(cutoff, None);
+            let hit = samples
+                .iter()
+                .position(|&sample| each.push(&[sample]).is_some());
+            let heard = hit.map_or(samples.len(), |at| at + 1) as u64;
+            assert_eq!(hit.is_none(), cutoff == 254);
+            assert_eq!(each.take_armed(), heard - WARM);
+            assert_eq!(each.take_armed(), 0);
+            for block in [7, 159, 160, 161, 319, 320, 16_321, samples.len()] {
+                let mut detector = stepped(cutoff, None);
+                let found = samples
+                    .chunks(block)
+                    .any(|part| detector.push(part).is_some());
+                assert_eq!(found, hit.is_some());
+                assert_eq!(detector.take_armed(), heard - WARM, "{cutoff} {block}");
             }
-            let waits = |(from, to): (&usize, &usize)| to - from;
-            assert!(hits.len() > 10);
-            for wait in armed.iter().zip(&hits).map(waits) {
-                assert!((480..=640).contains(&wait), "{block} {wait}");
-            }
-            detector.push(&samples);
-            detector.reset();
-            assert!(!detector.armed());
         }
+        let mut detector = stepped(254, None);
+        detector.push(&samples[..WARM as usize]);
+        assert_eq!(detector.take_armed(), 0);
+        detector.push(&samples[..1]);
+        detector.reset();
+        assert_eq!(detector.take_armed(), 1);
+        detector.push(&samples[..WARM as usize]);
+        assert_eq!(detector.take_armed(), 0);
     }
 
     #[test]

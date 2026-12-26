@@ -5,6 +5,7 @@ import hashlib
 import io
 import math
 import random
+import re
 import sys
 
 DEVICES = {"opendot": "Okay Nabu", "alexa": "Alexa"}
@@ -36,6 +37,21 @@ DRAWS = 10_000
 PEOPLE = 20
 REPEATS = 6
 HOURS = 336
+HOUR = 3_600_000
+BROKEN = (None, "the log is broken here")
+LINE = re.compile(r"(\S+ +\d+ [\d:]{8}) (?:\S+ ){0,2}opendot-agent(?:\[\d+\])?: (.*)")
+EVENTS = [
+    (name, re.compile(pattern))
+    for name, pattern in (
+        ("start", r"wake: listening"),
+        ("stop", r"wake: not listening, armed for (\d+) ms"),
+        ("run", r"wake: run (\d+)"),
+        ("blue", r"voice: run (\d+) blue written after .*"),
+        ("refused", r"wake: heard .*, refused, .*"),
+        ("hole", re.escape(BROKEN[1])),
+        ("life", r"supervisor: (?:starting|agent exited|stopped)\b.*|wake: (?:on, .*|off)"),
+    )
+]
 
 
 def plan(people, repeats, seed):
@@ -258,6 +274,98 @@ def score(rows, missing, soaked, repeats, hours, seed):
     ]
 
 
+def joined(pieces):
+    whole = []
+    for name, lines in pieces:
+        piece = [found.groups() for line in lines if (found := LINE.fullmatch(line.rstrip()))]
+        if not piece:
+            raise SystemExit(f"{name}: no line of the agent, so nothing shows that it follows the one before")
+        shared = next((n for n in range(min(len(whole), len(piece)), 0, -1) if whole[-n:] == piece[:n]), 0)
+        if whole and not shared:
+            whole.append(BROKEN)
+        whole += piece[shared:]
+    return [*whole, BROKEN]
+
+
+def events(lines):
+    for time, text in lines:
+        for name, pattern in EVENTS:
+            if match := pattern.fullmatch(text):
+                yield time, name, int(match[1]) if match.groups() else None
+
+
+def stretches(lines):
+    found, dropped, refused, breaks = [], [], [], {"hole": -1, "life": 0}
+    begun, runs = None, {}
+    for time, name, value in events(lines):
+        if name in breaks:
+            breaks[name] += 1
+            if begun:
+                dropped.append(f"{begun['from']}: no end")
+            if found and found[-1]["open"]:
+                last = found[-1]
+                last["open"] = False
+                if name == "hole":
+                    found.pop()
+                    why = f"the log ends before it is known whether run {last['run']} lit the ring"
+                    dropped.append(f"{last['from']}: {why}")
+            begun, runs = None, {}
+        elif name == "start":
+            if begun:
+                dropped.append(f"{begun['from']}: no end")
+            if found:
+                found[-1]["open"] = False
+            begun = {"from": time, "run": None, "lit": False, "open": False}
+        elif name == "run" and begun:
+            begun["run"], runs[value] = value, begun
+        elif name == "stop":
+            if begun:
+                found.append(begun | {"to": time, "ms": value, "open": begun["run"] is not None})
+                if begun["run"] is not None:
+                    runs[begun["run"]] = found[-1]
+            else:
+                dropped.append(f"{time}: no beginning")
+            begun = None
+        elif name == "blue" and value in runs:
+            runs[value].update(lit=True, open=False)
+        elif name == "refused":
+            refused.append(time)
+    return found, dropped, refused, breaks
+
+
+def cut(found, most):
+    kept, left = [], most
+    for one in found:
+        if one["ms"] > left:
+            return [*kept, one | {"ms": left, "run": None, "lit": False}]
+        kept.append(one)
+        left -= one["ms"]
+    return kept
+
+
+def hours(pieces, most=None):
+    found, dropped, refused, breaks = stretches(joined(pieces))
+    if most is not None:
+        found = cut(found, most * HOUR)
+    days = {}
+    for one in found:
+        day = days.setdefault(" ".join(one["to"].split()[:2]), [0, 0])
+        day[0] += one["ms"]
+        day[1] += one["lit"]
+    total = sum(one["ms"] for one in found)
+    lit = [one for one in found if one["lit"]]
+    dark = [one for one in found if one["run"] is not None and not one["lit"]]
+    return [
+        *(f"light-up: {one['to']}, run {one['run']}" for one in lit),
+        *(f"run without a light: {one['to']}, run {one['run']}" for one in dark),
+        *(f"refused: {time}" for time in refused),
+        *(f"not counted: {why}" for why in dropped),
+        *(f"day: {day}, {ms / HOUR:.2f} hours, {count} light-ups" for day, (ms, count) in days.items()),
+        f"total: {total} ms = {total / HOUR:.2f} hours, {len(lit)} light-ups, {len(dark)} runs without a light, "
+        f"{len(refused)} refused, {breaks['hole']} holes, {breaks['life']} starts or ends of the agent",
+    ]
+
+
 def main():
     frozen = argparse.ArgumentParser(add_help=False)
     frozen.add_argument("--people", type=int, default=PEOPLE)
@@ -271,7 +379,16 @@ def main():
     read.add_argument("sheet")
     read.add_argument("soak")
     read.add_argument("--frozen", required=True, help="the digest that was printed with the plan")
+    count = commands.add_parser("hours")
+    count.add_argument("pieces", nargs="+", help="saved pieces of the log, the oldest first")
+    count.add_argument("--stop", type=int, help="stop counting at exactly this many hours")
     options = parser.parse_args()
+    if options.command == "hours":
+        if options.stop is not None and options.stop < 1:
+            parser.error("at least one hour")
+        pieces = [(path, open(path, errors="replace").readlines()) for path in options.pieces]
+        print("\n".join(hours(pieces, options.stop)))
+        return
     if options.people < 1 or options.repeats < 2 or options.hours < HOURS:
         parser.error(f"at least one person, two repeats and {HOURS} hours")
     planned = plan(options.people, options.repeats, options.seed)

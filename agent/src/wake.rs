@@ -17,13 +17,14 @@ pub struct Listener {
     heard: Option<Heard>,
     #[cfg(all(test, feature = "simulated-voice-input"))]
     pub(crate) trace: Option<Vec<i16>>,
+    #[cfg(all(test, feature = "simulated-voice-input"))]
+    pub(crate) counted: Vec<u64>,
 }
 
 struct Heard {
     epoch: u64,
     since_ns: u64,
     skip: Option<usize>,
-    armed: u64,
 }
 
 impl Heard {
@@ -32,7 +33,6 @@ impl Heard {
             epoch,
             since_ns: now(),
             skip: None,
-            armed: 0,
         }
     }
 
@@ -62,6 +62,8 @@ impl Listener {
             heard: None,
             #[cfg(all(test, feature = "simulated-voice-input"))]
             trace: None,
+            #[cfg(all(test, feature = "simulated-voice-input"))]
+            counted: Vec::new(),
         }
     }
 
@@ -85,8 +87,11 @@ impl Listener {
     }
 
     pub fn clear(&mut self) {
-        if let Some(heard) = self.heard.take() {
-            let armed = heard.armed * 1000 / SAMPLE_RATE as u64;
+        if self.heard.take().is_some() {
+            let armed = self.detector.take_armed();
+            #[cfg(all(test, feature = "simulated-voice-input"))]
+            self.counted.push(armed);
+            let armed = armed * 1000 / SAMPLE_RATE as u64;
             eprintln!("wake: not listening, armed for {armed} ms");
             self.detector.reset();
             self.tap.forget();
@@ -134,9 +139,6 @@ impl Listener {
             #[cfg(all(test, feature = "simulated-voice-input"))]
             if let Some(trace) = &mut self.trace {
                 trace.extend_from_slice(&chunk[..part.len()]);
-            }
-            if self.detector.armed() {
-                heard.armed += part.len() as u64;
             }
             detection = self.detector.push(&chunk[..part.len()]);
             if detection.is_some() {
@@ -919,26 +921,40 @@ mod tests {
 
     #[test]
     fn only_sound_that_could_have_been_accepted_counts_as_armed() {
-        const WARM: usize = 102 * CHUNK;
-        for frames in [480, 291, 1920] {
-            let mut told = Told::with(eager(254), HISTORY, 1, frames);
-            for samples in [1_000, LEAD, 2 * LEAD] {
-                told.voice.set_mute(Mute::On);
-                told.voice.set_mute(Mute::Off);
-                told.listener.trace = Some(Vec::new());
-                assert!(!told.hear(samples));
-                let passed = told.listener.trace.take().unwrap().len();
-                let armed = told.listener.heard.as_ref().unwrap().armed as usize;
-                assert!(passed < samples, "{frames} {samples}");
-                if samples < WARM {
-                    assert_eq!(armed, 0);
-                } else {
-                    let waited = passed - armed;
-                    assert!((WARM..WARM + CHUNK).contains(&waited), "{frames} {waited}");
+        let reference = |passed: &[i16], cutoff| {
+            let mut detector = steps_with(cutoff, 64);
+            let hit = passed.iter().any(|&one| detector.push(&[one]).is_some());
+            (hit, detector.take_armed())
+        };
+        for frames in [480, 291, 477, 483, 957, 1920] {
+            for cutoff in [100, 254] {
+                let mut told = Told::with(steps_with(cutoff, 64), HISTORY, 1, frames);
+                let mut hits = 0;
+                for samples in [1_000, LEAD, 2 * LEAD, 5 * LEAD] {
+                    told.voice.set_mute(Mute::On);
+                    told.voice.set_mute(Mute::Off);
+                    told.listener.clear();
+                    told.listener.counted.clear();
+                    told.listener.trace = Some(Vec::new());
+                    let hit = told.hear(samples);
+                    if samples == LEAD {
+                        told.voice.set_mute(Mute::On);
+                        assert!(!told.period());
+                    } else {
+                        told.listener.clear();
+                    }
+                    let passed = told.listener.trace.take().unwrap();
+                    let (found, armed) = reference(&passed, cutoff);
+                    assert_eq!(hit, found, "{frames} {cutoff} {samples}");
+                    assert_eq!(told.listener.counted, [armed], "{frames} {samples}");
+                    assert_eq!(armed > 0, samples > 16_000, "{frames} {samples}");
+                    hits += u32::from(hit);
+                    if hit {
+                        break;
+                    }
                 }
+                assert_eq!(hits > 0, cutoff == 100);
             }
-            told.listener.clear();
-            assert!(told.listener.heard.is_none());
         }
     }
 
