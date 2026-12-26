@@ -1429,6 +1429,7 @@ The kernel ignores U-Boot's `bootargs` for `/proc/cmdline`. U-Boot still writes 
 - An early init script (`S05idme`) opens `/dev/ubi0_<idme_nand>` read-only (never `ubiupdatevol`) and writes `/run/opendot/idme.json` with mode 0600.
 - The script applies the Wi-Fi and Bluetooth addresses. The agent uses the lux calibration and the board ID.
 - `persist` is not mounted. If it ever is, it is mounted read-only.
+- As implemented so far there is no `S05idme` and no `idme.json`: `S41wifi` parses `idme_nand` itself each time it starts, writes no file and sets only the Wi-Fi address (`docs/buildroot.md`). The Bluetooth address, the lux calibration and the board ID are still to do.
 - The agent's UBI guard rejects any write outside this allowlist: inactive `boot_*` and `system_*`, `cache` LEB 0 and 1, and `userdata`.
 
 ## 7. Governance and bring-up
