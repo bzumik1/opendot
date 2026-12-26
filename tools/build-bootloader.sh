@@ -35,7 +35,19 @@ bl=$repo/bootloader/u-boot
 out=$1
 uboot_git=${2:-https://source.denx.de/u-boot/u-boot.git}
 snand_git=${3:-https://github.com/mtk-openwrt/u-boot.git}
-jobs=${OPENDOT_JOBS:-$(nproc)}
+cpu_count() {
+	cpus=$(nproc)
+	if {
+		read -r quota period <"$1" &&
+			[ "$quota" != max ] && [ "$quota" -gt 0 ] && [ "$period" -gt 0 ]
+	} 2>/dev/null; then
+		allowed=$((1 + (quota - 1) / period))
+		[ "$allowed" -ge "$cpus" ] || cpus=$allowed
+	fi
+	echo "$cpus"
+}
+
+jobs=${OPENDOT_JOBS:-$(cpu_count /sys/fs/cgroup/cpu.max)}
 cross=${CROSS_COMPILE:-aarch64-linux-gnu-}
 
 fail() {
