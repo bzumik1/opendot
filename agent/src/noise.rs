@@ -66,14 +66,17 @@ impl NoiseKey {
             return Err(format!("key file {shown} is too large"));
         }
         let mut text = String::new();
-        file.take(MAX_KEY_FILE)
+        file.take(MAX_KEY_FILE + 1)
             .read_to_string(&mut text)
             .map_err(|_| format!("key file {shown} is not valid text"))?;
+        if text.len() as u64 > MAX_KEY_FILE {
+            return Err(format!("key file {shown} is too large"));
+        }
         Self::parse(&text, mac).map_err(|reason| format!("key file {shown}: {reason}"))
     }
 
     pub fn parse(text: &str, mac: &Mac) -> Result<Self, &'static str> {
-        let mut lines = text.lines().filter(|line| !line.trim().is_empty());
+        let mut lines = text.lines();
         let line = lines.next().ok_or("empty")?;
         if lines.next().is_some() {
             return Err("expected one line: MAC address and base64 key");
@@ -325,6 +328,10 @@ mod tests {
             ("", "empty"),
             (KEY, "expected one line: MAC address and base64 key"),
             (
+                &format!("02:00:00:ab:cd:ef {KEY}\n\n"),
+                "expected one line: MAC address and base64 key",
+            ),
+            (
                 &format!("02:00:00:ab:cd:ee {KEY}"),
                 "the key belongs to a different device",
             ),
@@ -379,6 +386,12 @@ mod tests {
             NoiseKey::load(&dir, &mac())
                 .unwrap_err()
                 .contains("not a regular file")
+        );
+        fs::write(&path, " ".repeat(MAX_KEY_FILE as usize + 1)).unwrap();
+        assert!(
+            NoiseKey::load(&path, &mac())
+                .unwrap_err()
+                .contains("too large")
         );
         fs::remove_dir_all(&dir).unwrap();
     }

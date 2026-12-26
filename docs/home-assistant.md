@@ -20,7 +20,7 @@ The agent logs one line per connection event to stderr and runs until it is kill
 
 Without `--encryption-key-file` the API runs in plaintext with no password, as in the first slice. Anyone who can reach the port could read the device and, once there are controls, drive it, so `serve` then refuses every non-loopback address (`0.0.0.0`, `::`, a LAN address) and exits with status 1. The default is still `127.0.0.1:6053`, with or without a key. A test from another host without a key goes through an SSH tunnel (`ssh -L 6053:127.0.0.1:6053`).
 
-With `--encryption-key-file` every connection is encrypted, and only then may `--listen` name a LAN or wildcard address. There is no way back to plaintext while the agent runs: the mode is chosen once at start, a plaintext client is rejected, and a key problem stops the agent at start instead of falling back.
+With `--encryption-key-file` the agent encrypts API messages after the handshake. Only this mode allows a LAN or wildcard listener. The ESPHome server hello exposes the node name and MAC address before the client proves it has the key. There is no way back to plaintext while the agent runs: the mode is chosen once at start, a plaintext client is rejected, and a key problem stops the agent at start instead of falling back.
 
 Limits against misbehaving clients, the same in both modes:
 - at most 4 connections at once; a slot is taken before the connection's thread starts and released when the slot guard drops, on every path: a normal close, an error, and a failed `thread::Builder::spawn` (the guard moves into the closure, which is dropped with the error); a panic aborts the whole process in release builds (`panic = "abort"`), so it frees every slot with it;
@@ -31,7 +31,7 @@ Limits against misbehaving clients, the same in both modes:
 
 ### Four slots on the LAN
 
-The four slots are shared by everyone who can reach the port, before anyone has shown a key. A host on the LAN that opens four connections and sends nothing useful takes every slot for 5 s, and by opening new ones as soon as the agent closes them it can keep Home Assistant out for as long as it keeps doing so: the agent then turns new connections away, and Home Assistant retries with its backoff. It learns nothing and changes nothing, since without the key it never gets past the handshake, but it can deny service. There is no per-address limit and no eviction of the oldest unproven connection; network isolation (the Echo on a segment only Home Assistant reaches, or a firewall on port 6053) is the remedy for now. Measured by `tools/ha-api-check.py`: four connections that only send the client hello are closed after 5.0 s, then Home Assistant's client connects.
+The four slots are shared by everyone who can reach the port, before anyone has shown a key. A host on the LAN that opens four connections and sends nothing useful takes every slot for 5 s, and by opening new ones as soon as the agent closes them it can keep Home Assistant out for as long as it keeps doing so: the agent then turns new connections away, and Home Assistant retries with its backoff. Without the key it can read the server hello and deny service. It cannot read sensor data or send authenticated API messages. There is no per-address limit and no eviction of the oldest unproven connection; network isolation (the Echo on a segment only Home Assistant reaches, or a firewall on port 6053) is the remedy for now. Measured by `tools/ha-api-check.py`: four connections that only send the client hello are closed after 5.0 s, then Home Assistant's client connects.
 
 ## Encryption
 
@@ -54,14 +54,15 @@ AA:BB:CC:DD:EE:FF <base64 of 32 random bytes>
 
 One line: the MAC address of the device the key belongs to and the key in standard base64 (44 characters, the same string Home Assistant asks for). The agent refuses to start (exit 1) when the file is missing, is a symbolic link or not a regular file (a FIFO, a device, a directory; checked before opening, and again on the opened file, which is opened with `O_NONBLOCK | O_NOFOLLOW` so a file swapped in between cannot block the start or redirect it), can be read by group or others (`chmod 600`), is larger than 256 bytes, holds more than one line, names another device's MAC (the identity of `--interface` or `--mac`), or the key is not valid base64, not 32 bytes, or all zeros (the well-known key of ESPHome's provisioning). The messages name the path and the reason, never the key or the file's contents, and the key is not logged at any later point.
 
-The key never goes into the repository, not even into the ignored `local/` directory. Generate it on a trusted machine, for example:
+The key never goes into the repository, not even into the ignored `local/` directory. Create a new file outside the checkout on a trusted machine. The shell should refuse to overwrite an existing file.
 
 ```sh
+set -C
 umask 077
 printf '%s %s\n' "$MAC" "$(head -c 32 /dev/urandom | base64)" > opendot-api.key
 ```
 
-and give the same base64 string to Home Assistant when it asks for the device's encryption key. Where the key lives on an Echo (it has to survive updates, so `userdata`, not the image) is decided together with the init service; nothing in the image starts `serve` or holds a key yet.
+Give the same base64 string to Home Assistant when it asks for the device's encryption key. Where the key lives on an Echo (it has to survive updates, so `userdata`, not the image) is decided together with the init service; nothing in the image starts `serve` or holds a key yet.
 
 Not taken from WallView, which also speaks Noise (`agent/src/esphome/frame.rs` there): its plaintext adoption and the all-zero-key provisioning through `NoiseEncryptionSetKeyRequest`, which let anyone on the network who reaches a new device first set its key; the agent therefore answers `api_encryption_supported` false and ignores that request. Also different: the handshake has to finish within the absolute hello deadline, handshake frames are capped at 128 bytes instead of 64 KiB, and a data frame whose length field disagrees with its size is rejected instead of truncated.
 
