@@ -286,7 +286,7 @@ The build takes the bundle from `local/wake-word-local`, checks it again, instal
 | `LICENSE` | the same Apache-2.0 text as above |
 | `training.json` | SHA-256 of the model, its name and phrase, digests of the recipe, code, data and packages, the seed, the processor |
 | `corpora.json` | every work used to train, select, calibrate or test, with its licence, as in the first kind of bundle |
-| `report.json` | both cutoffs, digests of the split and of the scoring code, the calibration at each cutoff, the test value for each limit, and the time of a step or why there is none |
+| `report.json` | both cutoffs, digests of the split and of the scoring code, the result on development with which the model was selected, the calibration at each cutoff, the test value for each limit, and the time of a step or why there is none |
 
 `report.json` in full:
 
@@ -294,18 +294,20 @@ The build takes the bundle from `local/wake-word-local`, checks it again, instal
 |---|---|
 | `schema`, `model_sha256` | 2, and the model it is about |
 | `split`, `score` | SHA-256 of the split and of the scoring code |
-| `cutoff`, `paired`, `unpaired` | the two cutoffs; without a lower one `paired` is null and `unpaired` says why |
+| `cutoff`, `paired`, `unpaired` | the two cutoffs, the second lower than the first; without a lower one `paired` is null and `unpaired` says why |
+| `selection` | the result on the development part with which this checkpoint was selected: the same five values as a point of the calibration. Its cutoff may differ from the one set later on calibration |
 | `calibration` | `standalone` and `paired`, each with `cutoff`, `armed_hours`, `speech_accepts_per_hour`, `missed_worst` (the worst language group) and `missed` (all files), from 0 to 1. `paired` is null without a lower cutoff |
 | `limits` | the value measured on the test for each limit. `latency_p95_ms` may be negative: a hit can come before the marked end of the word |
-| `timing` | `step_ms`, the longest time of a step on the device, or null with the reason in `unmeasured` |
+| `timing` | `step_p95_ms`, the 95th percentile of the time of a step on one core of the device, or null with the reason in `unmeasured` |
 | `passed` | true |
 
 `pack` and the build both check, whatever the report calls it:
 
-- **The graph.** Everything the loader in the agent refuses is refused here as well: the operators and their versions, shapes, scales, zero points and options, and numbers the integer arithmetic cannot carry. The checks exist twice, in Rust and in Python, and tests give both the same good and damaged models. The size is checked per design: 150,000 bytes for T, 256 KiB for T-L.
-- **The calibration.** Each point has to be of the cutoff that is built in. The ordinary cutoff may accept speech at most 0.10 times an armed hour, the lower one 2 times, and the lower one has to miss fewer words: in the worst group or over all files, and more in neither.
+- **The graph.** It has to be exactly one of the two designs: the operators and their versions, shapes, scales, zero points and options, no tensor that no layer uses, and no numbers the integer arithmetic cannot carry. Layers may share a constant that suits each of them. The loader in the agent is a small interpreter and takes a wider family of models than this, so it accepts some that are refused here. The other direction must not happen: what is packed has to load. Tests give both sides the same good, wrong and damaged models to look for that. The size is checked per design: 150,000 bytes for T, 256 KiB for T-L.
+- **The selection.** On development the model accepted speech at most 0.10 times an armed hour, at a cutoff from 128 to 254.
+- **The calibration.** Each point has to be of the cutoff that is built in. The ordinary cutoff may accept speech at most 0.10 times an armed hour, the lower one 2 times. The lower one has to be below the ordinary one, because an equal one changes nothing, and it has to miss fewer words: in the worst group or over all files, and more in neither.
 - **The test.** Each value against its [limit](wake-word-v2.md).
-- **The time of a step.** At most 3 ms. Until the model has run on an Echo the report can only say that it has not. The bundle then passes, and its provenance keeps saying that this limit is open. A time measured on a computer does not belong there.
+- **The time of a step.** Below 3 ms. Until the model has run on an Echo the report can only say that it has not. The bundle then passes, and its provenance keeps saying that this limit is open. A time measured on a computer does not belong there.
 
 What they cannot check: whether the numbers were measured as the report says, on the audio it says, and whether the test was opened only once. That is up to whoever scored, and to the review. `tools/check-wake-word-image.sh` looks for the SHA-256 of the model in the agent. This shows that the agent expects this file, not that it can load it; the check of the graph shows that.
 

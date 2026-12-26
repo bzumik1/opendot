@@ -132,7 +132,7 @@ A model trained for it can have two cutoffs: the normal one, and a lower one tha
 - at least 1.4 s (22,400 samples) of kept audio lies before the block that is being heard, without a gap. `--wake-audio` therefore has to cover that and one block. The microphones of the UL9 board give blocks of 320 samples, so there it is 1420 ms; with less, the lower cutoff is never used;
 - no timer rings.
 
-A word between the two cutoffs is *unsure*. It starts a run only together with its audio. If the conditions end between hearing it and starting the run, the agent refuses it and says so in the log (`it needs a second opinion and there is none`). That holds for a timer up to the last moment: the run is opened while the timers stand still, and a timer that began to ring since the word was heard, even one that has already stopped, refuses it. An unsure word never silences a timer.
+A word between the two cutoffs is *unsure*. It starts a run only together with its audio. If the conditions end between hearing it and starting the run, the agent refuses it and says so in the log (`it needs a second opinion and there is none`). That holds for a timer up to the last moment: the run is opened while the timers stand still, and a timer that began to ring since the word was heard, even one that has already stopped, refuses it. An unsure word never silences a timer. The agent is careful here and refuses more than it has to: a change of a timer that makes no sound can refuse an unsure word too. If the subscription changed in that moment, the log says that the decision is outdated instead.
 
 Whether a word is unsure is decided by its score and not by the cutoff in use. A word that also passes the normal cutoff behaves as before, although the message to Home Assistant names the lower one, which was in force.
 
@@ -159,7 +159,7 @@ The rules above are tested at each layer, on a computer:
 | `agent/src/voice.rs` | the exact bytes of every message; each answer, each missing one and each late one; each way to withdraw the wish, after every number of sent pieces and for lengths around the size of a piece; 400 random sequences of 120 events (subscription, mute, wake word, button, answers, choices) never send the word to a client that has not asked, nor anything while mute is on; random bytes as events and choices |
 | `agent/src/voice_input/satellite.rs` | the whole path of the satellite, from microphones to messages, sample by sample |
 
-Single lines of this code were also changed or removed on purpose, to see whether a test notices. Two changes stay unnoticed, and neither lets sound out: setting the write position back after a wipe, because in an empty buffer the position does not matter, and overwriting the queue of a run before it is dropped, because no safe Rust code can read what was dropped. The second is a precaution without a test.
+Single lines of this code were also changed or removed on purpose, to see whether a test notices. In the kept audio itself, the first row above, two changes stay unnoticed, and neither lets sound out: setting the write position back after a wipe, because in an empty buffer the position does not matter, and overwriting the queue of a run before it is dropped, because no safe Rust code can read what was dropped. The second is a precaution without a test.
 
 ### Against Home Assistant
 

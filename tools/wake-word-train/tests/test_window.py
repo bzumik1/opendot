@@ -165,11 +165,48 @@ def bias_scale(model):
     model.grid(5)[2][2][9] *= 1.0001
 
 
+def bias_axis(model):
+    model.grid(5)[6] = ("i", 3)
+
+
+def _share(model, layer, other, place):
+    inputs = model.operators[layer][1][2]
+    left = inputs[place]
+    inputs[place] = model.operators[other][1][2][place]
+    return left
+
+
+def _drop(model, left):
+    del model.tensors[left]
+    for operator in model.operators:
+        for key in (1, 2):
+            places = operator[key][2]
+            operator[key] = vector("i", [at - (at > left) for at in places])
+    model.outputs = [at - (at > left) for at in model.outputs]
+
+
+def bias_shared(model):
+    _drop(model, _share(model, 3, 4, 2))
+
+
+def bias_left(model):
+    left = _share(model, 3, 4, 2)
+    model.tensors[left][0] = vector("i", [63])
+
+
+def bias_foreign(model):
+    _drop(model, _share(model, 2, 4, 2))
+
+
+def weights_foreign(model):
+    _drop(model, _share(model, 4, 2, 1))
+
+
 def nothing(_):
     pass
 
 
-ACCEPTED = (nothing, zero_most, bias_large, scale_large)
+ACCEPTED = (nothing, zero_most, bias_large, scale_large, bias_shared)
 REFUSED = (
     (zero_over, "a zero point is out of range"),
     (zero_under, "a zero point is out of range"),
@@ -181,6 +218,10 @@ REFUSED = (
     (rows_kept, "wrong options|is not supported"),
     (version_far, "another operator|has another version"),
     (bias_scale, "another scale than its layer"),
+    (bias_axis, "wrong bias|along another axis"),
+    (bias_left, "a tensor no layer uses|a constant has a wrong length"),
+    (bias_foreign, "wrong bias|wrong size|another scale"),
+    (weights_foreign, "wrong weights|another scale"),
 )
 
 
@@ -312,7 +353,7 @@ class Window(unittest.TestCase):
 
         self.refused("2 graphs", twice)
         self.refused("another number of layers", missing)
-        self.refused("another number of layers", spare)
+        self.refused("a tensor no layer uses", spare)
         self.refused("not a chain", loop)
         self.refused("not a chain", swapped)
         self.refused("end with a logistic", early)

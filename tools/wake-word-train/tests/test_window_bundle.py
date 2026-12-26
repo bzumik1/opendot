@@ -61,12 +61,13 @@ class WindowBundle(unittest.TestCase):
             "cutoff": 230,
             "paired": 170,
             "unpaired": None,
+            "selection": point(221, 0.10, 0.11, 0.07),
             "calibration": {
                 "standalone": point(230, 0.10, 0.12, 0.08),
                 "paired": point(170, 2.0, 0.10, 0.08),
             },
             "limits": dict(bundle.LIMITS),
-            "timing": {"step_ms": None, "unmeasured": "It never ran on an Echo."},
+            "timing": {"step_p95_ms": None, "unmeasured": "It never ran on an Echo."},
             "passed": True,
         }
         known = manifest.load_manifest()["corpora"]
@@ -120,13 +121,13 @@ class WindowBundle(unittest.TestCase):
         bundle.install(self.output, self.target, self.trainer)
         self.assertNotIn("paired", (self.target / "PIN").read_text())
         self.output = self.folder / "other"
-        for reason in (None, "", "two\nlines", "x" * 501, 1):
+        for reason in (None, "", " ", "\u3000 ", "two\nlines", "x" * 501, 1):
             self.report["unpaired"] = reason
             with self.subTest(reason):
                 self.refused("why there is no paired")
 
     def test_cutoffs_at_and_over_the_edge(self):
-        for cutoff, paired in ((128, 64), (254, 254), (200, 200)):
+        for cutoff, paired in ((128, 64), (128, 127), (254, 253)):
             self.points(cutoff, paired)
             with self.subTest((cutoff, paired)):
                 self.pack()
@@ -139,9 +140,10 @@ class WindowBundle(unittest.TestCase):
             (255, 100, "the cutoff is out"),
             (230.0, 100, "the cutoff is out"),
             (None, 100, "the cutoff is out"),
-            (200, 63, "the paired cutoff is out"),
-            (200, 201, "the paired cutoff is out"),
-            (200, True, "the paired cutoff is out"),
+            (200, 63, "the paired cutoff is not between"),
+            (200, 200, "the paired cutoff is not between"),
+            (200, 201, "the paired cutoff is not between"),
+            (200, True, "the paired cutoff is not between"),
         ):
             self.points(cutoff, paired)
             with self.subTest((cutoff, paired)):
@@ -193,6 +195,27 @@ class WindowBundle(unittest.TestCase):
         self.report["calibration"] = None
         self.refused("the calibration of the report")
 
+    def test_a_selection_over_its_cap(self):
+        whole = self.report["selection"]
+        for change, reason in (
+            ({"speech_accepts_per_hour": 0.101}, "accepts speech too often"),
+            ({"speech_accepts_per_hour": None}, "has no speech_accepts_per_hour"),
+            ({"armed_hours": 0}, "has no armed_hours"),
+            ({"missed_worst": 1.01}, "has no missed_worst"),
+            ({"missed": None}, "has no missed"),
+            ({"cutoff": 127}, "has no usable cutoff"),
+            ({"cutoff": 255}, "has no usable cutoff"),
+            ({"cutoff": None}, "has no usable cutoff"),
+            ({"more": 1}, "an unknown key"),
+        ):
+            self.report["selection"] = whole | change
+            with self.subTest(change):
+                self.refused(f"the selection on development.*{reason}")
+        self.report["selection"] = None
+        self.refused("the selection on development is not an object")
+        del self.report["selection"]
+        self.refused("the report")
+
     def test_a_paired_cutoff_has_to_find_more_words(self):
         whole = self.report["calibration"]
         for worst, missed, better in (
@@ -215,18 +238,20 @@ class WindowBundle(unittest.TestCase):
         self.refused("a paired point without a cutoff")
 
     def test_the_time_of_a_step(self):
-        self.report["timing"] = {"step_ms": bundle.STEP_LIMIT_MS, "unmeasured": None}
+        self.report["timing"] = {"step_p95_ms": 2.999, "unmeasured": None}
         self.pack()
         self.output = self.folder / "other"
         for step, unmeasured, reason in (
+            (bundle.STEP_LIMIT_MS, None, "takes too long"),
             (3.01, None, "takes too long"),
             (2.0, "It never ran.", "and a reason for none"),
             (None, None, "why it has no time"),
             (None, "", "why it has no time"),
+            (None, "  ", "why it has no time"),
             (0, None, "has no time of a step"),
             (True, None, "has no time of a step"),
         ):
-            self.report["timing"] = {"step_ms": step, "unmeasured": unmeasured}
+            self.report["timing"] = {"step_p95_ms": step, "unmeasured": unmeasured}
             with self.subTest((step, unmeasured)):
                 self.refused(reason)
 

@@ -1736,12 +1736,9 @@ impl Voice {
         if !word.as_ref().is_none_or(current) {
             return Err(Refused::Outdated);
         }
+        let woken = word.is_some();
         let commit = || {
-            let woken = word.is_some();
             inner.enter(word.map(|word| word.phrase));
-            if woken {
-                eprintln!("wake: run {}", inner.run);
-            }
             inner.audio = audio;
             self.open(&mut inner, source);
         };
@@ -1750,6 +1747,9 @@ impl Voice {
                 timers.while_calm(calm, commit).ok_or(Refused::Unsure)?;
             }
             _ => commit(),
+        }
+        if woken {
+            eprintln!("wake: run {}", inner.run);
         }
         #[cfg(feature = "announce")]
         if let Some(speaker) = self.speaker.get() {
@@ -1986,7 +1986,7 @@ impl Voice {
                     inner.keep_pace(now, self.timing.verdict);
                 }
                 let earlier = if kept {
-                    "the wake word before it is sent for the check"
+                    "the wake word is kept for the check"
                 } else {
                     "earlier audio discarded"
                 };
@@ -2105,6 +2105,8 @@ impl Voice {
             inner.owed.retain(|owed| owed.link != id);
             if inner.owed.len() < owes {
                 inner.lose(id, self.timing.drain);
+                inner.cut_wake_audio("a connection that owed an end was lost");
+                inner.wake();
             }
             inner.unreported.retain(|&link| link != id);
         }
@@ -2613,9 +2615,13 @@ impl Voice {
                     if !matches!(inner.phase, Phase::Streaming { .. }) {
                         continue;
                     }
+                    let held = inner.holds_wake_audio();
                     outlet.send(AUDIO, &message)?;
                     if matches!(read, Supply::Frame) {
                         inner.sent += 1;
+                        if held && !inner.holds_wake_audio() {
+                            eprintln!("voice: run {} wake word handed over", inner.run);
+                        }
                         let live = inner.sent.saturating_sub(inner.lead);
                         return Ok(Wait::until(started + self.timing.frame * live));
                     }
@@ -6311,6 +6317,92 @@ pub(crate) mod tests {
         }
 
         #[test]
+        fn a_lost_connection_ends_a_run_that_still_holds_the_word() {
+            let frame = FRAME_BYTES as u32;
+            let phases = [
+                None,
+                Some(None),
+                Some(Some(0)),
+                Some(Some(1)),
+                Some(Some(2)),
+            ];
+            for bytes in [2 * frame, 2 * frame + 2] {
+                for phase in phases {
+                    for ended in [false, true] {
+                        let what = format!("{bytes} {phase:?} {ended}");
+                        let voice = Voice::with_timing(at_once());
+                        let old = unsubscribed(&voice, Left::Streaming(1), true);
+                        let next = attach(&voice, BOTH);
+                        voice.lock().losses.clear();
+                        let epoch = voice.attention().unwrap().epoch;
+                        let open = || Some(opening_of(bytes, MAX_FRAMES));
+                        voice.wake_with(epoch, WORD.phrase, None, open).unwrap();
+                        let mut sent = Sent::default();
+                        match phase {
+                            None => {}
+                            Some(None) => {
+                                voice.step(next.id, &mut sent).unwrap();
+                                assert_eq!(voice.status().phase, "requested");
+                            }
+                            Some(Some(frames)) => sent = streamed(&voice, &next, frames),
+                        }
+                        sent.0.clear();
+                        let mut unread = [0; 64];
+                        while (&next.wake).read(&mut unread).is_ok() {}
+                        let gone = phase == Some(Some(2)) && bytes == 2 * frame;
+                        drop(old);
+                        assert_eq!((&next.wake).read(&mut unread).unwrap(), 1, "{what}");
+                        assert!(voice.status().reconnecting, "{what}");
+                        assert_eq!(voice.lock().source.is_some(), gone, "{what}");
+                        if ended && !gone {
+                            told(&next, EVENT_RUN_END);
+                        }
+                        for _ in 0..4 {
+                            voice.step(next.id, &mut sent).unwrap();
+                        }
+                        let audio = sent.0.iter().any(|(kind, _)| *kind == AUDIO);
+                        assert_eq!(audio, gone, "{what}");
+                        let asks = |(kind, body): &(u32, Vec<u8>)| {
+                            *kind == RUN_REQUEST && !body.is_empty()
+                        };
+                        assert!(!sent.0.iter().any(asks), "{what}");
+                        if gone {
+                            assert_eq!(voice.status().phase, "streaming", "{what}");
+                        }
+                        let idle = ended && phase.is_none();
+                        assert_eq!(voice.attention().is_some(), idle, "{what}");
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn a_lost_connection_leaves_a_run_without_the_word_alone() {
+            for owed in [false, true] {
+                let voice = Voice::with_timing(at_once());
+                let old = unsubscribed(&voice, Left::Streaming(1), true);
+                if !owed {
+                    told(&old, EVENT_RUN_END);
+                }
+                let next = attach(&voice, BOTH);
+                if owed {
+                    voice.lock().losses.clear();
+                    voice.start(MAX_FRAMES).unwrap();
+                } else {
+                    let epoch = voice.attention().unwrap().epoch;
+                    let open = || Some(opening_of(4096, MAX_FRAMES));
+                    voice.wake_with(epoch, WORD.phrase, None, open).unwrap();
+                }
+                let mut sent = streamed(&voice, &next, 1);
+                drop(old);
+                assert_eq!(voice.status().reconnecting, owed);
+                voice.step(next.id, &mut sent).unwrap();
+                assert_eq!(voice.status().phase, "streaming", "{owed}");
+                assert_eq!(voice.status().sent, 2, "{owed}");
+            }
+        }
+
+        #[test]
         fn an_accepted_run_that_sent_nothing_holds_the_next_connection() {
             for left in LEFT {
                 for started in [false, true] {
@@ -6628,6 +6720,29 @@ pub(crate) mod tests {
                     assert_eq!(kinds, [RESPONSE_FINISHED, RUN_REQUEST], "{what}");
                     assert!(voice.lock().unreported.is_empty(), "{what}");
                 }
+            }
+        }
+
+        #[cfg(feature = "announce")]
+        #[test]
+        fn a_cut_announcement_and_a_late_answer_are_reported_once() {
+            let voice = Voice::with_timing(at_once());
+            let speaker: Arc<dyn Speaker> = Arc::new(Sudden::default());
+            assert!(voice.set_speaker(speaker));
+            let link = held(&voice, BOTH, 4096);
+            streamed(&voice, &link, 1);
+            link.receive(ANNOUNCE_REQUEST, &[]).unwrap();
+            link.receive(SUBSCRIBE_REQUEST, &[]).unwrap();
+            assert_eq!(voice.lock().unreported, [link.id]);
+            assert!(!voice.lock().owed[0].spoke);
+            told(&link, EVENT_TTS_START);
+            assert!(voice.lock().owed[0].spoke);
+            told(&link, EVENT_RUN_END);
+            assert_eq!(finished(&voice, &link), 0);
+            for reports in [1, 0, 0] {
+                ask(&link, BOTH);
+                assert_eq!(finished(&voice, &link), reports);
+                link.receive(SUBSCRIBE_REQUEST, &[]).unwrap();
             }
         }
 

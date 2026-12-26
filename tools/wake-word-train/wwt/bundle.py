@@ -54,6 +54,7 @@ WINDOW_REPORT = (
     "cutoff",
     "paired",
     "unpaired",
+    "selection",
     "calibration",
     "limits",
     "timing",
@@ -296,7 +297,31 @@ def check_training_corpus(corpus, rejected=None, uses=recipes.SPLITS):
 
 
 def is_reason(value):
-    return isinstance(value, str) and value.isprintable() and 0 < len(value) <= 500
+    return (
+        isinstance(value, str)
+        and value.isprintable()
+        and len(value) <= 500
+        and bool(value.strip())
+    )
+
+
+def check_point(point, most, where):
+    hours = point["armed_hours"]
+    require(is_number(hours, 0, 10**6) and hours > 0, f"{where} has no armed_hours")
+    for key, top in zip(POINT[2:], (10**6, 1, 1), strict=True):
+        require(is_number(point[key], 0, top), f"{where} has no {key}")
+    require(
+        point["speech_accepts_per_hour"] <= most, f"{where} accepts speech too often"
+    )
+
+
+def check_selection(selection):
+    where = "the selection on development"
+    keys(selection, POINT, (), where)
+    require(
+        is_count(selection["cutoff"], *recipes.CUTOFF), f"{where} has no usable cutoff"
+    )
+    check_point(selection, SPEECH_LIMITS["standalone"], where)
 
 
 def check_calibration(calibration, model):
@@ -314,19 +339,7 @@ def check_calibration(calibration, model):
             is_count(point["cutoff"], 0, 255) and point["cutoff"] == cutoff,
             f"the {name} calibration is of another cutoff",
         )
-        hours = point["armed_hours"]
-        require(
-            is_number(hours, 0, 10**6) and hours > 0,
-            f"the {name} calibration has no armed_hours",
-        )
-        for key, most in zip(POINT[2:], (10**6, 1, 1), strict=True):
-            require(
-                is_number(point[key], 0, most), f"the {name} calibration has no {key}"
-            )
-        require(
-            point["speech_accepts_per_hour"] <= SPEECH_LIMITS[name],
-            f"the {name} calibration accepts speech too often",
-        )
+        check_point(point, SPEECH_LIMITS[name], f"the {name} calibration")
     if paired is not None:
         old = [alone[key] for key in ("missed_worst", "missed")]
         new = [paired[key] for key in ("missed_worst", "missed")]
@@ -337,8 +350,8 @@ def check_calibration(calibration, model):
 
 
 def check_timing(timing):
-    keys(timing, ("step_ms", "unmeasured"), (), "the timing of the report")
-    step, reason = timing["step_ms"], timing["unmeasured"]
+    keys(timing, ("step_p95_ms", "unmeasured"), (), "the timing of the report")
+    step, reason = timing["step_p95_ms"], timing["unmeasured"]
     if step is None:
         require(
             is_reason(reason), "the report does not say why it has no time of a step"
@@ -346,7 +359,7 @@ def check_timing(timing):
         return
     require(reason is None, "the report has a time of a step and a reason for none")
     require(is_number(step, 0, 10**6) and step > 0, "the report has no time of a step")
-    require(step <= STEP_LIMIT_MS, "a step of the model takes too long")
+    require(step < STEP_LIMIT_MS, "a step of the model takes too long")
 
 
 def check_window_report(report, model):
@@ -367,6 +380,7 @@ def check_window_report(report, model):
         )
     else:
         require(reason is None, "the report has a paired cutoff and a reason for none")
+    check_selection(report["selection"])
     check_calibration(report["calibration"], model)
     values = report["limits"]
     keys(values, tuple(LIMITS), (), "the limits of the report")
@@ -398,8 +412,8 @@ def check_window_provenance(provenance, data, trainer, rejected=None):
     cutoff = model["cutoff"]
     require(is_count(cutoff, *recipes.CUTOFF), "the cutoff is out of range")
     require(
-        model["paired"] is None or is_count(model["paired"], PAIRED_LEAST, cutoff),
-        "the paired cutoff is out of range",
+        model["paired"] is None or is_count(model["paired"], PAIRED_LEAST, cutoff - 1),
+        "the paired cutoff is not between 64 and the other cutoff",
     )
     require(
         provenance["contract"] == window.inspect(data),

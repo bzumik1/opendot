@@ -131,6 +131,7 @@ def _weights(code, source, weights, bias, shape):
         bias.kind == INT32
         and len(bias.data) == 4 * bias.shape[0]
         and len(bias.scales) == count
+        and (count == 1 or bias.axis == 0)
         and not any(bias.zeros),
         "a layer has a wrong bias",
     )
@@ -201,11 +202,9 @@ def _walk(data):
     names = [name for name, widths in WIDTHS.items() if [widths[0]] == width]
     name = _only(names, "matching designs")
     plan = layers(WIDTHS[name])
-    require(
-        len(operators) == len(plan) + 1 and len(tensors) == 3 * len(plan) + 2,
-        "the model has another number of layers",
-    )
+    require(len(operators) == len(plan) + 1, "the model has another number of layers")
     seen = {at}
+    used = {end}
     cost = 0
     hop = 1
     *steps, last = operators
@@ -216,6 +215,7 @@ def _walk(data):
         )
         inputs = operator.numbers(1, "<i")
         require(len(inputs) == 3 and inputs[0] == at, "the layers are not a chain")
+        used.update(inputs)
         source, weights, bias = (_pick(tensors, index) for index in inputs)
         at = _only(operator.numbers(2, "<i"), "results of a layer")
         output = _pick(tensors, at)
@@ -237,6 +237,8 @@ def _walk(data):
         and end not in seen,
         "the model does not end with a logistic",
     )
+    used.add(at)
+    require(used == set(range(len(tensors))), "the model has a tensor no layer uses")
     output = _pick(tensors, end)
     require(
         output.shape == [1, 1] and output.grid() == (1 / 256, -128),

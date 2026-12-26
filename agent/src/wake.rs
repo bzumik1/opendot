@@ -23,6 +23,7 @@ struct Heard {
     epoch: u64,
     since_ns: u64,
     skip: Option<usize>,
+    armed: u64,
 }
 
 impl Heard {
@@ -31,6 +32,7 @@ impl Heard {
             epoch,
             since_ns: now(),
             skip: None,
+            armed: 0,
         }
     }
 
@@ -77,13 +79,15 @@ impl Listener {
         all(feature = "satellite", opendot_ul9)
     ))]
     pub fn into_detector(mut self) -> Detector {
+        self.clear();
         self.detector.reset();
         self.detector
     }
 
     pub fn clear(&mut self) {
-        if self.heard.take().is_some() {
-            eprintln!("wake: not listening");
+        if let Some(heard) = self.heard.take() {
+            let armed = heard.armed * 1000 / SAMPLE_RATE as u64;
+            eprintln!("wake: not listening, armed for {armed} ms");
             self.detector.reset();
             self.tap.forget();
         }
@@ -130,6 +134,9 @@ impl Listener {
             #[cfg(all(test, feature = "simulated-voice-input"))]
             if let Some(trace) = &mut self.trace {
                 trace.extend_from_slice(&chunk[..part.len()]);
+            }
+            if self.detector.armed() {
+                heard.armed += part.len() as u64;
             }
             detection = self.detector.push(&chunk[..part.len()]);
             if detection.is_some() {
@@ -908,6 +915,31 @@ mod tests {
         assert_eq!(told.listener.tap.remember(&[]), HISTORY);
         told.voice.set_mute(Mute::On);
         assert_eq!(told.listener.tap.remember(&[]), 0);
+    }
+
+    #[test]
+    fn only_sound_that_could_have_been_accepted_counts_as_armed() {
+        const WARM: usize = 102 * CHUNK;
+        for frames in [480, 291, 1920] {
+            let mut told = Told::with(eager(254), HISTORY, 1, frames);
+            for samples in [1_000, LEAD, 2 * LEAD] {
+                told.voice.set_mute(Mute::On);
+                told.voice.set_mute(Mute::Off);
+                told.listener.trace = Some(Vec::new());
+                assert!(!told.hear(samples));
+                let passed = told.listener.trace.take().unwrap().len();
+                let armed = told.listener.heard.as_ref().unwrap().armed as usize;
+                assert!(passed < samples, "{frames} {samples}");
+                if samples < WARM {
+                    assert_eq!(armed, 0);
+                } else {
+                    let waited = passed - armed;
+                    assert!((WARM..WARM + CHUNK).contains(&waited), "{frames} {waited}");
+                }
+            }
+            told.listener.clear();
+            assert!(told.listener.heard.is_none());
+        }
     }
 
     #[test]

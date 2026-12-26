@@ -57,8 +57,8 @@ const fn pair(local: &Option<Known>, paired: Option<&'static str>) -> Option<u8>
         (Some(known), Some(paired)) => {
             let paired = parse_cutoff(paired, 64);
             assert!(
-                paired <= known.cutoff,
-                "the paired cutoff may not be above the cutoff"
+                paired < known.cutoff,
+                "the paired cutoff has to be below the cutoff"
             );
             Some(paired)
         }
@@ -242,6 +242,13 @@ impl Engine {
         }
     }
 
+    fn warm(&self) -> bool {
+        match self {
+            Engine::Windowed(engine) => engine.warm == WARM_UP,
+            Engine::Stepped(engine) => engine.warm == WARM_UP,
+        }
+    }
+
     fn reset(&mut self) {
         match self {
             Engine::Windowed(engine) => {
@@ -334,6 +341,10 @@ impl Detector {
 
     pub fn known(&self) -> &'static Known {
         self.known
+    }
+
+    pub fn armed(&self) -> bool {
+        self.engine.warm()
     }
 
     pub fn peak(&self) -> u8 {
@@ -494,6 +505,33 @@ mod tests {
             counts.iter().any(|&count| count > 1 && count < counts[0]),
             "{counts:?}"
         );
+    }
+
+    #[test]
+    fn a_detector_is_armed_from_the_first_sound_that_can_be_accepted() {
+        let samples = noise(20);
+        for block in [1, 7, 160] {
+            let mut detector = stepped(0, None);
+            let mut armed = Vec::new();
+            let mut hits = Vec::new();
+            for (at, part) in samples.chunks(block).enumerate() {
+                if detector.armed() && armed.len() == hits.len() {
+                    armed.push(at * block);
+                }
+                if detector.push(part).is_some() {
+                    assert!(!detector.armed());
+                    hits.push((at + 1) * block);
+                }
+            }
+            let waits = |(from, to): (&usize, &usize)| to - from;
+            assert!(hits.len() > 10);
+            for wait in armed.iter().zip(&hits).map(waits) {
+                assert!((480..=640).contains(&wait), "{block} {wait}");
+            }
+            detector.push(&samples);
+            detector.reset();
+            assert!(!detector.armed());
+        }
     }
 
     #[test]
@@ -664,13 +702,13 @@ mod tests {
     }
 
     #[test]
-    fn a_paired_cutoff_needs_a_pin_and_is_not_above_its_cutoff() {
+    fn a_paired_cutoff_needs_a_pin_and_is_below_its_cutoff() {
         let local = pin(Some(DIGEST), Some("a"), Some("A"), Some("200"));
         assert_eq!(pair(&None, None), None);
         assert_eq!(pair(&local, None), None);
         assert_eq!(pair(&local, Some("64")), Some(64));
-        assert_eq!(pair(&local, Some("200")), Some(200));
-        for refused in ["201", "63", "", "20x"] {
+        assert_eq!(pair(&local, Some("199")), Some(199));
+        for refused in ["200", "201", "63", "", "20x"] {
             let result = std::panic::catch_unwind(|| pair(&local, Some(refused)));
             assert!(result.is_err(), "{refused}");
         }

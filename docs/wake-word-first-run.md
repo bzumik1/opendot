@@ -78,19 +78,21 @@ Mute is a switch that turns over with each press, so the log decides which state
 
 Steps 5 to 7 are repeated for "new, with a check", because only there is sound from before the word sent at all. Between the two rows the unit is brought into the same state: microphone open, no run in progress, two seconds of silence.
 
-**Is the check really on?** Before the first row with a check the log must have `wake audio: up to 1500 ms before the decision on request`, the device page must show the selection "Wake word", and the debug view of the first run in Home Assistant must have a "wake word" stage. If one is missing, Home Assistant did not ask for the sound, and the row counts as "alone". These three say that the check is possible, not that it happened. Whether a single run was checked stands at the end of its `blue written` line, and each trial and each light-up of a row with a check is counted by that: runs that went without one are listed apart. How often that happened belongs in the report.
+**Is the check really on?** Before the first row with a check the log must have `wake audio: up to 1500 ms before the decision on request`, the device page must show the selection "Wake word", and the debug view of the first run in Home Assistant must have a "wake word" stage. If one is missing, Home Assistant did not ask for the sound, and the row counts as "alone". These three say that the check is possible, not that it happened. For a single run the log distinguishes three things, each on a line of its own with the number of the run: the word was *kept* for the check, it was *handed over* to the connection, and Home Assistant *reported* on it. Only runs with all three count for a row with a check; the others are listed apart, with the step they reached. Even then the unit cannot know that the word was verified: Home Assistant sends the same `wake-word-end` when its check gives no answer within 2 seconds. The debug view of the run shows it. Without that view such a run is called "reported, verification unknown". How often each of these happened belongs in the report.
 
 **What the log gives.**
 
 | Line | Meaning |
 |---|---|
-| `wake: listening` | the detector starts with nothing. It can hear a word about 1.1 s later |
-| `wake: not listening` | it stopped: Mute, a run, a sound being played, no Home Assistant, a gap in the input, or its own hit |
+| `wake: listening` | the detector starts with nothing. It drops the sound that is still from before, fills its window, and only then can it hear a word. That takes a little over a second |
+| `wake: not listening, armed for N ms` | it stopped: Mute, a run, a sound being played, no Home Assistant, a gap in the input, or its own hit. N is the length of the sound in which it could have heard a word since it started, counted in samples. 0 is common for short stretches |
 | `wake: heard …, started` or `…, refused, …` | the detector decided. A refused one starts nothing and lights nothing |
 | `wake: run N` | the wake word, and not the button, started run N |
-| `voice: run N blue written after …` | the ring was switched to blue for that run and read back. The end of the line says which kind of run it is: `the wake word before it is sent for the check`, or `earlier audio discarded` for one without a check |
+| `voice: run N blue written after …` | the ring was switched to blue for that run and read back. The end of the line says which kind of run it is: `the wake word is kept for the check`, or `earlier audio discarded` for one without a check. The line can come after `wake: not listening` of the same hit |
+| `voice: run N wake word handed over` | the last piece of the kept word went to the connection of Home Assistant. Without this line the run ended before |
+| `voice: run N event wake-word-end` or `… wake-word-rejected` | Home Assistant's report: it goes on with the run, or it turned the word away |
 
-A **light-up** below is a run that has both of the last two lines. N starts again when the agent does, so the numbers are compared only within one life of the agent. The delay is judged by eye here. A measured one needs a second microphone and is not part of this page.
+A **light-up** below is a run that has both `wake: run N` and `voice: run N blue written`, with the same N. N starts again when the agent does, so the numbers are compared only within one life of the agent. The delay is judged by eye here. A measured one needs a second microphone and is not part of this page.
 
 ### If it does not hear
 
@@ -102,11 +104,17 @@ The unit stands where it will be used and life goes on: conversations in Czech, 
 
 Nobody sees every light-up, at night for example. So the count comes from the log and not from what somebody noticed:
 
-- **All light-ups** come from the [lines above](#part-1-first-words). Hits that were refused are counted too, on a line of their own: they are not light-ups, but many of them say that something is wrong. The log is in memory, has a limited size and is lost at a restart. So at least once a day the thread saves these lines with their times, from `/var/log/messages` and `/var/log/messages.0`, together with the time since the start of the system and of the agent, and any `gap`, `stalled`, `microphone: muted` and `microphone: open`. The saved pieces have to overlap, otherwise the time between them is missing. No text of anything said is saved.
+- **All light-ups** come from the [lines above](#part-1-first-words). Hits that were refused are counted too, on a line of their own: they are not light-ups, but many of them say that something is wrong. The log is in memory, has a limited size and is lost at a restart. So at least once a day somebody presses Mute twice, with a few seconds between, and then the thread saves these lines with their times, from `/var/log/messages` and `/var/log/messages.0`, together with the time since the start of the system and of the agent, and any `gap`, `stalled`, `microphone: muted` and `microphone: open`. The saved pieces have to overlap, otherwise the time between them is missing. No text of anything said is saved.
 - **The wanted ones.** Everybody who says "Okay Nabu" on purpose makes a tick with the time on a list next to the unit. Whoever sees a light-up for nothing writes down what was going on (television, talk, music, nothing).
 - **The rest.** Each tick explains **one** light-up, the nearest one within a minute, and no light-up is explained twice. What is left over is a false light-up. If somebody may have forgotten a tick, it is **unclear**. It is counted as false, and the report gives both numbers.
 
-**Counted hours** are the sum of the times from each `wake: listening` to the next `wake: not listening`, less 1.1 s each. A stretch without its end, because the agent was restarted or the log has a hole there, does not count, and neither does a light-up inside it. Being switched on is not listening: with the microphone open and no Home Assistant the detector can stand still for hours. A quiet day without a log is not a day with zero; the week gets longer instead.
+**Counted hours** are the sum of the numbers in `wake: not listening, armed for N ms`. The agent counts them from the sound itself, so the time to fill the window is already left out. The two presses of Mute before each saving end the stretch that is still running; otherwise it has no number yet. From the saved pieces, on the computer:
+
+```sh
+grep -h 'wake: not listening, armed for' pieces/* | sort -u | awk '{ ms += $(NF - 1) } END { printf "%.2f hours\n", ms / 3600000 }'
+```
+
+`sort -u` removes the lines that two overlapping pieces share. A stretch whose end is missing, because the agent was restarted or the log has a hole there, has no number and does not count. A hit always ends its own stretch, so a light-up belongs to the first `wake: not listening` that follows its `wake: heard`, and it counts only if that line was saved. Being switched on is not listening: with the microphone open and no Home Assistant the detector can stand still for hours. A quiet day without a log is not a day with zero; the week gets longer instead.
 
 | Result over 168 counted hours | Meaning |
 |---|---|

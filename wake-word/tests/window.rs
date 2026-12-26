@@ -146,6 +146,59 @@ fn steps_equal_whole_windows_in_every_phase() {
     assert!(seen.iter().filter(|&&seen| seen).count() > 20);
 }
 
+fn shared(mut graph: Graph, layer: usize, other: usize, place: usize) -> Graph {
+    let from = graph.operators[other].inputs[place];
+    let left = std::mem::replace(&mut graph.operators[layer].inputs[place], from);
+    graph.tensors.remove(left as usize);
+    let operators = graph.operators.iter_mut();
+    let places =
+        operators.flat_map(|operator| operator.inputs.iter_mut().chain(&mut operator.outputs));
+    for at in places.chain(&mut graph.outputs) {
+        *at -= i32::from(*at > left);
+    }
+    graph
+}
+
+#[test]
+fn layers_may_share_a_constant_that_suits_each_of_them() {
+    let mut own = steps();
+    own.tensors[8].data = own.tensors[11].data.clone();
+    let both = [encode(&[own.clone()]), encode(&[shared(own, 2, 3, 2)])];
+    let mut streams = both.map(|data| Stream::parse(&data).unwrap());
+    let mut random = Random(261_226);
+    for _ in 0..200 {
+        let frame = random.frame();
+        let [one, other] = &mut streams;
+        assert_eq!(one.push(&frame), other.push(&frame));
+    }
+    let foreign = "a bias has another scale than its layer";
+    assert_eq!(reason(&encode(&[shared(steps(), 0, 1, 2)])), foreign);
+    let mut left = steps();
+    left.operators[2].inputs[2] = 11;
+    left.tensors[8].shape = vec![4];
+    assert_eq!(reason(&encode(&[left])), "a constant has a wrong length");
+}
+
+#[test]
+fn a_bias_has_its_scales_along_its_only_axis() {
+    let mut graph = steps();
+    for (at, count) in [(1, 6), (4, 6)] {
+        let weights = &mut graph.tensors[at];
+        (weights.scales, weights.zeros) = (vec![0.01; count], vec![0; count]);
+    }
+    graph.tensors[4].axis = 3;
+    let graph = graph.matched();
+    Stream::parse(&encode(&[graph.clone()])).unwrap();
+    for at in [2, 5] {
+        for axis in [-1, 1, 3] {
+            let mut graph = graph.clone();
+            graph.tensors[at].axis = axis;
+            let refused = "a bias has scales along another axis";
+            assert_eq!(reason(&encode(&[graph])), refused, "{at} {axis}");
+        }
+    }
+}
+
 #[test]
 fn a_reset_forgets_every_frame() {
     let mut stream = Stream::parse(&encode(&[steps()])).unwrap();

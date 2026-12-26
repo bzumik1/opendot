@@ -418,6 +418,9 @@ fn volume(tensor: &Tensor) -> Result<[usize; 3], String> {
 }
 
 fn suited(from: &Tensor, weights: &Tensor, bias: &Tensor) -> Result<(), String> {
+    if bias.scales.len() > 1 && bias.axis != 0 {
+        return Err("a bias has scales along another axis".into());
+    }
     let (scale, _) = from.quantization()?;
     let same = |(&part, &have): (&f32, &f32)| {
         let (due, have) = (f64::from(scale) * f64::from(part), f64::from(have));
