@@ -89,14 +89,20 @@ cache=${OPENDOT_SRC_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/opendot}
 mirror=$cache/u-boot-$UBOOT_COMMIT.git
 if [ ! -d "$mirror" ]; then
 	mkdir -p "$cache"
-	fill=$(mktemp -d "$cache/fill.XXXXXX")
-	git init -q --bare "$fill"
-	git -C "$fill" fetch -q --depth 1 "$uboot_git" "refs/tags/$UBOOT_TAG:refs/tags/$UBOOT_TAG"
-	[ "$(git -C "$fill" rev-parse "refs/tags/$UBOOT_TAG^{commit}")" = "$UBOOT_COMMIT" ] || {
-		rm -rf "$fill"
-		fail "$uboot_git: $UBOOT_TAG is not $UBOOT_COMMIT"
-	}
-	mv -T "$fill" "$mirror" 2>/dev/null || rm -rf "$fill"
+	(
+		fill=$(mktemp -d "$cache/fill.XXXXXX")
+		trap 'rm -rf "$fill"' EXIT
+		git init -q --bare "$fill"
+		git --git-dir="$fill" fetch -q --depth 1 -- "$uboot_git" "refs/tags/$UBOOT_TAG:refs/tags/$UBOOT_TAG"
+		[ "$(git -C "$fill" rev-parse "refs/tags/$UBOOT_TAG^{commit}")" = "$UBOOT_COMMIT" ] ||
+			fail "U-Boot mirror: $UBOOT_TAG is not $UBOOT_COMMIT"
+		python3 -c 'import os, sys
+try:
+    os.rename(sys.argv[1], sys.argv[2])
+except OSError:
+    if not os.path.isdir(sys.argv[2]):
+        raise' "$fill" "$mirror"
+	)
 fi
 git -C "$mirror" fsck --no-dangling --no-progress || fail "$mirror is damaged, remove it and build again"
 git -c advice.detachedHead=false clone -q --branch "$UBOOT_TAG" "$mirror" "$work/src/u-boot"
