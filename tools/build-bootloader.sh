@@ -3,7 +3,7 @@
 set -eu
 
 usage() {
-	echo "usage: [UBOOT_TRIAL_PATCH='file ...'] [UBOOT_FRAGMENT=file] $0 OUT_DIR [UBOOT_GIT] [SNAND_GIT]" >&2
+	echo "usage: [UBOOT_TRIAL_PATCH='file ...'] [UBOOT_FRAGMENT=file] [OPENDOT_SRC_CACHE=dir] $0 OUT_DIR [UBOOT_GIT] [SNAND_GIT]" >&2
 	exit 2
 }
 
@@ -35,6 +35,7 @@ bl=$repo/bootloader/u-boot
 out=$1
 uboot_git=${2:-https://source.denx.de/u-boot/u-boot.git}
 snand_git=${3:-https://github.com/mtk-openwrt/u-boot.git}
+cache=${OPENDOT_SRC_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/opendot}
 jobs=${OPENDOT_JOBS:-$(nproc)}
 cross=${CROSS_COMPILE:-aarch64-linux-gnu-}
 
@@ -85,7 +86,20 @@ cc -std=c11 -O2 -Wall -Wextra -Werror -I "$bl/src/board/opendot/cannoli" \
 "$work/test_opendot_diag"
 
 step "fetch U-Boot $UBOOT_TAG"
-git -c advice.detachedHead=false clone -q --depth 1 --branch "$UBOOT_TAG" "$uboot_git" "$work/src/u-boot"
+mirror=$cache/u-boot-$UBOOT_COMMIT.git
+if [ ! -d "$mirror" ]; then
+	mkdir -p "$cache"
+	fill=$(mktemp -d "$cache/fill.XXXXXX")
+	git init -q --bare "$fill"
+	git -C "$fill" fetch -q --depth 1 "$uboot_git" "refs/tags/$UBOOT_TAG:refs/tags/$UBOOT_TAG"
+	[ "$(git -C "$fill" rev-parse "refs/tags/$UBOOT_TAG^{commit}")" = "$UBOOT_COMMIT" ] || {
+		rm -rf "$fill"
+		fail "$uboot_git: $UBOOT_TAG is not $UBOOT_COMMIT"
+	}
+	mv -T "$fill" "$mirror" 2>/dev/null || rm -rf "$fill"
+fi
+git -C "$mirror" fsck --no-dangling --no-progress || fail "$mirror is damaged, remove it and build again"
+git -c advice.detachedHead=false clone -q --branch "$UBOOT_TAG" "$mirror" "$work/src/u-boot"
 [ "$(git -C "$work/src/u-boot" rev-parse HEAD)" = "$UBOOT_COMMIT" ] ||
 	fail "U-Boot $UBOOT_TAG is not $UBOOT_COMMIT"
 

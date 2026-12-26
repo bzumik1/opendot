@@ -284,7 +284,7 @@ The script follows WallView's `tools/build-bootloader.sh` and runs inside `bootl
 
 Steps:
 
-1. `UBOOT_TAG=v2026.10`. Clone with `--depth 1`, then check `rev-parse HEAD` against the pinned commit.
+1. `UBOOT_TAG=v2026.10`. Fetch it with `--depth 1` into the source mirror (section 3.6) if it is not there, clone the mirror, then check `rev-parse HEAD` against the pinned commit.
 2. Copy `src/` and the echo64 DTS over the tree. Apply `patches/*.patch`, then `UBOOT_TRIAL_PATCH` files, with `git apply`.
 3. `export TZ=UTC LC_ALL=C SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)`, with fixed `KBUILD_BUILD_USER`/`KBUILD_BUILD_HOST` and an empty `.scmversion`.
 4. `make opendot_cannoli_defconfig`. If `UBOOT_FRAGMENT` is set, append it, run `olddefconfig`, and fail when any fragment line is missing from `.config`.
@@ -331,6 +331,7 @@ BL2 loads `uboot_*` as a FIT [S]:
 
 Build: `tools/build-bootloader.sh OUT_DIR`. Outputs: `u-boot.bin`, `u-boot-fit.img` (`u-boot.bin` in the BL2 FIT of section 3.5, zero-padded to 1,032,192 B), `u-boot-ram-bringup.bin`, `u-boot-phase1-usb.bin` (section 3.7), `u-boot-phase2-ro-ubi.bin` (section 3.8), `u-boot-phase3-ram-linux.bin` (section 3.9), `u-boot-phase3-ram-linux-fit.img` (`u-boot-phase3-ram-linux.bin` in the same FIT, section 3.5), their `.config` files, `u-boot.dtb` and the `.dtb` of the last two, and `SHA256SUMS`. Only `u-boot-phase1-usb.bin` (section 3.7) and `u-boot-phase2-ro-ubi.bin` (section 3.8) have run on hardware.
 - **CI** (`.github/workflows/bootloader.yml`) runs the script natively on GitHub's `ubuntu-24.04` runner, with `actions/checkout` (v6.1.0) and `actions/upload-artifact` (v7.0.2) pinned to full commit SHAs. `bootloader/u-boot/Containerfile` is the local build environment, on a digest-pinned `ubuntu:24.04` base. Gate 7 builds twice on the same host, so it proves single-host determinism, not that CI and the container give the same bytes.
+- **U-Boot source mirror.** The first build fetches the pinned tag into a bare, shallow mirror, `u-boot-<commit>.git` in `${XDG_CACHE_HOME:-~/.cache}/opendot` (`OPENDOT_SRC_CACHE` overrides the directory). Later builds, from any worktree, clone from it without the network. The mirror is named after the pinned commit, so a new pin fetches a new one. Every build re-hashes the mirror with `git fsck` and still checks `rev-parse HEAD` of its clone against the pinned commit. A build in a container keeps the mirror only if that directory is mounted from the host. To read the U-Boot source, clone the mirror instead of the upstream server: `git clone -q --shared --branch v2026.10 ~/.cache/opendot/u-boot-<commit>.git DIR`.
 - **Fixed build identity:** `TZ=UTC`, `LC_ALL=C`, `SOURCE_DATE_EPOCH` from the U-Boot commit, `KBUILD_BUILD_USER=opendot`, `KBUILD_BUILD_HOST=opendot` and an empty `.scmversion`.
 - **Optional inputs:** `UBOOT_FRAGMENT=file` is appended to both main builds, followed by `olddefconfig`, and the build fails if any of its lines is missing from `.config`. `UBOOT_TRIAL_PATCH='file ...'` is applied after `patches/`. Both are resolved to absolute paths before the build, so relative paths work from any directory.
 
