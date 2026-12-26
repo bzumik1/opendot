@@ -139,6 +139,15 @@ def shows(scene, color):
     return f"panel: ring {scene} 12 modules 255 x {color}".replace(", ", " ")
 
 
+def open_files(process):
+    for _ in range(100):
+        try:
+            return [os.readlink(entry) for entry in (process / "fd").iterdir()]
+        except FileNotFoundError:
+            time.sleep(0.01)
+    raise SystemExit(f"FAIL: the open files of {process.name} never stayed the same during a look")
+
+
 def no_hardware(agent):
     parent = pathlib.Path(f"/proc/{agent.process.process.pid}")
     children = [pathlib.Path("/proc") / pid for path in (parent / "task").glob("*/children")
@@ -146,7 +155,7 @@ def no_hardware(agent):
     check(len(children) == 1 and b"simulated-ring-owner" in (children[0] / "cmdline").read_bytes().split(b"\0"),
           "the panel has an independent ring owner")
     for process in [parent, *children]:
-        files = [os.readlink(entry) for entry in (process / "fd").iterdir()]
+        files = open_files(process)
         check(files and not any(name.startswith(HARDWARE) for name in files),
               f"none of the {len(files)} open files is an input, audio, I2C or sysfs file")
     return int(children[0].name)

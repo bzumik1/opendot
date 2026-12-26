@@ -346,7 +346,7 @@ async def surface(bench, binary, options):
         client = await voice.connect(bench.port, bench.key)
         info = await client.device_info()
         entities, services = await client.list_entities_services()
-        files = [os.readlink(entry) for entry in pathlib.Path(f"/proc/{agent.process.process.pid}/fd").iterdir()]
+        files = panels.open_files(pathlib.Path(f"/proc/{agent.process.process.pid}"))
         check(not any(name.startswith(panels.HARDWARE) for name in files), "no input, audio, I2C or sysfs file is open")
         found = {entity.object_id for entity in entities}, bool(voice.features(info, client)), len(services)
         await client.disconnect()
