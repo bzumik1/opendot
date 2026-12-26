@@ -30,6 +30,11 @@ docker run --rm \
 	-e JOBS="$jobs" \
 	-e TARGETS="$targets" \
 	"$IMAGE" sh -euc '
+		scripts="tools/build-image.sh tools/make-ram-linux-fit.sh tools/check-ram-linux-fit.sh buildroot/board/cannoli/post-image.sh"
+		for s in $scripts; do
+			sh -n "$s"
+		done
+		shellcheck -S warning $scripts
 		src=/out/buildroot-$BUILDROOT_VERSION
 		if [ ! -d "$src/.git" ]; then
 			git clone -q --depth 1 --branch "$BUILDROOT_VERSION" https://gitlab.com/buildroot.org/buildroot.git "$src"
@@ -43,5 +48,5 @@ docker run --rm \
 	'
 
 case " $targets " in
-*" all "*) ls -l "$out/build/images/cannoli-612-Image" "$out/build/images/mt8519-amazon-cannoli-ro.dtb" "$out/build/images/system-cannoli-base.sqfs" ;;
+*" all "*) ls -l "$out/build/images/cannoli-612-Image" "$out/build/images/mt8519-amazon-cannoli-ro.dtb" "$out/build/images/system-cannoli-base.sqfs" "$out/build/images/cannoli-612-ram-dryrun.itb" ;;
 esac
