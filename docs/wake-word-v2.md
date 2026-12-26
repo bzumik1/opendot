@@ -8,6 +8,7 @@ This is the plan for a better wake word on the Echo Dot 5: a stronger detector o
 |---|---|---|
 | Design, targets, licences | this page | fixed on 26 December 2026 |
 | Second opinion from Home Assistant | [wake-word-ha-nextgen.md](wake-word-ha-nextgen.md) | in the agent, off by default |
+| Offline bench | [wake-word-bench.md](wake-word-bench.md) | locked on 26 December 2026; calibration and test are sealed |
 | First run on an Echo and the comparison with Alexa | [wake-word-first-run.md](wake-word-first-run.md) | draft; waits for the model and for Jakub |
 
 Two models designed this together and criticised each other's drafts: Claude Opus 5.6 (protocol, Rust, accelerator limits) and GPT-6.3 Astra (speech model, data, statistics).
@@ -132,12 +133,12 @@ Only CC0, CC BY 4.0, MIT and Apache-2.0. No recording and no model is committed.
 | [Wake word recordings of the Open Home Foundation's Wake Word Collective, "Okay Nabu"](https://huggingface.co/datasets/rhasspy/okay-nabu) | CC0 1.0 | 11,886 of 59,526 files chosen, 21.9 h; Czech 1,169, Slovak 645, English 6,000 | training, development, calibration, test, split by upload session |
 | [Home voice commands](https://huggingface.co/datasets/domdomegg/home-voice-commands) v1.0, test part | CC BY 4.0 | 916 phrases of one speaker | sealed, a case study |
 | Synthetic speech of Rounds 1 and 2 (Piper, approved voices only) | CC0, CC BY 4.0; Piper MIT | 17,989 wake words, 8,949 similar phrases | training |
-| LibriSpeech, Speech Commands, DEMAND, the CC0 part of FSD50K, SLR26 rooms | CC BY 4.0, CC0, Apache-2.0 | 464 h speech, 11 h noise, 4,000 rooms | training |
+| LibriSpeech, Speech Commands, DEMAND, the CC0 part of FSD50K, SLR26 rooms | CC BY 4.0, CC0, Apache-2.0 | 464 h training speech before reservation, 11 h noise, 4,000 rooms | reserve 30.171 h from 79 LibriSpeech readers for development, excluded from fitting, mixing and mining. Add both spent reading and noise banks to development |
 | [FLEURS](https://huggingface.co/datasets/google/fleurs), Czech | CC BY 4.0 | up to 2,811 recordings | training, as speech without the phrase |
-| [ICSI meetings](https://groups.inf.ed.ac.uk/ami/icsi/) | CC BY 4.0 | planned 50 h | calibration of the false accepts |
-| [AMI meetings](https://groups.inf.ed.ac.uk/ami/corpus/) | CC BY 4.0 | planned 70 h | final false accepts |
-| [VoxPopuli](https://github.com/facebookresearch/voxpopuli), Czech recordings of the European Parliament | CC0; its code and models are non-commercial and not used | planned 30 h | final false accepts |
-| [SONYC backgrounds](https://zenodo.org/records/5129078) | CC BY 4.0 | 1.2 h | final, noise. Too short for a claim about the rate |
+| [ICSI meetings](https://groups.inf.ed.ac.uk/ami/icsi/) | CC BY 4.0 | 50.888 h | calibration of false accepts |
+| [AMI meetings](https://groups.inf.ed.ac.uk/ami/corpus/) | CC BY 4.0 | 70.164 h | final false accepts |
+| [VoxPopuli](https://github.com/facebookresearch/voxpopuli), Czech recordings of the European Parliament | CC0; its code and models are non-commercial and not used | 4.373 h development, 5.824 h calibration, 30.012 h test | false accepts and test overlap. Days are disjoint, speakers recur |
+| [SONYC backgrounds](https://zenodo.org/records/5129078) | CC BY 4.0 | 1.222 h test, 110 other clips for calibration mixes | split by sensor. Too short for a noise claim |
 
 Not used because of their terms: WHAM!, microWakeWord's ready-made features, UrbanSound8K, ESC-50, L2-ARCTIC, FMA, CHiME-5 and 6, DiPCo, MUSAN, AudioSet and voices derived from Piper's `lessac`.
 
@@ -150,12 +151,12 @@ What the recordings cannot show:
 
 ## Rules fixed before training
 
-1. Czech and Slovak sessions are cut 55/10/10/25 % into training, development, calibration and test, other languages 70/10/10/10 %. Finnish, Greek and Ukrainian are only in the test, as languages the model never met.
+1. Czech and Slovak sessions are cut 55/10/10/25 % into training, development, calibration and test, other languages 70/10/10/10 %. Finnish, Greek and Ukrainian uploads go to test only. People can recur across sessions. Keep all variants together. Exclude the reserved LibriSpeech readers from training and mining. Split Czech parliamentary negatives by day.
 2. T and T-L are trained once each with the same recipe: 60,000 steps, seed 26001226, a second and third look for hard negatives at 15,000 and 35,000. Candidates are the smoothed weights at 30,000 and 60,000 steps.
-3. On the development part, of all candidates within 0.10 false accepts an hour and the limits above, the one with the lowest misses in its worst language group (Czech, English, others) wins. Then lower total misses, less work, the earlier checkpoint.
-4. The cutoffs are set once on the calibration part. If none meets the limits, the result is a failure and the test stays sealed.
-5. The test is read once. The stock model at 247 and Round 2's at 179 are scored on the same audio, at their own cutoffs and at equal false accept rates.
-6. Misses get intervals from resampling whole sessions, false accepts exact Poisson bounds. Any part that is missing or too small is called incomplete.
+3. Require at most 0.10 false accepts per armed hour on pooled development speech and apply the other limits above. Select only deployable cutoffs, standalone 128–254 and paired 64 through the standalone cutoff. Rank eligible candidates by the highest group-average file no-hit rate among Czech and Slovak together, English, and all other languages together. Average original and moderate results equally within file. Report Czech separately. Tie candidates within one paired bootstrap standard error of the best worst-group result. Break ties by lower pooled file no-hit rate, fewer multiplications, earlier checkpoint, then higher cutoff. See the [bench rule](wake-word-bench.md#selection-before-training).
+4. Set cutoffs once on calibration with the same ranking and a pooled cap over English ICSI and Czech VoxPopuli. Show both language rates beside the pooled rate. Count every local paired ring start against its own 2 per armed hour cap, including downstream rejections. Use the lower cutoff only with at least 22,400 samples of history before a 10 ms block since start or reset. If no standalone point meets the limits, the test stays sealed.
+5. The test is read once. The stock model at 247 and Round 2's at 179 are scored on the same audio, at their own cutoffs and at cutoffs that the calibration part gives them under the same limit of false accepts. The rates they then really reach on the test are printed next to the misses, because they will differ.
+6. Misses get intervals from resampling whole sessions, false accepts exact Poisson bounds. Any part that is missing or too small is called incomplete. Recordings whose word nobody confirmed only give a rate of files with a hit, and it is not mixed with the misses of those where the place of the word is known.
 
 ## Disk
 

@@ -1,0 +1,20 @@
+{
+  "diagnostic": {
+    "en": ["okay now", "okay no", "okay bamboo", "okay never mind", "okay navy", "okay maybe", "okay number two", "okay notebook"],
+    "cs": ["okej na bod", "oukej", "okej na boty", "okej na balkon", "okej na bolest", "okej nebo", "okej na vodu", "okej na výlet"]
+  },
+  "held": {
+    "en": {
+      "naruto": ["okay naruto", "okay naruto is next"],
+      "naples": ["okay Naples", "okay Naples then"],
+      "nairobi": ["okay Nairobi", "okay Nairobi time"],
+      "neptune": ["okay Neptune", "okay Neptune next"]
+    },
+    "cs": {
+      "wake_up": ["nabuď", "oukej nabuď se"],
+      "beech": ["na buku", "okej na buku"],
+      "station": ["okej na budově", "oukej na budovu"],
+      "next": ["okej na budoucí rok", "oukej na budoucnost"]
+    }
+  }
+}
