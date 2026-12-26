@@ -1,4 +1,9 @@
-use std::{env, fs, process::ExitCode};
+mod api;
+mod proto;
+
+use std::{env, ffi::OsString, fs, net::SocketAddr, process::ExitCode, sync::Arc};
+
+const USAGE: &str = "Usage: opendot-agent status\n       opendot-agent serve [--listen ADDR] [--name NAME] [--interface IFACE | --mac MAC]";
 
 fn memory_kib(input: &str, key: &str) -> Option<u64> {
     input.lines().find_map(|line| {
@@ -35,16 +40,73 @@ fn report(mem: &str, uptime: &str) -> String {
     )
 }
 
+fn read_uptime() -> Option<u64> {
+    uptime_secs(&fs::read_to_string("/proc/uptime").ok()?)
+}
+
+fn serve(args: &[OsString]) -> Result<(), String> {
+    let mut listen = api::DEFAULT_LISTEN.to_string();
+    let mut name = None;
+    let mut interface = None;
+    let mut mac = None;
+    let mut args = args.iter();
+    while let Some(flag) = args.next() {
+        let flag = flag.to_str().ok_or("arguments must be UTF-8")?;
+        let value = args
+            .next()
+            .and_then(|v| v.to_str())
+            .ok_or(format!("{flag} needs a UTF-8 value"))?
+            .to_string();
+        match flag {
+            "--listen" => listen = value,
+            "--name" => name = Some(value),
+            "--interface" => interface = Some(value),
+            "--mac" => mac = Some(value),
+            _ => return Err(format!("unknown option {flag}")),
+        }
+    }
+    let listen: SocketAddr = listen
+        .parse()
+        .map_err(|_| format!("invalid listen address {listen:?}"))?;
+    let mac = match (mac, interface) {
+        (Some(_), Some(_)) => return Err("use --interface or --mac, not both".into()),
+        (Some(text), None) => api::Mac::parse(&text).ok_or(format!("invalid MAC {text:?}"))?,
+        (None, interface) => {
+            api::Mac::from_interface(interface.as_deref().unwrap_or(api::DEFAULT_INTERFACE))?
+        }
+    };
+    let identity = api::Identity::new(name, mac)?;
+    let config = api::Config::new(identity.clone(), Arc::new(read_uptime));
+    let server = api::Server::bind(listen, config)?;
+    eprintln!(
+        "serving the ESPHome native API as {} on {}",
+        identity.name,
+        server.local_addr().map_err(|e| e.to_string())?
+    );
+    server.run()
+}
+
 fn main() -> ExitCode {
     let args: Vec<_> = env::args_os().skip(1).collect();
-    if args.len() != 1 || args[0] != "status" {
-        eprintln!("Usage: opendot-agent status");
-        return ExitCode::from(2);
+    match args.first().and_then(|a| a.to_str()) {
+        Some("status") if args.len() == 1 => {
+            let mem = fs::read_to_string("/proc/meminfo").unwrap_or_default();
+            let uptime = fs::read_to_string("/proc/uptime").unwrap_or_default();
+            println!("{}", report(&mem, &uptime));
+            ExitCode::SUCCESS
+        }
+        Some("serve") => match serve(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("opendot-agent: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        _ => {
+            eprintln!("{USAGE}");
+            ExitCode::from(2)
+        }
     }
-    let mem = fs::read_to_string("/proc/meminfo").unwrap_or_default();
-    let uptime = fs::read_to_string("/proc/uptime").unwrap_or_default();
-    println!("{}", report(&mem, &uptime));
-    ExitCode::SUCCESS
 }
 
 #[cfg(test)]
