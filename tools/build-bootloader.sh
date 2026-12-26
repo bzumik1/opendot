@@ -35,7 +35,6 @@ bl=$repo/bootloader/u-boot
 out=$1
 uboot_git=${2:-https://source.denx.de/u-boot/u-boot.git}
 snand_git=${3:-https://github.com/mtk-openwrt/u-boot.git}
-cache=${OPENDOT_SRC_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/opendot}
 jobs=${OPENDOT_JOBS:-$(nproc)}
 cross=${CROSS_COMPILE:-aarch64-linux-gnu-}
 
@@ -86,6 +85,7 @@ cc -std=c11 -O2 -Wall -Wextra -Werror -I "$bl/src/board/opendot/cannoli" \
 "$work/test_opendot_diag"
 
 step "fetch U-Boot $UBOOT_TAG"
+cache=${OPENDOT_SRC_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/opendot}
 mirror=$cache/u-boot-$UBOOT_COMMIT.git
 if [ ! -d "$mirror" ]; then
 	mkdir -p "$cache"
