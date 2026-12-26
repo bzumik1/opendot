@@ -55,6 +55,7 @@ jobs:
             out/bootloader/u-boot-phase1-usb.bin
             out/bootloader/u-boot-phase2-ro-ubi.bin
             out/bootloader/u-boot-phase3-ram-linux.bin
+            out/bootloader/u-boot-phase3-ram-linux-fit.img
             out/bootloader/u-boot.dtb
             out/bootloader/u-boot-phase2-ro-ubi.dtb
             out/bootloader/u-boot-phase3-ram-linux.dtb
