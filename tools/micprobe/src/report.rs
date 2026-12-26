@@ -304,7 +304,7 @@ impl fmt::Display for Analysis {
             RefProof::Proven { channel } => {
                 let _ = writeln!(
                     s,
-                    "reference_proof=proven ch{channel} lags every live microphone causally and is not a copy"
+                    "reference_proof=proven ch{channel} leads every live microphone and passes the copy check"
                 );
             }
             RefProof::Unproven(why) => {

@@ -143,6 +143,7 @@ impl<O: Opener> MuteSensor<O> {
     }
 
     fn attach(&mut self) -> Result<(), Status> {
+        self.name = None;
         let mut dev = self
             .opener
             .open()
@@ -182,12 +183,14 @@ impl<O: Opener> MuteSensor<O> {
             Ok(n) => bit(&buf[..n.min(BITMAP_BYTES)], SW_MUTE_DEVICE),
             Err(e) => {
                 self.device = None;
+                self.name = None;
                 self.failures += 1;
                 return Sample::unknown(Status::QueryFailed(e.kind()));
             }
         };
         let Some(raw) = raw else {
             self.device = None;
+            self.name = None;
             self.failures += 1;
             return Sample::unknown(Status::ShortBitmap);
         };
@@ -256,7 +259,7 @@ pub mod linux {
     use std::fs::File;
     use std::io;
     use std::os::fd::AsRawFd;
-    use std::os::unix::fs::FileTypeExt;
+    use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
     use std::path::PathBuf;
 
     #[cfg(target_env = "musl")]
@@ -318,13 +321,26 @@ pub mod linux {
         type Device = Evdev;
 
         fn open(&mut self) -> io::Result<Evdev> {
-            let file = File::open(&self.path)?;
-            if !file.metadata()?.file_type().is_char_device() {
+            const O_PATH: c_int = 0o10000000;
+            const INPUT_MAJOR: u64 = 13;
+            let node = File::options()
+                .read(true)
+                .custom_flags(O_PATH)
+                .open(&self.path)?;
+            let meta = node.metadata()?;
+            let device = meta.rdev();
+            let major = (device >> 8) & 0xfff;
+            let minor = (device & 0xff) | ((device >> 12) & 0xfff00);
+            if !meta.file_type().is_char_device()
+                || major != INPUT_MAJOR
+                || !((64..96).contains(&minor) || minor >= 256)
+            {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    "not a character device",
+                    "expected a Linux input event device",
                 ));
             }
+            let file = File::open(format!("/proc/self/fd/{}", node.as_raw_fd()))?;
             Ok(Evdev { file })
         }
     }

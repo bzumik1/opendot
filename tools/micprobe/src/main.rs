@@ -49,7 +49,11 @@ fn parse(mut it: impl Iterator<Item = String>) -> Result<Args, String> {
                     .ok_or_else(|| format!("unknown mute reading {value}"))?
             }
             "--expect-frames" => {
-                a.expect_frames = Some(value.parse().map_err(|_| "bad --expect-frames")?)
+                let frames = value.parse::<usize>().map_err(|_| "bad --expect-frames")?;
+                if i64::try_from(frames).is_err() {
+                    return Err("bad --expect-frames".into());
+                }
+                a.expect_frames = Some(frames)
             }
             "--max-seconds" => a.max_seconds = value.parse().map_err(|_| "bad --max-seconds")?,
             "--scenario" => a.scenario = value,

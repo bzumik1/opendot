@@ -40,7 +40,7 @@ fn playback_scenario_reports_layout_and_lags() {
         out.contains("identification=consistent converter=consistent reference=live-unproven"),
         "{out}"
     );
-    assert!(out.contains("reference_proof=proven ch4"), "{out}");
+    assert!(out.contains("reference_proof=proven ch4 leads"), "{out}");
     assert!(out.contains("mic_order=assumed"), "{out}");
     assert!(
         out.contains("sync ref=ch4 mic=ch0 full_rate lag=48 "),
@@ -155,7 +155,7 @@ fn mute_diagnostic_reports_unknown_for_inputs_it_cannot_use() {
     assert!(ok);
     assert!(out.contains("polarity=unverified"), "{out}");
     assert!(
-        out.contains("reading=Unknown raw=none status=capability-failed"),
+        out.contains("reading=Unknown raw=none status=open-failed:InvalidInput"),
         "{out}"
     );
 }
@@ -166,4 +166,11 @@ fn mute_diagnostic_is_linux_only() {
     let (ok, _, err) = mute(&["--input", "/dev/null"]);
     assert!(!ok);
     assert!(err.contains("needs Linux"));
+}
+
+#[test]
+fn oversized_expected_frame_count_is_refused() {
+    let (ok, _, err) = analyze(&[], &["--expect-frames", "9223372036854775808"]);
+    assert!(!ok);
+    assert!(err.contains("bad --expect-frames"));
 }

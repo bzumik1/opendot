@@ -535,3 +535,29 @@ fn p3_mute_transitions_and_read_outage_end_to_end() {
         ]
     );
 }
+
+#[test]
+fn mute_clears_filter_memory_without_losing_the_reference_clock() {
+    let mut pipe = Pipeline::new(&tlv(), Policy::for_rate(96_000), true).unwrap();
+    let mut frames = 0;
+    let mut samples = 0;
+    for n in 0..340 {
+        let reading = if (145..150).contains(&n) {
+            MuteReading::Muted
+        } else {
+            MuteReading::Unmuted
+        };
+        pipe.observe(reading);
+        let out = pipe.process(&vec![vec![123456; 331]; 6]);
+        frames += 331;
+        samples += out.voice_refs[0].len();
+        assert_eq!(samples, frames / 6);
+        for mic in &out.voice_mics {
+            assert_eq!(mic.len(), out.voice_refs[0].len());
+            if !pipe.gate().is_open() {
+                assert!(mic.iter().all(|v| *v == 0.0));
+            }
+        }
+    }
+    assert!(pipe.gate().is_open());
+}

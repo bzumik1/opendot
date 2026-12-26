@@ -33,7 +33,7 @@ impl FrontEnd {
     }
 
     pub fn discard(&mut self) {
-        self.mic_dec.iter_mut().for_each(Decimator::reset);
+        self.mic_dec.iter_mut().for_each(Decimator::clear_history);
     }
 
     pub fn process(&mut self, gated: &[Vec<i32>]) -> Output {

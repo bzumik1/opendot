@@ -84,7 +84,7 @@ UL9 frames (96 kHz, 6 × S32)
 
 The mute gate comes first, so neither branch ever sees a sample the gate has not released. The wideband tap is split off before any filtering, so a later ultrasonic detector gets the full band without changing the voice path, and the voice branch is the same whether the tap is on or off.
 
-`split::Pipeline` ties the two together for a block-by-block caller. In every block in which the gate closed, and in every block while it is closed, it clears the microphone decimators' history before and after the block and zeroes the block's wideband and voice microphone outputs. So no filter tail of retracted audio reaches either branch after a close, and the first voice sample after a reopen is computed only from released input.
+`split::Pipeline` ties the two together for a block-by-block caller. In every block in which the gate closed, and in every block while it is closed, it clears the microphone decimators' history before and after the block, preserves the sampling phase across blocks of any length and zeroes the block's wideband and voice microphone outputs. So no filter tail of retracted audio reaches either branch after a close, and the first voice sample after a reopen is computed only from released input.
 
 `analyze` is different: its statistics (levels, identification, synchronisation, continuity, wideband probes) read the raw capture **before** the gate, because they describe the stream, not what the agent would pass on. Only its gate lines model the mute. The report says so in its `analysis=pre-gate …` line. The agent must never take audio from that path.
 
@@ -129,7 +129,7 @@ OpenDot never writes the mute state, and this tool cannot. The gate reacts to re
 
 Every close (`no-reading`, `unknown`, `fault`, `stale`, `muted`, `suspect-cut`) forgets when the switch was last unmuted, so after any of them the next fresh `unmuted` reading starts a full 250 ms hold; nothing from before the close counts towards it.
 
-- **Retention.** Released audio is delayed by the retention, 170 ms = the oldest reading the gate accepts (100 ms) + the assumed switch latency (70 ms). When the gate closes, everything still in the delay line is discarded, and while it is closed it feeds zeros. A released sample was therefore captured at least 170 ms before a reading that still said `unmuted` and was at most 100 ms old. If the switch's state reaches user space within 70 ms of the press, no sample captured after the press is released, whatever the polling interval (the simulation with a 190 ms polling interval and the old 100 ms buffer leaked 90 ms; with this rule it leaks nothing, and it does leak once the real latency exceeds 70 ms, which the tests show on purpose).
+- **Retention.** Released audio is delayed by the retention, 170 ms = the oldest reading the gate accepts (100 ms) + the assumed switch latency (70 ms). When the gate closes, everything still in the delay line is discarded, and while it is closed it feeds zeros. At release the sample is 170 ms old, and the most recent unmuted reading is less than 100 ms old. The model requires a mute to persist until a poll observes it or the reading expires. If the switch state reaches the gate within the assumed latency and remains observable, the buffer covers the polling gap (the simulation with a 190 ms polling interval and the old 100 ms buffer leaked 90 ms; with this rule it leaks nothing, and it does leak once the real latency exceeds 70 ms, which the tests show on purpose).
 - **The latency is an assumption, not a measurement.** 70 ms is an engineering margin for the `gpio-keys` debounce, the interrupt and the `ioctl`; nobody has measured how long the CPLD takes to change line 4 after the button, or how the line relates in time to the cut (TECHO5 uses 500 ms, marked there as unmeasured too). `Policy::assumed_switch_latency` is the one number to replace once bench step 3 has measured it. The gate itself proves only the rule above, given that number. **That the hardware cut removes the microphones' signal is not proven either**: it is TECHO5's description, and `NonZeroWhileMuted` and bench step 3 below exist to check it. Until both are measured, the software gate is the only mute OpenDot relies on.
 - **Readings.** `MuteReading::from_switch_bits` reads `SW_MUTE_DEVICE` from an `EVIOCGSW` bitmap (bit set is muted, a missing or short bitmap is unknown); the device read below gives the gate its readings.
 - **`NonZeroWhileMuted`.** An event, not a failure: microphones not exactly zero for 50 ms while muted. Whether that is normal (the cut removes mic power but the ADC still digitises its own noise) or a cut that does not reach the data is the first thing to measure. The gate is closed either way.
@@ -137,14 +137,14 @@ Every close (`no-reading`, `unknown`, `fault`, `stale`, `muted`, `suspect-cut`) 
 
 ### Reading the switch (`mute_sensor.rs`)
 
-`MuteSensor` reads the latch from an input device the caller names; it never searches `/dev/input` for one, and it never writes to the device, grabs it (`EVIOCGRAB`) or reads its event queue. On Linux, `linux::EvdevOpener` opens the given path read-only and refuses anything that is not a character device before the first `ioctl`. On each attach the sensor checks that the device reports `EV_SW` (`EVIOCGBIT(0)`) and has `SW_MUTE_DEVICE` among its switches (`EVIOCGBIT(EV_SW)`). Each read then asks for the switch state with `EVIOCGSW`. The `ioctl` requests are computed from the kernel's `_IOC` encoding and tested against their known values (`EVIOCGSW(8)` = `0x8008451b`). The device sits behind two traits, `Opener` and `SwitchDevice`, so the tests drive the same logic with fakes.
+`MuteSensor` reads the latch from an input device the caller names; it never searches `/dev/input` for one, and it never writes to the device, grabs it (`EVIOCGRAB`) or reads its event queue. On Linux, `linux::EvdevOpener` pins the path with `O_PATH`, checks the character device number for Linux input events and opens only that pinned node read-only through `/proc/self/fd`. This prevents a PCM or FIFO from being opened for I/O by mistake. On each attach the sensor checks that the device reports `EV_SW` (`EVIOCGBIT(0)`) and has `SW_MUTE_DEVICE` among its switches (`EVIOCGBIT(EV_SW)`). Each read then asks for the switch state with `EVIOCGSW`. The `ioctl` requests are computed from the kernel's `_IOC` encoding and tested against their known values (`EVIOCGSW(8)` = `0x8008451b`). The device sits behind two traits, `Opener` and `SwitchDevice`, so the tests drive the same logic with fakes.
 
 Every way it can fail gives `Unknown`, which the gate treats as closed:
 
 | Situation | Reading | Status |
 |---|---|---|
 | polarity not declared (the default, `--polarity unverified`) | `Unknown`, raw bit still reported | `polarity-unverified` |
-| open fails (missing, permission, not a character device) | `Unknown` | `open-failed:<kind>` |
+| open fails (missing, permission, wrong device, procfs unavailable) | `Unknown` | `open-failed:<kind>` |
 | no `EV_SW`, no `SW_MUTE_DEVICE`, capability query fails | `Unknown` | `no-switch-events`, `no-mute-switch`, `capability-failed:<kind>` |
 | `EVIOCGSW` fails or returns too few bytes | `Unknown`, device dropped | `query-failed:<kind>`, `short-bitmap` |
 | next read after any failure | opens and verifies again | |
@@ -162,7 +162,7 @@ Every way it can fail gives `Unknown`, which the gate treats as closed:
 
 ## Tests on the host
 
-`cargo test --locked --manifest-path tools/micprobe/Cargo.toml`: 76 tests on macOS, plus 4 that run only on Linux (CI), all on synthetic signals or fakes (`synth.rs`: speech-shaped noise with a syllable envelope as playback, an echo path with a direct tap at 48/48/54 samples (TECHO5's 8/8/9 at 16 kHz) and three reflections of +4, +11 and +29 samples, a small cubic distortion, ch2 6 dB quieter, mic floor −60 dBFS, unwired −82 dBFS, 24-bit microphones left-aligned, near-end bursts with 0–6 samples between microphones, a 30 kHz tone, and injected dropouts, slot rotations and mute cuts). Also clean under `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`.
+`cargo test --locked --manifest-path tools/micprobe/Cargo.toml`: host tests with additional Linux coverage in CI, all on synthetic signals or fakes (`synth.rs`: speech-shaped noise with a syllable envelope as playback, an echo path with a direct tap at 48/48/54 samples (TECHO5's 8/8/9 at 16 kHz) and three reflections of +4, +11 and +29 samples, a small cubic distortion, ch2 6 dB quieter, mic floor −60 dBFS, unwired −82 dBFS, 24-bit microphones left-aligned, near-end bursts with 0–6 samples between microphones, a 30 kHz tone, and injected dropouts, slot rotations and mute cuts). Also clean under `cargo fmt --check` and `cargo clippy --all-targets -- -D warnings`.
 
 | Area | What is checked |
 |---|---|
@@ -207,7 +207,7 @@ Nothing below has run. Each step is for the USB bench unit only, never `echo1`, 
 1. Read-only: `cat /proc/asound/pcm`, `tinymix`-style list of the controls named above, `micprobe mute --input /dev/input/eventN --samples 50` on the `gpio-keys` input (with the button untouched, then pressed by Jakub), so the raw bit sets the polarity, and `dmesg | grep -iE 'adcx140|ak5704|mt8519-afe'`. No PCM.
 2. A RAM-only capture of a few seconds from UL9 with the six routes on, through the pipe, mute unmuted, nobody speaking, nothing playing: identification (expect `unverifiable` for the reference, `consistent` otherwise), levels, continuity.
 3. The same with Jakub pressing mute during the capture: what a cut looks like in the data (`NonZeroWhileMuted` or a `digital-zero` microphone set), and the time from the switch event to the change in the data, which replaces the assumed 70 ms switch latency with a measured one and shows whether the hardware cut removes the signal at all.
-4. Proving ch4/ch5 needs DL2 to run. #26 refuses `ETDM2_OUT` without `opendot,playback-enabled`, so this waits for its playback conditions; it does not change #26.
+4. Proving ch4/ch5 needs DL2 to run. #26 disables speaker playback, so this waits for its playback conditions; it does not change #26.
 
 ## Limits
 
@@ -217,7 +217,7 @@ Nothing below has run. Each step is for the USB bench unit only, never `echo1`, 
 - The synthetic capture is the same for both SKUs: `synth` writes every role into its UL9 slot, and only `--sku` tells `analyze` which layout to expect. The AK5704's reversed routes are tested in the layout, never with AK5704-like signals (its noise floor, its zero-fill behaviour or its start-up are unknown).
 - `analyze` reads the capture before the gate; its statistics are not what the agent would pass on, and it must not become an audio path.
 - Mic order is TECHO5's assumption for one unit; a capture cannot verify it.
-- The leak-free guarantee holds only if the switch's state reaches user space within the assumed 70 ms; a slower path leaks the difference, as the tests show.
+- Polling can miss a mute and unmute between reads. The model assumes a persistent transition, fresh readings and at most 70 ms of switch latency including delivery. A live implementation must account for queue age and missed transitions before relying on this gate.
 - A dropout that the kernel does not zero-fill (an `arecord` restart, a lost period) leaves no trace in the samples; on the device that needs the ALSA status (`hw_ptr`, xrun count) next to the data, which this crate does not read yet. `--expect-frames` covers it only when the duration is known.
 - The lag estimator needs broadband playback; on pure tones it can lock to the wrong period, and its peak-to-sidelobe threshold has only been tried on synthetic signals.
 - `micprobe` holds the whole capture in memory: 23 MB of raw frames per 10 s, about 60 MB at its peak with the parsed and normalised copies, so bench checks stay short (a few seconds); it is not the streaming path the agent will need.

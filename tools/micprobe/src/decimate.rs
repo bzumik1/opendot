@@ -74,8 +74,12 @@ impl Decimator {
         Some(Decimator::new(taps, (input_rate / voice) as usize))
     }
 
+    pub fn clear_history(&mut self) {
+        self.history.fill(0.0);
+    }
+
     pub fn reset(&mut self) {
-        self.history.iter_mut().for_each(|v| *v = 0.0);
+        self.clear_history();
         self.count = 0;
     }
 
