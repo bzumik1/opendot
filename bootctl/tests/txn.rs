@@ -535,3 +535,47 @@ fn repair_never_moves_the_record_behind_what_uboot_booted() {
         Err(TxnError::Refused(Refusal::RecordOlderThanBoot { .. }))
     ));
 }
+
+#[test]
+fn leases_refuse_missing_stale_or_ambiguous_sequences() {
+    for (at_boot, expected) in [
+        (0, Refusal::InvalidBootSequence),
+        (u32::MAX, Refusal::InvalidBootSequence),
+        (5, Refusal::RecordOlderThanBoot { at_boot: 5, now: 4 }),
+        (0x8000_0004, Refusal::AmbiguousSequence),
+    ] {
+        let mut s = store(4, Slot::A);
+        let boot = info(Slot::A, BootReason::Normal, at_boot);
+        assert_eq!(refused(txn::begin_update(&mut s, &boot, Slot::B)), expected);
+        assert!(changes(&s).is_empty());
+    }
+    let mut s = store(4, Slot::A);
+    s.lebs[1] = store(0x8000_0004, Slot::B).lebs[1].clone();
+    assert_eq!(refused(txn::repair(&mut s, 4)), Refusal::AmbiguousSequence);
+    assert!(changes(&s).is_empty());
+}
+
+#[test]
+fn adoption_preserves_records_with_unknown_flags() {
+    let mut s = store(4, Slot::A);
+    for bytes in &mut s.lebs {
+        bytes[13] |= 8;
+        let crc = bootctl::crc::crc32(&bytes[..60]);
+        bytes[60..64].copy_from_slice(&crc.to_le_bytes());
+    }
+    let fb = info(Slot::B, BootReason::Fallback, 4);
+    let ok = OperatorApproval { boot_id: id(3) };
+    assert_eq!(
+        refused(txn::adopt_running(
+            &mut s,
+            &fb,
+            &id(3),
+            &ok,
+            &conf(3),
+            build(2),
+            5
+        )),
+        Refusal::Record(record::RecordError::UnknownFlags)
+    );
+    assert!(changes(&s).is_empty());
+}

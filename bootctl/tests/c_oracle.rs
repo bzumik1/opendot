@@ -2,6 +2,7 @@ use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 
 use bootctl::chosen::{BootInfo, BootReason};
 use bootctl::crc::crc32;
@@ -31,7 +32,8 @@ fn uboot_board_dir() -> PathBuf {
 }
 
 fn build_oracle() -> PathBuf {
-    let out = Path::new(env!("CARGO_TARGET_TMPDIR")).join("od_oracle");
+    let out =
+        Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("od_oracle_{}", std::process::id()));
     let board = uboot_board_dir();
     let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
     let status = Command::new(cc)
@@ -48,7 +50,8 @@ fn build_oracle() -> PathBuf {
 }
 
 fn run_oracle(input: &str) -> Vec<String> {
-    let bin = build_oracle();
+    static ORACLE: OnceLock<PathBuf> = OnceLock::new();
+    let bin = ORACLE.get_or_init(build_oracle);
     let mut child = Command::new(bin)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -403,6 +406,7 @@ fn chosen_round_trip(d: &Decision) {
     assert_eq!(info.slot, d.slot);
     assert_eq!(info.reason, reason);
     assert_eq!(info.trial, d.trial);
+    assert_eq!(info.fail_count, u32::from(d.fail_count));
     assert_eq!(info.record_seq, d.seq);
 }
 

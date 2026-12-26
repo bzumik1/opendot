@@ -8,7 +8,7 @@
 
 | Module | What it does |
 |---|---|
-| `record` | The 64-byte record of section 5.3, padded with `0xFF` to the 4096-byte LEB. `parse` applies U-Boot's checks in U-Boot's order; `encode` refuses any record U-Boot would reject, and also unknown flag bits |
+| `record` | The 64-byte record of section 5.3, padded with `0xFF` to 4096 bytes at the start of each LEB. `parse` applies U-Boot's checks in U-Boot's order; `encode` refuses any record U-Boot would reject, and also unknown flag bits |
 | `seq` | `is_newer` (`(int32)(a − b) > 0`), `next` (1 after `0xFFFFFFFE`, never 0 or `0xFFFFFFFF`), `select` (U-Boot's choice of copy: newest valid, LEB 0 on a tie) |
 | `snapshot` | Both copies as read: valid (record and raw LEB), invalid (why) or unreadable. A read error counts as invalid for U-Boot's choice, as `od_read_record()` does; it blocks every Linux write except `repair` |
 | `chosen` | `/chosen` from OpenDot U-Boot (section 5.6) parsed from property bytes: slot, boot reason, trial, fail count, record `seq`. Absent `opendot,slot` means the stock loader; malformed or inconsistent properties are errors, never defaults |
@@ -17,6 +17,8 @@
 | `store`, `mem` | The `RecordStore` trait (`read(lnum)`, `change(lnum, 4096 bytes)`) and `MemStore`, an in-memory store with fault injection |
 
 ## Transactions
+
+Before granting or using a lease, Linux requires a valid boot sequence and a record at that sequence or demonstrably newer. A difference of exactly half the sequence space has no defined ordering and blocks repair and updates. Unknown flag bits block logical changes, even when clearing a slot would otherwise discard them.
 
 Every write goes through one routine: the new record is written to the older or invalid copy first (LEB 1 when both are equal), read back and compared byte for byte, then the other copy the same way, and finally both copies are read again and must be identical and equal to what was written. Any error stops at once; the result is reported as uncertain, and the caller reads the record again and repairs before anything else. The untouched copy still holds the previous record, so the newest valid record is always the old or the new one.
 
@@ -44,7 +46,7 @@ All writing transactions except `repair` refuse (`Refusal`, nothing written) whe
 
 ## Interoperability with U-Boot
 
-`tests/c_oracle.rs` compiles `bootloader/u-boot/src/board/opendot/cannoli/opendot_ab.c` unchanged with the host `cc` (`-Wall -Wextra -Werror`, or `$CC`), together with `tests/oracle/driver.c`, and feeds the same synthetic vectors to C and Rust. All must agree, line by line:
+The C test driver is licensed under GPL-2.0-or-later, like the rest of the crate. Each test process builds its own executable once and shares it across the parallel tests. `tests/c_oracle.rs` compiles `bootloader/u-boot/src/board/opendot/cannoli/opendot_ab.c` unchanged with the host `cc` (`-Wall -Wextra -Werror`, or `$CC`), together with `tests/oracle/driver.c`, and feeds the same synthetic vectors to C and Rust. All must agree, line by line:
 
 | Vectors | Count |
 |---|---|

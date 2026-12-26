@@ -24,6 +24,8 @@ pub enum ImageCheck {
 pub enum Refusal {
     Unreadable,
     NoValidRecord,
+    InvalidBootSequence,
+    AmbiguousSequence,
     RecordsDiverge,
     ValidRecordPresent,
     NotRunningCommitted { running: Slot, committed: Slot },
@@ -200,6 +202,7 @@ fn writable(store: &mut dyn RecordStore) -> Result<(Snapshot, Record), TxnError>
     if !snap.consistent() {
         return Err(Refusal::RecordsDiverge.into());
     }
+    rec.validate().map_err(Refusal::Record)?;
     Ok((snap, rec))
 }
 
@@ -276,6 +279,19 @@ fn require_committed_boot(boot: &BootInfo) -> Result<(), Refusal> {
     }
 }
 
+fn check_sequence(at_boot: u32, now: u32) -> Result<(), Refusal> {
+    if at_boot == 0 || at_boot == u32::MAX {
+        return Err(Refusal::InvalidBootSequence);
+    }
+    if seq::is_newer(at_boot, now) {
+        return Err(Refusal::RecordOlderThanBoot { at_boot, now });
+    }
+    if at_boot != now && !seq::is_newer(now, at_boot) {
+        return Err(Refusal::AmbiguousSequence);
+    }
+    Ok(())
+}
+
 fn require_running_committed(boot: &BootInfo, rec: &Record) -> Result<(), Refusal> {
     if rec.active != boot.slot {
         return Err(Refusal::NotRunningCommitted {
@@ -283,7 +299,7 @@ fn require_running_committed(boot: &BootInfo, rec: &Record) -> Result<(), Refusa
             committed: rec.active,
         });
     }
-    Ok(())
+    check_sequence(boot.record_seq, rec.seq)
 }
 
 fn require_build(rec: &Record, slot: Slot, running: BuildId) -> Result<(), Refusal> {
@@ -303,12 +319,13 @@ pub fn repair(store: &mut dyn RecordStore, boot_seq: u32) -> Result<RepairReport
     let Copy::Valid { record, raw } = &snap.copies[chosen] else {
         return Err(Refusal::NoValidRecord.into());
     };
-    if boot_seq != 0 && seq::is_newer(boot_seq, record.seq) {
-        return Err(Refusal::RecordOlderThanBoot {
-            at_boot: boot_seq,
-            now: record.seq,
-        }
-        .into());
+    if boot_seq != 0 {
+        check_sequence(boot_seq, record.seq)?;
+    }
+    if let [Some(a), Some(b)] = snap.copies.each_ref().map(Copy::record)
+        && a.seq.wrapping_sub(b.seq) == 1 << 31
+    {
+        return Err(Refusal::AmbiguousSequence.into());
     }
     let Some(stale) = snap.stale() else {
         return Ok(RepairReport::Consistent { seq: record.seq });
@@ -475,6 +492,9 @@ pub fn recreate(
     }
     if running_build == NO_BUILD_ID {
         return Err(Refusal::NoBuildId.into());
+    }
+    if boot.record_seq != 0 {
+        return Err(Refusal::InvalidBootSequence.into());
     }
     let snap = readable(store)?;
     if snap.chosen().is_some() {
