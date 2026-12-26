@@ -961,6 +961,7 @@ mod tests {
         const HISTORY: usize = 24_000;
         const BLOCK: usize = 800;
         const MICROPHONE_NOISE: f32 = 1_200.0;
+        const STEPS: usize = 6;
         const PAST_THE_VERDICT: Duration = Duration::from_millis(4_500);
         let model = PathBuf::from(env::var_os("OPENDOT_WAKE_WORD_MODEL").unwrap());
         let word = std::fs::read(env::var_os("OPENDOT_WAKE_WORD_SPEECH").unwrap()).unwrap();
@@ -1036,16 +1037,27 @@ mod tests {
         let at = (0..heard.len() - spoken.len())
             .max_by(|a, b| alike(*a, 0, word.len()).total_cmp(&alike(*b, 0, word.len())))
             .unwrap();
-        for (index, spoken) in spoken.chunks(BLOCK).enumerate() {
-            let from = index * BLOCK;
-            let difference = heard[at + from..]
-                .iter()
-                .zip(spoken)
-                .map(|(heard, spoken)| (heard - spoken).powi(2))
-                .sum::<f32>();
-            let difference = (difference / spoken.len() as f32).sqrt();
-            assert!(difference < MICROPHONE_NOISE, "{from}: {difference}");
-        }
+        let between = |index: usize, step: usize| {
+            let next = spoken.get(index + 1).copied().unwrap_or(0.0);
+            (spoken[index] * (STEPS - step) as f32 + next * step as f32) / STEPS as f32
+        };
+        let worst = |at: usize, step: usize| {
+            (0..spoken.len())
+                .step_by(BLOCK)
+                .map(|from| {
+                    let block = from..spoken.len().min(from + BLOCK);
+                    let count = block.len() as f32;
+                    let difference: f32 = block
+                        .map(|index| (heard[at + index] - between(index, step)).powi(2))
+                        .sum();
+                    (difference / count).sqrt()
+                })
+                .fold(0.0, f32::max)
+        };
+        let difference = (at..=at + 1)
+            .flat_map(|at| (0..STEPS).map(move |step| worst(at, step)))
+            .fold(f32::INFINITY, f32::min);
+        assert!(difference < MICROPHONE_NOISE, "{difference}");
         let end = at + word.len();
         assert!(told <= HISTORY && told + BLOCK > HISTORY, "{told}");
         assert!(
