@@ -661,22 +661,25 @@ Both containers are named by ID, run without network, and are never pulled. The 
 
 `build-identity.sh` itself needs `fdtget`, `cpio`, `zstd`, `busybox` and `bwrap`, only reads its inputs, and takes their paths from `PAIR`, `EXPORT`, `LINUX_FIT`, `RUNS` and `FIXTURE`. CI has none of the inputs, so it runs only the Rust side. After a change to stage 1, the loader or the kernel the file has to be made again by hand.
 
-**The run behind the committed file** (2026-12-23, the tree of commit `1325189e90f5b6fab1127ed524b329a7939b8c81` with `OPENDOT_OTA=1`, one core, no network). The container image with the pinned ID was not on this machine, so the image was built again and a local commit in the clone changed only its ID in the script:
+**The run behind the committed file** (2026-12-26, the release image of commit `bdc99fb0b4a435b1b7eb7233796c70132d77b0ec` with `OPENDOT_OTA=1`, no network). The step `kernel` was not needed: the kernel, device trees, system and stage 1 are the files of the clean image build itself. The container image with the pinned ID was not on this machine, so the image was built again and a local commit in the clone changed only its ID in the script:
 
 | Artifact | SHA-256 |
 |---|---|
-| `cannoli-612-Image`, 11,317,256 B | `c24c0405222edd344f4050bd866c6a4134ab146962830d8d78fa1d7afef814ab` |
+| `cannoli-612-Image`, 11,382,792 B | `97ef5a95510ec0da6efd3317c4a5a289d3403db8e40b271a3d32a2a1dc4ab7e3` |
 | `/init` in that `Image` | `9782d2794537b7ed3df29cf25f42e5466465132de80cd3e32593b382a659bb38` |
-| `system-cannoli-base.sqfs` | `c2aea616598a08a98d3b5df2dd8f0c57a3a6920f1f4bca9c032a2fa167d9ea0c` |
+| `system-cannoli-base.sqfs` | `ab2b8876cf80308531831216f37c9a530db1889eb620a5854a79e577075b4955` |
 | `mt8519-amazon-cannoli-ro.dtb` | `1737f7d832d74c4ae5b36549cf95d61a985962a1de8b81c4e3a7ce161d3ac117` |
-| `a.itb` | `3939aaa572e88e9e59510902b41aaab6608705a5b83d7ce89d368dfbb659440c` |
-| `b.itb` | `c77c062cfee789de2aa681750afc4d6f98ba59159b60a62e858474e306c9afaa` |
+| `a.itb` | `d983c9df7b5db0b26b859a95ceae628b0df2aba878a8b644ec008f89e28e03f9` |
+| `b.itb` | `57c9ba680e30575c20859937486ad6a72aeee1813a631387a47ab56c1bc8c51f` |
 | U-Boot sandbox, `2026.10-00001-gafec904011bf` | `766ffb553a1fe4ab5a4c4095055796e259e220b6eba04620871a372859f1e1c8` |
-| `pair/SHA256SUMS` | `8868eb0b714ca94e7c91198b7c202aac3a03da5b26e7d44341df6b87a200b53d` |
-| `export/SHA256SUMS` | `13ea8fb13b1a16d5b21c07eaa2450190110a28561f526a760c80e4269f39ad9d` |
+| `pair/SHA256SUMS` | `e4314f34a8f8366d17cd4807e9df95637fc33fd31a161ac143165440b0765607` |
+| `export/SHA256SUMS` | `e223fb7c488e107ac7025b42c1b2bd2043d3de6b0cfad60d1ef6ace71794e3c7` |
 
-- All 11 boots ended `bootm` properly and wrote nothing to the NAND. The system and the DTB are byte for byte those of the clean image build. The `Image` is not: a relinked kernel differs from one built in one pass, which has the SHA-256 `13b2fd8d...`.
-- `build-identity.sh` passed 22 of 22 checks and `handover.rs` 12 of 12 tests with the new file. Only sizes, hashes, the records made of them and the U-Boot version changed against the file of 2026-12-22 (`b2b5833`).
+- All 11 boots ended `bootm` properly and wrote nothing to the NAND; `export-handover.sh` stops on anything else. The `Image`, the system and the DTB are byte for byte those of the clean image build, listed in [pre-sealing-readiness.md](pre-sealing-readiness.md).
+- `build-identity.sh` passed 22 of 22 checks, once when it wrote the file and once when it compared the file with the same inputs. `handover.rs` passed 12 of 12 tests with the new file. Only sizes, hashes and the records made of them changed against the file of 2026-12-23 (`1325189e`).
+
+From the run of 2026-12-23, not repeated with the new file:
+
 - `tools/test-load-slot.sh` in the same container: 191 passed, 0 failed, 4 skipped, because `OPENDOT_LINUX_FIT`, `OPENDOT_TRIO_INPUTS`, `OPENDOT_DEPLOYED_FIT` and `OPENDOT_RUNNING_SYSTEM` were not set.
 
 Observations from the run of 2026-12-19, not repeated with the new file:
