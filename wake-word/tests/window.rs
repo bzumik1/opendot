@@ -215,7 +215,7 @@ fn a_model_that_cannot_run_step_by_step_is_refused() {
 #[test]
 fn a_model_with_a_wrong_part_is_refused() {
     type Case = (&'static str, fn(&mut Graph));
-    let cases: [Case; 12] = [
+    let cases: [Case; 18] = [
         ("the model input does not hold features", |graph| {
             graph.tensors[0].scales = vec![0.1];
         }),
@@ -245,6 +245,45 @@ fn a_model_with_a_wrong_part_is_refused() {
         }),
         ("a step is too large", |graph| {
             graph.operators[0].options[2].1 = Value::Int(1025)
+        }),
+        ("a step is zero", |graph| {
+            graph.operators[0].options[2].1 = Value::Int(0)
+        }),
+        ("a step is zero", |graph| {
+            graph.operators[0].options.push((5, Value::Int(0)));
+        }),
+        ("a zero point is out of range", |graph| {
+            graph.tensors[3].zeros = vec![128]
+        }),
+        ("a sum can overflow", |graph| {
+            graph.tensors[2].data[..4].copy_from_slice(&i32::MIN.to_le_bytes());
+        }),
+        ("a sum can overflow", |graph| {
+            graph.tensors[1].scales = vec![1e6];
+        }),
+        ("the model cannot run step by step", |graph| {
+            let one = synthetic::constant(&[5], &[0; 5]);
+            graph.tensors[10] = synthetic::weights(&[1, 1, 1, 5]);
+            graph.tensors[11] = one;
+            graph.tensors[9].shape = vec![1, 1, 1, 5];
+            graph.tensors[7] = synthetic::weights(&[5, 7, 1, 6]);
+            graph.operators[2].options[2].1 = Value::Int(1024);
+            graph.operators[3].options[2].1 = Value::Int(1024);
+            let again = graph.operators[3].clone();
+            let place = graph.tensors[12].clone();
+            graph.operators.truncate(4);
+            for _ in 0..6 {
+                let to = graph.tensors.len() as i32;
+                let mut next = again.clone();
+                next.inputs[0] = graph.operators.last().unwrap().outputs[0];
+                next.outputs = vec![to];
+                graph.tensors.push(place.clone());
+                graph.operators.push(next);
+            }
+            let last = graph.operators.last().unwrap().outputs[0];
+            let mut end = steps().operators.split_off(4);
+            end[0].inputs[0] = last;
+            graph.operators.extend(end);
         }),
         ("activation 2 is not supported", |graph| {
             graph.operators[0].options[3].1 = Value::Byte(2);

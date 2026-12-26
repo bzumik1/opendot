@@ -124,11 +124,23 @@ The events carry no number of the run they belong to. The agent takes them for t
 
 It becomes useful with the [echo canceller](audio-dsp-aec.md) of v1.1, which can give a second, less processed stream. The message has room for it (fields 3 and 10), and the kept audio would need a second ring with the same rules.
 
+## A lower cutoff while the word is checked
+
+A model trained for it can have two cutoffs: the normal one, and a lower one that misses fewer words but is wrong more often. The agent uses the lower one only while **all** of this holds:
+
+- the subscribed Home Assistant has asked for the audio of the wake word, so it will check the word;
+- at least 1.4 s of kept audio lies before the block that is being heard, without a gap. `--wake-audio` therefore has to be at least 1420 ms; with less, the lower cutoff is never used;
+- no timer rings.
+
+A word between the two cutoffs is *unsure*. It starts a run only together with its audio. If the conditions end between hearing it and starting the run, the agent refuses it and says so in the log (`it needs a second opinion and there is none`). An unsure word never silences a timer. A word above the normal cutoff behaves as before.
+
+Home Assistant starts speech recognition when the check gives no answer within two seconds. An unsure word then goes through without a second opinion. So the lower cutoff costs more false starts whenever the verifier is broken but still announced.
+
 ## Limits
 
 - The check in Home Assistant is not perfect. Its authors [report](https://github.com/OHF-Voice/app-voice-support/blob/0.4.0/voice_support/wake.yaml#L65-L71) 151 to 176 of 3,997 similar phrases accepted. Of 3,426 real wake words, each tried with two settings, 88.2 to 88.5 % were accepted with a television in the background; the two settings differed in ten of them. A word it rejects by mistake is a missed word.
 - It may put the end of the word too late or too early, and then speech recognition loses the start of the command or gets a piece of the word.
-- With the check agreed, the device could use a lower cutoff, to miss fewer words. That is not done yet; it belongs to the new model, and only with at least 1.4 s of kept audio.
+- The lower cutoff above needs a model that has one. The published models have none, so for them nothing changes.
 - Moving Home Assistant's switch while a request waits for its answer costs a reconnection of a few seconds.
 - Voice Support knows "Okay Nabu", "Hey Jarvis" and "Hey Mycroft". For another phrase Home Assistant does not ask for the audio.
 - A word right after an answer or an unmute has less audio before it, and the check may then fail.

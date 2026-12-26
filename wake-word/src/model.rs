@@ -108,7 +108,12 @@ impl Tensor<'_> {
         match (&self.scales[..], &self.zeros[..]) {
             ([scale], [zero]) if *scale > 0.0 && scale.is_finite() => {
                 let zero = i32::try_from(*zero).map_err(|_| "a zero point is out of range")?;
-                if (-128..=255).contains(&zero) {
+                let allowed = if self.kind == UINT8 {
+                    0..=255
+                } else {
+                    -128..=127
+                };
+                if allowed.contains(&zero) {
                     Ok((*scale, zero))
                 } else {
                     Err("a zero point is out of range".into())
@@ -702,21 +707,28 @@ pub(crate) fn weighted(
     }
     let values = signed(weights.data);
     let mut bias = constants(bias)?;
+    let mut reach = Vec::with_capacity(channels);
     if !values.len().is_multiple_of(channels) {
         return Err("the bias has a wrong size".into());
     }
     let (scale, zero) = from.quantization()?;
     let (out_scale, out_zero) = to.quantization()?;
     let rows = values.len() / channels;
+    let farthest = 128 + i64::from(zero).abs();
     for (channel, bias) in bias.iter_mut().enumerate() {
-        let sum: i32 = if axis == 0 {
-            let row = &values[channel * rows..(channel + 1) * rows];
-            row.iter().map(|&value| i32::from(value)).sum()
+        let (first, step) = if axis == 0 {
+            (channel * rows, 1)
         } else {
-            let column = values.iter().skip(channel).step_by(channels);
-            column.map(|&value| i32::from(value)).sum()
+            (channel, channels)
         };
-        *bias = bias.wrapping_sub(zero.wrapping_mul(sum));
+        let (mut sum, mut size) = (0i64, 0i64);
+        for &value in values[first..].iter().step_by(step).take(rows) {
+            sum += i64::from(value);
+            size += i64::from(value).abs();
+        }
+        reach.push(i64::from(*bias).abs() + size * farthest);
+        *bias = i32::try_from(i64::from(*bias) - i64::from(zero) * sum)
+            .map_err(|_| "a sum can overflow")?;
     }
     let reals: Vec<f64> = (0..channels)
         .map(|channel| {
@@ -730,7 +742,12 @@ pub(crate) fn weighted(
         })
         .collect();
     let factors = reals.iter().map(|&real| factor(real));
-    let factors = factors.collect::<Result<_, _>>()?;
+    let factors = factors.collect::<Result<Vec<_>, _>>()?;
+    let fits =
+        |(&most, &(_, shift)): (&i64, &(i32, i32))| most <= i64::from(i32::MAX) >> shift.max(0);
+    if !reach.iter().zip(&factors).all(fits) {
+        return Err("a sum can overflow".into());
+    }
     let reals = if rounding == Rounding::Once {
         reals
     } else {

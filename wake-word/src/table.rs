@@ -49,6 +49,10 @@ impl<'a> Table<'a> {
             .map_or(0, i8::from_le_bytes)
     }
 
+    pub fn has(&self, index: usize) -> bool {
+        self.field(index).is_some()
+    }
+
     pub fn int(&self, index: usize) -> i32 {
         self.field(index)
             .and_then(|at| bytes(self.data, at))

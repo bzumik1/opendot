@@ -128,6 +128,7 @@ pub struct Opening {
 pub struct Attention {
     pub epoch: u64,
     pub audio: bool,
+    pub paired: bool,
 }
 
 type MakeSource = Box<dyn Fn(u32) -> Option<Box<dyn AudioSource>> + Send + Sync>;
@@ -231,6 +232,7 @@ pub enum Refused {
     Dismissed,
     #[cfg_attr(not(feature = "simulated-voice-input"), allow(dead_code))]
     Outdated,
+    Unsure,
 }
 
 impl fmt::Display for Refused {
@@ -252,6 +254,7 @@ impl fmt::Display for Refused {
             Self::OutputFailed => f.write_str("the output failed"),
             Self::Dismissed => f.write_str("it silenced the finished timer"),
             Self::Outdated => f.write_str("the conditions changed since it was heard"),
+            Self::Unsure => f.write_str("it needs a second opinion and there is none"),
         }
     }
 }
@@ -1262,6 +1265,10 @@ impl Voice {
         inner.phase != Phase::Idle || inner.responding
     }
 
+    fn rings(&self) -> bool {
+        self.timers.get().is_some_and(|timers| timers.rings())
+    }
+
     fn dismiss(&self, by: Dismissal) -> bool {
         self.timers.get().is_some_and(|timers| timers.dismiss(by))
     }
@@ -1556,7 +1563,7 @@ impl Voice {
     }
 
     pub fn start(&self, frames: u32) -> Result<(), Refused> {
-        self.begin(self.lock(), frames, None, || None)
+        self.begin(self.lock(), frames, None, || Ok(None))
     }
 
     #[cfg(test)]
@@ -1574,9 +1581,11 @@ impl Voice {
             && !self.playing()
             && self.quiet()
             && self.healthy();
+        let audio = ready && self.sends_wake_audio(&inner);
         ready.then(|| Attention {
             epoch,
-            audio: self.sends_wake_audio(&inner),
+            audio,
+            paired: audio && !self.rings(),
         })
     }
 
@@ -1593,7 +1602,7 @@ impl Voice {
 
     #[cfg(test)]
     pub fn wake(&self, epoch: u64, phrase: &'static str) -> Result<(), Refused> {
-        self.wake_with(epoch, phrase, || None)
+        self.wake_with(epoch, phrase, true, || None)
     }
 
     #[cfg_attr(not(feature = "simulated-voice-input"), allow(dead_code))]
@@ -1601,6 +1610,7 @@ impl Voice {
         &self,
         epoch: u64,
         phrase: &'static str,
+        sure: bool,
         open: impl FnOnce() -> Option<Opening>,
     ) -> Result<(), Refused> {
         let inner = self.lock();
@@ -1613,12 +1623,15 @@ impl Voice {
         {
             return Err(Refused::Outdated);
         }
-        if self.dismiss(Dismissal::WakeWord) {
+        if sure && self.dismiss(Dismissal::WakeWord) {
             return Err(Refused::Dismissed);
         }
-        let wanted = self.sends_wake_audio(&inner);
+        let wanted = self.sends_wake_audio(&inner) && (sure || !self.rings());
         self.begin(inner, MAX_FRAMES, Some(phrase), || {
-            wanted.then(open).flatten()
+            match wanted.then(open).flatten() {
+                None if !sure => Err(Refused::Unsure),
+                opening => Ok(opening),
+            }
         })
     }
 
@@ -1662,7 +1675,7 @@ impl Voice {
         mut inner: Locked<'_>,
         frames: u32,
         phrase: Option<&'static str>,
-        open: impl FnOnce() -> Option<Opening>,
+        open: impl FnOnce() -> Result<Option<Opening>, Refused>,
     ) -> Result<(), Refused> {
         self.admit(&inner, frames)?;
         if inner.phase != Phase::Idle {
@@ -1690,7 +1703,7 @@ impl Voice {
         if !self.healthy() {
             return Err(Refused::OutputFailed);
         }
-        let (source, audio) = match open() {
+        let (source, audio) = match open()? {
             Some(Opening { source, audio }) => (source, Some(audio)),
             None => (
                 (self.make_source)(frames).ok_or(Refused::InputClosed)?,
@@ -1782,7 +1795,7 @@ impl Voice {
             if self.dismiss(Dismissal::Action) {
                 return Err(Refused::Dismissed);
             }
-            self.begin(inner, MAX_FRAMES, None, || None)
+            self.begin(inner, MAX_FRAMES, None, || Ok(None))
         } else {
             self.stop_locked(inner);
             Ok(())
@@ -5209,7 +5222,7 @@ pub(crate) mod tests {
         fn wake(voice: &Voice, history: u8, live: u32) {
             let attention = voice.attention().unwrap();
             voice
-                .wake_with(attention.epoch, WORD.phrase, || {
+                .wake_with(attention.epoch, WORD.phrase, true, || {
                     Some(opening(history, live))
                 })
                 .unwrap();
@@ -5295,7 +5308,7 @@ pub(crate) mod tests {
             let attention = voice.attention().unwrap();
             assert!(!attention.audio);
             voice
-                .wake_with(attention.epoch, WORD.phrase, || Some(opening(9, 0)))
+                .wake_with(attention.epoch, WORD.phrase, true, || Some(opening(9, 0)))
                 .unwrap();
             assert_eq!(client.expect(RUN_REQUEST), run_request(Some("Okay Nabu")));
             client.send(RUN_RESPONSE as u16, &[]);
@@ -5365,9 +5378,59 @@ pub(crate) mod tests {
             let (voice, _, mut client) = offering(timing(), BOTH);
             let attention = voice.attention().unwrap();
             voice
-                .wake_with(attention.epoch, WORD.phrase, || None)
+                .wake_with(attention.epoch, WORD.phrase, true, || None)
                 .unwrap();
             assert_eq!(client.expect(RUN_REQUEST), run_request(Some("Okay Nabu")));
+        }
+
+        #[test]
+        fn an_unsure_decision_starts_a_run_only_with_its_audio() {
+            let (voice, _, mut client) = offering(timing(), BOTH);
+            let attention = voice.attention().unwrap();
+            assert!(attention.audio && attention.paired);
+            let refused = voice.wake_with(attention.epoch, WORD.phrase, false, || None);
+            assert_eq!(refused, Err(Refused::Unsure));
+            assert_eq!(voice.attention(), Some(attention));
+            expect_silence(&mut client);
+            voice
+                .wake_with(attention.epoch, WORD.phrase, false, || Some(opening(3, 0)))
+                .unwrap();
+            assert_eq!(client.expect(RUN_REQUEST), wake_request(3));
+
+            let (voice, _, mut client) = offering(timing(), 1);
+            let attention = voice.attention().unwrap();
+            assert!(!attention.audio && !attention.paired);
+            let refused = voice.wake_with(attention.epoch, WORD.phrase, false, || panic!("opened"));
+            assert_eq!(refused, Err(Refused::Unsure));
+            expect_silence(&mut client);
+        }
+
+        #[test]
+        fn an_unsure_decision_does_not_silence_a_timer() {
+            let (voice, _, mut client) = offering(timing(), BOTH);
+            let (timers, _) = timed(&voice);
+            timer_event(&mut client, 3, "a", 0);
+            let attention = voice.attention().unwrap();
+            assert!(attention.audio && !attention.paired);
+            let refused = voice.wake_with(attention.epoch, WORD.phrase, false, || panic!("opened"));
+            assert_eq!(refused, Err(Refused::Unsure));
+            assert!(timers.describe().contains("1 ringing"));
+            let sure = voice.wake_with(attention.epoch, WORD.phrase, true, || panic!("opened"));
+            assert_eq!(sure, Err(Refused::Dismissed));
+            assert!(timers.describe().contains("0 ringing"));
+            assert!(voice.attention().unwrap().paired);
+            expect_silence(&mut client);
+        }
+
+        #[test]
+        fn a_word_that_cannot_silence_a_timer_yet_still_brings_its_audio() {
+            let (voice, _, mut client) = offering(timing(), BOTH);
+            let (timers, _) = timed(&voice);
+            timers.gate(false);
+            timer_event(&mut client, 3, "a", 0);
+            assert!(voice.rings());
+            wake(&voice, 3, 0);
+            assert_eq!(client.expect(RUN_REQUEST), wake_request(3));
         }
 
         #[test]
@@ -5376,7 +5439,7 @@ pub(crate) mod tests {
             let attention = voice.attention().unwrap();
             voice.set_mute(Mute::On);
             voice.set_mute(Mute::Off);
-            let refused = voice.wake_with(attention.epoch, WORD.phrase, || panic!("opened"));
+            let refused = voice.wake_with(attention.epoch, WORD.phrase, true, || panic!("opened"));
             assert_eq!(refused, Err(Refused::Outdated));
         }
 
@@ -5457,7 +5520,7 @@ pub(crate) mod tests {
                 configure(&mut client, off);
                 assert_eq!(voice.attention(), None);
                 assert!(active(&mut client).is_empty());
-                let refused = voice.wake_with(first.epoch, WORD.phrase, || panic!("opened"));
+                let refused = voice.wake_with(first.epoch, WORD.phrase, true, || panic!("opened"));
                 assert_eq!(refused, Err(Refused::Outdated));
                 configure(&mut client, &["hey_jarvis", "okay_nabu"]);
                 assert_eq!(active(&mut client), [b"okay_nabu"]);
@@ -5589,7 +5652,7 @@ pub(crate) mod tests {
             voice.set_mute(Mute::Off);
             let attention = voice.attention().unwrap();
             voice
-                .wake_with(attention.epoch, WORD.phrase, || {
+                .wake_with(attention.epoch, WORD.phrase, true, || {
                     Some(opening_of(bytes, MAX_FRAMES))
                 })
                 .unwrap();
@@ -5694,7 +5757,7 @@ pub(crate) mod tests {
             assert!(lit.audio);
             assert_eq!(voice.retain(lit.epoch, || 7), Some(7));
             voice
-                .wake_with(bare.epoch, WORD.phrase, || panic!("opened"))
+                .wake_with(bare.epoch, WORD.phrase, true, || panic!("opened"))
                 .unwrap_err();
             #[cfg(all(feature = "satellite-ring", opendot_ul9))]
             {
@@ -5997,13 +6060,13 @@ pub(crate) mod tests {
             let before = voice.attention().unwrap().epoch;
             assert_eq!(speaker.generation.load(order), 1);
             assert_eq!(voice.retain(before, || ()), None);
-            let refused = voice.wake_with(before, WORD.phrase, || panic!("opened"));
+            let refused = voice.wake_with(before, WORD.phrase, true, || panic!("opened"));
             assert_eq!(refused, Err(Refused::Outdated));
             let after = voice.attention().unwrap().epoch;
             assert_ne!(after, before);
             assert_eq!(voice.retain(after, || ()), Some(()));
             speaker.starts.store(true, order);
-            let refused = voice.wake_with(after, WORD.phrase, || panic!("opened"));
+            let refused = voice.wake_with(after, WORD.phrase, true, || panic!("opened"));
             assert_eq!(refused, Err(Refused::Outdated));
             assert_eq!(speaker.generation.load(order), 2);
         }
@@ -6350,7 +6413,7 @@ pub(crate) mod tests {
                 voice.set_mute(Mute::Off);
                 let attention = voice.attention().unwrap();
                 voice
-                    .wake_with(attention.epoch, WORD.phrase, || {
+                    .wake_with(attention.epoch, WORD.phrase, true, || {
                         Some(Opening {
                             source: Box::new(Slow),
                             ..opening(3, 0)
@@ -6569,11 +6632,16 @@ pub(crate) mod tests {
                         2 | 3 => {
                             if let Some(attention) = voice.attention() {
                                 assert_eq!(attention.audio, asks);
-                                let _ = voice.wake_with(attention.epoch, WORD.phrase, || {
-                                    assert!(open);
-                                    assert!(asks && on);
-                                    Some(opening_of(2 + (kind % 5_000) as u32, 6))
-                                });
+                                let _ = voice.wake_with(
+                                    attention.epoch,
+                                    WORD.phrase,
+                                    !kind.is_multiple_of(3),
+                                    || {
+                                        assert!(open);
+                                        assert!(asks && on);
+                                        Some(opening_of(2 + (kind % 5_000) as u32, 6))
+                                    },
+                                );
                             }
                         }
                         4 => {
@@ -7826,7 +7894,7 @@ pub(crate) mod tests {
             subscribe(&mut c.client, 1 | 8);
             let attention = c.voice.attention().unwrap();
             c.voice
-                .wake_with(attention.epoch, "Okay Nabu", || {
+                .wake_with(attention.epoch, "Okay Nabu", true, || {
                     Some(Opening {
                         source: Box::new(Synthetic::new(9)),
                         audio: WakeAudio {

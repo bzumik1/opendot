@@ -359,6 +359,10 @@ if [ -n "$UL9_PROFILE" ]; then
 			WAKE_CUTOFF=$(wake_pin cutoff)
 			set -- "$@" OPENDOT_WAKE_WORD_PIN_SHA256="$WAKE_SHA256" OPENDOT_WAKE_WORD_PIN_NAME="$WAKE_PIN_NAME" \
 				OPENDOT_WAKE_WORD_PIN_PHRASE="$WAKE_PHRASE" OPENDOT_WAKE_WORD_PIN_CUTOFF="$WAKE_CUTOFF"
+			if grep -q "^paired=" "$WAKE_FROM/PIN"; then
+				WAKE_PAIRED=$(wake_pin paired)
+				set -- "$@" OPENDOT_WAKE_WORD_PIN_PAIRED="$WAKE_PAIRED"
+			fi
 		fi
 		env -i "$@" CARGO_TARGET_DIR="$UL9_BUILD" RUSTFLAGS="$UL9_RUSTFLAGS" \
 			CC_aarch64_unknown_linux_musl="$UL9_CC" AR_aarch64_unknown_linux_musl="$UL9_AR" \

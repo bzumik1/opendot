@@ -819,6 +819,10 @@ impl Timers {
         true
     }
 
+    pub fn rings(&self) -> bool {
+        self.lock().book.is_ringing()
+    }
+
     pub fn light(&self, now: Instant) -> Light {
         let state = self.lock();
         if state.open && !state.closed {

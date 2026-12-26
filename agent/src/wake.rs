@@ -1,6 +1,6 @@
 use crate::{
     tap_voice::TapSource,
-    voice::{Attention, FRAME_SAMPLES, MAX_FRAMES, Opening, Voice, WakeAudio},
+    voice::{Attention, FRAME_SAMPLES, MAX_FRAMES, Opening, SAMPLE_RATE, Voice, WakeAudio},
 };
 use std::sync::Arc;
 use voice_input::{Tap, pcm};
@@ -8,6 +8,7 @@ use wake_word::Detector;
 
 const CHUNK: usize = 160;
 const RUN_SAMPLES: usize = MAX_FRAMES as usize * FRAME_SAMPLES;
+const PAIRED_SAMPLES: usize = SAMPLE_RATE * 1400 / 1000;
 
 pub struct Listener {
     voice: Arc<Voice>,
@@ -88,7 +89,12 @@ impl Listener {
     }
 
     pub fn hear(&mut self, samples: &[f32], end_ns: u64, now: impl FnOnce() -> u64) -> bool {
-        let Some(Attention { epoch, audio }) = self.voice.attention() else {
+        let Some(Attention {
+            epoch,
+            audio,
+            paired,
+        }) = self.voice.attention()
+        else {
             self.clear();
             return false;
         };
@@ -98,15 +104,17 @@ impl Listener {
         let heard = self.heard.get_or_insert_with(|| Heard::begin(epoch, now));
         let skipped = heard.drop_leading(&self.tap, samples.len(), end_ns);
         let samples = &samples[skipped..];
-        if audio
-            && self
-                .voice
-                .retain(epoch, || self.tap.remember(samples))
-                .is_none()
-        {
-            self.clear();
-            return false;
-        }
+        let kept = if audio {
+            let Some(kept) = self.voice.retain(epoch, || self.tap.remember(samples)) else {
+                self.clear();
+                return false;
+            };
+            kept
+        } else {
+            0
+        };
+        self.detector
+            .pair(paired && kept.saturating_sub(samples.len()) >= PAIRED_SAMPLES);
         let mut chunk = [0i16; CHUNK];
         let mut detection = None;
         let mut after = samples.len();
@@ -130,14 +138,15 @@ impl Listener {
             return false;
         };
         let phrase = self.phrase();
-        let started = self.voice.wake_with(epoch, phrase, || {
+        let sure = detection.cutoff >= self.detector.known().cutoff;
+        let started = self.voice.wake_with(epoch, phrase, sure, || {
             let (session, wake) = self.tap.start_with_history(RUN_SAMPLES, after)?;
             Some(Opening {
                 source: Box::new(TapSource(session)),
                 audio: WakeAudio {
                     bytes: (wake * size_of::<i16>()) as u32,
                     probability: detection.probability,
-                    cutoff: self.detector.known().cutoff,
+                    cutoff: detection.cutoff,
                 },
             })
         });
@@ -155,7 +164,12 @@ impl Listener {
 }
 
 #[cfg(all(test, feature = "simulated-voice-input"))]
+#[path = "../../wake-word/tests/synthetic/mod.rs"]
+mod synthetic;
+
+#[cfg(all(test, feature = "simulated-voice-input"))]
 mod tests {
+    use super::synthetic::{encode, steps};
     use super::*;
     use crate::voice::AudioSource;
     use crate::{
@@ -170,6 +184,7 @@ mod tests {
         decimate::VOICE_TAPS,
         frame::{UL9_RATE, VOICE_RATE},
     };
+    use sha2::{Digest, Sha256};
     use std::{
         env, fs,
         mem::take,
@@ -179,6 +194,7 @@ mod tests {
         Input,
         simulation::{Microphones, POLARITY, START_NS, SYNTHETIC_LATENCY_MS, policy},
     };
+    use wake_word::Known;
 
     const LEAD: usize = 32_000;
     const FACTOR: usize = (UL9_RATE / VOICE_RATE) as usize;
@@ -789,6 +805,102 @@ mod tests {
             assert!(!started);
             assert_eq!(told.listener.is_listening(), revoke.is_none(), "{name}");
         }
+    }
+
+    fn eager(paired: u8) -> Detector {
+        let data = encode(&[steps()]);
+        let known = Box::leak(Box::new(Known {
+            name: "steps",
+            phrase: "Steps",
+            sha256: Sha256::digest(&data)
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+                .leak(),
+            cutoff: 254,
+        }));
+        Detector::evaluate_paired(&data, known, paired).unwrap()
+    }
+
+    #[test]
+    fn the_paired_cutoff_needs_the_whole_history_and_a_client_that_checks() {
+        for frames in [480, 1920] {
+            let mut told = Told::with(eager(1), HISTORY, 1 | 8, frames);
+            assert!(told.hear(LEAD));
+            let client = told.client.as_mut().unwrap();
+            let request = client.expect(RUN_REQUEST);
+            let (mut length, mut cutoff) = (0, 0.0);
+            for field in Fields::new(&request) {
+                match field.unwrap() {
+                    (7, Value::Varint(bytes)) => length = bytes as usize / 2,
+                    (9, Value::Fixed32(bits)) => cutoff = f32::from_bits(bits),
+                    _ => {}
+                }
+            }
+            assert_eq!(cutoff, 1.0 / 255.0);
+            let least = PAIRED_SAMPLES + CHUNK;
+            assert!(
+                (least..least + 12 * CHUNK + 2 * 640).contains(&length),
+                "{length}"
+            );
+        }
+        for (history, flags, hears) in [
+            (HISTORY, 1, false),
+            (HISTORY, 4, false),
+            (22_400 + 80 - 1, 1 | 8, false),
+            (22_400 + 80, 1 | 8, true),
+        ] {
+            let mut told = Told::with(eager(1), history, flags, 480);
+            assert_eq!(told.hear(3 * LEAD), hears, "{history} {flags}");
+        }
+    }
+
+    #[test]
+    fn a_decision_below_the_ordinary_cutoff_starts_nothing_without_its_audio() {
+        let mut told = Told::with(eager(1), HISTORY, 1 | 8, 480);
+        let mut session = told.listener.tap.start(8 * LEAD).unwrap();
+        for _ in 0..3 * LEAD / 2_000 {
+            assert!(!told.hear(2_000));
+            while let voice_input::Read::Samples = session.read(&mut [0; CHUNK]) {}
+        }
+        assert!(told.listener.tap.start(1).is_none());
+        assert_eq!(told.voice.status().run, 0);
+        drop(session);
+        assert!(told.hear(3 * LEAD));
+        assert_eq!(told.voice.status().run, 1);
+    }
+
+    #[test]
+    #[ignore = "needs OPENDOT_WAKE_WORD_MODEL"]
+    fn a_model_that_runs_step_by_step_takes_no_paired_cutoff() {
+        let data = file("OPENDOT_WAKE_WORD_MODEL");
+        let known = Detector::load(&data).unwrap().known();
+        for paired in [64, known.cutoff] {
+            assert!(Detector::evaluate_paired(&data, known, paired).is_err());
+        }
+    }
+
+    #[test]
+    fn an_interruption_wipes_the_history_at_once() {
+        let mut told = Told::with(eager(254), HISTORY, 1 | 8, 480);
+        assert!(!told.hear(LEAD));
+        assert_eq!(told.listener.tap.remember(&[]), HISTORY);
+        told.voice.set_mute(Mute::On);
+        assert_eq!(told.listener.tap.remember(&[]), 0);
+    }
+
+    #[test]
+    fn a_ringing_timer_suspends_the_paired_cutoff() {
+        let mut told = Told::with(eager(1), HISTORY, 1 | 8, 480);
+        let (timers, _) = crate::timers::tests::service(crate::timers::RING_LIMIT);
+        assert!(told.voice.set_timers(Arc::clone(&timers)));
+        let rang = crate::timers::tests::message(3, "a", "", 0, 0, false);
+        timers.receive(crate::timers::decode(&rang).unwrap().unwrap());
+        assert!(!told.hear(3 * LEAD));
+        assert_eq!(told.listener.tap.remember(&[]), HISTORY);
+        assert!(timers.describe().contains("1 ringing"));
+        assert!(timers.dismiss(crate::timers::Dismissal::Action));
+        assert!(told.hear(LEAD));
     }
 
     #[test]

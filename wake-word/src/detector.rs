@@ -55,7 +55,7 @@ const fn pair(local: &Option<Known>, paired: Option<&'static str>) -> Option<u8>
     match (local, paired) {
         (_, None) => None,
         (Some(known), Some(paired)) => {
-            let paired = parse_cutoff(paired);
+            let paired = parse_cutoff(paired, 64);
             assert!(
                 paired <= known.cutoff,
                 "the paired cutoff may not be above the cutoff"
@@ -88,7 +88,7 @@ const fn pin(
                 name,
                 phrase,
                 sha256,
-                cutoff: parse_cutoff(cutoff),
+                cutoff: parse_cutoff(cutoff, 128),
             })
         }
         _ => panic!("the wake word pin needs the hash, the name, the phrase and the cutoff"),
@@ -134,25 +134,25 @@ const fn is_phrase(text: &str) -> bool {
         && bytes[bytes.len() - 1] != b' '
 }
 
-const fn parse_cutoff(text: &str) -> u8 {
+const fn parse_cutoff(text: &str, least: u16) -> u8 {
     let bytes = text.as_bytes();
     assert!(
         !bytes.is_empty() && bytes.len() <= 3 && bytes[0] != b'0',
-        "the wake word pin needs a cutoff from 128 to 254"
+        "the wake word pin needs a cutoff from 128 (paired: 64) to 254"
     );
     let mut value = 0;
     let mut i = 0;
     while i < bytes.len() {
         assert!(
             bytes[i].is_ascii_digit(),
-            "the wake word pin needs a cutoff from 128 to 254"
+            "the wake word pin needs a cutoff from 128 (paired: 64) to 254"
         );
         value = value * 10 + (bytes[i] - b'0') as u16;
         i += 1;
     }
     assert!(
-        value >= 128 && value <= 254,
-        "the wake word pin needs a cutoff from 128 to 254"
+        value >= least && value <= 254,
+        "the wake word pin needs a cutoff from 128 (paired: 64) to 254"
     );
     value as u8
 }
@@ -626,9 +626,9 @@ mod tests {
         let local = pin(Some(DIGEST), Some("a"), Some("A"), Some("200"));
         assert_eq!(pair(&None, None), None);
         assert_eq!(pair(&local, None), None);
-        assert_eq!(pair(&local, Some("128")), Some(128));
+        assert_eq!(pair(&local, Some("64")), Some(64));
         assert_eq!(pair(&local, Some("200")), Some(200));
-        for refused in ["201", "127", "", "20x"] {
+        for refused in ["201", "63", "", "20x"] {
             let result = std::panic::catch_unwind(|| pair(&local, Some(refused)));
             assert!(result.is_err(), "{refused}");
         }

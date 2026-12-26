@@ -35,6 +35,14 @@ The models are microWakeWord's streaming TFLite models (int8, 52–60 KB), which
 
 The agent checks the hash again. It has no option, setting or file that adds a model, so the parser only ever sees these three files, or one more that was compiled in: a build can pin the SHA-256, name, phrase and cutoff of [a model you trained yourself](wake-word-training.md#putting-the-model-into-an-image). A phrase counts when the mean of the last five results exceeds the cutoff, as in the models' own manifests.
 
+### Models that see a whole window
+
+The three models above keep their own state between calls. The interpreter also runs a second kind, meant for the [next model](wake-word-v2.md): one int8 network over a window of features (`[1, rows, 1, 40]`), a chain of convolutions without padding in time that ends in one logistic output. The agent does not compute the window again for each result. `wake-word/src/window.rs` keeps the last rows of each layer and computes only the new ones, and the tests show the same result as the whole window, byte for byte, for synthetic networks. A network that this cannot reproduce exactly is refused when it is loaded, and so is one whose sums could overflow 32 bits for any input.
+
+Such a model gives a result every four features (40 ms) with the strides planned for it. The first second after a reset does not count. A phrase counts when the sum of the last three results exceeds three times the cutoff.
+
+Only a compiled-in pin can bring such a model, and **no image contains one yet**. The pin may add a second, lower cutoff (`OPENDOT_WAKE_WORD_PIN_PAIRED`, from 64 up to the cutoff). The agent uses it only while Home Assistant [checks the word again](wake-word-ha-nextgen.md#a-lower-cutoff-while-the-word-is-checked). The three published models never get one: they are not of this kind.
+
 ### Licences
 
 - **Models:** Apache-2.0, © 2024-2026 Open Home Foundation. The repository's `NOTICE` covers the `.tflite` and `.json` files and grants no trademark rights. An image that ships a model has to ship `LICENSE` and `NOTICE` with it, so the script fetches both unmodified, by SHA-256, and the image build installs them next to `PROVENANCE.json`.

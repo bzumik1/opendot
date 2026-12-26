@@ -284,7 +284,7 @@ impl Stream {
                     {
                         return Err(refused.into());
                     }
-                    hop *= stride;
+                    hop = usize::checked_mul(hop, stride).ok_or(refused)?;
                     (at, shape) = (slide.to, slide.output);
                     stages.push(Stage {
                         kept: vec![slide.fill; slide.patch()],
@@ -479,12 +479,18 @@ fn layer(
             }
             let positive = |value: i32| {
                 let value = usize::try_from(value).map_err(|_| "a step is negative")?;
-                (value <= 1024)
-                    .then_some(value.max(1))
-                    .ok_or_else(|| String::from("a step is too large"))
+                match value {
+                    0 => Err("a step is zero"),
+                    1..=1024 => Ok(value),
+                    _ => Err("a step is too large"),
+                }
+            };
+            let spread = |index| match options {
+                Some(options) if options.has(index) => positive(options.int(index)),
+                _ => Ok(1),
             };
             let stride = [positive(option(2))?, positive(option(1))?];
-            let dilation = [positive(option(5 + at))?, positive(option(4 + at))?];
+            let dilation = [spread(5 + at)?, spread(4 + at)?];
             let mut before = [0; 2];
             for axis in 0..2 {
                 let reach = (sizes[axis] - 1) * dilation[axis] + 1;

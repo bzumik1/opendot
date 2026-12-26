@@ -77,6 +77,11 @@ def command_bundle(arguments):
     print(f"{arguments.output}: model {digest}")
 
 
+def command_pack(arguments):
+    digest = bundle.pack(arguments.source, arguments.output, manifest.load_trainer())
+    print(f"{arguments.output}: model {digest}")
+
+
 def command_install(arguments):
     model = bundle.install(
         arguments.bundle, arguments.directory, manifest.load_trainer()
@@ -91,7 +96,7 @@ def parser():
     def command(name, action, work=True):
         sub = commands.add_parser(name, allow_abbrev=False)
         sub.set_defaults(action=action)
-        if name != "install":
+        if name not in ("install", "pack"):
             sub.add_argument("--corpora", type=Path, default=manifest.CORPORA)
             sub.add_argument("--recipe", type=Path, default=recipe.RECIPE)
         if work:
@@ -108,6 +113,9 @@ def parser():
     sub.add_argument("--cutoff", type=int)
     sub.add_argument("--report", type=Path)
     command("bundle", command_bundle).add_argument("output", type=Path)
+    sub = command("pack", command_pack, work=False)
+    sub.add_argument("source", type=Path)
+    sub.add_argument("output", type=Path)
     sub = command("install", command_install, work=False)
     sub.add_argument("bundle", type=Path)
     sub.add_argument("directory", type=Path)

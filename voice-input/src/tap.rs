@@ -307,13 +307,14 @@ impl Tap {
         ring.queue.reserve_exact(CAPACITY + limit);
     }
 
-    pub fn remember(&self, samples: &[f32]) {
+    pub fn remember(&self, samples: &[f32]) -> usize {
         let mut ring = self.0.lock();
         let now_ns = (self.0.clock)();
         if ring.history.slots.is_empty() || !ring.open || ring.stalled(now_ns, self.0.stall_ns) {
-            return;
+            return 0;
         }
         ring.history.remember(samples);
+        ring.history.kept
     }
 
     pub fn forget(&self) {

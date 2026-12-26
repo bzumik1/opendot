@@ -274,7 +274,21 @@ So another host may get other bytes with rates close to these. Compare the diges
 OPENDOT_SATELLITE=1 OPENDOT_WAKE_WORD=local tools/build-image.sh
 ```
 
-The build takes the bundle from `local/wake-word-local`, checks it again, installs the model with its `LICENSE`, `NOTICE` and `PROVENANCE.json`, and compiles its SHA-256, name, phrase and cutoff into the satellite agent. See [satellite.md](satellite.md#what-the-image-contains). `tools/wake-word-models.sh --local BUNDLE DIRECTORY` does the check and the copy alone; its file `PIN` has the four values that the build passes on as `OPENDOT_WAKE_WORD_PIN_SHA256`, `_NAME`, `_PHRASE` and `_CUTOFF`. An incomplete or malformed pin stops the compiler.
+The build takes the bundle from `local/wake-word-local`, checks it again, installs the model with its `LICENSE`, `NOTICE` and `PROVENANCE.json`, and compiles its SHA-256, name, phrase and cutoff into the satellite agent. See [satellite.md](satellite.md#what-the-image-contains). `tools/wake-word-models.sh --local BUNDLE DIRECTORY` does the check and the copy alone; its file `PIN` has the four values that the build passes on as `OPENDOT_WAKE_WORD_PIN_SHA256`, `_NAME`, `_PHRASE` and `_CUTOFF`. A model with a lower cutoff for a [checked word](wake-word-ha-nextgen.md#a-lower-cutoff-while-the-word-is-checked) has a fifth line, `paired`, passed on as `OPENDOT_WAKE_WORD_PIN_PAIRED`; this trainer makes none. An incomplete or malformed pin stops the compiler.
+
+### A model that sees a whole window
+
+`run.py bundle` makes the bundle of a model trained by the steps above. A model of the [second kind](wake-word.md#models-that-see-a-whole-window) comes from another trainer, which writes five files into one directory; `run.py pack DIRECTORY BUNDLE` turns them into a bundle that the build takes in the same way:
+
+| File | Contents |
+|---|---|
+| `model.tflite` | the model, one of the two known designs and nothing else |
+| `LICENSE` | the same Apache-2.0 text as above |
+| `training.json` | SHA-256 of the model, its name and phrase, digests of the recipe, code, data and packages, the seed, the processor |
+| `corpora.json` | every work used to train, select, calibrate or test, with its licence, as in the first kind of bundle |
+| `report.json` | both cutoffs, digests of the split and of the scoring code, and the measured value for each limit |
+
+`pack` and the build both read the whole graph again, compare each value with the [limits](wake-word-v2.md) themselves, and refuse a model that misses one, whatever the report calls it. A model without a lower cutoff for a checked word has to say why. The provenance of this kind has `schema` 2.
 
 The way back is a build without `OPENDOT_WAKE_WORD`. Images with a satellite are not uploaded by CI, whichever model they have.
 

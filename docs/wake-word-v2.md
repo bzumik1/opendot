@@ -9,6 +9,7 @@ This is the plan for a better wake word on the Echo Dot 5: a stronger detector o
 | Design, targets, licences | this page | fixed on 26 December 2026 |
 | Second opinion from Home Assistant | [wake-word-ha-nextgen.md](wake-word-ha-nextgen.md) | in the agent, off by default |
 | Offline bench | [wake-word-bench.md](wake-word-bench.md) | locked on 26 December 2026; calibration and test are sealed |
+| The agent's side of the new detector | [wake-word.md](wake-word.md#models-that-see-a-whole-window) | in the agent and the image build, off: no image contains such a model |
 | First run on an Echo and the comparison with Alexa | [wake-word-first-run.md](wake-word-first-run.md) | draft; waits for the model and for Jakub |
 
 Two models designed this together and criticised each other's drafts: Claude Opus 5.6 (protocol, Rust, accelerator limits) and GPT-6.3 Astra (speech model, data, statistics).

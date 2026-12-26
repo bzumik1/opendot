@@ -2,7 +2,7 @@
 import os
 from pathlib import Path
 
-from . import contract, verify
+from . import contract, verify, window
 from . import manifest as manifests
 from . import recipe as recipes
 from .common import (
@@ -10,6 +10,7 @@ from .common import (
     Refused,
     dump_json,
     is_count,
+    is_number,
     keys,
     load_json,
     matches,
@@ -43,6 +44,28 @@ CORPUS_KEYS = (
     "files",
     "use",
 )
+WINDOW_USES = ("train", "select", "calibrate", "test")
+WINDOW_INPUTS = ("recipe", "code", "data", "requirements", "seed", "processor")
+WINDOW_REPORT = (
+    "schema",
+    "model_sha256",
+    "split",
+    "score",
+    "cutoff",
+    "paired",
+    "unpaired",
+    "limits",
+    "passed",
+)
+LIMITS = {
+    "missed_clear": 0.15,
+    "speech_false_accepts_per_hour": 0.5,
+    "noise_false_accepts_per_hour": 1.0,
+    "similar_accepted": 0.05,
+    "further_hits": 0.01,
+    "latency_p95_ms": 500.0,
+}
+PAIRED_LEAST = 64
 INPUT_KEYS = (
     "manifest",
     "recipe",
@@ -62,13 +85,17 @@ def licence_digest(trainer):
 
 def notice(provenance):
     model = provenance["models"][0]
-    code = provenance["trainer"]
-    lines = [
-        f'{model["name"]}: a wake word model for "{model["phrase"]}"',
-        "",
-        "Trained with OpenDot's tools/wake-word-train and with code of",
-        f"{code['title']} ({code['license']}),",
-        f"{code['url']}, commit {code['commit']}.",
+    code = provenance.get("trainer")
+    lines = [f'{model["name"]}: a wake word model for "{model["phrase"]}"', ""]
+    if code is None:
+        lines.append("Trained with OpenDot's tools/wake-word-train-v2.")
+    else:
+        lines += [
+            "Trained with OpenDot's tools/wake-word-train and with code of",
+            f"{code['title']} ({code['license']}),",
+            f"{code['url']}, commit {code['commit']}.",
+        ]
+    lines += [
         "",
         "The model was trained, selected or tested with these works, which were",
         "changed: resampled, mixed, reverberated and turned into features. The model",
@@ -211,7 +238,7 @@ def make(work, output, manifest, trainer, recipe):
     return digest
 
 
-def _corpora(corpus_list, rejected):
+def _corpora(corpus_list, rejected, uses=recipes.SPLITS):
     require(
         isinstance(corpus_list, list) and corpus_list, "the bundle lists no corpora"
     )
@@ -226,7 +253,7 @@ def _corpora(corpus_list, rejected):
         require(
             isinstance(corpus["use"], list)
             and corpus["use"]
-            and set(corpus["use"]) <= set(recipes.SPLITS),
+            and set(corpus["use"]) <= set(uses),
             f"{where} does not say what it was used for",
         )
         checked = {
@@ -251,6 +278,134 @@ def check_processor(host):
     for value in (host["model"], *caches, *caches.values()):
         good = isinstance(value, str) and value.isprintable() and len(value) <= 128
         require(good, "a damaged processor")
+
+
+def check_training_corpus(corpus, rejected=None, uses=recipes.SPLITS):
+    keys(corpus, ("non_commercial", "statement", "corpora"), (), "the training corpus")
+    require(corpus["non_commercial"] is False, "the training corpus is non-commercial")
+    require(corpus["statement"] == NOTE, "the bundle has another statement")
+    if rejected is None:
+        rejected = manifests.check_rejected(manifests.load_manifest()["rejected"])
+    _corpora(corpus["corpora"], rejected, uses)
+
+
+def check_window_report(report, model):
+    keys(report, WINDOW_REPORT, (), "the report of the bundle")
+    require(report["schema"] == 2, "the report has another schema")
+    require(
+        report["model_sha256"] == model["sha256"], "the report is about another model"
+    )
+    for name in ("split", "score"):
+        require(matches(DIGEST, report[name]), f"the report has no digest of {name}")
+    for name in ("cutoff", "paired"):
+        require(report[name] == model[name], f"the report used another {name}")
+    reason = report["unpaired"]
+    if report["paired"] is None:
+        require(
+            isinstance(reason, str) and reason.isprintable() and 0 < len(reason) <= 500,
+            "the report does not say why there is no paired cutoff",
+        )
+    else:
+        require(reason is None, "the report has a paired cutoff and a reason for none")
+    values = report["limits"]
+    keys(values, tuple(LIMITS), (), "the limits of the report")
+    for name, value in values.items():
+        require(is_number(value, 0, 10**6), f"the report has no {name}")
+    require(
+        all(values[name] <= limit for name, limit in LIMITS.items()),
+        "the model did not keep the limits",
+    )
+    require(report["passed"] is True, "the model did not pass its verification")
+
+
+def check_window_provenance(provenance, data, trainer, rejected=None):
+    parts = ("schema", "kind", "models", "license_file", "training_corpus")
+    keys(provenance, (*parts, "contract", "inputs", "report"), (), "the provenance")
+    require(provenance["schema"] == 2, "the provenance has another schema")
+    require(provenance["kind"] == "local", "the bundle does not hold a local model")
+    models = provenance["models"]
+    require(isinstance(models, list) and len(models) == 1, "the bundle needs one model")
+    model = models[0]
+    names = ("name", "phrase", "file", "sha256", "license", "cutoff", "paired")
+    keys(model, names, (), "a model")
+    recipes.check_model({"name": model["name"], "phrase": model["phrase"]})
+    require(model["file"] == "local.tflite", "the model has another file name")
+    require(model["sha256"] == sha256(data), "the model does not have its SHA-256")
+    require(model["license"] == LICENCE, f"the model is not under {LICENCE}")
+    cutoff = model["cutoff"]
+    require(is_count(cutoff, *recipes.CUTOFF), "the cutoff is out of range")
+    require(
+        model["paired"] is None or is_count(model["paired"], PAIRED_LEAST, cutoff),
+        "the paired cutoff is out of range",
+    )
+    require(
+        provenance["contract"] == window.inspect(data),
+        "the bundle describes another model",
+    )
+    require(
+        provenance["license_file"] == {"sha256": licence_digest(trainer)},
+        "the bundle names another licence text",
+    )
+    check_training_corpus(provenance["training_corpus"], rejected, WINDOW_USES)
+    inputs = provenance["inputs"]
+    keys(inputs, WINDOW_INPUTS, (), "the inputs of the bundle")
+    require(is_count(inputs["seed"], 0, 2**31 - 1), "the bundle has a wrong seed")
+    for name in WINDOW_INPUTS[:4]:
+        require(matches(DIGEST, inputs[name]), f"the bundle has no digest of {name}")
+    check_processor(inputs["processor"])
+    check_window_report(provenance["report"], model)
+
+
+def pack(source, output, trainer):
+    source, output = Path(source), Path(output)
+    data = read_regular(source / "model.tflite", window.MODEL_LIMIT)
+    licence = read_regular(source / "LICENSE", TEXT_LIMIT)
+    require(
+        sha256(licence) == licence_digest(trainer),
+        "the licence text does not have the pinned SHA-256",
+    )
+    training = load_json(source / "training.json")
+    keys(
+        training,
+        ("model_sha256", "name", "phrase", *WINDOW_INPUTS),
+        (),
+        "the training",
+    )
+    digest = sha256(data)
+    require(training["model_sha256"] == digest, "the training made another model")
+    report = load_json(source / "report.json")
+    keys(report, WINDOW_REPORT, (), "the report")
+    provenance = {
+        "schema": 2,
+        "kind": "local",
+        "models": [
+            {
+                "name": training["name"],
+                "phrase": training["phrase"],
+                "file": "local.tflite",
+                "sha256": digest,
+                "license": LICENCE,
+                "cutoff": report["cutoff"],
+                "paired": report["paired"],
+            }
+        ],
+        "contract": window.inspect(data),
+        "license_file": {"sha256": sha256(licence)},
+        "training_corpus": {
+            "non_commercial": False,
+            "statement": NOTE,
+            "corpora": load_json(source / "corpora.json", 16 * 1024 * 1024),
+        },
+        "inputs": {name: training[name] for name in WINDOW_INPUTS},
+        "report": report,
+    }
+    check_window_provenance(provenance, data, trainer)
+    output.mkdir(parents=True, exist_ok=True)
+    write_atomic(output / "model.tflite", data)
+    write_atomic(output / "LICENSE", licence)
+    write_atomic(output / "NOTICE", notice(provenance))
+    write_atomic(output / "provenance.json", dump_json(provenance))
+    return digest
 
 
 def check_provenance(provenance, digest, trainer, rejected=None):
@@ -292,13 +447,7 @@ def check_provenance(provenance, digest, trainer, rejected=None):
     check_licence(code["license"], "the trainer of the bundle")
     for value in code.values():
         require(isinstance(value, str) and value.isprintable(), "a damaged trainer")
-    corpus = provenance["training_corpus"]
-    keys(corpus, ("non_commercial", "statement", "corpora"), (), "the training corpus")
-    require(corpus["non_commercial"] is False, "the training corpus is non-commercial")
-    require(corpus["statement"] == NOTE, "the bundle has another statement")
-    if rejected is None:
-        rejected = manifests.check_rejected(manifests.load_manifest()["rejected"])
-    _corpora(corpus["corpora"], rejected)
+    check_training_corpus(provenance["training_corpus"], rejected)
     inputs = provenance["inputs"]
     keys(inputs, INPUT_KEYS, (), "the inputs of the bundle")
     require(is_count(inputs["seed"], 0, 2**31 - 1), "the bundle has a wrong seed")
@@ -321,8 +470,7 @@ def check_provenance(provenance, digest, trainer, rejected=None):
 def read(bundle, trainer):
     bundle = Path(bundle)
     require(bundle.is_dir(), "the bundle is not a directory")
-    data = read_regular(bundle / "model.tflite", contract.MODEL_LIMIT)
-    contract.inspect(data)
+    data = read_regular(bundle / "model.tflite", window.MODEL_LIMIT)
     licence = read_regular(bundle / "LICENSE", TEXT_LIMIT)
     require(
         sha256(licence) == licence_digest(trainer),
@@ -331,7 +479,12 @@ def read(bundle, trainer):
     provenance = parse_json(
         read_regular(bundle / "provenance.json", 16 * 1024 * 1024), "provenance.json"
     )
-    check_provenance(provenance, sha256(data), trainer)
+    require(isinstance(provenance, dict), "the provenance is not an object")
+    if provenance.get("schema") == 2:
+        check_window_provenance(provenance, data, trainer)
+    else:
+        contract.inspect(data)
+        check_provenance(provenance, sha256(data), trainer)
     text = read_regular(bundle / "NOTICE", TEXT_LIMIT)
     require(
         text == notice(provenance).encode(),
@@ -342,9 +495,10 @@ def read(bundle, trainer):
 
 def pin(provenance):
     model = provenance["models"][0]
-    return "".join(
-        f"{name}={model[name]}\n" for name in ("sha256", "name", "phrase", "cutoff")
-    )
+    names = ["sha256", "name", "phrase", "cutoff"]
+    if model.get("paired") is not None:
+        names.append("paired")
+    return "".join(f"{name}={model[name]}\n" for name in names)
 
 
 def install(bundle, directory, trainer):
