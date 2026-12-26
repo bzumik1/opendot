@@ -136,7 +136,7 @@ Only CC0, CC BY 4.0, MIT and Apache-2.0. No recording and no model is committed.
 | [Home voice commands](https://huggingface.co/datasets/domdomegg/home-voice-commands) v1.0, test part | CC BY 4.0 | 916 phrases of one speaker | sealed, a case study |
 | Synthetic speech of Rounds 1 and 2 (Piper, approved voices only) | CC0, CC BY 4.0; Piper MIT | 17,989 wake words, 8,949 similar phrases | training |
 | LibriSpeech, Speech Commands, DEMAND, the CC0 part of FSD50K, SLR26 rooms | CC BY 4.0, CC0, Apache-2.0 | 464 h training speech before reservation, 11 h noise, 4,000 rooms | reserve 30.171 h from 79 LibriSpeech readers for development, excluded from fitting, mixing and mining. Add both spent reading and noise banks to development |
-| [FLEURS](https://huggingface.co/datasets/google/fleurs), Czech | CC BY 4.0 | up to 2,811 recordings | training, as speech without the phrase |
+| [FLEURS](https://huggingface.co/datasets/google/fleurs), Czech | CC BY 4.0 | none | planned as Czech training speech without the phrase, but not used in this round |
 | [ICSI meetings](https://groups.inf.ed.ac.uk/ami/icsi/) | CC BY 4.0 | 50.888 h | calibration of false accepts |
 | [AMI meetings](https://groups.inf.ed.ac.uk/ami/corpus/) | CC BY 4.0 | 70.164 h | final false accepts |
 | [VoxPopuli](https://github.com/facebookresearch/voxpopuli), Czech recordings of the European Parliament | CC0; its code and models are non-commercial and not used | 4.373 h development, 5.824 h calibration, 30.012 h test | false accepts and test overlap. Days are disjoint, speakers recur |
@@ -149,6 +149,7 @@ What the recordings cannot show:
 - **They carry no speaker names.** Uploads close in time are kept together, so no session is in two parts, but one person can have uploaded twice. No text may call the split speaker-disjoint.
 - **Nobody has listened to them.** A speech recogniser confirms a part; the rest are weakly labelled.
 - **The stock model may have been trained on some of them**, which would help it and not us.
+- **Speech without the phrase is English and Czech only**, and in training English only. [Every language](#every-language) says what follows from that.
 - **No licence-clean Czech television or conversation was found.** Parliament speech is not the same.
 
 ## Rules fixed before training
@@ -159,6 +160,109 @@ What the recordings cannot show:
 4. Set cutoffs once on calibration with the same ranking and a pooled cap over English ICSI and Czech VoxPopuli. Show both language rates beside the pooled rate. Count every local paired ring start against its own 2 per armed hour cap, including downstream rejections. Use the lower cutoff only with at least 22,400 samples of history before a 10 ms block since start or reset. If no standalone point meets the limits, the test stays sealed.
 5. The test is read once. The stock model at 247 and Round 2's at 179 are scored on the same audio, at their own cutoffs and at cutoffs that the calibration part gives them under the same limit of false accepts. The rates they then really reach on the test are printed next to the misses, because they will differ.
 6. Misses get intervals from resampling whole sessions, false accepts exact Poisson bounds. Any part that is missing or too small is called incomplete. Recordings whose word nobody confirmed only give a rate of files with a hit, and it is not mixed with the misses of those where the place of the word is known.
+
+## Every language
+
+Added on 27 December 2026, after T and T-L were trained and before their evaluation had finished. Neither the models nor the sealed test change because of it.
+
+The wake word has to work for people of any mother tongue, and stay quiet while any language is spoken around it. An average hides a weak group, so every result names the total, each group and the worst group.
+
+### Targets per group
+
+| Measure | Counted per | Limit | Goal |
+|---|---|---|---|
+| Missed, clear recordings | accent group | 15 % | 5 % |
+| Missed, noise 5–15 dB below the voice and a normal room | accent group | reported | 10 % |
+| False accepts an hour, speech | spoken language | 0.5 | 0.10 |
+| Local ring starts an hour when Home Assistant checks too | spoken language | 2 | |
+| Similar phrases of that language accepted | spoken language | 5 % | 2 % |
+
+They equal the limits for the total, so no group gets a softer one. For each group and limit there are three possible results, with one-sided 95 % bounds:
+
+- **met**: the upper bound is at or below the limit;
+- **failed**: the measured value is above the limit;
+- **open**: the measured value is within the limit and the bound is not. A group that is too small is open whatever was measured.
+
+"Works in every language" may be written only about groups that have met both limits, misses and false accepts, and with their names. A group without real speakers is marked "synthetic only" and never counts as met.
+
+### What the present data can show
+
+| Speech without the phrase | English | Czech | Any other |
+|---|---|---|---|
+| Training | 434 h, 1,093 readers | none | none |
+| Development | 51.4 h, 225 readers | 4.4 h, 50 days | none |
+| Calibration | 50.9 h | 5.8 h, 75 days | none |
+| Test | 70.2 h | 30.0 h, 403 days | none |
+
+| Usable recordings of the phrase, files / upload sessions | Training | Development | Calibration | Test |
+|---|---|---|---|---|
+| English | 4,012 / 1,240 | 564 / 175 | 581 / 179 | 642 / 179 |
+| Czech | 561 / 70 | 115 / 13 | 153 / 13 | 300 / 32 |
+| Slovak | 302 / 39 | 59 / 7 | 89 / 8 | 174 / 18 |
+| German | 347 / 260 | 48 / 40 | 47 / 39 | 43 / 35 |
+| French | 350 / 231 | 50 / 34 | 48 / 34 | 49 / 32 |
+| Dutch | 342 / 224 | 53 / 33 | 60 / 33 | 49 / 32 |
+| Spanish | 347 / 184 | 55 / 27 | 46 / 26 | 60 / 27 |
+| Italian | 339 / 130 | 60 / 19 | 40 / 19 | 52 / 18 |
+| Polish | 357 / 117 | 56 / 17 | 40 / 17 | 48 / 17 |
+| Danish, Hungarian, Norwegian, Portuguese, Romanian, Russian, Swedish, each | 64–73 / 28–48 | 7–11 / 4–8 | 9–16 / 4–7 | 6–14 / 4–7 |
+| Finnish, Greek, Ukrainian, each | none | none | none | 97–100 / 34–48 |
+
+The language is the one the uploader chose. The training column includes the sessions set aside for the verifier. Nothing says how many people there are or which accent an English speaker has.
+
+**The sealed test cannot show the goal.** It has no false accepts for any language but English and Czech, and too few sessions of most others for a miss rate of their own. It is read once, as planned, and answers only what it was built for.
+
+### A separate multilingual test
+
+It is a new set beside the present one, chosen from lists, checksums and durations, reviewed, and sealed before any model runs on it. It also needs its own development part, which may be looked at; without one, nobody would know whether another training round is needed.
+
+**The phrase.** The Collective's release has 47,640 files that were never chosen. Only sessions count that hold no chosen file and whose name ending occurs in no chosen file. That leaves:
+
+| Accent group | Sessions | Files |
+|---|---|---|
+| German | 640 | 4,317 |
+| English | 362 | 615 |
+| French | 327 | 1,684 |
+| Dutch, Afrikaans, Luxembourgish | 225 | 1,270 |
+| Slavic without Czech and Slovak: Polish, Russian, Ukrainian, Bulgarian, Slovene, Croatian, Bosnian, Serbian, Macedonian, Belarusian | 177 | 1,015 |
+| Spanish, Catalan, Galician | 128 | 620 |
+| Nordic: Swedish, Danish, Norwegian, Icelandic, Faroese | 125 | 909 |
+| East and South-East Asian: Japanese, Mandarin, Cantonese, Korean, Vietnamese, Thai, Malay, Indonesian, Filipino, Khmer | 107 | 761 |
+| Portuguese | 92 | 608 |
+| Italian, Romanian | 89 | 152 |
+| Middle East: Hebrew, Turkish, Arabic, Persian | 85 | 492 |
+| Hungarian, Finnish, Estonian, Lithuanian, Latvian | 92 | 512 |
+| South Asian: Hindi, Urdu, Malayalam, Nepali and others | 49 | 504 |
+| Czech, Slovak | 0 | 0 |
+
+- Sorted by a hash, the first 120 sessions of a group go to the test, the next 40 to development, the rest to training. A group with fewer gives all to the test.
+- A group needs 80 usable sessions for a verdict. With one recording a session, 6 misses in 80 (7.5 %) bound the rate below 14.3 %, and 11 in 120 (9.2 %) below 14.7 %. Smaller groups stay open, and each language inside a group is printed as well.
+- **Czech and Slovak have nothing left.** Every file of theirs is in the present split. They need new recordings, or the people of the [first run](wake-word-first-run.md).
+- **The files name no speakers.** This part can be called session-disjoint, not speaker-disjoint. The proof with different people has to come from volunteers who are counted, or from a source with speaker names.
+- English has to be split by accent, which this source cannot do.
+
+**Speech without the phrase.**
+
+| Source | Licence | Languages | Limits |
+|---|---|---|---|
+| [VoxPopuli](https://github.com/facebookresearch/voxpopuli), transcribed part | CC0 | English, German, French, Spanish, Polish, Italian, Romanian, Hungarian, Czech, Dutch, Finnish, Croatian, Slovak, with 27–543 h each and 83–1,313 speakers | parliament only |
+| VoxPopuli, recordings without text | CC0 | also Portuguese, Swedish, Danish, Greek, Bulgarian and others, thousands of hours each | parliament and interpreters, speakers unknown |
+| VoxPopuli, accented English | CC0 | English by speakers of 15 other languages, 28.9 h, 364 speakers | 0.25–3.5 h per accent, so one pooled group |
+| [FLEURS](https://huggingface.co/datasets/google/fleurs) | CC BY 4.0 | 102, among them Mandarin, Japanese, Korean, Hindi, Arabic, Turkish and Hebrew | read sentences, about 10 h of training speech a language; its training speakers differ from those of its other parts |
+| [Multilingual LibriSpeech](https://www.openslr.org/94/) | CC BY 4.0 | 8 | read books; for training only |
+
+- The test takes 20 armed hours of each language where they exist. Up to four false accepts in 20 hours bound the rate below 0.5; none bound it below 0.15. The goal of 0.10 needs 30 hours without a single one, so it is shown for the total and not for one language.
+- With 20 languages some land above four by chance even at a good rate: at 0.10 an hour one language in twenty does. The number of languages tested is therefore printed next to the worst one.
+- Outside Europe only FLEURS remains, with less than 20 hours. Those languages will mostly stay open.
+- Speakers of the training, development and test parts are disjoint wherever the source names them, otherwise days or documents.
+- Common Voice is left out for now: new releases need an account and [terms](https://datacollective.mozillafoundation.org/terms) on top of its CC0 licence.
+- Speech is fetched in parts, measured, and thrown away. 400 hours would take 46 GB, more than the whole budget.
+
+**Similar phrases.** Words that sound like the phrase differ by language, such as Czech "na buku". A list per language comes before the recordings, and a native speaker or a pronunciation dictionary has to check it.
+
+### If a group turns out weak
+
+The present stage ends as it was planned, with its one reading of the sealed test. The multilingual development part is then scored. If a group with a verdict fails a limit there, another training round follows. It adds speech without the phrase in many languages (VoxPopuli, FLEURS and Multilingual LibriSpeech, never the speakers or days of the tests), the free sessions above, and similar phrases per language. Synthetic voices may help to train, but show nothing about a language. The ranking then uses the worst of all groups instead of the present three.
 
 ## Disk
 
