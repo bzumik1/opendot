@@ -536,6 +536,31 @@ mod tests {
         Box::new(move |mic| Box::new(Wrapped(mic, Box::new(tweak))))
     }
 
+    struct Recorded {
+        inner: Box<dyn Pcm>,
+        samples: Arc<Mutex<Vec<i16>>>,
+    }
+
+    impl Pcm for Recorded {
+        fn period(&mut self, hear: &mut dyn FnMut(&[f32], u64)) -> Result<State, String> {
+            let samples = &self.samples;
+            self.inner.period(&mut |block, end_ns| {
+                let mut samples = samples.lock().unwrap();
+                samples.extend(block.iter().map(|sample| voice_input::pcm(*sample)));
+                drop(samples);
+                hear(block, end_ns);
+            })
+        }
+
+        fn suspended(&self) -> bool {
+            self.inner.suspended()
+        }
+
+        fn close(self: Box<Self>) -> Result<(), String> {
+            self.inner.close()
+        }
+    }
+
     struct Broken {
         inner: Box<dyn Pcm>,
         close: bool,
@@ -936,6 +961,7 @@ mod tests {
         const HISTORY: usize = 24_000;
         const BLOCK: usize = 800;
         const MICROPHONE_NOISE: f32 = 1_200.0;
+        const PAST_THE_VERDICT: Duration = Duration::from_millis(4_500);
         let model = PathBuf::from(env::var_os("OPENDOT_WAKE_WORD_MODEL").unwrap());
         let word = std::fs::read(env::var_os("OPENDOT_WAKE_WORD_SPEECH").unwrap()).unwrap();
         let word: Vec<[u8; 2]> = word.as_chunks::<2>().0.to_vec();
@@ -944,12 +970,22 @@ mod tests {
         spoken.extend(word.iter().rev());
         let path = env::temp_dir().join(format!("opendot-one-breath-{}.pcm", std::process::id()));
         std::fs::write(&path, spoken.as_flattened()).unwrap();
+        let samples = Arc::new(Mutex::new(Vec::new()));
         let rig = rig(
             &Options {
                 wake_audio: Some(1500),
                 ..options(Some(model), vec![path.clone()])
             },
-            plain(),
+            wrapped({
+                let samples = Arc::clone(&samples);
+                move |mut opened| {
+                    opened.input = Box::new(Recorded {
+                        inner: opened.input,
+                        samples: Arc::clone(&samples),
+                    });
+                    opened
+                }
+            }),
         );
         std::fs::remove_file(&path).unwrap();
         let mut config = noise_config();
@@ -967,24 +1003,24 @@ mod tests {
             })
             .unwrap();
         client.send(91, &[]);
-        let mut heard: Vec<f32> = Vec::new();
+        let answered = Instant::now();
+        let mut sent: Vec<i16> = Vec::new();
         let mut confirmed = false;
-        while heard.len() < told + 2 * word.len() + 8_000 {
+        while sent.len() < told + 2 * word.len() + 8_000 || answered.elapsed() < PAST_THE_VERDICT {
             let frame = audio(&client.expect(106)).unwrap();
-            heard.extend(
-                frame
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|s| f32::from(i16::from_le_bytes(*s))),
-            );
-            if heard.len() >= 16_000 && !confirmed {
+            let frame = frame.as_chunks::<2>().0;
+            sent.extend(frame.iter().map(|s| i16::from_le_bytes(*s)));
+            if sent.len() >= 16_000 && !confirmed {
                 client.send(92, &[8, 10]);
                 confirmed = true;
             }
         }
         client.send(92, &[8, 2]);
         rig.stop();
+        let samples = samples.lock().unwrap();
+        let places = samples.windows(sent.len()).filter(|part| *part == sent);
+        assert_eq!(places.count(), 1);
+        let heard: Vec<f32> = sent.iter().map(|sample| f32::from(*sample)).collect();
         let spoken: Vec<f32> = spoken
             .iter()
             .map(|s| f32::from(i16::from_le_bytes(*s)))
@@ -997,16 +1033,16 @@ mod tests {
         let at = (0..heard.len() - spoken.len())
             .max_by(|a, b| alike(*a, 0, word.len()).total_cmp(&alike(*b, 0, word.len())))
             .unwrap();
-        for from in (0..spoken.len() - BLOCK).step_by(BLOCK) {
-            let difference = heard[at + from..][..BLOCK]
+        for (index, spoken) in spoken.chunks(BLOCK).enumerate() {
+            let from = index * BLOCK;
+            let difference = heard[at + from..]
                 .iter()
-                .zip(&spoken[from..])
+                .zip(spoken)
                 .map(|(heard, spoken)| (heard - spoken).powi(2))
                 .sum::<f32>();
-            let difference = (difference / BLOCK as f32).sqrt();
+            let difference = (difference / spoken.len() as f32).sqrt();
             assert!(difference < MICROPHONE_NOISE, "{from}: {difference}");
         }
-        assert!(confirmed);
         let end = at + word.len();
         assert!(told <= HISTORY && told + BLOCK > HISTORY, "{told}");
         assert!(

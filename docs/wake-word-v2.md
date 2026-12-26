@@ -66,7 +66,7 @@ The limits are those of Round 2 and did not move. The bench has to support them:
 
 ### Second opinion from Home Assistant
 
-ESPHome 2026.12 lets a satellite send the sound of the wake word itself with the command. Home Assistant's Voice Support then listens to the word again with a larger speech model, may reject it, may choose between several satellites, and looks for the point where the command begins. That gives a second opinion from a model far larger than the device could run, and sends "Okay Nabu, turn on the light" as a whole. The check can also be wrong or give no verdict in time.
+ESPHome 2026.12 lets a satellite send the sound of the wake word itself with the command. Home Assistant's Voice Support then listens to the word again with a larger speech model, may reject it, may choose between several satellites, and looks for the point where the command begins. That gives a second opinion from a model far larger than the detector. When the command follows without a pause, its start is sent too, which is otherwise lost. How much of it is recognised depends on where Home Assistant ends the word. The check can also be wrong or give no verdict in time.
 
 It costs privacy: 1.5 seconds from before the decision leave the device in the usual setting, and up to 5 if it is set so. So it is an option, off by default, and even with it nothing is kept unless this connection of Home Assistant has asked. [wake-word-ha-nextgen.md](wake-word-ha-nextgen.md) has the rules and the proof about Mute.
 

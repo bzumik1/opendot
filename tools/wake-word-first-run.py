@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 import argparse
 import csv
+import hashlib
+import io
 import math
 import random
 import sys
@@ -19,6 +21,7 @@ PLANNED = [field for field in FIELDS if field not in FILLED]
 MARGIN = 0.02
 DRAWS = 10_000
 PEOPLE = 20
+REPEATS = 6
 HOURS = 336
 
 
@@ -48,6 +51,18 @@ def plan(people, repeats, seed):
     return rows
 
 
+def written(rows):
+    text = io.StringIO()
+    writer = csv.DictWriter(text, FIELDS)
+    writer.writeheader()
+    writer.writerows(rows)
+    return text.getvalue()
+
+
+def digest(people, repeats, hours, seed, text):
+    return hashlib.sha256(f"{people} {repeats} {hours} {seed}\n{text}".encode()).hexdigest()
+
+
 def poisson(k, mean):
     return math.fsum(math.exp(i * math.log(mean) - mean - math.lgamma(i + 1)) for i in range(k + 1))
 
@@ -74,42 +89,33 @@ def flag(row, name):
     return int(row[name])
 
 
-def sheet(path):
+def table(path, fields):
     with open(path, newline="") as file:
-        rows = list(csv.DictReader(file))
-    if not rows or list(rows[0]) != FIELDS or any(None in row or None in row.values() for row in rows):
-        raise SystemExit(f"{path}: not a trial sheet of this tool")
+        header, *rows = [row for row in csv.reader(file) if row] or [None]
+    if header != fields:
+        raise SystemExit(f"{path}: the first line must be exactly {','.join(fields)}")
+    if any(len(row) != len(fields) for row in rows):
+        raise SystemExit(f"{path}: a line does not have {len(fields)} columns")
+    return [dict(zip(fields, row)) for row in rows]
+
+
+def sheet(path):
+    rows = table(path, FIELDS)
     numbers = [row["number"] for row in rows]
     if len(set(numbers)) != len(numbers):
         raise SystemExit(f"{path}: a trial number appears twice")
     return rows
 
 
-def balanced(planned):
-    cells = {}
-    for row in planned:
-        cells.setdefault((row["person"], row["condition"]), {device: 0 for device in DEVICES})[row["device"]] += 1
-    counts = [count for cell in cells.values() for count in cell.values()]
-    persons = {row["person"] for row in planned}
-    return len(cells) == len(persons) * len(CONDITIONS) and len(set(counts)) == 1
-
-
 def trials(planned, rows):
-    for row in planned:
-        if row["device"] not in DEVICES or row["condition"] not in CONDITIONS:
-            raise SystemExit(f"trial {row['number']}: unknown device or condition")
-    if any(row[field] for row in planned for field in FILLED):
-        raise SystemExit("the plan is filled in, keep the one that was made before the first trial")
-    if not balanced(planned):
-        raise SystemExit("the plan does not give every person the same trials on both devices")
-    expected = {row["number"]: row for row in planned}
+    expected = {str(row["number"]): row for row in planned}
     accents, found = {}, []
     for row in rows:
         number = row["number"]
         if number not in expected:
             raise SystemExit(f"trial {number}: not in the plan")
         for field in PLANNED:
-            if row[field] != expected[number][field]:
+            if row[field] != str(expected[number][field]):
                 raise SystemExit(f"trial {number}: {field} is not the planned one")
         if accents.setdefault(row["person"], row["accent"]) != row["accent"]:
             raise SystemExit(f"trial {number}: {row['person']} has two accents")
@@ -144,10 +150,9 @@ def bootstrap(pairs, seed):
 
 
 def soak(path):
-    with open(path, newline="") as file:
-        rows = list(csv.DictReader(file))
-    if not rows or list(rows[0]) != SOAK or sorted(row["device"] for row in rows) != sorted(DEVICES):
-        raise SystemExit("the soak file needs device,hours,accepts with one line per device")
+    rows = table(path, SOAK)
+    if sorted(row["device"] for row in rows) != sorted(DEVICES):
+        raise SystemExit(f"{path}: one line per device is needed")
     found = {row["device"]: (int(row["accepts"]), float(row["hours"])) for row in rows}
     for device, (accepts, hours) in found.items():
         if accepts < 0 or not 0 < hours < math.inf:
@@ -155,8 +160,10 @@ def soak(path):
     return found
 
 
-def gaps(rows, missing, soaked, hours):
+def gaps(rows, missing, soaked, repeats, hours):
     found = []
+    if repeats < REPEATS:
+        found.append(f"{repeats} of at least {REPEATS} repeats")
     persons = len({row["person"] for row in rows})
     if persons < PEOPLE:
         found.append(f"{persons} of at least {PEOPLE} people")
@@ -167,12 +174,12 @@ def gaps(rows, missing, soaked, hours):
     listened = {device: soaked[device][1] for device in DEVICES}
     if len(set(listened.values())) != 1:
         found.append("the devices did not listen for the same time")
-    if min(listened.values()) < hours:
-        found.append(f"{min(listened.values()):g} of {hours:g} planned hours of listening")
+    elif set(listened.values()) != {hours}:
+        found.append(f"{listened['opendot']:g} hours of listening instead of the planned {hours}")
     return found
 
 
-def score(rows, missing, soaked, hours, seed):
+def score(rows, missing, soaked, repeats, hours, seed):
     lines = []
     for measure, name in (("missed", "missed wake words"), ("failed", "commands without a right answer")):
         for condition in [None, *CONDITIONS]:
@@ -197,39 +204,41 @@ def score(rows, missing, soaked, hours, seed):
     (_, own, own_high), (other_low, other, _) = both["opendot"], both["alexa"]
     excess = own - other + math.hypot(own_high - own, other - other_low)
     lines.append(f"upper 95% limit of the difference: missed {misses:+.1%}, false accepts {excess:+.3f} an hour")
-    if found := gaps(rows, missing, soaked, hours):
+    if found := gaps(rows, missing, soaked, repeats, hours):
         return [*lines, "verdict: withheld, the plan is not complete: " + "; ".join(found)]
     better = misses < 0 and excess < MARGIN
     return [*lines, "verdict: " + ("better than this Echo in this room" if better else "not shown")]
 
 
 def main():
+    frozen = argparse.ArgumentParser(add_help=False)
+    frozen.add_argument("--people", type=int, default=PEOPLE)
+    frozen.add_argument("--repeats", type=int, default=REPEATS)
+    frozen.add_argument("--hours", type=int, default=HOURS, help="hours of listening, at least %(default)s")
+    frozen.add_argument("--seed", type=int, required=True)
     parser = argparse.ArgumentParser()
     commands = parser.add_subparsers(dest="command", required=True)
-    make = commands.add_parser("plan")
-    make.add_argument("--people", type=int, default=PEOPLE)
-    make.add_argument("--repeats", type=int, default=6)
-    make.add_argument("--seed", type=int, required=True)
-    read = commands.add_parser("score")
-    read.add_argument("plan")
+    commands.add_parser("plan", parents=[frozen])
+    read = commands.add_parser("score", parents=[frozen])
     read.add_argument("sheet")
     read.add_argument("soak")
-    read.add_argument("--hours", type=float, default=HOURS, help="planned hours of listening, at least %(default)s")
-    read.add_argument("--seed", type=int, required=True)
+    read.add_argument("--frozen", required=True, help="the digest that was printed with the plan")
     options = parser.parse_args()
+    if options.people < 1 or options.repeats < 2 or options.hours < HOURS:
+        parser.error(f"at least one person, two repeats and {HOURS} hours")
+    planned = plan(options.people, options.repeats, options.seed)
+    text = written(planned)
+    made = digest(options.people, options.repeats, options.hours, options.seed, text)
     if options.command == "plan":
-        if options.people < 1 or options.repeats < 2:
-            parser.error("at least one person and two repeats")
-        writer = csv.DictWriter(sys.stdout, FIELDS)
-        writer.writeheader()
-        writer.writerows(plan(options.people, options.repeats, options.seed))
-    else:
-        if not HOURS <= options.hours < math.inf:
-            parser.error(f"at least {HOURS} planned hours")
-        rows, missing = trials(sheet(options.plan), sheet(options.sheet))
-        if not rows:
-            raise SystemExit("no trial has a result")
-        print("\n".join(score(rows, missing, soak(options.soak), options.hours, options.seed)))
+        sys.stdout.write(text)
+        print(f"frozen: {made}", file=sys.stderr)
+        return
+    if options.frozen != made:
+        raise SystemExit("people, repeats, hours and seed do not give the plan that was frozen")
+    rows, missing = trials(planned, sheet(options.sheet))
+    if not rows:
+        raise SystemExit("no trial has a result")
+    print("\n".join(score(rows, missing, soak(options.soak), options.repeats, options.hours, options.seed)))
 
 
 if __name__ == "__main__":

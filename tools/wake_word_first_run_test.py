@@ -62,8 +62,8 @@ class Score(unittest.TestCase):
             around = 1.645 * accepts**0.5 / 336
             self.assertAlmostEqual((high - low) / 2 / around, 1, delta=0.12 if accepts > 9 else 0.5)
 
-    def verdict(self, rows, soaked, missing=0, hours=336):
-        return next(line for line in run.score(rows, missing, soaked, hours, 3) if line.startswith("verdict"))
+    def verdict(self, rows, soaked, missing=0, hours=1000, repeats=6):
+        return next(line for line in run.score(rows, missing, soaked, repeats, hours, 3) if line.startswith("verdict"))
 
     def test_better_needs_fewer_misses_no_more_accepts_and_the_whole_plan(self):
         long = {"opendot": (4, 1000), "alexa": (4, 1000)}
@@ -77,7 +77,9 @@ class Score(unittest.TestCase):
         self.assertIn("1 planned trials", self.verdict(filled(better), long, missing=1))
         short = {"opendot": (0, 24), "alexa": (0, 24)}
         self.assertIn("withheld", self.verdict(filled(better), short))
-        self.assertIn("withheld", self.verdict(filled(better), long, hours=1001))
+        for hours in (336, 999, 1001):
+            self.assertIn("1000 hours of listening instead", self.verdict(filled(better), long, hours=hours))
+        self.assertIn("5 of at least 6 repeats", self.verdict(filled(better, repeats=5), long, repeats=5))
         uneven = {"opendot": (0, 336), "alexa": (0, 1)}
         self.assertIn("same time", self.verdict(filled(better), uneven))
         noisy = {"opendot": (60, 1000), "alexa": (4, 1000)}
@@ -95,24 +97,26 @@ class Score(unittest.TestCase):
 
 class Sheet(unittest.TestCase):
     def setUp(self):
-        self.plan = [{key: str(value) for key, value in row.items()} for row in run.plan(20, 6, 20261226)]
+        plan = [{key: str(value) for key, value in row.items()} for row in run.plan(20, 6, 20261226)]
         hits = {"opendot": "1", "alexa": "0"}
-        self.rows = [row | {"woke": hits[row["device"]], "right": hits[row["device"]]} for row in self.plan]
+        self.rows = [row | {"woke": hits[row["device"]], "right": hits[row["device"]]} for row in plan]
+        self.frozen = self.tool("plan").stderr.split()[-1]
 
-    def scored(self, rows, soaked="opendot,336,0\nalexa,336,0\n", plan=None):
+    def tool(self, *words, seed="20261226"):
+        words = [sys.executable, "-IB", str(path), *words, "--seed", seed]
+        return subprocess.run(words, capture_output=True, text=True)
+
+    def judged(self, sheet, soaked, *options, frozen=None, seed="20261226"):
         with tempfile.TemporaryDirectory() as name:
-            directory = pathlib.Path(name)
-            for title, table in (("plan", plan or self.plan), ("sheet", rows)):
-                with open(directory / title, "w", newline="") as file:
-                    writer = csv.DictWriter(file, run.FIELDS)
-                    writer.writeheader()
-                    writer.writerows(table)
-            (directory / "soak").write_text("device,hours,accepts\n" + soaked)
-            files = [str(directory / title) for title in ("plan", "sheet", "soak")]
-            done = subprocess.run(
-                [sys.executable, "-IB", str(path), "score", *files, "--seed", "1"], capture_output=True, text=True
-            )
+            files = [pathlib.Path(name) / title for title in ("sheet", "soak")]
+            for file, text in zip(files, (sheet, soaked)):
+                file.write_text(text)
+            words = ("score", *map(str, files), "--frozen", frozen or self.frozen, *options)
+            done = self.tool(*words, seed=seed)
         return done.stdout.splitlines()[-1] if done.returncode == 0 else done.stderr.strip()
+
+    def scored(self, rows, soaked="opendot,336,0\nalexa,336,0\n"):
+        return self.judged(run.written(rows), "device,hours,accepts\n" + soaked)
 
     def test_only_the_whole_plan_gets_a_verdict(self):
         self.assertEqual(self.scored(self.rows), "verdict: better than this Echo in this room")
@@ -125,7 +129,9 @@ class Sheet(unittest.TestCase):
         empty = [self.rows[0] | {"woke": "", "right": ""}, *self.rows[1:]]
         self.assertIn("1 planned trials without a result", self.scored(empty))
         self.assertIn("same time", self.scored(self.rows, "opendot,336,0\nalexa,1,0\n"))
-        self.assertIn("100 of 336 planned hours", self.scored(self.rows, "opendot,100,0\nalexa,100,0\n"))
+        for hours in (100, 1000):
+            both = f"opendot,{hours},0\nalexa,{hours},0\n"
+            self.assertIn(f"{hours} hours of listening instead of the planned 336", self.scored(self.rows, both))
 
     def test_a_sheet_that_is_not_the_plan_is_refused(self):
         first, *rest = self.rows
@@ -140,8 +146,32 @@ class Sheet(unittest.TestCase):
         self.assertIn("two accents", self.scored([first | {"accent": "Czech"}, *rest]))
         self.assertIn("must be 0 or 1", self.scored([first | {"woke": ""}, *rest]))
         self.assertIn("without a reaction", self.scored([first | {"woke": "0", "right": "1"}, *rest]))
-        self.assertIn("filled in", self.scored(self.rows, plan=self.rows))
-        self.assertIn("same trials", self.scored(self.rows[1:], plan=self.plan[1:]))
+
+    def test_only_what_was_frozen_is_scored(self):
+        text, soaked = run.written(self.rows), "device,hours,accepts\nopendot,336,0\nalexa,336,0\n"
+        self.assertIn("better", self.judged(text, soaked))
+        for options in (("--people", "19"), ("--people", "40"), ("--repeats", "2"), ("--hours", "1000")):
+            self.assertIn("plan that was frozen", self.judged(text, soaked, *options))
+        self.assertIn("plan that was frozen", self.judged(text, soaked, seed="1"))
+        self.assertIn("plan that was frozen", self.judged(text, soaked, frozen="0" * 64))
+        other = self.tool("plan", "--hours", "400").stderr.split()[-1]
+        self.assertNotEqual(other, self.frozen)
+        self.assertIn("instead of the planned 400", self.judged(text, soaked, "--hours", "400", frozen=other))
+
+    def test_a_file_with_other_columns_is_refused(self):
+        soaked = "device,hours,accepts\nopendot,336,0\nalexa,336,0\n"
+        header, *lines = run.written(self.rows).splitlines()
+        twice = "\n".join([header + ",woke,right", *(line + ",0,0" for line in lines)])
+        self.assertIn("first line must be exactly", self.judged(twice, soaked))
+        self.assertIn("first line must be exactly", self.judged("", soaked))
+        self.assertIn("first line must be exactly", self.judged("\n".join(lines), soaked))
+        for broken in (lines[0] + ",1", lines[0].rsplit(",", 1)[0]):
+            text = "\n".join([header, broken, *lines[1:]])
+            self.assertIn("does not have 11 columns", self.judged(text, soaked))
+        text = run.written(self.rows)
+        double = "device,hours,accepts,accepts\nopendot,336,90,0\nalexa,336,0,0\n"
+        self.assertIn("first line must be exactly", self.judged(text, double))
+        self.assertIn("one line per device", self.judged(text, soaked + "opendot,336,0\n"))
 
 
 if __name__ == "__main__":

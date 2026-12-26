@@ -8,12 +8,12 @@ Home Assistant 2026.12 can check a wake word again before it acts on it. For tha
 
 | | Without it | With it |
 |---|---|---|
-| "Okay Nabu, turn on the light" in one breath | the first half second of the command is lost | the whole command is sent. How much of it speech recognition gets depends on where the check finds the end of the word |
+| "Okay Nabu, turn on the light" in one breath | the first half second of the command is lost | in the usual setting the start of the command is sent too. How much of it speech recognition gets depends on where the check finds the end of the word |
 | A false wake word | the run starts | Home Assistant can reject it, and the ring goes dark. It can also be wrong, or give no verdict in time |
 | Two satellites hear the same word | both may answer | Home Assistant picks one |
 | Sound that leaves the device | from after the decision | also from before it: 1.5 s in the usual setting, up to 5 s if it is set so |
 
-The last row is the price. Nothing on the device can check a word as well as a large speech model on a server, but the server has to hear it.
+The last row is the price: a larger model on a server can only check what it hears. How much better it is than a check on the device has not been measured here.
 
 ## Switching it on
 
@@ -23,9 +23,9 @@ In Home Assistant: version 2026.12, the preview feature "Next-generation voice" 
 opendot-agent serve … --voice ul9 --wake-word okay_nabu.tflite --wake-audio 1500
 ```
 
-`--wake-audio MS` is the longest stretch before the decision that may be sent, 100 to 5000 ms. ESPHome uses 1500. With 5000 five seconds of whatever was said before the word go to Home Assistant, also for a false wake word. It needs `--wake-word` and a `--voice` that can listen for one. On an installed satellite it goes into `/etc/opendot/satellite.args`, `--wake-audio` and `1500` on a line each ([satellite.md](satellite.md)). At the start the agent prints `wake audio: up to 1500 ms before the decision on request`.
+`--wake-audio MS` is the longest stretch before the decision that may be sent, 100 to 5000 ms. ESPHome uses 1500. The decision comes about 480 ms after the end of the word, so a value below that cannot bring back the start of a command in one breath, and one below about 1400 does not hold the whole word. With 5000 five seconds of whatever was said before the word go to Home Assistant, also for a false wake word. It needs `--wake-word` and a `--voice` that can listen for one. On an installed satellite it goes into `/etc/opendot/satellite.args`, `--wake-audio` and `1500` on a line each ([satellite.md](satellite.md)). At the start the agent prints `wake audio: up to 1500 ms before the decision on request`.
 
-Without the option every message is byte for byte what it was. With it, a Home Assistant that does not ask, because it is older or the preview is off, gets the same run as before.
+Without the option every message of a run is byte for byte what it was. One thing is new for everyone: a client that unsubscribes during a run also gets the stop for it, if the connection still takes it. With the option, a Home Assistant that does not ask, because it is older or the preview is off, gets the same run as before; the request names the phrase, as it always did, and nothing else about the word.
 
 On an installed satellite the option also needs the ring that shows that the microphone is open. Without one the agent offers nothing of this and says `wake audio: off, there is no ring to show it`; the wake word itself works as without the option.
 
@@ -39,7 +39,9 @@ The audio is kept in memory only, and only while **all** of this is true:
 - on a satellite, the ring works;
 - the mute gate is open and the detector may listen: no run, no answer, no sound being played.
 
-If any of it ends, what was kept is overwritten with zeros, in the same step that ends the permission and before another command is handled. That does not wait for the next piece of sound from the microphone. One thing is noticed only with that next piece, some 20 ms later: that the loudspeaker began to play. Nothing can be sent in between, because a run checks the same conditions. It is not picked up again later: what is kept after that begins with audio captured after the moment all conditions held again. So the first word after an unmute may be sent with less than 1.5 s before it, and the request states the length it really has.
+If any of it ends, also for a moment, what was kept is overwritten with zeros, in the same step that ends the permission and before another command is handled. That does not wait for the next piece of sound from the microphone. One thing is noticed only with that next piece, some 20 ms later: that the loudspeaker began to play. Nothing can be sent in between, because a run checks the same conditions. It is not picked up again later: what is kept after that begins with audio captured after the moment all conditions held again. So the first word after an unmute may be sent with less than 1.5 s before it, and the request states the length it really has.
+
+This covers the kept audio and the audio of a run that waits to be sent, because only those can reach a message. It is not a wipe of the whole process: the detector holds its last 30 ms of sound until it is reset, a piece of sound that is discarded may leave a copy in freed memory, and what was handed to the connection is on its way. None of the first two has a way into a message.
 
 ### Mute
 
@@ -85,13 +87,15 @@ Home Assistant itself waits 2 s for its check and then accepts the word without 
 |---|---|
 | response to the request | 10 s; no audio is sent before it |
 | verdict | 4 s from the start of the audio, or from the moment the ring confirms the light if that is later |
-| whole run | 32 s by the clock, and at most 937 pieces of 32 ms (29.98 s). The audio from before the decision counts |
-| connection that falls behind | 1 s, plus half the length of the audio from before the decision, because that part goes out at once: about 1.7 s for 1.5 s |
+| sending audio | 32 s by the clock, and at most 937 pieces of 32 ms (29.98 s). The audio from before the decision counts. The waits for the response before it and for `RUN_END` after it have their own limits |
+| connection that falls behind | 1 s, plus half the length of what was sent at once: the audio from before the decision and what was recorded until the response came. About 1.7 s if the response came quickly |
 | client that hangs | a ping unanswered for 1 s |
 
-So a client that hangs can have the audio from before the decision and up to about 1.5 s of live audio waiting in front of it when the agent gives up.
+So a client that answers the first ping and then hangs can have three things waiting in front of it when the agent gives up: the audio from before the decision, what was recorded until its response came (at most 1 s), and up to about 1.5 s of live audio after that.
 
-**What ends a run early.** As long as one byte from before the decision waits to be sent, the run is cancelled and that audio is wiped if the client withdraws its wish, stops taking audio over the connection or switches the wake word off, or if the ring is lost. Once all of it was sent the run is an ordinary one and goes on by the ordinary rules. If the client unsubscribes during the audio, the agent also sends it the stop, so that Home Assistant ends the pipeline. If it unsubscribes before it answered the request, the agent closes the connection: the late answer could not be told from the answer to the next request.
+**What ends a run early.** As long as one byte from before the decision waits to be sent, the run is cancelled and that audio is wiped if the client withdraws its wish, stops taking audio over the connection or switches the wake word off, or if the ring is lost. Once all of it was sent the run is an ordinary one and goes on by the ordinary rules. If the client unsubscribes during the audio, the agent also sends it the stop, so that Home Assistant ends the pipeline. The stop may not arrive if the connection is being taken down. If the client unsubscribes before it answered the request, the agent closes the connection: the late answer could not be told from the answer to the next request.
+
+**After an unsubscription on the same connection** the old pipeline may still run, and its events carry no number. So a client that subscribes again gets no new run before the `RUN_END` of the old one. Everything else that still comes from the old one is ignored. If the end does not come within 2 s, or within 60 s if its `RUN_START` was seen, the agent closes the connection, and Home Assistant comes back with a clean one.
 
 ## Protocol
 
@@ -135,7 +139,7 @@ The rules above are tested at each layer, on a computer:
 | Where | What |
 |---|---|
 | `voice-input` | the kept audio never goes beyond its limit, joins a run without a gap at any fill level, and is wiped by each reason that closes the input. The memory it lay in holds zeros afterwards |
-| `agent/src/wake.rs`, with the real detector | word and command arrive in one piece for four block sizes; seven kinds of interruption leave nothing from before them; six ways to lose the permission wipe it although no further sound comes, and stop a piece of sound that is just being heard |
+| `agent/src/wake.rs`, with the real detector | word and command arrive in one piece for four block sizes; nine kinds of interruption leave nothing from before them; eight ways to lose the permission, some only for a moment, wipe it although no further sound comes, and stop a piece of sound that is just being heard |
 | `agent/src/voice.rs` | the exact bytes of every message; each answer, each missing one and each late one; each way to withdraw the wish, after every number of sent pieces and for lengths around the size of a piece; 400 random sequences of 120 events (subscription, mute, wake word, button, answers, choices) never send the word to a client that has not asked, nor anything while mute is on; random bytes as events and choices |
 | `agent/src/voice_input/satellite.rs` | the whole path of the satellite, from microphones to messages, sample by sample |
 

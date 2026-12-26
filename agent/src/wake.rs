@@ -618,7 +618,7 @@ mod tests {
     fn nothing_from_before_an_interruption_is_in_the_wake_audio() {
         let model = file("OPENDOT_WAKE_WORD_MODEL");
         type Event = fn(&mut Told);
-        let events: [(&str, Event); 7] = [
+        let events: [(&str, Event); 9] = [
             ("the switch", |told| {
                 told.microphones.press(0);
                 told.settle(false);
@@ -647,6 +647,12 @@ mod tests {
                 let mut client = connect(told.addr);
                 ask(&mut client, 1 | 8);
                 told.client = Some(client);
+            }),
+            ("another client for a moment", |told| {
+                waits_for_a_moment(&told.voice, told.client.as_mut().unwrap());
+            }),
+            ("another client that is refused", |told| {
+                waits_and_is_refused(&told.voice, told.client.as_mut().unwrap());
             }),
             ("asked anew", |told| {
                 let client = told.client.as_mut().unwrap();
@@ -691,7 +697,27 @@ mod tests {
     }
 
     type Revoke = fn(&Voice, &mut NoiseClient);
-    const REVOKED: [(&str, Revoke); 6] = [
+    fn waits_for_a_moment(voice: &Voice, _: &mut NoiseClient) {
+        let link = voice.attach().unwrap();
+        subscribe(&link);
+        assert!(voice.attention().is_none());
+        drop(link);
+        assert!(voice.attention().is_some());
+    }
+
+    fn waits_and_is_refused(voice: &Voice, client: &mut NoiseClient) {
+        client.answers_pings = false;
+        let link = voice.attach().unwrap();
+        subscribe(&link);
+        client.expect(7);
+        client.send(8, &[]);
+        while voice.attention().is_none() {
+            std::thread::yield_now();
+        }
+        client.answers_pings = true;
+    }
+
+    const REVOKED: [(&str, Revoke); 8] = [
         ("muted", |voice, _| voice.set_mute(Mute::On)),
         ("muted for a moment", |voice, _| {
             voice.set_mute(Mute::On);
@@ -705,6 +731,8 @@ mod tests {
         ("no audio over the connection", |voice, client| {
             withdrawn(voice, client, 8);
         }),
+        ("another client for a moment", waits_for_a_moment),
+        ("another client that is refused", waits_and_is_refused),
     ];
 
     #[test]
@@ -721,6 +749,22 @@ mod tests {
             }
             let kept = told.listener.tap.start_with_history(RUN_SAMPLES, 0);
             assert_eq!(kept.is_some(), revoke.is_none(), "{name}");
+        }
+    }
+
+    #[test]
+    #[ignore = "needs OPENDOT_WAKE_WORD_MODEL"]
+    fn a_cleared_listener_leaves_no_history() {
+        let model = file("OPENDOT_WAKE_WORD_MODEL");
+        for clear in [false, true] {
+            let mut told = Told::new(&model, 1 | 8, 480);
+            let epoch = told.voice.attention().unwrap().epoch;
+            if clear {
+                told.listener.clear();
+            }
+            let kept = told.listener.tap.start_with_history(RUN_SAMPLES, 0);
+            assert_eq!(kept.is_some(), !clear);
+            assert_eq!(told.voice.attention().unwrap().epoch, epoch);
         }
     }
 

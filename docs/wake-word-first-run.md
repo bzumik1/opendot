@@ -58,7 +58,7 @@ grep opendot-agent /var/log/messages | grep -e 'wake' -e 'microphone' | tail -n 
 |---|---|---|---|
 | 1 | Nothing, for 10 minutes | no `wake: heard`; the temperature stays steady. Note the agent's share of the processor with `top`; more than a quarter of one core is not expected | the log shows `gap`, `stalled` or a restart |
 | 2 | "Okay Nabu", pause, "what time is it", 10 times | the ring lights within about half a second of the word. At least 8 of 10 | fewer than 5: go to [if it does not hear](#if-it-does-not-hear) |
-| 3 | The same 10 times in one breath | with a check: the whole question arrives. Without: its first half second is missing, which is known | |
+| 3 | The same 10 times in one breath | without a check the first half second of the question is missing, which is known. With a check it is sent, but how much of it is recognised depends on where the check ends the word. Note what arrived | |
 | 4 | "Okay now", "okay, na boku", "okay banana", "nabídka", 5 times each | mostly nothing. With a check the ring may light and go dark again | |
 | 5 | Press Mute. "Okay Nabu" 10 times | **nothing at all**: no ring, no `wake: heard`, no run in Home Assistant | anything happens. End the session and unplug the unit |
 | 6 | Say "Okay Nabu" and press Mute in the middle of the word, 5 times | no run | the same |
@@ -105,15 +105,13 @@ The plan of part 4 with two or three people. These trials do not count later. It
 
 **People.** At least 20, at least half with Czech as their first language, roughly half women. No one whose voice was used in the training. Each is told what is measured, that Amazon receives what is said to the Echo, and can stop at any time. The sheet has a number and the accent in a word ("Czech", "Scottish"), no name.
 
-**The sheet** is made once, before the first person, with a seed that is written in the thread:
+**The sheet** is made once, before the first person:
 
 ```sh
-python3 -I tools/wake-word-first-run.py plan --people 20 --seed 20261226 > plan.csv
-sha256sum plan.csv
-cp plan.csv sheet.csv
+python3 -I tools/wake-word-first-run.py plan --people 20 --hours 336 --seed 20261226 > sheet.csv
 ```
 
-The checksum goes into the thread before the first person comes. `plan.csv` is never changed; only `sheet.csv` is filled in.
+It also prints a line `frozen:` with a checksum over the people, the repeats, the hours of listening, the seed and every line of the plan. The command and that line go into the thread before the first person comes. After that none of them changes.
 
 It gives every person 48 trials in shuffled order: 6 on each device in each of 4 situations. Three have a short pause after the wake word: 1 m in a quiet room, 3 m in a quiet room, and 3 m with the television. The fourth is one breath, without a pause, at 2 m. The column `left` says which device stands on the left. The person reads the line in their normal voice, once. The helper writes:
 
@@ -125,7 +123,7 @@ It gives every person 48 trials in shuffled order: 6 on each device in each of 4
 
 A trial is repeated only if something disturbed it (a door, a wrong word) **and** that is written down before the result is known. If the check in Home Assistant turns a real "Okay Nabu" away, the light came on and `woke` is 1, but `right` is 0. So both lines of the result are read together.
 
-**False wake-ups.** Both devices listen for the same 14 days in the same room, to the same television and conversations. If one of them was off, that time is taken away from both. Several reactions to one sound count once. The two numbers go into a file:
+**False wake-ups.** Both devices listen for the same 14 days in the same room, to the same television and conversations. If one of them was off, that time is taken away from both and added at the end. Counting stops when both have listened for the planned 336 hours, not earlier and not later. Several reactions to one sound count once. The two numbers go into a file:
 
 ```csv
 device,hours,accepts
@@ -138,10 +136,12 @@ For OpenDot the count is every time the ring lit up for nothing, also when Home 
 **The verdict** is computed, not judged:
 
 ```sh
-python3 -I tools/wake-word-first-run.py score plan.csv sheet.csv soak.csv --hours 336 --seed 20261226
+python3 -I tools/wake-word-first-run.py score sheet.csv soak.csv --people 20 --hours 336 --seed 20261226 --frozen CHECKSUM
 ```
 
-It refuses a sheet whose rows are not those of the plan, or that has a row twice. If a trial has no result, or the devices did not listen for the planned time, or not for the same time, it prints the numbers and withholds the verdict.
+It makes the plan again and stops if it is not the frozen one. It refuses a sheet whose rows are not those of the plan, that has a row twice, or whose columns are not exactly the planned ones. If a trial has no result, or the devices did not listen for exactly the planned time, it prints the numbers and withholds the verdict.
+
+It cannot know what happened in the room. Whether the trials were spoken in the order of the sheet, whether a tick is right and whether the checksum was written down before the first person came is up to those who run it.
 
 "Better than this Echo in this room" is printed only if **both** hold, with at least 20 people and all four situations:
 

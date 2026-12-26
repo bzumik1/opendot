@@ -507,6 +507,7 @@ struct Inner {
     delivered: bool,
     next_id: u64,
     epoch: u64,
+    claims: u64,
     phrase: Option<&'static str>,
     mute: Mute,
     switch: Option<Mute>,
@@ -545,6 +546,13 @@ struct Inner {
     accepted: bool,
     forget: Option<Forget>,
     remembered: Option<u64>,
+    owed: Vec<Owed>,
+}
+
+struct Owed {
+    link: u64,
+    started: bool,
+    until: Option<Instant>,
 }
 
 impl Inner {
@@ -560,8 +568,41 @@ impl Inner {
     }
 
     fn reconnecting(&self) -> bool {
-        self.previous_until
-            .is_some_and(|until| Instant::now() < until)
+        let owes = |owner: &Client| self.owed.iter().any(|owed| owed.link == owner.id);
+        self.owner.as_ref().is_some_and(owes)
+            || self
+                .previous_until
+                .is_some_and(|until| Instant::now() < until)
+    }
+
+    fn await_owed(&mut self, id: u64, timing: &Timing) {
+        if let Some(owed) = self.owed.iter_mut().find(|owed| owed.link == id) {
+            let wait = if owed.started {
+                timing.end
+            } else {
+                timing.drain
+            };
+            owed.until.get_or_insert_with(|| Instant::now() + wait);
+        }
+    }
+
+    fn pay(&mut self, id: u64, kind: u64, timing: &Timing) -> bool {
+        let Some(at) = self.owed.iter().position(|owed| owed.link == id) else {
+            return false;
+        };
+        let owed = &mut self.owed[at];
+        if kind == EVENT_RUN_START && !owed.started {
+            owed.started = true;
+            owed.until = owed.until.map(|_| Instant::now() + timing.end);
+        }
+        if kind == EVENT_RUN_END {
+            self.owed.swap_remove(at);
+            if self.owned_by(id) {
+                self.previous_until = None;
+            }
+            eprintln!("voice: the pipeline from before the subscription ended");
+        }
+        true
     }
 
     fn owned_by(&self, id: u64) -> bool {
@@ -1030,6 +1071,7 @@ impl Voice {
                 delivered: false,
                 next_id: 0,
                 epoch: 0,
+                claims: 0,
                 phrase: None,
                 mute: Mute::Unknown,
                 switch: None,
@@ -1068,6 +1110,7 @@ impl Voice {
                 accepted: false,
                 forget: None,
                 remembered: None,
+                owed: Vec::new(),
             }),
             observer: OnceLock::new(),
             #[cfg(feature = "announce")]
@@ -1119,7 +1162,7 @@ impl Voice {
     #[cfg_attr(not(feature = "simulated-voice-input"), allow(dead_code))]
     pub fn retain<T>(&self, epoch: u64, keep: impl FnOnce() -> T) -> Option<T> {
         let mut inner = self.lock();
-        if inner.epoch.wrapping_add(self.generation()) != epoch
+        if self.listening_epoch(&inner) != epoch
             || !inner.listens()
             || !self.sends_wake_audio(&inner)
         {
@@ -1486,7 +1529,6 @@ impl Voice {
     #[cfg_attr(not(feature = "simulated-voice-input"), allow(dead_code))]
     pub fn attention(&self) -> Option<Attention> {
         let inner = self.lock();
-        let generation = self.generation();
         let ready = inner.listens()
             && !inner.reconnecting()
             && self.closing().is_none()
@@ -1494,9 +1536,14 @@ impl Voice {
             && self.quiet()
             && self.healthy();
         ready.then(|| Attention {
-            epoch: inner.epoch.wrapping_add(generation),
+            epoch: self.listening_epoch(&inner),
             audio: self.sends_wake_audio(&inner),
         })
+    }
+
+    fn listening_epoch(&self, inner: &Inner) -> u64 {
+        let claimed = inner.epoch.wrapping_add(inner.claims);
+        claimed.wrapping_add(self.generation())
     }
 
     fn sends_wake_audio(&self, inner: &Inner) -> bool {
@@ -1523,7 +1570,7 @@ impl Voice {
             || self.playing()
             || !self.quiet()
             || !self.healthy()
-            || inner.epoch.wrapping_add(self.generation()) != epoch
+            || self.listening_epoch(&inner) != epoch
         {
             return Err(Refused::Outdated);
         }
@@ -1951,7 +1998,7 @@ impl Voice {
     }
 
     fn unsubscribe(&self, id: u64) -> io::Result<Reply> {
-        let Released { unanswered, open } = self.release(id, "unsubscribed");
+        let Released { unanswered, open } = self.release(id, "unsubscribed", true);
         if unanswered {
             return Err(io::Error::new(
                 ErrorKind::InvalidData,
@@ -1961,8 +2008,11 @@ impl Voice {
         Ok(open.then(|| (RUN_REQUEST, Vec::new())))
     }
 
-    fn release(&self, id: u64, why: &str) -> Released {
+    fn release(&self, id: u64, why: &str, stays: bool) -> Released {
         let mut inner = self.lock();
+        if !stays {
+            inner.owed.retain(|owed| owed.link != id);
+        }
         if inner.waiting.as_ref().is_some_and(|w| w.client.id == id) {
             inner.waiting = None;
         }
@@ -1974,8 +2024,7 @@ impl Voice {
                 inner.phase,
                 Phase::Streaming { .. } | Phase::AwaitingEnd { .. } | Phase::Aborting
             );
-        if !inner.ended
-            && (open || inner.sent > 0)
+        let unended = !inner.ended
             && matches!(
                 inner.phase,
                 Phase::Streaming { .. }
@@ -1983,9 +2032,17 @@ impl Voice {
                     | Phase::Aborting
                     | Phase::Draining { .. }
                     | Phase::Retiring { .. }
-            )
-        {
+            );
+        if unended && (open || inner.sent > 0) {
             inner.previous_until = Some(Instant::now() + self.timing.drain);
+        }
+        if unended && stays && !inner.unanswered {
+            let started = inner.started;
+            inner.owed.push(Owed {
+                link: id,
+                started,
+                until: None,
+            });
         }
         #[cfg(all(feature = "ul9-button", not(feature = "ul9-improv"), opendot_ul9))]
         {
@@ -2024,6 +2081,7 @@ impl Voice {
             inner.ask_wake_audio(id, wake_audio);
             return;
         }
+        inner.await_owed(id, &self.timing);
         let client = Client {
             id,
             wake_audio,
@@ -2039,6 +2097,9 @@ impl Voice {
             .waiting
             .as_ref()
             .map_or_else(Instant::now, |w| w.since);
+        if inner.waiting.is_none() {
+            inner.claims += 1;
+        }
         inner.waiting = Some(Waiting { client, since });
         inner.wake();
         eprintln!("voice: another client wants to subscribe, checking the current one");
@@ -2151,7 +2212,7 @@ impl Voice {
         {
             inner.attempt = None;
         }
-        if !inner.owned_by(id) {
+        if inner.pay(id, kind, &self.timing) || !inner.owned_by(id) {
             return false;
         }
         inner.expire(Instant::now());
@@ -2253,8 +2314,16 @@ impl Voice {
         let watched = self.watch(&mut inner);
         let alive = self.probe(&mut inner, outlet)?;
         let wait = self.advance(&mut inner, outlet)?;
+        let owed = inner.owed.iter().find(|owed| owed.link == id);
+        let owed = owed.and_then(|owed| owed.until);
+        if owed.is_some_and(|until| Instant::now() >= until) {
+            return Err(io::Error::new(
+                ErrorKind::TimedOut,
+                "no end of the pipeline from before the subscription",
+            ));
+        }
         let decided = Wait {
-            until: inner.verdict,
+            until: inner.verdict.into_iter().chain(owed).min(),
             writable: false,
         };
         Ok(wait.or(alive).or(watched).or(decided))
@@ -2743,7 +2812,7 @@ impl Link<'_> {
 
 impl Drop for Link<'_> {
     fn drop(&mut self) {
-        self.voice.release(self.id, "disconnected");
+        self.voice.release(self.id, "disconnected", false);
     }
 }
 
@@ -5695,6 +5764,212 @@ pub(crate) mod tests {
             assert!(link.receive(SUBSCRIBE_REQUEST, &[]).is_err());
         }
 
+        #[derive(Clone, Copy, Debug)]
+        enum Left {
+            Streaming(u32),
+            Aborting,
+            Draining,
+            Rejected,
+        }
+
+        const LEFT: [Left; 5] = [
+            Left::Streaming(0),
+            Left::Streaming(2),
+            Left::Aborting,
+            Left::Draining,
+            Left::Rejected,
+        ];
+
+        fn unsubscribed(voice: &Voice, left: Left, started: bool) -> Link<'_> {
+            let link = held(voice, BOTH, 4096);
+            let frames = if let Left::Streaming(frames) = left {
+                frames
+            } else {
+                0
+            };
+            let mut sent = streamed(voice, &link, frames);
+            if started {
+                told(&link, EVENT_RUN_START);
+            }
+            match left {
+                Left::Streaming(_) => {}
+                Left::Aborting => voice.stop(),
+                Left::Draining => {
+                    voice.stop();
+                    voice.step(link.id, &mut sent).unwrap();
+                    assert_eq!(voice.status().phase, "draining");
+                }
+                Left::Rejected => told(&link, EVENT_WAKE_WORD_REJECTED),
+            }
+            link.receive(SUBSCRIBE_REQUEST, &[]).unwrap();
+            link
+        }
+
+        #[test]
+        fn the_same_connection_starts_nothing_before_its_old_pipeline_ends() {
+            for left in LEFT {
+                for started in [false, true] {
+                    for toggles in [1, 2] {
+                        let what = format!("{left:?} {started} {toggles}");
+                        let voice = Voice::with_timing(at_once());
+                        let link = unsubscribed(&voice, left, started);
+                        for _ in 1..toggles {
+                            ask(&link, BOTH);
+                            assert_eq!(link.receive(SUBSCRIBE_REQUEST, &[]).unwrap(), None);
+                        }
+                        ask(&link, BOTH);
+                        voice.lock().previous_until = None;
+                        for late in [EVENT_WAKE_WORD_END, EVENT_RUN_START, EVENT_ERROR] {
+                            told(&link, late);
+                            assert_eq!(voice.attention(), None, "{what}");
+                            assert_eq!(voice.start(1), Err(Refused::Reconnecting), "{what}");
+                            assert!(voice.status().reconnecting, "{what}");
+                        }
+                        told(&link, EVENT_RUN_END);
+                        voice.start(4).unwrap();
+                        let mut sent = streamed(&voice, &link, 1);
+                        assert!(!voice.lock().accepted, "{what}");
+                        voice.step(link.id, &mut sent).unwrap();
+                        assert_eq!(voice.status().phase, "streaming", "{what}");
+                        told(&link, EVENT_RUN_END);
+                        assert_eq!(voice.status().phase, "idle", "{what}");
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn an_old_pipeline_that_ends_while_nobody_is_subscribed_is_over() {
+            for left in LEFT {
+                let voice = Voice::with_timing(at_once());
+                let link = unsubscribed(&voice, left, false);
+                told(&link, EVENT_RUN_START);
+                told(&link, EVENT_RUN_END);
+                ask(&link, BOTH);
+                voice.lock().previous_until = None;
+                assert!(voice.attention().is_some(), "{left:?}");
+                voice.start(1).unwrap();
+            }
+        }
+
+        #[test]
+        fn an_old_pipeline_without_an_end_closes_the_connection() {
+            for left in LEFT {
+                for (started, later) in [(false, false), (true, false), (false, true)] {
+                    let mut short = at_once();
+                    short.drain = Duration::from_millis(200);
+                    short.end = Duration::from_millis(500);
+                    let voice = Voice::with_timing(short.clone());
+                    let link = unsubscribed(&voice, left, started);
+                    let mut sent = Sent::default();
+                    let wait = voice.step(link.id, &mut sent).unwrap();
+                    assert_eq!(wait.until, None);
+                    let asked = Instant::now();
+                    ask(&link, BOTH);
+                    if later {
+                        told(&link, EVENT_RUN_START);
+                        told(&link, EVENT_RUN_START);
+                    }
+                    let limit = if started || later {
+                        short.end
+                    } else {
+                        short.drain
+                    };
+                    let what = format!("{left:?} {started} {later}");
+                    let until = voice.step(link.id, &mut sent).unwrap().until.unwrap();
+                    assert!(until >= asked + limit, "{what}");
+                    assert!(until <= Instant::now() + limit, "{what}");
+                    thread::sleep(until.saturating_duration_since(Instant::now()));
+                    let error = voice.step(link.id, &mut sent).unwrap_err();
+                    assert_eq!(error.kind(), ErrorKind::TimedOut, "{what}");
+                    assert_eq!(sent.0, [], "{what}");
+                }
+            }
+        }
+
+        #[test]
+        fn the_old_pipeline_of_one_connection_does_not_hold_another() {
+            let voice = Voice::with_timing(at_once());
+            let old = unsubscribed(&voice, Left::Streaming(1), true);
+            let new = attach(&voice, BOTH);
+            assert_eq!(voice.start(1), Err(Refused::Reconnecting));
+            voice.lock().previous_until = None;
+            voice.start(4).unwrap();
+            streamed(&voice, &new, 1);
+            told(&old, EVENT_RUN_END);
+            assert_eq!(voice.status().phase, "streaming");
+            drop(old);
+            assert!(voice.lock().owed.is_empty());
+            let voice = Voice::with_timing(at_once());
+            let old = unsubscribed(&voice, Left::Streaming(1), true);
+            assert_eq!(voice.lock().owed.len(), 1);
+            drop(old);
+            assert!(voice.lock().owed.is_empty());
+        }
+
+        #[test]
+        fn a_press_is_not_lost_to_a_client_that_waits() {
+            let voice = Voice::with_timing(at_once());
+            let link = held(&voice, BOTH, 4096);
+            streamed(&voice, &link, 1);
+            let press = voice.action_press();
+            let other = attach(&voice, 1);
+            assert_eq!(voice.action_release(&press), Ok(()));
+            assert_eq!(voice.status().phase, "aborting");
+            drop(other);
+        }
+
+        struct Slow;
+
+        impl AudioSource for Slow {
+            fn read(&mut self, frame: &mut [u8; FRAME_BYTES]) -> Supply {
+                thread::sleep(Duration::from_millis(80));
+                frame.fill(7);
+                Supply::Frame
+            }
+
+            fn capture(&self) -> Capture {
+                Capture::Running
+            }
+
+            #[cfg(any(
+                feature = "simulated-peripherals",
+                all(feature = "panel-ring", opendot_ul9)
+            ))]
+            fn discard(&mut self) {}
+        }
+
+        #[test]
+        fn a_verdict_due_during_a_read_discards_the_frame() {
+            for accepted in [false, true] {
+                let mut short = at_once();
+                short.verdict = Duration::from_millis(40);
+                let voice = Voice::with_timing(short);
+                voice.offer_wake_word(WORD);
+                let link = attach(&voice, BOTH);
+                voice.set_mute(Mute::Off);
+                let attention = voice.attention().unwrap();
+                voice
+                    .wake_with(attention.epoch, WORD.phrase, || {
+                        Some(Opening {
+                            source: Box::new(Slow),
+                            ..opening(3, 0)
+                        })
+                    })
+                    .unwrap();
+                let mut sent = streamed(&voice, &link, 0);
+                if accepted {
+                    told(&link, EVENT_WAKE_WORD_END);
+                }
+                assert!(accepted || voice.lock().verdict.unwrap() > Instant::now());
+                voice.step(link.id, &mut sent).unwrap();
+                let audio = sent.0.iter().filter(|(kind, _)| *kind == AUDIO).count();
+                assert_eq!(audio, usize::from(accepted));
+                assert_eq!(voice.status().sent, u32::from(accepted));
+                assert_eq!(voice.lock().source.is_some(), accepted);
+            }
+        }
+
         #[test]
         fn without_the_option_the_new_messages_are_not_even_read() {
             let voice = Voice::with_timing(timing());
@@ -5718,7 +5993,7 @@ pub(crate) mod tests {
         #[test]
         fn what_ends_the_listening_wipes_the_history_at_once() {
             type End = fn(&Voice, &Link<'_>);
-            let ends: [(&str, End); 11] = [
+            let ends: [(&str, End); 13] = [
                 ("mute", |voice, _| voice.set_mute(Mute::On)),
                 ("unknown", |voice, _| voice.set_mute(Mute::Unknown)),
                 ("muted for a moment", |voice, _| {
@@ -5735,6 +6010,18 @@ pub(crate) mod tests {
                 }),
                 ("another client", |voice, _| {
                     mem::forget(attach(voice, 1));
+                }),
+                ("another client for a moment", |voice, _| {
+                    drop(attach(voice, 1));
+                    assert!(voice.attention().is_some());
+                }),
+                ("another client that is refused", |voice, link| {
+                    let other = attach(voice, 1);
+                    voice.step(link.id, &mut Sent::default()).unwrap();
+                    link.receive(PING_RESPONSE, &[]).unwrap();
+                    assert!(voice.lock().waiting.is_none());
+                    drop(other);
+                    assert!(voice.attention().is_some());
                 }),
                 ("a start", |voice, _| voice.start(1).unwrap()),
                 ("the end", |voice, _| voice.close()),
