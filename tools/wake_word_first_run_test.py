@@ -95,6 +95,8 @@ class Hours(unittest.TestCase):
                 self.assertEqual(count(whole[:end], whole[begin:]), expected, (begin, end))
         self.assertEqual(count(whole, whole), expected)
         self.assertEqual(count(whole, whole[-3:]), expected)
+        same = [line for text in (START, stop(3)) * 3 for line in log(text)]
+        self.assertEqual(count(same, same)[0], 9)
 
     def test_time_between_pieces_that_do_not_overlap_is_a_hole(self):
         whole = log(AGENT, START, stop(3_600_000), START, stop(3_600_000), START, stop(8))
@@ -112,6 +114,11 @@ class Hours(unittest.TestCase):
         self.assertEqual((ms, lit, totals["dark"]), (14, 0, 1))
         ms, _, found, totals = count(log(START, "wake: run 1", stop(9), HEARD, AGENT))
         self.assertEqual((ms, totals["dark"], "not counted" in found), (9, 1, False))
+
+    def test_a_run_counts_as_soon_as_the_log_shows_how_it_went_on(self):
+        self.assertEqual(count(log(*hit(1, 9)))[:2], (9, 1))
+        ms, lit, _, totals = count(log(START, "wake: run 1", stop(9), HEARD, START))
+        self.assertEqual((ms, lit, totals["dark"]), (9, 0, 1))
 
     def test_a_run_without_a_light_and_a_refused_hit_are_listed_apart(self):
         refused = 'wake: heard "Okay Nabu", probability 249 of 255, refused, busy'
@@ -145,6 +152,8 @@ class Hours(unittest.TestCase):
         ms, _, found, _ = count(lines)
         self.assertEqual(ms, 5_400_000)
         self.assertEqual(found["day"], ["Dec 26, 0.50 hours, 1 light-ups", "Dec 27, 1.00 hours, 0 light-ups"])
+        night = log(START) + log(stop(3_600_000), day="Dec 27")
+        self.assertEqual(count(night)[2]["day"], ["Dec 27, 1.00 hours, 0 light-ups"])
         with self.assertRaises(SystemExit):
             run.hours([("empty", other)])
 
