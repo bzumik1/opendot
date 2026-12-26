@@ -193,7 +193,7 @@ fn a_bias_has_its_scales_along_its_only_axis() {
     }
     graph.tensors[4].axis = 3;
     let graph = graph.matched();
-    Stream::parse(&encode(&[graph.clone()])).unwrap();
+    Stream::parse(&encode(std::slice::from_ref(&graph))).unwrap();
     for at in [2, 5] {
         for axis in [-1, 1, 3] {
             let mut graph = graph.clone();
