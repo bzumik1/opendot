@@ -1553,3 +1553,143 @@ fn a_stall_seen_during_the_callback_is_not_forgotten() {
     assert_eq!(state, State::Closed(Reason::Clock));
     assert!(rig.tap.start(ALL).is_none());
 }
+
+const PRE_ROLL: usize = 4000;
+
+fn hear(rig: &mut Rig, frames: u64) -> Vec<i16> {
+    let to = rig.microphones.frame() + frames;
+    let tap = rig.tap.clone();
+    let mut heard = Vec::new();
+    while rig.microphones.frame() < to {
+        rig.step_with(|samples| {
+            tap.remember(samples);
+            heard.extend(samples.iter().map(|&sample| pcm(sample)));
+        });
+    }
+    heard
+}
+
+fn first_frame_after_silence(rig: &Rig, samples: &[i16], drained_at: u64) -> u64 {
+    let silent = samples.iter().take_while(|&&sample| sample == 0).count();
+    let settled = &samples[silent + VOICE_TAPS / 6..];
+    let retention = policy(SYNTHETIC_LATENCY_MS).retention() as u64;
+    let newest = drained_at - retention;
+    let reference = Reference::new(0);
+    let tail = &settled[settled.len() - 16..];
+    let earliest = newest.saturating_sub(4 * LONGEST_BLOCK);
+    let found = reference.locate(rig, tail, earliest, newest);
+    assert_eq!(found.len(), 1, "{found:?}");
+    let first = found[0] - 6 * (settled.len() as u64 - 16);
+    assert_eq!(reference.locate(rig, settled, first, first + 1), [first]);
+    first - VOICE_TAPS as u64
+}
+
+#[test]
+fn a_session_with_history_is_one_stretch_from_the_history_to_the_live_samples() {
+    let mut random = Microphones::new(Arc::new(|| 0), 7);
+    for seed in 1..=20 {
+        let mut rig = Rig::open(seed);
+        rig.run(60_000);
+        rig.tap.keep_history(PRE_ROLL);
+        let heard = hear(&mut rig, 4_000 + random.random(50_000));
+        let kept = heard.len().min(PRE_ROLL);
+        let after = random.random(kept as u64) as usize;
+        let (mut session, before) = rig.tap.start_with_history(ALL, after).unwrap();
+        assert_eq!(before, kept - after);
+        assert_eq!(session.queued(), kept);
+        assert_eq!(session.capture(), Capture::Running);
+        assert!(rig.tap.start_with_history(ALL, 0).is_none());
+        let mut sent = Vec::new();
+        assert_eq!(rig.stream(&mut session, 40_000, &mut sent), Read::Pending);
+        assert!(sent.len() > kept + 5_000);
+        assert_eq!(sent[..kept], heard[heard.len() - kept..]);
+        first_frame_after_silence(&rig, &sent, rig.microphones.frame());
+    }
+}
+
+#[test]
+fn history_never_holds_a_sample_captured_between_a_press_and_the_reopening() {
+    let mut random = Microphones::new(Arc::new(|| 0), 98);
+    let mut leaving = 0;
+    for seed in 1..=60 {
+        let mut rig = Rig::open(seed);
+        rig.run(60_000);
+        rig.tap.keep_history(PRE_ROLL);
+        hear(&mut rig, 10_000 + random.random(20_000));
+        let (pressed, _) = rig.microphones.press(match seed % 4 {
+            0 => 0,
+            1 => 100 * FRAMES_PER_MS,
+            2 => LATENCY,
+            _ => random.random(LATENCY + 1),
+        });
+        let mut sent = Vec::new();
+        let mut drained_at = 0;
+        let mut opened = None;
+        let to = rig.microphones.frame() + LATENCY + 20_000;
+        let detect = rig.microphones.frame() + random.random(LATENCY);
+        while rig.microphones.frame() < to {
+            hear(&mut rig, 1);
+            if opened.is_none() && rig.microphones.frame() >= detect {
+                opened = rig.tap.start_with_history(ALL, 0);
+            }
+            if let Some((session, _)) = &mut opened {
+                let had = sent.len();
+                drain(session, &mut sent);
+                if sent.len() > had {
+                    drained_at = rig.microphones.frame();
+                }
+            }
+        }
+        assert!(matches!(rig.input.state(), State::Closed(_)));
+        assert!(rig.tap.start_with_history(ALL, 0).is_none());
+        if !sent.is_empty() {
+            leaving += 1;
+            let first = first_frame_after_silence(&rig, &sent, drained_at);
+            let last = first + VOICE_TAPS as u64 + 6 * (sent.len() as u64 - 41);
+            assert!(last < pressed, "{last} {pressed}");
+        }
+        drop(opened);
+        rig.run(random.random(40_000));
+        let released = rig.microphones.release(0).unwrap();
+        while rig.input.state() != State::Open {
+            assert!(rig.tap.start_with_history(ALL, 0).is_none());
+            hear(&mut rig, 1);
+        }
+        let mut kept = 1;
+        while kept < PRE_ROLL {
+            kept += hear(&mut rig, 1).len();
+        }
+        hear(&mut rig, random.random(24_000));
+        let (mut session, _) = rig.tap.start_with_history(ALL, 0).unwrap();
+        let mut again = Vec::new();
+        drain(&mut session, &mut again);
+        if again.iter().filter(|&&sample| sample != 0).count() > 100 {
+            let first = first_frame_after_silence(&rig, &again, rig.microphones.frame());
+            assert!(first >= released, "{first} {released}");
+        }
+    }
+    assert!(leaving > 20, "{leaving}");
+}
+
+#[test]
+fn every_doubt_erases_the_history() {
+    for (name, doubt, _) in doubts() {
+        for seed in 1..=4 {
+            let mut rig = Rig::open(seed);
+            rig.tap.keep_history(PRE_ROLL);
+            hear(&mut rig, 40_000);
+            let at = rig.microphones.frame();
+            doubt(&mut rig);
+            assert!(rig.tap.start_with_history(ALL, 0).is_none(), "{name}");
+            rig.until(State::Open);
+            assert!(rig.tap.start_with_history(ALL, 0).is_none(), "{name}");
+            hear(&mut rig, 35_000 + 1_500 * seed);
+            let (mut session, _) = rig.tap.start_with_history(ALL, 0).unwrap();
+            let mut sent = Vec::new();
+            drain(&mut session, &mut sent);
+            assert_eq!(sent[0], 0, "{name}");
+            let first = first_frame_after_silence(&rig, &sent, rig.microphones.frame());
+            assert!(first >= at, "{name}");
+        }
+    }
+}

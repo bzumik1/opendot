@@ -1,9 +1,13 @@
-use crate::voice::Voice;
+use crate::{
+    tap_voice::TapSource,
+    voice::{Attention, FRAME_SAMPLES, MAX_FRAMES, Opening, Voice, WakeAudio},
+};
 use std::sync::Arc;
 use voice_input::{Tap, pcm};
 use wake_word::Detector;
 
 const CHUNK: usize = 160;
+const RUN_SAMPLES: usize = MAX_FRAMES as usize * FRAME_SAMPLES;
 
 pub struct Listener {
     voice: Arc<Voice>,
@@ -45,6 +49,7 @@ impl Heard {
 
 impl Listener {
     pub fn new(voice: Arc<Voice>, detector: Detector, tap: Tap) -> Self {
+        tap.keep_history(voice.wake_history());
         Self {
             voice,
             detector,
@@ -76,11 +81,12 @@ impl Listener {
     pub fn clear(&mut self) {
         if self.heard.take().is_some() {
             self.detector.reset();
+            self.tap.forget();
         }
     }
 
     pub fn hear(&mut self, samples: &[f32], end_ns: u64, now: impl FnOnce() -> u64) -> bool {
-        let Some(epoch) = self.voice.listening() else {
+        let Some(Attention { epoch, audio }) = self.voice.attention() else {
             self.clear();
             return false;
         };
@@ -89,9 +95,15 @@ impl Listener {
         }
         let heard = self.heard.get_or_insert_with(|| Heard::begin(epoch, now));
         let skipped = heard.drop_leading(&self.tap, samples.len(), end_ns);
+        let samples = &samples[skipped..];
+        if audio {
+            self.tap.remember(samples);
+        }
         let mut chunk = [0i16; CHUNK];
         let mut detection = None;
-        for part in samples[skipped..].chunks(CHUNK) {
+        let mut after = samples.len();
+        for part in samples.chunks(CHUNK) {
+            after -= part.len();
             for (out, sample) in chunk.iter_mut().zip(part) {
                 *out = pcm(*sample);
             }
@@ -109,9 +121,19 @@ impl Listener {
         let Some(detection) = detection else {
             return false;
         };
-        self.clear();
         let phrase = self.phrase();
-        let started = self.voice.wake(epoch, phrase);
+        let started = self.voice.wake_with(epoch, phrase, || {
+            let (session, wake) = self.tap.start_with_history(RUN_SAMPLES, after)?;
+            Some(Opening {
+                source: Box::new(TapSource(session)),
+                audio: WakeAudio {
+                    bytes: (wake * size_of::<i16>()) as u32,
+                    probability: detection.probability,
+                    cutoff: self.detector.known().cutoff,
+                },
+            })
+        });
+        self.clear();
         let result = match &started {
             Ok(()) => "started".into(),
             Err(reason) => format!("refused, {reason}"),
@@ -128,14 +150,22 @@ impl Listener {
 mod tests {
     use super::*;
     use crate::{
-        proto::Message,
-        voice::{Link, Mute, SUBSCRIBE_REQUEST},
+        api::tests::NoiseClient,
+        proto::{Fields, Message, Value},
+        voice::{
+            Link, Mute, SUBSCRIBE_REQUEST, WakeWord,
+            tests::{audio, connect, serve, subscribe as ask, timing, wait_phase},
+        },
     };
     use micprobe::{
         decimate::VOICE_TAPS,
         frame::{UL9_RATE, VOICE_RATE},
     };
-    use std::{env, fs, mem::take};
+    use std::{
+        env, fs,
+        mem::take,
+        sync::atomic::{AtomicU64, Ordering},
+    };
     use voice_input::{
         Input,
         simulation::{Microphones, POLARITY, START_NS, SYNTHETIC_LATENCY_MS, policy},
@@ -383,6 +413,260 @@ mod tests {
                 assert_eq!(rig.hear(&silence) + rig.hear(&silence), 0);
                 assert_eq!(rig.hear(&word) + rig.hear(&silence), 1);
             }
+        }
+    }
+
+    const HISTORY: usize = 24_000;
+    const RUN_REQUEST: u32 = 90;
+    const RUN_RESPONSE: u16 = 91;
+    const AUDIO: u32 = 106;
+
+    struct Told {
+        voice: Arc<Voice>,
+        addr: std::net::SocketAddr,
+        client: Option<NoiseClient>,
+        listener: Listener,
+        microphones: Microphones,
+        input: Input<voice_input::simulation::Switch>,
+        now: Arc<AtomicU64>,
+        frames: u64,
+        open: bool,
+        fed: Vec<i16>,
+    }
+
+    impl Told {
+        fn new(model: &[u8], flags: u64, frames: u64) -> Self {
+            let (voice, addr) = serve(timing());
+            let detector = Detector::load(model).unwrap();
+            assert!(voice.offer_wake_word(WakeWord {
+                id: "okay_nabu",
+                phrase: detector.known().phrase,
+                history: HISTORY,
+            }));
+            let mut client = connect(addr);
+            ask(&mut client, flags);
+            let now = Arc::new(AtomicU64::new(START_NS));
+            let clock = {
+                let now = Arc::clone(&now);
+                Arc::new(move || now.load(Ordering::SeqCst))
+            };
+            let microphones = Microphones::new(clock.clone(), 1);
+            let (input, tap) = Input::ul9(
+                microphones.switch(),
+                POLARITY,
+                0,
+                policy(SYNTHETIC_LATENCY_MS),
+                clock,
+            )
+            .unwrap();
+            let mut told = Self {
+                listener: Listener::new(Arc::clone(&voice), detector, tap),
+                voice,
+                addr,
+                client: Some(client),
+                microphones,
+                input,
+                now,
+                frames,
+                open: false,
+                fed: Vec::new(),
+            };
+            told.settle(true);
+            assert!(!told.hear(LEAD));
+            told
+        }
+
+        fn period(&mut self) -> bool {
+            let (channels, captured) = self.microphones.block_of(self.frames);
+            let due = self.microphones.timebase().ns(self.microphones.frame());
+            self.now.store(due, Ordering::SeqCst);
+            let block = micprobe::frame::Capture {
+                rate: UL9_RATE,
+                channels,
+            };
+            let end_ns = captured.mono_ns - captured.uncertainty_ns;
+            let (listener, fed) = (&mut self.listener, &mut self.fed);
+            let mut started = false;
+            let state = self
+                .input
+                .period_with(&block.to_s32le(), captured, |samples| {
+                    fed.extend(samples.iter().map(|s| pcm(*s)));
+                    started = listener.hear(samples, end_ns, || due);
+                });
+            let open = state == voice_input::State::Open;
+            if open != self.open {
+                self.open = open;
+                self.voice.set_mute(if open { Mute::Off } else { Mute::On });
+            }
+            if !open {
+                self.listener.clear();
+            }
+            started
+        }
+
+        fn settle(&mut self, open: bool) {
+            for _ in 0..1_000_000 {
+                if self.open == open {
+                    return;
+                }
+                assert!(!self.period());
+            }
+            panic!("the input never changed to open {open}");
+        }
+
+        fn hear(&mut self, samples: usize) -> bool {
+            let end = self.fed.len() + samples;
+            while self.fed.len() < end {
+                if self.period() {
+                    return true;
+                }
+            }
+            false
+        }
+
+        fn word(&mut self) {
+            self.microphones.say(spoken().into());
+            assert!(self.hear(LEAD));
+        }
+
+        fn sent(&mut self) -> (usize, Vec<i16>) {
+            let live = self.fed.len() + 8_000;
+            while self.fed.len() < live {
+                assert!(!self.period());
+            }
+            let client = self.client.as_mut().unwrap();
+            let request = client.expect(RUN_REQUEST);
+            let told = Fields::new(&request)
+                .find_map(|field| match field.unwrap() {
+                    (7, Value::Varint(bytes)) => Some(bytes as usize / 2),
+                    _ => None,
+                })
+                .unwrap_or(0);
+            client.send(RUN_RESPONSE, &[]);
+            let mut samples = Vec::new();
+            while samples.len() < told + 4_000 {
+                let frame = audio(&client.expect(AUDIO)).unwrap();
+                samples.extend(
+                    frame
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .map(|s| i16::from_le_bytes(*s)),
+                );
+            }
+            (told, samples)
+        }
+    }
+
+    fn spoken() -> Vec<i16> {
+        file("OPENDOT_WAKE_WORD_SPEECH")
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|s| (f32::from(i16::from_le_bytes(*s)) * 1.5) as i16)
+            .collect()
+    }
+
+    fn place(fed: &[i16], sent: &[i16]) -> Option<usize> {
+        fed.windows(sent.len()).position(|part| part == sent)
+    }
+
+    #[test]
+    #[ignore = "needs OPENDOT_WAKE_WORD_MODEL and OPENDOT_WAKE_WORD_SPEECH"]
+    fn the_wake_audio_is_exactly_what_was_heard_around_the_decision() {
+        let model = file("OPENDOT_WAKE_WORD_MODEL");
+        for frames in [480, 291, 1920, 4800] {
+            let mut told = Told::new(&model, 1 | 8, frames);
+            told.word();
+            let decided = told.fed.len();
+            let (length, sent) = told.sent();
+            let block = frames as usize / FACTOR + 1;
+            assert!(length <= HISTORY && length + block >= HISTORY, "{length}");
+            assert_eq!(place(&told.fed, &sent), Some(decided - HISTORY), "{frames}");
+        }
+    }
+
+    #[test]
+    #[ignore = "needs OPENDOT_WAKE_WORD_MODEL and OPENDOT_WAKE_WORD_SPEECH"]
+    fn nothing_from_before_an_interruption_is_in_the_wake_audio() {
+        let model = file("OPENDOT_WAKE_WORD_MODEL");
+        type Event = fn(&mut Told);
+        let events: [(&str, Event); 7] = [
+            ("the switch", |told| {
+                told.microphones.press(0);
+                told.settle(false);
+                told.microphones.release(4_800);
+                told.settle(true);
+            }),
+            ("muted", |told| {
+                told.voice.set_mute(Mute::On);
+                told.voice.set_mute(Mute::Off);
+            }),
+            ("unknown", |told| {
+                told.voice.set_mute(Mute::Unknown);
+                told.voice.set_mute(Mute::Off);
+            }),
+            ("lost frames", |told| {
+                told.input.xrun();
+                told.open = false;
+                told.listener.clear();
+                told.settle(true);
+            }),
+            ("another client", |told| {
+                drop(told.client.take());
+                while told.voice.attention().is_some() {
+                    std::thread::yield_now();
+                }
+                let mut client = connect(told.addr);
+                ask(&mut client, 1 | 8);
+                told.client = Some(client);
+            }),
+            ("asked anew", |told| {
+                let client = told.client.as_mut().unwrap();
+                ask(client, 1);
+                ask(client, 1 | 8);
+            }),
+            ("a run", |told| {
+                told.voice.start(1).unwrap();
+                let client = told.client.as_mut().unwrap();
+                client.expect(RUN_REQUEST);
+                client.send(RUN_RESPONSE, &[]);
+                client.expect(AUDIO);
+                client.expect(AUDIO);
+                client.send(92, &[8, 2]);
+                wait_phase(&told.voice, "idle");
+            }),
+        ];
+        for (name, event) in events {
+            let mut told = Told::new(&model, 1 | 8, 480);
+            event(&mut told);
+            let before = told.fed.len();
+            assert!(!told.hear(4_000), "{name}");
+            told.word();
+            let since = told.fed.len() - before;
+            let (length, sent) = told.sent();
+            eprintln!("{name}: {length} of {since} samples");
+            assert!(length > 8_000 && length < since, "{name} {length} {since}");
+            let at = place(&told.fed, &sent).unwrap();
+            assert!(at >= before, "{name} {at} {before}");
+        }
+    }
+
+    #[test]
+    #[ignore = "needs OPENDOT_WAKE_WORD_MODEL and OPENDOT_WAKE_WORD_SPEECH"]
+    fn nothing_is_kept_for_a_client_that_did_not_ask() {
+        let model = file("OPENDOT_WAKE_WORD_MODEL");
+        for flags in [1, 4, 5] {
+            let mut told = Told::new(&model, flags, 480);
+            assert!(!told.hear(LEAD));
+            assert!(
+                told.listener
+                    .tap
+                    .start_with_history(RUN_SAMPLES, 0)
+                    .is_none()
+            );
+            told.word();
+            assert_eq!(told.sent().0, 0);
         }
     }
 }

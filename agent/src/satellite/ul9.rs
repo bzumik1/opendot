@@ -1,8 +1,8 @@
 #[cfg(feature = "satellite-ring")]
 use super::lights::{Lights, Refusal, Transfer};
 use super::{
-    Built, Input, Microphone, Opened, Pace, Satellite, Sink, Slot, detector, process_exit, stderr,
-    voice,
+    Built, Input, Microphone, Opened, Pace, Satellite, Sink, Slot, detector, offer, process_exit,
+    stderr, voice,
 };
 #[cfg(feature = "satellite-ring")]
 use crate::hardware_ring::{self, Ceiling};
@@ -134,10 +134,11 @@ fn wake(path: Option<&Path>, sink: &Sink) -> Option<Detector> {
     })
 }
 
-pub(crate) fn build(wake_word: Option<&Path>) -> Result<Built, String> {
+pub(crate) fn build(wake_word: Option<&Path>, wake_audio: Option<u32>) -> Result<Built, String> {
     let detector = wake(wake_word, &stderr());
     let slot: Slot = Arc::new(Mutex::new(None));
     let voice = voice(&slot);
+    offer(&voice, detector.as_ref(), wake_audio);
     let satellite = Satellite::new(
         Box::new(Ul9Microphone::new()),
         detector,

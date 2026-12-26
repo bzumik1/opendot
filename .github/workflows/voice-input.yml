@@ -242,6 +242,10 @@ jobs:
           for mode in simulated-ul9:stepped simulated-ul9:age50:stepped synthetic announcements; do
             sh tools/ha-core-check.sh "$agent" "$mode"
           done
+      - name: Check the second opinion on the wake word with stock Core and a scripted verifier
+        run: |
+          python -I tools/wake-word-recordings.py local/wake-word/speech
+          HA_PULL=never sh tools/ha-core-check.sh target/x86_64-unknown-linux-gnu/release/opendot-agent wake-audio:stepped local/wake-word/okay_nabu.tflite local/wake-word/speech
       - name: Check maintenance time over an encrypted subscription in isolated Home Assistant Core
         run: |
           export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C target-feature=+crt-static"

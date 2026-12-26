@@ -328,6 +328,7 @@ pub(super) fn assemble(
     let control = Arc::new(Control::default());
     let slot: Slot = Arc::new(Mutex::new(None));
     let voice = satellite::voice(&slot);
+    satellite::offer(&voice, detector.as_ref(), options.wake_audio);
     let mic = Mic {
         world,
         queue: Arc::new(Mutex::new(queue)),
@@ -429,7 +430,11 @@ mod tests {
     }
 
     fn options(wake_word: Option<PathBuf>, speech: Vec<PathBuf>) -> Options {
-        Options { wake_word, speech }
+        Options {
+            wake_word,
+            speech,
+            ..Options::default()
+        }
     }
 
     struct Rig {
@@ -918,5 +923,87 @@ mod tests {
         rig.actions.send(Action::Say(1)).unwrap();
         rig.until("a run", |r| r.voice.status().run == 1);
         rig.stop();
+    }
+
+    #[test]
+    #[ignore = "needs OPENDOT_WAKE_WORD_MODEL and OPENDOT_WAKE_WORD_SPEECH"]
+    fn a_word_and_the_command_after_it_reach_the_client_in_one_piece() {
+        use crate::{
+            api::tests::{noise_config, start},
+            proto::{Fields, Value},
+            voice::tests::{audio, connect, subscribe},
+        };
+        const HISTORY: usize = 24_000;
+        const BLOCK: usize = 800;
+        const MICROPHONE_NOISE: f32 = 1_200.0;
+        let model = PathBuf::from(env::var_os("OPENDOT_WAKE_WORD_MODEL").unwrap());
+        let word = std::fs::read(env::var_os("OPENDOT_WAKE_WORD_SPEECH").unwrap()).unwrap();
+        let word: Vec<[u8; 2]> = word.as_chunks::<2>().0.to_vec();
+        let mut spoken = word.clone();
+        spoken.extend([[0; 2]; BLOCK]);
+        spoken.extend(word.iter().rev());
+        let path = env::temp_dir().join(format!("opendot-one-breath-{}.pcm", std::process::id()));
+        std::fs::write(&path, spoken.as_flattened()).unwrap();
+        let rig = rig(
+            &Options {
+                wake_audio: Some(1500),
+                ..options(Some(model), vec![path.clone()])
+            },
+            plain(),
+        );
+        std::fs::remove_file(&path).unwrap();
+        let mut config = noise_config();
+        config.voice = Some(Arc::clone(&rig.voice));
+        let mut client = connect(start(config));
+        subscribe(&mut client, 1 | 8);
+        rig.until("a listening voice", |r| r.voice.listening().is_some());
+        thread::sleep(Duration::from_millis(2000));
+        rig.actions.send(Action::Say(1)).unwrap();
+        let request = client.expect(90);
+        let told = Fields::new(&request)
+            .find_map(|field| match field.unwrap() {
+                (7, Value::Varint(bytes)) => Some(bytes as usize / 2),
+                _ => None,
+            })
+            .unwrap();
+        client.send(91, &[]);
+        let mut heard: Vec<f32> = Vec::new();
+        while heard.len() < told + 2 * word.len() + 8_000 {
+            let frame = audio(&client.expect(106)).unwrap();
+            heard.extend(
+                frame
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|s| f32::from(i16::from_le_bytes(*s))),
+            );
+            if heard.len() == 16_000 {
+                client.send(92, &[8, 10]);
+            }
+        }
+        client.send(92, &[8, 2]);
+        rig.stop();
+        let spoken: Vec<f32> = spoken
+            .iter()
+            .map(|s| f32::from(i16::from_le_bytes(*s)))
+            .collect();
+        let alike = |at: usize, from: usize, len: usize| {
+            let (a, b) = (&heard[at..at + len], &spoken[from..from + len]);
+            let dot = |x: &[f32], y: &[f32]| x.iter().zip(y).map(|(x, y)| x * y).sum::<f32>();
+            dot(a, b) / (dot(a, a) * dot(b, b)).sqrt().max(1.0)
+        };
+        let at = (0..heard.len() - spoken.len())
+            .max_by(|a, b| alike(*a, 0, word.len()).total_cmp(&alike(*b, 0, word.len())))
+            .unwrap();
+        for from in (0..spoken.len() - BLOCK).step_by(BLOCK) {
+            let difference = heard[at + from..][..BLOCK]
+                .iter()
+                .zip(&spoken[from..])
+                .map(|(heard, spoken)| (heard - spoken).powi(2))
+                .sum::<f32>();
+            let difference = (difference / BLOCK as f32).sqrt();
+            assert!(difference < MICROPHONE_NOISE, "{from}: {difference}");
+        }
+        assert!(told <= HISTORY && at > 0 && at + word.len() < told + 4_000);
     }
 }

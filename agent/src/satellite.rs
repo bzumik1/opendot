@@ -7,7 +7,7 @@ use crate::{
     keys::{self, Keys},
     stop::Closing,
     tap_voice::{self, TapSource},
-    voice::{FRAME_SAMPLES, Mute, Timing as VoiceTiming, Voice},
+    voice::{FRAME_SAMPLES, Mute, SAMPLE_RATE, Timing as VoiceTiming, Voice, WakeWord},
     wake::Listener,
 };
 use micprobe::{mute::Closed, mute_sensor::Status};
@@ -607,6 +607,23 @@ pub(crate) struct Built {
     pub voice: Arc<Voice>,
     pub console: crate::Console,
     pub satellite: Satellite,
+}
+
+pub(crate) fn offer(voice: &Voice, detector: Option<&Detector>, wake_audio: Option<u32>) {
+    let Some(ms) = wake_audio else {
+        return;
+    };
+    let Some(detector) = detector else {
+        eprintln!("wake audio: off, there is no wake word");
+        return;
+    };
+    let known = detector.known();
+    voice.offer_wake_word(WakeWord {
+        id: known.name,
+        phrase: known.phrase,
+        history: ms as usize * (SAMPLE_RATE / 1000),
+    });
+    eprintln!("wake audio: up to {ms} ms before the decision on request");
 }
 
 pub(crate) fn detector(path: Option<&std::path::Path>) -> Result<Option<Detector>, String> {

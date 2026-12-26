@@ -301,6 +301,14 @@ const OPTIONS: &[(&str, &str)] = &[
         "--wake-word MODEL",
         "Detect this wake word model in the simulated input or the UL9 microphone. Needs --voice ul9. Without it only the Action button starts Assist.",
     ),
+    #[cfg(any(
+        feature = "simulated-voice-input",
+        all(feature = "satellite", opendot_ul9)
+    ))]
+    (
+        "--wake-audio MS",
+        "Offer Home Assistant 2026.12 the last MS milliseconds before the decision, so that it can check the wake word itself. MS is 100-5000, 1500 is typical. The audio stays in memory, Mute erases it, and it is sent only when Home Assistant asked for it and the wake word was detected. Off without this option. Needs --wake-word.",
+    ),
     (
         "--timers memory|FILE",
         "Keep the voice timers of Home Assistant on the device: they count down, ring and light the ring without a connection. FILE holds them over a restart, memory does not. Sounds need --announce-source. Needs --voice.",
@@ -482,6 +490,17 @@ fn synthetic_voice() -> (Arc<voice::Voice>, Console) {
 struct Options {
     wake_word: Option<PathBuf>,
     speech: Vec<PathBuf>,
+    wake_audio: Option<u32>,
+}
+
+fn wake_audio(value: &str) -> Result<u32, String> {
+    value
+        .parse()
+        .ok()
+        .filter(|ms| (100..=5000).contains(ms))
+        .ok_or(format!(
+            "invalid --wake-audio {value:?}: use 100-5000 milliseconds"
+        ))
 }
 
 #[cfg(any(
@@ -519,7 +538,7 @@ fn choose(
         if !key {
             return Err("--voice ul9 needs --encryption-key-file".into());
         }
-        let built = satellite::ul9::build(options.wake_word.as_deref())?;
+        let built = satellite::ul9::build(options.wake_word.as_deref(), options.wake_audio)?;
         *pending = Some(built.satellite);
         return Ok((built.voice, built.console));
     }
@@ -547,6 +566,9 @@ fn voice_source(name: &str, options: &Options) -> Result<(Arc<voice::Voice>, Con
     }
     if options.wake_word.is_some() || !options.speech.is_empty() {
         return Err("--wake-word and --simulated-speech need --voice simulated-ul9".into());
+    }
+    if options.wake_audio.is_some() {
+        return Err("--wake-audio needs a --voice that can detect a wake word".into());
     }
     if name == "synthetic" {
         return Ok(synthetic_voice());
@@ -931,6 +953,7 @@ fn serve(args: &[OsString]) -> Result<(), String> {
             "--ultrasound-presence" => ultrasound = Some(presence::Mode::parse(&value)?),
             "--wake-word" => options.wake_word = Some(PathBuf::from(value)),
             "--simulated-speech" => options.speech.push(PathBuf::from(value)),
+            "--wake-audio" => options.wake_audio = Some(wake_audio(&value)?),
             #[cfg(feature = "simulated-peripherals")]
             "--peripherals" => {
                 peripherals = Some(panel::profile(&value).ok_or(format!(
@@ -999,6 +1022,7 @@ fn serve(args: &[OsString]) -> Result<(), String> {
         None if options.wake_word.is_some() || !options.speech.is_empty() => {
             return Err("--wake-word and --simulated-speech need --voice".into());
         }
+        None if options.wake_audio.is_some() => return Err("--wake-audio needs --voice".into()),
         None => None,
         Some(name) => Some((
             choose(name, &options, key_file.is_some(), &mut pending)?,
@@ -1494,6 +1518,7 @@ mod tests {
             ("--voice", true),
             ("--wake-word", wake),
             ("--simulated-speech", voice_input),
+            ("--wake-audio", voice_input || wake),
             ("--timers", true),
             ("--playback-disabled", true),
             ("--output", output),
@@ -1521,7 +1546,11 @@ mod tests {
             let unusable = !voice_input
                 && !(wake && flag == "--wake-word")
                 && ["--wake-word", "--simulated-speech"].contains(&flag);
-            assert_eq!(known, supported || unusable, "{flag}: {refused}");
+            assert_eq!(
+                known,
+                supported || unusable || flag == "--wake-audio",
+                "{flag}: {refused}"
+            );
             if unusable {
                 assert_eq!(
                     refusal(&["--voice", "synthetic", flag, "x"]),
@@ -1615,6 +1644,8 @@ mod tests {
                 },
             ),
             ("--simulated-speech", "needs --voice simulated-ul9"),
+            ("--wake-audio", "needs --wake-word"),
+            ("--wake-audio", "off without this option"),
             ("--output", "needs --encryption-key-file"),
             ("--announce-source", "needs --output"),
             ("--announce-ca", "needs an HTTPS --announce-source"),
@@ -1637,6 +1668,26 @@ mod tests {
                     "{flag}: {text}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn the_wake_audio_needs_a_voice_and_a_sane_length() {
+        let device = ["--mac", "02:00:00:00:00:01"];
+        for bad in ["0", "99", "5001", "-1", "1.5", "", "all"] {
+            assert_eq!(
+                refusal(&["--wake-audio", bad]),
+                format!("invalid --wake-audio {bad:?}: use 100-5000 milliseconds")
+            );
+        }
+        for good in ["100", "1500", "5000"] {
+            let options = [&device[..], &["--wake-audio", good]].concat();
+            assert_eq!(refusal(&options), "--wake-audio needs --voice");
+            let options = [&options[..], &["--voice", "synthetic"]].concat();
+            assert_eq!(
+                refusal(&options),
+                "--wake-audio needs a --voice that can detect a wake word"
+            );
         }
     }
 

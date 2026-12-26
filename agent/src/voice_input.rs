@@ -1,5 +1,6 @@
 use crate::{
     Console, Options,
+    satellite::offer,
     tap_voice::{read, voice},
     voice::{Mute, SAMPLE_RATE, Voice},
     wake::Listener,
@@ -156,6 +157,7 @@ fn build(profile: Profile, options: &Options) -> Result<Built, String> {
     let report = gate_report(&input);
     let clock_name = if profile.stepped { "stepped" } else { "real" };
     let voice = Arc::new(voice(tap.clone()));
+    offer(&voice, detector.as_ref(), options.wake_audio);
     let listener =
         detector.map(|detector| Listener::new(Arc::clone(&voice), detector, tap.clone()));
     let listens = match &listener {
@@ -545,7 +547,7 @@ mod tests {
     fn options(wake_word: Option<PathBuf>) -> Options {
         Options {
             wake_word,
-            speech: Vec::new(),
+            ..Options::default()
         }
     }
 

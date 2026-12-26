@@ -29,24 +29,32 @@ pub const RESPONSE_FINISHED: u32 = 120;
 pub const ANNOUNCE_REQUEST: u32 = 119;
 pub const CONFIGURATION_REQUEST: u32 = 121;
 pub const CONFIGURATION_RESPONSE: u32 = 122;
+pub const SET_CONFIGURATION: u32 = 123;
 
 const FEATURE_VOICE_ASSISTANT: u64 = 1;
 const FEATURE_API_AUDIO: u64 = 4;
 #[cfg(feature = "announce")]
 const FEATURE_ANNOUNCE: u64 = 16;
+const FEATURE_WAKE_WORD_AUDIO: u64 = 128;
 const FEATURES: u64 = FEATURE_VOICE_ASSISTANT | FEATURE_API_AUDIO;
 
 const SUBSCRIBE_API_AUDIO: u64 = 1 | 4;
+const SUBSCRIBE_WAKE_WORD_AUDIO: u64 = 8;
 const REQUEST_USE_VAD: u64 = 1;
 
 const EVENT_ERROR: u64 = 0;
 const EVENT_RUN_START: u64 = 1;
 const EVENT_RUN_END: u64 = 2;
+const EVENT_STT_START: u64 = 3;
 const EVENT_STT_END: u64 = 4;
 const EVENT_INTENT_START: u64 = 5;
 const EVENT_TTS_START: u64 = 7;
 const EVENT_TTS_END: u64 = 8;
+const EVENT_WAKE_WORD_END: u64 = 10;
 const EVENT_STT_VAD_END: u64 = 12;
+const EVENT_WAKE_WORD_REJECTED: u64 = 13;
+
+const DUPLICATE_WAKE: &[u8] = b"duplicate_wake_up_detected";
 
 pub const SAMPLE_RATE: usize = 16_000;
 pub const FRAME_SAMPLES: usize = 512;
@@ -90,6 +98,35 @@ pub trait AudioSource: Send {
         all(feature = "panel-ring", opendot_ul9)
     ))]
     fn discard(&mut self);
+
+    fn queued(&self) -> u32 {
+        0
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WakeWord {
+    pub id: &'static str,
+    pub phrase: &'static str,
+    pub history: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WakeAudio {
+    pub bytes: u32,
+    pub probability: u8,
+    pub cutoff: u8,
+}
+
+pub struct Opening {
+    pub source: Box<dyn AudioSource>,
+    pub audio: WakeAudio,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Attention {
+    pub epoch: u64,
+    pub audio: bool,
 }
 
 type MakeSource = Box<dyn Fn(u32) -> Option<Box<dyn AudioSource>> + Send + Sync>;
@@ -355,6 +392,7 @@ pub struct Timing {
     pub silence: Duration,
     pub run: Duration,
     pub close: Duration,
+    pub verdict: Duration,
     #[cfg(any(
         feature = "simulated-peripherals",
         all(feature = "panel-ring", opendot_ul9)
@@ -381,6 +419,7 @@ impl Default for Timing {
             silence: Duration::from_secs(90),
             run: Duration::from_secs(32),
             close: Duration::from_millis(2500),
+            verdict: Duration::from_secs(4),
             #[cfg(any(
                 feature = "simulated-peripherals",
                 all(feature = "panel-ring", opendot_ul9)
@@ -397,6 +436,7 @@ impl Default for Timing {
 
 struct Client {
     id: u64,
+    wake_audio: bool,
     waker: Arc<UnixStream>,
 }
 
@@ -497,6 +537,10 @@ struct Inner {
     probe: Option<Probe>,
     run: u32,
     sent: u32,
+    wake_active: bool,
+    audio: Option<WakeAudio>,
+    lead: u32,
+    verdict: Option<Instant>,
 }
 
 impl Inner {
@@ -527,6 +571,7 @@ impl Inner {
         }
         self.source = None;
         self.capture = Capture::Waiting;
+        self.verdict = None;
         self.phase = phase;
         eprintln!(
             "voice: run {} {}, {why}, {} frames sent",
@@ -644,6 +689,25 @@ impl Inner {
         self.phrase = phrase;
         self.sent = 0;
         self.notice = false;
+        self.audio = None;
+        self.lead = 0;
+        self.verdict = None;
+    }
+
+    fn holds_wake_audio(&self) -> bool {
+        self.audio.is_some()
+            && match self.phase {
+                Phase::Starting { .. } | Phase::Requested { .. } => true,
+                Phase::Streaming { .. } => self.sent < self.lead,
+                _ => false,
+            }
+    }
+
+    fn keep_pace(&mut self, now: Instant, verdict: Duration) {
+        if self.audio.is_some() {
+            self.lead = self.source.as_ref().map_or(0, |source| source.queued());
+            self.verdict = Some(now + verdict);
+        }
     }
 
     fn close(&mut self) {
@@ -850,6 +914,7 @@ pub struct Voice {
     #[cfg(feature = "announce")]
     speaker: OnceLock<Arc<dyn Speaker>>,
     timers: OnceLock<Arc<Timers>>,
+    wake_word: OnceLock<WakeWord>,
     closing: OnceLock<Instant>,
     released: Condvar,
 }
@@ -912,11 +977,16 @@ impl Voice {
                 probe: None,
                 run: 0,
                 sent: 0,
+                wake_active: true,
+                audio: None,
+                lead: 0,
+                verdict: None,
             }),
             observer: OnceLock::new(),
             #[cfg(feature = "announce")]
             speaker: OnceLock::new(),
             timers: OnceLock::new(),
+            wake_word: OnceLock::new(),
             closing: OnceLock::new(),
             released: Condvar::new(),
         }
@@ -935,6 +1005,67 @@ impl Voice {
             timers.gate(open);
         }
         set
+    }
+
+    #[cfg_attr(
+        not(any(
+            test,
+            feature = "simulated-voice-input",
+            all(feature = "satellite", opendot_ul9)
+        )),
+        allow(dead_code)
+    )]
+    pub fn offer_wake_word(&self, wake_word: WakeWord) -> bool {
+        self.wake_word.set(wake_word).is_ok()
+    }
+
+    #[cfg_attr(not(feature = "simulated-voice-input"), allow(dead_code))]
+    pub fn wake_history(&self) -> usize {
+        self.wake_word.get().map_or(0, |word| word.history)
+    }
+
+    fn configuration(&self) -> Vec<u8> {
+        let Some(word) = self.wake_word.get() else {
+            return Vec::new();
+        };
+        let available = Message::default()
+            .string(1, word.id)
+            .string(2, word.phrase)
+            .string(3, "en");
+        let mut response = Message::default().bytes(1, &available.into_bytes());
+        if self.lock().wake_active {
+            response = response.string(2, word.id);
+        }
+        response.uint(3, 1).into_bytes()
+    }
+
+    fn configure(&self, id: u64, payload: &[u8]) -> io::Result<()> {
+        let mut asked = Vec::new();
+        for field in Fields::new(payload) {
+            if let (1, value) = field.map_err(malformed)? {
+                let Value::Bytes(name) = value else {
+                    return Err(malformed(FrameError::WireType));
+                };
+                asked.push(name);
+            }
+        }
+        let Some(word) = self.wake_word.get() else {
+            return Ok(());
+        };
+        let mut inner = self.lock();
+        let waits = inner.waiting.as_ref().is_some_and(|w| w.client.id == id);
+        if !inner.owned_by(id) && !waits {
+            eprintln!("voice: wake word choice ignored, the client is not subscribed");
+            return Ok(());
+        }
+        let active = asked.contains(&word.id.as_bytes());
+        if active != inner.wake_active {
+            inner.wake_active = active;
+            inner.epoch += 1;
+            let state = if active { "on" } else { "off" };
+            eprintln!("voice: wake word {:?} {state}", word.id);
+        }
+        Ok(())
     }
 
     pub fn occupied(&self) -> bool {
@@ -1115,6 +1246,9 @@ impl Voice {
         if self.timers.get().is_some() {
             features |= timers::FEATURE;
         }
+        if self.wake_word.get().is_some() {
+            features |= FEATURE_WAKE_WORD_AUDIO;
+        }
         features
     }
 
@@ -1231,17 +1365,23 @@ impl Voice {
     }
 
     pub fn start(&self, frames: u32) -> Result<(), Refused> {
-        self.begin(self.lock(), frames, None)
+        self.begin(self.lock(), frames, None, || None)
+    }
+
+    #[cfg(test)]
+    pub fn listening(&self) -> Option<u64> {
+        self.attention().map(|attention| attention.epoch)
     }
 
     #[cfg_attr(not(feature = "simulated-voice-input"), allow(dead_code))]
-    pub fn listening(&self) -> Option<u64> {
+    pub fn attention(&self) -> Option<Attention> {
         let inner = self.lock();
         let generation = self.generation();
         let ready = inner.mute() == Mute::Off
             && inner.ring_ready()
             && inner.owner.is_some()
             && inner.waiting.is_none()
+            && inner.wake_active
             && inner.phase == Phase::Idle
             && !inner.reconnecting()
             && !inner.responding
@@ -1249,11 +1389,28 @@ impl Voice {
             && !self.playing()
             && self.quiet()
             && self.healthy();
-        ready.then_some(inner.epoch.wrapping_add(generation))
+        ready.then(|| Attention {
+            epoch: inner.epoch.wrapping_add(generation),
+            audio: self.sends_wake_audio(&inner),
+        })
+    }
+
+    fn sends_wake_audio(&self, inner: &Inner) -> bool {
+        self.wake_word.get().is_some() && inner.owner.as_ref().is_some_and(|owner| owner.wake_audio)
+    }
+
+    #[cfg(test)]
+    pub fn wake(&self, epoch: u64, phrase: &'static str) -> Result<(), Refused> {
+        self.wake_with(epoch, phrase, || None)
     }
 
     #[cfg_attr(not(feature = "simulated-voice-input"), allow(dead_code))]
-    pub fn wake(&self, epoch: u64, phrase: &'static str) -> Result<(), Refused> {
+    pub fn wake_with(
+        &self,
+        epoch: u64,
+        phrase: &'static str,
+        open: impl FnOnce() -> Option<Opening>,
+    ) -> Result<(), Refused> {
         let inner = self.lock();
         if inner.waiting.is_some()
             || inner.responding
@@ -1267,7 +1424,10 @@ impl Voice {
         if self.dismiss(Dismissal::WakeWord) {
             return Err(Refused::Dismissed);
         }
-        self.begin(inner, MAX_FRAMES, Some(phrase))
+        let wanted = self.sends_wake_audio(&inner);
+        self.begin(inner, MAX_FRAMES, Some(phrase), || {
+            wanted.then(open).flatten()
+        })
     }
 
     fn admit(&self, inner: &Inner, frames: u32) -> Result<(), Refused> {
@@ -1310,6 +1470,7 @@ impl Voice {
         mut inner: Locked<'_>,
         frames: u32,
         phrase: Option<&'static str>,
+        open: impl FnOnce() -> Option<Opening>,
     ) -> Result<(), Refused> {
         self.admit(&inner, frames)?;
         if inner.phase != Phase::Idle {
@@ -1337,8 +1498,15 @@ impl Voice {
         if !self.healthy() {
             return Err(Refused::OutputFailed);
         }
-        let source = (self.make_source)(frames).ok_or(Refused::InputClosed)?;
+        let (source, audio) = match open() {
+            Some(Opening { source, audio }) => (source, Some(audio)),
+            None => (
+                (self.make_source)(frames).ok_or(Refused::InputClosed)?,
+                None,
+            ),
+        };
         inner.enter(phrase);
+        inner.audio = audio;
         self.open(&mut inner, source);
         #[cfg(feature = "announce")]
         if let Some(speaker) = self.speaker.get() {
@@ -1422,7 +1590,7 @@ impl Voice {
             if self.dismiss(Dismissal::Action) {
                 return Err(Refused::Dismissed);
             }
-            self.begin(inner, MAX_FRAMES, None)
+            self.begin(inner, MAX_FRAMES, None, || None)
         } else {
             self.stop_locked(inner);
             Ok(())
@@ -1564,14 +1732,21 @@ impl Voice {
         } else {
             ring.checked = Some(at.min(now));
             if first {
-                if let Some(source) = &mut inner.source {
+                let kept = inner.audio.is_some();
+                if let Some(source) = inner.source.as_mut().filter(|_| !kept) {
                     source.discard();
                 }
                 if let Phase::Streaming { started } = &mut inner.phase {
                     *started = now;
+                    inner.keep_pace(now, self.timing.verdict);
                 }
+                let earlier = if kept {
+                    "the wake word before it is sent for the check"
+                } else {
+                    "earlier audio discarded"
+                };
                 eprintln!(
-                    "voice: run {run} blue written after {} ms, earlier audio discarded",
+                    "voice: run {run} blue written after {} ms, {earlier}",
                     (now - since).as_millis()
                 );
             }
@@ -1713,13 +1888,24 @@ impl Voice {
         !mem::take(&mut inner.unanswered)
     }
 
-    fn claim(&self, id: u64, waker: &Arc<UnixStream>) {
+    fn claim(&self, id: u64, waker: &Arc<UnixStream>, wake_audio: bool) {
         let mut inner = self.lock();
-        if inner.owned_by(id) || self.closing().is_some() {
+        if self.closing().is_some() {
+            return;
+        }
+        if let Some(owner) = inner.owner.as_mut().filter(|owner| owner.id == id) {
+            if owner.wake_audio != wake_audio {
+                owner.wake_audio = wake_audio;
+                inner.epoch += 1;
+                if !wake_audio && inner.holds_wake_audio() {
+                    inner.cancel("the client no longer asks for the wake word");
+                }
+            }
             return;
         }
         let client = Client {
             id,
+            wake_audio,
             waker: Arc::clone(waker),
         };
         if inner.owner.is_none() {
@@ -1772,9 +1958,9 @@ impl Voice {
                     inner.source = Some(source);
                 }
                 inner.probe.take_if(|probe| !probe.sent);
-                inner.phase = Phase::Streaming {
-                    started: Instant::now(),
-                };
+                let started = Instant::now();
+                inner.phase = Phase::Streaming { started };
+                inner.keep_pace(started, self.timing.verdict);
                 eprintln!("voice: run {} streaming", inner.run);
             }
             Phase::Streaming { .. } | Phase::AwaitingEnd { .. } if error || port != 0 => {
@@ -1829,7 +2015,7 @@ impl Voice {
         Ok(None)
     }
 
-    fn event(&self, id: u64, kind: u64) -> bool {
+    fn event(&self, id: u64, kind: u64, duplicate: bool) -> bool {
         let mut inner = self.lock();
         #[cfg(all(feature = "ul9-button", not(feature = "ul9-improv"), opendot_ul9))]
         if inner.owned_by(id)
@@ -1894,7 +2080,22 @@ impl Voice {
                     inner.settle(drain, "ended before the response");
                 }
             }
+            (EVENT_ERROR, Phase::Requested { .. } | Phase::Streaming { .. })
+                if duplicate && inner.audio.is_some() =>
+            {
+                let deadline = Instant::now() + self.timing.drain;
+                let why = "another satellite answers";
+                inner.settle(Phase::AwaitingEnd { deadline }, why);
+            }
             (EVENT_ERROR, _) => inner.abort("the client reported an error"),
+            (EVENT_WAKE_WORD_REJECTED, Phase::Requested { .. } | Phase::Streaming { .. })
+                if inner.audio.is_some() =>
+            {
+                let deadline = Instant::now() + self.timing.drain;
+                let why = "the client did not confirm the wake word";
+                inner.settle(Phase::AwaitingEnd { deadline }, why);
+            }
+            (EVENT_WAKE_WORD_END | EVENT_STT_START, _) => inner.verdict = None,
             (
                 EVENT_STT_VAD_END | EVENT_STT_END | EVENT_INTENT_START | EVENT_TTS_START,
                 Phase::Requested { .. } | Phase::Streaming { .. },
@@ -2026,7 +2227,11 @@ impl Voice {
                     if inner.responding || !outlet.writable()? {
                         return Ok(Wait::writable(deadline.min(now + self.timing.frame)));
                     }
-                    outlet.send(RUN_REQUEST, &run_request(inner.phrase))?;
+                    let mut request = run_request(inner.phrase);
+                    if let (Some(word), Some(audio)) = (self.wake_word.get(), &inner.audio) {
+                        request.extend(wake_fields(word, audio));
+                    }
+                    outlet.send(RUN_REQUEST, &request)?;
                     inner.unanswered = true;
                     inner.ended = false;
                     inner.started = false;
@@ -2048,8 +2253,14 @@ impl Voice {
                 Phase::AwaitingEnd { deadline } => {
                     return Ok(Wait::until(deadline));
                 }
+                Phase::Streaming { .. } if inner.verdict.is_some_and(|until| now >= until) => {
+                    inner.abort("no verdict on the wake word");
+                }
                 Phase::Streaming { started } => {
-                    let due = started + self.timing.frame * inner.sent;
+                    let live = inner.sent.saturating_sub(inner.lead);
+                    let early = inner.sent - live;
+                    let due = started + self.timing.frame * live;
+                    let late = due + self.timing.frame * early / 2 + self.timing.lag;
                     if now < due {
                         return Ok(Wait::until(due));
                     }
@@ -2057,7 +2268,7 @@ impl Voice {
                         inner.abort("the run is too long");
                         continue;
                     }
-                    if now - due > self.timing.lag {
+                    if now > late {
                         inner.abort("the connection is too slow");
                         continue;
                     }
@@ -2065,7 +2276,7 @@ impl Voice {
                         return Ok(Wait::until(limit));
                     }
                     if !outlet.writable()? {
-                        return Ok(Wait::writable(due + self.timing.lag));
+                        return Ok(Wait::writable(late));
                     }
                     let mut frame = [0u8; FRAME_BYTES];
                     let read = inner
@@ -2104,7 +2315,8 @@ impl Voice {
                     outlet.send(AUDIO, &message)?;
                     if matches!(read, Supply::Frame) {
                         inner.sent += 1;
-                        return Ok(Wait::until(started + self.timing.frame * inner.sent));
+                        let live = inner.sent.saturating_sub(inner.lead);
+                        return Ok(Wait::until(started + self.timing.frame * live));
                     }
                     let deadline = now + self.timing.end;
                     inner.settle(Phase::AwaitingEnd { deadline }, "the source is empty");
@@ -2366,7 +2578,8 @@ impl Link<'_> {
                 } else if flags & SUBSCRIBE_API_AUDIO == 0 {
                     eprintln!("voice: subscription ignored, the client does not take API audio");
                 } else {
-                    self.voice.claim(self.id, &self.waker);
+                    let wake_audio = flags & SUBSCRIBE_WAKE_WORD_AUDIO != 0;
+                    self.voice.claim(self.id, &self.waker, wake_audio);
                 }
                 Ok(None)
             }
@@ -2376,7 +2589,8 @@ impl Link<'_> {
             }
             EVENT_RESPONSE => {
                 let [event] = numbers(payload, [1])?;
-                if !self.voice.event(self.id, event) {
+                let duplicate = event == EVENT_ERROR && is_duplicate(payload)?;
+                if !self.voice.event(self.id, event, duplicate) {
                     return Ok(None);
                 }
                 #[cfg(feature = "announce")]
@@ -2389,7 +2603,8 @@ impl Link<'_> {
             timers::EVENT => self.voice.timer(self.id, payload).map(|()| None),
             #[cfg(feature = "announce")]
             ANNOUNCE_REQUEST => self.voice.announce(self.id, payload, self.order()),
-            CONFIGURATION_REQUEST => Ok(Some((CONFIGURATION_RESPONSE, Vec::new()))),
+            CONFIGURATION_REQUEST => Ok(Some((CONFIGURATION_RESPONSE, self.voice.configuration()))),
+            SET_CONFIGURATION => self.voice.configure(self.id, payload).map(|()| None),
             _ => Ok(None),
         }
     }
@@ -2415,9 +2630,8 @@ fn numbers<const N: usize>(payload: &[u8], wanted: [u32; N]) -> io::Result<[u64;
     Ok(found)
 }
 
-#[cfg(feature = "announce")]
-fn answer_url(payload: &[u8]) -> io::Result<Option<&str>> {
-    let mut url = None;
+fn event_data<'a>(payload: &'a [u8], wanted: &[u8]) -> io::Result<Option<&'a [u8]>> {
+    let mut found = None;
     for field in Fields::new(payload) {
         let (2, Value::Bytes(data)) = field.map_err(malformed)? else {
             continue;
@@ -2430,13 +2644,23 @@ fn answer_url(payload: &[u8]) -> io::Result<Option<&str>> {
                 _ => {}
             }
         }
-        if name == b"url" {
-            url = std::str::from_utf8(value)
-                .ok()
-                .filter(|url| !url.is_empty());
+        if name == wanted {
+            found = Some(value);
         }
     }
-    Ok(url)
+    Ok(found)
+}
+
+fn is_duplicate(payload: &[u8]) -> io::Result<bool> {
+    Ok(event_data(payload, b"code")? == Some(DUPLICATE_WAKE))
+}
+
+#[cfg(feature = "announce")]
+fn answer_url(payload: &[u8]) -> io::Result<Option<&str>> {
+    let url = event_data(payload, b"url")?;
+    Ok(url
+        .and_then(|url| std::str::from_utf8(url).ok())
+        .filter(|url| !url.is_empty()))
 }
 
 #[cfg(feature = "announce")]
@@ -2479,22 +2703,31 @@ fn run_request(phrase: Option<&str>) -> Vec<u8> {
     .into_bytes()
 }
 
+fn wake_fields(word: &WakeWord, audio: &WakeAudio) -> Vec<u8> {
+    Message::default()
+        .string(6, word.id)
+        .uint(7, u64::from(audio.bytes))
+        .float(8, f32::from(audio.probability) / 255.0)
+        .float(9, f32::from(audio.cutoff) / 255.0)
+        .into_bytes()
+}
+
 fn event_name(kind: u64) -> &'static str {
     match kind {
         EVENT_ERROR => "error",
         1 => "run-start",
         EVENT_RUN_END => "run-end",
-        3 => "stt-start",
+        EVENT_STT_START => "stt-start",
         EVENT_STT_END => "stt-end",
         EVENT_INTENT_START => "intent-start",
         6 => "intent-end",
         EVENT_TTS_START => "tts-start",
         EVENT_TTS_END => "tts-end",
         9 => "wake-word-start",
-        10 => "wake-word-end",
+        EVENT_WAKE_WORD_END => "wake-word-end",
         11 => "stt-vad-start",
         EVENT_STT_VAD_END => "stt-vad-end",
-        13 => "wake-word-rejected",
+        EVENT_WAKE_WORD_REJECTED => "wake-word-rejected",
         98 => "tts-stream-start",
         99 => "tts-stream-end",
         100 => "intent-progress",
@@ -2579,7 +2812,7 @@ pub(crate) mod tests {
     const PONG: u32 = 8;
     const DEVICE_INFO: u16 = 9;
 
-    fn timing() -> Timing {
+    pub(crate) fn timing() -> Timing {
         Timing {
             frame: Duration::from_millis(5),
             response: Duration::from_secs(5),
@@ -2592,6 +2825,7 @@ pub(crate) mod tests {
             silence: Duration::from_secs(5),
             run: Duration::from_secs(30),
             close: Duration::from_secs(5),
+            verdict: Duration::from_secs(5),
             #[cfg(any(
                 feature = "simulated-peripherals",
                 all(feature = "panel-ring", opendot_ul9)
@@ -2605,7 +2839,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn serve(timing: Timing) -> (Arc<Voice>, SocketAddr) {
+    pub(crate) fn serve(timing: Timing) -> (Arc<Voice>, SocketAddr) {
         let voice = Arc::new(Voice::with_timing(timing));
         let mut config = noise_config();
         config.voice = Some(Arc::clone(&voice));
@@ -4643,6 +4877,692 @@ pub(crate) mod tests {
 
         fn send_first(&mut self, kind: u32, payload: &[u8]) -> io::Result<()> {
             self.send(kind, payload)
+        }
+    }
+
+    mod wake_word_audio {
+        use super::*;
+        use std::collections::VecDeque;
+
+        const WORD: WakeWord = WakeWord {
+            id: "okay_nabu",
+            phrase: "Okay Nabu",
+            history: 24_000,
+        };
+        const HEARD: WakeAudio = WakeAudio {
+            bytes: 40_000,
+            probability: 250,
+            cutoff: 247,
+        };
+        const BOTH: u64 = 1 | 8;
+
+        struct Queue {
+            waiting: VecDeque<[u8; FRAME_BYTES]>,
+            live: u32,
+        }
+
+        impl AudioSource for Queue {
+            fn read(&mut self, frame: &mut [u8; FRAME_BYTES]) -> Supply {
+                match self.waiting.pop_front() {
+                    Some(next) => *frame = next,
+                    None if self.live == 0 => return Supply::End,
+                    None => {
+                        self.live -= 1;
+                        frame.fill(0xEE);
+                    }
+                }
+                Supply::Frame
+            }
+
+            fn capture(&self) -> Capture {
+                Capture::Running
+            }
+
+            #[cfg(any(
+                feature = "simulated-peripherals",
+                all(feature = "panel-ring", opendot_ul9)
+            ))]
+            fn discard(&mut self) {
+                self.waiting.clear();
+            }
+
+            fn queued(&self) -> u32 {
+                self.waiting.len() as u32
+            }
+        }
+
+        fn opening(history: u8, live: u32) -> Opening {
+            Opening {
+                source: Box::new(Queue {
+                    waiting: (0..history).map(|n| [n; FRAME_BYTES]).collect(),
+                    live,
+                }),
+                audio: HEARD,
+            }
+        }
+
+        fn offering(timing: Timing, flags: u64) -> (Arc<Voice>, SocketAddr, NoiseClient) {
+            let (voice, addr) = serve(timing);
+            assert!(voice.offer_wake_word(WORD));
+            assert!(!voice.offer_wake_word(WORD));
+            let mut client = connect(addr);
+            subscribe(&mut client, flags);
+            voice.set_mute(Mute::Off);
+            (voice, addr, client)
+        }
+
+        fn wake(voice: &Voice, history: u8, live: u32) {
+            let attention = voice.attention().unwrap();
+            voice
+                .wake_with(attention.epoch, WORD.phrase, || {
+                    Some(opening(history, live))
+                })
+                .unwrap();
+        }
+
+        fn configure(client: &mut NoiseClient, words: &[&str]) {
+            let request = words
+                .iter()
+                .fold(Message::default(), |m, word| m.string(1, word));
+            client.send(SET_CONFIGURATION as u16, &request.into_bytes());
+            sync(client);
+        }
+
+        fn active(client: &mut NoiseClient) -> Vec<Vec<u8>> {
+            client.send(CONFIGURATION_REQUEST as u16, &[]);
+            let response = client.expect(CONFIGURATION_RESPONSE);
+            Fields::new(&response)
+                .filter_map(|field| match field.unwrap() {
+                    (2, Value::Bytes(id)) => Some(id.to_vec()),
+                    _ => None,
+                })
+                .collect()
+        }
+
+        fn error(client: &mut NoiseClient, code: &str) {
+            let data = Message::default().string(1, "code").string(2, code);
+            let event = Message::default()
+                .uint(1, EVENT_ERROR)
+                .bytes(2, &data.into_bytes());
+            client.send(EVENT_RESPONSE as u16, &event.into_bytes());
+        }
+
+        fn ask_again(client: &mut NoiseClient, flags: u64) {
+            let request = Message::default().bool(1, true).uint(2, flags);
+            client.send(SUBSCRIBE_REQUEST as u16, &request.into_bytes());
+        }
+
+        fn wake_request() -> Vec<u8> {
+            let mut request = run_request(Some("Okay Nabu"));
+            request.extend([0x32, 9]);
+            request.extend(b"okay_nabu");
+            request.extend([0x38, 0xC0, 0xB8, 0x02, 0x45]);
+            request.extend((250.0f32 / 255.0).to_le_bytes());
+            request.push(0x4D);
+            request.extend((247.0f32 / 255.0).to_le_bytes());
+            request
+        }
+
+        fn answered(client: &mut NoiseClient) {
+            assert_eq!(client.expect(RUN_REQUEST), wake_request());
+            client.send(RUN_RESPONSE as u16, &[]);
+        }
+
+        #[test]
+        fn the_request_carries_the_word_and_the_length_of_the_audio_before_it() {
+            let (voice, _, mut client) = offering(timing(), BOTH);
+            assert!(voice.attention().unwrap().audio);
+            wake(&voice, 3, 2);
+            answered(&mut client);
+            for n in 0..3 {
+                assert_eq!(audio(&client.expect(AUDIO)).unwrap(), [n; FRAME_BYTES]);
+            }
+            for _ in 0..2 {
+                assert_eq!(audio(&client.expect(AUDIO)).unwrap(), [0xEE; FRAME_BYTES]);
+            }
+            assert_eq!(client.expect(AUDIO), [0x10, 1]);
+            event(&mut client, EVENT_WAKE_WORD_END);
+            event(&mut client, EVENT_RUN_END);
+            wait_phase(&voice, "idle");
+        }
+
+        #[test]
+        fn a_client_that_does_not_ask_gets_the_run_it_always_got() {
+            let (voice, _, mut client) = offering(timing(), 4);
+            let attention = voice.attention().unwrap();
+            assert!(!attention.audio);
+            voice
+                .wake_with(attention.epoch, WORD.phrase, || Some(opening(9, 0)))
+                .unwrap();
+            assert_eq!(client.expect(RUN_REQUEST), run_request(Some("Okay Nabu")));
+            client.send(RUN_RESPONSE as u16, &[]);
+            assert_eq!(audio(&client.expect(AUDIO)).unwrap(), expected(1)[0]);
+            assert!(voice.lock().verdict.is_none());
+            assert_eq!(voice.lock().lead, 0);
+        }
+
+        #[test]
+        fn without_the_option_nothing_is_offered_and_nothing_changes() {
+            let (voice, _, mut client) = ready(timing());
+            assert_eq!(voice.features() & FEATURE_WAKE_WORD_AUDIO, 0);
+            assert_eq!(voice.wake_history(), 0);
+            subscribe(&mut client, BOTH);
+            assert!(!voice.attention().unwrap().audio);
+            client.send(CONFIGURATION_REQUEST as u16, &[]);
+            assert!(client.expect(CONFIGURATION_RESPONSE).is_empty());
+            configure(&mut client, &[]);
+            assert!(voice.attention().is_some());
+            full_run(&voice, &mut client, 2);
+        }
+
+        #[test]
+        fn an_offered_word_is_advertised_and_described() {
+            let (voice, _, mut client) = offering(timing(), BOTH);
+            assert_eq!(voice.wake_history(), 24_000);
+            client.send(DEVICE_INFO, &[]);
+            let info = client.expect(10);
+            let flags = Fields::new(&info).find_map(|field| match field.unwrap() {
+                (17, Value::Varint(flags)) => Some(flags),
+                _ => None,
+            });
+            assert_eq!(flags, Some(5 | 128));
+            client.send(CONFIGURATION_REQUEST as u16, &[]);
+            let mut wanted = vec![0x0A, 26, 0x0A, 9];
+            wanted.extend(b"okay_nabu");
+            wanted.extend([0x12, 9]);
+            wanted.extend(b"Okay Nabu");
+            wanted.extend([0x1A, 2]);
+            wanted.extend(b"en");
+            wanted.extend([0x12, 9]);
+            wanted.extend(b"okay_nabu");
+            wanted.extend([0x18, 1]);
+            assert_eq!(client.expect(CONFIGURATION_RESPONSE), wanted);
+        }
+
+        #[test]
+        fn the_button_sends_no_earlier_audio() {
+            let (voice, _, mut client) = offering(timing(), BOTH);
+            full_run(&voice, &mut client, 2);
+            assert!(voice.lock().audio.is_none());
+            wake(&voice, 3, 0);
+            answered(&mut client);
+            for n in 0..3 {
+                assert_eq!(audio(&client.expect(AUDIO)).unwrap(), [n; FRAME_BYTES]);
+            }
+            assert_eq!(client.expect(AUDIO), [0x10, 1]);
+            event(&mut client, EVENT_RUN_END);
+            wait_phase(&voice, "idle");
+            full_run(&voice, &mut client, 2);
+            assert!(voice.lock().audio.is_none());
+        }
+
+        #[test]
+        fn an_opening_that_fails_starts_a_plain_run() {
+            let (voice, _, mut client) = offering(timing(), BOTH);
+            let attention = voice.attention().unwrap();
+            voice
+                .wake_with(attention.epoch, WORD.phrase, || None)
+                .unwrap();
+            assert_eq!(client.expect(RUN_REQUEST), run_request(Some("Okay Nabu")));
+        }
+
+        #[test]
+        fn a_stale_decision_opens_nothing() {
+            let (voice, _, _client) = offering(timing(), BOTH);
+            let attention = voice.attention().unwrap();
+            voice.set_mute(Mute::On);
+            voice.set_mute(Mute::Off);
+            let refused = voice.wake_with(attention.epoch, WORD.phrase, || panic!("opened"));
+            assert_eq!(refused, Err(Refused::Outdated));
+        }
+
+        #[test]
+        fn a_repeated_subscription_changes_the_flag_only_and_ends_what_was_heard() {
+            let (voice, _, mut client) = offering(timing(), BOTH);
+            let first = voice.attention().unwrap();
+            subscribe(&mut client, BOTH);
+            assert_eq!(voice.attention(), Some(first));
+            subscribe(&mut client, 1);
+            let second = voice.attention().unwrap();
+            assert!(!second.audio);
+            assert_ne!(second.epoch, first.epoch);
+            subscribe(&mut client, BOTH);
+            let third = voice.attention().unwrap();
+            assert!(third.audio);
+            assert_ne!(third.epoch, second.epoch);
+            assert!(voice.status().subscribed);
+            expect_silence(&mut client);
+        }
+
+        #[test]
+        fn withdrawing_the_request_ends_a_run_that_still_holds_the_word() {
+            let (voice, _, mut client) = offering(timing(), BOTH);
+            wake(&voice, 3, 20);
+            assert_eq!(client.expect(RUN_REQUEST), wake_request());
+            ask_again(&mut client, 1);
+            assert!(client.expect(RUN_REQUEST).is_empty());
+            client.send(RUN_RESPONSE as u16, &[]);
+            assert!(client.expect(RUN_REQUEST).is_empty());
+            expect_silence(&mut client);
+            assert_eq!(voice.status().sent, 0);
+            event(&mut client, EVENT_RUN_END);
+            wait_phase(&voice, "idle");
+
+            subscribe(&mut client, BOTH);
+            wake(&voice, 1, 20);
+            answered(&mut client);
+            for _ in 0..3 {
+                client.expect(AUDIO);
+            }
+            ask_again(&mut client, BOTH);
+            ask_again(&mut client, 1);
+            for _ in 3..21 {
+                if client.receive().unwrap().0 != AUDIO {
+                    panic!("the run ended");
+                }
+            }
+        }
+
+        #[test]
+        fn a_waiting_client_brings_its_own_request() {
+            for flags in [1, BOTH] {
+                let mut quick = timing();
+                quick.claim = Duration::from_millis(100);
+                let (voice, addr, first) = offering(quick, BOTH ^ flags ^ 1);
+                let mut second = connect(addr);
+                let request = Message::default().bool(1, true).uint(2, flags);
+                second.send(SUBSCRIBE_REQUEST as u16, &request.into_bytes());
+                drop(first);
+                sync(&mut second);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !voice.status().subscribed || voice.lock().waiting.is_some() {
+                    assert!(Instant::now() < deadline);
+                    thread::sleep(Duration::from_millis(1));
+                }
+                assert_eq!(voice.attention().unwrap().audio, flags == BOTH);
+            }
+        }
+
+        #[test]
+        fn the_client_switches_the_word_off_and_on() {
+            let (voice, addr, mut client) = offering(timing(), BOTH);
+            let first = voice.attention().unwrap();
+            configure(&mut client, &["okay_nabu"]);
+            assert_eq!(voice.attention(), Some(first));
+            for off in [&[][..], &["hey_jarvis"], &["Okay_Nabu", "okay_nab"]] {
+                configure(&mut client, off);
+                assert_eq!(voice.attention(), None);
+                assert!(active(&mut client).is_empty());
+                let refused = voice.wake_with(first.epoch, WORD.phrase, || panic!("opened"));
+                assert_eq!(refused, Err(Refused::Outdated));
+                configure(&mut client, &["hey_jarvis", "okay_nabu"]);
+                assert_eq!(active(&mut client), [b"okay_nabu"]);
+                assert_ne!(voice.attention().unwrap().epoch, first.epoch);
+            }
+            configure(&mut client, &[]);
+            full_run(&voice, &mut client, 2);
+
+            let mut stranger = connect(addr);
+            configure(&mut stranger, &["okay_nabu"]);
+            assert_eq!(voice.attention(), None);
+            drop(client);
+            let mut next = connect(addr);
+            subscribe(&mut next, BOTH);
+            assert!(active(&mut next).is_empty());
+        }
+
+        #[test]
+        fn a_broken_choice_closes_the_connection() {
+            let (voice, _, mut client) = offering(timing(), BOTH);
+            client.send(SET_CONFIGURATION as u16, &[0x0A, 200, 1]);
+            assert!(client.receive().is_none());
+            assert!(voice.attention().is_none());
+        }
+
+        #[test]
+        fn a_rejected_word_ends_the_run_quietly() {
+            for early in [true, false] {
+                let (voice, _, mut client) = offering(timing(), BOTH);
+                wake(&voice, 3, MAX_FRAMES);
+                assert_eq!(client.expect(RUN_REQUEST), wake_request());
+                if early {
+                    event(&mut client, EVENT_WAKE_WORD_REJECTED);
+                    wait_phase(&voice, "awaiting the end");
+                    client.send(RUN_RESPONSE as u16, &[]);
+                } else {
+                    client.send(RUN_RESPONSE as u16, &[]);
+                    client.expect(AUDIO);
+                    event(&mut client, EVENT_WAKE_WORD_REJECTED);
+                    wait_phase(&voice, "awaiting the end");
+                }
+                assert!(voice.lock().source.is_none());
+                let status = voice.status();
+                assert!(!voice.lock().notice);
+                #[cfg(any(
+                    feature = "simulated-peripherals",
+                    all(feature = "panel-ring", opendot_ul9)
+                ))]
+                assert_eq!(status.failures, 0);
+                for _ in u32::from(!early)..status.sent {
+                    client.expect(AUDIO);
+                }
+                event(&mut client, EVENT_RUN_END);
+                wait_phase(&voice, "idle");
+                expect_silence(&mut client);
+                assert!(voice.attention().is_some());
+                full_run(&voice, &mut client, 2);
+            }
+        }
+
+        #[test]
+        fn another_satellite_that_answers_is_no_failure() {
+            for (code, phase) in [
+                ("duplicate_wake_up_detected", "awaiting the end"),
+                ("stt-stream-failed", "draining"),
+                ("duplicate_wake_up_detected2", "draining"),
+            ] {
+                let (voice, _, mut client) = offering(timing(), BOTH);
+                wake(&voice, 2, MAX_FRAMES);
+                answered(&mut client);
+                client.expect(AUDIO);
+                error(&mut client, code);
+                wait_phase(&voice, phase);
+                assert!(voice.lock().source.is_none());
+                assert_eq!(voice.lock().notice, phase == "draining");
+            }
+            let (voice, _, mut client) = offering(timing(), BOTH);
+            voice.start(MAX_FRAMES).unwrap();
+            accept(&mut client);
+            client.expect(AUDIO);
+            error(&mut client, "duplicate_wake_up_detected");
+            wait_phase(&voice, "draining");
+        }
+
+        #[test]
+        fn a_rejection_outside_a_checked_run_means_nothing() {
+            let (voice, _, mut client) = offering(timing(), BOTH);
+            event(&mut client, EVENT_WAKE_WORD_REJECTED);
+            sync(&mut client);
+            assert_eq!(voice.status().phase, "idle");
+            voice.start(20).unwrap();
+            accept(&mut client);
+            event(&mut client, EVENT_WAKE_WORD_REJECTED);
+            for _ in 0..20 {
+                assert!(audio(&client.expect(AUDIO)).is_some());
+            }
+            assert_eq!(client.expect(AUDIO), [0x10, 1]);
+        }
+
+        #[test]
+        fn a_missing_verdict_closes_the_microphone() {
+            let verdicts = [
+                None,
+                Some(EVENT_RUN_START),
+                Some(EVENT_WAKE_WORD_END),
+                Some(EVENT_STT_START),
+            ];
+            for verdict in verdicts {
+                let mut quick = timing();
+                quick.verdict = Duration::from_millis(300);
+                let (voice, _, mut client) = offering(quick, BOTH);
+                wake(&voice, 2, MAX_FRAMES);
+                answered(&mut client);
+                let asked = Instant::now();
+                if let Some(kind) = verdict {
+                    event(&mut client, kind);
+                }
+                thread::sleep(Duration::from_millis(200));
+                assert_eq!(voice.status().phase, "streaming");
+                let accepted = verdict.is_some_and(|kind| kind != EVENT_RUN_START);
+                thread::sleep(Duration::from_millis(500).saturating_sub(asked.elapsed()));
+                assert_eq!(voice.status().phase == "streaming", accepted);
+                assert_eq!(voice.lock().source.is_some(), accepted);
+            }
+        }
+
+        #[test]
+        fn the_word_is_sent_at_once_and_the_rest_at_the_pace_of_speech() {
+            let mut slow = timing();
+            slow.frame = Duration::from_millis(20);
+            let (voice, _, mut client) = offering(slow, BOTH);
+            wake(&voice, 46, 50);
+            answered(&mut client);
+            let started = Instant::now();
+            let times: Vec<_> = (0..96)
+                .map(|_| {
+                    client.expect(AUDIO);
+                    started.elapsed()
+                })
+                .collect();
+            assert!(times[45] < Duration::from_millis(400), "{:?}", times[45]);
+            let live = times[95] - times[45];
+            assert!(live >= Duration::from_millis(900), "{live:?}");
+            assert!(live <= Duration::from_millis(1500), "{live:?}");
+        }
+
+        #[test]
+        fn a_slow_client_gets_time_for_the_word_but_not_without_end() {
+            let mut slow = timing();
+            slow.frame = Duration::from_millis(10);
+            slow.lag = Duration::from_millis(100);
+            let voice = Voice::with_timing(slow);
+            voice.offer_wake_word(WORD);
+            let link = attach(&voice, BOTH);
+            voice.set_mute(Mute::Off);
+            wake(&voice, 40, MAX_FRAMES);
+            let mut sent = Sent::default();
+            voice.step(link.id, &mut sent).unwrap();
+            link.receive(RUN_RESPONSE, &[]).unwrap();
+            for _ in 0..40 {
+                voice.step(link.id, &mut sent).unwrap();
+            }
+            assert_eq!(voice.status().sent, 40);
+            thread::sleep(Duration::from_millis(200));
+            voice.step(link.id, &mut sent).unwrap();
+            assert_eq!(voice.status().sent, 41);
+            thread::sleep(Duration::from_millis(200));
+            voice.step(link.id, &mut sent).unwrap();
+            assert_eq!(voice.status().sent, 41);
+            assert!(voice.lock().source.is_none());
+        }
+
+        #[derive(Default)]
+        struct Sent(Vec<(u32, Vec<u8>)>);
+
+        impl Outlet for Sent {
+            fn writable(&self) -> io::Result<bool> {
+                Ok(true)
+            }
+
+            fn send(&mut self, kind: u32, payload: &[u8]) -> io::Result<()> {
+                self.0.push((kind, payload.to_vec()));
+                Ok(())
+            }
+
+            fn send_first(&mut self, kind: u32, payload: &[u8]) -> io::Result<()> {
+                self.send(kind, payload)
+            }
+        }
+
+        fn attach(voice: &Voice, flags: u64) -> Link<'_> {
+            let link = voice.attach().unwrap();
+            ask(&link, flags);
+            link
+        }
+
+        fn ask(link: &Link<'_>, flags: u64) {
+            let request = Message::default().bool(1, true).uint(2, flags).into_bytes();
+            link.receive(SUBSCRIBE_REQUEST, &request).unwrap();
+        }
+
+        #[test]
+        fn no_order_of_events_sends_the_word_to_a_client_that_did_not_ask() {
+            use std::collections::hash_map::DefaultHasher;
+            use std::hash::Hasher;
+            let (mut checked, mut plain, mut words) = (0, 0, 0);
+            for seed in 0..400u64 {
+                let mut fast = timing();
+                fast.frame = Duration::ZERO;
+                fast.drain = Duration::ZERO;
+                let voice = Voice::with_timing(fast);
+                voice.offer_wake_word(WORD);
+                let link = attach(&voice, 1);
+                let (mut asks, mut open) = (false, true);
+                voice.set_mute(Mute::Off);
+                for step in 0..120u64 {
+                    let mut hasher = DefaultHasher::new();
+                    hasher.write_u64(seed);
+                    hasher.write_u64(step);
+                    let dice = hasher.finish();
+                    let kind = dice >> 8;
+                    match dice % 12 {
+                        0 => {
+                            asks = !kind.is_multiple_of(3);
+                            ask(&link, if asks { BOTH } else { 1 });
+                        }
+                        1 => {
+                            open = !kind.is_multiple_of(4);
+                            voice.set_mute(if open { Mute::Off } else { Mute::On });
+                        }
+                        2 | 3 => {
+                            if let Some(attention) = voice.attention() {
+                                assert_eq!(attention.audio, asks);
+                                let _ = voice.wake_with(attention.epoch, WORD.phrase, || {
+                                    assert!(open);
+                                    Some(opening(4, 6))
+                                });
+                            }
+                        }
+                        4 => {
+                            let _ = voice.start(4);
+                        }
+                        5 | 6 => {
+                            let _ = link.receive(RUN_RESPONSE, &[]);
+                        }
+                        7 => {
+                            let code = Message::default()
+                                .string(1, "code")
+                                .string(2, "duplicate_wake_up_detected");
+                            let event = Message::default()
+                                .uint(1, kind % 14)
+                                .bytes(2, &code.into_bytes());
+                            let _ = link.receive(EVENT_RESPONSE, &event.into_bytes());
+                        }
+                        8 => {
+                            let on = Message::default().string(1, "okay_nabu");
+                            let choice = if kind.is_multiple_of(3) {
+                                Message::default()
+                            } else {
+                                on
+                            };
+                            link.receive(SET_CONFIGURATION, &choice.into_bytes())
+                                .unwrap();
+                        }
+                        9 if kind.is_multiple_of(4) => voice.stop(),
+                        _ => {}
+                    }
+                    let mut sent = Sent::default();
+                    let _ = voice.step(link.id, &mut sent);
+                    let inner = voice.lock();
+                    for (kind, payload) in &sent.0 {
+                        match *kind {
+                            RUN_REQUEST if payload.is_empty() => {}
+                            RUN_REQUEST => {
+                                assert!(open);
+                                let has = payload.ends_with(&wake_fields(&WORD, &HEARD));
+                                assert_eq!(has, inner.audio.is_some());
+                                assert!(!has || asks);
+                                checked += u32::from(has);
+                                plain += u32::from(!has);
+                            }
+                            AUDIO => {
+                                assert!(open);
+                                let data = audio(payload);
+                                if data.is_some_and(|data| data[..] == [data[0]; FRAME_BYTES]) {
+                                    assert!(asks || inner.sent > inner.lead);
+                                    words += 1;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            assert!(checked > 100 && plain > 100 && words > 100);
+        }
+
+        #[test]
+        fn no_bytes_from_the_client_can_break_the_choice_or_the_event() {
+            use std::collections::hash_map::DefaultHasher;
+            use std::hash::Hasher;
+            let voice = Voice::with_timing(timing());
+            voice.offer_wake_word(WORD);
+            let link = attach(&voice, BOTH);
+            let good = Message::default().string(1, "okay_nabu").into_bytes();
+            let (mut refused, mut taken) = (0, 0);
+            for seed in 0..20_000u64 {
+                let mut payload = good.clone();
+                for round in 0..=seed % 3 {
+                    let mut hasher = DefaultHasher::new();
+                    hasher.write_u64(seed);
+                    hasher.write_u64(round);
+                    let dice = hasher.finish();
+                    let place = (dice >> 16) as usize % payload.len().max(1);
+                    match dice % 3 {
+                        0 if !payload.is_empty() => payload[place] = (dice >> 8) as u8,
+                        1 => payload.truncate(place),
+                        _ => payload.insert(place.min(payload.len()), (dice >> 8) as u8),
+                    }
+                }
+                for kind in [SET_CONFIGURATION, EVENT_RESPONSE] {
+                    match link.receive(kind, &payload) {
+                        Ok(answer) => {
+                            assert!(answer.is_none());
+                            taken += 1;
+                        }
+                        Err(_) => refused += 1,
+                    }
+                }
+                assert_eq!(voice.status().phase, "idle");
+            }
+            assert!(refused > 1000 && taken > 1000);
+            assert!(voice.status().subscribed);
+        }
+
+        #[cfg(any(
+            feature = "simulated-peripherals",
+            all(feature = "panel-ring", opendot_ul9)
+        ))]
+        #[test]
+        fn the_word_waits_for_the_ring_and_is_not_thrown_away() {
+            let (voice, _, mut client) = offering(timing(), BOTH);
+            voice.set_ring(true);
+            wake(&voice, 5, MAX_FRAMES);
+            answered(&mut client);
+            wait_phase(&voice, "streaming");
+            thread::sleep(Duration::from_millis(100));
+            assert_eq!(voice.status().sent, 0);
+            for _ in 0..3 {
+                voice.confirm(voice.status().run, Instant::now());
+            }
+            for n in 0..5 {
+                assert_eq!(audio(&client.expect(AUDIO)).unwrap(), [n; FRAME_BYTES]);
+            }
+            assert_eq!(audio(&client.expect(AUDIO)).unwrap(), [0xEE; FRAME_BYTES]);
+        }
+
+        #[test]
+        fn mute_while_the_word_waits_sends_none_of_it() {
+            let (voice, _, mut client) = offering(timing(), BOTH);
+            wake(&voice, 40, MAX_FRAMES);
+            assert_eq!(client.expect(RUN_REQUEST), wake_request());
+            voice.set_mute(Mute::On);
+            assert!(voice.lock().source.is_none());
+            assert!(client.expect(RUN_REQUEST).is_empty());
+            client.send(RUN_RESPONSE as u16, &[]);
+            assert!(client.expect(RUN_REQUEST).is_empty());
+            expect_silence(&mut client);
+            assert_eq!(voice.status().sent, 0);
         }
     }
 
