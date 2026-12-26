@@ -5,6 +5,7 @@
 - [Boot chain](boot-chain.md) explains the shared loader and the proposed second stage on echo1.
 - [echo1 without USB](echo1-no-usb.md) covers the recovery assumptions and unresolved gates for a slot A trial.
 - [Mainline U-Boot](mainline-uboot.md) tracks the separate USB test unit, measured results and dual-slot design.
+- [Watchdog during a restart](watchdog-restart.md) describes the QEMU lab for the watchdog registers and the slot request while Linux shuts down.
 
 ## Building
 
