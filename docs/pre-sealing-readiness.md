@@ -1,13 +1,13 @@
 # Pre-sealing flash readiness status
 
-State of 23 December 2026 for the branch `t3-hp/integrated-v1-complete`, frozen at `799b3ab6`. It answers the [OTA and NAND safety audit](ota-safety-audit.md): what is ready, what was only shown in QEMU, and what still needs a unit with USB. The present branch is ahead of it and gives another image: [what changed and what was run again](#the-branch-after-v10).
+State of 23 December 2026 for the branch `t3-hp/integrated-v1-complete`, frozen at `799b3ab6`. It answers the [OTA and NAND safety audit](ota-safety-audit.md): what is ready, what was only shown in QEMU, and what still needs a unit with USB. The present branch is ahead of it and gives another image: [what changed](#the-branch-after-v10). On 26 December 2026 the whole matrix ran on [one commit](#one-commit-for-everything) of that branch, `bdc99fb0`.
 
 **The image has passed the labs, but the bench session cannot start yet.** Still missing: the [signing decision, signed builds, the stamped pair and the approved package](#decisions-and-preparations-left-to-jakub), the wiring, [the RAM U-Boot image for BL2](usb-session-procedures.md#the-ram-u-boot-image-is-missing), which nobody has found, and the risk review of the session. **The port must not be sealed yet, and no unit without USB may get a slot write.** Nothing on this page was tried on an Echo. No unit has USB today ([recovery limits](recovery-limits.md)), so every hardware item below is open.
 
 | Question | Answer |
 |---|---|
 | Can the merged tree be built into a release image? | Yes, see [the image](#the-image) |
-| Do all labs of the audit pass on it? | Yes, in QEMU on synthetic NAND, with two limits: the runs are spread over several commits, and no run writes a complete real loader next to a system update. See [the matrix](#test-matrix) |
+| Do all labs of the audit pass on it? | Yes, in QEMU on synthetic NAND, with one limit: no run writes a complete real loader next to a system update. For v1.0 at `799b3ab6` the runs are spread over [several commits](#test-matrix). For the branch after it they are all from [one commit](#one-commit-for-everything) |
 | May the image be flashed over USB on a unit with a verified way back? | Not these files: they are not signed. The signed builds of the same commit may, after gate section A, with the stamped pair and the approved package, and with [Jakub's approval and the review](../CLAUDE.md#the-echos) |
 | May the image go to a unit without USB? | No. The hardware checks 0 to 7 come first |
 | May the port be sealed? | No. Sections A to E of the [gate checklist](ota-safety-audit.md#7-pre-sealing-gate-checklist) are open |
@@ -96,7 +96,47 @@ Other suites on this branch:
 
 One test of the companion failed at `24291637` and also fails at `799b3ab6`, in 7 of 8 runs there: a flipped bit can hit the write command itself. The Echo then refuses the line and writes nothing, and the step has to be repeated. The test now does that, only when the Echo did not start the command, and passed 10 of 10 runs at `424c4d3e`.
 
-A signed build must name one commit whose own labs have passed. This list spans several commits and is not that proof.
+A signed build must name one commit whose own labs have passed. The list above spans several commits and is not that proof. The next section is.
+
+### One commit for everything
+
+On 25 and 26 December 2026 every row of the [matrix](#test-matrix) and the steps of the GitHub workflows ran on one commit, `bdc99fb0`, each row in its own clean clone. The commit gives the image of the table above: two builds from clean clones, each into an empty `out`, have the same `SHA256SUMS`. Later commits change no file of the image and no tool of the session: `a0eed2dc` renews the handover fixture, and `d6ef7ba9`, `a0127532` and `de7ced09` correct three checks of the agent.
+
+| Row | Result on `bdc99fb0` |
+|---|---|
+| T1 | Workspace: 1,493 tests pass, 26 ignored. `bootctl-ubi`: 331 pass, 6 ignored. The crates outside the workspace, `fmt`, `clippy` with and without all features, `check-repo.py`, the fuzz suite and the Home Assistant quality check pass, and so do the steps of the GitHub workflows, with the repeats named below. `aloop`: all 35 cases. Mute driver: 114 checks per boot, and all 14 modified drivers are caught |
+| T2 | Guard lab, U-Boot option off: 81 of 81 cases, 26,127 checks. On: 81 of 81, 26,083 checks. `userdata` lab: 106 of 106 cases, 33,976 checks, with both options 106 of 106, 34,020 checks |
+| T3 | Stage 1 matrix 13 of 13 with writable data 0 and with 1. The guard text with the foreign word `tee1` was refused on both slots. Whole boots: 35 of 35 cases, 95 boots, 1,565 checks |
+| T4 | Cannoli lab passes in all four variants of U-Boot updates and writable data |
+| T5 | ebch lab with `leb-change`, writable data 0 and 1: 46 cuts into each slot, no boot failure, no fallback, no lost slot |
+| T6 | `/data` lab: 106 of 106 cases, 33,932 checks. `s9` passes with U-Boot updates off and on |
+| T7 | 35 of 35 cases, 61,919 checks, 1,553 boots, without and with writable data |
+| T8 | Unit tests of `ota` (33 and 6) and the busy tests of `bootctl-ubi` pass. The U-Boot lab refuses a loader update while a system update waits for its commit. `s10` of the Cannoli lab passes |
+| T9 | NAND lab of the flasher: all 39 phases, FIT `59be5081…`. FIT lab: all 15 cases |
+| T10 | Release image and the images with loader updates, with writable data and with both build, and each passes its image check |
+| T11 | Handover check: 11 boots, 12 of 12 tests, with the fixture made from the files of the clean build. This closes L-5 of the audit |
+| T12 | Torn volume table and repair at attach: cases `D.table.*` pass, 480 checks |
+
+| Other suite | Result on `bdc99fb0` |
+|---|---|
+| Home Assistant Core 2026.12.2 | 6,640 agent checks, 447 of the update entity, 79 of the loader entity |
+| Network lab of the updates | passes: 75 of 75 trial slots agree, 843 checks of installs and rollbacks, 80 of the interrupted commits |
+| Watchdog restart lab | passes |
+| Web flasher | 281 unit tests (1 skipped), 18 page tests, 209 device tests (2 skipped) with the real kit. The workflow has no kit and runs 150 of them |
+| Companion | 267 tests (1 ignored), 7 browser tests (2 skipped) |
+| Flasher tools | 75 tests of `transfer.py`, 18 mutation tests |
+| Update package | `test-make-ota-package.sh` and `test-approve-package.sh` pass |
+
+Four limits remain. The labs run in QEMU on synthetic NAND, and no run writes a complete real loader next to a system update. The kernel of the flasher comes from `6d320f7` on purpose (M-12). The NAND lab was stopped by a time limit after 36 phases and continued with the same files. The image builds of `image.yml` with lab options that v1.0 does not have (the observer, Improv, the UL9 ring) did not run.
+
+Repeated steps:
+
+- The first run of T7 lost virtual machines because the machine ran out of memory. The repeat with three at a time passed.
+- `simulated-ul9:age50`, a manual check of a simulated microphone with the host's clock, failed twice because it expected `unsynced` only. The input had closed earlier than expected, [as described](voice-input.md). After the correction three of three runs passed with 457 checks each, and so did one run of `simulated-ul9` and one of `simulated-ul9:age50:stepped`.
+- The peripherals check failed twice, each time through a race in the check. A file of the agent closed while the check listed the open files (`d6ef7ba9`). And a status line said that the run was over and the ring still lit, because the run ended between the two halves of that line; the ring was released in the next pass (`a0127532`). After both corrections three of three runs passed, with the agent built from the same source.
+- Steps that failed because the runner of this matrix had a program too few or too many, or lacked a path of the cross compiler, a compiler flag, the default handling of signals or the loopback interface of a network namespace were repeated after the runner was corrected. The tested files did not change.
+
+The image has no voice satellite: that build option is off by default. A device test of the web flasher (`pair.test.ts`) failed once in many runs. It does not check that its simulated cut hit the write; when the cable drops before the write, the result it saw is right.
 
 ## The mandatory checklist of the audit
 
@@ -107,11 +147,11 @@ A signed build must name one commit whose own labs have passed. This list spans 
 | 3. Guard text with and without ` userdata`, compared exactly | done |
 | 4. `S45opendot-ota` finds its keys in a mounted `/data` | done, run in the Cannoli lab with writable data |
 | 5. `S42opendot-data stop` before the first write | done, case `s9` of the [Cannoli lab](ota-device-lab.md) |
-| 6. Flasher with a stamped pair, E3-11, E3-13, E3-14 | done, all 30 phases of the flasher's NAND lab with a kit whose FIT has 5,813,460 bytes and the SHA-256 `bba7f7defd094ada7a88b44ea0939b7e52bd7c779d6f807e55d7e834d8a22121` |
+| 6. Flasher with a stamped pair, E3-11, E3-13, E3-14 | done, all 39 phases of the flasher's NAND lab with a kit whose FIT has 5,816,380 bytes and the SHA-256 `59be50812f25fd544dba6285282bda1526e2f37f0161559d820068514caf09dc` |
 | 7. Switch for `GUARD_UBOOT`, default off | done |
 | 8. The panic guard covers loader jobs | done, unit test |
 | 9. H1: playback not in the RAM device tree | done, checked on the built files |
-| 10. Labs, results and handover fixture | done in QEMU, with one limit named in the [matrix](#test-matrix): the runs come from several commits. The results are in [uboot-wifi-ota.md](uboot-wifi-ota.md) and the handover fixture is renewed |
+| 10. Labs, results and handover fixture | done in QEMU, on [one commit](#one-commit-for-everything) for the branch after v1.0. For v1.0 the runs come from [several commits](#test-matrix). The results are in [uboot-wifi-ota.md](uboot-wifi-ota.md) and the handover fixture is renewed |
 | 11. Documents follow H4b | done |
 | 12. H2a, H2b, H3 and H4a unchanged | checked after the merges, see [below](#decisions-checked-again) |
 

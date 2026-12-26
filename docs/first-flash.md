@@ -70,16 +70,17 @@ Never in a repository, a message, an issue or a chat: the dump and the saved vol
 | Fire OS in both slots | remove it, with the saved volumes as the way back; keep it in slot A | remove it: how OpenDot's loader treats a factory slot has not been tested, so a kept one is not a fallback that counts |
 | Firmware of the new unit is not the known one (`identify` fails) | send the unit back or keep it closed; let the factory system update itself and dump again; review the difference | decide only with the output in hand. The former unit had the firmware of June 2026, so a unit from the shelf can well be older. An update can also bring a version that is too new |
 | Speaker, writable data, U-Boot updates, kernel hardening | off; on | all off in v1.0 |
+| Voice satellite in the first image | without it, as the release image is built; build the image again with it | without: the first flash then tests only start, network, update and way back. There is no wake word and no voice, and `satellite.args` has no effect until an update over Wi-Fi brings the satellite |
 | Check 7 and sealing | in the same session; later | later, after gates A to E |
 
 ## Go or no-go
 
 | Item | Owner | State |
 |---|---|---|
-| Release commit reviewed, matrix and two equal image builds | thread | open |
-| Signing rehearsed with throwaway keys, keys deleted | thread | open |
-| Flasher kit built and verified in both parts | thread | open |
-| Risk review of gates A and B without an open blocker | thread | open |
+| Release commit reviewed, matrix and two equal image builds | thread | done, [record](pre-sealing-readiness.md#one-commit-for-everything) |
+| Signing rehearsed with throwaway keys, keys deleted | thread | done, see [the rehearsal](signing-ceremony.md#rehearsal) |
+| Flasher kit built and verified in both parts | thread | done: FIT `59be5081…`, all 39 phases of the NAND lab, the FIT lab, the dump and the [save and rollback](usb-flasher-kit.md#what-was-tested) |
+| Risk review of gates A and B without an open blocker | thread | done: three rounds by an independent reviewer, no blocker and no should-fix finding left. It covers the session from the running RAM flasher on, not the two blocked items below |
 | RAM U-Boot image for the documented USB path | nobody | **blocked. The file is lost and has no backup. No owner until a reviewed way exists** |
 | How the RAM flasher gets onto a locked factory unit | Jakub | **blocked, not worked on** |
 | The decisions above | Jakub | open |

@@ -127,7 +127,7 @@ Severity:
 | L-2 | Panel decision H4a | A hang of the kernel during its own restart is not covered. Accepted by the panel. After sealing only a power cut helps |
 | L-3 | `S45opendot-ota`, release keys | The keys on the unit can only be changed over USB. Keep a safe copy of the signing keys before sealing |
 | L-4 | `cand:tools/watchdog-restart/` | The directory is still in the tree. No image patch comes from it, so H4a holds for the image |
-| L-5 | Handover fixture | The run compared a relinked kernel, not the bytes of the clean image, and there is no saved passing check against the new fixture. It has to be renewed after the merges anyway |
+| L-5 | Handover fixture | The run compared a relinked kernel, not the bytes of the clean image, and there is no saved passing check against the new fixture. It has to be renewed after the merges anyway. Closed on 26 December 2026: the fixture was renewed from the clean build, and the check passes against it |
 | L-6 | Voice lab of the candidate | The ALSA runs failed on the integrated tree and on the control tree, with timing errors. No OTA gate, but nobody may call the audio labs green |
 
 **Counts: 1 critical, 8 high, 15 medium, 6 low.**
