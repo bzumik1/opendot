@@ -5,7 +5,7 @@ use std::ops::Range;
 use crate::frontend::CHANNELS;
 use crate::table::{Table, ints};
 
-const INT8: i8 = 9;
+pub(crate) const INT8: i8 = 9;
 const UINT8: i8 = 3;
 const RESOURCE: i8 = 13;
 const INT32: i8 = 2;
@@ -42,18 +42,36 @@ enum Step {
     },
 }
 
-struct Scale {
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Rounding {
+    Stock,
+    Twice,
+    Once,
+}
+
+#[derive(Clone)]
+pub(crate) struct Scale {
     bias: Vec<i32>,
     factors: Vec<(i32, i32)>,
+    reals: Vec<f64>,
     zero: i32,
     low: i32,
     high: i32,
 }
 
 impl Scale {
+    pub fn memory(&self) -> usize {
+        12 * self.bias.len() + 8 * self.reals.len()
+    }
+
     fn apply(&self, channel: usize, sum: i32) -> i8 {
-        let (multiplier, shift) = self.factors[channel];
-        let value = rescale(sum.wrapping_add(self.bias[channel]), multiplier, shift);
+        let sum = sum.wrapping_add(self.bias[channel]);
+        let value = if let Some(real) = self.reals.get(channel) {
+            (f64::from(sum) * real).round() as i32
+        } else {
+            let (multiplier, shift) = self.factors[channel];
+            rescale(sum, multiplier, shift)
+        };
         value.saturating_add(self.zero).clamp(self.low, self.high) as i8
     }
 }
@@ -67,18 +85,18 @@ pub struct Model {
     output: usize,
 }
 
-struct Tensor<'a> {
-    shape: Vec<usize>,
-    kind: i8,
-    data: &'a [u8],
+pub(crate) struct Tensor<'a> {
+    pub shape: Vec<usize>,
+    pub kind: i8,
+    pub data: &'a [u8],
     scales: Vec<f32>,
     zeros: Vec<i64>,
     axis: i32,
-    at: usize,
+    pub at: usize,
 }
 
 impl Tensor<'_> {
-    fn len(&self) -> usize {
+    pub fn len(&self) -> usize {
         self.shape.iter().product()
     }
 
@@ -86,7 +104,7 @@ impl Tensor<'_> {
         self.at..self.at + self.len()
     }
 
-    fn quantization(&self) -> Result<(f32, i32), String> {
+    pub fn quantization(&self) -> Result<(f32, i32), String> {
         match (&self.scales[..], &self.zeros[..]) {
             ([scale], [zero]) if *scale > 0.0 && scale.is_finite() => {
                 let zero = i32::try_from(*zero).map_err(|_| "a zero point is out of range")?;
@@ -104,23 +122,10 @@ impl Tensor<'_> {
 impl Model {
     pub fn parse(data: &[u8]) -> Result<Model, String> {
         let root = Table::root(data, b"TFL3").ok_or("not a TensorFlow Lite model")?;
-        let codes: Vec<i32> = root
-            .tables(1)
-            .iter()
-            .map(|code| code.int(3).max(i32::from(code.byte(0))))
-            .collect();
         let buffers = root.tables(4);
         let graphs = root.tables(2);
         let main = graphs.first().ok_or("the model has no graph")?;
-        let mut builder = Builder {
-            codes,
-            variables: HashMap::new(),
-            handles: HashMap::new(),
-            steps: Vec::new(),
-            initial: Vec::new(),
-            arena: 0,
-            left: MAX_MEMORY,
-        };
+        let mut builder = Builder::new(&root);
         let mut tensors = builder.tensors(main, &buffers)?;
         let input = one(&main.ints(1))?;
         let output = one(&main.ints(2))?;
@@ -233,15 +238,8 @@ impl Model {
                     weights,
                     scale,
                 } => {
-                    let values = &arena[input.clone()];
                     let sums = &mut self.scratch[..output.len()];
-                    for (sum, row) in sums.iter_mut().zip(weights.chunks_exact(values.len())) {
-                        *sum = row
-                            .iter()
-                            .zip(values)
-                            .map(|(&a, &b)| i32::from(i16::from(a) * i16::from(b)))
-                            .sum();
-                    }
+                    rows(weights, &arena[input.clone()], sums);
                     finish(&mut arena[output.clone()], sums, scale);
                 }
                 Step::Columns {
@@ -251,13 +249,7 @@ impl Model {
                     scale,
                 } => {
                     let sums = &mut self.scratch[..output.len()];
-                    sums.fill(0);
-                    let rows = arena[input.clone()].chunks_exact(sums.len());
-                    for (row, weights) in rows.zip(weights.chunks_exact(sums.len())) {
-                        for ((sum, &a), &b) in sums.iter_mut().zip(row).zip(weights) {
-                            *sum += i32::from(i16::from(a) * i16::from(b));
-                        }
-                    }
+                    columns(weights, &arena[input.clone()], sums);
                     finish(&mut arena[output.clone()], sums, scale);
                 }
                 Step::Map {
@@ -281,31 +273,67 @@ impl Drop for Model {
     }
 }
 
-fn finish(output: &mut [i8], sums: &[i32], scale: &Scale) {
+pub(crate) fn rows(weights: &[i8], values: &[i8], sums: &mut [i32]) {
+    for (sum, row) in sums.iter_mut().zip(weights.chunks_exact(values.len())) {
+        *sum = row
+            .iter()
+            .zip(values)
+            .map(|(&a, &b)| i32::from(i16::from(a) * i16::from(b)))
+            .sum();
+    }
+}
+
+pub(crate) fn columns(weights: &[i8], values: &[i8], sums: &mut [i32]) {
+    sums.fill(0);
+    let rows = values.chunks_exact(sums.len());
+    for (row, weights) in rows.zip(weights.chunks_exact(sums.len())) {
+        for ((sum, &a), &b) in sums.iter_mut().zip(row).zip(weights) {
+            *sum += i32::from(i16::from(a) * i16::from(b));
+        }
+    }
+}
+
+pub(crate) fn finish(output: &mut [i8], sums: &[i32], scale: &Scale) {
     for (channel, (out, &sum)) in output.iter_mut().zip(sums).enumerate() {
         *out = scale.apply(channel, sum);
     }
 }
 
-struct Builder {
-    codes: Vec<i32>,
+pub(crate) struct Builder {
+    pub codes: Vec<i32>,
     variables: HashMap<Vec<u8>, (usize, usize)>,
     handles: HashMap<usize, Vec<u8>>,
     steps: Vec<Step>,
     initial: Vec<(usize, Vec<i8>)>,
-    arena: usize,
+    pub arena: usize,
     left: usize,
 }
 
 impl Builder {
-    fn code(&self, operator: &Table) -> Result<i32, String> {
+    pub fn new(root: &Table) -> Builder {
+        let codes = root.tables(1);
+        let codes = codes
+            .iter()
+            .map(|code| code.int(3).max(i32::from(code.byte(0))));
+        Builder {
+            codes: codes.collect(),
+            variables: HashMap::new(),
+            handles: HashMap::new(),
+            steps: Vec::new(),
+            initial: Vec::new(),
+            arena: 0,
+            left: MAX_MEMORY,
+        }
+    }
+
+    pub fn code(&self, operator: &Table) -> Result<i32, String> {
         usize::try_from(operator.int(0))
             .ok()
             .and_then(|index| self.codes.get(index).copied())
             .ok_or_else(|| "an operator has no code".into())
     }
 
-    fn spend(&mut self, bytes: usize) -> Result<(), String> {
+    pub fn spend(&mut self, bytes: usize) -> Result<(), String> {
         self.left = self
             .left
             .checked_sub(bytes)
@@ -319,7 +347,7 @@ impl Builder {
         at
     }
 
-    fn tensors<'a>(
+    pub fn tensors<'a>(
         &mut self,
         graph: &Table<'a>,
         buffers: &[Table<'a>],
@@ -655,15 +683,16 @@ impl Builder {
     }
 }
 
-fn dot(
+pub(crate) fn weighted(
     from: &Tensor,
     weights: &Tensor,
     bias: &Tensor,
     to: &Tensor,
     activation: i8,
     axis: i32,
-) -> Result<Step, String> {
-    let channels = to.len();
+    rounding: Rounding,
+) -> Result<(Vec<i8>, Scale), String> {
+    let channels = bias.len();
     if weights.kind != INT8
         || weights.data.is_empty()
         || weights.zeros.iter().any(|&zero| zero != 0)
@@ -673,7 +702,7 @@ fn dot(
     }
     let values = signed(weights.data);
     let mut bias = constants(bias)?;
-    if bias.len() != channels {
+    if !values.len().is_multiple_of(channels) {
         return Err("the bias has a wrong size".into());
     }
     let (scale, zero) = from.quantization()?;
@@ -689,30 +718,62 @@ fn dot(
         };
         *bias = bias.wrapping_sub(zero.wrapping_mul(sum));
     }
-    let single = weights.scales.len() == 1;
-    let factors = (0..channels)
+    let reals: Vec<f64> = (0..channels)
         .map(|channel| {
-            let product = if single {
-                f64::from(scale * weights.scales[0])
+            let part = *weights.scales.get(channel).unwrap_or(&weights.scales[0]);
+            let product = if weights.scales.len() == 1 && rounding == Rounding::Stock {
+                f64::from(scale * part)
             } else {
-                f64::from(scale) * f64::from(weights.scales[channel])
+                f64::from(scale) * f64::from(part)
             };
-            factor(product / f64::from(out_scale))
+            product / f64::from(out_scale)
         })
-        .collect::<Result<_, _>>()?;
-    let low = match activation {
-        0 => -128,
-        1 => out_zero.max(-128),
-        _ => return Err(format!("activation {activation} is not supported")),
+        .collect();
+    let factors = reals.iter().map(|&real| factor(real));
+    let factors = factors.collect::<Result<_, _>>()?;
+    let reals = if rounding == Rounding::Once {
+        reals
+    } else {
+        Vec::new()
     };
+    let (low, high) = range(activation, out_scale, out_zero)?;
     let scale = Scale {
         bias,
         factors,
+        reals,
         zero: out_zero,
-        low: low.min(127),
-        high: 127,
+        low,
+        high,
     };
-    let (input, output, weights) = (from.place(), to.place(), values);
+    Ok((values, scale))
+}
+
+pub(crate) fn range(activation: i8, scale: f32, zero: i32) -> Result<(i32, i32), String> {
+    let low = zero.clamp(-128, 127);
+    match activation {
+        0 => Ok((-128, 127)),
+        1 => Ok((low, 127)),
+        3 => {
+            let six = zero.saturating_add((6.0 / scale).round() as i32);
+            Ok((low, six.clamp(low, 127)))
+        }
+        _ => Err(format!("activation {activation} is not supported")),
+    }
+}
+
+fn dot(
+    from: &Tensor,
+    weights: &Tensor,
+    bias: &Tensor,
+    to: &Tensor,
+    activation: i8,
+    axis: i32,
+) -> Result<Step, String> {
+    if bias.len() != to.len() {
+        return Err("the bias has a wrong size".into());
+    }
+    let (weights, scale) = weighted(from, weights, bias, to, activation, axis, Rounding::Stock)?;
+    let (input, output) = (from.place(), to.place());
     Ok(if axis == 0 {
         Step::Dot {
             input,
@@ -787,18 +848,21 @@ fn axis(value: i32, tensor: &Tensor) -> Result<usize, String> {
     }
 }
 
-fn index(value: i32) -> Result<usize, String> {
+pub(crate) fn index(value: i32) -> Result<usize, String> {
     usize::try_from(value).map_err(|_| "a tensor is missing".into())
 }
 
-fn one(values: &[i32]) -> Result<usize, String> {
+pub(crate) fn one(values: &[i32]) -> Result<usize, String> {
     match values {
         [value] => index(*value),
         _ => Err("exactly one tensor is expected".into()),
     }
 }
 
-fn tensor<'a, 'b>(tensors: &'a [Tensor<'b>], index: usize) -> Result<&'a Tensor<'b>, String> {
+pub(crate) fn tensor<'a, 'b>(
+    tensors: &'a [Tensor<'b>],
+    index: usize,
+) -> Result<&'a Tensor<'b>, String> {
     tensors
         .get(index)
         .ok_or_else(|| "a tensor is missing".into())
@@ -824,7 +888,7 @@ fn signed(data: &[u8]) -> Vec<i8> {
     data.iter().map(|&value| value as i8).collect()
 }
 
-fn factor(value: f64) -> Result<(i32, i32), String> {
+pub(crate) fn factor(value: f64) -> Result<(i32, i32), String> {
     if !(value.is_finite() && value > 0.0) {
         return Err("a scale is out of range".into());
     }
@@ -852,7 +916,7 @@ fn factor(value: f64) -> Result<(i32, i32), String> {
     Ok((multiplier as i32, shift))
 }
 
-fn rescale(value: i32, multiplier: i32, shift: i32) -> i32 {
+pub(crate) fn rescale(value: i32, multiplier: i32, shift: i32) -> i32 {
     let value = value.wrapping_shl(shift.max(0) as u32);
     let product = i64::from(value) * i64::from(multiplier);
     let nudge = if product >= 0 { 1 << 30 } else { 1 - (1 << 30) };
@@ -864,7 +928,7 @@ fn rescale(value: i32, multiplier: i32, shift: i32) -> i32 {
     (high >> right) + i32::from(rest > threshold)
 }
 
-fn logistic(scale: f32, zero: i32) -> [i8; 256] {
+pub(crate) fn logistic(scale: f32, zero: i32) -> [i8; 256] {
     std::array::from_fn(|i| {
         let value = scale * (i32::from(i as u8 as i8) - zero) as f32;
         let probability = 1.0 / (1.0 + (-value).exp());

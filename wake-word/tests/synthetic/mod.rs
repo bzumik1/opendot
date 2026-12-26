@@ -279,3 +279,112 @@ pub fn graphs() -> Vec<Graph> {
     };
     vec![main, start]
 }
+
+pub const FEATURES: f32 = 26.0 / 255.0;
+
+fn shifted(shape: &[i32], step: i32) -> Tensor {
+    let mut tensor = weights(shape);
+    tensor.data = (0..tensor.data.len() as i32)
+        .map(|i| ((i + step) * 73 % 241 - 120) as i8 as u8)
+        .collect();
+    tensor
+}
+
+pub fn steps() -> Graph {
+    let six = 6.0 / 255.0;
+    let bias = |count: usize, value: i32| constant(&[count as i32], &vec![value; count]);
+    let convolution = |stride: i32| {
+        vec![
+            (0, Value::Byte(1)),
+            (1, Value::Int(1)),
+            (2, Value::Int(stride)),
+            (3, Value::Byte(3)),
+        ]
+    };
+    let depthwise = [
+        (0, Value::Byte(1)),
+        (1, Value::Int(1)),
+        (2, Value::Int(1)),
+        (3, Value::Int(1)),
+        (4, Value::Byte(3)),
+    ];
+    let mut last = shifted(&[1, 5], 7);
+    last.scales = vec![0.02];
+    Graph {
+        tensors: vec![
+            held(&[1, 21, 1, 40], INT8, FEATURES, -128),
+            shifted(&[6, 5, 1, 40], 0),
+            bias(6, 300),
+            held(&[1, 9, 1, 6], INT8, six, -128),
+            shifted(&[1, 3, 1, 6], 3),
+            bias(6, 900),
+            held(&[1, 7, 1, 6], INT8, six, -128),
+            shifted(&[5, 3, 1, 6], 5),
+            bias(5, 400),
+            held(&[1, 3, 1, 5], INT8, six, -128),
+            shifted(&[1, 3, 1, 5], 9),
+            bias(5, 700),
+            held(&[1, 1, 1, 5], INT8, six, -128),
+            last,
+            bias(1, 50),
+            held(&[1, 1], INT8, 0.05, 0),
+            held(&[1, 1], INT8, 1.0 / 256.0, -128),
+        ],
+        inputs: vec![0],
+        outputs: vec![16],
+        operators: vec![
+            operator(3, &[0, 1, 2], &[3], &convolution(2)),
+            operator(4, &[3, 4, 5], &[6], &depthwise),
+            operator(3, &[6, 7, 8], &[9], &convolution(2)),
+            operator(4, &[9, 10, 11], &[12], &depthwise),
+            operator(9, &[12, 13, 14], &[15], &[]),
+            operator(14, &[15], &[16], &[]),
+        ],
+    }
+}
+
+pub fn whole() -> Graph {
+    let six = 6.0 / 255.0;
+    let bias = |count: usize, value: i32| constant(&[count as i32], &vec![value; count]);
+    let convolution = |padding, strides: i32, activation, dilation| {
+        vec![
+            (0, Value::Byte(padding)),
+            (1, Value::Int(strides)),
+            (2, Value::Int(strides)),
+            (3, Value::Byte(activation)),
+            (5, Value::Int(dilation)),
+        ]
+    };
+    Graph {
+        tensors: vec![
+            held(&[1, 12, 40, 1], INT8, FEATURES, -128),
+            shifted(&[4, 5, 5, 1], 0),
+            bias(4, 300),
+            held(&[1, 6, 20, 4], INT8, six, -128),
+            shifted(&[3, 1, 20, 4], 3),
+            bias(3, 200),
+            held(&[1, 6, 1, 3], INT8, six, -128),
+            shifted(&[3, 3, 1, 3], 5),
+            bias(3, 100),
+            held(&[1, 6, 1, 3], INT8, 0.06, 4),
+            held(&[1, 6, 1, 3], INT8, six, -128),
+            constant(&[2], &[1, 18]),
+            held(&[1, 18], INT8, six, -128),
+            shifted(&[1, 18], 7),
+            bias(1, 50),
+            held(&[1, 1], INT8, 0.05, 0),
+            held(&[1, 1], INT8, 1.0 / 256.0, -128),
+        ],
+        inputs: vec![0],
+        outputs: vec![16],
+        operators: vec![
+            operator(3, &[0, 1, 2], &[3], &convolution(0, 2, 3, 1)),
+            operator(3, &[3, 4, 5], &[6], &convolution(1, 1, 3, 1)),
+            operator(3, &[6, 7, 8], &[9], &convolution(0, 1, 0, 2)),
+            operator(0, &[6, 9], &[10], &[(0, Value::Byte(3))]),
+            operator(22, &[10, 11], &[12], &[]),
+            operator(9, &[12, 13, 14], &[15], &[]),
+            operator(14, &[15], &[16], &[]),
+        ],
+    }
+}
