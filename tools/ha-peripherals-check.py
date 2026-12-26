@@ -108,6 +108,10 @@ class Agent(voice.Agent):
                 await asyncio.sleep(0.02)
         return status
 
+    async def idle(self):
+        await self.until(lambda status: status.phase == "idle")
+        return await self.panel()
+
     async def start_by_button(self):
         async with asyncio.timeout(15):
             while True:
@@ -205,7 +209,7 @@ async def silent(agent, assist, message):
 
 async def finish(agent, assist):
     assist.event("VOICE_ASSISTANT_RUN_END")
-    status = await agent.until(lambda status: status.phase == "idle")
+    status = await agent.idle()
     check(not status.lit, "the ring is released when the run is over")
 
 
@@ -224,7 +228,7 @@ async def runs(agent, assist, chip):
     await agent.logged(shows("waiting", CHIPS[chip]), since)
     await silent(agent, assist, "end of speech")
     assist.finish()
-    status = await agent.until(lambda status: status.phase == "idle")
+    status = await agent.idle()
     check(not status.lit and status.peak == CEILING, f"the ring is released, its peak was the ceiling of {CEILING}")
     await begin(agent, assist)
     await agent.panel("tap action")
@@ -349,7 +353,7 @@ async def faults(agent, assist):
 
 async def finish_faulty(agent, assist):
     assist.event("VOICE_ASSISTANT_RUN_END")
-    status = await agent.until(lambda status: status.phase == "idle")
+    status = await agent.idle()
     check(status.faulty, "the end of the run does not clear the fault")
 
 
@@ -450,7 +454,7 @@ async def signalling(agent, assist, chip):
     status = await agent.panel("wake", "tap volume-up")
     check(status.phase == "awaiting the end" and not assist.stops, "the answer may finish")
     assist.finish()
-    status = await agent.until(lambda status: status.phase == "idle")
+    status = await agent.idle()
     await assist.client.device_info()
     check(not assist.stops and assist.finished, "Home Assistant ends the run, nothing aborted it")
     since = len(LOG)
@@ -737,7 +741,7 @@ async def disconnection(agent, assist, chip, port, key):
     await agent.start_by_button()
     await asyncio.wait_for(assist.started.wait(), 10)
     await assist.client.disconnect(force=True)
-    status = await agent.until(lambda status: status.phase == "idle")
+    status = await agent.idle()
     check(not status.lit, "the ring is released")
     assist = voice.Assist(await voice.connect(port, key))
     await assist.client.device_info()
