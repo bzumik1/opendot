@@ -331,6 +331,9 @@ static int od_fit_check(const void *fit, ulong size)
 	if (conf < 0)
 		return -ENOENT;
 
+	if (fit_config_verify(fit, conf))
+		return -EPERM;
+
 	err = od_fit_check_prop(fit, conf, FIT_KERNEL_PROP, true);
 	if (!err)
 		err = od_fit_check_prop(fit, conf, FIT_FDT_PROP, true);
