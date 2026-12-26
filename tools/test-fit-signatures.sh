@@ -94,7 +94,7 @@ cat >"$t/test.its" <<EOF
 			type = "flat_dt";
 			arch = "arm64";
 			compression = "none";
-			load = <0x46000000>;
+			load = <0x06000000>;
 			hash-1 { algo = "sha256"; };
 		};
 	};
@@ -387,21 +387,23 @@ for p in required algo rsa,num-bits rsa,n0-inverse rsa,exponent rsa,modulus rsa,
 done
 ok "the sandbox control DTB carries the production build's key node, property for property"
 
+cp "$t/ram-linux.itb" "$t/ram-sandbox.itb"
+fdtput -t x "$t/ram-sandbox.itb" /images/fdt-1 load 0x06000000
+fdtput -t x "$t/ram-sandbox.itb" /images/ramdisk-1 load 0x08000000
+
 sandbox_check() {
 	what=$1
 	dtb=$2
 	fit=$3
 	expect_od=$4
 	expect_bootm=$5
+	boot_fit=${6:-$fit}
 	(cd "$t" && "$sb/u-boot" -d "$dtb" -c "load hostfs - 1000000 $t/$fit; od_fit_check 1000000 \${filesize}") \
 		>"$t/sb-od.log" 2>&1 || true
-	(cd "$t" && "$sb/u-boot" -d "$dtb" -c "load hostfs - 1000000 $t/$fit; if bootm start 1000000; then echo BOOTM=accept; else echo BOOTM=reject; fi") \
+	(cd "$t" && "$sb/u-boot" -d "$dtb" -c "load hostfs - 1000000 $t/$boot_fit; if bootm start 1000000; then echo BOOTM=accept; else echo BOOTM=reject; fi") \
 		>"$t/sb.log" 2>&1 || true
 	od=$(sed -n 's/^.*od_fit_check=\(-*[0-9]*\).*$/\1/p' "$t/sb-od.log")
 	bm=$(sed -n 's/^BOOTM=\([a-z]*\).*/\1/p' "$t/sb.log")
-	if [ -z "$bm" ] && grep -q "Cannot map sandbox address 46000000" "$t/sb.log"; then
-		grep -q "Loading fdt from 0x[0-9a-f]* to 0x46000000" "$t/sb.log" && bm=accept
-	fi
 	if [ "$od" = "$expect_od" ] && [ "$bm" = "$expect_bootm" ]; then
 		ok "sandbox $what: $fit od_fit_check=$od bootm $bm"
 	else
@@ -427,7 +429,7 @@ sandbox_check production "$t/sandbox-prod.dtb" load-addr.itb "$EPERM" reject
 sandbox_check production "$t/sandbox-prod.dtb" default-unsigned.itb "$EPERM" reject
 sandbox_check production "$t/sandbox-prod.dtb" default-moved.itb "$EPERM" reject
 sandbox_check development "$t/sandbox-dev.dtb" unsigned.itb 0 accept
-sandbox_check development "$t/sandbox-dev.dtb" ram-linux.itb 0 accept
+sandbox_check development "$t/sandbox-dev.dtb" ram-linux.itb 0 accept ram-sandbox.itb
 sandbox_check development "$t/sandbox-dev.dtb" signed.itb 0 accept
 sandbox_check development "$t/sandbox-dev.dtb" data-flip.itb "$EBADMSG" reject
 
