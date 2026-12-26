@@ -37,8 +37,11 @@ uboot_git=${2:-https://source.denx.de/u-boot/u-boot.git}
 snand_git=${3:-https://github.com/mtk-openwrt/u-boot.git}
 cpu_count() {
 	cpus=$(nproc)
-	if { read -r quota period <"$1"; } 2>/dev/null && [ "$quota" != max ]; then
-		allowed=$(((quota + period - 1) / period))
+	if {
+		read -r quota period <"$1" &&
+			[ "$quota" != max ] && [ "$quota" -gt 0 ] && [ "$period" -gt 0 ]
+	} 2>/dev/null; then
+		allowed=$((1 + (quota - 1) / period))
 		[ "$allowed" -ge "$cpus" ] || cpus=$allowed
 	fi
 	echo "$cpus"
