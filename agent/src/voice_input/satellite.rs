@@ -998,16 +998,19 @@ mod tests {
         let request = client.expect(90);
         let told = Fields::new(&request)
             .find_map(|field| match field.unwrap() {
-                (7, Value::Varint(bytes)) => Some(bytes as usize / 2),
+                (7, Value::Varint(bytes)) => Some(bytes as usize),
                 _ => None,
             })
             .unwrap();
+        assert!(told.is_multiple_of(2));
+        let told = told / 2;
         client.send(91, &[]);
         let answered = Instant::now();
         let mut sent: Vec<i16> = Vec::new();
         let mut confirmed = false;
         while sent.len() < told + 2 * word.len() + 8_000 || answered.elapsed() < PAST_THE_VERDICT {
             let frame = audio(&client.expect(106)).unwrap();
+            assert_eq!(frame.len(), crate::voice::FRAME_BYTES);
             let frame = frame.as_chunks::<2>().0;
             sent.extend(frame.iter().map(|s| i16::from_le_bytes(*s)));
             if sent.len() >= 16_000 && !confirmed {

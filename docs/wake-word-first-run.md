@@ -59,10 +59,10 @@ grep opendot-agent /var/log/messages | grep -e 'wake' -e 'microphone' | tail -n 
 | 1 | Nothing, for 10 minutes | no `wake: heard`; the temperature stays steady. Note the agent's share of the processor with `top`; more than a quarter of one core is not expected | the log shows `gap`, `stalled` or a restart |
 | 2 | "Okay Nabu", pause, "what time is it", 10 times | the ring lights within about half a second of the word. At least 8 of 10 | fewer than 5: go to [if it does not hear](#if-it-does-not-hear) |
 | 3 | The same 10 times in one breath | without a check the first half second of the question is missing, which is known. With a check it is sent, but how much of it is recognised depends on where the check ends the word. Note what arrived | |
-| 4 | "Okay now", "okay, na boku", "okay banana", "nabídka", 5 times each | mostly nothing. With a check the ring may light and go dark again | |
+| 4 | "Okay bamboo", "okay now", "okay Naruto", "okay, na boku", "okay, nebo zítra", 5 times each. Do it with both images | the new model: at most 2 of 25. The stock model takes "okay bamboo" for its word, as it did on the bench. With a check the ring may light and go dark again | |
 | 5 | Press Mute. "Okay Nabu" 10 times | **nothing at all**: no ring, no `wake: heard`, no run in Home Assistant | anything happens. End the session and unplug the unit |
 | 6 | Say "Okay Nabu" and press Mute in the middle of the word, 5 times | no run | the same |
-| 7 | Press Mute again, wait a second, "Okay Nabu" | works again | |
+| 7 | Press Mute again, wait two seconds, "Okay Nabu" | works again. In the first second or so after the microphone opens a word is not heard, because the detector starts with nothing and has to fill its window; that is meant to be so | |
 | 8 | Only for "new, with a check", and only if the device page shows the selection "Wake word": choose "No wake word", say it 5 times; choose "Okay Nabu" again | nothing, then it works | the word still starts something |
 
 Steps 5 and 6 are repeated for "new, with a check", because only there is sound from before the word sent at all.

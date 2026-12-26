@@ -163,7 +163,11 @@ fn a_reset_forgets_every_frame() {
 }
 
 #[test]
-fn a_window_with_padding_and_sums_runs_the_same_twice() {
+fn a_window_with_padding_and_sums_equals_the_reference_twice() {
+    const REFERENCE: [u8; 40] = [
+        255, 255, 244, 213, 40, 0, 220, 246, 255, 255, 255, 0, 0, 55, 255, 246, 255, 0, 244, 51, 0,
+        254, 207, 252, 255, 103, 255, 20, 255, 0, 11, 1, 0, 13, 255, 5, 255, 134, 255, 0,
+    ];
     let mut model = Window::parse(&encode(&[whole()])).unwrap();
     let mut random = Random(9);
     let inputs: Vec<Vec<i8>> = (0..40)
@@ -181,9 +185,8 @@ fn a_window_with_padding_and_sums_runs_the_same_twice() {
             })
             .collect()
     };
-    let first = run();
-    assert_eq!(run(), first);
-    assert!(first.iter().any(|&score| score != first[0]), "{first:?}");
+    assert_eq!(run(), REFERENCE);
+    assert_eq!(run(), REFERENCE);
 }
 
 fn refusal(mut graph: Graph, change: impl FnOnce(&mut Graph)) -> String {

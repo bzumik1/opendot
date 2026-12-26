@@ -59,7 +59,7 @@ Checked on 2026-12-19 against the message descriptors and client code of aioesph
 - If the client does not answer within 90 s after an abort, or within 10 s when another client wants the voice, the agent closes the connection. A run therefore never holds the voice without a limit.
 - A response that arrives after the stop is answered with another abort, as ESPHome does.
 - Responses carry no run number either, and a late one could start the audio of a run that the client has not accepted. So every request has to be answered before the next one is sent: if the response is still missing 2 s after an abort, or when the client unsubscribes, the agent closes the connection. A run whose `RUN_END` comes before the response stays *draining* until the response is there.
-- A client that unsubscribes during an accepted run gets the stop for it. If it subscribes again on the same connection before the `RUN_END` of that run, `start` is refused until the end comes, and every other late event of the old run is ignored. The wait is 2 s from the new subscription, or 60 s once `RUN_START` has been seen; after it the agent closes the connection. An end that comes while nobody is subscribed counts as well.
+- A client that unsubscribes during an accepted run gets the stop for it. If it subscribes again on the same connection before the `RUN_END` of that run, `start` is refused until the end comes, and every other late event of the old run is ignored. The wait is 2 s from the new subscription, or 60 s once `RUN_START` has been seen; after it the agent closes the connection. It runs only while this client is subscribed and belongs to its connection, so another client does not wait for it. An end that comes while nobody is subscribed counts as well.
 - A second response with `error` or a UDP port aborts a run that is already streaming.
 - `RUN_START` may come before or after the response. Unknown events and events without a run are ignored. A malformed voice message closes the connection.
 
@@ -73,7 +73,7 @@ Each new request starts with no speech events. Only the first `TTS_START` and th
 
 The events have no run identifier. Ordering filters an isolated late end before a new start and repeated events within one run. It cannot distinguish an old end arriving after the new speech has started, or a complete old pair arriving in order, from the current answer. The wait for the previous pipeline to finish still applies.
 
-If the connection is lost before the run is over, no late message follows on the next connection.
+If the connection is lost before the run is over, no late message follows on the next connection. If the client only unsubscribes and subscribes again on the same connection, the answer or announcement that this cut off is reported once with `success` false, after the old run has ended. A new announcement takes the place of that report, because it brings its own.
 
 ### After stop or mute
 
@@ -104,7 +104,7 @@ From the moment the run is aborted the agent stops taking new audio and closes t
 
 A disconnect, an unsubscribe, a timeout or a protocol error ends the run, and it does not resume. The run and the voice are released before the socket closes, so a client that sees the connection end can reconnect and subscribe at once without meeting its own old connection. After a reconnect the client subscribes again and the next run needs a new `start`. The mute state survives a reconnect and not an agent restart.
 
-When a client disappears after at least one audio frame, an unfinished pipeline can still send events on the replacement connection. An accepted response lets audio flow before the agent sees `RUN_START`. The wait therefore applies even if that event never arrives. A loss before the first frame leaves no such wait. If the run was streaming, waiting for its end, aborting, draining or retiring, the agent holds off new speech for up to two seconds from the loss. A pong after the stop does not establish that the pipeline has ended. The agent releases the audio source immediately. The status shows `idle` with `waiting for the previous pipeline`. A manual start is refused and the wake listener clears its detection history. A second disconnect while idle does not extend the wait.
+When a client disappears after it accepted a run, an unfinished pipeline can still send events on the replacement connection. An accepted response lets audio flow before the agent sees `RUN_START`. The wait therefore applies even if that event never arrives, and even if no audio frame was sent yet. Only a loss before the client answered the request leaves no such wait. If the run was streaming, waiting for its end, aborting, draining or retiring, the agent holds off new speech for up to two seconds from the loss. A pong after the stop does not establish that the pipeline has ended. The agent releases the audio source immediately. The status shows `idle` with `waiting for the previous pipeline`. A manual start is refused and the wake listener clears its detection history. A second disconnect while idle does not extend the wait.
 
 Only a `RUN_END` from the subscribed client releases the wait early. Other late events in this interval cannot start playback or advance the next command. The user must repeat a refused command. Nothing is queued. After two seconds the agent accepts a new command even if no end arrived. This allows clients that discard old events to recover, but cannot distinguish a later event from one for the new command.
 
@@ -159,7 +159,7 @@ In no case does a run or its audio move to another client. The run of the closed
 ## Privacy and memory
 
 - The log holds phases, event names, frame counts and reasons, never audio, recognised or spoken text, URLs, error texts from the client or the key. Nothing is written to disk.
-- There is no audio queue: one 1 KiB frame on the stack and its encoded copies, at most one of them partly written. Connections of a voice-enabled agent ask for a 16 KiB send buffer (Linux doubles the value), so audio does not pile up in the agent; what can pile up at the client is bounded by the pings above.
+- The connection has no audio queue of its own (the audio input in front of it keeps [at most 1 s](voice-input.md), and more only with the [audio from before a wake word](wake-word-ha-nextgen.md)): one 1 KiB frame on the stack and its encoded copies, at most one of them partly written. Connections of a voice-enabled agent ask for a 16 KiB send buffer (Linux doubles the value), so audio does not pile up in the agent; what can pile up at the client is bounded by the pings above.
 
 ## Working checklist for the first live command
 

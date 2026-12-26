@@ -88,14 +88,16 @@ Home Assistant itself waits 2 s for its check and then accepts the word without 
 | response to the request | 10 s; no audio is sent before it |
 | verdict | 4 s from the start of the audio, or from the moment the ring confirms the light if that is later |
 | sending audio | 32 s by the clock, and at most 937 pieces of 32 ms (29.98 s). The audio from before the decision counts. The waits for the response before it and for `RUN_END` after it have their own limits |
-| connection that falls behind | 1 s, plus half the length of what was sent at once: the audio from before the decision and what was recorded until the response came. About 1.7 s if the response came quickly |
+| connection that falls behind | 1 s, plus half the length of what was sent at once: the audio from before the decision and what was recorded until the response came and the ring confirmed the light, whichever was later. About 1.7 s if both came quickly |
 | client that hangs | a ping unanswered for 1 s |
 
-So a client that answers the first ping and then hangs can have three things waiting in front of it when the agent gives up: the audio from before the decision, what was recorded until its response came (at most 1 s), and up to about 1.5 s of live audio after that.
+So a client that answers the first ping and then hangs can have three things waiting in front of it when the agent gives up: the audio from before the decision, what was recorded until its response came and the ring confirmed the light (at most 1 s), and up to about 1.5 s of live audio after that.
 
-**What ends a run early.** As long as one byte from before the decision waits to be sent, the run is cancelled and that audio is wiped if the client withdraws its wish, stops taking audio over the connection or switches the wake word off, or if the ring is lost. Once all of it was sent the run is an ordinary one and goes on by the ordinary rules. If the client unsubscribes during the audio, the agent also sends it the stop, so that Home Assistant ends the pipeline. The stop may not arrive if the connection is being taken down. If the client unsubscribes before it answered the request, the agent closes the connection: the late answer could not be told from the answer to the next request.
+**What ends a run early.** As long as one byte from before the decision waits to be sent, the run is cancelled and that audio is wiped if the client withdraws its wish, stops taking audio over the connection or switches the wake word off, if another client asks for the voice, or if the ring is lost. Once all of it was sent the run is an ordinary one and goes on by the ordinary rules. If the client unsubscribes during the audio, the agent also sends it the stop, so that Home Assistant ends the pipeline. The stop may not arrive if the connection is being taken down. If the client unsubscribes before it answered the request, the agent closes the connection: the late answer could not be told from the answer to the next request.
 
-**After an unsubscription on the same connection** the old pipeline may still run, and its events carry no number. So a client that subscribes again gets no new run before the `RUN_END` of the old one. Everything else that still comes from the old one is ignored. If the end does not come within 2 s, or within 60 s if its `RUN_START` was seen, the agent closes the connection, and Home Assistant comes back with a clean one.
+**After an unsubscription on the same connection** the old pipeline may still run, and its events carry no number. So a client that subscribes again gets no new run before the `RUN_END` of the old one. Everything else that still comes from the old one is ignored. If the end does not come within 2 s of the new subscription, or within 60 s if its `RUN_START` was seen, the agent closes the connection. The clock runs only while the client is subscribed, and each connection has its own wait, so another client is not held up by it. An answer or announcement that the unsubscription cut off is reported as not played (message 120) once, after the client has subscribed again and the old run has ended.
+
+**After a new connection** the agent can wait only 2 s, because a client may never send the old end. Events of the old pipeline that come later than that can still end or change the next run. This is a [known limit](voice-satellite.md#connection-loss) of the protocol, with or without the option.
 
 ## Protocol
 
@@ -143,20 +145,22 @@ The rules above are tested at each layer, on a computer:
 | `agent/src/voice.rs` | the exact bytes of every message; each answer, each missing one and each late one; each way to withdraw the wish, after every number of sent pieces and for lengths around the size of a piece; 400 random sequences of 120 events (subscription, mute, wake word, button, answers, choices) never send the word to a client that has not asked, nor anything while mute is on; random bytes as events and choices |
 | `agent/src/voice_input/satellite.rs` | the whole path of the satellite, from microphones to messages, sample by sample |
 
+Single lines of this code were also changed or removed on purpose, to see whether a test notices. Two changes stay unnoticed, and neither lets sound out: setting the write position back after a wipe, because in an empty buffer the position does not matter, and overwriting the queue of a run before it is dropped, because no safe Rust code can read what was dropped. The second is a precaution without a test.
+
 ### Against Home Assistant
 
-`sh tools/ha-core-check.sh AGENT wake-audio:stepped MODEL RECORDINGS` runs the agent and an unchanged Home Assistant 2026.12.2 in one container without a network. The microphone is simulated and the detector is the real one. The verifier is a script that speaks the protocol of app-voice-support 0.4.0 and answers as the check tells it. **It is not the real app, so this shows that the exchange works, not how good the second opinion is.** The recordings come from `tools/wake-word-recordings.py`. `wake-audio` does the same with a running clock. On 26 December 2026 both passed, with 328 and 342 checks (a word that the detector misses is said again, which adds some):
+`sh tools/ha-core-check.sh AGENT wake-audio:stepped MODEL RECORDINGS` runs the agent and an unchanged Home Assistant 2026.12.2 in one container without a network. The microphone is simulated and the detector is the real one. The verifier is a script that speaks the protocol of app-voice-support 0.4.0 and answers as the check tells it. **It is not the real app, so this shows that the exchange works, not how good the second opinion is.** The recordings come from `tools/wake-word-recordings.py`. `wake-audio` does the same with a running clock. On 26 December 2026 both passed, with 328 and 328 checks (a word that the detector misses is said again, which adds some):
 
 | Case | What Home Assistant and the verifier got |
 |---|---|
-| no verifier, or the feature is switched off | Home Assistant does not ask; the run says nothing about the word and carries nothing from before the decision |
+| no verifier, or the feature is switched off | Home Assistant does not ask; the run names the phrase, as always, but no id, length, probability or cutoff, and carries nothing from before the decision |
 | confirmed, six times without and once with a pause before the command | up to 1500 ms from before the decision (at most one block of 20 ms less), one unbroken stretch of microphone 0; speech recognition gets the command from its first sample. The script puts the end of the word 250 ms before the decision, and the recording has at least 100 ms of silence after the word, so this does not show where the real check would cut |
 | rejected | the run ends at once, speech recognition is not called, nothing is played, no problem is reported |
 | no answer | speech recognition starts 2 to 3 s after the decision, with what follows the decision |
 | Mute pressed right after the word | no audio captured after the press reaches the verifier, and none at all reaches speech recognition |
 | the word while muted, then again 0.4 s after the release | the first starts nothing; the second comes with less than the full 1.5 s, and nothing in it is from before the microphone opened again |
 | Voice support switched off during the audio | the run ends, speech recognition is not called, the next word is an ordinary run |
-| the same before Home Assistant answered the request | the connection is closed and comes back, then the same |
+| the same before Home Assistant answered the request | the connection is closed and comes back, and speech recognition gets no audio. In one of four runs Home Assistant had already started its pipeline and called speech recognition with an empty stream; the agent had sent nothing. The next word is an ordinary run |
 | "No wake word" chosen in Home Assistant, then back | the word starts nothing, three times; then it works again |
 
 The first sound for speech recognition came 11 ms (10–20) after the decision in five confirmed runs on a computer. The audio sent for the check reached 123 ms (110–151) past the end of the word. A verdict corrects that; without one Home Assistant skips all of it, and that much of a command in one breath is lost, instead of the 476 ms (467–504) without the option.

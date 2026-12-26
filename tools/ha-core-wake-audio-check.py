@@ -351,7 +351,10 @@ class Bench(wake.Bench):
             await until(lambda: run.closed, f"{label}: the verifier's run ends")
             if run.audio:
                 await self.contiguous(run, started, label)
-        check(len(self.calls) == count, f"{label}: the STT is not called")
+        if answered:
+            check(len(self.calls) == count, f"{label}: the STT is not called")
+        else:
+            check(not any(call.audio for call in self.calls[count:]), f"{label}: the STT gets no audio")
         await self.unasked(label)
         await support(self.hass, self.agent, True)
 
