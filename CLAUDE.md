@@ -36,6 +36,12 @@ Jakub has three Echo Dot 5 units. The **development Echo** is `echo1`, the unit 
 - After three review rounds, an open blocker or should-fix on a step under the Echo lock means the step does not run; it goes to Jakub with the findings.
 - Take the Echo lock only with room in your context (below about 120 k); otherwise hand off first. After a compaction while you hold the lock, re-read your #1 `Start` and `tools/echo-lock.sh root@ECHO status` before the next command.
 
+## Compute on shared machines
+
+- A background command ends after two hours, including the time it waits for a lock. Set `flock -w` so that the wait plus the job's own `timeout` stays below 7000 s, and when the wait runs out, report the queue instead of queueing again.
+- Use one Cargo target folder per worktree, not a new `CARGO_TARGET_DIR` per run. A trial or mutation copy may have its own; delete it when the trial ends.
+- When a thread's PR merges or closes, the thread deletes its own worktrees, scratch copies, `target/` and `out/`, after checking that nothing in them is unpushed. Another thread's files stay; ask Jakub.
+
 ## Token budget
 
 None of this overrides the Echo rules above.
