@@ -10,7 +10,7 @@ How OpenDot speaks an answer while the language model still writes it, sends the
 | 1 | speaking while the answer is still written | planned |
 | 2 | wake word audio for the second opinion | built in [wake word v2](wake-word-ha-nextgen.md); the test against the real Voice Support app is open |
 | 3 | follow-up without a wake word | planned |
-| 4 | answers without HTTPS | comparison planned, Jakub decides |
+| 4 | answers without HTTPS | [compared](answers-without-https.md); the answer over the native API is planned, Jakub decides on the rest |
 | 5 | interrupting an answer with the wake word | prepared only, off by default |
 
 ## What the protocol gives
@@ -66,7 +66,9 @@ Nothing new on the device is planned. The real Voice Support app runs in a conta
 
 ### Stage 4
 
-A comparison of the answer over the native API, a pinned certificate and an explicit choice for plain HTTP, with what each one gives away. The rule against plain HTTP to another machine stays as it is.
+[Spoken answers without HTTPS](answers-without-https.md) compares the answer over the native API, a proxy with HTTPS, a pinned certificate and an explicit choice for plain HTTP, with what each one gives away. The rule against plain HTTP to another machine stays as it is.
+
+Built is only what stays on the encrypted connection: an option, off by default and refused together with an approved address, with which the agent advertises `SPEAKER`. The sound goes into the reader of stage 1. The microphone stays closed until the last sample is out, whatever Home Assistant says about the end of the answer.
 
 ### Stage 5
 
