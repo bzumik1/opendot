@@ -182,6 +182,11 @@ fn layers_may_share_a_constant_that_suits_each_of_them() {
 #[test]
 fn a_bias_has_its_scales_along_its_only_axis() {
     let mut graph = steps();
+    for at in [2, 5] {
+        let mut graph = graph.clone();
+        graph.tensors[at].axis = 3;
+        Stream::parse(&encode(&[graph])).unwrap();
+    }
     for (at, count) in [(1, 6), (4, 6)] {
         let weights = &mut graph.tensors[at];
         (weights.scales, weights.zeros) = (vec![0.01; count], vec![0; count]);

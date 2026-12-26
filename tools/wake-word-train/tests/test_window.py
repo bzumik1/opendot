@@ -169,6 +169,10 @@ def bias_axis(model):
     model.grid(5)[6] = ("i", 3)
 
 
+def bias_axis_unused(model):
+    model.grid(-3)[6] = ("i", 3)
+
+
 def _share(model, layer, other, place):
     inputs = model.operators[layer][1][2]
     left = inputs[place]
@@ -206,7 +210,14 @@ def nothing(_):
     pass
 
 
-ACCEPTED = (nothing, zero_most, bias_large, scale_large, bias_shared)
+ACCEPTED = (
+    nothing,
+    zero_most,
+    bias_large,
+    scale_large,
+    bias_shared,
+    bias_axis_unused,
+)
 REFUSED = (
     (zero_over, "a zero point is out of range"),
     (zero_under, "a zero point is out of range"),
