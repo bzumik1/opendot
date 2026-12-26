@@ -1,33 +1,57 @@
 import argparse
 import asyncio
+import base64
 import json
+import os
+import shutil
 import subprocess
 import sys
+import tempfile
 
-from aioesphomeapi import APIClient, ReconnectLogic, SensorInfo, SensorState
+from aioesphomeapi import (
+    APIClient,
+    APIConnectionError,
+    InvalidEncryptionKeyAPIError,
+    ReconnectLogic,
+    RequiresEncryptionAPIError,
+    SensorInfo,
+    SensorState,
+)
 
 MAC = "02:00:00:00:00:01"
+COMPACT_MAC = MAC.replace(":", "")
 NAME = "opendot-000001"
+MAX_CLIENTS = 4
+AGENT_LOG = []
 
 
-def start_agent(binary, port):
+def start_agent(binary, port, key_file=None):
+    extra = ["--encryption-key-file", key_file] if key_file else []
     return subprocess.Popen(
-        [*binary, "serve", "--listen", f"127.0.0.1:{port}", "--mac", MAC],
+        [*binary, "serve", "--listen", f"127.0.0.1:{port}", "--mac", MAC, *extra],
         stderr=subprocess.PIPE,
         text=True,
     )
 
 
-async def wait_listening(agent):
+async def wait_listening(agent, mode):
     line = await asyncio.wait_for(asyncio.to_thread(agent.stderr.readline), 10)
+    AGENT_LOG.append(line)
     if "serving" not in line:
         raise SystemExit(f"agent did not start: {line!r}")
+    check(line.rstrip().endswith(f"with {mode}"), f"agent serves with {mode}")
     asyncio.get_running_loop().run_in_executor(None, drain, agent)
 
 
 def drain(agent):
     for line in agent.stderr:
+        AGENT_LOG.append(line)
         print(f"  agent: {line.rstrip()}")
+
+
+def stop(agent):
+    agent.kill()
+    agent.wait()
 
 
 def check(condition, message):
@@ -36,13 +60,26 @@ def check(condition, message):
     print(f"ok: {message}")
 
 
-async def session(port, expect_uptime):
-    client = APIClient("127.0.0.1", port, None, client_info="opendot-check")
-    await client.connect(login=True)
+def make_client(port, psk):
+    return APIClient(
+        "127.0.0.1",
+        port,
+        None,
+        client_info="opendot-check",
+        noise_psk=psk,
+        expected_name=NAME if psk else None,
+        expected_mac=COMPACT_MAC if psk else None,
+    )
+
+
+async def session(port, expect_uptime, psk=None):
+    client = make_client(port, psk)
+    await asyncio.wait_for(client.connect(login=True), 10)
     info = await client.device_info()
     check(info.name == NAME, f"device name {info.name}")
     check(info.mac_address == MAC.upper(), "device MAC is the configured one")
     check(not info.uses_password, "no password")
+    check(not info.api_encryption_supported, "no key provisioning offered")
     check(info.project_name == "opendot.agent", f"project {info.project_name} {info.project_version}")
     entities, services = await client.list_entities_services()
     sensors = [e for e in entities if isinstance(e, SensorInfo)]
@@ -66,10 +103,22 @@ async def session(port, expect_uptime):
     return uptime.key
 
 
-async def reconnect_after_restart(binary, port):
-    agent = start_agent(binary, port)
-    await wait_listening(agent)
-    client = APIClient("127.0.0.1", port, None, client_info="opendot-check")
+async def refused(port, psk, error, message):
+    client = make_client(port, psk)
+    try:
+        await asyncio.wait_for(client.connect(login=True), 10)
+    except error:
+        check(True, message)
+    else:
+        await client.disconnect()
+        raise SystemExit(f"FAIL: {message}: the connection succeeded")
+
+
+async def reconnect_after_restart(binary, port, key_file=None, psk=None):
+    mode = "Noise encryption" if psk else "plaintext"
+    agent = start_agent(binary, port, key_file)
+    await wait_listening(agent, mode)
+    client = make_client(port, psk)
     connected = asyncio.Event()
     disconnected = asyncio.Event()
 
@@ -88,23 +137,102 @@ async def reconnect_after_restart(binary, port):
     )
     await logic.start()
     await asyncio.wait_for(connected.wait(), 15)
-    check(True, "ReconnectLogic connected")
+    check(True, f"ReconnectLogic connected ({mode})")
     connected.clear()
-    agent.kill()
-    agent.wait()
+    stop(agent)
     await asyncio.wait_for(disconnected.wait(), 15)
     check(True, "client noticed the agent was killed")
     await asyncio.sleep(1)
-    agent = start_agent(binary, port)
-    await wait_listening(agent)
+    agent = start_agent(binary, port, key_file)
+    await wait_listening(agent, mode)
     await asyncio.wait_for(connected.wait(), 60)
-    check(True, "ReconnectLogic reconnected to the restarted agent")
+    check(True, f"ReconnectLogic reconnected to the restarted agent ({mode})")
     info = await client.device_info()
     check(info.mac_address == MAC.upper(), "same identity after restart")
     await logic.stop()
     await client.disconnect()
-    agent.kill()
-    agent.wait()
+    stop(agent)
+
+
+async def concurrent_clients(port, psk):
+    clients = [make_client(port, psk) for _ in range(MAX_CLIENTS)]
+    await asyncio.wait_for(asyncio.gather(*(c.connect(login=True) for c in clients)), 20)
+    infos = await asyncio.gather(*(c.device_info() for c in clients))
+    check(all(i.name == NAME for i in infos), f"{MAX_CLIENTS} encrypted clients at once")
+    await refused(port, psk, APIConnectionError, f"client {MAX_CLIENTS + 1} is turned away")
+    await asyncio.gather(*(c.disconnect() for c in clients))
+    await asyncio.sleep(0.5)
+
+
+async def unauthenticated_holders(port, psk, expect_uptime):
+    loop = asyncio.get_running_loop()
+    opened = loop.time()
+    holders = []
+    for _ in range(MAX_CLIENTS):
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(b"\x01\x00\x00")
+        await writer.drain()
+        holders.append((reader, writer))
+    await asyncio.sleep(0.5)
+    await refused(port, psk, APIConnectionError, f"{MAX_CLIENTS} clients without the key hold every slot")
+    for reader, writer in holders:
+        await asyncio.wait_for(reader.read(), 15)
+        writer.close()
+    elapsed = loop.time() - opened
+    check(4 <= elapsed < 8, f"the agent closed them after {elapsed:.1f} s, at the 5 s handshake deadline")
+    await asyncio.sleep(0.2)
+    await session(port, expect_uptime, psk)
+
+
+def write_key_file(directory, name, mac, key, mode=0o600):
+    path = os.path.join(directory, name)
+    with open(path, "w") as file:
+        file.write(f"{mac} {key}\n")
+    os.chmod(path, mode)
+    return path
+
+
+def refused_key_file(binary, key_file, reason, message, key):
+    result = subprocess.run(
+        [*binary, "serve", "--listen", "127.0.0.1:0", "--mac", MAC, "--encryption-key-file", key_file],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    AGENT_LOG.append(result.stderr)
+    check(result.returncode == 1 and reason in result.stderr, message)
+    check(key not in result.stdout + result.stderr, "the key is not printed")
+
+
+async def noise_suite(binary, port, expect_uptime):
+    directory = tempfile.mkdtemp(prefix="opendot-noise-")
+    try:
+        key = base64.b64encode(os.urandom(32)).decode()
+        wrong = base64.b64encode(os.urandom(32)).decode()
+        key_file = write_key_file(directory, "api.key", MAC, key)
+        refused_key_file(binary, os.path.join(directory, "missing.key"), "cannot read key file", "missing key file refused", key)
+        refused_key_file(binary, write_key_file(directory, "open.key", MAC, key, 0o644), "chmod 600", "group-readable key file refused", key)
+        refused_key_file(binary, write_key_file(directory, "other.key", "02:00:00:00:00:02", key), "different device", "key of another device refused", key)
+        refused_key_file(binary, write_key_file(directory, "short.key", MAC, key[:20]), "32 bytes", "short key refused", key)
+
+        agent = start_agent(binary, port, key_file)
+        try:
+            await wait_listening(agent, "Noise encryption")
+            first = await session(port, expect_uptime, key)
+            second = await session(port, expect_uptime, key)
+            check(first == second, "second encrypted session after disconnect, same entity key")
+            await refused(port, wrong, InvalidEncryptionKeyAPIError, "wrong key refused as an invalid key")
+            await refused(port, None, RequiresEncryptionAPIError, "plaintext client refused, no fallback")
+            await concurrent_clients(port, key)
+            await unauthenticated_holders(port, key, expect_uptime)
+            await session(port, expect_uptime, key)
+        finally:
+            stop(agent)
+        await reconnect_after_restart(binary, port, key_file, key)
+        log = "".join(AGENT_LOG)
+        check(key not in log and wrong not in log, "neither key appears in the agent log")
+    finally:
+        shutil.rmtree(directory)
 
 
 async def main():
@@ -118,21 +246,22 @@ async def main():
 
     status = json.loads(subprocess.run([*binary, "status"], capture_output=True, check=True).stdout)
     check(status["version"] and "uptime_s" in status, "status CLI unchanged")
-    refused = subprocess.run(
+    refused_lan = subprocess.run(
         [*binary, "serve", "--listen", "0.0.0.0:6053", "--mac", MAC], capture_output=True, text=True
     )
-    check(refused.returncode == 1 and "loopback only" in refused.stderr, "non-loopback listen refused")
+    check(refused_lan.returncode == 1 and "loopback only" in refused_lan.stderr, "non-loopback listen refused without a key")
 
     agent = start_agent(binary, args.port)
     try:
-        await wait_listening(agent)
+        await wait_listening(agent, "plaintext")
         first = await session(args.port, args.expect_uptime)
         second = await session(args.port, args.expect_uptime)
         check(first == second, "second session after disconnect, same entity key")
+        await refused(args.port, base64.b64encode(os.urandom(32)).decode(), APIConnectionError, "encrypted client does not connect to a plaintext agent")
     finally:
-        agent.kill()
-        agent.wait()
+        stop(agent)
     await reconnect_after_restart(binary, args.port)
+    await noise_suite(binary, args.port, args.expect_uptime)
     print("PASS")
 
 
