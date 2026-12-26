@@ -13,7 +13,18 @@ from wwt import bundle, manifest, window
 from wwt.common import Refused, dump_json, sha256
 
 LICENCE = b"The licence text\n"
+UNPAIRED = {"paired": None, "unpaired": "It was no better."}
 TOOL = Path(__file__).resolve().parent.parent / "run.py"
+
+
+def point(cutoff, accepts, worst, missed):
+    return {
+        "cutoff": cutoff,
+        "armed_hours": 56.0,
+        "speech_accepts_per_hour": accepts,
+        "missed_worst": worst,
+        "missed": missed,
+    }
 
 
 class WindowBundle(unittest.TestCase):
@@ -50,13 +61,28 @@ class WindowBundle(unittest.TestCase):
             "cutoff": 230,
             "paired": 170,
             "unpaired": None,
+            "calibration": {
+                "standalone": point(230, 0.10, 0.12, 0.08),
+                "paired": point(170, 2.0, 0.10, 0.08),
+            },
             "limits": dict(bundle.LIMITS),
+            "timing": {"step_ms": None, "unmeasured": "It never ran on an Echo."},
             "passed": True,
         }
         known = manifest.load_manifest()["corpora"]
         speech = next(c for c in known if c["kind"] == "speech" and "per_item" not in c)
         used = {"files": [f["name"] for f in speech["files"]], "use": ["calibrate"]}
         self.corpora = [bundle.describe(speech, used)]
+
+    def points(self, cutoff, paired):
+        self.report |= {"cutoff": cutoff, "paired": paired}
+        points = copy.deepcopy(self.report["calibration"])
+        points["standalone"]["cutoff"] = cutoff
+        if paired is None:
+            points["paired"] = None
+        else:
+            points["paired"]["cutoff"] = paired
+        self.report["calibration"] = points
 
     def pack(self):
         (self.source / "model.tflite").write_bytes(self.model)
@@ -88,7 +114,8 @@ class WindowBundle(unittest.TestCase):
         self.assertNotIn("microWakeWord", notice)
 
     def test_a_model_without_a_paired_cutoff(self):
-        self.report |= {"paired": None, "unpaired": "It was no better."}
+        self.points(230, None)
+        self.report["unpaired"] = "It was no better."
         self.pack()
         bundle.install(self.output, self.target, self.trainer)
         self.assertNotIn("paired", (self.target / "PIN").read_text())
@@ -100,7 +127,7 @@ class WindowBundle(unittest.TestCase):
 
     def test_cutoffs_at_and_over_the_edge(self):
         for cutoff, paired in ((128, 64), (254, 254), (200, 200)):
-            self.report |= {"cutoff": cutoff, "paired": paired}
+            self.points(cutoff, paired)
             with self.subTest((cutoff, paired)):
                 self.pack()
                 bundle.install(self.output, self.target, self.trainer)
@@ -116,7 +143,7 @@ class WindowBundle(unittest.TestCase):
             (200, 201, "the paired cutoff is out"),
             (200, True, "the paired cutoff is out"),
         ):
-            self.report |= {"cutoff": cutoff, "paired": paired}
+            self.points(cutoff, paired)
             with self.subTest((cutoff, paired)):
                 self.refused(reason)
 
@@ -125,7 +152,7 @@ class WindowBundle(unittest.TestCase):
             self.report["limits"] = bundle.LIMITS | {name: limit * 1.001}
             with self.subTest(name):
                 self.refused("did not keep the limits")
-            for value in (None, True, "0", -1):
+            for value in (None, True, "0", -(10**6) - 1):
                 self.report["limits"] = bundle.LIMITS | {name: value}
                 with self.subTest((name, value)):
                     self.refused(f"the report has no {name}")
@@ -134,6 +161,74 @@ class WindowBundle(unittest.TestCase):
             }
             with self.subTest(f"without {name}"):
                 self.refused("the limits of the report")
+
+    def test_a_hit_before_the_end_of_the_word_is_a_negative_latency(self):
+        self.report["limits"][bundle.LATENCY] = -40.0
+        self.pack()
+        self.output = self.folder / "other"
+        self.report["limits"]["further_hits"] = -0.001
+        self.refused("the report has no further_hits")
+
+    def test_a_calibration_over_its_cap(self):
+        whole = self.report["calibration"]
+        for name, cap in (("standalone", 0.10), ("paired", 2.0)):
+            for change, reason in (
+                ({"speech_accepts_per_hour": cap * 1.01}, "accepts speech too often"),
+                ({"speech_accepts_per_hour": None}, "has no speech_accepts_per_hour"),
+                ({"speech_accepts_per_hour": -0.1}, "has no speech_accepts_per_hour"),
+                ({"armed_hours": 0}, "has no armed_hours"),
+                ({"armed_hours": True}, "has no armed_hours"),
+                ({"missed_worst": 1.01}, "has no missed_worst"),
+                ({"missed": "0"}, "has no missed"),
+                ({"cutoff": 200}, "is of another cutoff"),
+                ({"cutoff": float(whole[name]["cutoff"])}, "is of another cutoff"),
+                ({"more": 1}, "an unknown key"),
+            ):
+                self.report["calibration"] = whole | {name: whole[name] | change}
+                with self.subTest((name, change)):
+                    self.refused(f"the {name} calibration.*{reason}")
+            self.report["calibration"] = whole | {name: None}
+            with self.subTest(name):
+                self.refused(f"the {name} calibration is not an object")
+        self.report["calibration"] = None
+        self.refused("the calibration of the report")
+
+    def test_a_paired_cutoff_has_to_find_more_words(self):
+        whole = self.report["calibration"]
+        for worst, missed, better in (
+            (0.12, 0.08, False),
+            (0.13, 0.07, False),
+            (0.11, 0.09, False),
+            (0.13, 0.09, False),
+            (0.12, 0.07, True),
+            (0.11, 0.08, True),
+        ):
+            told = {"missed_worst": worst, "missed": missed}
+            self.report["calibration"] = whole | {"paired": whole["paired"] | told}
+            with self.subTest(told):
+                if better:
+                    self.pack()
+                    self.output = self.folder / f"after-{worst}"
+                else:
+                    self.refused("misses no fewer words")
+        self.report |= UNPAIRED | {"calibration": whole}
+        self.refused("a paired point without a cutoff")
+
+    def test_the_time_of_a_step(self):
+        self.report["timing"] = {"step_ms": bundle.STEP_LIMIT_MS, "unmeasured": None}
+        self.pack()
+        self.output = self.folder / "other"
+        for step, unmeasured, reason in (
+            (3.01, None, "takes too long"),
+            (2.0, "It never ran.", "and a reason for none"),
+            (None, None, "why it has no time"),
+            (None, "", "why it has no time"),
+            (0, None, "has no time of a step"),
+            (True, None, "has no time of a step"),
+        ):
+            self.report["timing"] = {"step_ms": step, "unmeasured": unmeasured}
+            with self.subTest((step, unmeasured)):
+                self.refused(reason)
 
     def test_a_report_that_does_not_fit(self):
         for change, reason in (

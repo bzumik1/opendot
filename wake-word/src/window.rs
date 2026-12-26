@@ -10,6 +10,7 @@ use crate::table::Table;
 const FEATURE_SCALE: f32 = 26.0 / 255.0;
 const ZERO: i8 = -128;
 const MAX_COST: usize = 32_000_000;
+const VERSIONS: [(i32, i32); 6] = [(0, 2), (3, 3), (4, 3), (9, 4), (14, 2), (22, 1)];
 
 #[derive(Clone)]
 struct Slide {
@@ -119,6 +120,11 @@ impl Window {
             return Err("the model does not have one graph".into());
         };
         let mut builder = Builder::new(&root);
+        let versions: Vec<i32> = root
+            .tables(1)
+            .iter()
+            .map(|code| if code.has(2) { code.int(2) } else { 1 })
+            .collect();
         let tensors = builder.tensors(main, &buffers)?;
         let input = one(&main.ints(1))?;
         let output = one(&main.ints(2))?;
@@ -141,6 +147,16 @@ impl Window {
         for operator in main.tables(3) {
             builder.spend(size_of::<Layer>() + 256)?;
             let code = builder.code(&operator)?;
+            let version = usize::try_from(operator.int(0))
+                .ok()
+                .and_then(|index| versions.get(index))
+                .copied();
+            if VERSIONS
+                .iter()
+                .any(|&(known, only)| known == code && version != Some(only))
+            {
+                return Err(format!("operator {code} has another version"));
+            }
             layers.push(layer(&mut builder, code, &operator, &tensors, &mut ready)?);
         }
         if layers.iter().map(Layer::cost).sum::<usize>() > MAX_COST {
@@ -279,15 +295,16 @@ impl Stream {
                         || width != 1
                         || slide.kernel[1] != 1
                         || slide.dilation != [1, 1]
-                        || slide.before != [0, 0]
                         || (slide.output[0] - 1) * stride + kernel != height
                     {
                         return Err(refused.into());
                     }
-                    hop = usize::checked_mul(hop, stride).ok_or(refused)?;
+                    hop = usize::checked_mul(hop, stride)
+                        .filter(|&hop| hop <= window.rows)
+                        .ok_or(refused)?;
                     (at, shape) = (slide.to, slide.output);
                     stages.push(Stage {
-                        kept: vec![slide.fill; slide.patch()],
+                        kept: vec![0; slide.patch()],
                         wait: kernel,
                         slide,
                     });
@@ -400,6 +417,22 @@ fn volume(tensor: &Tensor) -> Result<[usize; 3], String> {
     }
 }
 
+fn suited(from: &Tensor, weights: &Tensor, bias: &Tensor) -> Result<(), String> {
+    let (scale, _) = from.quantization()?;
+    let same = |(&part, &have): (&f32, &f32)| {
+        let (due, have) = (f64::from(scale) * f64::from(part), f64::from(have));
+        (have - due).abs() <= 1e-6 * have.abs().max(due.abs())
+    };
+    if weights.scales.len() == bias.scales.len()
+        && weights.scales.iter().zip(&bias.scales).all(same)
+        && bias.zeros.iter().all(|&zero| zero == 0)
+    {
+        Ok(())
+    } else {
+        Err("a bias has another scale than its layer".into())
+    }
+}
+
 fn layer(
     builder: &mut Builder,
     code: i32,
@@ -458,6 +491,7 @@ fn layer(
         }
         3 | 4 => {
             let (weights, bias) = (input(1)?, input(2)?);
+            suited(from, weights, bias)?;
             let (source, target) = (volume(from)?, volume(to)?);
             let depthwise = code == 4;
             let at = usize::from(depthwise);
@@ -530,9 +564,13 @@ fn layer(
         }
         9 => {
             let (weights, bias) = (input(1)?, input(2)?);
-            if flag(1) != 0 || weights.shape != [to.len(), from.len()] || bias.len() != to.len() {
+            if [flag(1), flag(2)] != [0; 2]
+                || weights.shape != [to.len(), from.len()]
+                || bias.len() != to.len()
+            {
                 return Err("a full connection is not supported".into());
             }
+            suited(from, weights, bias)?;
             builder.spend(weights.data.len() + to.len() * 12)?;
             let (values, scale) = weighted(from, weights, bias, to, flag(0), 0, Rounding::Once)?;
             let source = volume(from).unwrap_or([1, 1, from.len()]);

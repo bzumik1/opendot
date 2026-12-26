@@ -6,7 +6,7 @@ import unittest
 
 from tests import fixture
 from tests.fixture import table, tables, vector
-from wwt import window
+from wwt import harness, window
 from wwt.common import Refused
 
 FEATURE = 26 / 255
@@ -105,6 +105,125 @@ class Model:
 
     def options(self, index):
         return self.operators[index][4][1]
+
+
+def zero_over(model):
+    model.grid(3)[3] = vector("q", [128])
+
+
+def zero_under(model):
+    model.grid(3)[3] = vector("q", [-129])
+
+
+def zero_far(model):
+    model.grid(3)[3] = vector("q", [2**32 - 128])
+
+
+def zero_most(model):
+    model.grid(3)[3] = vector("q", [127])
+
+
+def bias_most(model):
+    model.buffers[2][0][2][:4] = [-1, -1, -1, 127]
+
+
+def bias_least(model):
+    model.buffers[2][0][2][:4] = [0, 0, 0, -128]
+
+
+def bias_large(model):
+    model.buffers[2][0][2][:4] = [0, 0, 0, 64]
+
+
+def _coarse(model, scale):
+    model.grid(3)[2] = vector("f", [scale])
+    parts = model.grid(4)[2][2]
+    model.grid(5)[2] = vector("f", [scale * part for part in parts])
+
+
+def scale_small(model):
+    _coarse(model, 1e-8)
+
+
+def scale_tiny(model):
+    _coarse(model, 1e-15)
+
+
+def scale_large(model):
+    _coarse(model, 1e3)
+
+
+def rows_kept(model):
+    model.options(12)[2] = ("b", 1)
+
+
+def version_far(model):
+    model.codes[0] = (3, 999)
+
+
+def bias_scale(model):
+    model.grid(5)[2][2][9] *= 1.0001
+
+
+def nothing(_):
+    pass
+
+
+ACCEPTED = (nothing, zero_most, bias_large, scale_large)
+REFUSED = (
+    (zero_over, "a zero point is out of range"),
+    (zero_under, "a zero point is out of range"),
+    (zero_far, "a zero point is out of range"),
+    (bias_most, "a sum can overflow"),
+    (bias_least, "a sum can overflow"),
+    (scale_small, "a sum can overflow"),
+    (scale_tiny, "a scale is out of range"),
+    (rows_kept, "wrong options|is not supported"),
+    (version_far, "another operator|has another version"),
+    (bias_scale, "another scale than its layer"),
+)
+
+
+class Loader(unittest.TestCase):
+    def test_both_sides_agree(self):
+        binary = fixture.binary()
+        models = []
+        for name in window.WIDTHS:
+            for change in (*ACCEPTED, *(change for change, _ in REFUSED)):
+                model = Model(name)
+                change(model)
+                models.append(model.encode())
+        reasons = [None] * len(ACCEPTED) + [reason for _, reason in REFUSED]
+        answers = harness.load(binary, models)
+        for data, answer, reason in zip(models, answers, reasons * 2, strict=True):
+            with self.subTest(reason=reason, answer=answer):
+                if reason is None:
+                    self.assertEqual(answer, "loaded")
+                    window.inspect(data)
+                else:
+                    self.assertRegex(answer, reason)
+                    with self.assertRaisesRegex(Refused, reason):
+                        window.inspect(data)
+
+    def test_what_is_packed_loads(self):
+        binary = fixture.binary()
+        source = random.Random(26)
+        data = Model().encode()
+        size = len(data)
+        heads = [at for at in range(size) if at < 4000 or at > size - 6000]
+        passed = []
+        for _ in range(4000):
+            damaged = bytearray(data)
+            for _ in range(source.randint(1, 2)):
+                damaged[source.choice(heads)] = source.randrange(256)
+            try:
+                window.inspect(bytes(damaged))
+            except Refused:
+                continue
+            if damaged != data:
+                passed.append(bytes(damaged))
+        self.assertGreater(len(passed), 100)
+        self.assertEqual(set(harness.load(binary, passed)), {"loaded"})
 
 
 class Window(unittest.TestCase):
@@ -234,6 +353,27 @@ class Window(unittest.TestCase):
         self.refused("wrong weights", whole)
         self.refused("wrong scale", bad)
 
+    def test_numbers_that_cannot_be_computed(self):
+        for change in ACCEPTED:
+            model = Model()
+            change(model)
+            with self.subTest(change.__name__):
+                window.inspect(model.encode())
+        for change, reason in REFUSED:
+            with self.subTest(change.__name__):
+                self.refused(reason, change)
+
+    def test_the_size_of_each_design(self):
+        for name, most in (("T", 150_000), ("T-L", 262_144)):
+            data = Model(name).encode()
+            self.assertLess(len(data), most)
+            window.inspect(data + bytes(most - len(data)))
+            with (
+                self.subTest(name),
+                self.assertRaisesRegex(Refused, f"has {most + 1} bytes"),
+            ):
+                window.inspect(data + bytes(most + 1 - len(data)))
+
     def test_another_bias(self):
         def scale(model):
             values = model.grid(5)[2][2]
@@ -269,6 +409,7 @@ class Window(unittest.TestCase):
             (2, 6, ("i", 2)),
             (12, 0, ("b", 3)),
             (12, 1, ("b", 1)),
+            (12, 2, ("b", 1)),
             (12, 3, ("b", 1)),
         ]
         for layer, place, value in cases:

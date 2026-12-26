@@ -2,7 +2,9 @@ mod synthetic;
 
 use std::{env, fs, path::PathBuf, time::Instant};
 
-use synthetic::{FEATURES, Graph, INT8, Value, encode, held, steps, whole};
+use synthetic::{
+    FEATURES, Graph, INT8, Value, blocks, encode, halves, held, steps, versioned, whole,
+};
 use wake_word::{CHANNELS, Stream, Window};
 
 const SEEDS: &str = "OPENDOT_WAKE_WORD_SEEDS";
@@ -189,13 +191,169 @@ fn a_window_with_padding_and_sums_equals_the_reference_twice() {
     assert_eq!(run(), REFERENCE);
 }
 
+fn near(random: &mut Random) -> Vec<i8> {
+    (0..40).map(|_| (random.next() % 24) as i8 - 12).collect()
+}
+
+#[test]
+fn a_full_connection_rounds_once_like_the_reference() {
+    const REFERENCE: [u8; 40] = [
+        150, 179, 45, 125, 144, 150, 131, 187, 197, 94, 122, 156, 156, 197, 171, 162, 138, 100,
+        174, 165, 106, 179, 162, 82, 43, 141, 103, 118, 122, 197, 88, 109, 134, 147, 115, 138, 128,
+        194, 147, 88,
+    ];
+    let mut model = Window::parse(&encode(&[halves()])).unwrap();
+    let mut random = Random(5);
+    let scores = [(); 40].map(|()| {
+        model.input().copy_from_slice(&near(&mut random));
+        model.run()
+    });
+    assert_eq!(scores, REFERENCE);
+}
+
 fn refusal(mut graph: Graph, change: impl FnOnce(&mut Graph)) -> String {
     change(&mut graph);
-    let data = encode(&[graph]);
-    match Window::parse(&data) {
+    reason(&encode(&[graph.matched()]))
+}
+
+fn reason(data: &[u8]) -> String {
+    match Window::parse(data) {
         Err(reason) => reason,
-        Ok(_) => Stream::parse(&data).err().expect("the model was accepted"),
+        Ok(_) => Stream::parse(data).err().expect("the model was accepted"),
     }
+}
+
+#[test]
+fn another_version_of_an_operator_is_refused() {
+    for graph in [steps(), whole()] {
+        let codes = graph.operators.iter().map(|operator| operator.code);
+        for code in codes {
+            for change in [-1, 1, 996] {
+                let version = |other| {
+                    let own = [(0, 2), (3, 3), (4, 3), (9, 4), (14, 2), (22, 1)];
+                    let own = own.iter().find(|(known, _)| *known == other).unwrap().1;
+                    if other == code { own + change } else { own }
+                };
+                assert_eq!(
+                    reason(&versioned(std::slice::from_ref(&graph), version)),
+                    format!("operator {code} has another version")
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_bias_that_does_not_suit_its_layer_is_refused() {
+    type Case = fn(&mut synthetic::Tensor);
+    let cases: [Case; 3] = [
+        |bias| bias.scales[0] *= 1.0001,
+        |bias| bias.zeros[0] = 1,
+        |bias| {
+            bias.scales.push(bias.scales[0]);
+            bias.zeros.push(0);
+        },
+    ];
+    for bias in [2, 5, 14] {
+        for change in cases {
+            let mut graph = steps();
+            change(&mut graph.tensors[bias]);
+            assert_eq!(
+                reason(&encode(&[graph])),
+                "a bias has another scale than its layer"
+            );
+        }
+    }
+}
+
+fn chain(shared: usize) -> Graph {
+    let mut graph = steps();
+    graph.tensors[10] = synthetic::weights(&[1, 1, 1, 5]);
+    graph.tensors[9].shape = vec![1, 1, 1, 5];
+    graph.tensors[7] = synthetic::weights(&[5, 7, 1, 6]);
+    graph.operators[2].options[2].1 = Value::Int(1024);
+    graph.operators[3].options[2].1 = Value::Int(1024);
+    let again = graph.operators[3].clone();
+    let place = graph.tensors[12].clone();
+    let end = graph.operators.split_off(4);
+    for _ in 0..shared {
+        let mut next = again.clone();
+        next.inputs[0] = graph.operators.last().unwrap().outputs[0];
+        next.outputs = vec![graph.tensors.len() as i32];
+        graph.tensors.push(place.clone());
+        graph.operators.push(next);
+    }
+    let last = graph.operators.last().unwrap().outputs[0];
+    graph.operators.extend(end);
+    graph.operators[4 + shared].inputs[0] = last;
+    graph
+}
+
+#[test]
+fn a_step_longer_than_the_window_is_refused() {
+    let refused = "the model cannot run step by step";
+    for shared in 0..=6 {
+        assert_eq!(refusal(chain(shared), |_| ()), refused, "{shared}");
+    }
+    let strides = |first: i32, second: i32| {
+        let mut graph = chain(0);
+        graph.operators[2].options[2].1 = Value::Int(first);
+        graph.operators[3].options[2].1 = Value::Int(second);
+        encode(&[graph.matched()])
+    };
+    for (first, second, hop) in [(1, 1, 2), (5, 2, 20), (10, 1, 20)] {
+        assert_eq!(Stream::parse(&strides(first, second)).unwrap().hop(), hop);
+    }
+    assert_eq!(reason(&strides(11, 1)), refused);
+}
+
+#[test]
+fn the_work_of_a_step_is_counted() {
+    let data = encode(&[steps()]);
+    let step = 5 * 40 * 6 * 2 + 3 * 6 * 2 + 3 * 6 * 5 + 3 * 5 + 5;
+    assert_eq!(Stream::parse(&data).unwrap().multiplications(), step);
+    let whole = 5 * 40 * 6 * 9 + 3 * 6 * 7 + 3 * 6 * 5 * 3 + 3 * 5 + 5;
+    assert_eq!(Window::parse(&data).unwrap().multiplications(), whole);
+}
+
+#[test]
+fn a_spread_kernel_that_fits_by_its_padding_runs_only_as_a_whole() {
+    let graph = |padding, dilation| {
+        let mut graph = steps();
+        graph.tensors[4] = synthetic::weights(&[1, 4, 1, 6]);
+        graph.tensors[6].shape = vec![1, 6, 1, 6];
+        graph.tensors[7] = synthetic::weights(&[5, 2, 1, 6]);
+        let options = &mut graph.operators[2].options;
+        options[0].1 = Value::Byte(padding);
+        options.push((5, Value::Int(dilation)));
+        encode(&[graph.matched()])
+    };
+    for padding in [0, 1] {
+        assert!(Stream::parse(&graph(padding, 1)).is_ok());
+    }
+    let spread = graph(0, 2);
+    assert!(Window::parse(&spread).is_ok());
+    assert_eq!(reason(&spread), "the model cannot run step by step");
+}
+
+#[test]
+fn a_layer_that_skips_the_one_before_it_runs_only_as_a_whole() {
+    let mut graph = steps();
+    let mut skipped = graph.operators[2].clone();
+    let place = graph.tensors.len() as i32;
+    skipped.inputs = vec![6, place, place + 1];
+    skipped.outputs = vec![place + 2];
+    skipped.options[2].1 = Value::Int(1);
+    graph.tensors.push(synthetic::weights(&[6, 1, 1, 6]));
+    graph.tensors.push(synthetic::constant(&[6], &[0; 6]));
+    graph.tensors.push(graph.tensors[6].clone());
+    graph.operators.insert(2, skipped);
+    let mut chained = graph.clone();
+    chained.operators[3].inputs[0] = place + 2;
+    assert!(Stream::parse(&encode(&[chained.matched()])).is_ok());
+    let data = encode(&[graph.matched()]);
+    assert!(Window::parse(&data).is_ok());
+    assert_eq!(reason(&data), "the model cannot run step by step");
 }
 
 #[test]
@@ -215,9 +373,19 @@ fn a_model_that_cannot_run_step_by_step_is_refused() {
 #[test]
 fn a_model_with_a_wrong_part_is_refused() {
     type Case = (&'static str, fn(&mut Graph));
-    let cases: [Case; 18] = [
+    let cases: [Case; 28] = [
         ("the model input does not hold features", |graph| {
             graph.tensors[0].scales = vec![0.1];
+        }),
+        ("the model input does not hold features", |graph| {
+            graph.tensors[0].zeros = vec![-127];
+        }),
+        ("the model output is not one probability", |graph| {
+            graph.tensors.push(graph.tensors[16].clone());
+            graph.outputs = vec![17];
+        }),
+        ("a full connection is not supported", |graph| {
+            graph.operators[4].options = vec![(2, Value::Byte(1))];
         }),
         ("the model input is not a window of 40 features", |graph| {
             graph.tensors[0].shape = vec![1, 21, 40];
@@ -261,39 +429,56 @@ fn a_model_with_a_wrong_part_is_refused() {
         ("a sum can overflow", |graph| {
             graph.tensors[1].scales = vec![1e6];
         }),
-        ("the model cannot run step by step", |graph| {
-            let one = synthetic::constant(&[5], &[0; 5]);
-            graph.tensors[10] = synthetic::weights(&[1, 1, 1, 5]);
-            graph.tensors[11] = one;
-            graph.tensors[9].shape = vec![1, 1, 1, 5];
-            graph.tensors[7] = synthetic::weights(&[5, 7, 1, 6]);
-            graph.operators[2].options[2].1 = Value::Int(1024);
-            graph.operators[3].options[2].1 = Value::Int(1024);
-            let again = graph.operators[3].clone();
-            let place = graph.tensors[12].clone();
-            graph.operators.truncate(4);
-            for _ in 0..6 {
-                let to = graph.tensors.len() as i32;
-                let mut next = again.clone();
-                next.inputs[0] = graph.operators.last().unwrap().outputs[0];
-                next.outputs = vec![to];
-                graph.tensors.push(place.clone());
-                graph.operators.push(next);
-            }
-            let last = graph.operators.last().unwrap().outputs[0];
-            let mut end = steps().operators.split_off(4);
-            end[0].inputs[0] = last;
-            graph.operators.extend(end);
-        }),
         ("activation 2 is not supported", |graph| {
             graph.operators[0].options[3].1 = Value::Byte(2);
         }),
         ("operator 25 is not supported", |graph| {
             graph.operators[5].code = 25
         }),
+        ("an output cannot be written", |graph| {
+            graph.tensors[6].data = vec![0; 42]
+        }),
+        ("the bias has a wrong size", |graph| {
+            graph.tensors[2] = synthetic::constant(&[5], &[0; 5])
+        }),
+        ("a convolution has wrong weights", |graph| {
+            graph.operators[1].options[3].1 = Value::Int(2)
+        }),
+        ("a convolution does not fit its input", |graph| {
+            graph.tensors[10] = synthetic::weights(&[1, 4, 1, 5])
+        }),
+        ("a logistic has a wrong output", |graph| {
+            graph.tensors[16].zeros = vec![-127]
+        }),
+        ("a logistic has a wrong output", |graph| {
+            graph.tensors[16].shape = vec![1, 2]
+        }),
+        ("the model output is not one probability", |graph| {
+            graph.tensors[13] = synthetic::weights(&[2, 5]);
+            graph.tensors[14] = synthetic::constant(&[2], &[0; 2]);
+            graph.tensors[15].shape = vec![1, 2];
+            graph.tensors[16].shape = vec![1, 2];
+        }),
+        ("a full connection is not supported", |graph| {
+            graph.operators[4].options = vec![(1, Value::Byte(1))];
+        }),
     ];
     for (reason, change) in cases {
         assert_eq!(refusal(steps(), change), reason);
+    }
+    let cases: [Case; 3] = [
+        ("a sum has a wrong scale", |graph| {
+            graph.tensors[10].scales = vec![1e-8]
+        }),
+        ("a reshape changes the values", |graph| {
+            graph.tensors[12].scales = vec![0.05]
+        }),
+        ("a reshape changes the values", |graph| {
+            graph.tensors[12].shape = vec![1, 17]
+        }),
+    ];
+    for (reason, change) in cases {
+        assert_eq!(refusal(whole(), change), reason);
     }
     let work = refusal(steps(), |graph| {
         let input = held(&[1, 1600, 1, 40], INT8, FEATURES, -128);
@@ -305,6 +490,16 @@ fn a_model_with_a_wrong_part_is_refused() {
         graph.outputs = vec![3];
     });
     assert_eq!(work, "the model needs too much work");
+}
+
+#[test]
+fn a_model_steps_by_no_more_than_its_window() {
+    let stream = Stream::parse(&encode(&[blocks(21)])).unwrap();
+    assert_eq!(stream.hop(), 21);
+    assert_eq!(
+        reason(&encode(&[blocks(22)])),
+        "the model cannot run step by step"
+    );
 }
 
 fn damage(graph: Graph, seed: u64) -> [usize; 2] {

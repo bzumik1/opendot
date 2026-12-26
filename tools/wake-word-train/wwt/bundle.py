@@ -54,7 +54,9 @@ WINDOW_REPORT = (
     "cutoff",
     "paired",
     "unpaired",
+    "calibration",
     "limits",
+    "timing",
     "passed",
 )
 LIMITS = {
@@ -66,6 +68,10 @@ LIMITS = {
     "latency_p95_ms": 500.0,
 }
 PAIRED_LEAST = 64
+LATENCY = "latency_p95_ms"
+POINT = ("cutoff", "armed_hours", "speech_accepts_per_hour", "missed_worst", "missed")
+SPEECH_LIMITS = {"standalone": 0.10, "paired": 2.0}
+STEP_LIMIT_MS = 3.0
 INPUT_KEYS = (
     "manifest",
     "recipe",
@@ -289,6 +295,60 @@ def check_training_corpus(corpus, rejected=None, uses=recipes.SPLITS):
     _corpora(corpus["corpora"], rejected, uses)
 
 
+def is_reason(value):
+    return isinstance(value, str) and value.isprintable() and 0 < len(value) <= 500
+
+
+def check_calibration(calibration, model):
+    keys(calibration, tuple(SPEECH_LIMITS), (), "the calibration of the report")
+    alone, paired = calibration["standalone"], calibration["paired"]
+    for name, cutoff in (("standalone", model["cutoff"]), ("paired", model["paired"])):
+        point = calibration[name]
+        if name == "paired" and cutoff is None:
+            require(
+                point is None, "the calibration has a paired point without a cutoff"
+            )
+            continue
+        keys(point, POINT, (), f"the {name} calibration")
+        require(
+            is_count(point["cutoff"], 0, 255) and point["cutoff"] == cutoff,
+            f"the {name} calibration is of another cutoff",
+        )
+        hours = point["armed_hours"]
+        require(
+            is_number(hours, 0, 10**6) and hours > 0,
+            f"the {name} calibration has no armed_hours",
+        )
+        for key, most in zip(POINT[2:], (10**6, 1, 1), strict=True):
+            require(
+                is_number(point[key], 0, most), f"the {name} calibration has no {key}"
+            )
+        require(
+            point["speech_accepts_per_hour"] <= SPEECH_LIMITS[name],
+            f"the {name} calibration accepts speech too often",
+        )
+    if paired is not None:
+        old = [alone[key] for key in ("missed_worst", "missed")]
+        new = [paired[key] for key in ("missed_worst", "missed")]
+        require(
+            new != old and all(n <= o for n, o in zip(new, old, strict=True)),
+            "the paired cutoff misses no fewer words than the other one",
+        )
+
+
+def check_timing(timing):
+    keys(timing, ("step_ms", "unmeasured"), (), "the timing of the report")
+    step, reason = timing["step_ms"], timing["unmeasured"]
+    if step is None:
+        require(
+            is_reason(reason), "the report does not say why it has no time of a step"
+        )
+        return
+    require(reason is None, "the report has a time of a step and a reason for none")
+    require(is_number(step, 0, 10**6) and step > 0, "the report has no time of a step")
+    require(step <= STEP_LIMIT_MS, "a step of the model takes too long")
+
+
 def check_window_report(report, model):
     keys(report, WINDOW_REPORT, (), "the report of the bundle")
     require(report["schema"] == 2, "the report has another schema")
@@ -302,19 +362,22 @@ def check_window_report(report, model):
     reason = report["unpaired"]
     if report["paired"] is None:
         require(
-            isinstance(reason, str) and reason.isprintable() and 0 < len(reason) <= 500,
+            is_reason(reason),
             "the report does not say why there is no paired cutoff",
         )
     else:
         require(reason is None, "the report has a paired cutoff and a reason for none")
+    check_calibration(report["calibration"], model)
     values = report["limits"]
     keys(values, tuple(LIMITS), (), "the limits of the report")
     for name, value in values.items():
-        require(is_number(value, 0, 10**6), f"the report has no {name}")
+        least = -(10**6) if name == LATENCY else 0
+        require(is_number(value, least, 10**6), f"the report has no {name}")
     require(
         all(values[name] <= limit for name, limit in LIMITS.items()),
         "the model did not keep the limits",
     )
+    check_timing(report["timing"])
     require(report["passed"] is True, "the model did not pass its verification")
 
 

@@ -161,6 +161,7 @@ const fn parse_cutoff(text: &str, least: u16) -> u8 {
 pub struct Detection {
     pub probability: u8,
     pub cutoff: u8,
+    pub sure: bool,
 }
 
 struct Windowed {
@@ -375,10 +376,12 @@ impl Detector {
             self.peak = self.peak.max(probability);
             if sum > u32::from(self.cutoff) * count as u32 {
                 let cutoff = self.cutoff;
+                let sure = sum > u32::from(self.known.cutoff) * count as u32;
                 self.reset();
                 return Some(Detection {
                     probability,
                     cutoff,
+                    sure,
                 });
             }
         }
@@ -425,6 +428,11 @@ mod tests {
     }
 
     fn expected(samples: &[i16], cutoff: u8) -> Vec<(usize, u8)> {
+        let sums = summed(samples, cutoff).into_iter();
+        sums.map(|(at, sum)| (at, (sum / 3) as u8)).collect()
+    }
+
+    fn summed(samples: &[i16], cutoff: u8) -> Vec<(usize, u32)> {
         let mut model = Window::parse(&encode(&[steps()])).unwrap();
         let mut found = Vec::new();
         let mut start = 0;
@@ -448,7 +456,7 @@ mod tests {
                 let sum: u32 = scores[scores.len() - 3..].iter().sum();
                 if frames > 100 && sum > 3 * u32::from(cutoff) {
                     start += (at + 1) * 160;
-                    found.push((start, (sum / 3) as u8));
+                    found.push((start, sum));
                     continue 'epoch;
                 }
             }
@@ -541,6 +549,40 @@ mod tests {
         let mut plain = stepped(cutoff, None);
         plain.pair(true);
         assert_eq!(places(found(&mut plain, &samples, 160), cutoff), high);
+    }
+
+    #[test]
+    fn a_decision_is_sure_when_it_also_passes_the_ordinary_cutoff() {
+        let samples = noise(60);
+        let paired = 100;
+        let sums = summed(&samples, paired);
+        let mut seen = [0; 3];
+        for &(_, sum) in &sums {
+            let cutoff = (sum / 3) as u8;
+            if cutoff < paired || seen[sum as usize % 3] > 0 {
+                continue;
+            }
+            seen[sum as usize % 3] += 1;
+            let mut detector = stepped(cutoff, Some(paired));
+            let mut got = Vec::new();
+            for (at, part) in samples.chunks(160).enumerate() {
+                detector.pair(true);
+                got.extend(detector.push(part).map(|found| ((at + 1) * 160, found)));
+            }
+            assert_eq!(got.len(), sums.len());
+            for ((at, detection), (place, sum)) in got.into_iter().zip(&sums) {
+                assert_eq!(at, *place);
+                assert_eq!(detection.cutoff, paired);
+                assert_eq!(
+                    detection.sure,
+                    *sum > 3 * u32::from(cutoff),
+                    "{sum} {cutoff}"
+                );
+            }
+            let plain = found(&mut stepped(cutoff, Some(paired)), &samples, 160);
+            assert!(plain.iter().all(|(_, detection)| detection.sure));
+        }
+        assert_eq!(seen, [1; 3]);
     }
 
     #[test]

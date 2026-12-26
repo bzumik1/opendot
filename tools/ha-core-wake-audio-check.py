@@ -41,6 +41,7 @@ REFUSED = "the client did not confirm the wake word"
 SELECTS = ("wake_word", "wake_word_2")
 STARTS = []
 AT_START = []
+TASKS = []
 
 
 def record(directory):
@@ -55,9 +56,15 @@ def watch_starts():
 
     async def recorded(self, conversation_id, flags, audio_settings, phrase, audio=None):
         STARTS.append(audio)
-        while AT_START:
-            await AT_START.pop()()
-        return await original(self, conversation_id, flags, audio_settings, phrase, audio)
+        task = None
+        try:
+            while AT_START:
+                await AT_START.pop()()
+            port = await original(self, conversation_id, flags, audio_settings, phrase, audio)
+            task = self._pipeline_task
+            return port
+        finally:
+            TASKS.append(task)
 
     EsphomeAssistSatellite.handle_pipeline_start = recorded
 
@@ -335,7 +342,8 @@ class Bench(wake.Bench):
         )
         if not answered:
             AT_START.append(off)
-        count, _, mark, _, started = await self.spoken("joined", "lost")
+        count, runs, mark, _, started = await self.spoken("joined", "lost")
+        [own] = await wired.logged(self.agent, mark, r"wake: run (\d+)$")
         if answered:
             await until(
                 lambda: len(self.verifier.runs) > known and len(self.verifier.runs[-1].audio) > HISTORY_MS * BYTES_PER_MS,
@@ -343,19 +351,40 @@ class Bench(wake.Bench):
             )
             await off()
         await self.agent.wait_for(mark, "voice: client subscribed")
-        await wired.logged(self.agent, mark, r"voice: run (\d+) idle, ")
+        [sent] = await wired.logged(self.agent, mark, rf"voice: run {own} idle, .*, (\d+) frames sent$")
         await until(lambda: self.satellite.state == "idle", f"{label}: the satellite is idle again")
         closed = bool(self.agent.since(mark, ": closed ("))
         check(closed != answered, f"{label}: the connection is {'kept' if answered else 'closed, the answer may still come'}")
         for run in self.verifier.runs[known:]:
             await until(lambda: run.closed, f"{label}: the verifier's run ends")
-            if run.audio:
+            if answered:
                 await self.contiguous(run, started, label)
+        await until(
+            lambda: len(TASKS) == len(STARTS) and all(task is None or task.done() for task in TASKS),
+            f"{label}: every pipeline that was started is over",
+        )
+        old = core.new_runs(self.hass, runs)
+        await until(lambda: all(call.outcome != "listening" for call in self.calls), f"{label}: no STT call is open")
+        late, asked = self.calls[count:], self.verifier.runs[known:]
+
+        def silent(when):
+            check(
+                len(old) <= 1 and len(late) <= 1 and not any(call.audio for call in late) and not any(run.audio for run in asked),
+                f"{label}: neither the STT nor the verifier has any audio {when}",
+            )
+
         if answered:
-            check(len(self.calls) == count, f"{label}: the STT is not called")
+            check(sent > 0 and not late, f"{label}: the STT is not called")
         else:
-            check(not any(call.audio for call in self.calls[count:]), f"{label}: the STT gets no audio")
+            check(sent == 0, f"{label}: the agent sent no audio in the run")
+            silent("before the next word")
         await self.unasked(label)
+        check(
+            len(self.calls) == count + len(late) + 1 and len(core.new_runs(self.hass, runs)) == len(old) + 1,
+            f"{label}: only the next word made another call",
+        )
+        if not answered:
+            silent("after it")
         await support(self.hass, self.agent, True)
 
     async def choose(self, entity, option):

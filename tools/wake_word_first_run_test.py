@@ -200,6 +200,16 @@ class Sheet(unittest.TestCase):
         self.assertIn("must be 0 or 1", self.scored([first | {"woke": ""}, *rest]))
         self.assertIn("without a reaction", self.scored([first | {"woke": "0", "right": "1"}, *rest]))
 
+    def test_a_line_left_empty_needs_no_language(self):
+        first, *rest = self.rows
+        empty = first | {"woke": "", "right": ""}
+        for rows in ([empty | {"language": ""}, *rest], [*rest, empty | {"language": ""}], [empty, *rest]):
+            text = self.scored(rows)
+            self.assertNotIn("two first languages", text)
+            self.assertIn("verdict", text)
+        self.assertIn("two first languages", self.scored([empty | {"language": "Slovak"}, *rest]))
+        self.assertIn("two first languages", self.scored([first | {"language": ""}, *rest]))
+
     def test_only_what_was_frozen_is_scored(self):
         text, soaked = (
             run.written(self.rows),

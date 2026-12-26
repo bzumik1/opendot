@@ -128,7 +128,7 @@ pub struct Opening {
 pub struct Attention {
     pub epoch: u64,
     pub audio: bool,
-    pub paired: bool,
+    pub paired: Option<u64>,
 }
 
 type MakeSource = Box<dyn Fn(u32) -> Option<Box<dyn AudioSource>> + Send + Sync>;
@@ -538,7 +538,7 @@ struct Inner {
     unanswered: bool,
     ended: bool,
     started: bool,
-    lost: Option<Lost>,
+    losses: Vec<Lost>,
     probe: Option<Probe>,
     run: u32,
     sent: u32,
@@ -561,6 +561,7 @@ struct Lost {
 struct Owed {
     link: u64,
     started: bool,
+    spoke: bool,
     until: Option<Instant>,
 }
 
@@ -579,10 +580,7 @@ impl Inner {
     fn reconnecting(&self) -> bool {
         let owes = |owner: &Client| self.owed.iter().any(|owed| owed.link == owner.id);
         self.owner.as_ref().is_some_and(owes)
-            || self
-                .lost
-                .as_ref()
-                .is_some_and(|lost| Instant::now() < lost.until)
+            || self.losses.iter().any(|lost| Instant::now() < lost.until)
     }
 
     fn gain(&mut self, client: Client, timing: &Timing) {
@@ -627,12 +625,12 @@ impl Inner {
             owed.started = true;
             owed.until = owed.until.map(|_| Instant::now() + timing.end);
         }
-        if kind == EVENT_TTS_START {
+        if kind == EVENT_TTS_START && !mem::replace(&mut owed.spoke, true) {
             self.cut_answer(id);
         }
         if kind == EVENT_RUN_END {
             self.owed.swap_remove(at);
-            self.lost.take_if(|lost| lost.link == id);
+            self.losses.retain(|lost| lost.link != id);
             self.report_cut();
             eprintln!("voice: the pipeline from before the subscription ended");
         }
@@ -640,8 +638,21 @@ impl Inner {
     }
 
     fn lose(&mut self, link: u64, wait: Duration) {
-        let until = Instant::now() + wait;
-        self.lost = Some(Lost { link, until });
+        let now = Instant::now();
+        self.losses
+            .retain(|lost| lost.link != link && now < lost.until);
+        self.losses.push(Lost {
+            link,
+            until: now + wait,
+        });
+        self.epoch += 1;
+    }
+
+    fn find(&mut self) -> bool {
+        let now = Instant::now();
+        self.losses.retain(|lost| now < lost.until);
+        let first = (0..self.losses.len()).min_by_key(|&at| self.losses[at].until);
+        first.map(|at| self.losses.remove(at)).is_some()
     }
 
     fn owned_by(&self, id: u64) -> bool {
@@ -836,6 +847,7 @@ impl Inner {
             && self.wake_active
             && self.phase == Phase::Idle
             && !self.responding
+            && !self.reconnecting()
     }
 
     fn forget_revoked(&mut self) {
@@ -1021,6 +1033,12 @@ type Forget = Box<dyn Fn() + Send>;
 
 type Seen = (Mute, u64, &'static str, Capture, bool);
 
+struct Word {
+    phrase: &'static str,
+    epoch: u64,
+    paired: Option<u64>,
+}
+
 struct Locked<'a> {
     inner: MutexGuard<'a, Inner>,
     before: Seen,
@@ -1138,7 +1156,7 @@ impl Voice {
                 unanswered: false,
                 ended: false,
                 started: false,
-                lost: None,
+                losses: Vec::new(),
                 probe: None,
                 run: 0,
                 sent: 0,
@@ -1265,8 +1283,8 @@ impl Voice {
         inner.phase != Phase::Idle || inner.responding
     }
 
-    fn rings(&self) -> bool {
-        self.timers.get().is_some_and(|timers| timers.rings())
+    fn calm(&self) -> Option<u64> {
+        self.timers.get().map_or(Some(0), |timers| timers.calm())
     }
 
     fn dismiss(&self, by: Dismissal) -> bool {
@@ -1563,7 +1581,7 @@ impl Voice {
     }
 
     pub fn start(&self, frames: u32) -> Result<(), Refused> {
-        self.begin(self.lock(), frames, None, || Ok(None))
+        self.begin(self.lock(), frames, None, || None)
     }
 
     #[cfg(test)]
@@ -1576,7 +1594,6 @@ impl Voice {
         let inner = self.lock();
         let epoch = self.listening_epoch(&inner);
         let ready = inner.listens()
-            && !inner.reconnecting()
             && self.closing().is_none()
             && !self.playing()
             && self.quiet()
@@ -1585,7 +1602,7 @@ impl Voice {
         ready.then(|| Attention {
             epoch,
             audio,
-            paired: audio && !self.rings(),
+            paired: self.calm().filter(|_| audio),
         })
     }
 
@@ -1602,7 +1619,7 @@ impl Voice {
 
     #[cfg(test)]
     pub fn wake(&self, epoch: u64, phrase: &'static str) -> Result<(), Refused> {
-        self.wake_with(epoch, phrase, true, || None)
+        self.wake_with(epoch, phrase, None, || None)
     }
 
     #[cfg_attr(not(feature = "simulated-voice-input"), allow(dead_code))]
@@ -1610,7 +1627,7 @@ impl Voice {
         &self,
         epoch: u64,
         phrase: &'static str,
-        sure: bool,
+        paired: Option<u64>,
         open: impl FnOnce() -> Option<Opening>,
     ) -> Result<(), Refused> {
         let inner = self.lock();
@@ -1623,15 +1640,17 @@ impl Voice {
         {
             return Err(Refused::Outdated);
         }
-        if sure && self.dismiss(Dismissal::WakeWord) {
+        if paired.is_none() && self.dismiss(Dismissal::WakeWord) {
             return Err(Refused::Dismissed);
         }
-        let wanted = self.sends_wake_audio(&inner) && (sure || !self.rings());
-        self.begin(inner, MAX_FRAMES, Some(phrase), || {
-            match wanted.then(open).flatten() {
-                None if !sure => Err(Refused::Unsure),
-                opening => Ok(opening),
-            }
+        let wanted = self.sends_wake_audio(&inner) && (paired.is_none() || self.calm() == paired);
+        let word = Word {
+            phrase,
+            epoch,
+            paired,
+        };
+        self.begin(inner, MAX_FRAMES, Some(word), || {
+            wanted.then(open).flatten()
         })
     }
 
@@ -1674,8 +1693,8 @@ impl Voice {
         &self,
         mut inner: Locked<'_>,
         frames: u32,
-        phrase: Option<&'static str>,
-        open: impl FnOnce() -> Result<Option<Opening>, Refused>,
+        word: Option<Word>,
+        open: impl FnOnce() -> Option<Opening>,
     ) -> Result<(), Refused> {
         self.admit(&inner, frames)?;
         if inner.phase != Phase::Idle {
@@ -1683,11 +1702,12 @@ impl Voice {
         }
         #[cfg(feature = "announce")]
         if let Some(speaker) = self.speaker.get()
+            && word.is_none()
             && !speaker.quiet()
         {
             speaker.interrupt();
             if !speaker.quiet() {
-                inner.enter(phrase);
+                inner.enter(None);
                 inner.phase = Phase::Quieting {
                     deadline: Instant::now() + self.timing.response,
                     frames,
@@ -1703,16 +1723,34 @@ impl Voice {
         if !self.healthy() {
             return Err(Refused::OutputFailed);
         }
-        let (source, audio) = match open()? {
+        let paired = word.as_ref().and_then(|word| word.paired);
+        let (source, audio) = match open() {
             Some(Opening { source, audio }) => (source, Some(audio)),
+            None if paired.is_some() => return Err(Refused::Unsure),
             None => (
                 (self.make_source)(frames).ok_or(Refused::InputClosed)?,
                 None,
             ),
         };
-        inner.enter(phrase);
-        inner.audio = audio;
-        self.open(&mut inner, source);
+        let current = |word: &Word| self.quiet() && self.listening_epoch(&inner) == word.epoch;
+        if !word.as_ref().is_none_or(current) {
+            return Err(Refused::Outdated);
+        }
+        let commit = || {
+            let woken = word.is_some();
+            inner.enter(word.map(|word| word.phrase));
+            if woken {
+                eprintln!("wake: run {}", inner.run);
+            }
+            inner.audio = audio;
+            self.open(&mut inner, source);
+        };
+        match (paired, self.timers.get()) {
+            (Some(calm), Some(timers)) => {
+                timers.while_calm(calm, commit).ok_or(Refused::Unsure)?;
+            }
+            _ => commit(),
+        }
         #[cfg(feature = "announce")]
         if let Some(speaker) = self.speaker.get() {
             speaker.interrupt();
@@ -1795,7 +1833,7 @@ impl Voice {
             if self.dismiss(Dismissal::Action) {
                 return Err(Refused::Dismissed);
             }
-            self.begin(inner, MAX_FRAMES, None, || Ok(None))
+            self.begin(inner, MAX_FRAMES, None, || None)
         } else {
             self.stop_locked(inner);
             Ok(())
@@ -2082,6 +2120,7 @@ impl Voice {
                 Phase::Streaming { .. } | Phase::AwaitingEnd { .. } | Phase::Aborting
             );
         let unended = !inner.ended
+            && !inner.unanswered
             && matches!(
                 inner.phase,
                 Phase::Streaming { .. }
@@ -2090,17 +2129,19 @@ impl Voice {
                     | Phase::Draining { .. }
                     | Phase::Retiring { .. }
             );
-        if unended && (open || inner.sent > 0) {
+        if unended {
             inner.lose(id, self.timing.drain);
         }
         if let Some(owed) = inner.owed.iter_mut().find(|owed| owed.link == id) {
             owed.until = None;
         }
-        if unended && stays && !inner.unanswered {
+        if unended && stays {
             let started = inner.started;
+            let spoke = inner.tts != Tts::Waiting;
             inner.owed.push(Owed {
                 link: id,
                 started,
+                spoke,
                 until: None,
             });
         }
@@ -2276,8 +2317,7 @@ impl Voice {
             return false;
         }
         inner.expire(Instant::now());
-        if inner.phase == Phase::Idle && kind == EVENT_RUN_END && inner.reconnecting() {
-            inner.lost = None;
+        if inner.phase == Phase::Idle && kind == EVENT_RUN_END && inner.find() {
             eprintln!("voice: previous pipeline ended after reconnect");
         }
         if matches!(
@@ -3276,7 +3316,7 @@ pub(crate) mod tests {
     }
 
     fn await_reconnect_timeout(voice: &Voice) {
-        let until = voice.lock().lost.as_ref().unwrap().until;
+        let until = voice.lock().losses.last().unwrap().until;
         assert!(until <= Instant::now() + voice.timing.drain);
         thread::sleep(until.saturating_duration_since(Instant::now()));
         assert!(!voice.status().reconnecting);
@@ -3817,7 +3857,7 @@ pub(crate) mod tests {
         assert_eq!(voice.start(1), Err(Refused::NoClient));
         let mut next = connect(addr);
         subscribe(&mut next, 4);
-        let until = voice.lock().lost.as_ref().unwrap().until;
+        let until = voice.lock().losses.last().unwrap().until;
         assert!(until <= Instant::now() + voice.timing.drain);
         thread::sleep(until.saturating_duration_since(Instant::now()));
         full_run(&voice, &mut next, 5);
@@ -3861,9 +3901,7 @@ pub(crate) mod tests {
             assert_eq!(voice.start(1), Err(Refused::NoClient));
             let mut next = connect(addr);
             subscribe(&mut next, 4);
-            if !before_response {
-                await_reconnect_timeout(&voice);
-            }
+            await_reconnect_timeout(&voice);
             full_run(&voice, &mut next, 5);
         }
     }
@@ -4294,7 +4332,7 @@ pub(crate) mod tests {
     #[test]
     fn reconnect_without_an_end_does_not_extend_the_wait_on_another_disconnect() {
         let (voice, addr, next, _) = reconnect_during_speech();
-        let until = voice.lock().lost.as_ref().unwrap().until;
+        let until = voice.lock().losses.last().unwrap().until;
         drop(next);
         let limit = Instant::now() + Duration::from_secs(5);
         while voice.status().subscribed {
@@ -4303,9 +4341,9 @@ pub(crate) mod tests {
         }
         let mut third = connect(addr);
         subscribe(&mut third, 4);
-        assert_eq!(voice.lock().lost.as_ref().unwrap().until, until);
+        assert_eq!(voice.lock().losses.last().unwrap().until, until);
         assert_eq!(voice.start(2), Err(Refused::Reconnecting));
-        voice.lock().lost.as_mut().unwrap().until = Instant::now();
+        voice.lock().losses.last_mut().unwrap().until = Instant::now();
         assert!(voice.listening().is_some());
         full_run(&voice, &mut third, 3);
     }
@@ -5222,7 +5260,7 @@ pub(crate) mod tests {
         fn wake(voice: &Voice, history: u8, live: u32) {
             let attention = voice.attention().unwrap();
             voice
-                .wake_with(attention.epoch, WORD.phrase, true, || {
+                .wake_with(attention.epoch, WORD.phrase, None, || {
                     Some(opening(history, live))
                 })
                 .unwrap();
@@ -5308,7 +5346,7 @@ pub(crate) mod tests {
             let attention = voice.attention().unwrap();
             assert!(!attention.audio);
             voice
-                .wake_with(attention.epoch, WORD.phrase, true, || Some(opening(9, 0)))
+                .wake_with(attention.epoch, WORD.phrase, None, || Some(opening(9, 0)))
                 .unwrap();
             assert_eq!(client.expect(RUN_REQUEST), run_request(Some("Okay Nabu")));
             client.send(RUN_RESPONSE as u16, &[]);
@@ -5378,7 +5416,7 @@ pub(crate) mod tests {
             let (voice, _, mut client) = offering(timing(), BOTH);
             let attention = voice.attention().unwrap();
             voice
-                .wake_with(attention.epoch, WORD.phrase, true, || None)
+                .wake_with(attention.epoch, WORD.phrase, None, || None)
                 .unwrap();
             assert_eq!(client.expect(RUN_REQUEST), run_request(Some("Okay Nabu")));
         }
@@ -5387,20 +5425,23 @@ pub(crate) mod tests {
         fn an_unsure_decision_starts_a_run_only_with_its_audio() {
             let (voice, _, mut client) = offering(timing(), BOTH);
             let attention = voice.attention().unwrap();
-            assert!(attention.audio && attention.paired);
-            let refused = voice.wake_with(attention.epoch, WORD.phrase, false, || None);
+            assert!(attention.audio && attention.paired.is_some());
+            let refused = voice.wake_with(attention.epoch, WORD.phrase, attention.paired, || None);
             assert_eq!(refused, Err(Refused::Unsure));
             assert_eq!(voice.attention(), Some(attention));
             expect_silence(&mut client);
             voice
-                .wake_with(attention.epoch, WORD.phrase, false, || Some(opening(3, 0)))
+                .wake_with(attention.epoch, WORD.phrase, attention.paired, || {
+                    Some(opening(3, 0))
+                })
                 .unwrap();
             assert_eq!(client.expect(RUN_REQUEST), wake_request(3));
 
             let (voice, _, mut client) = offering(timing(), 1);
             let attention = voice.attention().unwrap();
-            assert!(!attention.audio && !attention.paired);
-            let refused = voice.wake_with(attention.epoch, WORD.phrase, false, || panic!("opened"));
+            assert!(!attention.audio && attention.paired.is_none());
+            let refused =
+                voice.wake_with(attention.epoch, WORD.phrase, Some(0), || panic!("opened"));
             assert_eq!(refused, Err(Refused::Unsure));
             expect_silence(&mut client);
         }
@@ -5411,14 +5452,15 @@ pub(crate) mod tests {
             let (timers, _) = timed(&voice);
             timer_event(&mut client, 3, "a", 0);
             let attention = voice.attention().unwrap();
-            assert!(attention.audio && !attention.paired);
-            let refused = voice.wake_with(attention.epoch, WORD.phrase, false, || panic!("opened"));
+            assert!(attention.audio && attention.paired.is_none());
+            let refused =
+                voice.wake_with(attention.epoch, WORD.phrase, Some(0), || panic!("opened"));
             assert_eq!(refused, Err(Refused::Unsure));
             assert!(timers.describe().contains("1 ringing"));
-            let sure = voice.wake_with(attention.epoch, WORD.phrase, true, || panic!("opened"));
+            let sure = voice.wake_with(attention.epoch, WORD.phrase, None, || panic!("opened"));
             assert_eq!(sure, Err(Refused::Dismissed));
             assert!(timers.describe().contains("0 ringing"));
-            assert!(voice.attention().unwrap().paired);
+            assert!(voice.attention().unwrap().paired.is_some());
             expect_silence(&mut client);
         }
 
@@ -5428,7 +5470,7 @@ pub(crate) mod tests {
             let (timers, _) = timed(&voice);
             timers.gate(false);
             timer_event(&mut client, 3, "a", 0);
-            assert!(voice.rings());
+            assert!(voice.calm().is_none());
             wake(&voice, 3, 0);
             assert_eq!(client.expect(RUN_REQUEST), wake_request(3));
         }
@@ -5439,7 +5481,7 @@ pub(crate) mod tests {
             let attention = voice.attention().unwrap();
             voice.set_mute(Mute::On);
             voice.set_mute(Mute::Off);
-            let refused = voice.wake_with(attention.epoch, WORD.phrase, true, || panic!("opened"));
+            let refused = voice.wake_with(attention.epoch, WORD.phrase, None, || panic!("opened"));
             assert_eq!(refused, Err(Refused::Outdated));
         }
 
@@ -5520,7 +5562,7 @@ pub(crate) mod tests {
                 configure(&mut client, off);
                 assert_eq!(voice.attention(), None);
                 assert!(active(&mut client).is_empty());
-                let refused = voice.wake_with(first.epoch, WORD.phrase, true, || panic!("opened"));
+                let refused = voice.wake_with(first.epoch, WORD.phrase, None, || panic!("opened"));
                 assert_eq!(refused, Err(Refused::Outdated));
                 configure(&mut client, &["hey_jarvis", "okay_nabu"]);
                 assert_eq!(active(&mut client), [b"okay_nabu"]);
@@ -5652,7 +5694,7 @@ pub(crate) mod tests {
             voice.set_mute(Mute::Off);
             let attention = voice.attention().unwrap();
             voice
-                .wake_with(attention.epoch, WORD.phrase, true, || {
+                .wake_with(attention.epoch, WORD.phrase, None, || {
                     Some(opening_of(bytes, MAX_FRAMES))
                 })
                 .unwrap();
@@ -5757,7 +5799,7 @@ pub(crate) mod tests {
             assert!(lit.audio);
             assert_eq!(voice.retain(lit.epoch, || 7), Some(7));
             voice
-                .wake_with(bare.epoch, WORD.phrase, true, || panic!("opened"))
+                .wake_with(bare.epoch, WORD.phrase, None, || panic!("opened"))
                 .unwrap_err();
             #[cfg(all(feature = "satellite-ring", opendot_ul9))]
             {
@@ -5928,7 +5970,7 @@ pub(crate) mod tests {
                             assert_eq!(link.receive(SUBSCRIBE_REQUEST, &[]).unwrap(), None);
                         }
                         ask(&link, BOTH);
-                        voice.lock().lost = None;
+                        voice.lock().losses.clear();
                         for late in [EVENT_WAKE_WORD_END, EVENT_RUN_START, EVENT_ERROR] {
                             told(&link, late);
                             assert_eq!(voice.attention(), None, "{what}");
@@ -6003,7 +6045,7 @@ pub(crate) mod tests {
         }
 
         fn pass(voice: &Voice) {
-            let until = voice.lock().lost.as_ref().unwrap().until;
+            let until = voice.lock().losses.last().unwrap().until;
             thread::sleep(until.saturating_duration_since(Instant::now()));
         }
 
@@ -6060,13 +6102,13 @@ pub(crate) mod tests {
             let before = voice.attention().unwrap().epoch;
             assert_eq!(speaker.generation.load(order), 1);
             assert_eq!(voice.retain(before, || ()), None);
-            let refused = voice.wake_with(before, WORD.phrase, true, || panic!("opened"));
+            let refused = voice.wake_with(before, WORD.phrase, None, || panic!("opened"));
             assert_eq!(refused, Err(Refused::Outdated));
             let after = voice.attention().unwrap().epoch;
             assert_ne!(after, before);
             assert_eq!(voice.retain(after, || ()), Some(()));
             speaker.starts.store(true, order);
-            let refused = voice.wake_with(after, WORD.phrase, true, || panic!("opened"));
+            let refused = voice.wake_with(after, WORD.phrase, None, || panic!("opened"));
             assert_eq!(refused, Err(Refused::Outdated));
             assert_eq!(speaker.generation.load(order), 2);
         }
@@ -6155,7 +6197,7 @@ pub(crate) mod tests {
                 let next = attach(&voice, BOTH);
                 assert_eq!(voice.attention(), None);
                 assert_eq!(voice.start(1), Err(Refused::Reconnecting));
-                let until = voice.lock().lost.as_ref().unwrap().until;
+                let until = voice.lock().losses.last().unwrap().until;
                 assert!(until >= gone + voice.timing.drain);
                 told(&next, EVENT_RUN_END);
                 assert!(voice.attention().is_some());
@@ -6231,6 +6273,294 @@ pub(crate) mod tests {
             ask(&link, BOTH);
             voice.step(link.id, &mut Sent::default()).unwrap();
             assert!(voice.lock().owed[0].until > first);
+        }
+
+        #[test]
+        fn a_lost_connection_outdates_what_the_next_one_heard() {
+            for ended in [false, true] {
+                let voice = Voice::with_timing(brief());
+                let old = unsubscribed(&voice, Left::Streaming(1), true);
+                let next = attach(&voice, BOTH);
+                pass(&voice);
+                let wiped = Arc::new(AtomicUsize::new(0));
+                let count = Arc::clone(&wiped);
+                voice.on_forget(move || {
+                    count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                });
+                let heard = voice.attention().unwrap().epoch;
+                assert_eq!(voice.retain(heard, || 5), Some(5));
+                drop(old);
+                assert_eq!(wiped.load(std::sync::atomic::Ordering::SeqCst), 1);
+                assert_eq!(voice.attention(), None);
+                let during = voice.lock().epoch;
+                assert_eq!(voice.retain(during, || panic!("kept")), None);
+                let refused = voice.wake_with(during, WORD.phrase, None, || panic!("opened"));
+                assert!(refused.is_err());
+                if ended {
+                    told(&next, EVENT_RUN_END);
+                } else {
+                    pass(&voice);
+                }
+                let after = voice.attention().unwrap().epoch;
+                assert_ne!(after, heard);
+                assert_eq!(voice.retain(heard, || panic!("kept")), None);
+                let refused = voice.wake_with(heard, WORD.phrase, None, || panic!("opened"));
+                assert_eq!(refused, Err(Refused::Outdated));
+                assert_eq!(voice.retain(after, || 5), Some(5));
+            }
+        }
+
+        #[test]
+        fn an_accepted_run_that_sent_nothing_holds_the_next_connection() {
+            for left in LEFT {
+                for started in [false, true] {
+                    let what = format!("{left:?} {started}");
+                    let voice = Voice::with_timing(brief());
+                    let old = held(&voice, BOTH, 4096);
+                    let frames = if let Left::Streaming(frames) = left {
+                        frames
+                    } else {
+                        0
+                    };
+                    let mut sent = streamed(&voice, &old, frames);
+                    if started {
+                        told(&old, EVENT_RUN_START);
+                    }
+                    match left {
+                        Left::Streaming(_) => {}
+                        Left::Aborting => voice.stop(),
+                        Left::Draining => {
+                            voice.stop();
+                            voice.step(old.id, &mut sent).unwrap();
+                            assert_eq!(voice.status().phase, "draining");
+                        }
+                        Left::Rejected => told(&old, EVENT_WAKE_WORD_REJECTED),
+                    }
+                    drop(old);
+                    let next = attach(&voice, BOTH);
+                    assert_eq!(voice.start(1), Err(Refused::Reconnecting), "{what}");
+                    assert_eq!(voice.attention(), None, "{what}");
+                    told(&next, EVENT_RUN_END);
+                    voice.start(1).unwrap();
+                }
+            }
+            let voice = Voice::with_timing(brief());
+            let old = attach(&voice, BOTH);
+            voice.set_mute(Mute::Off);
+            voice.start(1).unwrap();
+            voice.step(old.id, &mut Sent::default()).unwrap();
+            assert_eq!(voice.status().phase, "requested");
+            drop(old);
+            let _next = attach(&voice, BOTH);
+            voice.start(1).unwrap();
+        }
+
+        #[test]
+        fn overlapping_losses_wait_apart() {
+            for both in [false, true] {
+                let voice = Voice::with_timing(brief());
+                let first = unsubscribed(&voice, Left::Streaming(1), true);
+                let second = attach(&voice, BOTH);
+                pass(&voice);
+                voice.start(MAX_FRAMES).unwrap();
+                streamed(&voice, &second, 1);
+                drop(first);
+                second.receive(SUBSCRIBE_REQUEST, &[]).unwrap();
+                told(&second, EVENT_RUN_END);
+                let third = attach(&voice, BOTH);
+                assert_eq!(voice.lock().losses.len(), 1);
+                assert_eq!(voice.start(1), Err(Refused::Reconnecting));
+                assert_eq!(voice.attention(), None);
+                if both {
+                    told(&third, EVENT_RUN_END);
+                } else {
+                    pass(&voice);
+                }
+                voice.start(1).unwrap();
+            }
+
+            let voice = Voice::with_timing(brief());
+            let first = unsubscribed(&voice, Left::Streaming(1), true);
+            let second = attach(&voice, BOTH);
+            pass(&voice);
+            voice.start(MAX_FRAMES).unwrap();
+            streamed(&voice, &second, 1);
+            drop(first);
+            drop(second);
+            let third = attach(&voice, BOTH);
+            assert_eq!(voice.lock().losses.len(), 2);
+            told(&third, EVENT_RUN_END);
+            assert_eq!(voice.start(1), Err(Refused::Reconnecting));
+            told(&third, EVENT_RUN_END);
+            voice.start(1).unwrap();
+        }
+
+        #[cfg(feature = "announce")]
+        #[derive(Default)]
+        struct Scripted {
+            checks: AtomicUsize,
+            from: usize,
+            begins: bool,
+            interrupted: AtomicUsize,
+            generation: std::sync::atomic::AtomicU64,
+        }
+
+        #[cfg(feature = "announce")]
+        impl Speaker for Scripted {
+            fn speak(
+                &self,
+                _: &[&str],
+                _: Order,
+                _: crate::speech::Completion,
+            ) -> Result<u64, String> {
+                Err("unused".into())
+            }
+
+            fn hush(&self, _: u64) {}
+
+            fn interrupt(&self) {
+                let order = std::sync::atomic::Ordering::SeqCst;
+                self.interrupted.fetch_add(1, order);
+            }
+
+            fn generation(&self) -> u64 {
+                self.generation.load(std::sync::atomic::Ordering::SeqCst)
+            }
+
+            fn playing(&self) -> bool {
+                false
+            }
+
+            fn quiet(&self) -> bool {
+                let order = std::sync::atomic::Ordering::SeqCst;
+                let at = self.checks.fetch_add(1, order);
+                if self.begins && at == self.from {
+                    self.generation.fetch_add(1, order);
+                }
+                self.begins || at < self.from
+            }
+        }
+
+        #[cfg(feature = "announce")]
+        #[test]
+        fn a_wake_word_never_waits_for_playback_to_end() {
+            let order = std::sync::atomic::Ordering::SeqCst;
+            let (mut started, mut refused) = (0, 0);
+            for paired in [false, true] {
+                for begins in [false, true] {
+                    for from in 0..6 {
+                        let what = format!("{paired} {begins} {from}");
+                        let voice = Voice::with_timing(at_once());
+                        voice.offer_wake_word(WORD);
+                        let link = attach(&voice, BOTH);
+                        voice.set_mute(Mute::Off);
+                        let speaker = Arc::new(Scripted {
+                            begins,
+                            from,
+                            ..Scripted::default()
+                        });
+                        assert!(voice.set_speaker(Arc::clone(&speaker) as Arc<dyn Speaker>));
+                        let epoch = voice.listening_epoch(&voice.lock());
+                        let calm = paired.then_some(0);
+                        let result =
+                            voice.wake_with(epoch, WORD.phrase, calm, || Some(opening(3, 0)));
+                        let mut sent = Sent::default();
+                        voice.step(link.id, &mut sent).unwrap();
+                        let asked = sent.0.iter().find(|(kind, _)| *kind == RUN_REQUEST);
+                        if result.is_ok() {
+                            started += 1;
+                            assert_eq!(voice.status().phase, "requested", "{what}");
+                            assert_eq!(asked.unwrap().1, wake_request(3), "{what}");
+                        } else {
+                            refused += 1;
+                            assert_eq!(result, Err(Refused::Outdated), "{what}");
+                            assert_eq!(voice.status().phase, "idle", "{what}");
+                            assert!(asked.is_none(), "{what}");
+                            assert_eq!(voice.lock().run, 0, "{what}");
+                            assert_eq!(speaker.interrupted.load(order), 0, "{what}");
+                        }
+                    }
+                }
+            }
+            assert!(started >= 8 && refused >= 8, "{started} {refused}");
+        }
+
+        #[cfg(feature = "announce")]
+        #[test]
+        fn playback_that_starts_while_the_history_is_opened_refuses_the_word() {
+            for begins in [false, true] {
+                for paired in [None, Some(0)] {
+                    let voice = Voice::with_timing(at_once());
+                    voice.offer_wake_word(WORD);
+                    let _link = attach(&voice, BOTH);
+                    voice.set_mute(Mute::Off);
+                    let speaker = Arc::new(Scripted {
+                        begins,
+                        from: 1_000,
+                        ..Scripted::default()
+                    });
+                    assert!(voice.set_speaker(Arc::clone(&speaker) as Arc<dyn Speaker>));
+                    let epoch = voice.attention().unwrap().epoch;
+                    let refused = voice.wake_with(epoch, WORD.phrase, paired, || {
+                        let order = std::sync::atomic::Ordering::SeqCst;
+                        speaker.checks.store(1_000, order);
+                        Some(opening(3, 0))
+                    });
+                    assert_eq!(refused, Err(Refused::Outdated));
+                    assert_eq!(voice.status().phase, "idle");
+                    assert_eq!(voice.lock().run, 0);
+                    assert!(voice.lock().source.is_none());
+                }
+            }
+        }
+
+        #[test]
+        fn a_timer_that_rings_while_the_history_is_opened_stops_an_unsure_word() {
+            type Turn = fn(&crate::timers::Timers);
+            fn ring(timers: &crate::timers::Timers) {
+                let ended = crate::timers::tests::message(3, "a", "", 0, 0, false);
+                timers.receive(crate::timers::decode(&ended).unwrap().unwrap());
+            }
+            let turns: [(&str, Turn, bool); 3] = [
+                ("nothing", |_| {}, true),
+                ("rings", ring, false),
+                (
+                    "rings and is dismissed",
+                    |timers| {
+                        ring(timers);
+                        assert!(timers.dismiss(Dismissal::Console));
+                    },
+                    false,
+                ),
+            ];
+            for (name, turn, starts) in turns {
+                for sure in [false, true] {
+                    let voice = Voice::with_timing(at_once());
+                    voice.offer_wake_word(WORD);
+                    let link = attach(&voice, BOTH);
+                    voice.set_mute(Mute::Off);
+                    let (timers, _) = timed(&voice);
+                    let attention = voice.attention().unwrap();
+                    let paired = attention.paired.filter(|_| !sure);
+                    assert_eq!(paired.is_none(), sure);
+                    let result = voice.wake_with(attention.epoch, WORD.phrase, paired, || {
+                        turn(&timers);
+                        Some(opening(3, 0))
+                    });
+                    let mut sent = Sent::default();
+                    voice.step(link.id, &mut sent).unwrap();
+                    if starts || sure {
+                        assert_eq!(result, Ok(()), "{name}");
+                        assert_eq!(sent.0[0], (RUN_REQUEST, wake_request(3)), "{name}");
+                    } else {
+                        assert_eq!(result, Err(Refused::Unsure), "{name}");
+                        assert_eq!(voice.status().phase, "idle", "{name}");
+                        assert_eq!(voice.lock().run, 0, "{name}");
+                        assert!(sent.0.is_empty(), "{name}");
+                        assert_eq!(timers.calm().is_none(), name == "rings");
+                    }
+                }
+            }
         }
 
         #[test]
@@ -6333,6 +6663,29 @@ pub(crate) mod tests {
             let next = attach(&voice, BOTH);
             told(&next, EVENT_RUN_END);
             assert_eq!(finished(&voice, &next), 0);
+            let voice = Voice::with_timing(brief());
+            let lost = held(&voice, BOTH, 4096);
+            streamed(&voice, &lost, 1);
+            told(&lost, EVENT_TTS_START);
+            assert!(voice.lock().responding);
+            drop(lost);
+            assert!(voice.lock().unreported.is_empty());
+        }
+
+        #[test]
+        fn a_client_that_is_found_ends_the_loss_that_ends_first() {
+            let voice = Voice::with_timing(at_once());
+            let mut inner = voice.lock();
+            for (link, hours) in [(1, 2), (2, 4), (2, 1), (3, 3)] {
+                inner.lose(link, Duration::from_secs(3_600 * hours));
+            }
+            for left in [vec![1, 3], vec![3], vec![]] {
+                assert!(inner.find());
+                let mut links: Vec<_> = inner.losses.iter().map(|lost| lost.link).collect();
+                links.sort_unstable();
+                assert_eq!(links, left);
+            }
+            assert!(!inner.find());
         }
 
         #[test]
@@ -6357,11 +6710,11 @@ pub(crate) mod tests {
                 let voice = Voice::with_timing(at_once());
                 let lost = held(&voice, BOTH, 4096);
                 streamed(&voice, &lost, frames);
-                assert!(voice.lock().lost.is_none());
+                assert!(voice.lock().losses.is_empty());
                 drop(lost);
                 let inner = voice.lock();
                 assert!(inner.owed.is_empty());
-                assert!(inner.lost.is_some(), "{frames}");
+                assert!(!inner.losses.is_empty(), "{frames}");
             }
         }
 
@@ -6413,7 +6766,7 @@ pub(crate) mod tests {
                 voice.set_mute(Mute::Off);
                 let attention = voice.attention().unwrap();
                 voice
-                    .wake_with(attention.epoch, WORD.phrase, true, || {
+                    .wake_with(attention.epoch, WORD.phrase, None, || {
                         Some(Opening {
                             source: Box::new(Slow),
                             ..opening(3, 0)
@@ -6523,6 +6876,7 @@ pub(crate) mod tests {
             let mut slow = timing();
             slow.frame = Duration::from_millis(20);
             let (voice, _, mut client) = offering(slow, BOTH);
+            let begun = Instant::now();
             wake(&voice, 46, 50);
             answered(&mut client, 46);
             let started = Instant::now();
@@ -6534,7 +6888,8 @@ pub(crate) mod tests {
                 .collect();
             assert!(times[45] < Duration::from_millis(400), "{:?}", times[45]);
             let live = times[95] - times[45];
-            assert!(live >= Duration::from_millis(900), "{live:?}");
+            let whole = begun.elapsed();
+            assert!(whole >= Duration::from_millis(980), "{whole:?}");
             assert!(live <= Duration::from_millis(1500), "{live:?}");
         }
 
@@ -6635,7 +6990,7 @@ pub(crate) mod tests {
                                 let _ = voice.wake_with(
                                     attention.epoch,
                                     WORD.phrase,
-                                    !kind.is_multiple_of(3),
+                                    attention.paired.filter(|_| kind.is_multiple_of(3)),
                                     || {
                                         assert!(open);
                                         assert!(asks && on);
@@ -7748,6 +8103,55 @@ pub(crate) mod tests {
         }
 
         #[test]
+        fn an_announcement_leaves_the_report_of_another_connection() {
+            let (voice, _fake, addr, mut client) = speaking();
+            asked(&voice, &mut client);
+            sync(&mut client);
+            client.send(SUBSCRIBE_REQUEST as u16, &[]);
+            assert!(client.expect(RUN_REQUEST).is_empty());
+            let left = voice.lock().unreported.clone();
+            assert_eq!(left.len(), 1);
+            let mut other = connect(addr);
+            subscribe(&mut other, 1);
+            announce(&mut other, "", "", false);
+            assert!(other.expect(RESPONSE_FINISHED).is_empty());
+            assert_eq!(voice.lock().unreported, left);
+        }
+
+        #[test]
+        fn a_repeated_late_start_does_not_bring_a_replaced_report_back() {
+            for still_playing in [false, true] {
+                let (voice, fake, _, mut client) = speaking();
+                asked(&voice, &mut client);
+                sync(&mut client);
+                client.send(SUBSCRIBE_REQUEST as u16, &[]);
+                assert!(client.expect(RUN_REQUEST).is_empty());
+                subscribe(&mut client, 1);
+                assert_eq!(voice.lock().unreported.len(), 1);
+                if still_playing {
+                    announce(&mut client, URL, "", false);
+                    sync(&mut client);
+                } else {
+                    announce(&mut client, "", "", false);
+                    assert!(client.expect(RESPONSE_FINISHED).is_empty());
+                }
+                for _ in 0..2 {
+                    event(&mut client, EVENT_TTS_START);
+                    expect_silence(&mut client);
+                    assert!(voice.lock().unreported.is_empty(), "{still_playing}");
+                }
+                tts_end(&mut client, "url", URL.as_bytes());
+                event(&mut client, EVENT_RUN_END);
+                expect_silence(&mut client);
+                if still_playing {
+                    fake.finish(true);
+                    assert_eq!(client.expect(RESPONSE_FINISHED), [8, 1]);
+                    expect_silence(&mut client);
+                }
+            }
+        }
+
+        #[test]
         fn an_announcement_takes_the_report_of_the_answer_it_replaces() {
             let (voice, fake, _, mut client) = speaking();
             answered(&voice, &mut client);
@@ -7894,7 +8298,7 @@ pub(crate) mod tests {
             subscribe(&mut c.client, 1 | 8);
             let attention = c.voice.attention().unwrap();
             c.voice
-                .wake_with(attention.epoch, "Okay Nabu", true, || {
+                .wake_with(attention.epoch, "Okay Nabu", None, || {
                     Some(Opening {
                         source: Box::new(Synthetic::new(9)),
                         audio: WakeAudio {

@@ -89,8 +89,8 @@ pub(crate) struct Tensor<'a> {
     pub shape: Vec<usize>,
     pub kind: i8,
     pub data: &'a [u8],
-    scales: Vec<f32>,
-    zeros: Vec<i64>,
+    pub scales: Vec<f32>,
+    pub zeros: Vec<i64>,
     axis: i32,
     pub at: usize,
 }

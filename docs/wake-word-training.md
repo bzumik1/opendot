@@ -182,7 +182,7 @@ The export must be a TensorFlow Lite file of at most 256 KiB with
 
 ## Measuring
 
-`tools/wake-word-train/harness` is a small program around the crate `wake-word`. It gives each clip to a fresh detector in steps of 10 ms and prints when it fired. The crate's feature `evaluate` lets it load a model that is not pinned; the SHA-256 is still required and checked. The agent never enables the feature, and CI builds it without.
+`tools/wake-word-train/harness` is a small program around the crate `wake-word`. Its command `load` takes models and answers for each whether the shipping loader accepts it, and if not why; the tests use it. For a measurement it gives each clip to a fresh detector in steps of 10 ms and prints when it fired. The crate's feature `evaluate` lets it load a model that is not pinned; the SHA-256 is still required and checked. The agent never enables the feature, and CI builds it without.
 
 | Number | Meaning | Limit |
 |---|---|---|
@@ -286,9 +286,30 @@ The build takes the bundle from `local/wake-word-local`, checks it again, instal
 | `LICENSE` | the same Apache-2.0 text as above |
 | `training.json` | SHA-256 of the model, its name and phrase, digests of the recipe, code, data and packages, the seed, the processor |
 | `corpora.json` | every work used to train, select, calibrate or test, with its licence, as in the first kind of bundle |
-| `report.json` | both cutoffs, digests of the split and of the scoring code, and the measured value for each limit |
+| `report.json` | both cutoffs, digests of the split and of the scoring code, the calibration at each cutoff, the test value for each limit, and the time of a step or why there is none |
 
-`pack` and the build both read the whole graph again, compare each value with the [limits](wake-word-v2.md) themselves, and refuse a model that misses one, whatever the report calls it. A model without a lower cutoff for a checked word has to say why. The provenance of this kind has `schema` 2.
+`report.json` in full:
+
+| Key | Value |
+|---|---|
+| `schema`, `model_sha256` | 2, and the model it is about |
+| `split`, `score` | SHA-256 of the split and of the scoring code |
+| `cutoff`, `paired`, `unpaired` | the two cutoffs; without a lower one `paired` is null and `unpaired` says why |
+| `calibration` | `standalone` and `paired`, each with `cutoff`, `armed_hours`, `speech_accepts_per_hour`, `missed_worst` (the worst language group) and `missed` (all files), from 0 to 1. `paired` is null without a lower cutoff |
+| `limits` | the value measured on the test for each limit. `latency_p95_ms` may be negative: a hit can come before the marked end of the word |
+| `timing` | `step_ms`, the longest time of a step on the device, or null with the reason in `unmeasured` |
+| `passed` | true |
+
+`pack` and the build both check, whatever the report calls it:
+
+- **The graph.** Everything the loader in the agent refuses is refused here as well: the operators and their versions, shapes, scales, zero points and options, and numbers the integer arithmetic cannot carry. The checks exist twice, in Rust and in Python, and tests give both the same good and damaged models. The size is checked per design: 150,000 bytes for T, 256 KiB for T-L.
+- **The calibration.** Each point has to be of the cutoff that is built in. The ordinary cutoff may accept speech at most 0.10 times an armed hour, the lower one 2 times, and the lower one has to miss fewer words: in the worst group or over all files, and more in neither.
+- **The test.** Each value against its [limit](wake-word-v2.md).
+- **The time of a step.** At most 3 ms. Until the model has run on an Echo the report can only say that it has not. The bundle then passes, and its provenance keeps saying that this limit is open. A time measured on a computer does not belong there.
+
+What they cannot check: whether the numbers were measured as the report says, on the audio it says, and whether the test was opened only once. That is up to whoever scored, and to the review. `tools/check-wake-word-image.sh` looks for the SHA-256 of the model in the agent. This shows that the agent expects this file, not that it can load it; the check of the graph shows that.
+
+The provenance of this kind has `schema` 2.
 
 The way back is a build without `OPENDOT_WAKE_WORD`. Images with a satellite are not uploaded by CI, whichever model they have.
 

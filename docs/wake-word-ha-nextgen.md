@@ -34,7 +34,7 @@ On an installed satellite the option also needs the ring that shows that the mic
 The audio is kept in memory only, and only while **all** of this is true:
 
 - the option is set;
-- the client that has the voice asked for the audio in its subscription, on this connection, and no other client waits for the voice;
+- the client that has the voice asked for the audio in its subscription, on this connection, no other client waits for the voice, and the agent does not wait for the end of a pipeline from a [lost connection](voice-satellite.md);
 - the wake word is switched on;
 - on a satellite, the ring works;
 - the mute gate is open and the detector may listen: no run, no answer, no sound being played.
@@ -129,10 +129,12 @@ It becomes useful with the [echo canceller](audio-dsp-aec.md) of v1.1, which can
 A model trained for it can have two cutoffs: the normal one, and a lower one that misses fewer words but is wrong more often. The agent uses the lower one only while **all** of this holds:
 
 - the subscribed Home Assistant has asked for the audio of the wake word, so it will check the word;
-- at least 1.4 s of kept audio lies before the block that is being heard, without a gap. `--wake-audio` therefore has to be at least 1420 ms; with less, the lower cutoff is never used;
+- at least 1.4 s (22,400 samples) of kept audio lies before the block that is being heard, without a gap. `--wake-audio` therefore has to cover that and one block. The microphones of the UL9 board give blocks of 320 samples, so there it is 1420 ms; with less, the lower cutoff is never used;
 - no timer rings.
 
-A word between the two cutoffs is *unsure*. It starts a run only together with its audio. If the conditions end between hearing it and starting the run, the agent refuses it and says so in the log (`it needs a second opinion and there is none`). An unsure word never silences a timer. A word above the normal cutoff behaves as before.
+A word between the two cutoffs is *unsure*. It starts a run only together with its audio. If the conditions end between hearing it and starting the run, the agent refuses it and says so in the log (`it needs a second opinion and there is none`). That holds for a timer up to the last moment: the run is opened while the timers stand still, and a timer that began to ring since the word was heard, even one that has already stopped, refuses it. An unsure word never silences a timer.
+
+Whether a word is unsure is decided by its score and not by the cutoff in use. A word that also passes the normal cutoff behaves as before, although the message to Home Assistant names the lower one, which was in force.
 
 Home Assistant starts speech recognition when the check gives no answer within two seconds. An unsure word then goes through without a second opinion. So the lower cutoff costs more false starts whenever the verifier is broken but still announced.
 
@@ -161,7 +163,7 @@ Single lines of this code were also changed or removed on purpose, to see whethe
 
 ### Against Home Assistant
 
-`sh tools/ha-core-check.sh AGENT wake-audio:stepped MODEL RECORDINGS` runs the agent and an unchanged Home Assistant 2026.12.2 in one container without a network. The microphone is simulated and the detector is the real one. The verifier is a script that speaks the protocol of app-voice-support 0.4.0 and answers as the check tells it. **It is not the real app, so this shows that the exchange works, not how good the second opinion is.** The recordings come from `tools/wake-word-recordings.py`. `wake-audio` does the same with a running clock. On 26 December 2026 both passed, with 328 and 328 checks (a word that the detector misses is said again, which adds some):
+`sh tools/ha-core-check.sh AGENT wake-audio:stepped MODEL RECORDINGS` runs the agent and an unchanged Home Assistant 2026.12.2 in one container without a network. The microphone is simulated and the detector is the real one. The verifier is a script that speaks the protocol of app-voice-support 0.4.0 and answers as the check tells it. **It is not the real app, so this shows that the exchange works, not how good the second opinion is.** The recordings come from `tools/wake-word-recordings.py`. `wake-audio` does the same with a running clock. On 26 December 2026 both passed, with 343 checks each (a word that the detector misses is said again, which adds some):
 
 | Case | What Home Assistant and the verifier got |
 |---|---|
@@ -172,7 +174,7 @@ Single lines of this code were also changed or removed on purpose, to see whethe
 | Mute pressed right after the word | no audio captured after the press reaches the verifier, and none at all reaches speech recognition |
 | the word while muted, then again 0.4 s after the release | the first starts nothing; the second comes with less than the full 1.5 s, and nothing in it is from before the microphone opened again |
 | Voice support switched off during the audio | the run ends, speech recognition is not called, the next word is an ordinary run |
-| the same before Home Assistant answered the request | the connection is closed and comes back, and speech recognition gets no audio. In one of four runs Home Assistant had already started its pipeline and called speech recognition with an empty stream; the agent had sent nothing. The next word is an ordinary run |
+| the same before Home Assistant answered the request | the connection is closed and comes back. The agent sent no audio in that run, and neither the verifier nor speech recognition got any, also not later, after the next word. Home Assistant can have started its pipeline by then; it stops it, and at most calls speech recognition with an empty stream. The next word is an ordinary run |
 | "No wake word" chosen in Home Assistant, then back | the word starts nothing, three times; then it works again |
 
 The first sound for speech recognition came 11 ms (10–20) after the decision in five confirmed runs on a computer. The audio sent for the check reached 123 ms (110–151) past the end of the word. A verdict corrects that; without one Home Assistant skips all of it, and that much of a command in one breath is lost, instead of the 476 ms (467–504) without the option.

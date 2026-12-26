@@ -50,7 +50,7 @@ There is no public miss rate of an Echo Dot 5, and none of the figures below nam
 
 The limits are those of Round 2 and did not move. The bench has to support them: 100 hours without the phrase and at most four false accepts bound the rate below 0.10 an hour with 95 % confidence; with fewer hours the claim shrinks accordingly.
 
-**What would count as "better than Alexa".** Both devices in one room, the same people, random order, swapped places, equal loudness, matched hours of background. The upper 95 % bound of the difference in misses must lie below zero, and that of the difference in false accepts below +0.02 an hour. The phrases differ and Alexa also checks in the cloud, so the result describes the two systems and not the two models. No offline number can replace it.
+**What a comparison with Alexa can show.** Both devices in one room, the same people, random order, swapped places, matched hours of background, and equal loudness if both speak. The upper 95 % bound of the difference in missed light-ups must lie below zero, and that of the difference in false light-ups below +0.02 an hour. The sentence this allows is "fewer missed light-ups than this Echo, with false light-ups within +0.02 an hour". It is about the light and not about answers, and "better than Alexa" is not a result of [that test](wake-word-first-run.md#part-4-comparison-with-alexa). The phrases differ and Alexa also checks in the cloud, so it describes the two systems and not the two models. No offline number can replace it.
 
 ## Design
 
@@ -83,14 +83,15 @@ Everything is int8, without state inside the graph, so the same file runs in the
 | Parameters | 41,937 | 162,545 | 96,921 |
 | File | 70,128 bytes | 214,928 bytes | 117,256 bytes |
 | Work | 1.19 M multiplications a second | 4.34 M | 5.71 M per call |
-| State between steps, outside the graph | 3,480 bytes | 7,544 bytes | none |
+| State between steps, outside the graph: least possible | 3,480 bytes | 7,544 bytes | none |
+| The same in the agent, plus a copy of that size for a fresh start | 4,392 bytes | 9,384 bytes | not run there |
 | Limits | 150 KB, 10 M/s, 256 KiB of working memory, 3 ms a step | 256 KiB, otherwise the same | 1.5 MB, 60 M, 2 MB, 80 ms |
 
 The stock model has 60 KB and does 0.8 M multiplications a second.
 
 - **T and T-L get the same training.** T-L is taken only if it is better by the rule written below. It alone may use 256 KiB, which is the size the runtime accepts today.
 - **V is optional.** It is trained only if the trigger proposes nearly all real wake words (98 % clear, 95 % in noise), at most 30 candidates an hour, and at least half of the false ones are similar phrases. It stays only if it lowers the misses of the worst language by at least one percentage point, and misses no more of the Czech wake words and of those followed by the command at once.
-- **Every 40 ms** the trigger gives a score from 0 to 255. Alone, it accepts when the mean of three scores exceeds a cutoff. With Home Assistant's check agreed it may use a lower one, so that fewer people are missed and Home Assistant removes the extra false accepts. That needs at least 1.4 s of unbroken sound that this client may have; with less, for example right after an unmute, the ordinary cutoff applies. The lower cutoff may light the ring for nothing at most twice an hour. If it does not find more wake words than the ordinary cutoff, it is not used.
+- **Every 40 ms** the trigger gives a score from 0 to 255. Alone, it accepts when the mean of three scores exceeds a cutoff. With Home Assistant's check agreed it may use a lower one, so that fewer people are missed and Home Assistant removes the extra false accepts. That needs at least 1.4 s (22,400 samples) of unbroken sound that this client may have, before the piece of sound being heard; with less, for example right after an unmute, the ordinary cutoff applies. The lower cutoff may light the ring for nothing at most twice an hour. If it does not find more wake words than the ordinary cutoff, it is not used.
 - **Another phrase** needs its own data and training, and nothing else: the phrase, its name and its cutoffs belong to the model's entry. Home Assistant's check also knows `hey_jarvis` and `hey_mycroft`.
 
 **Alternatives considered.** BC-ResNet and MatchboxNet do well on short commands. BC-ResNet's normalisation per frequency band has no counterpart among the operators here, and its two-dimensional maps make the state between steps much larger. T takes from MatchboxNet what fits: separable convolutions over time with growing width. Transformers and recurrent layers cannot be compiled. A single large network that is always on would spend the processor time that the echo canceller needs.
@@ -111,7 +112,7 @@ The compiler for the [AZ2](az2-neural-edge-nna.md) (branch `t3-hp/az2-nna-driver
 
 No operator has to be added to the compiler. The stock model needs state and `STRIDED_SLICE`, so it cannot be compiled for the accelerator.
 
-All three models, with random weights, compile for the three memory profiles, and the compiled plan, executed in simulation on the host, gives the reference score in 18 of 18 sampled windows.
+All three models, with random weights, compile for the three memory profiles, and the compiled plan, executed in simulation on the host, gives the reference score in 18 of 18 sampled windows. This has to be repeated with the trained models. For the trigger the comparison then also covers sound that arrives in blocks of 80, 160 and 320 samples, starting at different places in the recording: the measurements feed 160 samples at a time, the agent feeds whatever the microphone delivered.
 
 | Model, profile | Jobs | Instructions | Multiplications left to the CPU | Internal memory needed |
 |---|---|---|---|---|

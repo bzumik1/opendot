@@ -29,6 +29,8 @@ WIDTHS = {
     "T-L": (64, 96, 128, 144, 160, 192, 192),
 }
 PARTS, LIST = 64, 512
+TOP = 2**31 - 1
+BYTES = {"T": 150_000, "T-L": MODEL_LIMIT}
 
 
 def layers(widths):
@@ -82,7 +84,34 @@ class Tensor:
 
     def grid(self):
         require(self.kind == INT8 and not self.data, "a layer does not give INT8")
-        return _only(self.scales, "scales"), _only(self.zeros, "zero points")
+        zero = _only(self.zeros, "zero points")
+        require(-128 <= zero <= 127, "a zero point is out of range")
+        return _only(self.scales, "scales"), zero
+
+
+def _shift(value):
+    part, shift = math.frexp(value)
+    if math.floor(part * 2**31 + 0.5) == 2**31:
+        shift += 1
+    require(shift <= 30, "a scale is out of range")
+    return max(shift, 0)
+
+
+def _sums(source, weights, bias, output, depthwise):
+    scale, zero = source.grid()
+    out = output.grid()[0]
+    starts = struct.unpack(f"<{len(bias.data) // 4}i", bias.data)
+    count = len(starts)
+    rows = len(weights.data) // count
+    values = struct.unpack(f"{len(weights.data)}b", weights.data)
+    for channel, start in enumerate(starts):
+        if depthwise:
+            own = values[channel::count]
+        else:
+            own = values[channel * rows : (channel + 1) * rows]
+        reach = abs(start) + sum(map(abs, own)) * (128 + abs(zero))
+        shift = _shift(scale * weights.scales[channel] / out)
+        require(reach <= TOP >> shift, "a sum can overflow")
 
 
 def _weights(code, source, weights, bias, shape):
@@ -124,9 +153,7 @@ def _options(code, operator, stride):
     options = Table(operator.data, operator._field(4) + at)
     if code == FULLY_CONNECTED:
         found = [options.scalar(index, "<b") for index in range(4)]
-        require(
-            found[:2] == [NONE, 0] and not found[3], "the last layer has wrong options"
-        )
+        require(found == [NONE, 0, 0, 0], "the last layer has wrong options")
         return
     late = int(code == DEPTHWISE_CONV_2D)
     found = [
@@ -199,7 +226,7 @@ def _walk(data):
         require(bias.shape == [channels], "a layer has a wrong bias")
         _weights(code, source, weights, bias, shape)
         _options(code, operator, stride)
-        output.grid()
+        _sums(source, weights, bias, output, code == DEPTHWISE_CONV_2D)
         hop *= stride
         rows = 1 if code == FULLY_CONNECTED else result[1]
         cost += math.prod(shape) * rows
@@ -225,6 +252,11 @@ def inspect(data):
         name, hop, cost = _walk(data)
     except (struct.error, RecursionError, OverflowError):
         raise Refused("the model is damaged") from None
+    require(
+        len(data) <= BYTES[name],
+        f"a model of the design {name} has {len(data)} bytes, "
+        f"not at most {BYTES[name]}",
+    )
     return {
         "design": name,
         "bytes": len(data),

@@ -139,9 +139,12 @@ def trials(planned, rows):
         for field in PLANNED:
             if row[field] != str(expected[number][field]):
                 raise SystemExit(f"trial {number}: {field} is not the planned one")
+        left_out = row["woke"] == row["right"] == ""
+        if left_out and row["language"] == "":
+            continue
         if languages.setdefault(row["person"], row["language"]) != row["language"]:
             raise SystemExit(f"trial {number}: {row['person']} has two first languages")
-        if row["woke"] == row["right"] == "":
+        if left_out:
             continue
         row = row | {"missed": 1 - flag(row, "woke"), "failed": 1 - flag(row, "right")}
         if row["missed"] and not row["failed"]:

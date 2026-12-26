@@ -319,6 +319,10 @@ impl Book {
         ticked
     }
 
+    pub fn calm(&self) -> Option<u64> {
+        (!self.is_ringing()).then_some(self.revision)
+    }
+
     pub fn dismiss(&mut self) -> usize {
         let ringing = std::mem::take(&mut self.ringing);
         let count = ringing.len();
@@ -819,8 +823,13 @@ impl Timers {
         true
     }
 
-    pub fn rings(&self) -> bool {
-        self.lock().book.is_ringing()
+    pub fn calm(&self) -> Option<u64> {
+        self.lock().book.calm()
+    }
+
+    pub fn while_calm<T>(&self, calm: u64, commit: impl FnOnce() -> T) -> Option<T> {
+        let state = self.lock();
+        (state.book.calm() == Some(calm)).then(commit)
     }
 
     pub fn light(&self, now: Instant) -> Light {
@@ -1307,6 +1316,36 @@ pub(crate) mod tests {
     fn end(timers: &Timers) {
         timers.close();
         assert!(timers.wait_closed(Instant::now() + secs(5)));
+    }
+
+    #[test]
+    fn no_timer_rings_between_the_calm_and_what_depends_on_it() {
+        let (timers, _) = service(LIMIT);
+        let calm = timers.calm().unwrap();
+        let (inside, entered) = std::sync::mpsc::channel();
+        let ringing = thread::scope(|scope| {
+            let other = &timers;
+            let rings = scope.spawn(move || {
+                entered.recv().unwrap();
+                other.receive(event(Kind::Finished, "a", 0));
+                Instant::now()
+            });
+            let committed = timers.while_calm(calm, || {
+                inside.send(()).unwrap();
+                thread::sleep(Duration::from_millis(50));
+                Instant::now()
+            });
+            rings.join().unwrap() > committed.unwrap()
+        });
+        assert!(ringing);
+        assert_eq!(timers.calm(), None);
+        assert_eq!(timers.while_calm(calm, || panic!("committed")), None::<()>);
+        assert!(timers.dismiss(Dismissal::Console));
+        let later = timers.calm().unwrap();
+        assert_ne!(later, calm);
+        assert_eq!(timers.while_calm(calm, || panic!("committed")), None::<()>);
+        assert_eq!(timers.while_calm(later, || 5), Some(5));
+        end(&timers);
     }
 
     #[test]

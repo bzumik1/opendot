@@ -83,6 +83,7 @@ impl Listener {
 
     pub fn clear(&mut self) {
         if self.heard.take().is_some() {
+            eprintln!("wake: not listening");
             self.detector.reset();
             self.tap.forget();
         }
@@ -101,7 +102,10 @@ impl Listener {
         if self.heard.as_ref().is_some_and(|h| h.epoch != epoch) {
             self.clear();
         }
-        let heard = self.heard.get_or_insert_with(|| Heard::begin(epoch, now));
+        let heard = self.heard.get_or_insert_with(|| {
+            eprintln!("wake: listening");
+            Heard::begin(epoch, now)
+        });
         let skipped = heard.drop_leading(&self.tap, samples.len(), end_ns);
         let samples = &samples[skipped..];
         let kept = if audio {
@@ -114,7 +118,7 @@ impl Listener {
             0
         };
         self.detector
-            .pair(paired && kept.saturating_sub(samples.len()) >= PAIRED_SAMPLES);
+            .pair(paired.is_some() && kept.saturating_sub(samples.len()) >= PAIRED_SAMPLES);
         let mut chunk = [0i16; CHUNK];
         let mut detection = None;
         let mut after = samples.len();
@@ -138,8 +142,8 @@ impl Listener {
             return false;
         };
         let phrase = self.phrase();
-        let sure = detection.cutoff >= self.detector.known().cutoff;
-        let started = self.voice.wake_with(epoch, phrase, sure, || {
+        let paired = paired.filter(|_| !detection.sure);
+        let started = self.voice.wake_with(epoch, phrase, paired, || {
             let (session, wake) = self.tap.start_with_history(RUN_SAMPLES, after)?;
             Some(Opening {
                 source: Box::new(TapSource(session)),
@@ -808,6 +812,10 @@ mod tests {
     }
 
     fn eager(paired: u8) -> Detector {
+        steps_with(254, paired)
+    }
+
+    fn steps_with(cutoff: u8, paired: u8) -> Detector {
         let data = encode(&[steps()]);
         let known = Box::leak(Box::new(Known {
             name: "steps",
@@ -817,7 +825,7 @@ mod tests {
                 .map(|byte| format!("{byte:02x}"))
                 .collect::<String>()
                 .leak(),
-            cutoff: 254,
+            cutoff,
         }));
         Detector::evaluate_paired(&data, known, paired).unwrap()
     }
@@ -867,6 +875,19 @@ mod tests {
         assert_eq!(told.voice.status().run, 0);
         drop(session);
         assert!(told.hear(3 * LEAD));
+        assert_eq!(told.voice.status().run, 1);
+    }
+
+    #[test]
+    fn a_decision_at_the_ordinary_cutoff_needs_no_audio() {
+        let mut told = Told::with(steps_with(1, 1), HISTORY, 1 | 8, 480);
+        let mut session = told.listener.tap.start(8 * LEAD).unwrap();
+        assert!(told.voice.attention().unwrap().paired.is_some());
+        let started = (0..3 * LEAD / 2_000).any(|_| {
+            while let voice_input::Read::Samples = session.read(&mut [0; CHUNK]) {}
+            told.hear(2_000)
+        });
+        assert!(started);
         assert_eq!(told.voice.status().run, 1);
     }
 

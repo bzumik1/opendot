@@ -60,7 +60,7 @@ Part 4 needs the first case if the check is to be compared. In the silent case t
 Jakub alone, 1 m from the unit, quiet room. The thread reads the log over SSH; it needs no lock for that:
 
 ```sh
-grep opendot-agent /var/log/messages | grep -e 'wake' -e 'microphone' | tail -n 40
+grep opendot-agent /var/log/messages | grep -e 'wake' -e 'blue written' -e 'microphone' | tail -n 40
 ```
 
 | Step | Do | Expected | Stop if |
@@ -78,9 +78,19 @@ Mute is a switch that turns over with each press, so the log decides which state
 
 Steps 5 to 7 are repeated for "new, with a check", because only there is sound from before the word sent at all. Between the two rows the unit is brought into the same state: microphone open, no run in progress, two seconds of silence.
 
-**Is the check really on?** Before the first row with a check the log must have `wake audio: up to 1500 ms before the decision on request`, the device page must show the selection "Wake word", and the debug view of the first run in Home Assistant must have a "wake word" stage. If one is missing, Home Assistant did not ask for the sound, and the row counts as "alone".
+**Is the check really on?** Before the first row with a check the log must have `wake audio: up to 1500 ms before the decision on request`, the device page must show the selection "Wake word", and the debug view of the first run in Home Assistant must have a "wake word" stage. If one is missing, Home Assistant did not ask for the sound, and the row counts as "alone". These three say that the check is possible, not that it happened. Whether a single run was checked stands at the end of its `blue written` line, and each trial and each light-up of a row with a check is counted by that: runs that went without one are listed apart. How often that happened belongs in the report.
 
-**What the log gives.** Each hit is one line with the phrase, the probability and whether a run started. The delay is judged by eye here. A measured one needs a second microphone and is not part of this page.
+**What the log gives.**
+
+| Line | Meaning |
+|---|---|
+| `wake: listening` | the detector starts with nothing. It can hear a word about 1.1 s later |
+| `wake: not listening` | it stopped: Mute, a run, a sound being played, no Home Assistant, a gap in the input, or its own hit |
+| `wake: heard …, started` or `…, refused, …` | the detector decided. A refused one starts nothing and lights nothing |
+| `wake: run N` | the wake word, and not the button, started run N |
+| `voice: run N blue written after …` | the ring was switched to blue for that run and read back. The end of the line says which kind of run it is: `the wake word before it is sent for the check`, or `earlier audio discarded` for one without a check |
+
+A **light-up** below is a run that has both of the last two lines. N starts again when the agent does, so the numbers are compared only within one life of the agent. The delay is judged by eye here. A measured one needs a second microphone and is not part of this page.
 
 ### If it does not hear
 
@@ -92,17 +102,19 @@ The unit stands where it will be used and life goes on: conversations in Czech, 
 
 Nobody sees every light-up, at night for example. So the count comes from the log and not from what somebody noticed:
 
-- **All of them.** Every reaction of the detector is a line `wake: heard`, also one that started nothing. The log is in memory and is lost at a restart, so once a day the thread saves the times of these lines, the time since the start of the system and of the agent, and any `gap`, `stalled`, `microphone: muted` and `microphone: open`. No text of anything said is saved.
+- **All light-ups** come from the [lines above](#part-1-first-words). Hits that were refused are counted too, on a line of their own: they are not light-ups, but many of them say that something is wrong. The log is in memory, has a limited size and is lost at a restart. So at least once a day the thread saves these lines with their times, from `/var/log/messages` and `/var/log/messages.0`, together with the time since the start of the system and of the agent, and any `gap`, `stalled`, `microphone: muted` and `microphone: open`. The saved pieces have to overlap, otherwise the time between them is missing. No text of anything said is saved.
 - **The wanted ones.** Everybody who says "Okay Nabu" on purpose makes a tick with the time on a list next to the unit. Whoever sees a light-up for nothing writes down what was going on (television, talk, music, nothing).
-- **The rest.** A line that no tick explains within a minute is a false light-up. If somebody may have forgotten a tick, it is **unclear**. It is counted as false, and the report gives both numbers.
+- **The rest.** Each tick explains **one** light-up, the nearest one within a minute, and no light-up is explained twice. What is left over is a false light-up. If somebody may have forgotten a tick, it is **unclear**. It is counted as false, and the report gives both numbers.
 
-Hours count only while the detector was listening and the log is complete: time that is muted, restarted, off or missing from the log is not listening. If the log of a day is lost, the whole day is left out and the week gets longer. A quiet day without a log is not a day with zero.
+**Counted hours** are the sum of the times from each `wake: listening` to the next `wake: not listening`, less 1.1 s each. A stretch without its end, because the agent was restarted or the log has a hole there, does not count, and neither does a light-up inside it. Being switched on is not listening: with the microphone open and no Home Assistant the detector can stand still for hours. A quiet day without a log is not a day with zero; the week gets longer instead.
 
 | Result over 168 counted hours | Meaning |
 |---|---|
 | 0 to 9 false light-ups, the unclear ones included | the rate is below 0.10 an hour with 95 % confidence |
 | 10 to 68 | below the limit of 0.5 an hour, and worth comparing with the stock model |
 | 69 or more | not shown to be below the limit. Back to image A |
+
+These limits assume that false light-ups come one by one, independently and at a steady rate (a Poisson process). In a home they come in groups, with a film or a visit, so the true uncertainty is larger than "95 %" says. The report gives the count for each day next to the sum.
 
 Do the same week with the stock model if there is time: only then is it known whether the new one is better at home.
 
@@ -119,7 +131,7 @@ The plan of part 4 with two or three people. These trials do not count later. It
 
 **What is compared.** Two whole products: the phrase, the model, the microphones, the check on a server. The phrases differ, so the result does not say which model is better. A stock Echo Dot 5 is needed. Another model may be used, but then the result names it and says nothing about the Dot 5. The Echo is a black box: only what it does is noted. Nobody opens its software or reads its traffic.
 
-**Set-up.** Both devices on one shelf, 75 cm high, near a wall, 30 cm apart, both on. They swap places after half of each person's trials. Alexa's volume and OpenDot's are set to the same loudness. Its software version, its language and the date are noted. The loudspeaker for the television sound stands 2 m from both devices, away from the talker, and plays the same licensed recording for everyone, about 55 dB(A) at the shelf. Neither device plays anything itself: that belongs to the test of the [echo canceller](audio-dsp-aec.md), which this image does not have.
+**Set-up.** Both devices on one shelf, 75 cm high, near a wall, 30 cm apart, both on. They swap places after half of each person's trials. If OpenDot answers aloud, both are set to the same loudness; in a silent row there is nothing to set, and the report says that one device spoke and the other did not. Its software version, its language and the date are noted. The loudspeaker for the television sound stands 2 m from both devices, away from the talker, and plays the same licensed recording for everyone, about 55 dB(A) at the shelf. Neither device plays anything itself: that belongs to the test of the [echo canceller](audio-dsp-aec.md), which this image does not have.
 
 **People.** At least 20, at least half with Czech as their first language, roughly half women. No one whose voice was used in the training. The program checks the number and the language; the other two have to be checked by whoever invites them. Each is told what is measured, that Amazon receives what is said to the Echo, and can stop at any time. The sheet has a number and the first language in a word (`Czech`, `Slovak`, `English`), the same in all rows of one person, and no name.
 
@@ -144,7 +156,7 @@ A trial is repeated only if something disturbed it (a door, a wrong word) **and*
 
 Three things are different and are not mixed: the **light-up** is the reaction of the device itself, the **accepted** wake word has also passed the check on a server, and the **right answer** shows that the command arrived as well. If the check in Home Assistant turns a real "Okay Nabu" away, the light came on and `woke` is 1, but `right` is 0. So both lines of the result are read together.
 
-**False light-ups.** Both devices listen in the same room, to the same television and conversations, until **both have 336 counted hours**. An hour counts only if both were on, both microphones were open and the light-ups of both are known: from the log and the list of wanted uses for OpenDot, as in [part 2](#part-2-a-quiet-week), and for the Echo from the list in the Alexa app if the pilot showed that it is complete. Without such a list only hours count in which somebody sits with both devices and writes down each light-up, and 336 of those are hardly possible. Then the comparison ends without a verdict, and that is what the report says. Unknown time is never counted as quiet time.
+**False light-ups.** Both devices listen in the same room, to the same television and conversations, until **both have 336 counted hours**. An hour counts only if both were on, both microphones were open and the light-ups of both are known: from the log and the list of wanted uses for OpenDot, counted as in [part 2](#part-2-a-quiet-week), and for the Echo from the list in the Alexa app if the pilot showed that it is complete. Without such a list only hours count in which somebody sits with both devices and writes down each light-up, and 336 of those are hardly possible. Then the comparison ends without a verdict, and that is what the report says. Unknown time is never counted as quiet time.
 
 Counting stops at 336 hours, not earlier and not later. Several reactions to one sound count once. The numbers go into a file:
 

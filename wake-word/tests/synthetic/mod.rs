@@ -40,6 +40,31 @@ pub struct Graph {
     pub operators: Vec<Operator>,
 }
 
+impl Graph {
+    pub fn matched(mut self) -> Graph {
+        for operator in &self.operators {
+            let (3 | 4 | 9, &[from, weights, bias]) = (operator.code, &operator.inputs[..]) else {
+                continue;
+            };
+            let from = f64::from(self.tensors[from as usize].scales[0]);
+            let weights = self.tensors[weights as usize].scales.clone();
+            let scales = weights.iter().map(|&part| (from * f64::from(part)) as f32);
+            let bias = &mut self.tensors[bias as usize];
+            (bias.scales, bias.zeros) = (scales.collect(), vec![0; weights.len()]);
+        }
+        self
+    }
+}
+
+fn version(code: i32) -> i32 {
+    match code {
+        3 | 4 => 3,
+        9 => 4,
+        0 | 14 => 2,
+        _ => 1,
+    }
+}
+
 impl Value {
     pub fn ints(values: &[i32]) -> Value {
         let bytes = values.iter().flat_map(|value| value.to_le_bytes());
@@ -105,6 +130,10 @@ fn table(out: &mut Vec<u8>, fields: &[(usize, Value)]) -> usize {
 }
 
 pub fn encode(graphs: &[Graph]) -> Vec<u8> {
+    versioned(graphs, version)
+}
+
+pub fn versioned(graphs: &[Graph], version: impl Fn(i32) -> i32) -> Vec<u8> {
     let mut codes: Vec<i32> = Vec::new();
     let mut buffers = vec![Value::Table(Vec::new())];
     let mut written = Vec::new();
@@ -159,7 +188,12 @@ pub fn encode(graphs: &[Graph]) -> Vec<u8> {
     }
     let codes = codes
         .into_iter()
-        .map(|code| Value::Table(vec![(3, Value::Int(code))]))
+        .map(|code| {
+            let version = Some(version(code)).filter(|&version| version != 1);
+            let mut fields: Vec<_> = version.map(|n| (2, Value::Int(n))).into_iter().collect();
+            fields.push((3, Value::Int(code)));
+            Value::Table(fields)
+        })
         .collect();
     let mut out = b"\0\0\0\0TFL3".to_vec();
     let root = table(
@@ -341,6 +375,7 @@ pub fn steps() -> Graph {
             operator(14, &[15], &[16], &[]),
         ],
     }
+    .matched()
 }
 
 pub fn whole() -> Graph {
@@ -387,4 +422,54 @@ pub fn whole() -> Graph {
             operator(14, &[15], &[16], &[]),
         ],
     }
+    .matched()
+}
+
+pub fn blocks(stride: i32) -> Graph {
+    Graph {
+        tensors: vec![
+            held(&[1, 21, 1, 40], INT8, FEATURES, -128),
+            shifted(&[1, 21, 1, 40], 0),
+            constant(&[1], &[300]),
+            held(&[1, 1, 1, 1], INT8, 0.05, 0),
+            held(&[1, 1, 1, 1], INT8, 1.0 / 256.0, -128),
+        ],
+        inputs: vec![0],
+        outputs: vec![4],
+        operators: vec![
+            operator(
+                3,
+                &[0, 1, 2],
+                &[3],
+                &[
+                    (0, Value::Byte(1)),
+                    (1, Value::Int(1)),
+                    (2, Value::Int(stride)),
+                ],
+            ),
+            operator(14, &[3], &[4], &[]),
+        ],
+    }
+    .matched()
+}
+
+pub fn halves() -> Graph {
+    let mut last = held(&[1, 40], INT8, 0.15, 0);
+    last.data = (0..40).map(|i| [1u8, 0, 255, 0, 2][i % 5]).collect();
+    Graph {
+        tensors: vec![
+            held(&[1, 1, 1, 40], INT8, FEATURES, -128),
+            last,
+            constant(&[1], &[-2048]),
+            held(&[1, 1], INT8, 0.05, 0),
+            held(&[1, 1], INT8, 1.0 / 256.0, -128),
+        ],
+        inputs: vec![0],
+        outputs: vec![4],
+        operators: vec![
+            operator(9, &[0, 1, 2], &[3], &[]),
+            operator(14, &[3], &[4], &[]),
+        ],
+    }
+    .matched()
 }
