@@ -16,17 +16,25 @@ if [ -d "$local_dir" ]; then
 	set -- -v "$(cd "$local_dir" && pwd):/local:ro"
 fi
 
-mkdir -p "$out"
+mkdir -p "$out" "${OPENDOT_DL_DIR:-$out/dl}" "${OPENDOT_CCACHE_DIR:-$out/ccache}"
+dl_dir=$(cd "${OPENDOT_DL_DIR:-$out/dl}" && pwd)
+ccache_dir=$(cd "${OPENDOT_CCACHE_DIR:-$out/ccache}" && pwd)
 docker build -q -t "$IMAGE" - < "$repo/buildroot/Containerfile" > /dev/null
 
 docker run --rm \
 	-v "$repo:/opendot:ro" \
 	-v "$out:/out" \
+	-v "$dl_dir:/dl" \
+	-v "$ccache_dir:/ccache" \
 	"$@" \
 	-e OPENDOT_LOCAL_DIR=/local \
 	-e BUILDROOT_VERSION="$BUILDROOT_VERSION" \
 	-e BUILDROOT_COMMIT="$BUILDROOT_COMMIT" \
-	-e BR2_DL_DIR=/out/dl \
+	-e BR2_DL_DIR=/dl \
+	-e BR2_CCACHE_DIR=/ccache \
+	-e CCACHE_MAXSIZE=1G \
+	-e CCACHE_NODIRECT=1 \
+	-e CCACHE_COMPILERCHECK=content \
 	-e JOBS="$jobs" \
 	-e TARGETS="$targets" \
 	"$IMAGE" sh -euc '
@@ -45,6 +53,11 @@ docker run --rm \
 		}
 		make -s -C "$src" O=/out/build BR2_EXTERNAL=/opendot/buildroot opendot_cannoli_defconfig
 		make -C "$src" O=/out/build BR2_JLEVEL="$JOBS" $TARGETS
+		ccache=/out/build/host/bin/ccache
+		if [ -x "$ccache" ]; then
+			export BR_CACHE_DIR=/ccache
+			"$ccache" --show-stats --zero-stats || echo "no ccache statistics" >&2
+		fi
 	'
 
 case " $targets " in
