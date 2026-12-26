@@ -7,22 +7,23 @@
 | `cannoli-612-Image` | arm64 Linux 6.12.120 `Image` with the stage-1 initramfs built in (zstd) | the kernel of the `boot_a` image |
 | `mt8519-amazon-cannoli-ro.dtb` | echo64's `mt8519-amazon-cannoli` DTB with every MTD partition `read-only` | the DTB of the `boot_a` image |
 | `system-cannoli-base.sqfs` | zstd SquashFS root file system | `system_a` (checked at 24 MiB; the volume itself holds 508 LEBs of 258048 bytes) |
+| `cannoli-612-unsigned.itb` | unsigned Linux FIT with the kernel and read-only DTB, no separate ramdisk | offline validation only |
 | `cannoli-612-ram-dryrun.itb` | the `Image` and the DTB above in a FIT for a RAM-only, read-only dry run, see below | RAM only, by `fastboot boot`; never a volume, never `echo1` |
 
-`SHA256SUMS` lists all four. These names stay stable: the `boot_a` packaging for the vendor loader is built elsewhere (a separate branch stacked on this one) from `cannoli-612-Image` and `mt8519-amazon-cannoli-ro.dtb`, and the whole `boot_a` image must stay at or below 12,697,600 bytes, the most the loader reads (`docs/echo1-no-usb.md`, PR #5). `post-image.sh` fails when `Image` and DTB alone exceed that and prints what is left for the packaging.
+`SHA256SUMS` lists all five files. The [unsigned FIT checks](boot-a-check.md) enforce the 12,697,600-byte limit on the complete file, including metadata and padding. Loader acceptance and recovery remain unverified.
 
 Nothing here has run on `echo1` yet. The full image has booted from NAND on the USB bench unit under mainline U-Boot (`docs/mainline-uboot.md` sections 3.14 and 3.15).
 
-### The first start on `echo1`
+### Proposed first start on `echo1`
 
-`echo1` keeps TECHO5 in slot B as its default and its way back. For the trial, Jakub holds Vol+ at power-on so the loader starts slot A once. Every failure in OpenDot ends in a reset, and a reset without buttons starts TECHO5:
+The plan depends on TECHO5 remaining the default in slot B and a one-time selection of slot A. The intended reset paths below still need hardware tests. A reset by itself does not prove a return to TECHO5.
 - stage 1 logs to the kernel log and resets with sysrq `b` on any error (no rescue shell, nothing waits for USB);
 - a supervisor started by stage 1 feeds the hardware watchdog for 180 s, then only while `wlan0` is up with carrier, an IPv4 address and a default route and something listens on TCP port 22, with 60 s of tolerance; when it stops feeding, the board resets about 30 s later, and `CONFIG_WATCHDOG_NOWAYOUT=y` keeps the timer running even if the supervisor dies;
 - a kernel panic resets after 5 s (`panic=5`).
 
-The watchdog cannot tell a fault on the board from one on the network: an access point that is away for more than 60 s after the grace period (a router restart or update) also resets the board into TECHO5 and ends the trial. This policy stays as it is for now, also under mainline U-Boot, where such a reset counts as an abnormal end (the mainline U-Boot design, `docs/mainline-uboot.md` in PR #7, section 5.5, plans for an access point outage never to count as a slot failure; that change is still to come).
+The watchdog cannot tell a fault on the board from one on the network: an access point that is away for more than 60 s after the grace period (a router restart or update) can also trigger a reset. This policy stays as it is for now, also under mainline U-Boot, where such a reset counts as an abnormal end (the mainline U-Boot design, `docs/mainline-uboot.md` in PR #7, section 5.5, plans for an access point outage never to count as a slot failure; that change is still to come).
 
-The remaining way back is Jakub cutting the power, for a hang the watchdog cannot see (a loader that never starts the kernel, a kernel that stops before the watchdog driver probes with the timer stopped).
+A power cycle may be necessary for a hang the watchdog cannot see (a loader that never starts the kernel, a kernel that stops before the watchdog driver probes with the timer stopped).
 
 Nothing in this tree writes `boot_b`, `system_b`, `uboot_a` or `uboot_b`, and the image has no `echo64-ota` or other A/B slot switching. OpenDot does not write NAND at all: the DTB marks every partition read-only, so UBI attaches read-only (see below). The 24 MiB limit on the SquashFS comes from staging the image in TECHO5's 32 MiB `/tmp` before it is written to `system_a`.
 
@@ -50,7 +51,7 @@ tools/build-image.sh
 
 It clones Buildroot 2026.02.3 (checked against commit `679b9ead`) into `out/`, runs `opendot_cannoli_defconfig` and `make` with `BR2_JLEVEL=8` (`OPENDOT_JOBS` changes it), and leaves the images, with `SHA256SUMS`, in `out/build/images/`. Downloads are kept in `out/dl/`; `out/` is ignored by git. The repository is mounted read-only. The container first runs `sh -n` and `shellcheck -S warning` on the build, packing and gate scripts. Buildroot targets can be given as arguments, for example `tools/build-image.sh linux-rebuild all`.
 
-A clean build on the HP Prodesk (10 CPUs, 8 GB, `-j8`) takes about 9 to 12 minutes with the downloads already in `out/dl/`. The `Image` workflow builds the same on GitHub for pull requests and pushes to `main` that touch the image, repeats the FIT gates with Ubuntu's `dtc` and `u-boot-tools`, and uploads the four files and `SHA256SUMS` as `opendot-cannoli` for 14 days. The run on `main` also saves the download cache where every pull request can read it.
+A clean build on the HP Prodesk (10 CPUs, 8 GB, `-j8`) takes about 9 to 12 minutes with the downloads already in `out/dl/`. The `Image` workflow builds the same on GitHub for pull requests and pushes to `main` that touch the image, repeats the FIT gates with Ubuntu's `dtc` and `u-boot-tools`, validates the unsigned FIT against both inputs, and uploads the five files and `SHA256SUMS` as `opendot-cannoli` for 14 days. The run on `main` also saves the download cache where every pull request can read it.
 
 ### Per-device files
 

@@ -92,6 +92,7 @@ sqfs_bytes=$(stat -c %s "$SQFS_OUT")
 echo "post-image: $SQFS_OUT $sqfs_bytes bytes (limit $MAX_SQFS_BYTES)"
 
 PATH=$HOST_DIR/bin:$PATH
+SOURCE_DATE_EPOCH=0 "$TOOLS_DIR/build-fit.sh" "$BINARIES_DIR"
 for out in "$FIT_OUT" "$FIT_OUT.again"; do
 	SOURCE_DATE_EPOCH=0 "$TOOLS_DIR/make-ram-linux-fit.sh" --image "$IMAGE_OUT" --dtb "$DTB_OUT" --out "$out" --deadman "$FIT_DEADMAN" ||
 		fail "cannot pack $out"
@@ -104,6 +105,6 @@ echo "post-image: $fit_summary, reproducible, $(stat -c %s "$FIT_OUT") bytes"
 
 (
 	cd "$BINARIES_DIR"
-	sha256sum "$(basename "$IMAGE_OUT")" "$(basename "$DTB_OUT")" "$(basename "$SQFS_OUT")" "$(basename "$FIT_OUT")" > SHA256SUMS
+	sha256sum "$(basename "$IMAGE_OUT")" "$(basename "$DTB_OUT")" "$(basename "$SQFS_OUT")" "$(basename "$FIT_OUT")" cannoli-612-unsigned.itb > SHA256SUMS
 	sha256sum -c --quiet SHA256SUMS
 )
