@@ -1,0 +1,176 @@
+use std::io::Write;
+use std::process::{Command, Stdio};
+
+const BIN: &str = env!("CARGO_BIN_EXE_micprobe");
+
+fn synth(scenario: &str, seconds: &str) -> Vec<u8> {
+    let out = Command::new(BIN)
+        .args(["synth", "--scenario", scenario, "--seconds", seconds])
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    out.stdout
+}
+
+fn analyze(input: &[u8], args: &[&str]) -> (bool, String, String) {
+    let mut child = Command::new(BIN)
+        .arg("analyze")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let _ = child.stdin.take().unwrap().write_all(input);
+    let out = child.wait_with_output().unwrap();
+    (
+        out.status.success(),
+        String::from_utf8(out.stdout).unwrap(),
+        String::from_utf8(out.stderr).unwrap(),
+    )
+}
+
+#[test]
+fn playback_scenario_reports_layout_and_lags() {
+    let bytes = synth("playback", "1");
+    assert_eq!(bytes.len(), 96_000 * 6 * 4);
+    let (ok, out, _) = analyze(&bytes, &["--mute", "unmuted", "--expect-frames", "96000"]);
+    assert!(ok);
+    assert!(
+        out.contains("identification=consistent converter=consistent reference=live-unproven"),
+        "{out}"
+    );
+    assert!(out.contains("reference_proof=proven ch4 leads"), "{out}");
+    assert!(out.contains("mic_order=assumed"), "{out}");
+    assert!(
+        out.contains("sync ref=ch4 mic=ch0 full_rate lag=48 "),
+        "{out}"
+    );
+    assert!(
+        out.contains("sync ref=ch4 mic=ch2 voice_16k lag=9 "),
+        "{out}"
+    );
+    assert!(out.contains("missing_frames=0"), "{out}");
+    assert!(out.contains("final=open"), "{out}");
+}
+
+#[test]
+fn default_mute_reading_is_unknown_and_forwards_nothing() {
+    let (ok, out, _) = analyze(&synth("idle", "0.5"), &[]);
+    assert!(ok);
+    assert!(out.contains("identification=unverifiable"));
+    assert!(out.contains("analysis=pre-gate"));
+    assert!(out.contains("gate reading=Unknown open_frames=0 "), "{out}");
+    assert!(out.contains("final=closed:unknown"), "{out}");
+}
+
+#[test]
+fn dropout_and_trailing_bytes_are_reported_and_close_the_gate() {
+    let mut bytes = synth("dropout", "1");
+    bytes.extend_from_slice(&[0; 7]);
+    let mut child = Command::new(BIN)
+        .args(["analyze", "--sku", "ak5704", "--mute", "unmuted"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let _ = child.stdin.take().unwrap().write_all(&bytes);
+    let out = child.wait_with_output().unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(out.status.code(), Some(3));
+    assert!(
+        String::from_utf8(out.stderr)
+            .unwrap()
+            .contains("partial frame of 7 bytes")
+    );
+    assert!(
+        text.contains("zero_run kind=dropout start=48000 len=960 at_end=false"),
+        "{text}"
+    );
+    assert!(
+        text.contains("input=truncated trailing_bytes=7 gate=forced-closed"),
+        "{text}"
+    );
+    assert!(text.contains("final=closed:fault"), "{text}");
+}
+
+#[test]
+fn input_longer_than_the_limit_is_refused() {
+    let (ok, _, err) = analyze(&synth("idle", "1"), &["--max-seconds", "0.5"]);
+    assert!(!ok);
+    assert!(err.contains("exceeds --max-seconds"));
+}
+
+#[test]
+fn bad_options_are_refused() {
+    let (ok, _, err) = analyze(&[], &["--mute", "maybe"]);
+    assert!(!ok);
+    assert!(err.contains("unknown mute reading"));
+}
+
+fn mute(args: &[&str]) -> (bool, String, String) {
+    let out = Command::new(BIN).arg("mute").args(args).output().unwrap();
+    (
+        out.status.success(),
+        String::from_utf8(out.stdout).unwrap(),
+        String::from_utf8(out.stderr).unwrap(),
+    )
+}
+
+#[test]
+fn mute_needs_an_explicit_input_and_valid_options() {
+    let (ok, _, err) = mute(&["--polarity", "maybe"]);
+    assert!(!ok);
+    assert!(err.contains("unknown polarity"));
+    let (ok, _, err) = mute(&["--input", "/x", "--samples", "0"]);
+    assert!(!ok);
+    assert!(err.contains("--samples"));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn mute_diagnostic_reports_unknown_for_inputs_it_cannot_use() {
+    let (ok, _, err) = mute(&[]);
+    assert!(!ok);
+    assert!(err.contains("explicit --input"));
+    let (ok, out, _) = mute(&[
+        "--input",
+        "/nonexistent/event9",
+        "--samples",
+        "2",
+        "--interval-ms",
+        "1",
+        "--polarity",
+        "set-is-muted",
+    ]);
+    assert!(ok);
+    assert!(
+        out.contains("sample=0 reading=Unknown raw=none status=open-failed:NotFound"),
+        "{out}"
+    );
+    assert!(out.contains("sample=1 reading=Unknown"), "{out}");
+    assert!(out.contains("opens=0 failures=2"), "{out}");
+    let (ok, out, _) = mute(&["--input", "/dev/null"]);
+    assert!(ok);
+    assert!(out.contains("polarity=unverified"), "{out}");
+    assert!(
+        out.contains("reading=Unknown raw=none status=open-failed:InvalidInput"),
+        "{out}"
+    );
+}
+
+#[cfg(not(target_os = "linux"))]
+#[test]
+fn mute_diagnostic_is_linux_only() {
+    let (ok, _, err) = mute(&["--input", "/dev/null"]);
+    assert!(!ok);
+    assert!(err.contains("needs Linux"));
+}
+
+#[test]
+fn oversized_expected_frame_count_is_refused() {
+    let (ok, _, err) = analyze(&[], &["--expect-frames", "9223372036854775808"]);
+    assert!(!ok);
+    assert!(err.contains("bad --expect-frames"));
+}
