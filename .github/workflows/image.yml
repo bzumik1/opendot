@@ -48,6 +48,8 @@ jobs:
           key: buildroot-ccache-${{ github.run_id }}
           restore-keys: buildroot-ccache-
       - name: Build
+        env:
+          OPENDOT_RECACHE: ${{ github.event_name != 'pull_request' }}
         run: |
           set -o pipefail
           OPENDOT_JOBS=$(nproc) tools/build-image.sh 2>&1 | tee build.log | grep --line-buffered -E '^(>>>|post-image:)' || {
@@ -55,6 +57,16 @@ jobs:
             tail -80 build.log
             exit $status
           }
+      - name: Check the images
+        run: |
+          cd out/build/images
+          sha256sum -c SHA256SUMS
+          ls -l cannoli-612-Image mt8519-amazon-cannoli-ro.dtb system-cannoli-base.sqfs cannoli-612-ram-dryrun.itb
+      - name: Check the RAM dry-run FIT with the distribution tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends cpio device-tree-compiler u-boot-tools
+          tools/check-ram-linux-fit.sh --fit out/build/images/cannoli-612-ram-dryrun.itb --image out/build/images/cannoli-612-Image --dtb out/build/images/mt8519-amazon-cannoli-ro.dtb --deadman 180
       - name: Save downloads
         if: github.event_name != 'pull_request' && steps.dl.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
@@ -67,16 +79,6 @@ jobs:
         with:
           path: out/ccache
           key: buildroot-ccache-${{ github.run_id }}
-      - name: Check the images
-        run: |
-          cd out/build/images
-          sha256sum -c SHA256SUMS
-          ls -l cannoli-612-Image mt8519-amazon-cannoli-ro.dtb system-cannoli-base.sqfs cannoli-612-ram-dryrun.itb
-      - name: Check the RAM dry-run FIT with the distribution tools
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends cpio device-tree-compiler u-boot-tools
-          tools/check-ram-linux-fit.sh --fit out/build/images/cannoli-612-ram-dryrun.itb --image out/build/images/cannoli-612-Image --dtb out/build/images/mt8519-amazon-cannoli-ro.dtb --deadman 180
       - uses: actions/upload-artifact@v7
         with:
           name: opendot-cannoli
