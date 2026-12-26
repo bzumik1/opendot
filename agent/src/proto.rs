@@ -25,7 +25,7 @@ pub fn put_varint(out: &mut Vec<u8>, mut value: u64) {
 fn get_varint(input: &[u8]) -> Result<Option<(u64, usize)>, FrameError> {
     let mut value = 0u64;
     for (index, byte) in input.iter().enumerate() {
-        if index >= 10 {
+        if index == 9 && *byte > 1 {
             return Err(FrameError::Varint);
         }
         value |= u64::from(byte & 0x7f) << (7 * index);
@@ -131,11 +131,14 @@ mod tests {
 
     #[test]
     fn varint_round_trip() {
-        for value in [0u64, 1, 127, 128, 300, 16_384, u32::MAX.into()] {
+        for value in [0u64, 1, 127, 128, 300, 16_384, u32::MAX.into(), u64::MAX] {
             let mut out = Vec::new();
             put_varint(&mut out, value);
             assert_eq!(get_varint(&out), Ok(Some((value, out.len()))));
         }
+        let mut overflow = [0x80; 10];
+        overflow[9] = 2;
+        assert_eq!(get_varint(&overflow), Err(FrameError::Varint));
         assert_eq!(get_varint(&[0x80]), Ok(None));
         assert_eq!(get_varint(&[0xff; 11]), Err(FrameError::Varint));
     }

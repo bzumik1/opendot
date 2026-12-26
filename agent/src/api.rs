@@ -48,12 +48,12 @@ impl Mac {
         let mut parts = text.trim().split(':');
         for byte in &mut bytes {
             let part = parts.next()?;
-            if part.len() != 2 {
+            if part.len() != 2 || !part.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return None;
             }
             *byte = u8::from_str_radix(part, 16).ok()?;
         }
-        if parts.next().is_some() || bytes == [0; 6] || bytes == [0xff; 6] {
+        if parts.next().is_some() || bytes == [0; 6] || bytes[0] & 1 != 0 {
             return None;
         }
         Some(Self(bytes))
@@ -279,8 +279,11 @@ impl<'a> Connection<'a> {
             match self.stream.read(&mut chunk) {
                 Ok(0) => return Ok("peer closed"),
                 Ok(read) => {
-                    self.buffer.extend_from_slice(&chunk[..read]);
                     self.last_received = Instant::now();
+                    if self.last_received >= deadline {
+                        return Ok("read deadline expired");
+                    }
+                    self.buffer.extend_from_slice(&chunk[..read]);
                     self.ping_sent = false;
                 }
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
@@ -406,6 +409,8 @@ mod tests {
             "",
             "00:00:00:00:00:00",
             "ff:ff:ff:ff:ff:ff",
+            "03:00:00:ab:cd:ef",
+            "+2:00:00:ab:cd:ef",
             "02:00:00:ab:cd",
             "02-00-00-ab-cd-ef",
             "02:00:00:ab:cd:ef:01",
