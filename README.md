@@ -14,8 +14,9 @@ total and available memory in KiB. Missing Linux procfs metrics appear as
 `null`. It opens no network sockets and needs no credentials or root access.
 
 `opendot-agent serve` speaks the ESPHome native API with a device identity
-and an uptime sensor, for now on loopback only because it is not encrypted yet
-([docs/home-assistant.md](docs/home-assistant.md)).
+and an uptime sensor. It listens on loopback by default and in plaintext only
+there; with `--encryption-key-file` it uses ESPHome's Noise encryption and may
+listen on the LAN ([docs/home-assistant.md](docs/home-assistant.md)).
 
 A Buildroot image for the Echo Dot 5 builds from `buildroot/` ([docs/buildroot.md](docs/buildroot.md)); it has not run on an Echo yet.
 
