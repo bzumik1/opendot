@@ -2,7 +2,7 @@ Subject: [PATCH] ASoC: mt8519: mendocino: enforce OpenDot amplifier limits
 
 ---
 diff --git a/sound/soc/mediatek/mt8519/mendocino.c b/sound/soc/mediatek/mt8519/mendocino.c
-index d70e8ac..e3a9f7a 100644
+index d70e8ac..ae9113e 100644
 --- a/sound/soc/mediatek/mt8519/mendocino.c
 +++ b/sound/soc/mediatek/mt8519/mendocino.c
 @@ -13,11 +13,19 @@
@@ -21,11 +21,11 @@ index d70e8ac..e3a9f7a 100644
 +#define OPENDOT_CONTROL_MAX "opendot,control-max"
 +#define OPENDOT_AMP_REGISTERS "opendot,amp-registers"
 +#define OPENDOT_PLAYBACK_ENABLED "opendot,playback-enabled"
-+#define OPENDOT_MAX_CONTROLS 8
++#define OPENDOT_MAX_CONTROLS 5
  
  enum {
  	MENDOCINO_ETDM1 = 0,
-@@ -41,9 +49,19 @@ struct mendocino_etdm_data {
+@@ -41,9 +49,18 @@ struct mendocino_etdm_data {
  	unsigned int fix_channels_out;
  };
  
@@ -41,11 +41,10 @@ index d70e8ac..e3a9f7a 100644
 +	struct snd_soc_component *amp;
 +	struct mendocino_limit limits[OPENDOT_MAX_CONTROLS];
 +	unsigned int num_limits;
-+	bool playback_enabled;
  };
  
  enum {
-@@ -173,7 +191,147 @@ static int mendocino_etdm_hw_params(struct snd_pcm_substream *substream,
+@@ -173,7 +190,140 @@ static int mendocino_etdm_hw_params(struct snd_pcm_substream *substream,
  	return 0;
  }
  
@@ -159,32 +158,25 @@ index d70e8ac..e3a9f7a 100644
 +static int mendocino_etdm_startup(struct snd_pcm_substream *substream)
 +{
 +	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
-+	struct mendocino_priv *priv = snd_soc_card_get_drvdata(rtd->card);
 +
 +	if (rtd->dai_link->id != DAI_LINK_ETDM2_OUT)
 +		return 0;
 +
-+	if (!priv->playback_enabled) {
-+		dev_warn_ratelimited(rtd->card->dev,
-+				     "speaker playback is disabled\n");
-+		return -EPERM;
-+	}
-+
-+	return 0;
++	dev_warn_ratelimited(rtd->card->dev, "speaker playback is disabled\n");
++	return -EPERM;
 +}
 +
 +static int mendocino_etdm_prepare(struct snd_pcm_substream *substream)
 +{
 +	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
 +	struct mendocino_priv *priv = snd_soc_card_get_drvdata(rtd->card);
++	int ret;
 +
 +	if (rtd->dai_link->id != DAI_LINK_ETDM2_OUT)
 +		return 0;
 +
-+	if (!priv->playback_enabled)
-+		return -EPERM;
-+
-+	return mendocino_check_limits(rtd->card->dev, priv);
++	ret = mendocino_check_limits(rtd->card->dev, priv);
++	return ret ?: -EPERM;
 +}
 +
  static const struct snd_soc_ops mendocino_etdm_ops = {
@@ -193,7 +185,7 @@ index d70e8ac..e3a9f7a 100644
  	.hw_params = mendocino_etdm_hw_params,
  };
  
-@@ -537,11 +695,182 @@ static void mendocino_parse_of(struct snd_soc_card *card,
+@@ -537,11 +687,198 @@ static void mendocino_parse_of(struct snd_soc_card *card,
  	}
  }
  
@@ -278,12 +270,15 @@ index d70e8ac..e3a9f7a 100644
 +					 struct mendocino_priv *priv)
 +{
 +	struct device_node *np = dev->of_node;
++	static const u32 required[] = {
++		0x21ff, 0xff, 0x41, 0x20af, 1, 0, 0x210f, 1, 0,
++	};
 +	u32 reg, mask, expected;
 +	unsigned int val;
 +	int count, i, ret;
 +
 +	count = of_property_count_u32_elems(np, OPENDOT_AMP_REGISTERS);
-+	if (count <= 0 || count % 3)
++	if (count != ARRAY_SIZE(required))
 +		return dev_err_probe(dev, -EINVAL,
 +				     "missing or malformed %s\n",
 +				     OPENDOT_AMP_REGISTERS);
@@ -292,7 +287,8 @@ index d70e8ac..e3a9f7a 100644
 +		if (of_property_read_u32_index(np, OPENDOT_AMP_REGISTERS, i, &reg) ||
 +		    of_property_read_u32_index(np, OPENDOT_AMP_REGISTERS, i + 1, &mask) ||
 +		    of_property_read_u32_index(np, OPENDOT_AMP_REGISTERS, i + 2, &expected) ||
-+		    !mask || (expected & ~mask))
++		    reg != required[i] || mask != required[i + 1] ||
++		    expected != required[i + 2])
 +			return dev_err_probe(dev, -EINVAL,
 +					     "bad %s entry %d\n",
 +					     OPENDOT_AMP_REGISTERS, i / 3);
@@ -323,8 +319,23 @@ index d70e8ac..e3a9f7a 100644
 +	u32 initial, max;
 +	int count, i, ret;
 +
++	static const struct {
++		const char *name;
++		u32 initial;
++		u32 max;
++	} required[] = {
++		{ "Digital Volume", 0, 67 },
++		{ "Speaker Volume", 0, 1 },
++		{ "Safe Mode Switch", 1, 1 },
++		{ "Ramp Up Switch", 1, 1 },
++		{ "Ramp Down Switch", 1, 1 },
++	};
++
++	if (of_property_present(np, OPENDOT_PLAYBACK_ENABLED))
++		return dev_err_probe(dev, -EPERM, "speaker playback is disabled\n");
++
 +	count = of_property_count_strings(np, OPENDOT_CONTROL_NAMES);
-+	if (count <= 0 || count > OPENDOT_MAX_CONTROLS ||
++	if (count != ARRAY_SIZE(required) || count > OPENDOT_MAX_CONTROLS ||
 +	    of_property_count_u32_elems(np, OPENDOT_CONTROL_INITIAL) != count ||
 +	    of_property_count_u32_elems(np, OPENDOT_CONTROL_MAX) != count)
 +		return dev_err_probe(dev, -EINVAL,
@@ -340,7 +351,8 @@ index d70e8ac..e3a9f7a 100644
 +					       &initial) ||
 +		    of_property_read_u32_index(np, OPENDOT_CONTROL_MAX, i,
 +					       &max) ||
-+		    !max || max >= INT_MAX || initial > max)
++		    strcmp(name, required[i].name) ||
++		    initial != required[i].initial || max != required[i].max)
 +			return dev_err_probe(dev, -EINVAL,
 +					     "bad OpenDot control limit %d\n", i);
 +
@@ -358,12 +370,8 @@ index d70e8ac..e3a9f7a 100644
 +	if (ret)
 +		return ret;
 +
-+	priv->playback_enabled = of_property_read_bool(np,
-+						       OPENDOT_PLAYBACK_ENABLED);
-+
-+	dev_info(dev, "OpenDot limits verified on %s, speaker playback %s\n",
-+		 dev_name(priv->amp->dev),
-+		 priv->playback_enabled ? "enabled" : "disabled");
++	dev_info(dev, "OpenDot limits verified on %s, speaker playback disabled\n",
++		 dev_name(priv->amp->dev));
 +	return 0;
 +}
 +

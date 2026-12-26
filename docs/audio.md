@@ -2,6 +2,8 @@
 
 Speaker output on `cannoli` with the MAX98396 amplifier (`echo1` and the USB bench unit), offline work for #21 "Audio out". **Speaker playback is disabled in this image**: the kernel refuses every PCM that would reach the amplifier until a later, separately reviewed change enables it (conditions below). Nothing here has run on any Echo.
 
+The sound DTB check, `S45audio`, `tools/od-alsactl.c` and `tools/test-audio.sh` are licensed under GPL-2.0-only.
+
 ## What was already there
 
 Everything below comes unchanged from echo64 (`buildroot/board/cannoli/echo64/`, `docs/upstream.md`):
@@ -32,16 +34,16 @@ Playback would go `hw:0,1` (front end `DL2`) → AFE inputs `I40`/`I41` → outp
 `buildroot/patches/linux/0002-asoc-mt8519-mendocino-opendot-control-limits.patch` adds to echo64's `mendocino.c`:
 
 **`late_probe`**, which ASoC runs after every component has probed and before `snd_card_register()`, so before any ALSA client can open the card. Any failure below fails it, and the card is not registered at all (no playback and no capture, rather than an amplifier without limits):
-1. `/sound` must carry `opendot,control-names`, `opendot,control-initial` and `opendot,control-max` of equal length (1 to 8 entries) and `opendot,amp-registers`. **Missing properties are an error**: a DTB without them gives no card.
+1. `/sound` must carry `opendot,control-names`, `opendot,control-initial` and `opendot,control-max` of equal length (exactly five entries in the order below) and `opendot,amp-registers` with the exact values below. **Missing properties are an error**: a DTB without them gives no card.
 2. Each named control must be a mono single-register control (`snd_soc_info_volsw`/`get_volsw`/`put_volsw`, `min` 0, no sign bit), and all of them must belong to one component with a regmap: the amplifier.
 3. Per control: `snd_soc_limit_volume()` sets the cap and clips; the control must then report the range `0..cap`; the initial value is written (an I2C error is returned as the error); a write of `cap + 1` through the same `put` an ALSA write takes must be refused with `EINVAL`; the value must read back as the initial one.
 4. Every control is then read **from the chip** with `regmap_read_bypassed()` (under the regmap lock, cache untouched) and must equal both the cached value and its initial value.
 5. Each `opendot,amp-registers` triplet (register, mask, value) is read from the chip the same way and must match. The DTS asks for the revision R21FF `0x41` (the bench unit's), `AMP_EN` 0 and `GLOBAL_EN` 0.
-6. `opendot,playback-enabled` is read (absent in the OpenDot DTS). One line reports the result: `OpenDot limits verified on 2-0038, speaker playback disabled`.
+6. The presence of `opendot,playback-enabled` fails the probe before any control writes. One line reports the result: `OpenDot limits verified on 2-0038, speaker playback disabled`.
 
 **Back end `ETDM2_OUT`** (`startup` and `prepare`, every front end that can reach the speaker goes through it):
-- without `opendot,playback-enabled`, both return `EPERM`: no PCM reaches the amplifier, and `Amp Enable` is never powered;
-- with it (a future change), `prepare` reads every limited control from the chip again and refuses with `EIO` on a read error, on a chip value that differs from the cache, or on a value above its cap, before DAPM can power the output stage.
+- `startup` always refuses speaker playback with `EPERM`.
+- `prepare` also refuses playback, even when the chip and cache agree. A device-tree change alone cannot enable playback.
 
 What this does not cover, and why playback stays off:
 - the check runs at boot and at each `prepare`, not continuously during a stream;
@@ -79,7 +81,7 @@ A small static helper for the RAM check below, where neither `libasound` nor `am
 ### Tests
 
 `tools/test-audio.sh` (Linux, needs `dtc` and a C compiler with the kernel headers; `OPENDOT_OUT` moves its output, `out/audio-test/` by default):
-- DTB cases through `check-sound-dtb.sh`: the current DTS passes; no `/sound` limits, `opendot,playback-enabled` added, `Digital Volume` cap 68, initial 1, no `opendot,amp-registers` and revision `0x40` all fail;
+- DTB cases through `check-sound-dtb.sh`: the current DTS passes; no `/sound` limits, `opendot,playback-enabled` added, `Digital Volume` cap 68, `Speaker Volume` cap 2, either enable bit set, initial 1, no `opendot,amp-registers` and revision `0x40` all fail;
 - `sh -n` on `S45audio` and `check-sound-dtb.sh`;
 - `od-alsactl` builds static with `-Wall -Wextra -Werror`, and its usage, number parsing, missing device, non-ALSA device and over-long name paths exit as expected. Its behaviour against a real card is only checked on the bench.
 
@@ -102,7 +104,7 @@ What this work could not establish from the repository, upstream, TECHO5, WallVi
 
 ## Conditions for enabling speaker playback
 
-A separate PR adds `opendot,playback-enabled` to `/sound` (and changes `check-sound-dtb.sh` with it) only when all of these are documented, reviewed by `reviewer` and accepted by Jakub; until then this image has no speaker PCM:
+A separate PR may change the kernel, `/sound` and `check-sound-dtb.sh` together only when all of these are documented, reviewed by `reviewer` and accepted by Jakub; until then this image has no speaker PCM:
 1. **The speaker's data** (item 1) from a source that can be cited: a datasheet, a marking on the part or a measurement on the bench unit; not an estimate.
 2. **The supply** (item 2), measured on the bench unit.
 3. **Caps derived from 1 and 2** with their margin written down, replacing the present ceiling.
@@ -137,7 +139,7 @@ Any precondition not met means no session.
 
 ### Session A: cold silent start, reads only
 
-The unit starts from a cold power-on (at least 10 s without power) into the USB loader. No command in this session writes to the mixer, to `/sys`, to `/dev/i2c-*` or to debugfs. On any unexpected result, stop and cut the power.
+The executing thread must first hold the Echo lock and record the way back in issue #1. The unit starts from a cold power-on (at least 10 s without power) into the USB loader. No command in this session writes to the mixer, to `/sys`, to `/dev/i2c-*` or to debugfs. On any unexpected result, stop and cut the power.
 1. **Whole log first.** `busybox dmesg > /tmp/dmesg.txt`, then send the whole file to the Mac and keep it with the notes. It must contain no line with `error`, `fail`, `timeout`, `nack` or `-EIO`/`-ETIMEDOUT`/`-ENXIO` from `i2c`, `mt65xx`, `max98396`, `mt8519-mendocino`, `mt8519-afe` or `cannoli-board-probe`, and no `Reset failed`. Any I2C error in the log: **stop**.
 2. **Pair.** `cat /proc/version` equals the `Linux version` line of the manifest's `Image`. `busybox od -An -tx1` of `/proc/device-tree/sound/opendot,control-max` and `…/opendot,amp-registers` matches the DTS; `/proc/device-tree/sound/opendot,playback-enabled` does not exist.
 3. **Amplifier.** The saved log shows `detected speaker amp: Maxim MAX98396`, `max98396 2-0038: max98396 revision ID: 0x41`, `Reset completed`, the five lines `Digital Volume: 0, limit 67`, `Speaker Volume: 0, limit 1`, `Safe Mode Switch: 1, limit 1`, `Ramp Up Switch: 1, limit 1`, `Ramp Down Switch: 1, limit 1`, the three lines `amplifier register 0x21ff: 0x41`, `0x20af: …` (bit 0 clear), `0x210f: 0x0`, and `OpenDot limits verified on 2-0038, speaker playback disabled`. `cat /proc/asound/cards` lists `mt-snd-card`.
@@ -152,6 +154,6 @@ Only after Session A passed, its results are on the PR, and a new `reviewer` pas
 3. `od-alsactl put 'O04 I40 Switch' 1` and `put 'O05 I41 Switch' 1`, then `get` both: `values=1`. No PCM is opened, so `Amp Enable` stays off.
 4. End as in Session A, step 5.
 
-**Results** go to the PR: the saved log, every `od-alsactl` output, the `/chosen` lines before and after, and the manifest.
+**Results** go to the PR as a summary with identifying and network details removed. Keep raw logs and the manifest outside the repository.
 
 Any NAND install of this image (for example into slot `b`) is a separate procedure. It needs its own exact restore from verified backups, invariant W1 of `docs/mainline-uboot.md` (the record says `active = a` with `b` not `BOOTABLE`, written and read back before the first write to `boot_b` or `system_b`) and its own `risk-reviewer` pass. BusyBox `reboot` cannot pass `try-b`; Design A trials used a small static helper (section 3.13).

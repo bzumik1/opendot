@@ -1,5 +1,4 @@
 #!/bin/sh
-# SPDX-License-Identifier: GPL-2.0-only
 set -eu
 
 repo=$(cd "$(dirname "$0")/.." && pwd)
@@ -43,8 +42,11 @@ dtb_case() {
 
 dtb_case current pass 's/^//'
 dtb_case no-limits fail '/^&sound {$/,/^};$/d'
-dtb_case playback-enabled fail 's/^\topendot,amp-registers/\topendot,playback-enabled;\n&/'
+dtb_case playback-enabled fail 's/opendot,amp-registers/opendot,playback-enabled; opendot,amp-registers/'
 dtb_case higher-digital-cap fail 's/<67 1 1 1 1>/<68 1 1 1 1>/'
+dtb_case higher-speaker-cap fail 's/<67 1 1 1 1>/<67 2 1 1 1>/'
+dtb_case amp-enabled fail 's/0x20af 0x01 0x00/0x20af 0x01 0x01/'
+dtb_case global-enabled fail 's/0x210f 0x01 0x00/0x210f 0x01 0x01/'
 dtb_case higher-initial fail 's/<0 0 1 1 1>/<1 0 1 1 1>/'
 dtb_case no-amp-registers fail '/opendot,amp-registers/d'
 dtb_case other-revision fail 's/0x21ff 0xff 0x41/0x21ff 0xff 0x40/'

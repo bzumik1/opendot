@@ -57,6 +57,8 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends cpio device-tree-compiler u-boot-tools
           tools/check-ram-linux-fit.sh --fit out/build/images/cannoli-612-ram-dryrun.itb --image out/build/images/cannoli-612-Image --dtb out/build/images/mt8519-amazon-cannoli-ro.dtb --deadman 180
+      - name: Test amplifier limits and mixer helper
+        run: tools/test-audio.sh
       - uses: actions/upload-artifact@v7
         with:
           name: opendot-cannoli

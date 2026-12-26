@@ -1,5 +1,4 @@
 #!/bin/sh
-# SPDX-License-Identifier: GPL-2.0-only
 set -eu
 
 [ $# -eq 2 ] || { echo "usage: $0 DTC DTB" >&2; exit 2; }
@@ -10,7 +9,7 @@ dts=$("$dtc" -q -I dtb -O dts "$dtb")
 sound=$(printf '%s\n' "$dts" | awk '
 	/^\tsound \{$/ { in_sound = 1; next }
 	in_sound && /^\t\};$/ { exit }
-	in_sound { sub(/^[ \t]+/, ""); gsub(/\\0/, "\", \""); print }
+	in_sound && /^\t\t[^ \t]/ { sub(/^[ \t]+/, ""); gsub(/\\0/, "\", \""); print }
 ')
 [ -n "$sound" ] || { echo "$dtb has no /sound" >&2; exit 1; }
 
