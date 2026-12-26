@@ -4,6 +4,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
 	bc binutils build-essential bzip2 ca-certificates cpio curl file git gzip \
 	make patch perl python3 rsync sed shellcheck tar unzip wget xz-utils \
+	u-boot-tools \
 	&& rm -rf /var/lib/apt/lists/*
 
 ARG RUSTUP_VERSION=1.29.4
