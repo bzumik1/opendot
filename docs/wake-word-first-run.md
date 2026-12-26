@@ -9,13 +9,13 @@ This page is for Jakub and for the thread that leads the first test of the [new 
 | Part | What it answers | Time | Who |
 |---|---|---|---|
 | [1. First words](#part-1-first-words) | does it work at all, does Mute hold, does the processor keep up | 1 hour | Jakub |
-| [2. Quiet week](#part-2-a-quiet-week) | how often it wakes for nothing in a home | 7 days | nobody has to do anything |
+| [2. Quiet week](#part-2-a-quiet-week) | how often it wakes for nothing in a home | 7 days | whoever is at home writes down each use and each light-up |
 | [3. Pilot](#part-3-pilot) | does the comparison work as planned, is the noise at the right level | 1 hour | Jakub and one or two others |
-| [4. Comparison with Alexa](#part-4-comparison-with-alexa) | is it better than this Echo, in this room | 15 minutes a person, at least 20 people, and 14 days of listening | Jakub, guests |
+| [4. Comparison with Alexa](#part-4-comparison-with-alexa) | does it miss fewer wake words than this Echo in this room, without lighting up for nothing much more often | 15 minutes a person, at least 20 people, and 14 days of listening | Jakub, guests |
 
 Parts 1 and 2 are useful alone. Part 4 is large because a small one cannot decide anything: see [how much is enough](#how-much-is-enough).
 
-No recording is made in any part. The results are ticks on a sheet and lines in a log.
+Whoever runs the test makes no recording in any part: the results are ticks on a sheet and lines in a log. That says nothing about the services behind the devices. Amazon receives what is said to the Echo, Home Assistant and its Voice Support receive what OpenDot sends, and this page does not check what they keep.
 
 ## What must be true first
 
@@ -44,6 +44,15 @@ Two images are prepared from the same commit: **A** with the stock model and **B
 | new, alone | B | nothing added |
 | new, with a check | B | `--wake-audio`, `1500` |
 
+**The speaker** is the same in all rows, because it changes what can be measured. There are two cases, chosen before part 1 and kept to the end:
+
+| | Settings | What is possible |
+|---|---|---|
+| **Speaker approved** ([Jakub's decision](audio.md#decision-for-jakub)) | every row also gets the same `--output`, `--announce-source` and `--announce-ca` lines ([satellite.md](satellite.md#speaker)), and Home Assistant sets the volume once after each start, since it begins at 0 | all rows; answers are heard |
+| **Silent** | no speaker lines anywhere | only "stock" and "new, alone": the two `--wake-audio` lines do not enable announcements, and without those Home Assistant never asks for the sound of the word. Answers are read as text in the debug view of the run in Home Assistant |
+
+Part 4 needs the first case if the check is to be compared. In the silent case the person at the debug view writes `right`, and the report says so.
+
 **Way back.** The wake word cannot stop the unit from starting. If the agent fails three times in a row within 5 seconds each, the supervisor drops `satellite.args`; a model that does not load leaves the button working. If the unit itself does not come back after an update, its boot counter returns to the other slot, and at worst Jakub cuts the power. To undo everything: remove the two lines and update to image A.
 
 ## Part 1: first words
@@ -60,12 +69,14 @@ grep opendot-agent /var/log/messages | grep -e 'wake' -e 'microphone' | tail -n 
 | 2 | "Okay Nabu", pause, "what time is it", 10 times | the ring lights within about half a second of the word. At least 8 of 10 | fewer than 5: go to [if it does not hear](#if-it-does-not-hear) |
 | 3 | The same 10 times in one breath | without a check the first half second of the question is missing, which is known. With a check it is sent, but how much of it is recognised depends on where the check ends the word. Note what arrived | |
 | 4 | "Okay bamboo", "okay now", "okay Naruto", "okay, na boku", "okay, nebo zítra", 5 times each. Do it with both images | the new model: at most 2 of 25. The stock model takes "okay bamboo" for its word, as it did on the bench. With a check the ring may light and go dark again | |
-| 5 | Press Mute. "Okay Nabu" 10 times | **nothing at all**: no ring, no `wake: heard`, no run in Home Assistant | anything happens. End the session and unplug the unit |
-| 6 | Say "Okay Nabu" and press Mute in the middle of the word, 5 times | no run | the same |
-| 7 | Press Mute again, wait two seconds, "Okay Nabu" | works again. In the first second or so after the microphone opens a word is not heard, because the detector starts with nothing and has to fill its window; that is meant to be so | |
+| 5 | Press Mute once. Wait for `microphone: muted` in the log and for the light on top. "Okay Nabu" 10 times | **nothing at all**: no ring, no `wake: heard`, no run in Home Assistant | anything happens. End the session and unplug the unit |
+| 6 | Five times, each from the start: press Mute so that the microphone is **open**, check `microphone: open`, wait two seconds, say "Okay Nabu" and press Mute **once** in the middle of the word, check `microphone: muted` | no run that starts after the press, and nothing more is sent by one that had already started. After the fifth time the unit is muted | the same |
+| 7 | Press Mute, check `microphone: open`, wait two seconds, "Okay Nabu" | works again. In the first second or so after the microphone opens a word is not heard, because the detector starts with nothing and has to fill its window; that is meant to be so | |
 | 8 | Only for "new, with a check", and only if the device page shows the selection "Wake word": choose "No wake word", say it 5 times; choose "Okay Nabu" again | nothing, then it works | the word still starts something |
 
-Steps 5 and 6 are repeated for "new, with a check", because only there is sound from before the word sent at all.
+Mute is a switch that turns over with each press, so the log decides which state it is in and not the number of presses. If the log and the light disagree, stop.
+
+Steps 5 to 7 are repeated for "new, with a check", because only there is sound from before the word sent at all. Between the two rows the unit is brought into the same state: microphone open, no run in progress, two seconds of silence.
 
 **Is the check really on?** Before the first row with a check the log must have `wake audio: up to 1500 ms before the decision on request`, the device page must show the selection "Wake word", and the debug view of the first run in Home Assistant must have a "wake word" stage. If one is missing, Home Assistant did not ask for the sound, and the row counts as "alone".
 
@@ -79,11 +90,17 @@ Change one thing and repeat step 2: first 0.5 m instead of 1 m, then the stock i
 
 The unit stands where it will be used and life goes on: conversations in Czech, television, music, cooking. Whoever lives there or visits should know about it. "Okay Nabu" may be used normally.
 
-Each time the ring lights although nobody said the word, somebody writes down the time and what was going on (television, talk, music, nothing). At the end the lines `wake: heard` in the log are compared with that list. The log is in memory and is lost at a restart, so the thread saves the count, not the text of anything said, once a day.
+Nobody sees every light-up, at night for example. So the count comes from the log and not from what somebody noticed:
 
-| Result over 168 hours | Meaning |
+- **All of them.** Every reaction of the detector is a line `wake: heard`, also one that started nothing. The log is in memory and is lost at a restart, so once a day the thread saves the times of these lines, the time since the start of the system and of the agent, and any `gap`, `stalled`, `microphone: muted` and `microphone: open`. No text of anything said is saved.
+- **The wanted ones.** Everybody who says "Okay Nabu" on purpose makes a tick with the time on a list next to the unit. Whoever sees a light-up for nothing writes down what was going on (television, talk, music, nothing).
+- **The rest.** A line that no tick explains within a minute is a false light-up. If somebody may have forgotten a tick, it is **unclear**. It is counted as false, and the report gives both numbers.
+
+Hours count only while the detector was listening and the log is complete: time that is muted, restarted, off or missing from the log is not listening. If the log of a day is lost, the whole day is left out and the week gets longer. A quiet day without a log is not a day with zero.
+
+| Result over 168 counted hours | Meaning |
 |---|---|
-| 0 to 9 false wake-ups | the rate is below 0.10 an hour with 95 % confidence |
+| 0 to 9 false light-ups, the unclear ones included | the rate is below 0.10 an hour with 95 % confidence |
 | 10 to 68 | below the limit of 0.5 an hour, and worth comparing with the stock model |
 | 69 or more | not shown to be below the limit. Back to image A |
 
@@ -93,9 +110,10 @@ Do the same week with the stock model if there is time: only then is it known wh
 
 The plan of part 4 with two or three people. These trials do not count later. It answers:
 
-- Do both devices understand the sums? If one is wrong more than once in ten times in the quiet room, the task is too hard and gets simpler numbers.
+- Do both devices understand the sums? The numbers are always 11 to 89. If one device is wrong more than once in ten times in the quiet room, `right` will say more about sums than about wake words; that goes into the report, and the sums stay.
 - Is the noise right? The television should make it harder, not impossible: 50 to 90 % of the wake words heard. After the pilot the level stays as it is.
 - Does "Alexa" or "Okay Nabu" wake the other device? If so, move them further apart and note it.
+- Can the Echo's light-ups be counted when nobody is looking? The owner of the account opens the list of activities in the Alexa app and compares it with light-ups that were seen. Only if every one of them is there can the list be used in part 4.
 
 ## Part 4: comparison with Alexa
 
@@ -103,7 +121,7 @@ The plan of part 4 with two or three people. These trials do not count later. It
 
 **Set-up.** Both devices on one shelf, 75 cm high, near a wall, 30 cm apart, both on. They swap places after half of each person's trials. Alexa's volume and OpenDot's are set to the same loudness. Its software version, its language and the date are noted. The loudspeaker for the television sound stands 2 m from both devices, away from the talker, and plays the same licensed recording for everyone, about 55 dB(A) at the shelf. Neither device plays anything itself: that belongs to the test of the [echo canceller](audio-dsp-aec.md), which this image does not have.
 
-**People.** At least 20, at least half with Czech as their first language, roughly half women. No one whose voice was used in the training. Each is told what is measured, that Amazon receives what is said to the Echo, and can stop at any time. The sheet has a number and the accent in a word ("Czech", "Scottish"), no name.
+**People.** At least 20, at least half with Czech as their first language, roughly half women. No one whose voice was used in the training. The program checks the number and the language; the other two have to be checked by whoever invites them. Each is told what is measured, that Amazon receives what is said to the Echo, and can stop at any time. The sheet has a number and the first language in a word (`Czech`, `Slovak`, `English`), the same in all rows of one person, and no name.
 
 **The sheet** is made once, before the first person:
 
@@ -117,21 +135,26 @@ It gives every person 48 trials in shuffled order: 6 on each device in each of 4
 
 | Column | Value |
 |---|---|
-| `woke` | 1 if the device's light came on within 2 seconds of the wake word, otherwise 0 |
+| `language` | the person's first language |
+| `woke` | 1 if the device's light came on within 2 seconds of the wake word, otherwise 0. This is the device's own reaction and not yet an accepted wake word |
 | `right` | 1 if the spoken or shown answer is the number in `answer`. Without a reaction it is 0 |
 | `note` | anything unusual |
 
-A trial is repeated only if something disturbed it (a door, a wrong word) **and** that is written down before the result is known. If the check in Home Assistant turns a real "Okay Nabu" away, the light came on and `woke` is 1, but `right` is 0. So both lines of the result are read together.
+A trial is repeated only if something disturbed it (a door, a wrong word) **and** that is written down before the result is known.
 
-**False wake-ups.** Both devices listen for the same 14 days in the same room, to the same television and conversations. If one of them was off, that time is taken away from both and added at the end. Counting stops when both have listened for the planned 336 hours, not earlier and not later. Several reactions to one sound count once. The two numbers go into a file:
+Three things are different and are not mixed: the **light-up** is the reaction of the device itself, the **accepted** wake word has also passed the check on a server, and the **right answer** shows that the command arrived as well. If the check in Home Assistant turns a real "Okay Nabu" away, the light came on and `woke` is 1, but `right` is 0. So both lines of the result are read together.
+
+**False light-ups.** Both devices listen in the same room, to the same television and conversations, until **both have 336 counted hours**. An hour counts only if both were on, both microphones were open and the light-ups of both are known: from the log and the list of wanted uses for OpenDot, as in [part 2](#part-2-a-quiet-week), and for the Echo from the list in the Alexa app if the pilot showed that it is complete. Without such a list only hours count in which somebody sits with both devices and writes down each light-up, and 336 of those are hardly possible. Then the comparison ends without a verdict, and that is what the report says. Unknown time is never counted as quiet time.
+
+Counting stops at 336 hours, not earlier and not later. Several reactions to one sound count once. The numbers go into a file:
 
 ```csv
-device,hours,accepts
-opendot,336,…
-alexa,336,…
+device,hours,accepts,unclear
+opendot,336,…,…
+alexa,336,…,…
 ```
 
-For OpenDot the count is every time the ring lit up for nothing, also when Home Assistant then turned it off.
+`accepts` is every light-up for nothing, for OpenDot also when Home Assistant then turned it off. `unclear` is a light-up of which nobody knows whether it was wanted. The program counts OpenDot's unclear ones as false and leaves out Alexa's, so what is not known can only make OpenDot look worse.
 
 **The verdict** is computed, not judged:
 
@@ -139,16 +162,18 @@ For OpenDot the count is every time the ring lit up for nothing, also when Home 
 python3 -I tools/wake-word-first-run.py score sheet.csv soak.csv --people 20 --hours 336 --seed 20261226 --frozen CHECKSUM
 ```
 
-It makes the plan again and stops if it is not the frozen one. It refuses a sheet whose rows are not those of the plan, that has a row twice, or whose columns are not exactly the planned ones. If a trial has no result, or the devices did not listen for exactly the planned time, it prints the numbers and withholds the verdict.
+It makes the plan again and stops if it is not the frozen one. It refuses a sheet whose rows are not those of the plan, that has a row twice, or whose columns are not exactly the planned ones. If a trial has no result, or the devices did not listen for exactly the planned time, it prints the numbers and withholds the verdict. A person who has results with only one device in some situation is left out of the numbers for that situation; how many people are in each line is printed with it.
 
 It cannot know what happened in the room. Whether the trials were spoken in the order of the sheet, whether a tick is right and whether the checksum was written down before the first person came is up to those who run it.
 
-"Better than this Echo in this room" is printed only if **both** hold, with at least 20 people and all four situations:
+"Fewer missed light-ups than this Echo, with false light-ups within +0.02 an hour" is printed only if **both** hold, with at least 20 people, at least half of them Czech speakers, and all four situations:
 
-1. OpenDot missed fewer wake words: the upper 95 % limit of the difference is below zero. The limit comes from drawing whole people again, 10,000 times, because 24 trials of one voice are not 24 independent ones.
-2. It does not wake up for nothing more often: the upper 95 % limit of that difference is below +0.02 an hour. That limit is an approximation. It joins the exact limits of the two rates and treats the two counts as independent, although both devices hear the same room. False wake-ups that come in groups, on one evening with one film, make it too narrow.
+1. OpenDot's light came on more often when it was called: the upper 95 % limit of the difference is below zero. The limit comes from drawing whole people again, 10,000 times, because 24 trials of one voice are not 24 independent ones.
+2. It does not light up for nothing much more often: the upper 95 % limit of that difference is below +0.02 an hour. It may still be a little more often: 2 against 0 in 336 hours passes. That limit is an approximation. It joins the exact limits of the two rates and treats the two counts as independent, although both devices hear the same room. False light-ups that come in groups, on one evening with one film, make it too narrow.
 
-Everything else is "not shown". That is not proof that it is worse. The plain rates, each situation and the right answers are printed next to it and belong in every report, also when they are unpleasant.
+Everything else is "not shown". That is not proof that it is worse.
+
+The verdict is about the light and nothing else. A device whose light always comes on and which never answers would pass it. So the commands without a right answer stand in the same line for both devices, and "better than Alexa" is not a sentence this test can give. The plain rates, each situation, the Czech speakers alone and the right answers are printed next to it and belong in every report, also when they are unpleasant. The rule itself was fixed before the start and does not get a third condition after somebody has seen the results.
 
 ### How much is enough
 
@@ -161,13 +186,13 @@ From a simulation of these rules, with voices that differ as strongly as in earl
 | 7 % and 10 % | 32 % | 52 % |
 | 10 % and 10 % | 5 %, by chance | 6 %, by chance |
 
-| True false wake-ups an hour, OpenDot and Alexa | Shown in 7 days | in 14 days | in 29 days |
+| True false light-ups an hour, OpenDot and Alexa | Shown in 7 days | in 14 days | in 29 days |
 |---|---|---|---|
 | 0.02 and 0.1 | nearly always | nearly always | nearly always |
 | 0.02 and 0.02 | 28 % | 46 % | 78 % |
 | 0.05 and 0.05 | 16 % | 30 % | 47 % |
 
-So two devices that are equally good at staying quiet will often end in "not shown" after 14 days. The number of people and days is fixed before the start and is not extended because the result is close.
+So two devices that are equally good at staying quiet will often end in "not shown" after 14 days. The number of people and hours is fixed before the start and is not extended because the result is close.
 
 ## After the run
 

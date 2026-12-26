@@ -14,10 +14,23 @@ CONDITIONS = {
     "noise": "3 m, television from the loudspeaker",
     "breath": "2 m, quiet room, no pause before the command",
 }
-FIELDS = ["number", "person", "accent", "left", "condition", "device", "say", "answer", "woke", "right", "note"]
-SOAK = ["device", "hours", "accepts"]
-FILLED = ("accent", "woke", "right", "note")
+FIELDS = [
+    "number",
+    "person",
+    "language",
+    "left",
+    "condition",
+    "device",
+    "say",
+    "answer",
+    "woke",
+    "right",
+    "note",
+]
+SOAK = ["device", "hours", "accepts", "unclear"]
+FILLED = ("language", "woke", "right", "note")
 PLANNED = [field for field in FIELDS if field not in FILLED]
+FIRST = "Czech"
 MARGIN = 0.02
 DRAWS = 10_000
 PEOPLE = 20
@@ -42,12 +55,21 @@ def plan(people, repeats, seed):
                 for device in block:
                     a, b = draw.randint(11, 89), draw.randint(11, 89)
                     pause = " " if condition == "breath" else " … "
-                    rows.append({
-                        "number": len(rows) + 1, "person": f"P{person + 1:02}", "accent": "", "left": left,
-                        "condition": condition, "device": device,
-                        "say": f"{DEVICES[device]}{pause}what is {a} plus {b}?", "answer": a + b,
-                        "woke": "", "right": "", "note": "",
-                    })
+                    rows.append(
+                        {
+                            "number": len(rows) + 1,
+                            "person": f"P{person + 1:02}",
+                            "language": "",
+                            "left": left,
+                            "condition": condition,
+                            "device": device,
+                            "say": f"{DEVICES[device]}{pause}what is {a} plus {b}?",
+                            "answer": a + b,
+                            "woke": "",
+                            "right": "",
+                            "note": "",
+                        }
+                    )
     return rows
 
 
@@ -109,7 +131,7 @@ def sheet(path):
 
 def trials(planned, rows):
     expected = {str(row["number"]): row for row in planned}
-    accents, found = {}, []
+    languages, found = {}, []
     for row in rows:
         number = row["number"]
         if number not in expected:
@@ -117,8 +139,8 @@ def trials(planned, rows):
         for field in PLANNED:
             if row[field] != str(expected[number][field]):
                 raise SystemExit(f"trial {number}: {field} is not the planned one")
-        if accents.setdefault(row["person"], row["accent"]) != row["accent"]:
-            raise SystemExit(f"trial {number}: {row['person']} has two accents")
+        if languages.setdefault(row["person"], row["language"]) != row["language"]:
+            raise SystemExit(f"trial {number}: {row['person']} has two first languages")
         if row["woke"] == row["right"] == "":
             continue
         row = row | {"missed": 1 - flag(row, "woke"), "failed": 1 - flag(row, "right")}
@@ -132,13 +154,15 @@ def mean(values):
     return sum(values) / len(values)
 
 
+def paired(rows):
+    tried = {(row["person"], row["device"]) for row in rows}
+    return [row for row in rows if all((row["person"], device) in tried for device in DEVICES)]
+
+
 def people(rows, measure):
     table = {}
     for row in rows:
         table.setdefault(row["person"], {device: [] for device in DEVICES})[row["device"]].append(row[measure])
-    for person, devices in table.items():
-        if not all(devices.values()):
-            raise SystemExit(f"{person} has trials with one device only")
     return [tuple(mean(devices[device]) for device in DEVICES) for _, devices in sorted(table.items())]
 
 
@@ -146,16 +170,21 @@ def bootstrap(pairs, seed):
     draw = random.Random(seed)
     differences = [own - other for own, other in pairs]
     drawn = sorted(mean(draw.choices(differences, k=len(pairs))) for _ in range(DRAWS))
-    return mean(differences), drawn[int(DRAWS * 0.025)], drawn[int(DRAWS * 0.95)], drawn[int(DRAWS * 0.975)]
+    return (
+        mean(differences),
+        drawn[int(DRAWS * 0.025)],
+        drawn[int(DRAWS * 0.95)],
+        drawn[int(DRAWS * 0.975)],
+    )
 
 
 def soak(path):
     rows = table(path, SOAK)
     if sorted(row["device"] for row in rows) != sorted(DEVICES):
         raise SystemExit(f"{path}: one line per device is needed")
-    found = {row["device"]: (int(row["accepts"]), float(row["hours"])) for row in rows}
-    for device, (accepts, hours) in found.items():
-        if accepts < 0 or not 0 < hours < math.inf:
+    found = {row["device"]: (int(row["accepts"]), float(row["hours"]), int(row["unclear"])) for row in rows}
+    for device, (accepts, hours, unclear) in found.items():
+        if min(accepts, unclear) < 0 or not 0 < hours < math.inf:
             raise SystemExit(f"{device}: impossible soak")
     return found
 
@@ -164,9 +193,13 @@ def gaps(rows, missing, soaked, repeats, hours):
     found = []
     if repeats < REPEATS:
         found.append(f"{repeats} of at least {REPEATS} repeats")
-    persons = len({row["person"] for row in rows})
-    if persons < PEOPLE:
-        found.append(f"{persons} of at least {PEOPLE} people")
+    languages = {row["person"]: row["language"] for row in rows}
+    if len(languages) < PEOPLE:
+        found.append(f"{len(languages)} of at least {PEOPLE} people")
+    if blank := list(languages.values()).count(""):
+        found.append(f"{blank} people without a first language")
+    if 2 * list(languages.values()).count(FIRST) < len(languages):
+        found.append(f"less than half of the people have {FIRST} as their first language")
     if absent := sorted(set(CONDITIONS) - {row["condition"] for row in rows}):
         found.append(f"no trial of {', '.join(absent)}")
     if missing:
@@ -181,33 +214,45 @@ def gaps(rows, missing, soaked, repeats, hours):
 
 def score(rows, missing, soaked, repeats, hours, seed):
     lines = []
-    for measure, name in (("missed", "missed wake words"), ("failed", "commands without a right answer")):
-        for condition in [None, *CONDITIONS]:
-            part = [row for row in rows if condition in (None, row["condition"])]
-            if not part:
+    for measure, name in (
+        ("missed", "missed wake words"),
+        ("failed", "commands without a right answer"),
+    ):
+        for part_name in ["all", *CONDITIONS, FIRST]:
+            chosen = [row for row in rows if part_name in ("all", row["condition"], row["language"])]
+            if not (part := paired(chosen)):
                 continue
             pairs = people(part, measure)
             own, other = (mean(values) for values in zip(*pairs))
             middle, low, _, high = bootstrap(pairs, seed)
             lines.append(
-                f"{name}, {condition or 'all'}: OpenDot {own:.1%}, Alexa {other:.1%}, "
+                f"{name}, {part_name}: OpenDot {own:.1%}, Alexa {other:.1%}, "
                 f"difference {middle:+.1%} (95% {low:+.1%} to {high:+.1%}), {len(pairs)} people, {len(part)} trials"
             )
-    pairs = people(rows, "missed")
-    misses = bootstrap(pairs, seed)[2]
-    both = {device: rates(*soaked[device]) for device in DEVICES}
-    for device, (low, rate, high) in both.items():
+    if not (complete := paired(rows)):
+        return [*lines, "verdict: withheld, nobody has results with both devices"]
+    misses = bootstrap(people(complete, "missed"), seed)[2]
+    both = {}
+    for device, (accepts, listened, unclear) in soaked.items():
+        counted = accepts + (unclear if device == "opendot" else 0)
+        low, rate, high = both[device] = rates(counted, listened)
         lines.append(
-            f"false accepts, {device}: {soaked[device][0]} in {soaked[device][1]:g} h, "
+            f"false light-ups, {device}: {accepts} and {unclear} unclear in {listened:g} h, counted as {counted}, "
             f"{rate:.3f} an hour (one-sided 95% limits {low:.3f} and {high:.3f})"
         )
     (_, own, own_high), (other_low, other, _) = both["opendot"], both["alexa"]
     excess = own - other + math.hypot(own_high - own, other - other_low)
-    lines.append(f"upper 95% limit of the difference: missed {misses:+.1%}, false accepts {excess:+.3f} an hour")
+    lines.append(f"upper 95% limit of the difference: missed {misses:+.1%}, false light-ups {excess:+.3f} an hour")
     if found := gaps(rows, missing, soaked, repeats, hours):
         return [*lines, "verdict: withheld, the plan is not complete: " + "; ".join(found)]
-    better = misses < 0 and excess < MARGIN
-    return [*lines, "verdict: " + ("better than this Echo in this room" if better else "not shown")]
+    failures = zip(*people(complete, "failed"))
+    wrong = " and ".join(f"{mean(values):.1%}" for values in failures)
+    shown = "" if misses < 0 and excess < MARGIN else "not shown: "
+    claim = f"fewer missed light-ups than this Echo, with false light-ups within +{MARGIN} an hour"
+    return [
+        *lines,
+        f"verdict: {shown}{claim}. Commands without a right answer, not part of it: {wrong}",
+    ]
 
 
 def main():
