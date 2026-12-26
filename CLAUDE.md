@@ -38,9 +38,9 @@ Jakub has three Echo Dot 5 units. The **development Echo** is `echo1`, the unit 
 
 ## Compute on shared machines
 
-- A background command ends after two hours, including the time it waits for a lock. Set `flock -w` so that the wait plus the job's own `timeout` stays below 7000 s, and when the wait runs out, report the queue instead of queueing again.
+- For background commands with a two-hour limit, include the build lock wait in that budget. Set `flock -w` so that the wait plus the job's own `timeout` stays below 7000 s, and when the wait runs out, report the queue instead of queueing again.
 - Use one Cargo target folder per worktree, not a new `CARGO_TARGET_DIR` per run. A trial or mutation copy may have its own; delete it when the trial ends.
-- When a thread's PR merges or closes, the thread deletes its own worktrees, scratch copies, `target/` and `out/`, after checking that nothing in them is unpushed. Another thread's files stay; ask Jakub.
+- When a thread's PR merges or closes, the thread deletes its own worktrees, scratch copies, `target/` and `out/`, after checking for unpushed commits, uncommitted changes and any untracked or ignored files still needed. Leave shared files and active builds alone. If ownership is unclear, ask Jakub.
 
 ## Token budget
 
