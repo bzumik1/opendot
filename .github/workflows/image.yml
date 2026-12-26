@@ -58,6 +58,8 @@ jobs:
           key: buildroot-ccache-${{ github.run_id }}
           restore-keys: buildroot-ccache-
       - name: Build
+        env:
+          OPENDOT_RECACHE: ${{ github.event_name != 'pull_request' }}
         run: |
           set -o pipefail
           OPENDOT_JOBS=$(nproc) tools/build-image.sh 2>&1 | tee build.log | grep --line-buffered -E '^(>>>|post-image:)' || {
@@ -65,18 +67,6 @@ jobs:
             tail -80 build.log
             exit $status
           }
-      - name: Save downloads
-        if: github.event_name != 'pull_request' && steps.dl.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: out/dl
-          key: buildroot-dl-${{ hashFiles('tools/build-image.sh', 'buildroot/configs/*', 'buildroot/package/**', 'buildroot/patches/**') }}
-      - name: Save the compiler cache
-        if: github.event_name != 'pull_request'
-        uses: actions/cache/save@v4
-        with:
-          path: out/ccache
-          key: buildroot-ccache-${{ github.run_id }}
       - name: Check the images
         run: |
           cd out/build/images
@@ -97,6 +87,18 @@ jobs:
           fit=$images/cannoli-612-unsigned.itb
           python tools/check_boot_a.py "$fit" --image "$images/cannoli-612-Image" --dtb "$images/mt8519-amazon-cannoli-ro.dtb"
           python -B tools/test_check_boot_a.py "$fit"
+      - name: Save downloads
+        if: github.event_name != 'pull_request' && steps.dl.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: out/dl
+          key: buildroot-dl-${{ hashFiles('tools/build-image.sh', 'buildroot/configs/*', 'buildroot/package/**', 'buildroot/patches/**') }}
+      - name: Save the compiler cache
+        if: github.event_name != 'pull_request'
+        uses: actions/cache/save@v4
+        with:
+          path: out/ccache
+          key: buildroot-ccache-${{ github.run_id }}
       - uses: actions/upload-artifact@v7
         with:
           name: opendot-cannoli

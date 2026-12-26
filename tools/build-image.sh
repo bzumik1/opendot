@@ -15,6 +15,9 @@ set --
 if [ -d "$local_dir" ]; then
 	set -- -v "$(cd "$local_dir" && pwd):/local:ro"
 fi
+if [ "${OPENDOT_RECACHE:-}" = true ]; then
+	set -- "$@" -e CCACHE_RECACHE=1
+fi
 
 mkdir -p "$out" "${OPENDOT_DL_DIR:-$out/dl}" "${OPENDOT_CCACHE_DIR:-$out/ccache}"
 dl_dir=$(cd "${OPENDOT_DL_DIR:-$out/dl}" && pwd)
