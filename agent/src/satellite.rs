@@ -609,7 +609,12 @@ pub(crate) struct Built {
     pub satellite: Satellite,
 }
 
-pub(crate) fn offer(voice: &Voice, detector: Option<&Detector>, wake_audio: Option<u32>) {
+pub(crate) fn offer(
+    voice: &Voice,
+    detector: Option<&Detector>,
+    wake_audio: Option<u32>,
+    light: bool,
+) {
     let Some(ms) = wake_audio else {
         return;
     };
@@ -622,6 +627,7 @@ pub(crate) fn offer(voice: &Voice, detector: Option<&Detector>, wake_audio: Opti
         id: known.name,
         phrase: known.phrase,
         history: ms as usize * (SAMPLE_RATE / 1000),
+        light,
     });
     eprintln!("wake audio: up to {ms} ms before the decision on request");
 }

@@ -40,6 +40,7 @@ SETTLE = 0.4
 REFUSED = "the client did not confirm the wake word"
 SELECTS = ("wake_word", "wake_word_2")
 STARTS = []
+AT_START = []
 
 
 def record(directory):
@@ -54,6 +55,8 @@ def watch_starts():
 
     async def recorded(self, conversation_id, flags, audio_settings, phrase, audio=None):
         STARTS.append(audio)
+        while AT_START:
+            await AT_START.pop()()
         return await original(self, conversation_id, flags, audio_settings, phrase, audio)
 
     EsphomeAssistSatellite.handle_pipeline_start = recorded
@@ -173,7 +176,7 @@ class Bench(wake.Bench):
             and 0 < said.probability_cutoff <= said.probability <= 1,
             f"{label}: Home Assistant is told the word, {said.audio_bytes} bytes and {said.probability:.3f} of {said.probability_cutoff:.3f}",
         )
-        await self.agent.wait_for(mark, "idle, ")
+        await wired.logged(self.agent, mark, r"voice: run (\d+) idle, ")
         await until(lambda: self.satellite.state == "idle", f"{label}: the satellite is idle again")
         names = [event for event in self.events(runs, label) if event not in core.OPTIONAL_STAGES]
         check(
@@ -207,7 +210,7 @@ class Bench(wake.Bench):
         count, runs, mark, _, _ = await self.spoken("joined", "rejected")
         run = await self.checked(label, known)
         self.before(run, label)
-        await self.agent.wait_for(mark, "idle, ")
+        await wired.logged(self.agent, mark, r"voice: run (\d+) idle, ")
         check(bool(self.agent.since(mark, REFUSED)), f"{label}: the agent says so in its log")
         check(self.events(runs, label) == ["run-start", "wake_word-rejected", "run-end"], f"{label}: the pipeline ends at once")
         await until(lambda: self.satellite.state == "idle", f"{label}: the satellite is idle again")
@@ -245,14 +248,14 @@ class Bench(wake.Bench):
         count, runs, mark, _, started = await self.spoken("joined", "pressed after")
         await self.agent.command("press 0")
         pressed, _ = await wired.logged(self.agent, mark, r"pressed at frame (\d+), reported at frame (\d+)")
-        await self.agent.wait_for(mark, "idle, ")
+        await wired.logged(self.agent, mark, r"voice: run (\d+) idle, ")
         await until(lambda: self.satellite.state == "idle", f"{label}: the satellite is idle again")
         check(not any(call.audio for call in self.calls[count:]), f"{label}: the STT gets no audio")
         self.content.microphones.presses.append((pressed, chain.OPEN))
         await asyncio.sleep(0.5)
         for run in self.verifier.runs[known:]:
             await until(lambda: run.closed, f"{label}: the verifier's run ends")
-            if len(run.audio) >= wake.COMPARED:
+            if run.audio:
                 _, newest = await self.contiguous(run, started, label)
                 check(newest[-1] < pressed, f"{label}: the verifier has nothing captured after the press")
         self.verifier.verdict = "accept"
@@ -299,7 +302,7 @@ class Bench(wake.Bench):
         run = await self.checked(label, known)
         self.before(run, label, whole=False)
         await self.contiguous(run, started, label)
-        await self.agent.wait_for(mark, "idle, ")
+        await wired.logged(self.agent, mark, r"voice: run (\d+) idle, ")
         await until(lambda: self.satellite.state == "idle", f"{label}: the satellite is idle again")
 
     async def switched_off(self, entity):
@@ -323,6 +326,34 @@ class Bench(wake.Bench):
         await self.choose(entity, WAKE_WORD)
         await self.agent.wait_for(mark, 'voice: wake word "okay_nabu" on')
         await self.agent.wait_for(mark, "voice: client subscribed")
+
+    async def lost(self, answered):
+        label = "Voice support is switched off " + ("during the audio" if answered else "before the request is answered")
+        self.verifier.verdict = "silence"
+        known, off = len(self.verifier.runs), functools.partial(
+            async_update_preview_feature, self.hass, DOMAIN, PREVIEW_FEATURE_NEXT_GENERATION_VOICE, False
+        )
+        if not answered:
+            AT_START.append(off)
+        count, _, mark, _, started = await self.spoken("joined", "lost")
+        if answered:
+            await until(
+                lambda: len(self.verifier.runs) > known and len(self.verifier.runs[-1].audio) > HISTORY_MS * BYTES_PER_MS,
+                f"{label}: the verifier gets live audio",
+            )
+            await off()
+        await self.agent.wait_for(mark, "voice: client subscribed")
+        await wired.logged(self.agent, mark, r"voice: run (\d+) idle, ")
+        await until(lambda: self.satellite.state == "idle", f"{label}: the satellite is idle again")
+        closed = bool(self.agent.since(mark, ": closed ("))
+        check(closed != answered, f"{label}: the connection is {'kept' if answered else 'closed, the answer may still come'}")
+        for run in self.verifier.runs[known:]:
+            await until(lambda: run.closed, f"{label}: the verifier's run ends")
+            if run.audio:
+                await self.contiguous(run, started, label)
+        check(len(self.calls) == count, f"{label}: the STT is not called")
+        await self.unasked(label)
+        await support(self.hass, self.agent, True)
 
     async def choose(self, entity, option):
         await self.hass.services.async_call("select", "select_option", {"entity_id": entity, "option": option}, blocking=True)
@@ -394,6 +425,8 @@ async def scenario(arguments, spoken, hass, binary, key_file, key, wrong_key):
         await bench.unanswered()
         await bench.pressed_after_the_word()
         await bench.word_after_the_release()
+        await bench.lost(answered=True)
+        await bench.lost(answered=False)
         await bench.switched_off(core.wake_word_select(hass, entry))
         await bench.accepted("joined")
         await support(hass, agent, False)

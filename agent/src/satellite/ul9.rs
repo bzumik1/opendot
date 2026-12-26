@@ -138,7 +138,17 @@ pub(crate) fn build(wake_word: Option<&Path>, wake_audio: Option<u32>) -> Result
     let detector = wake(wake_word, &stderr());
     let slot: Slot = Arc::new(Mutex::new(None));
     let voice = voice(&slot);
-    offer(&voice, detector.as_ref(), wake_audio);
+    #[cfg(feature = "satellite-ring")]
+    let fitted = lights(hardware_ring::ceiling(), &stderr());
+    #[cfg(feature = "satellite-ring")]
+    let shown = fitted.is_some();
+    #[cfg(not(feature = "satellite-ring"))]
+    let shown = false;
+    if shown {
+        offer(&voice, detector.as_ref(), wake_audio, true);
+    } else if wake_audio.is_some() {
+        stderr()("wake audio: off, there is no ring to show it");
+    }
     let satellite = Satellite::new(
         Box::new(Ul9Microphone::new()),
         detector,
@@ -149,7 +159,7 @@ pub(crate) fn build(wake_word: Option<&Path>, wake_audio: Option<u32>) -> Result
         stderr(),
     );
     #[cfg(feature = "satellite-ring")]
-    let satellite = match lights(hardware_ring::ceiling(), &stderr()) {
+    let satellite = match fitted {
         Some(lights) => satellite.with_lights(lights),
         None => satellite,
     };

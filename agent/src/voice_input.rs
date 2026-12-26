@@ -157,7 +157,7 @@ fn build(profile: Profile, options: &Options) -> Result<Built, String> {
     let report = gate_report(&input);
     let clock_name = if profile.stepped { "stepped" } else { "real" };
     let voice = Arc::new(voice(tap.clone()));
-    offer(&voice, detector.as_ref(), options.wake_audio);
+    offer(&voice, detector.as_ref(), options.wake_audio, false);
     let listener =
         detector.map(|detector| Listener::new(Arc::clone(&voice), detector, tap.clone()));
     let listens = match &listener {

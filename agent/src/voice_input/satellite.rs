@@ -328,7 +328,7 @@ pub(super) fn assemble(
     let control = Arc::new(Control::default());
     let slot: Slot = Arc::new(Mutex::new(None));
     let voice = satellite::voice(&slot);
-    satellite::offer(&voice, detector.as_ref(), options.wake_audio);
+    satellite::offer(&voice, detector.as_ref(), options.wake_audio, false);
     let mic = Mic {
         world,
         queue: Arc::new(Mutex::new(queue)),
@@ -968,6 +968,7 @@ mod tests {
             .unwrap();
         client.send(91, &[]);
         let mut heard: Vec<f32> = Vec::new();
+        let mut confirmed = false;
         while heard.len() < told + 2 * word.len() + 8_000 {
             let frame = audio(&client.expect(106)).unwrap();
             heard.extend(
@@ -977,8 +978,9 @@ mod tests {
                     .iter()
                     .map(|s| f32::from(i16::from_le_bytes(*s))),
             );
-            if heard.len() == 16_000 {
+            if heard.len() >= 16_000 && !confirmed {
                 client.send(92, &[8, 10]);
+                confirmed = true;
             }
         }
         client.send(92, &[8, 2]);
@@ -1004,6 +1006,12 @@ mod tests {
             let difference = (difference / BLOCK as f32).sqrt();
             assert!(difference < MICROPHONE_NOISE, "{from}: {difference}");
         }
-        assert!(told <= HISTORY && at > 0 && at + word.len() < told + 4_000);
+        assert!(confirmed);
+        let end = at + word.len();
+        assert!(told <= HISTORY && told + BLOCK > HISTORY, "{told}");
+        assert!(
+            at > 0 && end < told + 4_000 && end + 8_000 > told,
+            "{end} {told}"
+        );
     }
 }

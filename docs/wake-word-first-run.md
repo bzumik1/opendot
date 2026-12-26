@@ -63,15 +63,17 @@ grep opendot-agent /var/log/messages | grep -e 'wake' -e 'microphone' | tail -n 
 | 5 | Press Mute. "Okay Nabu" 10 times | **nothing at all**: no ring, no `wake: heard`, no run in Home Assistant | anything happens. End the session and unplug the unit |
 | 6 | Say "Okay Nabu" and press Mute in the middle of the word, 5 times | no run | the same |
 | 7 | Press Mute again, wait a second, "Okay Nabu" | works again | |
-| 8 | Choose "No wake word" in Home Assistant, say it 5 times; choose "Okay Nabu" again | nothing, then it works | |
+| 8 | Only for "new, with a check", and only if the device page shows the selection "Wake word": choose "No wake word", say it 5 times; choose "Okay Nabu" again | nothing, then it works | the word still starts something |
 
 Steps 5 and 6 are repeated for "new, with a check", because only there is sound from before the word sent at all.
+
+**Is the check really on?** Before the first row with a check the log must have `wake audio: up to 1500 ms before the decision on request`, the device page must show the selection "Wake word", and the debug view of the first run in Home Assistant must have a "wake word" stage. If one is missing, Home Assistant did not ask for the sound, and the row counts as "alone".
 
 **What the log gives.** Each hit is one line with the phrase, the probability and whether a run started. The delay is judged by eye here. A measured one needs a second microphone and is not part of this page.
 
 ### If it does not hear
 
-Change one thing and repeat step 2: first 0.5 m instead of 1 m, then the stock image, then the Action button. If the button works and both models fail, the level of the microphones is wrong and not the model: that is a matter for [mic.md](mic.md). If only the new model fails, note it and go back to image A. **Do not lower the cutoff on the unit.** It belongs to the model and was fixed on the bench.
+Change one thing and repeat step 2: first 0.5 m instead of 1 m, then the stock image, then the Action button. The button does not use the detector, so it shows only that sound reaches Home Assistant. If the button works and both models fail, look at what they share: the level of the microphones ([mic.md](mic.md)) is one possible cause, others are the noise in the room, a gate that keeps closing (`gap` in the log) and a detector that is not listening. Save the log and stop there. If only the new model fails, note it and go back to image A. **Do not lower the cutoff on the unit.** It belongs to the model and was fixed on the bench.
 
 ## Part 2: a quiet week
 
@@ -106,8 +108,12 @@ The plan of part 4 with two or three people. These trials do not count later. It
 **The sheet** is made once, before the first person, with a seed that is written in the thread:
 
 ```sh
-python3 -I tools/wake-word-first-run.py plan --people 20 --seed 20261226 > sheet.csv
+python3 -I tools/wake-word-first-run.py plan --people 20 --seed 20261226 > plan.csv
+sha256sum plan.csv
+cp plan.csv sheet.csv
 ```
+
+The checksum goes into the thread before the first person comes. `plan.csv` is never changed; only `sheet.csv` is filled in.
 
 It gives every person 48 trials in shuffled order: 6 on each device in each of 4 situations. Three have a short pause after the wake word: 1 m in a quiet room, 3 m in a quiet room, and 3 m with the television. The fourth is one breath, without a pause, at 2 m. The column `left` says which device stands on the left. The person reads the line in their normal voice, once. The helper writes:
 
@@ -119,7 +125,7 @@ It gives every person 48 trials in shuffled order: 6 on each device in each of 4
 
 A trial is repeated only if something disturbed it (a door, a wrong word) **and** that is written down before the result is known. If the check in Home Assistant turns a real "Okay Nabu" away, the light came on and `woke` is 1, but `right` is 0. So both lines of the result are read together.
 
-**False wake-ups.** Both devices listen for the same 14 days in the same room, to the same television and conversations. Several reactions to one sound count once. The two numbers go into a file:
+**False wake-ups.** Both devices listen for the same 14 days in the same room, to the same television and conversations. If one of them was off, that time is taken away from both. Several reactions to one sound count once. The two numbers go into a file:
 
 ```csv
 device,hours,accepts
@@ -132,13 +138,15 @@ For OpenDot the count is every time the ring lit up for nothing, also when Home 
 **The verdict** is computed, not judged:
 
 ```sh
-python3 -I tools/wake-word-first-run.py score sheet.csv soak.csv --seed 20261226
+python3 -I tools/wake-word-first-run.py score plan.csv sheet.csv soak.csv --hours 336 --seed 20261226
 ```
+
+It refuses a sheet whose rows are not those of the plan, or that has a row twice. If a trial has no result, or the devices did not listen for the planned time, or not for the same time, it prints the numbers and withholds the verdict.
 
 "Better than this Echo in this room" is printed only if **both** hold, with at least 20 people and all four situations:
 
 1. OpenDot missed fewer wake words: the upper 95 % limit of the difference is below zero. The limit comes from drawing whole people again, 10,000 times, because 24 trials of one voice are not 24 independent ones.
-2. It does not wake up for nothing more often: the upper 95 % limit of that difference is below +0.02 an hour.
+2. It does not wake up for nothing more often: the upper 95 % limit of that difference is below +0.02 an hour. That limit is an approximation. It joins the exact limits of the two rates and treats the two counts as independent, although both devices hear the same room. False wake-ups that come in groups, on one evening with one film, make it too narrow.
 
 Everything else is "not shown". That is not proof that it is worse. The plain rates, each situation and the right answers are printed next to it and belong in every report, also when they are unpleasant.
 

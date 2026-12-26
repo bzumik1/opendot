@@ -50,6 +50,8 @@ impl Heard {
 impl Listener {
     pub fn new(voice: Arc<Voice>, detector: Detector, tap: Tap) -> Self {
         tap.keep_history(voice.wake_history());
+        let history = tap.clone();
+        voice.on_forget(move || history.forget());
         Self {
             voice,
             detector,
@@ -96,8 +98,14 @@ impl Listener {
         let heard = self.heard.get_or_insert_with(|| Heard::begin(epoch, now));
         let skipped = heard.drop_leading(&self.tap, samples.len(), end_ns);
         let samples = &samples[skipped..];
-        if audio {
-            self.tap.remember(samples);
+        if audio
+            && self
+                .voice
+                .retain(epoch, || self.tap.remember(samples))
+                .is_none()
+        {
+            self.clear();
+            return false;
         }
         let mut chunk = [0i16; CHUNK];
         let mut detection = None;
@@ -449,6 +457,7 @@ mod tests {
                 id: "okay_nabu",
                 phrase: detector.known().phrase,
                 history,
+                light: false,
             }));
             let mut client = connect(addr);
             ask(&mut client, flags);
@@ -670,6 +679,71 @@ mod tests {
             assert_eq!(length, heard, "{name}");
             let at = place(&told.fed, &sent).unwrap();
             assert!(at >= before, "{name} {at} {before}");
+        }
+    }
+
+    fn withdrawn(voice: &Voice, client: &mut NoiseClient, flags: u64) {
+        let before = voice.attention();
+        ask(client, flags);
+        while voice.attention() == before {
+            std::thread::yield_now();
+        }
+    }
+
+    type Revoke = fn(&Voice, &mut NoiseClient);
+    const REVOKED: [(&str, Revoke); 6] = [
+        ("muted", |voice, _| voice.set_mute(Mute::On)),
+        ("muted for a moment", |voice, _| {
+            voice.set_mute(Mute::On);
+            voice.set_mute(Mute::Off);
+        }),
+        ("unknown", |voice, _| voice.set_mute(Mute::Unknown)),
+        ("a run", |voice, _| voice.start(1).unwrap()),
+        ("no longer asked", |voice, client| {
+            withdrawn(voice, client, 1)
+        }),
+        ("no audio over the connection", |voice, client| {
+            withdrawn(voice, client, 8);
+        }),
+    ];
+
+    #[test]
+    #[ignore = "needs OPENDOT_WAKE_WORD_MODEL"]
+    fn a_revoked_history_is_wiped_without_another_block() {
+        let model = file("OPENDOT_WAKE_WORD_MODEL");
+        for (name, revoke) in [("nothing", None)]
+            .into_iter()
+            .chain(REVOKED.map(|(name, revoke)| (name, Some(revoke))))
+        {
+            let mut told = Told::new(&model, 1 | 8, 480);
+            if let Some(revoke) = revoke {
+                revoke(&told.voice, told.client.as_mut().unwrap());
+            }
+            let kept = told.listener.tap.start_with_history(RUN_SAMPLES, 0);
+            assert_eq!(kept.is_some(), revoke.is_none(), "{name}");
+        }
+    }
+
+    #[test]
+    #[ignore = "needs OPENDOT_WAKE_WORD_MODEL"]
+    fn a_block_whose_permission_ends_on_the_way_ends_the_listening() {
+        let model = file("OPENDOT_WAKE_WORD_MODEL");
+        for (name, revoke) in [("nothing", None)]
+            .into_iter()
+            .chain(REVOKED.map(|(name, revoke)| (name, Some(revoke))))
+        {
+            let mut told = Told::new(&model, 1 | 8, 480);
+            told.listener.clear();
+            let (voice, client) = (&told.voice, told.client.as_mut().unwrap());
+            let due = told.now.load(Ordering::SeqCst);
+            let started = told.listener.hear(&[0.1; 480], due, || {
+                if let Some(revoke) = revoke {
+                    revoke(voice, client);
+                }
+                due
+            });
+            assert!(!started);
+            assert_eq!(told.listener.is_listening(), revoke.is_none(), "{name}");
         }
     }
 

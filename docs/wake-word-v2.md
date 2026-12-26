@@ -43,6 +43,7 @@ There is no public miss rate of an Echo Dot 5, and none of the figures below nam
 | False accepts an hour, speech | 0.5 | 0.10 | 0.05 |
 | False accepts an hour, noise | 1 | | |
 | Similar phrases accepted | 5 % | 2 % | |
+| Recordings of a wake word with a further, wrong hit | 1 % | | |
 | End of the word to the decision, 95th percentile, without the gate's 350 ms | 500 ms | 200 ms, 300 ms with the verifier | |
 
 The limits are those of Round 2 and did not move. The bench has to support them: 100 hours without the phrase and at most four false accepts bound the rate below 0.10 an hour with 95 % confidence; with fewer hours the claim shrinks accordingly.
@@ -65,9 +66,9 @@ The limits are those of Round 2 and did not move. The bench has to support them:
 
 ### Second opinion from Home Assistant
 
-ESPHome 2026.12 lets a satellite send the sound of the wake word itself with the command. Home Assistant's Voice Support then listens to the word again with a larger speech model, may reject it, may choose between several satellites, and finds where the command begins. That gives a second opinion that no model on the device can match, and lets "Okay Nabu, turn on the light" be spoken in one breath.
+ESPHome 2026.12 lets a satellite send the sound of the wake word itself with the command. Home Assistant's Voice Support then listens to the word again with a larger speech model, may reject it, may choose between several satellites, and looks for the point where the command begins. That gives a second opinion from a model far larger than the device could run, and sends "Okay Nabu, turn on the light" as a whole. The check can also be wrong or give no verdict in time.
 
-It costs privacy: up to 1.5 seconds from before the decision leave the device. So it is an option, off by default, and even with it nothing is kept unless this connection of Home Assistant has asked. [wake-word-ha-nextgen.md](wake-word-ha-nextgen.md) has the rules and the proof about Mute.
+It costs privacy: 1.5 seconds from before the decision leave the device in the usual setting, and up to 5 if it is set so. So it is an option, off by default, and even with it nothing is kept unless this connection of Home Assistant has asked. [wake-word-ha-nextgen.md](wake-word-ha-nextgen.md) has the rules and the proof about Mute.
 
 ### The detector
 
@@ -86,8 +87,8 @@ Everything is int8, without state inside the graph, so the same file runs in the
 The stock model has 60 KB and does 0.8 M multiplications a second.
 
 - **T and T-L get the same training.** T-L is taken only if it is better by the rule written below. It alone may use 256 KiB, which is the size the runtime accepts today.
-- **V is optional.** It is trained only if the trigger proposes nearly all real wake words (98 % clear, 95 % in noise), at most 30 candidates an hour, and at least half of the false ones are similar phrases. It stays only if it lowers the misses of the worst language by at least one percentage point.
-- **Every 40 ms** the trigger gives a score from 0 to 255. Alone, it accepts when the mean of three scores exceeds a cutoff. With Home Assistant's check agreed it may use a lower one, so that fewer people are missed and Home Assistant removes the extra false accepts. The lower cutoff may light the ring for nothing at most twice an hour; if it does not find more wake words than the ordinary cutoff, it is not used.
+- **V is optional.** It is trained only if the trigger proposes nearly all real wake words (98 % clear, 95 % in noise), at most 30 candidates an hour, and at least half of the false ones are similar phrases. It stays only if it lowers the misses of the worst language by at least one percentage point, and misses no more of the Czech wake words and of those followed by the command at once.
+- **Every 40 ms** the trigger gives a score from 0 to 255. Alone, it accepts when the mean of three scores exceeds a cutoff. With Home Assistant's check agreed it may use a lower one, so that fewer people are missed and Home Assistant removes the extra false accepts. That needs at least 1.4 s of unbroken sound that this client may have; with less, for example right after an unmute, the ordinary cutoff applies. The lower cutoff may light the ring for nothing at most twice an hour. If it does not find more wake words than the ordinary cutoff, it is not used.
 - **Another phrase** needs its own data and training, and nothing else: the phrase, its name and its cutoffs belong to the model's entry. Home Assistant's check also knows `hey_jarvis` and `hey_mycroft`.
 
 **Alternatives considered.** BC-ResNet and MatchboxNet do well on short commands. BC-ResNet's normalisation per frequency band has no counterpart among the operators here, and its two-dimensional maps make the state between steps much larger. T takes from MatchboxNet what fits: separable convolutions over time with growing width. Transformers and recurrent layers cannot be compiled. A single large network that is always on would spend the processor time that the echo canceller needs.

@@ -14,9 +14,12 @@ CONDITIONS = {
 }
 FIELDS = ["number", "person", "accent", "left", "condition", "device", "say", "answer", "woke", "right", "note"]
 SOAK = ["device", "hours", "accepts"]
+FILLED = ("accent", "woke", "right", "note")
+PLANNED = [field for field in FIELDS if field not in FILLED]
 MARGIN = 0.02
 DRAWS = 10_000
 PEOPLE = 20
+HOURS = 336
 
 
 def plan(people, repeats, seed):
@@ -46,11 +49,7 @@ def plan(people, repeats, seed):
 
 
 def poisson(k, mean):
-    term = total = math.exp(-mean)
-    for i in range(1, k + 1):
-        term *= mean / i
-        total += term
-    return total
+    return math.fsum(math.exp(i * math.log(mean) - mean - math.lgamma(i + 1)) for i in range(k + 1))
 
 
 def limit(k, tail):
@@ -75,19 +74,52 @@ def flag(row, name):
     return int(row[name])
 
 
-def trials(path):
+def sheet(path):
     with open(path, newline="") as file:
         rows = list(csv.DictReader(file))
-    if not rows or list(rows[0]) != FIELDS:
-        raise SystemExit("not a trial sheet of this tool")
-    for row in rows:
+    if not rows or list(rows[0]) != FIELDS or any(None in row or None in row.values() for row in rows):
+        raise SystemExit(f"{path}: not a trial sheet of this tool")
+    numbers = [row["number"] for row in rows]
+    if len(set(numbers)) != len(numbers):
+        raise SystemExit(f"{path}: a trial number appears twice")
+    return rows
+
+
+def balanced(planned):
+    cells = {}
+    for row in planned:
+        cells.setdefault((row["person"], row["condition"]), {device: 0 for device in DEVICES})[row["device"]] += 1
+    counts = [count for cell in cells.values() for count in cell.values()]
+    persons = {row["person"] for row in planned}
+    return len(cells) == len(persons) * len(CONDITIONS) and len(set(counts)) == 1
+
+
+def trials(planned, rows):
+    for row in planned:
         if row["device"] not in DEVICES or row["condition"] not in CONDITIONS:
             raise SystemExit(f"trial {row['number']}: unknown device or condition")
-        row["missed"] = 1 - flag(row, "woke")
-        row["failed"] = 1 - flag(row, "right")
+    if any(row[field] for row in planned for field in FILLED):
+        raise SystemExit("the plan is filled in, keep the one that was made before the first trial")
+    if not balanced(planned):
+        raise SystemExit("the plan does not give every person the same trials on both devices")
+    expected = {row["number"]: row for row in planned}
+    accents, found = {}, []
+    for row in rows:
+        number = row["number"]
+        if number not in expected:
+            raise SystemExit(f"trial {number}: not in the plan")
+        for field in PLANNED:
+            if row[field] != expected[number][field]:
+                raise SystemExit(f"trial {number}: {field} is not the planned one")
+        if accents.setdefault(row["person"], row["accent"]) != row["accent"]:
+            raise SystemExit(f"trial {number}: {row['person']} has two accents")
+        if row["woke"] == row["right"] == "":
+            continue
+        row = row | {"missed": 1 - flag(row, "woke"), "failed": 1 - flag(row, "right")}
         if row["missed"] and not row["failed"]:
-            raise SystemExit(f"trial {row['number']}: a right answer without a reaction")
-    return rows
+            raise SystemExit(f"trial {number}: a right answer without a reaction")
+        found.append(row)
+    return found, len(planned) - len(found)
 
 
 def mean(values):
@@ -123,7 +155,24 @@ def soak(path):
     return found
 
 
-def score(rows, soaked, seed):
+def gaps(rows, missing, soaked, hours):
+    found = []
+    persons = len({row["person"] for row in rows})
+    if persons < PEOPLE:
+        found.append(f"{persons} of at least {PEOPLE} people")
+    if absent := sorted(set(CONDITIONS) - {row["condition"] for row in rows}):
+        found.append(f"no trial of {', '.join(absent)}")
+    if missing:
+        found.append(f"{missing} planned trials without a result")
+    listened = {device: soaked[device][1] for device in DEVICES}
+    if len(set(listened.values())) != 1:
+        found.append("the devices did not listen for the same time")
+    if min(listened.values()) < hours:
+        found.append(f"{min(listened.values()):g} of {hours:g} planned hours of listening")
+    return found
+
+
+def score(rows, missing, soaked, hours, seed):
     lines = []
     for measure, name in (("missed", "missed wake words"), ("failed", "commands without a right answer")):
         for condition in [None, *CONDITIONS]:
@@ -148,12 +197,10 @@ def score(rows, soaked, seed):
     (_, own, own_high), (other_low, other, _) = both["opendot"], both["alexa"]
     excess = own - other + math.hypot(own_high - own, other - other_low)
     lines.append(f"upper 95% limit of the difference: missed {misses:+.1%}, false accepts {excess:+.3f} an hour")
-    complete = len(pairs) >= PEOPLE and {row["condition"] for row in rows} == set(CONDITIONS)
-    better = complete and misses < 0 and excess < MARGIN
-    lines.append("verdict: " + ("better than this Echo in this room" if better else "not shown"))
-    if not complete:
-        lines.append(f"a verdict needs {PEOPLE} people and every condition")
-    return lines
+    if found := gaps(rows, missing, soaked, hours):
+        return [*lines, "verdict: withheld, the plan is not complete: " + "; ".join(found)]
+    better = misses < 0 and excess < MARGIN
+    return [*lines, "verdict: " + ("better than this Echo in this room" if better else "not shown")]
 
 
 def main():
@@ -164,8 +211,10 @@ def main():
     make.add_argument("--repeats", type=int, default=6)
     make.add_argument("--seed", type=int, required=True)
     read = commands.add_parser("score")
+    read.add_argument("plan")
     read.add_argument("sheet")
     read.add_argument("soak")
+    read.add_argument("--hours", type=float, default=HOURS, help="planned hours of listening, at least %(default)s")
     read.add_argument("--seed", type=int, required=True)
     options = parser.parse_args()
     if options.command == "plan":
@@ -175,7 +224,12 @@ def main():
         writer.writeheader()
         writer.writerows(plan(options.people, options.repeats, options.seed))
     else:
-        print("\n".join(score(trials(options.sheet), soak(options.soak), options.seed)))
+        if not HOURS <= options.hours < math.inf:
+            parser.error(f"at least {HOURS} planned hours")
+        rows, missing = trials(sheet(options.plan), sheet(options.sheet))
+        if not rows:
+            raise SystemExit("no trial has a result")
+        print("\n".join(score(rows, missing, soak(options.soak), options.hours, options.seed)))
 
 
 if __name__ == "__main__":

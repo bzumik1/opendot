@@ -6,6 +6,7 @@ use micprobe::{
 };
 use std::{
     collections::VecDeque,
+    hint::black_box,
     mem,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
@@ -48,6 +49,7 @@ struct Current {
     started_ns: u64,
     skip: Option<usize>,
     restarted: bool,
+    allowance: usize,
 }
 
 #[derive(Default)]
@@ -64,8 +66,9 @@ struct Ring {
 
 #[derive(Default)]
 struct History {
-    limit: usize,
-    kept: VecDeque<i16>,
+    slots: Box<[i16]>,
+    next: usize,
+    kept: usize,
     released: u64,
     last: usize,
     end: Option<u64>,
@@ -73,17 +76,12 @@ struct History {
 
 impl History {
     fn wipe(&mut self) {
-        self.trim(0);
+        if self.kept > 0 {
+            erase(&mut self.slots);
+        }
+        self.next = 0;
+        self.kept = 0;
         self.end = None;
-    }
-
-    fn trim(&mut self, limit: usize) {
-        let excess = self.kept.len().saturating_sub(limit);
-        self.kept
-            .iter_mut()
-            .take(excess)
-            .for_each(|sample| *sample = 0);
-        self.kept.drain(..excess);
     }
 
     fn release(&mut self, samples: usize) {
@@ -100,15 +98,29 @@ impl History {
             self.wipe();
             return;
         }
-        let samples = &samples[samples.len().saturating_sub(self.limit)..];
-        self.trim(self.limit - samples.len());
-        self.kept.extend(samples.iter().map(|&x| pcm(x)));
+        let limit = self.slots.len();
+        for &sample in &samples[samples.len().saturating_sub(limit)..] {
+            self.slots[self.next] = pcm(sample);
+            self.next = (self.next + 1) % limit;
+            self.kept = (self.kept + 1).min(limit);
+        }
         self.end = Some(self.released);
+    }
+
+    fn samples(&self) -> impl Iterator<Item = &i16> {
+        let (later, earlier) = self.slots.split_at(self.next);
+        let unused = self.slots.len() - self.kept;
+        earlier.iter().chain(later).skip(unused)
     }
 
     fn is_current(&self) -> bool {
         self.end == Some(self.released)
     }
+}
+
+fn erase(samples: &mut [i16]) {
+    samples.fill(0);
+    black_box(samples);
 }
 
 fn fresh(reading_ns: u64, now_ns: u64, limit_ns: u64) -> bool {
@@ -127,7 +139,9 @@ impl Ring {
 
     fn discard(&mut self) {
         self.dropped += self.queue.len() as u64;
-        self.queue.iter_mut().for_each(|sample| *sample = 0);
+        let (front, back) = self.queue.as_mut_slices();
+        erase(front);
+        erase(back);
         self.queue.clear();
     }
 
@@ -249,7 +263,7 @@ impl Shared {
         current.skip = Some(skip - skipped);
         ring.current = Some(current);
         let samples = &samples[skipped..];
-        if ring.queue.len() + samples.len() > CAPACITY + ring.history.limit {
+        if ring.queue.len() + samples.len() > CAPACITY + current.allowance {
             ring.close();
             return Pushed::Overflow;
         }
@@ -276,12 +290,12 @@ impl Tap {
         if !ring.history.is_current() {
             return None;
         }
-        let before = ring.history.kept.len().checked_sub(after)?;
+        let before = ring.history.kept.checked_sub(after)?;
         if before == 0 {
             return None;
         }
         let Ring { queue, history, .. } = &mut *ring;
-        queue.extend(&history.kept);
+        queue.extend(history.samples());
         history.wipe();
         Some((self.begin(ring, samples, now_ns, Some(0)), before))
     }
@@ -289,15 +303,14 @@ impl Tap {
     pub fn keep_history(&self, limit: usize) {
         let mut ring = self.0.lock();
         ring.close();
-        ring.history.limit = limit;
-        ring.history.kept.reserve_exact(limit);
+        ring.history.slots = vec![0; limit].into();
         ring.queue.reserve_exact(CAPACITY + limit);
     }
 
     pub fn remember(&self, samples: &[f32]) {
         let mut ring = self.0.lock();
         let now_ns = (self.0.clock)();
-        if ring.history.limit == 0 || !ring.open || ring.stalled(now_ns, self.0.stall_ns) {
+        if ring.history.slots.is_empty() || !ring.open || ring.stalled(now_ns, self.0.stall_ns) {
             return;
         }
         ring.history.remember(samples);
@@ -323,11 +336,13 @@ impl Tap {
     ) -> Session {
         ring.next_id += 1;
         let id = ring.next_id;
+        let allowance = ring.queue.len();
         ring.current = Some(Current {
             id,
             started_ns,
             skip,
             restarted: false,
+            allowance,
         });
         Session {
             shared: Arc::clone(&self.0),
@@ -370,6 +385,7 @@ impl Session {
             started_ns: now_ns,
             skip: None,
             restarted: true,
+            allowance: 0,
             ..current
         });
     }
@@ -586,7 +602,72 @@ mod tests {
         }
 
         fn kept(&self) -> Vec<i16> {
-            self.shared.lock().history.kept.iter().copied().collect()
+            self.shared.lock().history.samples().copied().collect()
+        }
+
+        fn slots(&self) -> Vec<i16> {
+            self.shared.lock().history.slots.to_vec()
+        }
+    }
+
+    #[test]
+    fn a_history_that_ends_leaves_no_sample_in_its_storage() {
+        type End = fn(&mut Bench);
+        let ends: [(&str, End); 6] = [
+            ("forgotten", |bench| bench.tap.forget()),
+            ("closed", |bench| bench.shared.close()),
+            ("stalled", |bench| {
+                bench.wait(bench.shared.stall_ns);
+                assert!(bench.tap.start(1).is_none());
+            }),
+            ("late", |bench| {
+                bench.wait(bench.shared.stall_ns);
+                let now = bench.wait(0);
+                assert_eq!(bench.shared.push(&[0.5], now, now), Pushed::Stale);
+            }),
+            ("handed over", |bench| {
+                drop(bench.tap.start_with_history(1, 0).unwrap());
+            }),
+            ("taken from another block", |bench| {
+                bench.tap.remember(&[0.5; 300]);
+            }),
+        ];
+        for (name, end) in ends {
+            for heard in [100, 1000, 1700] {
+                let mut bench = Bench::new(1000);
+                bench.hear(heard - 50);
+                bench.hear(50);
+                let used = bench.slots().iter().filter(|sample| **sample != 0).count();
+                assert_eq!(used, heard.min(1000), "{name}");
+                end(&mut bench);
+                assert_eq!(bench.slots(), [0; 1000], "{name} {heard}");
+                assert!(bench.kept().is_empty(), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_plain_session_gets_no_more_room_because_a_history_is_kept() {
+        for restarted in [false, true] {
+            let mut bench = Bench::new(1000);
+            bench.hear(1000);
+            let mut session = if restarted {
+                let (mut session, _) = bench.tap.start_with_history(CAPACITY * 2, 0).unwrap();
+                session.restart();
+                session
+            } else {
+                bench.tap.start(CAPACITY * 2).unwrap()
+            };
+            bench.wait(1_000_000);
+            bench.push(1);
+            assert_eq!(session.read(&mut [0]), Read::Pending);
+            while bench.shared.lock().current.unwrap().skip != Some(0) {
+                bench.push(1);
+            }
+            let queued = session.queued();
+            assert_eq!(bench.push(CAPACITY - queued).0, Pushed::Open);
+            assert_eq!(session.queued(), CAPACITY);
+            assert_eq!(bench.push(1).0, Pushed::Overflow, "{restarted}");
         }
     }
 
@@ -682,7 +763,6 @@ mod tests {
             let mut bench = Bench::new(limit);
             let mut expected: Vec<i16> = Vec::new();
             let mut current = false;
-            let storage = bench.shared.lock().history.kept.capacity();
             for _ in 0..20_000 {
                 match random(40) {
                     0 => {
@@ -740,7 +820,8 @@ mod tests {
                 expected.drain(..expected.len().saturating_sub(limit));
                 assert_eq!(bench.kept(), expected);
                 assert_eq!(bench.shared.lock().history.is_current(), current);
-                assert_eq!(bench.shared.lock().history.kept.capacity(), storage);
+                let used = bench.slots().iter().filter(|sample| **sample != 0).count();
+                assert!(used <= expected.len());
             }
         }
         assert!(sessions > 500, "{sessions}");
