@@ -30,7 +30,7 @@ docker run --rm \
 	-e JOBS="$jobs" \
 	-e TARGETS="$targets" \
 	"$IMAGE" sh -euc '
-		scripts="tools/build-image.sh tools/make-ram-linux-fit.sh tools/check-ram-linux-fit.sh buildroot/board/cannoli/post-image.sh"
+		scripts="tools/build-image.sh tools/build-fit.sh tools/make-ram-linux-fit.sh tools/check-ram-linux-fit.sh buildroot/board/cannoli/post-image.sh"
 		for s in $scripts; do
 			sh -n "$s"
 		done
@@ -48,5 +48,5 @@ docker run --rm \
 	'
 
 case " $targets " in
-*" all "*) ls -l "$out/build/images/cannoli-612-Image" "$out/build/images/mt8519-amazon-cannoli-ro.dtb" "$out/build/images/system-cannoli-base.sqfs" "$out/build/images/cannoli-612-ram-dryrun.itb" ;;
+*" all "*) ls -l "$out/build/images/cannoli-612-Image" "$out/build/images/mt8519-amazon-cannoli-ro.dtb" "$out/build/images/system-cannoli-base.sqfs" "$out/build/images/cannoli-612-ram-dryrun.itb" "$out/build/images/cannoli-612-unsigned.itb" ;;
 esac
