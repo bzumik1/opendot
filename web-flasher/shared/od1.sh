@@ -39,7 +39,13 @@ size_of() {
 }
 
 stored_size() {
-	busybox ls -lnLd "$1" | busybox awk '{ print $5 }'
+	length=$(busybox ls -lnLd "$1" | busybox awk '{ print $5 }')
+	if [ -f "$1" ] && [ "$length" -gt 0 ] &&
+		[ "$(busybox dd if="$1" bs=1 skip=$((length - 1)) count=2 2> /dev/null | busybox wc -c)" -eq 1 ]; then
+		echo "$length"
+	else
+		size_of "$1"
+	fi
 }
 
 digest() {

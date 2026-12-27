@@ -375,7 +375,7 @@ After Ctrl-C or a lost connection the same command goes on, as long as the Echo 
 
 ### Large files to the Echo
 
-For every block of 256 KiB, `put` checks the size of the file on the Echo before and after it adds the block. The helper takes the size from the file system (`busybox ls -lnLd`) and does not read the file for it, so a block costs the same at any position. How long a system volume takes on an Echo has not been measured.
+For every block of 256 KiB, `put` checks the size of the file on the Echo before and after it adds the block. The helper takes the size from the file system (`busybox ls -lnLd`) and accepts it only if a read with `busybox dd` at that place finds exactly the last byte, so a block costs the same at any position. Where the size is 0 or the read does not confirm it, the helper counts the whole file. How long a system volume takes on an Echo has not been measured.
 
 `get` still gets slower the longer a file is: for every piece of 1 MiB the helper counts the whole file and then reads it from its start up to the end of that piece, twice. It counts because the size that the file system gives for a file in `/proc` or `/sys` is not its length.
 
