@@ -10,6 +10,7 @@ scratch=$(mktemp -d "$work/.dropbear.XXXXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 cross=$build/host/bin/aarch64-linux-
 cp -R "$build"/build/dropbear-* "$scratch/client"
+[ "$(grep -c DO_HOST_LOOKUP "$scratch/client/localoptions.h")" = 0 ]
 make -C "$scratch/client" -j2 OBJ_DIR=./labobj PROGRAMS=dbclient MULTI=0 \
     CC="${cross}gcc" AR="${cross}gcc-ar" RANLIB="${cross}gcc-ranlib" dbclient >"$scratch/client.log" 2>&1 || {
     tail -30 "$scratch/client.log" >&2
