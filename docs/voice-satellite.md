@@ -185,7 +185,7 @@ It opens after the answer or message has been played to its very end, never whil
 
 **How it shows.** The ring shows the same listening state as after the wake word. No audio leaves the Echo before the ring is confirmed to show it. There is no sound of its own.
 
-**How to end it.** Say nothing: after 8 s without speech the agent ends the run, without an error sound. The action button and Mute end it at once, as they end every run. Pressing the button or Mute during the answer means that no follow-up starts.
+**How to end it.** Say nothing: after 8 s without speech the agent ends the run, without an error sound. The action button and Mute end it at once, as they end every run. Pressing the button or Mute during the answer means that no follow-up starts, also when Mute is off again before the answer ends.
 
 **Limits.**
 

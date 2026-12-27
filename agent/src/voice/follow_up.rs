@@ -16,6 +16,7 @@ pub(super) struct FollowUp {
     pub(super) offered: bool,
     pub(super) armed: Option<Armed>,
     pub(super) listening: Option<u32>,
+    pub(super) refused: bool,
     pub(super) chain: u32,
 }
 
@@ -28,6 +29,7 @@ impl FollowUp {
     pub(super) fn entered(&mut self) {
         self.armed = None;
         self.listening = None;
+        self.refused = false;
         self.chain = 0;
     }
 
@@ -46,6 +48,11 @@ impl Inner {
         if self.follow.armed.take().is_some() {
             eprintln!("voice: follow-up dropped, {why}");
         }
+    }
+
+    pub(super) fn refuse_follow_up(&mut self, why: &str) {
+        self.follow.refused = true;
+        self.disarm(why);
     }
 
     pub(super) fn reported(&mut self, played: bool, now: Instant) {
@@ -73,6 +80,7 @@ impl Inner {
 
     pub(super) fn arm_after_announcement(&mut self) {
         self.follow.chain = 0;
+        self.follow.refused = false;
         self.arm();
     }
 }
@@ -97,7 +105,8 @@ impl Voice {
             inner.phase,
             Phase::Requested { .. } | Phase::Streaming { .. } | Phase::AwaitingEnd { .. }
         );
-        if asks_back && current && inner.owned_by(id) && self.offers_follow_up(&inner) {
+        let wanted = asks_back && current && !inner.follow.refused;
+        if wanted && inner.owned_by(id) && self.offers_follow_up(&inner) {
             inner.arm();
         }
     }

@@ -321,6 +321,31 @@ fn mute_takes_the_follow_up_for_good() {
 }
 
 #[test]
+fn mute_during_an_answer_spoken_early_takes_the_follow_up_for_good() {
+    for muted_before_the_question in [false, true] {
+        let mut bench = bench();
+        streaming_answer(&bench.voice, &bench.fake, &mut bench.client);
+        if !muted_before_the_question {
+            bench.intent(b"1");
+            sync(&mut bench.client);
+            assert!(bench.voice.lock().follow.armed.is_some());
+        }
+        bench.voice.set_mute(Mute::On);
+        bench.voice.set_mute(Mute::Off);
+        if muted_before_the_question {
+            bench.intent(b"1");
+        }
+        full_answer(&mut bench.client, URL);
+        wait_phase(&bench.voice, "idle");
+        bench.finish();
+        bench.nothing_follows();
+        bench.question();
+        bench.finish();
+        bench.opened();
+    }
+}
+
+#[test]
 fn stop_and_the_button_take_it_before_the_run_ends() {
     let mut bench = bench();
     for button in [false, true] {
@@ -466,6 +491,24 @@ fn closing_opens_nothing() {
         assert_ne!(kind, RUN_REQUEST);
     }
     assert_eq!(bench.voice.status().run, 1);
+}
+
+#[test]
+fn closing_takes_it_before_and_after_the_question() {
+    for asked_first in [true, false] {
+        let mut bench = bench();
+        bench.start();
+        if asked_first {
+            bench.intent(b"1");
+            sync(&mut bench.client);
+            assert!(bench.voice.lock().follow.armed.is_some());
+        }
+        bench.voice.close();
+        assert!(bench.voice.lock().follow.armed.is_none());
+        let id = bench.voice.lock().owner.as_ref().unwrap().id;
+        bench.voice.intent_ended(id, true);
+        assert!(bench.voice.lock().follow.armed.is_none());
+    }
 }
 
 #[test]

@@ -920,6 +920,7 @@ impl Inner {
 
     fn close(&mut self) {
         self.waiting = None;
+        self.refuse_follow_up("the agent stops");
         if self.reserved() {
             self.cancel("the agent stops");
         }
@@ -2288,6 +2289,7 @@ impl Voice {
             if before == Mute::Off {
                 inner.closings += 1;
             }
+            inner.refuse_follow_up("muted");
             if !inner.speaks_early() {
                 self.cut(&mut inner, "muted");
             }
