@@ -43,7 +43,7 @@ The console takes `start FRAMES`, `stop`, `status` and the simulated events `pre
 ## Rules
 
 - **Verified events, not polling.** `Input` builds `MuteEvents` itself and has no method that takes a reading, so a `MuteSensor` that only polls cannot drive it.
-- **One microphone, no references.** One of the three microphones is selected by number; a reference channel cannot be selected. The other channels are dropped inside the adapter. There is no mix and no gain.
+- **One microphone, no references.** One of the three microphones is selected by number; a reference channel cannot be selected. The other channels go through the mute gate, are not filtered and are dropped inside the adapter. There is no mix and no gain.
 - **Closed by default.** Unknown or unverified polarity, a lost or failed switch, lost events, a press, a pulse, an xrun, a gap, a bad or future timestamp, a malformed block, a full queue or a stalled capture closes the input. Closing overwrites and drops the queue and ends the session for good.
 - **Opening** needs the gate's 250 ms of verified unmuted state again, and then a new explicit `start`.
 - **The end of any run** (stop, end of the audio, the client heard enough, disconnect) also empties the retention and starts a new 250 ms hold. Home Assistant's answer is not aborted by it.
