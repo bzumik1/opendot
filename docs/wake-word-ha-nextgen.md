@@ -79,7 +79,7 @@ Home Assistant shows the selection only if the device can also make announcement
 | error `duplicate_wake_up_detected` | the same; another satellite answers |
 | neither within 4 s | aborts the run: "no verdict on the wake word". An answer that comes later changes nothing |
 
-Home Assistant itself waits 2 s for its check and then accepts the word without one. So a Voice Support that has stopped does not stop the voice, but it also does not protect from false wake words. In the agent's log that looks like an accepted word, because the protocol does not tell the two apart.
+Home Assistant itself waits 2 s for its check and then accepts the word without one. So a Voice Support that has stopped does not protect from false wake words. In the agent's log that looks like an accepted word, because the protocol does not tell the two apart. It can also cost the command that runs at that moment; later words work again ([measured](#against-the-real-app)).
 
 **How long the microphone can be open.** The 2 s are Home Assistant's. The agent's own limits do not rely on them:
 
@@ -195,3 +195,74 @@ Two limits of the stock detector showed up, neither of them new:
 
 - it does not hear a word that ends within a second of the microphone opening;
 - **it hears a command in one breath less well than the word alone.** With the clean synthetic voice `slt` it found 1 of 6 words that were followed by the command at once, and 6 of 6 with 100 ms between them; with another voice (Piper `alba`) 0 of 6 up to 150 ms and 6 of 6 only from 300 ms. `alba` was only a test input of this measurement; it is on the list of [rejected sources](wake-word-training.md#rejected-sources), and its sound is not in the repository. The second opinion cannot help with a word that the device never heard. The check therefore leaves 100 ms after the word, and the [new detector](wake-word-v2.md) is trained and measured with commands that follow at once.
+
+### Against the real app
+
+`sh tools/ha-core-check.sh AGENT wake-audio-app:stepped MODEL RECORDINGS APP_DATA` runs the same agent and Home Assistant with the real Voice Support app 0.4.0 in a second container. `wake-audio-app` does it with a running clock. `APP_DATA` is a data folder of the app that holds its speech model in `models/`. `tools/ha-core-wake-audio-app.sh` runs the containers.
+
+| Part | Version |
+|---|---|
+| Home Assistant | `ghcr.io/home-assistant/home-assistant:2026.12.2@sha256:03c0f60f78b6957be16883a996aca11ba3b8bb9cdde4110e6f926a85cdcb2c6d` |
+| Voice Support app 0.4.0 | `ghcr.io/ohf-voice/app-voice-support-standalone@sha256:580767dfa9bcc0c7d39a56f5a31416cf4ca9022362fb88cc2a0f2bb71c930381`, with its default settings |
+
+**Real:** the agent, the detector, Home Assistant, its Voice Support integration, the app and its speech model. **Simulated:** the microphones, the ring, the loudspeaker, the Mute button, and the speech-to-text, conversation and text-to-speech engines. The words are synthetic speech. This shows behaviour and timing, **not how well anything is recognised**.
+
+A third container without a network holds a loopback that the app and Home Assistant share. No port is published and neither has a way out. The check asks the script around it to stop or continue the app. A hung app is one stopped with `SIGSTOP`, because this rootless Docker cannot pause. A gone app is a killed container. The check reads what Home Assistant sent to the app and what came back by wrapping functions of Home Assistant's client in the test process.
+
+`HA_APP_CASES=a,e1` runs some of the cases, `HA_APP_REFRESH=1` waits for Home Assistant to notice a restarted app, `HA_APP_WRITABLE=1` gives the app an empty, writable data folder, and `APP_IMAGE` selects another app.
+
+The check expects the targets of stage 2 of the [streaming plan](ha-streaming.md): the command always reaches speech recognition, at most 3 s late, and a rejected word closes the microphone within 100 ms and turns the ring dark within 200 ms. **Some expectations about a hung or gone app fail today, so the check exits with 1.**
+
+#### Results
+
+From the first full stepped run on 27 December 2026. Times are counted from the detector's decision. "Lost" is command missing at its start. The recording has 100 ms of silence between the word and the command, so speech recognition can start that long after the word and lose nothing. Without an app the first audio reaches speech recognition after 418 ms, the stream ends after 2677 ms and 412 ms of a command in one breath are lost.
+
+| Case | Result |
+|---|---|
+| The app was never set up, or the preview is off | **Pass.** Home Assistant does not ask for the audio. An ordinary run |
+| "Okay Nabu" and a command in one breath, 5 times | **Pass.** First audio after 367 ms (366–379), which is when the app answers. Nothing of the command lost in four. In one the app put the end of the word 352 ms late and 252 ms were lost. Speech recognition starts 3 ms after the true end of the word (−8 to 352), so at most 8 ms of the word are left in. The stream ends after 3015 ms (2953–3116) |
+| The same with a pause before the command, twice | **Pass.** 380 ms, nothing lost. The stream ends after 3471 ms |
+| A rejected word, "okay nana" and a command, 3 times | **Pass.** `run-start`, `wake_word-rejected`, `run-end`. Speech recognition is not called, nothing is played, no problem is reported, the next word works. The verdict takes 337 ms (332–344). From the rejection at the agent the microphone is closed after 0 ms and the ring is dark after 1 ms at most |
+| Mute right after the word, and during the command | **Pass.** The newest sample the app got was captured 1252 ms and 357 ms before the press. Speech recognition is not called. The next word works |
+| App hung before the word, 3 times | **Fail.** Home Assistant gives up after 1001 ms. The run ends: speech recognition gets 1 s of audio and is cancelled. 459–508 ms are missing from the end of the command |
+| App hung before its verdict | **Fail: too late.** The whole command, first audio after 2006 ms, 28 ms lost. The stream ends only after 15.0 s |
+| App hung after its verdict | **Fail: too late.** The whole command, but the stream ends after 14.9 s |
+| App gone before the word | **Fail.** The connection is refused after 2 ms and the run ends. **Speech recognition gets nothing of the command** |
+| App gone before its verdict | **Pass.** First audio after 86 ms, 40 ms lost, the whole end. The stream ends after 2602 ms |
+| App gone after its verdict | **Fail.** The stream ends 423 ms after the decision, with 1038 ms of the command missing |
+| First word while the app starts | **Pass.** The app listens 0.6 to 0.9 s after its start and is ready about 0.5 s later. A word decided in between is accepted after 52 to 77 ms, before the second opinion is loaded. First audio after 54 to 84 ms, nothing lost. The ranges are from all runs of this case that hit that moment |
+
+A second full stepped run and a full run with a running clock on the same day failed the same 11 expectations, with times close to those above. With the running clock, confirmed words reach speech recognition after 366 ms (359–378) with nothing lost, and a rejection takes 335 ms (334–340).
+
+Two other full runs with a running clock went differently in places:
+
+- **The app rejected a real "Okay Nabu"** in one, the one said after the three "okay nana" (its reason: `prefix`). The command was not run.
+- In the same run, with the app gone after its verdict, speech recognition got less than 0.4 s of audio. The app had put the end of the word late, and its run stopped 0.1 s after that point.
+- **In the other, the app accepted one of the three "okay nana".** Also, the agent's simulated capture ran up to 105 ms late during the first command, the agent closed the input, and that command never reached speech recognition. Why the capture was late was not found.
+
+The app puts the end of a word late now and then: in 6 of 116 confirmed words of the five full runs it was 0.3 to 0.4 s later than usual. Then 0.2 to 0.25 s of a command in one breath can be lost.
+
+A word after the app is back:
+
+- **If a word found the app hung or gone,** Home Assistant runs the next words as ordinary ones, also when the app is back. It looks for the app again every 5 minutes, or when the integration is reloaded. In a run that waited for it, Home Assistant noticed the app 225 s after it was ready.
+- **If the app hung or went in the middle of a run,** before or after its verdict, the next word is checked again without a reload.
+
+#### Why it fails
+
+- **A word that finds the app hung or gone.** Home Assistant sees at the start of the run that the app is away. It then [subscribes the satellite again](upstream.md) without the audio, during that run. A client that unsubscribes ends the run; ESPHome firmware does that and so does the agent. In a control the check held the new subscription back until the run was over: the same command arrived whole, first audio after 44 ms.
+- **A hung app in the middle of a run.** While the app's run listens, Home Assistant runs no voice activity detector of its own. Only its limit of 15 s ends the command.
+- **A gone app after its verdict.** Home Assistant ends the command where the app's run ends. Its source says so on purpose.
+
+#### Memory and storage
+
+The app's two processes hold about 0.4 GB of resident memory: 290 MB in Python, with a peak of 400 MB, and 95 to 100 MB in the decoder. The memory of the whole container could not be read here.
+
+The app has one setting that keeps wake word audio: "Keep wake word audio", a debugging switch on the app's own page. **It is off by default.** That page is served only with `--ui-port`, which the image does not set. When on, it keeps up to 500 recordings in `wake_debug/recordings/` of the data folder. With the default settings and an empty, writable data folder beside the models, a run with confirmed words and a gone app left no file in `/data` or `/tmp`.
+
+#### Limits of this check
+
+- A few phrases of one synthetic voice, without noise, distance or an echo. It says nothing about how often the app is right.
+- The same recording is judged differently from run to run, because the simulated microphone adds noise. In two runs the app accepted one of the three "okay nana".
+- The detector missed 1 of 43 words; the check says such a word again.
+- A hung app is a stopped process: the computer under it still takes connections. A gone app refuses them at once. A computer that vanishes from the network is not tested.
+- The times are those of a computer without a network in between. The ring and Mute are simulated, and the rejection times are between two lines of the agent's log.
