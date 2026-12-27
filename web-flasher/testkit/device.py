@@ -1242,7 +1242,7 @@ def shell(sim):
         "PATH": f"{sim.root}/bin:{os.environ['PATH']}", "OD1_ROOT": str(sim.root), "PS1": "~ # ", "TERM": "vt100", "HOME": "/", "LC_ALL": "C",
     }
     real = os.environ.get("OPENDOT_BUSYBOX") or shutil.which("busybox")
-    command = [real, "ash", "-i"] if real else [shutil.which("dash") or "sh", "-i"]
+    command = [real, "ash", "-i"] if real else [shutil.which("dash") or "sh", "-i", "+m"]
     child = subprocess.Popen(command, stdin=slave, stdout=slave, stderr=slave, env=environment, cwd=sim.root, start_new_session=True, preexec_fn=lambda: __import__("fcntl").ioctl(0, termios.TIOCSCTTY, 0))
     os.close(slave)
     return master, child
