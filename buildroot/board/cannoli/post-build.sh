@@ -18,6 +18,9 @@ WAKE_BUILD=$BUILD_DIR/opendot-satellite/wake-word
 WAKE_DIR=$TARGET/usr/share/opendot/wake-word
 WAKE_LOCAL_BUILD=$BUILD_DIR/opendot-satellite/wake-word-local
 MUTE_FRAGMENT=$OPENDOT/tools/micprobe/kernel/mute-diag.fragment
+STOP_DIR=$TARGET/usr/share/opendot/stop-word
+STOP_FROM=$LOCAL/stop-word
+STOP_SHA256=b5a18c4ad681a89950dfade31011e1631bdcb333e93c84519a1a63ff4f071146
 
 AGENT_HTTPS=${OPENDOT_AGENT_HTTPS-0}
 IMPROV=${OPENDOT_IMPROV-0}
@@ -176,6 +179,31 @@ if [ "$SATELLITE" = 1 ]; then
 	fi
 fi
 
+LOCAL_STOP=${OPENDOT_LOCAL_STOP-0}
+case "$LOCAL_STOP" in
+0) ;;
+1)
+	if [ "$SATELLITE" != 1 ]; then
+		echo "post-build: OPENDOT_LOCAL_STOP=1 needs OPENDOT_SATELLITE=1" >&2
+		exit 1
+	fi
+	for f in stop.tflite stop-PROVENANCE.json; do
+		if [ -L "$STOP_FROM/$f" ] || [ ! -f "$STOP_FROM/$f" ] || [ ! -s "$STOP_FROM/$f" ]; then
+			echo "post-build: $STOP_FROM/$f is missing, empty or a symlink; run tools/wake-word-models.sh --stop" >&2
+			exit 1
+		fi
+	done
+	if [ "$(sha256sum < "$STOP_FROM/stop.tflite" | cut -d' ' -f1)" != "$STOP_SHA256" ]; then
+		echo "post-build: $STOP_FROM/stop.tflite does not have the pinned SHA-256 $STOP_SHA256" >&2
+		exit 1
+	fi
+	;;
+*)
+	echo "post-build: OPENDOT_LOCAL_STOP must be 0 or 1" >&2
+	exit 1
+	;;
+esac
+
 UL9_PROFILE=
 UL9_FEATURE=
 UL9_OPTION=
@@ -215,8 +243,9 @@ ul9_present() {
 }
 
 rm -f "$TARGET/usr/bin/opendot-agent-ul9" "$SATELLITE_BIN" "$WAKE_DIR/okay_nabu.tflite" "$WAKE_DIR/local.tflite" "$UL9_BUILD"/ul9-*-cargo.json "$UL9_BUILD"/ul9-*-crates.txt \
-	"$UL9_BUILD"/satellite-cargo.json "$UL9_BUILD"/satellite-crates.txt
-rmdir "$WAKE_DIR" "$TARGET/usr/share/opendot" 2> /dev/null || :
+	"$UL9_BUILD"/satellite-cargo.json "$UL9_BUILD"/satellite-crates.txt \
+	"$STOP_DIR/stop.tflite"
+rmdir "$STOP_DIR" "$WAKE_DIR" "$TARGET/usr/share/opendot" 2> /dev/null || :
 if [ -n "$UL9_PROFILE" ]; then
 	UL9_CC=${HOST_DIR:-}/bin/aarch64-linux-gcc
 	UL9_AR=${HOST_DIR:-}/bin/aarch64-linux-ar
@@ -472,6 +501,14 @@ if [ "$SATELLITE" = 1 ]; then
 	for f in LICENSE NOTICE PROVENANCE.json; do
 		install -T -m 0644 "$WAKE_FROM/$f" "$NOTICES/$WAKE_NAME-$f"
 	done
+fi
+if [ "$LOCAL_STOP" = 1 ]; then
+	if [ -L "$STOP_DIR" ] || { [ -e "$STOP_DIR" ] && [ ! -d "$STOP_DIR" ]; }; then
+		ul9_fail "$STOP_DIR is not a plain directory"
+	fi
+	install -d -m 0755 "$STOP_DIR"
+	install -T -m 0644 "$STOP_FROM/stop.tflite" "$STOP_DIR/stop.tflite"
+	install -T -m 0644 "$STOP_FROM/stop-PROVENANCE.json" "$NOTICES/stop-PROVENANCE.json"
 fi
 install -T -m 0644 "$CRATES_TXT" "$NOTICES/crates.txt"
 install -T -m 0644 "$RUST_DOC/COPYRIGHT-library.html" "$NOTICES/COPYRIGHT-library.html"

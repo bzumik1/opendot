@@ -71,6 +71,33 @@ mkdir -p "$root/usr"
 check 'run none' "an image without a model passes as none"
 check 'refused stock "wrong type, size or mode"' "a missing stock model is refused"
 check 'refused other "must be none, stock or local"' "another kind is refused"
+STOP=usr/share/opendot/stop-word/stop.tflite
+stop_image() {
+    image okay_nabu stock true
+    mkdir -p "$root/${STOP%/*}"
+    echo synthetic > "$root/$STOP"
+    echo provenance > "$root/$NOTICES/stop-PROVENANCE.json"
+    chmod 644 "$root/$STOP" "$root/$NOTICES/stop-PROVENANCE.json"
+}
+stop_image
+check 'refused stock "wrong stop model"' "a stop model that is not the pinned one is refused"
+check 'refused none "unexpected $STOP"' "an image without the satellite holds no stop model"
+rm "$root/$NOTICES/stop-PROVENANCE.json"
+check 'refused stock "wrong type, size or mode for $NOTICES/stop-PROVENANCE.json"' "a stop model without its provenance is refused"
+stop_image
+chmod 600 "$root/$STOP"
+check 'refused stock "wrong type, size or mode for $STOP"' "a stop model with another mode is refused"
+stop_image
+rm "$root/$STOP"
+check 'refused stock "unexpected $NOTICES/stop-PROVENANCE.json"' "a stop provenance without the model is refused"
+if [ -s "${OPENDOT_TEST_STOP_MODEL:-}" ]; then
+    image local local false
+    mkdir -p "$root/${STOP%/*}"
+    cp "$OPENDOT_TEST_STOP_MODEL" "$root/$STOP"
+    echo provenance > "$root/$NOTICES/stop-PROVENANCE.json"
+    chmod 644 "$root/$STOP" "$root/$NOTICES/stop-PROVENANCE.json"
+    check 'run local' "the pinned stop model passes beside the wake word model"
+fi
 mkdir "$WORK/repo"
 git -C "$WORK/repo" init -q
 echo text > "$WORK/repo/readme"

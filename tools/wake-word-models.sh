@@ -3,7 +3,49 @@ set -eu
 usage() {
     echo "Usage: $0 [--okay-nabu] DIRECTORY" >&2
     echo "       $0 --local BUNDLE DIRECTORY" >&2
+    echo "       $0 --stop DIRECTORY" >&2
     exit 2
+}
+fetch_url() {
+    if [ ! -L "$3" ] && echo "$2  $3" | sha256sum -c --status 2>/dev/null; then
+        return
+    fi
+    rm -f "$3" "$3.part"
+    curl -fsSL --proto =https --proto-redir =https --max-time 60 --max-filesize "$4" -o "$3.part" "$1"
+    if [ "$(wc -c < "$3.part")" -gt "$4" ] || ! echo "$2  $3.part" | sha256sum -c > /dev/null; then
+        rm -f "$3.part"
+        echo "$0: $3 does not have the pinned SHA-256 $2" >&2
+        exit 1
+    fi
+    mv "$3.part" "$3"
+}
+stop_model() {
+    release=https://github.com/OHF-Voice/micro-wake-word/releases/download/stop
+    stop_sha=b5a18c4ad681a89950dfade31011e1631bdcb333e93c84519a1a63ff4f071146
+    stop_manifest_sha=bd13aeb1b83852649dc4fb6135cb160ff68716d14612b06f6a405342c57447aa
+    mkdir -p "$1"
+    cd "$1"
+    rm -f stop-PROVENANCE.json
+    fetch_url "$release/stop.tflite" "$stop_sha" stop.tflite 65536
+    fetch_url "$release/stop.json" "$stop_manifest_sha" stop.json 4096
+    cat > stop-PROVENANCE.json.part <<JSON
+{
+  "schema": 1,
+  "kind": "stop",
+  "source": "https://github.com/OHF-Voice/micro-wake-word/releases/tag/stop",
+  "author": "Kevin Ahrendt",
+  "file": "stop.tflite",
+  "url": "$release/stop.tflite",
+  "sha256": "$stop_sha",
+  "manifest": {"url": "$release/stop.json", "sha256": "$stop_manifest_sha"},
+  "license": "Apache-2.0",
+  "license_basis": "The licence of the repository at the tag. The release carries no licence file of its own.",
+  "modified": false,
+  "training_data": "Google Speech Commands (CC BY 4.0) and synthetic speech. The negative sets that microWakeWord documents include non-commercial ones."
+}
+JSON
+    mv stop-PROVENANCE.json.part stop-PROVENANCE.json
+    echo "wake-word-models: the stop model is Apache-2.0; the negative sets that its publisher documents include non-commercial ones. See stop-PROVENANCE.json." >&2
 }
 only=0
 case "${1:-}" in
@@ -11,6 +53,14 @@ case "${1:-}" in
     [ $# -eq 3 ] || usage
     here=$(cd "$(dirname "$0")" && pwd)
     exec python3 -I "$here/wake-word-train/run.py" install "$2" "$3"
+    ;;
+--stop)
+    [ $# -eq 2 ] || usage
+    case "$2" in
+    "" | -*) usage ;;
+    esac
+    stop_model "$2"
+    exit 0
     ;;
 --okay-nabu)
     only=1
@@ -32,17 +82,7 @@ mkdir -p "$1"
 cd "$1"
 rm -f PROVENANCE.json
 fetch() {
-    if [ ! -L "$3" ] && echo "$2  $3" | sha256sum -c --status 2>/dev/null; then
-        return
-    fi
-    rm -f "$3" "$3.part"
-    curl -fsSL --proto =https --max-time 60 --max-filesize 1048576 -o "$3.part" "$from/$1"
-    if ! echo "$2  $3.part" | sha256sum -c > /dev/null; then
-        rm -f "$3.part"
-        echo "$0: $1 does not have the pinned SHA-256 $2" >&2
-        exit 1
-    fi
-    mv "$3.part" "$3"
+    fetch_url "$from/$1" "$2" "$3" 1048576
 }
 entry() {
     cat <<JSON

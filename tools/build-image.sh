@@ -20,6 +20,7 @@ satellite=${OPENDOT_SATELLITE-0}
 uboot_updates=${OPENDOT_UBOOT_UPDATES-0}
 writable_data=${OPENDOT_WRITABLE_DATA-0}
 wake_word=${OPENDOT_WAKE_WORD-stock}
+local_stop=${OPENDOT_LOCAL_STOP-0}
 targets=${*:-all}
 revision=$(git -C "$repo" describe --always --dirty --abbrev=40 --exclude='*' 2> /dev/null || true)
 
@@ -166,6 +167,26 @@ local)
 	;;
 esac
 
+case "$local_stop" in
+0) ;;
+1)
+	if [ "$satellite" != 1 ]; then
+		echo "OPENDOT_LOCAL_STOP=1 needs OPENDOT_SATELLITE=1" >&2
+		exit 1
+	fi
+	for file in stop.tflite stop-PROVENANCE.json; do
+		if [ ! -s "$local_dir/stop-word/$file" ]; then
+			echo "OPENDOT_LOCAL_STOP needs $local_dir/stop-word/$file; run tools/wake-word-models.sh --stop $local_dir/stop-word" >&2
+			exit 1
+		fi
+	done
+	;;
+*)
+	echo "OPENDOT_LOCAL_STOP must be 0 or 1" >&2
+	exit 1
+	;;
+esac
+
 set --
 if [ -d "$local_dir" ]; then
 	set -- -v "$(cd "$local_dir" && pwd):/local:ro"
@@ -205,6 +226,7 @@ docker run --rm \
 	-e OPENDOT_UBOOT_UPDATES="$uboot_updates" \
 	-e OPENDOT_WRITABLE_DATA="$writable_data" \
 	-e OPENDOT_WAKE_WORD="$wake_word" \
+	-e OPENDOT_LOCAL_STOP="$local_stop" \
 	-e OPENDOT_REVISION="$revision" \
 	"$IMAGE" sh -euc '
 		src=/out/buildroot-$BUILDROOT_VERSION

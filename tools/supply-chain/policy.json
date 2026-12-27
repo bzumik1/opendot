@@ -31,7 +31,12 @@
   {"path": "tools/wake-word-models.sh", "text": "a data set that is itself marked CC BY-NC 4.0", "reason": "Audit decision D10: the provenance file names the publisher's precomputed features."},
   {"path": "tools/wake-word-models.sh", "text": "{\"name\": \"WHAM!\", \"license\": \"CC-BY-NC-4.0\", \"documented_non_commercial\": true}", "reason": "Audit decision D10: the corpus list of the provenance file."},
   {"path": "tools/wake-word-models.sh", "text": "per clip: CC0-1.0, CC-BY-3.0, CC-BY-NC-3.0, CC Sampling+ 1.0", "reason": "Audit decision D10: the corpus list of the provenance file."},
-  {"path": "tools/wake-word-models.sh", "text": "WHAM! (CC BY-NC 4.0", "reason": "Audit decision D10: the script says it while it downloads."}
+  {"path": "tools/wake-word-models.sh", "text": "WHAM! (CC BY-NC 4.0", "reason": "Audit decision D10: the script says it while it downloads."},
+  {"path": "docs/local-stop.md", "text": "The negative sets that microWakeWord documents include non-commercial ones", "reason": "The design names the training data terms of the stop model."},
+  {"path": "tools/supply-chain/components.json", "text": "the negative sets that microWakeWord documents include non-commercial ones", "reason": "The component list states the training data terms of the stop model."},
+  {"path": "tools/wake-word-models.sh", "text": "The negative sets that microWakeWord documents include non-commercial ones.", "reason": "The provenance file that an image with the stop model carries."},
+  {"path": "tools/wake-word-models.sh", "text": "the negative sets that its publisher documents include non-commercial ones", "reason": "The script says it while it downloads the stop model."},
+  {"path": "tools/test-agent-image-https.sh", "text": "grep -q \"non-commercial\" \"$WORK/wake.log\"", "reason": "The test requires the disclosure on stderr."}
  ],
  "disclosure_exempt": ["docs/reproducible-sbom.md", "docs/wake-word-training.md", "tools/check-supply-chain.py", "tools/check_supply_chain_test.py", "tools/generate-sbom.py", "tools/generate_sbom_test.py", "tools/wake-word-train/corpora.json", "tools/wake-word-train/tests/fake.py", "tools/wake-word-train/tests/test_bundle.py", "tools/wake-word-train/tests/test_manifest.py", "tools/wake-word-train/wwt/bundle.py", "tools/wake-word-train/wwt/licences.py"],
  "accepted": [
