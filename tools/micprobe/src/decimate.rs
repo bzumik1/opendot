@@ -3,6 +3,7 @@ use std::f64::consts::PI;
 pub const VOICE_TAPS: usize = 241;
 pub const VOICE_CUTOFF_HZ: f64 = 8000.0;
 pub const VOICE_BETA: f64 = 7.0;
+const SIDE_BY_SIDE: usize = 4;
 
 fn bessel_i0(x: f64) -> f64 {
     let mut sum = 1.0;
@@ -100,27 +101,124 @@ impl Decimator {
         let mut ext = Vec::with_capacity(hist + x.len());
         ext.extend_from_slice(&self.history);
         ext.extend_from_slice(x);
-        for (j, _) in x.iter().enumerate() {
-            let g = self.count + j as u64;
-            if !(g + 1).is_multiple_of(self.factor as u64) {
-                continue;
-            }
-            let pos = hist + j;
-            let y: f64 = self
-                .taps
-                .iter()
-                .enumerate()
-                .map(|(k, t)| t * ext[pos - k])
-                .sum();
-            out.push(y);
+        let mut pos = hist + self.factor - 1 - self.phase();
+        while pos + (SIDE_BY_SIDE - 1) * self.factor < ext.len() {
+            out.extend_from_slice(&self.filter::<SIDE_BY_SIDE>(&ext, pos));
+            pos += SIDE_BY_SIDE * self.factor;
+        }
+        while pos < ext.len() {
+            out.extend_from_slice(&self.filter::<1>(&ext, pos));
+            pos += self.factor;
         }
         self.count += x.len() as u64;
         self.history.copy_from_slice(&ext[ext.len() - hist..]);
+    }
+
+    fn filter<const N: usize>(&self, ext: &[f64], first: usize) -> [f64; N] {
+        let taps = self.taps.len();
+        let windows: [&[f64]; N] = std::array::from_fn(|lane| {
+            let end = first + lane * self.factor + 1;
+            &ext[end - taps..end]
+        });
+        let mut sums = [-0.0; N];
+        for (tap, at) in self.taps.iter().zip((0..taps).rev()) {
+            for (sum, window) in sums.iter_mut().zip(&windows) {
+                *sum += tap * window[at];
+            }
+        }
+        sums
     }
 
     pub fn run(&mut self, x: &[f64]) -> Vec<f64> {
         let mut out = Vec::with_capacity(x.len() / self.factor + 1);
         self.process(x, &mut out);
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::synth::Rng;
+
+    fn one_sum_after_another(d: &mut Decimator, x: &[f64]) -> Vec<f64> {
+        let hist = d.history.len();
+        let mut ext = d.history.clone();
+        ext.extend_from_slice(x);
+        let mut out = Vec::new();
+        for (j, _) in x.iter().enumerate() {
+            let g = d.count + j as u64;
+            if !(g + 1).is_multiple_of(d.factor as u64) {
+                continue;
+            }
+            let pos = hist + j;
+            out.push(
+                d.taps
+                    .iter()
+                    .enumerate()
+                    .map(|(k, t)| t * ext[pos - k])
+                    .sum(),
+            );
+        }
+        d.count += x.len() as u64;
+        d.history.copy_from_slice(&ext[ext.len() - hist..]);
+        out
+    }
+
+    fn bits(samples: &[f64]) -> Vec<u64> {
+        samples.iter().map(|v| v.to_bits()).collect()
+    }
+
+    type Signal = fn(&mut Rng) -> f64;
+
+    const SIGNALS: [(&str, Signal); 6] = [
+        ("random", |r| r.uniform()),
+        ("full scale", |r| if r.uniform() < 0.0 { -1.0 } else { 1.0 }),
+        ("silence", |_| 0.0),
+        ("negative zero", |_| -0.0),
+        ("denormal", |r| r.uniform() * f64::MIN_POSITIVE),
+        ("smallest", |r| f64::from_bits(1).copysign(r.uniform())),
+    ];
+
+    const BLOCKS: [usize; 20] = [
+        1920, 1, 1, 1, 2, 5, 6, 7, 0, 11, 23, 24, 25, 239, 240, 241, 997, 1, 959, 13,
+    ];
+
+    #[test]
+    fn every_output_has_the_bits_of_one_sum_after_another() {
+        for factor in [1, 2, 3, 6] {
+            for length in [1, 2, 7, VOICE_TAPS] {
+                let taps = kaiser_lowpass(VOICE_TAPS, VOICE_CUTOFF_HZ, 96_000.0, VOICE_BETA);
+                let taps = taps[(VOICE_TAPS - length) / 2..][..length].to_vec();
+                for (name, signal) in SIGNALS {
+                    let mut rng = Rng::new(5);
+                    let mut now = Decimator::new(taps.clone(), factor);
+                    let mut before = now.clone();
+                    let mut outputs = 0;
+                    for (index, &frames) in BLOCKS.iter().cycle().take(60).enumerate() {
+                        match index {
+                            27 => {
+                                now.restart();
+                                before.restart();
+                            }
+                            43 => {
+                                now.clear_history();
+                                before.clear_history();
+                            }
+                            _ => {}
+                        }
+                        let x: Vec<f64> = (0..frames).map(|_| signal(&mut rng)).collect();
+                        let got = now.run(&x);
+                        let want = one_sum_after_another(&mut before, &x);
+                        let case = format!("{name}, {factor}, {length} taps, block {index}");
+                        assert_eq!(bits(&got), bits(&want), "{case}");
+                        assert_eq!(bits(&now.history), bits(&before.history), "{case}");
+                        assert_eq!(now.phase(), before.phase(), "{case}");
+                        outputs += got.len();
+                    }
+                    assert!(outputs > 100);
+                }
+            }
+        }
     }
 }
