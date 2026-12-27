@@ -217,10 +217,9 @@ impl Core {
         observe: impl FnOnce(&mut Pipeline, &Clock, &Shared) -> Result<(Status, Option<u64>), Reason>,
     ) -> State {
         let mut output = take(&mut self.output);
-        let state = {
-            let output = Wiped(&mut output);
-            self.deliver(block, captured, released, observe, output.0)
-        };
+        let state = wiped_after(&mut output, |output| {
+            self.deliver(block, captured, released, observe, output)
+        });
         self.output = output;
         state
     }
@@ -311,6 +310,11 @@ impl Core {
         self.state = State::Closed(reason);
         self.state
     }
+}
+
+pub(crate) fn wiped_after<T>(output: &mut Output, run: impl FnOnce(&mut Output) -> T) -> T {
+    let output = Wiped(output);
+    run(output.0)
 }
 
 impl Drop for Core {

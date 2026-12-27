@@ -51,6 +51,8 @@ pub(crate) fn decoded<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::input::wiped_after;
+    use micprobe::split::Output;
 
     #[test]
     fn the_decoded_scratch_is_zero_when_the_guard_ends() {
@@ -73,7 +75,7 @@ mod tests {
 
     #[cfg(feature = "simulation")]
     #[test]
-    fn no_sample_stays_in_the_reused_buffers_after_a_period_or_a_panic() {
+    fn no_sample_stays_in_the_reused_buffers_after_a_period() {
         use crate::{
             Clock, Polarity,
             simulation::{Microphones, policy},
@@ -134,16 +136,33 @@ mod tests {
         let (bytes, captured) = period();
         input.period(&bytes, captured);
         clean(&input);
-        for _ in 0..60 {
-            let (bytes, captured) = period();
-            input.period(&bytes, captured);
-        }
-        let (bytes, captured) = period();
+    }
+
+    #[test]
+    fn the_decoded_block_is_zero_after_a_panic_in_its_period() {
+        let mut channels = Vec::new();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            input.period_with(&bytes, captured, |_| panic!("released closure"));
+            decoded(&mut channels, &[7; 4 * FRAME_BYTES], |block| {
+                assert!(block.iter().flatten().all(|&v| v != 0));
+                panic!("released closure")
+            })
         }));
         assert!(result.is_err());
-        clean(&input);
+        assert_eq!(channels.len(), UL9_CHANNELS);
+        assert!(channels.iter().all(|channel| channel == &[0; 4]));
+    }
+
+    #[test]
+    fn the_released_samples_are_zero_after_a_panic_in_their_period() {
+        let mut output = Output::default();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            wiped_after(&mut output, |output| {
+                output.voice_mics = vec![vec![0.5; 320]; 3];
+                panic!("released closure")
+            })
+        }));
+        assert!(result.is_err());
+        assert_eq!(output.voice_mics, vec![vec![0.0; 320]; 3]);
     }
 
     #[test]
