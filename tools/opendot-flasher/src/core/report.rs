@@ -153,6 +153,7 @@ pub fn parse_report(input: &str, nonce: &str) -> Outcome<Report> {
     })
 }
 
+#[derive(Clone, Copy)]
 pub struct Known<'a> {
     pub seq: Option<u32>,
     pub old_a: Option<&'a str>,
@@ -171,6 +172,13 @@ pub fn judge_report(report: &Report, expect: &Expect, known: &Known) -> Outcome<
         return refuse(
             "This is a start that was already reported. Restart the Echo as described and run the command again.",
         );
+    }
+    if expect.fit_required
+        && known
+            .pair
+            .is_some_and(|(_, b)| report.uboot.as_deref() == Some(b))
+    {
+        return Err(Stop::new("E_COPY_B", COPY_B));
     }
     let upper = |slot: Slot| slot.letter().to_uppercase();
     if report.slot != expect.slot {
@@ -236,12 +244,6 @@ pub fn judge_report(report: &Report, expect: &Expect, known: &Known) -> Outcome<
     let own = known.pair.map(|(a, _)| a);
     if !expect.fit_required || report.uboot.as_deref() == own {
         return Ok(());
-    }
-    if known
-        .pair
-        .is_some_and(|(_, b)| report.uboot.as_deref() == Some(b))
-    {
-        return Err(Stop::new("E_COPY_B", COPY_B));
     }
     refuse(if known.pair.is_some() {
         "The report does not name the new U-Boot of copy A, so another U-Boot started the Echo. Use the way back."
@@ -403,6 +405,41 @@ mod tests {
         assert!(judge(Some(&other), pair, true).contains("another U-Boot started"));
         assert!(judge(None, pair, true).contains("another U-Boot started"));
         assert!(judge(Some(&a), None, true).contains("names a stamped U-Boot"));
+        let mixed = Expect {
+            slot: Slot::B,
+            trial: 1,
+            seq: 5,
+            reasons: vec!["cold".to_owned()],
+            fit: FitKind::NewB,
+            fit_required: true,
+        };
+        let mac = "c".repeat(64);
+        let seen = vec![BOOT.to_owned()];
+        let known = Known {
+            seq: Some(1),
+            old_a: None,
+            new_a: None,
+            new_b: None,
+            boots: &boots,
+            mac: Some(&mac),
+            pair,
+        };
+        let mixed_up = |uboot: &str, known: &Known| {
+            let report = parse_report(&line_of(nonce, None, Some(uboot)), nonce).unwrap();
+            judge_report(&report, &mixed, known).unwrap_err().code
+        };
+        assert_eq!(mixed_up(&b, &known), "E_COPY_B");
+        assert_eq!(mixed_up(&a, &known), "E_REPORT");
+        let again = Known {
+            boots: &seen,
+            ..known
+        };
+        assert_eq!(mixed_up(&b, &again), "E_REPORT");
+        let foreign = Known {
+            mac: Some(&a),
+            ..known
+        };
+        assert_eq!(mixed_up(&b, &foreign), "E_REPORT");
         for uboot in [None, Some(a.as_str()), Some(b.as_str())] {
             assert_eq!(judge(uboot, pair, false), "");
             assert_eq!(judge(uboot, None, false), "");

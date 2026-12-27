@@ -28,6 +28,7 @@ const OTA = ['approver.pub', 'control.pub', 'controller.pub', 'device.seed', 'in
 const SETTINGS = 'keys/stage/satellite.args'
 const OTHER_ECHO = 'This is not the Echo of this session. This tool changed none of its volumes.'
 const BEGINS_WITH_B = 'The first start program of this Echo (BL2) is set to begin with copy B of U-Boot. The installation has to see copy A start, so it cannot be done safely on this Echo. Nothing was written.'
+const NOT_KEPT = 'This could not be saved in the session folder. Do not close the program: make the folder writable or free some space, then use the way back.'
 const FIRST = 'presave/first.tar'
 const DIFFERS = 'opendot-flash: REFUSED: userdata holds no first backup, and userdata/opendot differs from '
 const NO_FIRST_BACKUP = 'opendot-flash: REFUSED: userdata holds no first backup, provision has changed nothing'
@@ -64,6 +65,7 @@ export class Engine implements Backend {
   private log: string[] = []
   private kitChecked = false
   private stamped: Snapshot['stamped'] = null
+  private barKept = true
   private mirrored = false
   private openBoot: string | null = null
   private unit: string | null = null
@@ -355,6 +357,7 @@ export class Engine implements Backend {
 
   async act(action: Action): Promise<string | null> {
     return this.exclusive('Working', async () => {
+      await this.keepBar()
       if ('at' in action && action.at !== this.at) throw new Stop('E_STATE', 'This page was out of date. Look at the present step and try again.')
       switch (action.type) {
         case 'link':
@@ -507,7 +510,7 @@ export class Engine implements Backend {
 
   private async runStep(input: StepInput): Promise<void> {
     if (this.journal.mode !== 'forward') throw new Stop('E_STATE', 'The way back has begun, so the installation cannot go on.')
-    if (this.journal.barred) throw new Stop('E_COPY_B', COPY_B)
+    if (this.journal.barred) throw this.refusal(COPY_B)
     for (;;) {
       const { step } = this
       this.working(step.title)
@@ -584,8 +587,7 @@ export class Engine implements Backend {
 
   private async report(step: Step, input: StepInput): Promise<void> {
     const { boot, slot, seq, fit, mac, uboot } = await this.judge(step, input).catch(async (error: unknown) => {
-      if (error instanceof Stop && error.code === 'E_COPY_B') await this.bar()
-      throw error
+      throw error instanceof Stop && error.code === 'E_COPY_B' ? await this.bar(error.message) : error
     })
     if (step.id === 'baseline' && uboot !== null) {
       this.stamped = 'reported'
@@ -595,9 +597,26 @@ export class Engine implements Backend {
     await this.advance(`Report accepted: ${step.title}`)
   }
 
-  private async bar(): Promise<void> {
+  private async bar(text: string): Promise<Stop> {
     this.journal.barred = true
-    await this.persist()
+    this.saved.barred = true
+    this.barKept = false
+    await this.keepBar()
+    return this.refusal(text)
+  }
+
+  private async keepBar(): Promise<void> {
+    if (this.barKept) return
+    try {
+      await this.persist()
+      this.barKept = true
+    } catch (error) {
+      this.note(`The refusal could not be saved: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  private refusal(text: string): Stop {
+    return new Stop('E_COPY_B', this.barKept ? text : `${text} ${NOT_KEPT}`)
   }
 
   private async settle(od: Od1): Promise<Hello> {
@@ -1003,8 +1022,7 @@ export class Engine implements Backend {
     }
     if (journal.first !== 'b') return
     if (!journal.attached) throw new Stop('E_BL2', BEGINS_WITH_B)
-    await this.bar()
-    throw new Stop('E_COPY_B', 'The backup shows that this Echo begins with copy B of U-Boot. An earlier version of this program did not look at that. The installation cannot go on from here. Use the way back.')
+    throw await this.bar('The backup shows that this Echo begins with copy B of U-Boot. An earlier version of this program did not look at that. The installation cannot go on from here. Use the way back.')
   }
 
   private async attach(od: Od1, hello: Hello, input: StepInput): Promise<Outcome> {

@@ -3,7 +3,7 @@ import { useCallback, useEffect, useRef, useState } from 'preact/hooks'
 import type { Action, Snapshot } from '../core/backend'
 import { stepAt, type Step } from '../core/plan'
 import type { Hosts, Session } from '../host/types'
-import { Backup, Copy, Extract, SecondLost, Unconfirmed } from './backup'
+import { Backup, Copy, CopyB, Extract, SecondLost, Unconfirmed } from './backup'
 import { CheckpointPanel, Preflight } from './checkpoint'
 import { Connect } from './connect'
 import { DemoBar } from './demo'
@@ -121,6 +121,7 @@ const Body = (props: { step: Step; stage: number; back: boolean; setBack: (value
   const { step } = props
   if (snap.mode === 'rollback') return <Rollback />
   if (props.back) return <RollbackStart leave={() => props.setBack(false)} />
+  if (snap.first === 'b' && !snap.canRollback) return <CopyB />
   if (snap.barred) return <Barred go={() => props.setBack(true)} />
   if (props.stage === 2) {
     return (

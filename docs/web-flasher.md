@@ -43,7 +43,7 @@ tools/opendot-flasher/install.sh
 
 The script builds the page and the program from this checkout with your own `cargo` and `npm`, starts the program and opens the page. The build downloads the libraries and build tools that `Cargo.lock` and `package-lock.json` name, with their checksums, but runs no install script of an npm package. When the sources have changed, the next start builds again; `--rebuild` does it at once. The script never uses `sudo`. It needs Rust and Node.js; on macOS also the command line tools of Xcode (`xcode-select --install`), and no driver. On Linux, `install.sh --udev` prints the udev rule that lets your account use the Echo, and the commands to install it.
 
-The program opens the page in the default browser and prints its link. `--no-open` only prints the link. Keep the terminal window open; Ctrl-C there ends the program. If the program is at work, the first Ctrl-C only warns and the second one ends it at once; a write that runs on the Echo then goes on there by itself.
+The program opens the page in the default browser and prints its link. `--no-open` only prints the link. Keep the terminal window open; Ctrl-C there ends the program. If the program is at work, the first Ctrl-C ends it when that action is done, and a second one ends it at once; a write that runs on the Echo then goes on there by itself.
 
 For a real installation prefer the companion over the direct mode: it goes on when the tab sleeps or closes, it writes files with `fsync`, and it needs nothing from the browser.
 
@@ -113,13 +113,23 @@ Drop the folder on the page or choose it. These files get their place by name; e
 | `uboot_a.fit` and `uboot_b.fit` | a stamped pair |
 | `uboot.fit` or `uboot` | one U-Boot file for both copies |
 | `opendot-usb-flasher.itb` | the flasher image |
-| `SET.sha256` | the list of the whole [signing set](signing-ceremony.md) |
+| `SET.sha256` | the list of this whole folder ([below](#a-list-of-the-release-folder)) |
 
-The page does not guess: a file that is there twice, half a pair, a release with a missing file or two releases in one folder are named, and that part is not taken. A folder with more than 5000 files is not read. The files can also be chosen one by one.
+The page does not guess: a file that is there twice, half a pair, a release with a missing file or two releases in one folder are named, and that part is not taken. A folder with more than 5000 files and folders is not read. The files can also be chosen one by one.
 
 An image that is not in `flasherFits` of `plan.json` is refused when it is chosen, and a session that already has its flasher keeps it when a folder is dropped; "Choose another flasher image" replaces it. A new folder or file clears the U-Boot values and your confirmation of their source.
 
 The U-Boot values must come from another place than the folder. There are two ways: copy the SHA-256 values from the page of the release, or, for a folder with `SET.sha256`, type the one value from paper. The page then checks `SET.sha256` against it and every file of that list against the folder, and only then fills in the U-Boot values. A set with a file missing, changed, or not clear gives no values. In both cases you confirm where the value came from, and the engine compares it again with the bytes it is about to write. This loader only fills in the form; each check of the engine stays as it is.
+
+#### A list of the release folder
+
+The [signing ceremony](signing-ceremony.md) also has a `SET.sha256`, but that one lists its input and is made before `approved` and the U-Boot files exist, so it does not fit here. For the installer, put the release, `approved`, the U-Boot files and `opendot-usb-flasher.itb` into one folder on the computer that made or checked them, and make a new list there:
+
+```sh
+(cd RELEASE_FOLDER && find . -type f ! -name SET.sha256 | LC_ALL=C sort | xargs sha256sum >SET.sha256 && sha256sum SET.sha256)
+```
+
+The last line prints the one value to write on paper. Without `SET.sha256` the U-Boot values are typed in one by one.
 
 If the flasher already runs, for example after a pulled cable or a lost tab, choose "Connect to the running flasher" in step 2. Fastboot is not needed then.
 
@@ -192,7 +202,7 @@ What a report cannot prove:
 - **That the power was off.** It proves a new boot of the expected slot, not that you pulled the plug instead of restarting. The page asks for ten seconds without power, and that part is your word.
 - **That the new U-Boot build starts from NAND.** The `dryrun` step starts a U-Boot from RAM and reads its slot decision. It shows that the decision is right for the present record; it does not show that the RAM copy is the same build as the container that is written next. The proof for the written copy is `fit-1` to `fit-3`. With a single file `uboot_b` keeps the old build until they pass. With a pair both copies are new by then.
 - **That copy B of a pair starts.** The stamp in the report names the copy that started. The plan expects copy A, and copy B is only read back.
-- **Why copy B of a pair started.** BL2 chooses the copy from its own record in `misc`. The tool reads that record from the backup ([below](#echos-that-the-tool-refuses)), but it knows its meaning only from reading BL2, not from a test. If copy B starts all the same, copy A may be broken, or the record means something else. How BL2 chooses is still open (question Q5 in [mainline-uboot.md](mainline-uboot.md#8-open-questions)). The checkpoint stops with `E_COPY_B` in both cases, and only the way back leads on. The session keeps this: no later report, not even one that names copy A, opens the installation again. In the RAM flasher `opendot-flash block status UNIT_SHA256`, after `detach` and with the SHA-256 of `idme_nand` that also `attach` takes, prints which copy BL2 looks at first; look there before you write U-Boot again.
+- **Why copy B of a pair started.** BL2 chooses the copy from its own record in `misc`. The tool reads that record from the backup ([below](#echos-that-the-tool-refuses)), but it knows its meaning only from reading BL2, not from a test. If copy B starts all the same, copy A may be broken, or the record means something else. How BL2 chooses is still open (question Q5 in [mainline-uboot.md](mainline-uboot.md#8-open-questions)). The checkpoint stops with `E_COPY_B` in both cases, and only the way back leads on. The session keeps this: no later report, not even one that names copy A, opens the installation again. A report that names copy B counts so even when something else in it is wrong too, such as the slot. If the session folder cannot be written at that moment, the running program keeps the refusal, says so, and tries to save it again at every action; do not close the program before it is saved. The terminal goes on straight to the way back. In the RAM flasher `opendot-flash block status UNIT_SHA256`, after `detach` and with the SHA-256 of `idme_nand` that also `attach` takes, prints which copy BL2 looks at first; look there before you write U-Boot again.
 
 ### Echos that the tool refuses
 

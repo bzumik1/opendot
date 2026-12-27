@@ -63,6 +63,7 @@ const PUBLIC: [&str; 4] = [
 ];
 const OPTIONAL: [(&str, u64); 2] = [("ha-ca.pem", 65536), ("satellite.args", 4096)];
 const BEGINS_WITH_B: &str = "The first start program of this Echo (BL2) is set to begin with copy B of U-Boot. The installation has to see copy A start, so it cannot be done safely on this Echo. Nothing was written.";
+const NOT_KEPT: &str = "This could not be saved in the session folder. Do not close the program: make the folder writable or free some space, then use the way back.";
 const EARLIER: &str = "An earlier installation wrote keys to this Echo and kept the settings from before it. Once new keys are written, the way back brings back those settings";
 const SETTINGS: &str = "keys/stage/satellite.args";
 pub const LEFT: &str = "NOT RESTORED userdata/opendot, the Echo has no first backup any more and its settings differ from the saved ones";
@@ -265,6 +266,7 @@ struct Work {
     tuning: Tuning,
     journal: Journal,
     saved: Journal,
+    bar_kept: bool,
     broken: bool,
     link: Link,
     ui: Ui,
@@ -329,6 +331,7 @@ impl Engine {
             hardware: hardware.clone(),
             tuning,
             saved: journal.clone(),
+            bar_kept: true,
             broken: false,
             journal,
             link: Link::None,
@@ -864,6 +867,7 @@ impl Work {
     }
 
     fn dispatch(&mut self, action: Action) -> Outcome<Option<String>> {
+        self.keep_bar();
         let named = match &action {
             Action::Step { at, .. }
             | Action::Keys { at, .. }
@@ -1116,7 +1120,7 @@ impl Work {
             ));
         }
         if self.journal.barred {
-            return Err(Stop::new("E_COPY_B", COPY_B));
+            return Err(self.refusal(COPY_B));
         }
         loop {
             let step = self.step().clone();
@@ -1205,8 +1209,7 @@ impl Work {
             .ok_or_else(|| plain("this step has no expectation"))?;
         let report = match self.judge(step.cold, expect, input) {
             Err(stop) if stop.code == "E_COPY_B" => {
-                self.bar()?;
-                return Err(stop);
+                return Err(self.bar(&stop.text));
             }
             other => other?,
         };
@@ -1226,9 +1229,31 @@ impl Work {
         self.advance(Some(&format!("Report accepted: {}", step.title)))
     }
 
-    fn bar(&mut self) -> Outcome<()> {
+    fn bar(&mut self, text: &str) -> Stop {
         self.journal.barred = true;
-        self.persist()
+        self.saved.barred = true;
+        self.bar_kept = false;
+        self.keep_bar();
+        self.refusal(text)
+    }
+
+    fn keep_bar(&mut self) {
+        if self.bar_kept {
+            return;
+        }
+        match self.persist() {
+            Ok(()) => self.bar_kept = true,
+            Err(stop) => self
+                .ui
+                .note(&format!("The refusal could not be saved: {}", stop.text)),
+        }
+    }
+
+    fn refusal(&self, text: &str) -> Stop {
+        if self.bar_kept {
+            return Stop::new("E_COPY_B", text);
+        }
+        Stop::new("E_COPY_B", format!("{text} {NOT_KEPT}"))
     }
 
     fn hello(&mut self) -> Outcome<Hello> {
@@ -2019,9 +2044,7 @@ impl Work {
         if !self.journal.attached {
             return Err(Stop::new("E_BL2", BEGINS_WITH_B));
         }
-        self.bar()?;
-        Err(Stop::new(
-            "E_COPY_B",
+        Err(self.bar(
             "The backup shows that this Echo begins with copy B of U-Boot. An earlier version of this program did not look at that. The installation cannot go on from here. Use the way back.",
         ))
     }

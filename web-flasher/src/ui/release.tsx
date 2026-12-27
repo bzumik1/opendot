@@ -1,8 +1,8 @@
 import type { JSX } from 'preact'
-import { useEffect, useState } from 'preact/hooks'
+import { useEffect, useRef, useState } from 'preact/hooks'
 import { Stop } from '../core/stop'
 import type { Source } from '../core/store'
-import { checkSet, digestOf, droppedFiles, entriesOf, readBundle, type Bundle, type Entry, type SetCheck } from './bundle'
+import { comparison, digestOf, droppedFiles, entriesOf, readBundle, type Bundle, type Entry, type SetCheck } from './bundle'
 import { DemoFiles, DemoPublished } from './demo'
 import { Button, Field, FilePick, Heading } from './kit'
 import { errorOf, fileSource, relative } from './format'
@@ -23,15 +23,15 @@ const SignedSet = (props: { bundle: Bundle; onSums: (sums: Record<string, string
   const [paper, setPaper] = useState('')
   const [result, setResult] = useState<SetCheck | null>(null)
   const [working, setWorking] = useState(false)
-  const compare = async (): Promise<void> => {
+  const [comparing] = useState(comparison)
+  useEffect(() => comparing.drop, [comparing])
+  const compare = (): void => {
     setWorking(true)
-    try {
-      const found = await checkSet(props.bundle, paper)
+    void comparing.run(props.bundle, paper, (found) => {
+      setWorking(false)
       setResult(found)
       props.onSums(found.ok ? found.sums : {})
-    } finally {
-      setWorking(false)
-    }
+    })
   }
   return (
     <div class="card">
@@ -41,13 +41,15 @@ const SignedSet = (props: { bundle: Bundle; onSums: (sums: Record<string, string
         label={t.release.setPaper}
         value={paper}
         onInput={(value) => {
+          comparing.drop()
+          setWorking(false)
           setPaper(value)
           setResult(null)
           props.onSums({})
         }}
         mono
       />
-      <Button disabled={working || !SUM.test(paper.trim().toLowerCase())} onClick={() => void compare()}>
+      <Button disabled={working || !SUM.test(paper.trim().toLowerCase())} onClick={compare}>
         {t.release.setCheck}
       </Button>
       <div role="status">{result ? <p class={result.ok ? 'ok' : 'bad'}>{result.text}</p> : null}</div>
@@ -102,6 +104,8 @@ export const Release = (): JSX.Element => {
   const [note, setNote] = useState('')
   const [reading, setReading] = useState(false)
   const [source, setSource] = useState(false)
+  const [round, setRound] = useState(0)
+  const newest = useRef<Record<string, Source>>({})
   const locked = busy || reading
   useEffect(() => {
     if (a || b || snap.versions.length !== 2) return
@@ -111,6 +115,7 @@ export const Release = (): JSX.Element => {
 
   const forget = (): void => {
     setBundle(null)
+    setRound((old) => old + 1)
     setDigests({})
     setSums({ ubootSha: '', ubootShaA: '', ubootShaB: '' })
     setSource(false)
@@ -118,8 +123,9 @@ export const Release = (): JSX.Element => {
   const send = async (files: { role: string; source: Source }[]): Promise<boolean> => {
     if (files.length === 0 || !(await put(files))) return false
     const own = files.filter(({ role }) => role.startsWith('uboot'))
-    const found = await Promise.all(own.map(async ({ role, source: file }) => [role, await digestOf(file)] as const))
-    setDigests((old) => ({ ...old, ...Object.fromEntries(found) }))
+    for (const { role, source: file } of own) newest.current[role] = file
+    const found = await Promise.all(own.map(async ({ role, source: file }) => [role, file, await digestOf(file)] as const))
+    setDigests((old) => ({ ...old, ...Object.fromEntries(found.filter(([role, file]) => newest.current[role] === file).map(([role, , digest]) => [role, digest])) }))
     return true
   }
   const folder = async (entries: Entry[]): Promise<void> => {
@@ -240,9 +246,12 @@ export const Release = (): JSX.Element => {
       <DemoPublished onFill={(first, second) => setSums({ ...sums, ubootShaA: first, ubootShaB: second })} />
       {bundle?.set ? (
         <SignedSet
-          key={bundle.set.sha256}
+          key={round}
           bundle={bundle}
-          onSums={(found) => setSums({ ubootSha: found.uboot ?? '', ubootShaA: found.uboot_a ?? '', ubootShaB: found.uboot_b ?? '' })}
+          onSums={(found) => {
+            setSums({ ubootSha: found.uboot ?? '', ubootShaA: found.uboot_a ?? '', ubootShaB: found.uboot_b ?? '' })
+            setSource(false)
+          }}
         />
       ) : null}
       {uboots.map(({ role, key, text }) => (

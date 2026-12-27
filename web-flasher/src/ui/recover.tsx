@@ -12,7 +12,7 @@ const stateOf = (snap: Snapshot | null, lost: boolean): keyof typeof t.recover.s
 }
 
 export const mayCut = (snap: Snapshot | null, lost: boolean): boolean => {
-  if (!snap || lost || snap.busy || snap.started || snap.link === 'serial') return false
+  if (!snap || lost || snap.busy || snap.started || snap.link === 'serial' || snap.seen === 'serial') return false
   if (snap.mode === 'rollback') return snap.rollback === 'check' || snap.rollback === 'done'
   return !snap.canRollback || ['report', 'finish'].includes(stepAt(snap.position, snap.pair).kind)
 }
@@ -20,12 +20,13 @@ export const mayCut = (snap: Snapshot | null, lost: boolean): boolean => {
 export const Recover = (props: { snap: Snapshot | null; lost: boolean; leave: () => void; goBack: (() => void) | null }): JSX.Element => {
   const state = stateOf(props.snap, props.lost)
   const dead = { q: t.recover.dead, a: mayCut(props.snap, props.lost) ? t.recover.deadClosed : t.recover.deadOpen }
+  const now = t.recover.states[state] + (state === 'none' && mayCut(props.snap, props.lost) ? ` ${t.recover.mayStop}` : '')
   const title = props.snap ? 'stage-title' : 'help-title'
   return (
     <section class="panel" aria-labelledby={title}>
       <Heading id={title}>{t.recover.title}</Heading>
       <p class={state === 'open' ? 'warning' : 'note'}>
-        <strong>{t.recover.now}:</strong> {t.recover.states[state]}
+        <strong>{t.recover.now}:</strong> {now}
       </p>
       <div class="actions">
         <Button primary onClick={props.leave}>

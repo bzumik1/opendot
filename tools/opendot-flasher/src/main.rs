@@ -117,10 +117,11 @@ fn serve(options: &Options) -> Result<(), Stop> {
 }
 
 fn demo(options: &Options) -> Result<(), Stop> {
+    signal::install();
+    signal::end_on_hangup();
     println!(
         "Demo: the Echo is simulated. No USB, serial port or Bluetooth is used, and nothing is kept."
     );
-    signal::end_on_hangup();
     let demo = Arc::new(Demo::open(&std::env::temp_dir(), PACE, Scenario::Ready)?);
     let wifi: Arc<dyn Wifi> = Arc::new(DemoWifi { pace: PACE });
     let end = page(options, demo.clone(), Some(wifi), || demo.close());

@@ -104,8 +104,16 @@ describe('an installation with a stamped pair', () => {
       expect(engine.snapshot().at).toBe('forward/fit-2')
       return
     }
-    await expect(act(await forged(coded(pair.b.id)))).rejects.toThrow('copy A does not start')
-    await expect(act(right)).rejects.toMatchObject({ code: 'E_COPY_B' })
+    const create = bench.store.create.bind(bench.store)
+    bench.store.create = async () => {
+      throw new Error('the disk is full')
+    }
+    await expect(act(await forged(coded(pair.b.id)))).rejects.toThrow(/copy A does not start.*could not be saved/)
+    expect(engine.snapshot()).toMatchObject({ at: 'forward/fit-1', barred: true })
+    await expect(act(right)).rejects.toThrow(/copy A does not start.*could not be saved/)
+    expect((JSON.parse(readFileSync(join(bench.store.root, 'session.json'), 'utf8')) as { barred: boolean }).barred).toBe(false)
+    bench.store.create = create
+    await expect(act(right)).rejects.toThrow(/Use the way back\.$/)
     const again = await bench.engine()
     expect(again.snapshot()).toMatchObject({ at: 'forward/fit-1', barred: true, canRollback: true })
     await expect(again.act({ type: 'step', at: 'forward/fit-1', input: { report: right, cut: true } })).rejects.toMatchObject({ code: 'E_COPY_B' })

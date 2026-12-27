@@ -32,7 +32,3 @@ pub fn end_on_hangup() {
 pub fn count() -> u32 {
     COUNT.load(Ordering::SeqCst)
 }
-
-pub fn reset() {
-    COUNT.store(0, Ordering::SeqCst);
-}

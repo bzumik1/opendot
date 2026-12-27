@@ -65,6 +65,7 @@ export const judgeReport = (
 ): void => {
   if (known.mac !== null && report.mac !== known.mac) refuse('This report came from another Echo.')
   if (known.boots.includes(report.boot)) refuse('This is a start that was already reported. Restart the Echo as described and run the command again.')
+  if (expect.fitRequired && known.pair && report.uboot === known.pair.b) throw new Stop('E_COPY_B', COPY_B)
   if (report.slot !== expect.slot) refuse(`The Echo started slot ${report.slot.toUpperCase()}, expected was slot ${expect.slot.toUpperCase()}.`)
   if (report.trial !== expect.trial) refuse(expect.trial === 1 ? 'This was no trial start.' : 'The Echo is still in a trial start. Wait until it has restarted.')
   if (!expect.reasons.includes(report.reason)) refuse(`The start reason is "${report.reason}", expected was "${expect.reasons.join('" or "')}".`)
@@ -78,9 +79,6 @@ export const judgeReport = (
     refuse('The Echo started another boot image than the one that was written.')
   }
   if (!expect.fitRequired || report.uboot === (known.pair?.a ?? null)) return
-  if (known.pair && report.uboot === known.pair.b) {
-    throw new Stop('E_COPY_B', COPY_B)
-  }
   refuse(known.pair
     ? 'The report does not name the new U-Boot of copy A, so another U-Boot started the Echo. Use the way back.'
     : 'The report names a stamped U-Boot, but this session wrote one without a stamp. Use the way back.')

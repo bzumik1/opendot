@@ -38,7 +38,7 @@ const Stamped = (props: { label: string; sequence: number }): JSX.Element => (
   </section>
 )
 
-const CopyB = (): JSX.Element => (
+export const CopyB = (): JSX.Element => (
   <section class="panel" aria-labelledby="stage-title">
     <Heading>{t.copyB.title}</Heading>
     <p>{t.copyB.why}</p>

@@ -957,7 +957,7 @@ fn run_step(
 }
 
 const ONE_COPY: &str = "ONE COPY";
-const BARRED: &str = "The installation ends here. Start this program again with the word rollback and the same --session and --copy-to folders.";
+const BARRED: &str = "The installation ends here, because this Echo begins with copy B of U-Boot or has started it. Only the way back is left. Keep the service USB connection until it is done.";
 const PAIR_WARNING: &str = "The Echo does not start between the two copies, so this step is not tried out before both are written. Keep the service USB connection and the power connected. If the new U-Boot does not start, only that connection can repair the Echo.";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1079,6 +1079,10 @@ pub fn guided(
         if snap.mode == Mode::Rollback {
             return rollback(backend, opts, io);
         }
+        if snap.barred {
+            say(io, BARRED);
+            return rollback(backend, opts, io);
+        }
         let Some(def) = steps.get(snap.position) else {
             return Ok(());
         };
@@ -1102,8 +1106,8 @@ pub fn guided(
             let now = backend.snapshot();
             if now.barred {
                 show_error(io, &stop);
-                say(io, BARRED);
-                return Err(stop);
+                choice = Choice::Again;
+                continue;
             }
             choice = retry(io, &stop, &now, def.kind == "leave")?;
         } else {

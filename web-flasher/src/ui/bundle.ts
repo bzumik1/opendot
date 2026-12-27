@@ -34,7 +34,7 @@ const FLASHER = 'opendot-usb-flasher.itb'
 const SET = 'SET.sha256'
 const LIST_BYTES = 4194304
 const MOST = 5000
-const TOO_MANY = `This folder holds more than ${MOST} files. Choose the folder of the release itself.`
+const TOO_MANY = `This folder holds more than ${MOST} files and folders. Choose the folder of the release itself.`
 const SINGLES = ['uboot.fit', 'uboot']
 
 const nameOf = (path: string): string => path.slice(path.lastIndexOf('/') + 1)
@@ -196,6 +196,21 @@ export const checkSet = async (bundle: Bundle, paper: string): Promise<SetCheck>
   return { ok: true, text: `All ${set.sums.size} files of the set match its list.`, sums }
 }
 
+export const comparison = (): { drop: () => void; run: (bundle: Bundle, paper: string, done: (result: SetCheck) => void) => Promise<void> } => {
+  let turn = 0
+  return {
+    drop: () => {
+      turn += 1
+    },
+    run: async (bundle, paper, done) => {
+      turn += 1
+      const own = turn
+      const result = await checkSet(bundle, paper).catch((): SetCheck => ({ ok: false, text: 'A file of the set could not be read. Choose the folder again.', sums: {} }))
+      if (own === turn) done(result)
+    },
+  }
+}
+
 interface DropEntry {
   isFile: boolean
   isDirectory: boolean
@@ -206,7 +221,14 @@ interface DropEntry {
 
 export const droppedFiles = async (roots: DropEntry[]): Promise<{ path: string; file: File }[]> => {
   const files: { path: string; file: File }[] = []
-  const queue = [...roots]
+  const queue: DropEntry[] = []
+  let count = 0
+  const add = (part: DropEntry[]): void => {
+    count += part.length
+    if (count > MOST) throw new Stop('E_PACKAGE', TOO_MANY)
+    queue.push(...part)
+  }
+  add(roots)
   for (let entry = queue.shift(); entry; entry = queue.shift()) {
     const now = entry
     if (now.isFile && now.file) {
@@ -217,8 +239,7 @@ export const droppedFiles = async (roots: DropEntry[]): Promise<{ path: string; 
       for (;;) {
         const part = await new Promise<DropEntry[]>((done, failed) => reader.readEntries(done, failed))
         if (part.length === 0) break
-        queue.push(...part)
-        if (files.length + queue.length > MOST) throw new Stop('E_PACKAGE', TOO_MANY)
+        add(part)
       }
     }
   }

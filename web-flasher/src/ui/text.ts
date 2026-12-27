@@ -143,7 +143,7 @@ export const t = {
     power: 'Own power supply',
     steps: [
       'Unplug every other Echo and every other USB serial device. Use no hub.',
-      'Cut the power of the Echo for at least 10 seconds.',
+      'If no flasher runs on the Echo, cut its power for at least 10 seconds.',
       'Connect the USB data cable to the service USB of the Echo.',
       'Get your own method for the RAM start ready, then connect the power supply.',
     ],
@@ -211,13 +211,14 @@ export const t = {
     title: 'Help and recovery',
     now: 'Now',
     states: {
-      none: 'Nothing has been written to the Echo in this session. You can stop at any time: cut the power, start the Echo again, and it runs as before.',
+      none: 'Nothing has been written to the Echo in this session.',
       open: 'A write may still run, or it has begun and is not checked yet. Keep the power on and the cable connected.',
       ready: 'The tool has begun to write, and every write so far is checked. The way back is ready. Cut the power only when a step asks for it.',
       back: 'You are on the way back. Go on with its steps.',
       done: 'The old software runs again.',
       start: 'No session is open.',
     },
+    mayStop: 'You can stop here. Before you cut the power, be sure that no other session is writing to this Echo.',
     ask: 'What do you see?',
     cases: [
       { q: 'The tool stopped, and the Echo still has power', a: ['Do not cut the power.', 'Check the USB cable, close this help and choose "Connect to the running flasher".', 'Repeat the same step. The tool first looks at what is already on the Echo.'] },
@@ -227,7 +228,7 @@ export const t = {
       { q: 'The program does not find the Echo on USB', a: ['Use a cable that carries data, without a hub. On a Mac, allow the accessory when macOS asks.', 'Close every other program that may use the port, such as a serial terminal, adb or fastboot.', 'After a power cut the flasher is gone and must be loaded again.'] },
     ],
     dead: 'The Echo does not start any more',
-    deadClosed: ['Wait three minutes, then cut the power for 10 seconds and try once more.', 'If it still does not start, use the service USB: start U-Boot from RAM, load the flasher, and go back to the old software.'],
+    deadClosed: ['Be sure that no other session is writing to this Echo. Then wait three minutes, cut the power for 10 seconds and try once more.', 'If it still does not start, use the service USB: start U-Boot from RAM, load the flasher, and go back to the old software.'],
     deadOpen: ['Do not cut the power. While the flasher runs, the Echo does not start its own software, and a write may still run.', 'Connect to the running flasher and repeat the step. The tool tells when the power may be cut.'],
     limitTitle: 'What this tool cannot do',
     limit: 'Without the service USB connection, or without a way to start U-Boot from RAM, this tool has no recovery. It contains no exploit and cannot unlock an Echo.',

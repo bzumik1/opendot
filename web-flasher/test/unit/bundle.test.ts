@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { expect, test } from 'vitest'
 import { PACKAGE_FILES } from '../../src/core/package'
 import type { Source } from '../../src/core/store'
-import { checkSet, droppedFiles, parseSet, readBundle, type Entry } from '../../src/ui/bundle'
+import { checkSet, comparison, droppedFiles, parseSet, readBundle, type Entry } from '../../src/ui/bundle'
 
 type Files = Record<string, string>
 
@@ -105,10 +105,50 @@ test('a folder with far too many files is not read', async () => {
   const many = await readBundle(entries(Object.fromEntries(Array.from({ length: 5001 }, (_, i) => [`x/${i}`, 'x']))))
   expect(many.found).toEqual([])
   expect(many.problems.join()).toContain('5000')
+  type Root = Parameters<typeof droppedFiles>[0][number]
   let asked = 0
-  const reader = { readEntries: (done: (list: never[]) => void) => done(Array.from({ length: 100 }, () => (asked++, { isFile: true, isDirectory: false, fullPath: `/x/${asked}`, file: (give: (file: File) => void) => give(new File(['x'], 'x')) })) as never[]) }
-  await expect(droppedFiles([{ isFile: false, isDirectory: true, fullPath: '/x', createReader: () => reader }] as never)).rejects.toThrow('5000')
-  expect(asked).toBeLessThan(6000)
+  const file = (): Root => ({ isFile: true, isDirectory: false, fullPath: '/x', file: (give) => give(new File([String(++asked)], 'x')) })
+  const folder = (parts: () => Root[]): Root => ({ isFile: false, isDirectory: true, fullPath: '/d', createReader: () => ({ readEntries: (done) => done(parts()) }) })
+  const hundred = (one: () => Root): Root[] => Array.from({ length: 100 }, one)
+  await expect(droppedFiles([folder(() => hundred(file))])).rejects.toThrow('5000')
+  await expect(droppedFiles(Array.from({ length: 5001 }, file))).rejects.toThrow('5000')
+  expect(asked).toBe(0)
+  let made = 0
+  const nested = (): Root => {
+    made += 1
+    let left = 1
+    return folder(() => (left-- > 0 ? hundred(nested) : []))
+  }
+  await expect(droppedFiles([nested()])).rejects.toThrow('5000')
+  expect(made).toBeLessThan(6000)
+  expect(await droppedFiles(Array.from({ length: 5000 }, file))).toHaveLength(5000)
+})
+
+test('a comparison that is out of date changes nothing', async () => {
+  const files = signed('set/', full())
+  const paper = sum(files['set/SET.sha256'] as string)
+  const bundle = await readBundle(entries(files))
+  const late: (() => void)[] = []
+  const slow = { ...bundle, all: new Map(bundle.all) }
+  const own = slow.all.get('set/approved') as Entry
+  slow.all.set('set/approved', { ...own, source: { size: own.source.size, read: async (at, length) => { await new Promise<void>((done) => late.push(done)); return own.source.read(at, length) } } })
+  const comparing = comparison()
+  const results: string[] = []
+  const first = comparing.run(slow, paper, () => results.push('first'))
+  await expect.poll(() => late.length).toBe(1)
+  comparing.drop()
+  late.shift()?.()
+  await first
+  expect(results).toEqual([])
+  const second = comparing.run(slow, paper, () => results.push('second'))
+  await comparing.run(bundle, paper, ({ ok }) => results.push(`third ${ok}`))
+  await expect.poll(() => late.length).toBe(1)
+  late.shift()?.()
+  await second
+  expect(results).toEqual(['third true'])
+  slow.all.set('set/approved', { ...own, source: { size: own.source.size, read: async () => { throw new Error('gone') } } })
+  await comparing.run(slow, paper, ({ ok, text, sums }) => results.push(`${ok} ${text} ${Object.keys(sums).length}`))
+  expect(results[1]).toMatch(/^false A file of the set could not be read.* 0$/)
 })
 
 test('a list of the set with a strange line is refused as a whole', () => {

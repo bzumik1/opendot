@@ -69,7 +69,9 @@ pub fn run(
     out: &mut dyn Write,
 ) -> io::Result<End> {
     signal::install();
-    signal::reset();
+    if signal::count() > 0 {
+        return Ok(End::Idle);
+    }
     present_code(server, launcher, out)?;
     writeln!(out, "Keep this window open. Press Ctrl-C to end.")?;
     let mut warned = false;
@@ -98,7 +100,7 @@ pub fn run(
                 warned = true;
                 writeln!(
                     out,
-                    "A device step is running. Wait for it to end, or press Ctrl-C again to stop now."
+                    "A device step is running. The program ends when it is done. Press Ctrl-C again to stop now."
                 )?;
             }
             continue;

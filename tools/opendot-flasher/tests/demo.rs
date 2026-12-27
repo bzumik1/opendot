@@ -225,3 +225,32 @@ fn every_way_to_end_the_program_removes_the_folder_of_the_demo() {
         fs::remove_dir(&scratch).unwrap();
     }
 }
+
+#[test]
+fn a_signal_while_the_demo_starts_leaves_nothing_behind() {
+    for (round, signal) in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP]
+        .into_iter()
+        .cycle()
+        .take(9)
+        .enumerate()
+    {
+        let scratch =
+            std::env::temp_dir().join(format!("opendot-demo-early-{}-{round}", std::process::id()));
+        fs::create_dir(&scratch).unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_opendot-flasher"))
+            .args(["--demo", "--no-open"])
+            .env("TMPDIR", &scratch)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        while fs::read_dir(&scratch).unwrap().count() == 0 {
+            assert!(child.try_wait().unwrap().is_none());
+            std::thread::yield_now();
+        }
+        assert_eq!(unsafe { libc::kill(child.id() as i32, signal) }, 0);
+        assert!(child.wait().unwrap().success(), "{signal}");
+        assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0, "{signal}");
+        fs::remove_dir(&scratch).unwrap();
+    }
+}

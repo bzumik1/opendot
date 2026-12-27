@@ -3,6 +3,7 @@ use common::*;
 use opendot_flasher::core::bytes::sha;
 use opendot_flasher::core::engine::Engine;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::sync::OnceLock;
 
 fn stages() -> &'static Stages {
@@ -151,9 +152,23 @@ fn answer_after_the_cold_start(later: bool) {
         assert_eq!(engine.snapshot().at, "forward/fit-2");
         return;
     }
-    let stop = act(forged(&coded("b"))).unwrap_err();
-    assert!(stop.text.contains("copy A does not start"));
-    assert_eq!(code(act(right.clone())), "E_COPY_B");
+    let writable = |yes: bool| {
+        let mode = if yes { 0o700 } else { 0o500 };
+        fs::set_permissions(&bench.session, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    writable(false);
+    for report in [forged(&coded("b")), right.clone()] {
+        let stop = act(report).unwrap_err();
+        assert_eq!(stop.code, "E_COPY_B");
+        assert!(stop.text.contains("could not be saved"), "{stop}");
+        assert!(engine.snapshot().barred);
+    }
+    assert_eq!(bench.session_json()["barred"], false);
+    writable(true);
+    let stop = act(right.clone()).unwrap_err();
+    assert_eq!(stop.code, "E_COPY_B");
+    assert!(stop.text.ends_with("Use the way back."), "{stop}");
+    assert_eq!(bench.session_json()["barred"], true);
     drop(engine);
     let again = bench.engine().unwrap();
     let now = again.snapshot();
