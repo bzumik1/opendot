@@ -21,6 +21,7 @@ const STEPS: usize = 256;
 const SLICE_FRAMES: usize = 240;
 const BLOCK_BYTES: usize = 3_840;
 const COMPACT: u64 = 4_096;
+const TABLED_PHASES: u64 = 1_280;
 
 fn gcd(a: u64, b: u64) -> u64 {
     if b == 0 { a } else { gcd(b, a % b) }
@@ -70,6 +71,8 @@ struct Resampler {
     down: u64,
     radius: u64,
     table: Vec<f64>,
+    weights: Vec<f64>,
+    sums: Vec<f64>,
     window: Vec<f64>,
     base: u64,
     total: u64,
@@ -80,16 +83,82 @@ impl Resampler {
     fn new(rate: u32) -> Self {
         let common = gcd(FORMAT.rate.into(), rate.into());
         let (table, radius) = kernel(rate);
-        Self {
+        let mut filter = Self {
             up: u64::from(FORMAT.rate) / common,
             down: u64::from(rate) / common,
             radius,
             table,
+            weights: Vec::new(),
+            sums: Vec::new(),
             window: Vec::new(),
             base: 0,
             total: 0,
             next: 0,
+        };
+        if filter.up <= TABLED_PHASES {
+            filter.tabulate();
         }
+        filter
+    }
+
+    fn taps(&self) -> usize {
+        2 * self.radius as usize
+    }
+
+    #[inline(always)]
+    fn weight(&self, offset: i64, fraction: f64) -> Option<f64> {
+        let reach = (offset as f64 - fraction).abs() * STEPS as f64;
+        let step = reach as usize;
+        if step + 1 >= self.table.len() {
+            return None;
+        }
+        let blend = reach - step as f64;
+        Some(self.table[step] * (1.0 - blend) + self.table[step + 1] * blend)
+    }
+
+    fn tabulate(&mut self) {
+        let radius = self.radius as i64;
+        self.weights = Vec::with_capacity(self.taps() * self.up as usize);
+        self.sums = Vec::with_capacity(self.up as usize);
+        for output in 0..self.up {
+            let fraction = (output * self.down % self.up) as f64 / self.up as f64;
+            let mut sum = 0.0;
+            for offset in 1 - radius..=radius {
+                let weight = self.weight(offset, fraction).unwrap_or(0.0);
+                sum += weight;
+                self.weights.push(weight);
+            }
+            self.sums.push(sum);
+        }
+    }
+
+    fn stored(&self, row: usize, sum: f64, whole: u64) -> f64 {
+        let taps = self.taps();
+        let first = whole as i64 + 1 - self.radius as i64;
+        let skip = (-first).max(0) as usize;
+        let end = taps.min((self.total as i64 - first) as usize);
+        let heard = &self.window[(first + skip as i64 - self.base as i64) as usize..];
+        let mut signal = 0.0;
+        for (weight, sample) in self.weights[row * taps..][skip..end].iter().zip(heard) {
+            signal += weight * sample;
+        }
+        signal / sum
+    }
+
+    fn computed(&self, part: u64, whole: u64) -> f64 {
+        let fraction = part as f64 / self.up as f64;
+        let (whole, radius) = (whole as i64, self.radius as i64);
+        let (mut weights, mut signal) = (0.0, 0.0);
+        for index in whole + 1 - radius..=whole + radius {
+            let Some(weight) = self.weight(index - whole, fraction) else {
+                continue;
+            };
+            weights += weight;
+            if index >= 0 && (index as u64) < self.total {
+                signal += weight * self.window[(index as u64 - self.base) as usize];
+            }
+        }
+        signal / weights
     }
 
     fn push(&mut self, sample: f64) {
@@ -124,24 +193,13 @@ impl Resampler {
         if !ready {
             return None;
         }
-        let fraction = part as f64 / self.up as f64;
-        let (whole, radius) = (whole as i64, self.radius as i64);
-        let (mut weights, mut signal) = (0.0, 0.0);
-        for index in whole + 1 - radius..=whole + radius {
-            let reach = ((index - whole) as f64 - fraction).abs() * STEPS as f64;
-            let step = reach as usize;
-            if step + 1 >= self.table.len() {
-                continue;
-            }
-            let blend = reach - step as f64;
-            let weight = self.table[step] * (1.0 - blend) + self.table[step + 1] * blend;
-            weights += weight;
-            if index >= 0 && (index as u64) < self.total {
-                signal += weight * self.window[(index as u64 - self.base) as usize];
-            }
-        }
+        let row = (self.next % self.up) as usize;
+        let value = match self.sums.get(row) {
+            Some(&sum) => self.stored(row, sum, whole),
+            None => self.computed(part, whole),
+        };
         self.next += 1;
-        Some((signal / weights).round().clamp(-32768.0, 32767.0) as i16)
+        Some(value.round().clamp(-32768.0, 32767.0) as i16)
     }
 }
 
@@ -905,6 +963,124 @@ mod tests {
         dl2.begin(format(48_000, 1));
         assert!(dl2.write(&loud, &cancel) && !dl2.drain(&cancel));
         assert_eq!(dl2.sink.drains, 1);
+    }
+
+    fn formula(filter: &Resampler, heard: &[f64], next: u64) -> f64 {
+        let position = next * filter.down;
+        let fraction = (position % filter.up) as f64 / filter.up as f64;
+        let (whole, radius) = ((position / filter.up) as i64, filter.radius as i64);
+        let (mut weights, mut signal) = (0.0, 0.0);
+        for index in whole + 1 - radius..=whole + radius {
+            let reach = ((index - whole) as f64 - fraction).abs() * STEPS as f64;
+            let step = reach as usize;
+            if step + 1 >= filter.table.len() {
+                continue;
+            }
+            let blend = reach - step as f64;
+            let weight = filter.table[step] * (1.0 - blend) + filter.table[step + 1] * blend;
+            weights += weight;
+            if index >= 0 && (index as usize) < heard.len() {
+                signal += weight * heard[index as usize];
+            }
+        }
+        signal / weights
+    }
+
+    fn rounded(value: f64) -> i16 {
+        value.round().clamp(-32768.0, 32767.0) as i16
+    }
+
+    fn check(filter: &mut Resampler, heard: &[f64], flush: bool) {
+        loop {
+            let next = filter.next;
+            let expected = formula(filter, heard, next);
+            let Some(sample) = filter.pull(flush) else {
+                return;
+            };
+            assert_eq!(sample, rounded(expected), "{next}");
+            let row = (next % filter.up) as usize;
+            if let Some(&sum) = filter.sums.get(row) {
+                let value = filter.stored(row, sum, next * filter.down / filter.up);
+                assert_eq!(value.to_bits(), expected.to_bits(), "{next}");
+            }
+        }
+    }
+
+    fn square(count: usize) -> Vec<i16> {
+        (0..count)
+            .map(|n| if n / 37 % 2 == 0 { i16::MAX } else { i16::MIN })
+            .collect()
+    }
+
+    const UNUSUAL_RATES: [u32; 5] = [8_001, 95_999, 176_400, 191_999, 192_000];
+
+    #[test]
+    fn every_output_matches_the_direct_formula_to_the_last_bit() {
+        let signals = [
+            noise(9_000),
+            square(1_000),
+            vec![0; 300],
+            noise(0),
+            noise(1),
+            noise(2),
+            noise(60),
+        ];
+        for rate in RATES.into_iter().chain(UNUSUAL_RATES) {
+            for signal in &signals {
+                for piece in [1, 240, 5_000] {
+                    let mut filter = Resampler::new(rate);
+                    let mut heard = Vec::new();
+                    for (index, block) in signal.chunks(piece).enumerate() {
+                        if index == 2 {
+                            filter.silence();
+                            heard.fill(0.0);
+                        }
+                        for &sample in block {
+                            filter.push(f64::from(sample));
+                            heard.push(f64::from(sample));
+                        }
+                        check(&mut filter, &heard, false);
+                        filter.compact();
+                    }
+                    check(&mut filter, &heard, true);
+                    assert_eq!(filter.next as usize, frames_out(signal.len(), rate));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn only_rates_with_few_phases_keep_their_weights() {
+        for rate in RATES {
+            let filter = Resampler::new(rate);
+            assert_eq!(filter.sums.len() as u64, filter.up, "{rate}");
+            assert_eq!(filter.weights.len(), filter.sums.len() * filter.taps());
+        }
+        for rate in [8_001, 95_999, 191_999] {
+            let filter = Resampler::new(rate);
+            assert!(filter.up > TABLED_PHASES, "{rate}");
+            assert!(filter.weights.is_empty() && filter.sums.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_stream_after_a_cancelled_one_matches_the_direct_formula() {
+        let signal = noise(2_000);
+        for rate in RATES {
+            let (mut dl2, _) = adapter();
+            dl2.begin(format(rate, 1));
+            assert!(dl2.write(&bytes(&square(500)), &AtomicBool::new(false)));
+            assert!(!dl2.write(&bytes(&signal), &AtomicBool::new(true)));
+            dl2.begin(format(rate, 1));
+            let cancel = AtomicBool::new(false);
+            assert!(dl2.write(&bytes(&signal), &cancel) && dl2.drain(&cancel));
+            let filter = Resampler::new(rate);
+            let heard: Vec<f64> = signal.iter().map(|s| f64::from(*s)).collect();
+            let direct: Vec<i16> = (0..frames_out(signal.len(), rate) as u64)
+                .map(|next| rounded(formula(&filter, &heard, next)))
+                .collect();
+            assert_eq!(left(dl2.sink.segments.last().unwrap()), direct, "{rate}");
+        }
     }
 
     #[test]
