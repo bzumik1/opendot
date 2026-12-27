@@ -121,7 +121,21 @@ Two constants, one for `Ringing` and one for `Speech` and `Media`. The rule was 
 
 ### Measured
 
-Pending.
+**The open model misses the targets, so the feature stays off.** `[M]`, on a computer, 27 December 2026: Piper voices (LibriTTS, VCTK and seven single ones; the model may have been trained on some of the same speakers, which would flatter it), simulated rooms, the real melody of the agent, LibriSpeech `test-clean`. A percentage is the share of the utterances with a hit between the start of the word and 1 s after its end; the ratio is speech to echo at the microphone.
+
+| Cutoff | Quiet room | In the pause, 0 dB | Over the melody, 10 / 0 / −10 dB | 95th percentile of the delay | False hits per hour of speech (one-sided 95 % limit) |
+|---|---|---|---|---|---|
+| 128 (0.50, the model's own) | 99.7 % | 98.5 % | 94.5 / 82.5 / 41.5 % | 250 ms | 16.7 (19.8) |
+| 166 (0.65) | 99.5 % | 97.5 % | 91.5 / 79.0 / 38.0 % | 270 ms | 10.2 (12.6) |
+| 204 (0.80) | 99.2 % | 97.0 % | 87.5 / 73.0 / 32.0 % | 290 ms | 6.0 (8.0) |
+| 242 (0.95) | 97.0 % | 88.0 % | 81.5 / 54.0 / 14.5 % | 270 ms | 1.9 (3.1) |
+
+602 utterances in the quiet room, 200 for each other figure, 5.8 hours of speech. The delay is the worst of all conditions. The model also takes similar words for "stop": at 242 still "stock" in 40 of 40, "shop", "step" and "top" in 36, "drop" in 35 and "start" in 28. The sentence "stop the timer" it finds in 34 of 40 at 128 and in 15 at 242.
+
+- **By the rule both cutoffs are 242**, because no tested one meets target 6 or 8.
+- Target 1 is met in the quiet room (97.0 %) and missed in the pause of the melody (88.0 %). Targets 2 (54.0 %) and 3 are missed. Target 4 is met for the detector alone. Target 6 is missed (limit 3.1 per hour against 1), and target 8 (against 0.3) as well.
+- Target 7 is not measured: it depends on the reference veto, and there is no music in the test set.
+- Lower cutoffs reach the recall and make many more false stops, so no cutoff repairs this. It needs a model trained against similar words and with the melody mixed in, by an open recipe like that of the [wake word](wake-word.md), and probably an echo canceller for the low ratios.
 
 ## Parts
 
