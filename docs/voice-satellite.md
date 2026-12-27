@@ -43,7 +43,7 @@ Checked on 2026-12-19 against the message descriptors and client code of aioesph
 | `VoiceAssistantConfigurationRequest` / `Response` | 121 / 122 | both | answered empty: no wake words to choose from. With `--wake-audio` the wake word and whether it is on |
 | `VoiceAssistantSetConfiguration` | 123 | from the client | switches the wake word on or off, only with `--wake-audio` ([wake-word-ha-nextgen.md](wake-word-ha-nextgen.md#protocol)) |
 
-`DeviceInfoResponse` field 17 advertises `VOICE_ASSISTANT` (1) and `API_AUDIO` (4) only. With the software output of [announcements.md](announcements.md#the-voice-satellite) it also advertises `ANNOUNCE` (16), with `--timers` `TIMERS` (8), and with `--wake-audio` `WAKE_WORD_AUDIO` (128). `START_CONVERSATION` (32) is advertised only with `--follow-up` ([follow-up conversation](#follow-up-conversation)). `SPEAKER` is never advertised; `VoiceAssistantAudio` from the client is ignored, and so are announcements without that output and timer messages without `--timers`.
+`DeviceInfoResponse` field 17 advertises `VOICE_ASSISTANT` (1) and `API_AUDIO` (4) only. With the software output of [announcements.md](announcements.md#the-voice-satellite) it also advertises `ANNOUNCE` (16), with `--timers` `TIMERS` (8), and with `--wake-audio` `WAKE_WORD_AUDIO` (128). `START_CONVERSATION` (32) is advertised only with `--follow-up` ([follow-up conversation](#follow-up-conversation)). `SPEAKER` (2) is advertised only with `--answer-way connection` ([answers over the connection](announcements.md#answers-over-the-connection)); without it `VoiceAssistantAudio` from the client is ignored. Announcements without that output and timer messages without `--timers` are ignored too.
 
 **Subscribe flag.** `api.proto` names 1 as the API audio flag of message 89, while aioesphomeapi sends 4. The agent takes either. A subscription with neither flag would need UDP audio and is ignored.
 
@@ -96,6 +96,8 @@ If the connection is lost before the run is over, no late message follows on the
 Every voice profile exposes the read-only diagnostic text sensor **Voice notice** (`voice_notice`), including builds without simulated peripherals. If the agent cancels a run or loses its client after sending audio, the value changes from `none` to `The last request was cancelled, check its result`. Check the target device before repeating a command. Home Assistant may already have acted on part of the sentence.
 
 The notice survives unmuting, a refused start and a client reconnect. A new subscriber receives the current value. The next accepted request clears it. The agent stores only a flag in memory, so a restart also clears it. A cancellation before the first frame leaves no warning. The default service without voice still exposes only uptime.
+
+A second diagnostic text sensor, **Announcement notice**, comes with the player and says why the last announcement [could not play](announcements.md#an-announcement-without-a-working-https-address).
 
 ### A client that stops taking audio
 
@@ -233,7 +235,7 @@ The two mute trials of the same day ([#1 comment](https://github.com/bzumik1/ope
 ## Later work
 
 - **Microphone** (#28): a second `AudioSource` behind a new `--voice` value. The source is created at `start` and dropped at every stop, mute or end of the audio, which is where a capture device would open and close. `read` runs under the voice lock, so it must not block; a capture thread with a small ring buffer has to sit behind it. The hardware mute state has to drive `mute`, with `unknown` when it cannot be read.
-- **`media_player`** (#26): the entity with volume and mute is described in [voice-peripherals.md](voice-peripherals.md). Home Assistant takes the format for spoken answers from the device's media player as long as `SPEAKER` is not advertised, and the URL arrives in `TTS_END`. Playback goes over HTTP, not this connection, and reaches a software output only ([announcements.md](announcements.md)). The microphone and the output are never open together; interrupting an answer by voice needs echo cancellation and is undecided.
+- **`media_player`** (#26): the entity with volume and mute is described in [voice-peripherals.md](voice-peripherals.md). Home Assistant takes the format for spoken answers from the device's media player as long as `SPEAKER` is not advertised, and the URL arrives in `TTS_END`. By default playback goes over HTTP, not this connection ([the other way](announcements.md#answers-over-the-connection)), and reaches a software output only ([announcements.md](announcements.md)). The microphone and the output are never open together; interrupting an answer by voice needs echo cancellation and is undecided.
 - **mDNS**: nothing in the voice protocol depends on it, and no advertisement is added here. Voice support is announced only in `DeviceInfoResponse`, so a later `_esphomelib._tcp` record needs no voice field.
 - Continued conversation.
 

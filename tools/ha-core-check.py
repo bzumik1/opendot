@@ -57,7 +57,11 @@ ENTITIES = {
     "wake_word_2",
 }
 WAKE_WORD_STATES = {"wake_word": "unavailable", "wake_word_2": "unavailable"}
-PLAYER_ENTITIES = {"0/media_player/Announcer", "0/binary_sensor/Output problem"}
+PLAYER_ENTITIES = {
+    "0/media_player/Announcer",
+    "0/binary_sensor/Output problem",
+    "0/text_sensor/Announcement notice",
+}
 CONFIGURATION = """\
 homeassistant:
   name: OpenDot test

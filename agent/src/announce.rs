@@ -5,12 +5,12 @@ mod deck;
 
 use crate::{
     chime,
-    http_source::{self, Body, Limits, Origin, Refusal},
-    output::{Activity, Order, Output, Playback, Transport},
+    http_source::{self, Body, Limits, Origin, Refusal, plain_to_another_machine},
+    output::{Activity, Notice, Order, Output, Playback, Transport},
     pcm::{Attenuated, Format, Sink},
-    speech::{Completion, End, Speaker},
+    speech::{Completion, End, Feed, Speaker},
     timers::{Chimer, Sound, Started},
-    wav::{DecodeError, Decoder},
+    wav::{DecodeError, Decoder, WavError},
 };
 use std::{
     f64::consts::PI,
@@ -344,6 +344,17 @@ impl Shared {
         self.changed.notify_all();
     }
 
+    fn note_announcement(&self, report: &Report) {
+        match &report.outcome {
+            Outcome::Failed(reason) if reason == WavError::NotWav.describe() => {
+                self.output.set_notice(Notice::NotWav);
+                eprintln!("announce: the announcement was not played, it was not WAV audio");
+            }
+            _ if report.frames > 0 => self.output.set_notice(Notice::None),
+            _ => {}
+        }
+    }
+
     fn started(&self, id: u64) {
         let mut state = self.lock();
         if state.current.as_ref().is_some_and(|job| job.id == id) {
@@ -461,6 +472,13 @@ impl Player {
         Err(refusal.describe())
     }
 
+    fn report_refused(&self, url: &str) {
+        if plain_to_another_machine(url) {
+            self.shared.output.set_notice(Notice::NoHttps);
+            eprintln!("announce: not played, there is no working HTTPS address for it");
+        }
+    }
+
     fn refuse_broken(&self) -> Result<(), String> {
         if self.shared.healthy() {
             Ok(())
@@ -486,6 +504,9 @@ impl Player {
                 let shared = &worker.0;
                 let report = task.run(shared);
                 log_end(&report);
+                if task.sound.is_none() && task.answer.is_none() {
+                    shared.note_announcement(&report);
+                }
                 let end = match report.outcome {
                     Outcome::Finished => End::Played,
                     Outcome::Failed(_) if report.frames == 0 => End::Unheard,
@@ -569,7 +590,7 @@ impl Player {
 impl Player {
     fn begin(&self, url: &str, order: Order) -> Result<(), String> {
         self.refuse_broken()?;
-        let target = self.admit(url)?;
+        let target = self.admit(url).inspect_err(|_| self.report_refused(url))?;
         let worker = self.worker()?;
         let job = self.replace(Part::Speech).ok_or(STOPPING)?;
         if (self.listening)() {
@@ -614,6 +635,13 @@ impl Playback for Player {
         state.deck.end();
         self.shared.take(&mut state, |_| true, Outcome::Stopped);
         self.shared.publish(&state);
+    }
+}
+
+#[cfg(test)]
+impl Player {
+    pub(crate) fn notice(&self) -> Notice {
+        self.shared.output.notice()
     }
 }
 
@@ -677,7 +705,13 @@ impl Player {
         self.refuse_broken()?;
         let targets = urls
             .iter()
-            .map(|url| self.admit(url))
+            .map(|url| {
+                self.admit(url).inspect_err(|_| {
+                    if answer.is_none() {
+                        self.report_refused(url);
+                    }
+                })
+            })
             .collect::<Result<Vec<_>, _>>()?;
         let worker = self.worker()?;
         let job = self.replace(Part::Speech).ok_or(STOPPING)?;
@@ -686,11 +720,11 @@ impl Player {
             sound: None,
             cue: false,
             targets,
-            answer,
             limits: match answer {
                 Some(true) => self.early,
                 _ => self.limits,
             },
+            answer: answer.map(Answer::Address),
             order,
             job,
         };
@@ -712,6 +746,25 @@ impl Speaker for Player {
         done: Completion,
     ) -> Result<u64, String> {
         self.say(&[url], Some(early), order, done)
+    }
+
+    fn stream(&self, order: Order, done: Completion) -> Result<(u64, Box<dyn Feed>), String> {
+        self.refuse_broken()?;
+        let worker = self.worker()?;
+        let job = self.replace(Part::Speech).ok_or(STOPPING)?;
+        let id = job.id;
+        let (queue, feed) = answer::fed(self.early);
+        let task = Task {
+            sound: None,
+            cue: false,
+            targets: Vec::new(),
+            answer: Some(Answer::Fed(queue)),
+            limits: self.early,
+            order,
+            job,
+        };
+        self.spawn(worker, task, Some(done))?;
+        Ok((id, feed))
     }
 
     fn hush(&self, id: u64) {
@@ -754,11 +807,16 @@ struct Target {
     path: String,
 }
 
+enum Answer {
+    Address(bool),
+    Fed(Arc<answer::Queue>),
+}
+
 struct Task {
     sound: Option<Sound>,
     cue: bool,
     targets: Vec<Target>,
-    answer: Option<bool>,
+    answer: Option<Answer>,
     limits: Limits,
     order: Order,
     job: Job,
@@ -839,8 +897,14 @@ impl Task {
         if let Some(sound) = self.sound {
             return self.synthesized(sink, report, pending, sound);
         }
-        if let Some(early) = self.answer {
-            return answer::play(self, early, shared, sink, report, pending);
+        match &self.answer {
+            Some(Answer::Address(early)) => {
+                return answer::play(self, *early, shared, sink, report, pending);
+            }
+            Some(Answer::Fed(queue)) => {
+                return answer::play_fed(self, queue, shared, sink, report, pending);
+            }
+            None => {}
         }
         let mut targets = self.targets.iter();
         if self.cue
@@ -3461,6 +3525,7 @@ pub(crate) mod tests {
             client.expect(output::PROBLEM_STATE_RESPONSE),
             problem(failed)
         );
+        client.expect(output::NOTICE_STATE_RESPONSE);
         client.expect(output::STATE_RESPONSE);
         client
     }
@@ -3562,5 +3627,107 @@ pub(crate) mod tests {
         no_problem_before_the_pong(&mut client);
         subscribe_to_problem(addr, false);
         drop(hold);
+    }
+
+    #[test]
+    fn a_plain_http_address_of_another_machine_is_reported_until_an_announcement_plays() {
+        let far = "http://192.0.2.7:8123/announce/x.wav";
+        let near = "http://127.0.0.1:1/elsewhere/x.wav";
+        let secure = "https://ha.example/announce/x.wav";
+        let good = wav(pcm(960));
+        let h = harness(good.addr);
+        let player = &h.player;
+        for url in [near, secure] {
+            assert!(player.announce(url, Order::now()).is_err());
+            assert!(player.play(url, Order::now()).is_err());
+            assert!(
+                player
+                    .speak(&[url], Order::now(), ticket().completion())
+                    .is_err()
+            );
+            assert_eq!(player.notice(), Notice::None, "{url}");
+        }
+        let answered = player.answer(far, false, Order::now(), ticket().completion());
+        assert!(answered.is_err());
+        assert_eq!(player.notice(), Notice::None);
+        let refusals: [&dyn Fn() -> bool; 4] = [
+            &|| player.announce(far, Order::now()).is_err(),
+            &|| player.play(far, Order::now()).is_err(),
+            &|| player.enqueue(far, Order::now()).is_err(),
+            &|| {
+                let done = ticket().completion();
+                player.speak(&[far], Order::now(), done).is_err()
+            },
+        ];
+        for refused in refusals {
+            player.shared.output.set_notice(Notice::None);
+            assert!(refused());
+            assert_eq!(player.notice(), Notice::NoHttps);
+        }
+        let done = ticket();
+        player
+            .speak(&[&url(good.addr)], Order::now(), done.completion())
+            .unwrap();
+        assert!(played(&done));
+        assert_eq!(player.notice(), Notice::None);
+    }
+
+    #[test]
+    fn an_announcement_that_is_not_wav_is_reported_until_one_plays() {
+        let mp3 = serve(|mut s| {
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\nID3\x04\0\0\0\0\0\0\0\0\0");
+        });
+        let good = wav(pcm(960));
+        let log = Arc::new(Log::default());
+        let gate = Arc::new(Gate::default());
+        gate.release();
+        let player = logged_player(
+            &[mp3.addr, good.addr],
+            Brittle::new(&log, Fault::Never, &gate),
+        );
+        for (source, plays, notice) in [
+            (mp3.addr, false, Notice::NotWav),
+            (good.addr, true, Notice::None),
+        ] {
+            let done = ticket();
+            player
+                .speak(&[&url(source)], Order::now(), done.completion())
+                .unwrap();
+            assert_eq!(played(&done), plays);
+            assert_eq!(player.notice(), notice);
+            wait_quiet(&player);
+        }
+    }
+
+    #[test]
+    fn the_announcement_notice_reaches_home_assistant_when_it_changes() {
+        let gate = Arc::new(Gate::default());
+        gate.release();
+        let (player, addr) = serve_api(logged_player(
+            &[dead_origin()],
+            Brittle::new(&Arc::new(Log::default()), Fault::Never, &gate),
+        ));
+        let state = |notice| output::notice_state(fnv1_hash(output::NOTICE_OBJECT_ID), notice);
+        let mut client = subscribe_to_problem(addr, false);
+        assert!(
+            player
+                .announce("http://192.0.2.7:8123/x.wav", Order::now())
+                .is_err()
+        );
+        assert_eq!(
+            client.expect(output::NOTICE_STATE_RESPONSE),
+            state(Notice::NoHttps)
+        );
+        let mut late = NoiseClient::connect(addr);
+        late.handshake(KEY).unwrap();
+        late.send(1, &[]);
+        late.expect(2);
+        late.send(20, &[]);
+        late.expect(25);
+        late.expect(output::PROBLEM_STATE_RESPONSE);
+        assert_eq!(
+            late.expect(output::NOTICE_STATE_RESPONSE),
+            state(Notice::NoHttps)
+        );
     }
 }

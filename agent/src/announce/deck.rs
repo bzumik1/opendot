@@ -114,7 +114,9 @@ impl Player {
         if url.len() > MAX_URL_BYTES {
             return Err("the URL is too long".into());
         }
-        let entry = self.admit_media(url, order)?;
+        let entry = self
+            .admit_media(url, order)
+            .inspect_err(|_| self.report_refused(url))?;
         let mut handles = self.shared.handles();
         super::reap(&mut handles, &self.shared);
         let mut state = self.shared.lock();

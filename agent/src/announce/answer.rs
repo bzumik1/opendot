@@ -3,6 +3,7 @@ use crate::{
     http_source::{self, Limits, Refusal},
     output::Order,
     pcm::{Format, Sink},
+    speech::Feed,
     wav::{DecodeError, Decoder},
 };
 use std::{
@@ -27,6 +28,11 @@ const MARGIN: Duration = Duration::from_millis(20);
 const AHEAD: Duration = Duration::from_millis(50);
 const REFILL: Duration = Duration::from_millis(300);
 const SLICE: Duration = Duration::from_millis(5);
+const FED_FORMAT: Format = Format {
+    rate: 16_000,
+    channels: 1,
+};
+const FED_BYTES: usize = 1024 * 1024;
 
 fn bytes(format: Format, length: Duration) -> usize {
     let frames = u128::from(format.rate) * length.as_millis() / 1000;
@@ -46,6 +52,7 @@ struct Fill {
     first: Option<Instant>,
     end: Option<Result<(), String>>,
     closed: bool,
+    deadline: Option<Instant>,
 }
 
 impl Fill {
@@ -55,10 +62,20 @@ impl Fill {
             None => self.pcm.len().saturating_sub(held),
         }
     }
+
+    fn finish(&mut self, end: Result<(), &str>) {
+        self.end.get_or_insert_with(|| end.map_err(str::to_owned));
+    }
+
+    fn expire(&mut self) {
+        if self.deadline.is_some_and(|limit| Instant::now() >= limit) {
+            self.finish(Err("the sound from Home Assistant stalled"));
+        }
+    }
 }
 
 #[derive(Default)]
-struct Queue {
+pub(super) struct Queue {
     fill: Mutex<Fill>,
     changed: Condvar,
 }
@@ -95,11 +112,79 @@ impl Queue {
         true
     }
 
+    fn offer(&self, block: &[u8], stall: Duration) -> bool {
+        let mut fill = self.lock();
+        fill.expire();
+        if fill.closed || fill.end.is_some() {
+            return false;
+        }
+        let kept = fill.pcm.len() + block.len() <= fill.limit;
+        if kept {
+            let now = Instant::now();
+            fill.first.get_or_insert(now);
+            fill.deadline = Some(now + stall);
+            fill.pcm.extend(block);
+        } else {
+            fill.finish(Err("the sound came faster than it can be played"));
+        }
+        self.changed.notify_all();
+        kept
+    }
+
+    fn settle(&self, end: impl FnOnce(&Fill) -> Result<(), &'static str>) {
+        let mut fill = self.lock();
+        let end = end(&fill);
+        fill.finish(end);
+        self.changed.notify_all();
+    }
+
     fn take(&self, mut fill: MutexGuard<'_, Fill>, count: usize) -> Vec<u8> {
         let piece = fill.pcm.drain(..count).collect();
         self.changed.notify_all();
         piece
     }
+}
+
+struct Fed {
+    queue: Arc<Queue>,
+    stall: Duration,
+}
+
+impl Feed for Fed {
+    fn push(&self, pcm: &[u8]) -> bool {
+        self.queue.offer(pcm, self.stall)
+    }
+
+    fn end(self: Box<Self>) {
+        self.queue.settle(|fill| match fill.first {
+            Some(_) => Ok(()),
+            None => Err("no audio in the stream"),
+        });
+    }
+}
+
+impl Drop for Fed {
+    fn drop(&mut self) {
+        self.queue
+            .settle(|_| Err("the sound from Home Assistant stopped"));
+    }
+}
+
+pub(super) fn fed(limits: Limits) -> (Arc<Queue>, Box<dyn Feed>) {
+    let queue = Arc::new(Queue::default());
+    let now = Instant::now();
+    *queue.lock() = Fill {
+        format: Some(FED_FORMAT),
+        limit: FED_BYTES,
+        response: Some(now),
+        deadline: Some(now + limits.response),
+        ..Fill::default()
+    };
+    let feed = Fed {
+        queue: Arc::clone(&queue),
+        stall: limits.stall,
+    };
+    (queue, Box::new(feed))
 }
 
 struct Reader {
@@ -265,6 +350,7 @@ impl Line<'_> {
                 if self.cancelled() {
                     return Ok(());
                 }
+                fill.expire();
                 let now = Instant::now();
                 let limit = *dry.get_or_insert_with(|| {
                     let empty = self.until.checked_sub(MARGIN).unwrap_or(now);
@@ -303,7 +389,8 @@ impl Line<'_> {
         let enough = bytes(self.format, REFILL);
         let mut resumed: Option<Instant> = None;
         while !self.cancelled() {
-            let fill = queue.lock();
+            let mut fill = queue.lock();
+            fill.expire();
             let queued = fill.pcm.len();
             if queued > 0 {
                 resumed.get_or_insert_with(Instant::now);
@@ -336,12 +423,43 @@ pub(super) fn play(
         return Ok(());
     };
     let reading = Reading::start(task, target, early)?;
-    let queue = &reading.queue;
+    sound(task, &reading.queue, shared, sink, report, pending)
+}
+
+struct Closing<'a>(&'a Queue);
+
+impl Drop for Closing<'_> {
+    fn drop(&mut self) {
+        self.0.lock().closed = true;
+    }
+}
+
+pub(super) fn play_fed(
+    task: &Task,
+    queue: &Queue,
+    shared: &Shared,
+    sink: &mut (dyn Sink + Send),
+    report: &mut Report,
+    pending: &mut bool,
+) -> Result<(), String> {
+    let _closing = Closing(queue);
+    sound(task, queue, shared, sink, report, pending)
+}
+
+fn sound(
+    task: &Task,
+    queue: &Queue,
+    shared: &Shared,
+    sink: &mut (dyn Sink + Send),
+    report: &mut Report,
+    pending: &mut bool,
+) -> Result<(), String> {
     let mut fill = queue.lock();
     loop {
         if task.job.cancelled() {
             return Ok(());
         }
+        fill.expire();
         let enough = |format| fill.pcm.len() >= bytes(format, FIRST);
         let waited = fill.first.is_some_and(|first| first.elapsed() >= FIRST);
         if fill.end.is_some() || fill.format.is_some_and(enough) || waited {

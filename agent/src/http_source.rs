@@ -168,6 +168,24 @@ pub fn split_url<'a>(text: &'a str, scheme: &str) -> Option<(&'a str, &'a str)> 
     (!host.contains('@')).then_some((host, path))
 }
 
+pub fn plain_to_another_machine(url: &str) -> bool {
+    let Some(rest) = url
+        .get(..PLAIN.len())
+        .filter(|scheme| scheme.eq_ignore_ascii_case(PLAIN))
+        .map(|_| &url[PLAIN.len()..])
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    let name = match host.strip_prefix('[') {
+        Some(inner) => inner.split(']').next().unwrap_or_default(),
+        None => host.split(':').next().unwrap_or_default(),
+    };
+    !(name.eq_ignore_ascii_case("localhost")
+        || name.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback()))
+}
+
 fn literal(host: &str) -> Option<SocketAddr> {
     let (ip, port) = if let Some(inner) = host.strip_prefix('[') {
         let (ip, port) = inner.split_once("]:")?;
@@ -796,6 +814,31 @@ pub mod tests {
         sync::mpsc,
         thread::{self, JoinHandle},
     };
+
+    #[test]
+    fn only_plain_http_to_another_machine_counts_as_without_https() {
+        for url in [
+            "http://192.0.2.7:8123/api/tts_proxy/x.wav",
+            "HTTP://ha.example/x.wav",
+            "http://[2001:db8::1]:8123/x.wav",
+            "http://user@192.0.2.7/x.wav",
+            "http://localhost.example/x.wav",
+            "http://127.0.0.1@192.0.2.7/x.wav",
+        ] {
+            assert!(plain_to_another_machine(url), "{url}");
+        }
+        for url in [
+            "http://127.0.0.1:8123/x.wav",
+            "http://localhost/x.wav",
+            "http://[::1]:8123/x.wav",
+            "https://192.0.2.7/x.wav",
+            "media-source://media_source/local/x.wav",
+            "http:/x",
+            "",
+        ] {
+            assert!(!plain_to_another_machine(url), "{url}");
+        }
+    }
 
     pub struct Script {
         pub addr: SocketAddr,

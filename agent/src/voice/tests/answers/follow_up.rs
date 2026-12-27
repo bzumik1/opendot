@@ -5,13 +5,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 const PHRASE: &str = "Okay Nabu";
 const STOP_REQUEST: &[u8] = &[];
 
-struct Keeper {
+pub(super) struct Keeper {
     stop: Arc<AtomicBool>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
 impl Keeper {
-    fn new(voice: &Arc<Voice>) -> Self {
+    pub(super) fn new(voice: &Arc<Voice>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let (voice, stopped) = (Arc::clone(voice), Arc::clone(&stop));
         let thread = thread::spawn(move || {

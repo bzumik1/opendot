@@ -506,6 +506,7 @@ impl<'a> Connection<'a> {
             };
             self.flush()?;
             step.writable |= self.report_problem()?;
+            step.writable |= self.report_notice()?;
             step.writable |= self.report_output()?;
             step.writable |= self.report_diagnostics()?;
             self.flush()?;
@@ -698,6 +699,30 @@ impl<'a> Connection<'a> {
     }
 
     #[cfg(not(feature = "media-output"))]
+    fn report_notice(&mut self) -> io::Result<bool> {
+        Ok(false)
+    }
+
+    #[cfg(feature = "media-output")]
+    fn report_notice(&mut self) -> io::Result<bool> {
+        if self.config.player.is_none() {
+            return Ok(false);
+        }
+        let Some(notice) = self.output.as_ref().and_then(output::Link::pending_notice) else {
+            return Ok(false);
+        };
+        if !self.writable()? {
+            return Ok(true);
+        }
+        let state = output::notice_state(fnv1_hash(output::NOTICE_OBJECT_ID), notice);
+        self.send(output::NOTICE_STATE_RESPONSE, &state)?;
+        if let Some(link) = &mut self.output {
+            link.notice_reported(notice);
+        }
+        Ok(false)
+    }
+
+    #[cfg(not(feature = "media-output"))]
     fn report_output(&mut self) -> io::Result<bool> {
         Ok(false)
     }
@@ -810,7 +835,7 @@ impl<'a> Connection<'a> {
             PING_REQUEST => self.send(PING_RESPONSE, &[])?,
             PING_RESPONSE if self.keepalive_unanswered => self.keepalive_unanswered = false,
             DEVICE_INFO_REQUEST => {
-                let features = self.voice.as_ref().map_or(0, |link| link.voice.features());
+                let features = self.voice.as_ref().map_or(0, |link| link.features());
                 let response = device_info(&self.config.identity, features);
                 self.send(DEVICE_INFO_RESPONSE, &response)?;
             }
@@ -844,6 +869,8 @@ impl<'a> Connection<'a> {
                     if plays {
                         let key = fnv1_hash(output::PROBLEM_OBJECT_ID);
                         self.send(output::LIST_PROBLEM_RESPONSE, &output::problem_entity(key))?;
+                        let key = fnv1_hash(output::NOTICE_OBJECT_ID);
+                        self.send(output::LIST_NOTICE_RESPONSE, &output::notice_entity(key))?;
                     }
                 }
                 if let Some(link) = &self.diagnostics {

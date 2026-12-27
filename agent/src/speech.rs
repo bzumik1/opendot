@@ -5,10 +5,18 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
+pub trait Feed: Send {
+    fn push(&self, pcm: &[u8]) -> bool;
+    fn end(self: Box<Self>);
+}
+
 pub trait Speaker: Send + Sync {
     fn speak(&self, urls: &[&str], order: Order, done: Completion) -> Result<u64, String>;
     fn answer(&self, url: &str, _: bool, order: Order, done: Completion) -> Result<u64, String> {
         self.speak(&[url], order, done)
+    }
+    fn stream(&self, _: Order, _: Completion) -> Result<(u64, Box<dyn Feed>), String> {
+        Err("this output cannot play sound from the connection".into())
     }
     fn hush(&self, id: u64);
     fn interrupt(&self);

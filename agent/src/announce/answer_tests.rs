@@ -8,7 +8,7 @@ use super::{
 use crate::{
     http_source::tests::{origin, quick, serve},
     output::Output,
-    speech::{End, Speaker, Ticket},
+    speech::{End, Feed, Speaker, Ticket},
     wav::tests::header,
 };
 use std::{io::Write, net::TcpStream, sync::mpsc};
@@ -557,4 +557,92 @@ fn the_queue_holds_two_seconds_and_never_more_than_its_limit() {
         queue.changed.notify_all();
         pushing.join().unwrap();
     }
+}
+
+fn fed_bench(response: u64, stall: u64) -> Bench {
+    let mut bench = bench(&[]);
+    bench.player.early.response = Duration::from_millis(response);
+    bench.player.early.stall = Duration::from_millis(stall);
+    bench
+}
+
+fn stream(bench: &Bench) -> (Box<dyn Feed>, Arc<Ticket>) {
+    let ticket = ticket();
+    let (_, feed) = bench
+        .player
+        .stream(Order::now(), ticket.completion())
+        .unwrap();
+    (feed, ticket)
+}
+
+#[test]
+fn a_stream_that_never_starts_is_given_up() {
+    let bench = fed_bench(100, 3000);
+    let (feed, ticket) = stream(&bench);
+    let started = Instant::now();
+    let report = bench.settle();
+    assert!(started.elapsed() < Duration::from_millis(1000));
+    assert_eq!(ticket.end(), Some(End::Unheard));
+    assert_eq!(
+        outcome_failed(&report),
+        "the sound from Home Assistant stalled"
+    );
+    assert!(!feed.push(&[1, 0]));
+    assert!(bench.samples().is_empty());
+}
+
+#[test]
+fn a_stream_that_stops_sending_plays_what_came_and_breaks_off() {
+    let bench = fed_bench(3000, 200);
+    let (feed, ticket) = stream(&bench);
+    for block in wire(&tone(span(200))).chunks(1024) {
+        assert!(feed.push(block));
+    }
+    let started = Instant::now();
+    let report = bench.settle();
+    assert!(started.elapsed() < Duration::from_millis(1100));
+    assert_eq!(ticket.end(), Some(End::Broken));
+    assert_eq!(
+        outcome_failed(&report),
+        "the sound from Home Assistant stalled"
+    );
+    assert_eq!(report.frames, span(200) as u64);
+}
+
+#[test]
+fn a_stream_that_ends_without_a_sample_or_goes_away_is_reported() {
+    let bench = fed_bench(3000, 3000);
+    let (feed, ticket) = stream(&bench);
+    feed.end();
+    assert_eq!(outcome_failed(&bench.settle()), "no audio in the stream");
+    assert_eq!(ticket.end(), Some(End::Unheard));
+    let (feed, ticket) = stream(&bench);
+    assert!(feed.push(&[1, 0, 2, 0]));
+    drop(feed);
+    assert_eq!(
+        outcome_failed(&bench.settle()),
+        "the sound from Home Assistant stopped"
+    );
+    assert_eq!(ticket.end(), Some(End::Broken));
+}
+
+#[test]
+fn a_stream_faster_than_playback_is_refused_without_waiting() {
+    let (queue, feed) = fed(quick());
+    let block = [0u8; 4096];
+    let started = Instant::now();
+    let mut taken = 0;
+    while feed.push(&block) {
+        taken += block.len();
+        assert!(taken <= FED_BYTES);
+    }
+    assert_eq!(taken, FED_BYTES);
+    assert!(started.elapsed() < Duration::from_secs(1));
+    assert!(!feed.push(&block[..2]));
+    let fill = queue.lock();
+    assert_eq!(fill.pcm.len(), FED_BYTES);
+    assert_eq!(
+        fill.end,
+        Some(Err("the sound came faster than it can be played".into()))
+    );
 }

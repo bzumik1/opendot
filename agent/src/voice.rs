@@ -9,10 +9,14 @@ use crate::{
     speech::{End, Speaker, Ticket},
 };
 mod follow_up;
+#[cfg(feature = "announce")]
+mod stream;
 
 #[cfg(feature = "announce")]
 use follow_up::EVENT_INTENT_END;
 use follow_up::{EVENT_STT_VAD_START, FollowUp};
+#[cfg(feature = "announce")]
+use std::sync::atomic::AtomicBool;
 use std::{
     fmt,
     io::{self, BufRead, ErrorKind, Read, Write},
@@ -22,6 +26,8 @@ use std::{
     sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError},
     time::{Duration, Instant},
 };
+#[cfg(feature = "announce")]
+use stream::{EVENT_STREAM_END, EVENT_STREAM_START, FEATURE_SPEAKER};
 
 const PING_REQUEST: u32 = 7;
 const PING_RESPONSE: u32 = 8;
@@ -477,6 +483,8 @@ impl Default for Timing {
 struct Client {
     id: u64,
     wake_audio: bool,
+    #[cfg(feature = "announce")]
+    streams: bool,
     waker: Arc<UnixStream>,
 }
 
@@ -578,6 +586,10 @@ struct Inner {
     url: Option<Option<String>>,
     #[cfg(feature = "announce")]
     early: bool,
+    #[cfg(feature = "announce")]
+    stream: Option<stream::Stream>,
+    #[cfg(feature = "announce")]
+    discarded: u32,
     unanswered: bool,
     ended: bool,
     started: bool,
@@ -727,6 +739,10 @@ impl Inner {
 
     fn cancel(&mut self, why: &str) -> bool {
         self.disarm(why);
+        #[cfg(feature = "announce")]
+        if self.stream.as_ref().is_some_and(|stream| !stream.playing()) {
+            self.drop_stream();
+        }
         let phase = match self.phase {
             Phase::Idle | Phase::Aborting | Phase::Draining { .. } | Phase::Retiring { .. } => {
                 return false;
@@ -859,6 +875,7 @@ impl Inner {
         {
             self.url = None;
             self.early = false;
+            self.drop_stream();
         }
     }
 
@@ -1029,7 +1046,8 @@ impl Inner {
         let Some(speech) = &mut self.speech else {
             return;
         };
-        let (Some(limit), Some(end)) = (speech.limit, speech.ticket.end()) else {
+        let limit = speech.limit.filter(|_| speech.early);
+        let (Some(limit), Some(end)) = (limit, speech.ticket.end()) else {
             return;
         };
         speech.limit = None;
@@ -1220,6 +1238,8 @@ pub struct Voice {
     observer: OnceLock<Observer>,
     #[cfg(feature = "announce")]
     speaker: OnceLock<Arc<dyn Speaker>>,
+    #[cfg(feature = "announce")]
+    streams: AtomicBool,
     timers: OnceLock<Arc<Timers>>,
     wake_word: OnceLock<WakeWord>,
     closing: OnceLock<Instant>,
@@ -1282,6 +1302,10 @@ impl Voice {
                 url: None,
                 #[cfg(feature = "announce")]
                 early: false,
+                #[cfg(feature = "announce")]
+                stream: None,
+                #[cfg(feature = "announce")]
+                discarded: 0,
                 unanswered: false,
                 ended: false,
                 started: false,
@@ -1304,6 +1328,8 @@ impl Voice {
             observer: OnceLock::new(),
             #[cfg(feature = "announce")]
             speaker: OnceLock::new(),
+            #[cfg(feature = "announce")]
+            streams: AtomicBool::new(false),
             timers: OnceLock::new(),
             wake_word: OnceLock::new(),
             closing: OnceLock::new(),
@@ -1452,7 +1478,13 @@ impl Voice {
         let mut inner = self.lock();
         inner.follow_answer(Instant::now(), self.timing.end);
         if !self.takes_answer(&inner, id) {
+            if inner.owned_by(id) {
+                inner.drop_stream();
+            }
             return Ok(());
+        }
+        if inner.owner.as_ref().is_some_and(|owner| owner.streams) {
+            return self.answer_stream(&mut inner, payload, order);
         }
         let url = answer_url(payload)?;
         if let Some(speech) = inner.speech.as_mut().filter(|speech| speech.early) {
@@ -1596,11 +1628,12 @@ impl Voice {
             }
             Err(reason) => {
                 eprintln!("voice: the announcement is not played, {reason}");
-                self.hush(&inner);
+                self.hush(&mut inner);
                 follows = false;
                 0
             }
         };
+        inner.drop_stream();
         inner.responding = true;
         inner.speech = Some(Speech {
             id,
@@ -1617,10 +1650,11 @@ impl Voice {
     }
 
     #[cfg(feature = "announce")]
-    fn hush(&self, inner: &Inner) {
+    fn hush(&self, inner: &mut Inner) {
         if let (Some(speaker), Some(speech)) = (self.speaker.get(), &inner.speech) {
             speaker.hush(speech.id);
         }
+        inner.drop_stream();
     }
 
     #[cfg(feature = "announce")]
@@ -1723,7 +1757,7 @@ impl Voice {
         inner.epoch += 1;
         inner.close();
         #[cfg(feature = "announce")]
-        self.hush(&inner);
+        self.hush(&mut inner);
         inner.wake();
     }
 
@@ -2100,7 +2134,7 @@ impl Voice {
         }
         self.cut(&mut inner, "stopped");
         #[cfg(feature = "announce")]
-        self.hush(&inner);
+        self.hush(&mut inner);
         inner.wake();
     }
 
@@ -2332,6 +2366,8 @@ impl Voice {
             wake,
             #[cfg(feature = "announce-https")]
             clock: None,
+            #[cfg(feature = "announce")]
+            streams: self.streams(),
             waker: Arc::new(waker),
         })
     }
@@ -2467,7 +2503,9 @@ impl Voice {
         }
     }
 
-    fn claim(&self, id: u64, waker: &Arc<UnixStream>, wake_audio: bool) -> Reply {
+    fn claim(&self, id: u64, waker: &Arc<UnixStream>, wake_audio: bool, streams: bool) -> Reply {
+        #[cfg(not(feature = "announce"))]
+        let _ = streams;
         let mut inner = self.lock();
         let stop = self.lapse(&mut inner, id);
         if self.closing().is_some() {
@@ -2490,6 +2528,8 @@ impl Voice {
         let client = Client {
             id,
             wake_audio,
+            #[cfg(feature = "announce")]
+            streams,
             waker: Arc::clone(waker),
         };
         if inner.owner.is_none() {
@@ -2569,7 +2609,7 @@ impl Voice {
             Phase::Streaming { .. } | Phase::AwaitingEnd { .. } if error || port != 0 => {
                 inner.abort("the client took its answer back");
                 #[cfg(feature = "announce")]
-                self.hush(&inner);
+                self.hush(&mut inner);
             }
             Phase::Draining { .. } if answered && inner.ended => {
                 inner.settle(Phase::Idle, "ended by the client");
@@ -2728,7 +2768,11 @@ impl Voice {
         }
         #[cfg(feature = "announce")]
         if kind == EVENT_ERROR {
-            self.hush(&inner);
+            self.hush(&mut inner);
+        }
+        #[cfg(feature = "announce")]
+        if kind == EVENT_TTS_START {
+            inner.expect_stream();
         }
         true
     }
@@ -3215,6 +3259,8 @@ pub struct Link<'a> {
     pub wake: UnixStream,
     #[cfg(feature = "announce-https")]
     pub clock: Option<Arc<Clock>>,
+    #[cfg(feature = "announce")]
+    streams: bool,
     waker: Arc<UnixStream>,
 }
 
@@ -3226,6 +3272,21 @@ impl Link<'_> {
             clock: self.clock.clone(),
             ..Order::now()
         }
+    }
+
+    pub fn features(&self) -> u64 {
+        #[cfg(feature = "announce")]
+        if self.streams {
+            return self.voice.features() | FEATURE_SPEAKER;
+        }
+        self.voice.features()
+    }
+
+    fn streams(&self) -> bool {
+        #[cfg(feature = "announce")]
+        return self.streams;
+        #[cfg(not(feature = "announce"))]
+        false
     }
 
     pub fn receive(&self, kind: u32, payload: &[u8]) -> io::Result<Reply> {
@@ -3240,7 +3301,9 @@ impl Link<'_> {
                 }
                 let wake_audio =
                     flags & SUBSCRIBE_WAKE_WORD_AUDIO != 0 && self.voice.wake_word.get().is_some();
-                Ok(self.voice.claim(self.id, &self.waker, wake_audio))
+                Ok(self
+                    .voice
+                    .claim(self.id, &self.waker, wake_audio, self.streams()))
             }
             RUN_RESPONSE => {
                 let [port, error] = numbers(payload, [1, 2])?;
@@ -3251,6 +3314,11 @@ impl Link<'_> {
                 if event == EVENT_INTENT_PROGRESS
                     && event_data(payload, b"tts_start_streaming")? != Some(b"1")
                 {
+                    return Ok(None);
+                }
+                #[cfg(feature = "announce")]
+                if matches!(event, EVENT_STREAM_START | EVENT_STREAM_END) {
+                    self.voice.stream_mark(self.id, event);
                     return Ok(None);
                 }
                 let duplicate = event == EVENT_ERROR
@@ -3267,12 +3335,16 @@ impl Link<'_> {
                 #[cfg(feature = "announce")]
                 match event {
                     EVENT_RUN_START => self.voice.keep_url(self.id, payload)?,
-                    EVENT_INTENT_PROGRESS => self.voice.answer_early(self.id, self.order()),
+                    EVENT_INTENT_PROGRESS if !self.streams => {
+                        self.voice.answer_early(self.id, self.order());
+                    }
                     EVENT_TTS_END => self.voice.answer(self.id, payload, self.order())?,
                     _ => {}
                 }
                 Ok(None)
             }
+            #[cfg(feature = "announce")]
+            AUDIO if self.streams => self.voice.stream_audio(self.id, payload).map(|()| None),
             PING_RESPONSE => self.voice.pong(self.id),
             timers::EVENT => self.voice.timer(self.id, payload).map(|()| None),
             #[cfg(feature = "announce")]
@@ -8823,6 +8895,7 @@ pub(crate) mod tests {
             mpsc,
         };
 
+        mod connection;
         #[cfg(feature = "simulated-peripherals")]
         mod follow_up;
 
