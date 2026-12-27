@@ -139,15 +139,36 @@ static bool iface_exists(void)
 	return iface_ioctl(SIOCGIFFLAGS, &ifr);
 }
 
-static bool process_running(int proc, const char *name)
+static bool comm_is(int base, const char *path, const char *name)
 {
-	char path[32], comm[32];
+	char comm[32];
+	bool same = false;
+	FILE *f = open_proc(base, path);
+
+	if (!f)
+		return false;
+	if (fgets(comm, sizeof(comm), f)) {
+		comm[strcspn(comm, "\n")] = '\0';
+		same = strcmp(comm, name) == 0;
+	}
+	fclose(f);
+	return same;
+}
+
+static bool process_running(int proc, const char *name, int *seen)
+{
+	char path[32];
 	struct dirent *entry;
 	bool found = false;
 	DIR *dir;
-	FILE *f;
 	int fd;
 
+	if (*seen >= 0) {
+		if (comm_is(*seen, "comm", name))
+			return true;
+		close(*seen);
+		*seen = -1;
+	}
 	fd = dup(proc);
 	if (fd < 0)
 		return false;
@@ -162,14 +183,9 @@ static bool process_running(int proc, const char *name)
 			continue;
 		if (snprintf(path, sizeof(path), "%s/comm", entry->d_name) >= (int)sizeof(path))
 			continue;
-		f = open_proc(proc, path);
-		if (!f)
-			continue;
-		if (fgets(comm, sizeof(comm), f)) {
-			comm[strcspn(comm, "\n")] = '\0';
-			found = strcmp(comm, name) == 0;
-		}
-		fclose(f);
+		found = comm_is(proc, path, name);
+		if (found)
+			*seen = openat(proc, entry->d_name, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
 	}
 	closedir(dir);
 	return found;
@@ -177,11 +193,13 @@ static bool process_running(int proc, const char *name)
 
 static const char *alive(int proc)
 {
+	static int supplicant = -1, dhcp = -1;
+
 	if (!iface_exists())
 		return "wlan0 does not exist";
-	if (!process_running(proc, "wpa_supplicant"))
+	if (!process_running(proc, "wpa_supplicant", &supplicant))
 		return "wpa_supplicant is not running";
-	if (!process_running(proc, "udhcpc"))
+	if (!process_running(proc, "udhcpc", &dhcp))
 		return "udhcpc is not running";
 	if (!listens(proc, "net/tcp", SSH_PORT) && !listens(proc, "net/tcp6", SSH_PORT))
 		return "nothing listens on port 22";
