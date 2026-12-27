@@ -134,6 +134,7 @@ Two constants, one for `Ringing` and one for `Speech` and `Media`. The rule was 
 
 - **By the rule both cutoffs are 242**, because no tested one meets target 6 or 8.
 - Target 1 is met in the quiet room (97.0 %) and missed in the pause of the melody (88.0 %). Targets 2 (54.0 %) and 3 are missed. Target 4 is met for the detector alone. Target 6 is missed (limit 3.1 per hour against 1), and target 8 (against 0.3) as well.
+- Target 5 is met at every cutoff: no hit in 32.6 hours of ringing with random room, level (100 to 20,000 RMS) and noise, limit 0.09 per hour. The highest score was 107, below the lowest cutoff. The Echo's own speaker distortion is not in it.
 - Target 7 is not measured: it depends on the reference veto, and there is no music in the test set.
 - Lower cutoffs reach the recall and make many more false stops, so no cutoff repairs this. It needs a model trained against similar words and with the melody mixed in, by an open recipe like that of the [wake word](wake-word.md), and probably an echo canceller for the low ratios.
 
