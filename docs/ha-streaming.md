@@ -10,7 +10,7 @@ How OpenDot speaks an answer while the language model still writes it, sends the
 | 1 | speaking while the answer is still written | built and [simulated](#stage-1-1); not yet on an Echo |
 | 2 | wake word audio for the second opinion | built in [wake word v2](wake-word-ha-nextgen.md); the test against the real Voice Support app is open |
 | 3 | follow-up without a wake word | planned |
-| 4 | answers without HTTPS | [compared](answers-without-https.md); the answer over the native API is planned, Jakub decides on the rest |
+| 4 | answers without HTTPS | [compared](answers-without-https.md) and [decided](#stage-4): the device picks HTTPS or the encrypted connection; planned |
 | 5 | interrupting an answer with the wake word | built in `t3-hp/aec-engine`; here only [what it must respect](#stage-5) |
 
 ## What the protocol gives
@@ -66,9 +66,28 @@ Nothing new on the device is planned. The real Voice Support app runs in a conta
 
 ### Stage 4
 
-[Spoken answers without HTTPS](answers-without-https.md) compares the answer over the native API, a proxy with HTTPS, a pinned certificate and an explicit choice for plain HTTP, with what each one gives away. The rule against plain HTTP to another machine stays as it is.
+[Spoken answers without HTTPS](answers-without-https.md) compares the ways with what each one gives away. **Decided by Jakub on 27 December 2026:** answers have to be heard in every home, with HTTPS or without it, and nobody has to set up a certificate for it. The device picks the way itself:
 
-Built is only what stays on the encrypted connection: an option, off by default and refused together with an approved address, with which the agent advertises `SPEAKER`. The sound goes into the reader of stage 1. The microphone stays closed until the last sample is out, whatever Home Assistant says about the end of the answer.
+| | HTTPS way | Connection way |
+|---|---|---|
+| When | Home Assistant names an `https` address and it has passed the check below | in every other case, also right after a start |
+| The sound comes | from that address | on the ESPHome connection, which is always encrypted |
+| Speaks while the model still writes | yes | no, only when the text is complete |
+| Sound | as the speech engine makes it | 16 kHz |
+
+Plain HTTP to another machine stays refused. It is never the fallback.
+
+1. **The way belongs to a connection, not to an answer.** Home Assistant reads whether a device wants the sound (`SPEAKER`) when the device connects, and from then on makes every answer in 16 kHz, also the one behind the address. So a change of the way needs a short reconnection. It happens only when nothing runs, sounds or rings, and not more often than once in 10 minutes towards HTTPS. Towards the connection way it does not wait.
+2. **The address comes from Home Assistant**, in the first `RUN_START` or `TTS_END` after a start, on the encrypted connection. The device keeps its host and port in memory only. The first answer after a start therefore takes the connection way.
+3. **An address is used only after a check** of name, connection and certificate, with the time from Home Assistant as today and without sending a request or a token. Trusted are the public certificate authorities built into the agent or, if given, the home's own (`--announce-ca`). The check is repeated at every connection and every 5 minutes, so that a failure is mostly found before an answer needs the address.
+4. **An answer that HTTPS loses stays lost.** If the address fails between two checks, Home Assistant has no second way for that one answer: it is reported as not played, or ends where it broke off, and the next one takes the connection way. Avoiding this would mean 16 kHz for every answer in every home.
+5. **On the connection way the device decides when an answer is over.** Sound counts only between Home Assistant's start and end of the stream of the current run. The microphone stays closed until the last sample is out, although Home Assistant shows the satellite as *idle* about 0.4 s earlier. What Home Assistant still sends after a stop is thrown away.
+6. The options for a fixed address stay as they are, for a home with its own certificate authority. An option chooses one way for good, for tests and for whoever wants it. Without any option the device picks.
+7. A sensor in Home Assistant and the log say in plain words which way is in use and, if HTTPS was tried and refused, why.
+
+**What this does not give.** Announcements, spoken timers and questions that Home Assistant starts come only as an address, so they still need HTTPS. For an early start on the connection way, Home Assistant would have to send the sound from `tts_start_streaming` on instead of `TTS_END`, best at a rate that the device names. The device's side of the queue is ready for that. Proposing it upstream needs Jakub.
+
+New against the rules of [another machine](announcements.md#home-assistant-on-another-machine): a DNS lookup, public authorities, and an address that Home Assistant names instead of one that is typed in. Whoever names it holds the key of the connection and already hears every command and makes every answer. A false DNS answer fails at the certificate. The path stays limited to Home Assistant's speech proxy, and a redirect is refused as before.
 
 ### Stage 5
 
@@ -133,7 +152,7 @@ The speech engine and the model on the server have a large part in the first num
 1. E1 to E8, with a stand-in for the model that writes text with set delays and one for the engine that makes sound gradually, inside an unchanged Home Assistant: normal, slow, a pause for a tool, a model that fails, an engine that fails before and after its first sound, a connection that drops, and an engine that cannot stream.
 2. W1 to W3 with the unmodified app, its version and digest written down.
 3. F1 and F2; and that no microphone audio leaves without a confirmed ring, for every order of answer, mute, button, disconnection and `continue_conversation`, also with random sequences.
-4. The comparison, with sources and a recommendation.
+4. The comparison, with sources and a recommendation. Then both ways and the change between them against the isolated Home Assistant: a certificate from a public-style authority, a self-signed one, a wrong name, an expired one, plain HTTP only, an address that cannot be reached, HTTPS that breaks before and in an answer and comes back, and a reconnection. In each: the right way, whole answers, no request to a plain address, no lost timer.
 5. Nothing here. The proof belongs to the branch that builds it, and has to cover the eight points of [stage 5](#stage-5).
 
 ## Results

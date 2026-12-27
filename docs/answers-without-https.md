@@ -1,6 +1,6 @@
 # Spoken answers without HTTPS
 
-With Home Assistant on another machine, OpenDot speaks only if Home Assistant's address is HTTPS ([announcements.md](announcements.md#home-assistant-on-another-machine)). Many homes run Home Assistant over plain HTTP. There, voice commands work, but nothing is ever spoken. This page compares the ways out. **Nothing about the rule has changed. Whether it changes is Jakub's decision.**
+With Home Assistant on another machine, OpenDot speaks only if Home Assistant's address is HTTPS ([announcements.md](announcements.md#home-assistant-on-another-machine)). Many homes run Home Assistant over plain HTTP. There, voice commands work, but nothing is ever spoken. This page compares the ways out. **The rule against plain HTTP stays.** [Decided](#decision) is A for every home without HTTPS, chosen by the device itself.
 
 State of Home Assistant: 2026.12.2 and 2026.12.3, read in `esphome/assist_satellite.py`.
 
@@ -69,4 +69,8 @@ If it were ever built, then only with these limits: off by default, one address 
 4. **Do not build E.** Everything it gives comes from C as well.
 5. Upstream, sending on the native API could begin at `tts_start_streaming`, at a rate that the device names. Then A would have no drawback for answers. Proposing it to Home Assistant needs Jakub.
 
-Jakub decides on 2, 4 and 5. A keeps the sound on the encrypted connection and so needs no decision; its state is in [ha-streaming.md](ha-streaming.md#stage-4).
+## Decision
+
+Jakub, 27 December 2026: answers have to work for everybody, with HTTPS and without it, and without setting up a certificate. The device uses a working HTTPS address, with the early start, and otherwise A. It chooses by itself and never falls back to plain HTTP. The early start may be missing in A for now. So A is no longer a choice that is off by default, as point 1 above says. E is not built.
+
+Open: C as a recommended set-up, and the proposal to Home Assistant in point 5. The design and its state are in [ha-streaming.md](ha-streaming.md#stage-4).
