@@ -1234,12 +1234,15 @@ def boot(sim, nonce, trial=None):
     print(f"OPENDOT-REPORT 1 {body} sum={sha(body.encode())[:8]}")
 
 
+PROMPT = "~ # "
+
+
 def shell(sim):
     while (sim.base / "down").exists():
         time.sleep(0.01)
     master, slave = pty.openpty()
     environment = {
-        "PATH": f"{sim.root}/bin:{os.environ['PATH']}", "OD1_ROOT": str(sim.root), "PS1": "~ # ", "TERM": "vt100", "HOME": "/", "LC_ALL": "C",
+        "PATH": f"{sim.root}/bin:{os.environ['PATH']}", "OD1_ROOT": str(sim.root), "PS1": PROMPT, "TERM": "vt100", "HOME": "/", "LC_ALL": "C",
     }
     real = os.environ.get("OPENDOT_BUSYBOX") or shutil.which("busybox")
     command = [real, "ash", "-i"] if real else [shutil.which("dash") or "sh", "-i", "+m"]
@@ -1262,20 +1265,25 @@ def pump(sim, source, sink):
     generation = current(sim)
     pending = b""
     answer = b""
+    greeting = b""
     prompt = False
     try:
         while child.poll() is None and current(sim) == generation:
             wanted = ([master] if pending and prompt else []) + ([sink] if answer else [])
             ready, writable, _ = select.select([master, source], wanted, [], 0.2)
             if master in ready:
-                prompt = True
                 try:
                     data = os.read(master, 65536)
+                except BlockingIOError:
+                    data = b""
                 except OSError:
                     break
                 if current(sim) != generation:
                     break
                 answer += data
+                if not prompt:
+                    greeting += data
+                    prompt = PROMPT.encode() in greeting
             if source in ready and len(pending) < 65536:
                 try:
                     data = os.read(source, 65536)
