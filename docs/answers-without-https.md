@@ -116,7 +116,13 @@ Limits:
 Home Assistant 2026.12.2 in a container without a network, with a simulated device on the encrypted connection:
 
 - For `assist_satellite.announce` it sent message 119 with a plain `http` address and the text, and no sound on the connection, although the device advertised `SPEAKER`.
-- The helper itself (F) is still being tried.
+- The address of that message ended in `.mp3`, as section A says for the time before the first run. Without `SPEAKER` it ended in `.wav`.
+- With a trial helper (F) and without `SPEAKER`, a message arrived over the connection sample for sample, 48000 samples at 48 kHz, and the first sound 33 and 36 ms after the action was called (two runs). The action waited until the device reported the end.
+- Home Assistant's own chime came first and then the message. `tts.speak` to the media player of the device arrived the same way.
+- Neither the text nor the samples could be found in the traffic. The option that lets the device run actions was off all the time; the helper does not need it.
+- Sound went out while it was still being made: with a source that needed 6 seconds for its pieces, the first sound left 0.03 s after the first piece (one run). This is what an early start of an answer needs, but no real answer was sent this way.
+- The helper refused `/api/config`, the one other address that was tried. The finished helper needs a test with more of them, such as a path with `..`, an encoded path and an address of another machine.
+- For the last two points the helper was called directly, not by the event of the device.
 
 ### Recommendation
 
