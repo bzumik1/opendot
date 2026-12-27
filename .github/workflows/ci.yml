@@ -57,6 +57,8 @@ jobs:
           cargo test --locked --test netcheck
       - name: Agent service and key tool
         run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross
           sh tools/test-agent-service.sh
           sh tools/test-agent-init.sh
           sh tools/test-ota-init.sh
