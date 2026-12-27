@@ -96,7 +96,7 @@ One dismissal silences every timer that rings and leaves the running ones alone.
 | muting the microphones | silences at once; an unmute within the five minutes makes it ring again |
 | nobody | **each timer stops by itself after 5 minutes**, with sounds or without |
 
-A tap on the top does not dismiss a timer yet ([below](#not-connected-yet)).
+A tap on the top does not dismiss a timer yet ([below](#top-tap)).
 
 Two console commands are new. `timers` prints the counts and the light, for example `timers: 2 running, 0 paused, 1 ringing, ringing light`. `dismiss` silences, or answers `voice: refused, no timer rings`. Names never appear in the log, because they are what someone said.
 
@@ -166,10 +166,85 @@ Results of 22 December 2026 on an x86-64 machine, everything simulated, no Echo 
 
 With the wake word model and a speech sample, one of the ignored tests, `the_wake_word_starts_a_run_in_the_simulated_satellite`, timed out on that machine. It does so on `b2609b8` too. The timing limits of the Core check need a machine that is not short of memory: two earlier runs timed out while the machine was swapping, with Home Assistant itself standing still.
 
+## Planned: service, tap, clock and alarms
+
+**Status: design, not built.** [Local "Stop"](local-stop.md) is a separate option.
+
+### Service
+
+`/etc/opendot/satellite.args` already carries extra options, one argument per line, from `userdata/opendot/satellite.args`. Two values are resolved by `opendot-agent-supervise` at each start of the agent:
+
+| Lines | Becomes |
+|---|---|
+| `--timers`, `auto` | `--timers /data/opendot/timers.json` if `/run/opendot/data-state` is a plain file with exactly `persistent` and `/data/opendot` is a directory, not a link, owned by the agent's user with mode 0700; otherwise `--timers memory`, with the reason in the log |
+| `--local-stop`, `auto` | `--local-stop` with the model of the image if it is readable; otherwise both lines are left out, with the reason in the log |
+
+Nothing is enabled by the image: without these lines the agent starts as before. The supervisor creates no directory and changes no mode. The options count as extras, so three quick failures drop them. `persistent` is written only after the read-write mount and the owner, mode and link checks of `opendot-data-save --prepare`.
+
+The model is part of an image only with `OPENDOT_LOCAL_STOP=1` (default 0, needs `OPENDOT_SATELLITE=1`).
+
+### Top tap
+
+`Voice::dismiss_tap(impact: Instant) -> bool` silences what rings with `Dismissal::TopTap` if the ringing began before the impact and the impact is at most 1 s old. It needs the mute off, checks and acts under one lock, and does nothing else. `true` means that the tap is used up. The accelerometer thread calls it first and goes on to answers and media only after `false`.
+
+### Clock
+
+The Echo has no battery clock. The agent asks the client for the time with message 36 `GetTimeRequest` when `--timers` is on, once per session; aioesphomeapi answers with message 37 by itself, without any set-up in Home Assistant. The HTTPS announcements use the same exchange (`agent/src/session_time.rs`).
+
+The answer is an anchor inside the agent: wall time at a point of the monotonic clock. The system clock is not set. The anchor supplies `wall_ms` of the state file when the system clock is not plausible.
+
+If the agent restored timers without knowing the time away, the first anchor corrects them once: time away = wall time at the restore − saved `wall_ms`. Deadlines move earlier by it. One that is then past rings if it ended less than its ringing limit ago and is dropped otherwise, as after a restart with a clock. Timers changed since the restore are not moved. A negative time away, or one of more than 30 days, is ignored.
+
+So after a power cut a timer is late only until Home Assistant connects. Without Home Assistant it stays late by the time off plus up to a minute; no design without a battery clock can avoid that.
+
+### Alarms
+
+`--alarms`, off by default, needs `--timers`. Home Assistant 2026.12.2 has no alarm for a satellite. Two ways were compared:
+
+| Way | For | Against |
+|---|---|---|
+| An automation calls `timer_list.create_timer` before the alarm | nothing to build | the list is in the memory of Home Assistant: after its restart the timer on the device can no longer be changed or cancelled. A call made while the device is away is lost without an error. The ring counts down in the bedroom |
+| ESPHome device actions (messages 41, 42 and 131) | can be repeated without effect, acknowledged, named; the timer protocol stays as it is | a few messages more in the agent |
+
+The second is chosen. With `--alarms` the device offers two actions with response status:
+
+| Action | Arguments | Effect |
+|---|---|---|
+| `alarm_set` | `alarm_id` string of 1–64 bytes, `seconds` integer from 1 to 604800, `name` string | one alarm per identifier, due in so many seconds; replaces an earlier one |
+| `alarm_clear` | `alarm_id` | removes it, or silences it if it rings; an unknown one is a success |
+
+Home Assistant knows the time zone, summer time and the calendar and computes the next occurrence; the device counts seconds on its monotonic clock and rings alone. The result comes back with message 131, so a refused or lost call is an error in the automation.
+
+A blueprint, `home-assistant/blueprints/automation/opendot_next_alarm.yaml`, takes any entity with a time (`input_datetime`, the next alarm sensor of the companion app) and an optional switch. It sends the next occurrence when the entity changes, when Home Assistant starts, when the device returns, and every ten minutes. This repetition must never harm an alarm:
+
+- A set while the same alarm rings arms the next one and does not silence it.
+- A set that would move an alarm later when it is due within 10 s, or is overdue, rings it first and then arms the new one. Otherwise a sync at 07:00:00 for tomorrow could remove today's.
+- A set whose time is within 60 s of when this alarm last rang is accepted and does nothing. Otherwise clocks a little apart would ring it twice.
+- A clear always wins.
+
+Alarms and timers have separate identifiers and share the limits, the melody, the state file and all ways of dismissal. An alarm makes no cue when it is set and has no countdown on the ring; only the ringing shows. It rings for up to 10 minutes. At most 32 are kept.
+
+The state file stays at version 1, byte for byte, while there is no alarm. With one it is version 2 with the added list `alarms` and a flag on ringing ones. An older agent ignores version 2 as a whole and says so.
+
+| Situation | Alarm rings |
+|---|---|
+| Home Assistant or Wi-Fi away at the time | on time |
+| Agent restarted | on time, from the state file |
+| Power cut, Home Assistant reachable afterwards | on time, after the clock correction and the next sync |
+| Power cut, Home Assistant away | late by the time off plus up to a minute |
+| Changed in Home Assistant while the device is away | corrected on return; if it does not return before the old time, the old time rings |
+
+Gaps against a stock Echo, for Jakub to decide:
+
+1. **Mute.** OpenDot makes no sound while the microphones are muted. A stock Echo rings `[A]`. Someone who mutes at night is not woken.
+2. **Volume.** Volume 0 silences an alarm, and the speaker output starts at 0 after a restart. A minimum volume for alarms touches the approved loudness.
+3. **Snooze.** Stock has nine minutes `[A]`. Here every dismissal ends the alarm.
+4. **Setting an alarm by voice** needs an intent in Home Assistant.
+
+### Planned checks
+
+Unit and property tests of the sync rules, the correction and both state versions; service tests for each data state, a link and a wrong mode; Home Assistant Core check `alarms`: set, repeat, move, clear and refuse with the error text, connection cut over the due time, restart of both sides, a clock-less restart with correction, and the unchanged `timers` check.
+
 ## Not connected yet
 
-Each of these needs its own review.
-
-1. **The service.** The launcher does not pass `--timers`. It may pass `--timers /data/opendot/timers.json` only when `$RUN/data-state` is `persistent`, otherwise `--timers memory`, and the agent must be able to write in that 0700 directory. `opendot-data-save` does not fit, because it accepts a fixed list of names.
-2. **Top tap.** The [accelerometer](accelerometer.md) detects taps. A new `Dismissal` for it is treated like the Action button (`needs_notice`), and a tap that silences does nothing else.
-3. **The speaker.** With `--output speaker` the sounds pass through its `Sink` and ceiling. `--playback-disabled` builds no player, and without the device tree property `opendot,playback-enabled` the kernel refuses every speaker PCM, so each of them forbids the sounds by itself. No timer sound has been played on an Echo.
+**The speaker.** With `--output speaker` the sounds pass through its `Sink` and ceiling. `--playback-disabled` builds no player, and without the device tree property `opendot,playback-enabled` the kernel refuses every speaker PCM, so each of them forbids the sounds by itself. No timer sound has been played on an Echo.
