@@ -140,8 +140,25 @@ impl Capture {
 
     pub fn from_s32le(bytes: &[u8], channels: usize, rate: u32) -> Parsed {
         let frame_bytes = channels * 4;
+        let mut out = Vec::new();
+        Capture::decode_s32le(bytes, channels, &mut out);
+        Parsed {
+            capture: Capture {
+                rate,
+                channels: out,
+            },
+            trailing_bytes: bytes.len() % frame_bytes,
+        }
+    }
+
+    pub fn decode_s32le(bytes: &[u8], channels: usize, out: &mut Vec<Vec<i32>>) {
+        let frame_bytes = channels * 4;
         let frames = bytes.len() / frame_bytes;
-        let mut out: Vec<Vec<i32>> = (0..channels).map(|_| Vec::with_capacity(frames)).collect();
+        out.resize_with(channels, Vec::new);
+        for channel in out.iter_mut() {
+            channel.clear();
+            channel.reserve_exact(frames);
+        }
         for f in 0..frames {
             for (c, ch) in out.iter_mut().enumerate() {
                 let o = f * frame_bytes + c * 4;
@@ -152,13 +169,6 @@ impl Capture {
                     bytes[o + 3],
                 ]));
             }
-        }
-        Parsed {
-            capture: Capture {
-                rate,
-                channels: out,
-            },
-            trailing_bytes: bytes.len() - frames * frame_bytes,
         }
     }
 

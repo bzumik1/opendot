@@ -1,3 +1,4 @@
+use crate::wipe::Wiped;
 use std::f64::consts::PI;
 
 pub const VOICE_TAPS: usize = 241;
@@ -48,6 +49,7 @@ pub struct Decimator {
     factor: usize,
     history: Vec<f64>,
     count: u64,
+    extended: Vec<f64>,
 }
 
 impl Decimator {
@@ -58,6 +60,7 @@ impl Decimator {
             factor,
             history,
             count: 0,
+            extended: Vec::new(),
         }
     }
 
@@ -98,35 +101,24 @@ impl Decimator {
 
     pub fn process(&mut self, x: &[f64], out: &mut Vec<f64>) {
         let hist = self.history.len();
-        let mut ext = Vec::with_capacity(hist + x.len());
+        let phase = self.phase();
+        let extended = Wiped(&mut self.extended);
+        let ext = &mut *extended.0;
+        ext.clear();
+        ext.reserve(hist + x.len());
         ext.extend_from_slice(&self.history);
         ext.extend_from_slice(x);
-        let mut pos = hist + self.factor - 1 - self.phase();
+        let mut pos = hist + self.factor - 1 - phase;
         while pos + (SIDE_BY_SIDE - 1) * self.factor < ext.len() {
-            out.extend_from_slice(&self.filter::<SIDE_BY_SIDE>(&ext, pos));
+            out.extend_from_slice(&filter::<SIDE_BY_SIDE>(&self.taps, self.factor, ext, pos));
             pos += SIDE_BY_SIDE * self.factor;
         }
         while pos < ext.len() {
-            out.extend_from_slice(&self.filter::<1>(&ext, pos));
+            out.extend_from_slice(&filter::<1>(&self.taps, self.factor, ext, pos));
             pos += self.factor;
         }
         self.count += x.len() as u64;
         self.history.copy_from_slice(&ext[ext.len() - hist..]);
-    }
-
-    fn filter<const N: usize>(&self, ext: &[f64], first: usize) -> [f64; N] {
-        let taps = self.taps.len();
-        let windows: [&[f64]; N] = std::array::from_fn(|lane| {
-            let end = first + lane * self.factor + 1;
-            &ext[end - taps..end]
-        });
-        let mut sums = [-0.0; N];
-        for (tap, at) in self.taps.iter().zip((0..taps).rev()) {
-            for (sum, window) in sums.iter_mut().zip(&windows) {
-                *sum += tap * window[at];
-            }
-        }
-        sums
     }
 
     pub fn run(&mut self, x: &[f64]) -> Vec<f64> {
@@ -134,6 +126,21 @@ impl Decimator {
         self.process(x, &mut out);
         out
     }
+}
+
+fn filter<const N: usize>(taps: &[f64], factor: usize, ext: &[f64], first: usize) -> [f64; N] {
+    let length = taps.len();
+    let windows: [&[f64]; N] = std::array::from_fn(|lane| {
+        let end = first + lane * factor + 1;
+        &ext[end - length..end]
+    });
+    let mut sums = [-0.0; N];
+    for (tap, at) in taps.iter().zip((0..length).rev()) {
+        for (sum, window) in sums.iter_mut().zip(&windows) {
+            *sum += tap * window[at];
+        }
+    }
+    sums
 }
 
 #[cfg(test)]
@@ -183,6 +190,16 @@ mod tests {
     const BLOCKS: [usize; 20] = [
         1920, 1, 1, 1, 2, 5, 6, 7, 0, 11, 23, 24, 25, 239, 240, 241, 997, 1, 959, 13,
     ];
+
+    #[test]
+    fn nothing_but_the_history_stays_after_a_block() {
+        let mut d = Decimator::to_voice(96_000).unwrap();
+        for frames in [1920, 7, 960] {
+            d.run(&vec![1.0; frames]);
+            assert!(d.extended.iter().all(|&v| v == 0.0));
+            assert!(d.extended.capacity() >= 1920);
+        }
+    }
 
     #[test]
     fn every_output_has_the_bits_of_one_sum_after_another() {

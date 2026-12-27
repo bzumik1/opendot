@@ -1,21 +1,13 @@
 use crate::{Captured, Input, SimulatedSwitch, State};
-use micprobe::frame::{Capture, UL9_CHANNELS, UL9_RATE};
-use std::{hint::black_box, mem::size_of};
+use micprobe::{
+    frame::{Capture, UL9_CHANNELS},
+    wipe::Wiped,
+};
+use std::mem::{size_of, take};
 
 pub const MAX_PERIOD_FRAMES: usize = 4800;
 pub const FRAME_BYTES: usize = UL9_CHANNELS * size_of::<i32>();
 pub const MAX_PERIOD_BYTES: usize = MAX_PERIOD_FRAMES * FRAME_BYTES;
-
-struct Wiped<'a>(&'a mut Vec<Vec<i32>>);
-
-impl Drop for Wiped<'_> {
-    fn drop(&mut self) {
-        for channel in self.0.iter_mut() {
-            channel.iter_mut().for_each(|sample| *sample = 0);
-            black_box(&*channel);
-        }
-    }
-}
 
 impl<O> Input<O>
 where
@@ -37,14 +29,22 @@ where
         {
             return self.block_with(&[], captured, released);
         }
-        decoded(bytes, |block| self.block_with(block, captured, released))
+        let mut channels = take(&mut self.core.channels);
+        let state = decoded(&mut channels, bytes, |block| {
+            self.block_with(block, captured, released)
+        });
+        self.core.channels = channels;
+        state
     }
 }
 
-pub(crate) fn decoded<T>(bytes: &[u8], run: impl FnOnce(&[Vec<i32>]) -> T) -> T {
-    let parsed = Capture::from_s32le(bytes, UL9_CHANNELS, UL9_RATE);
-    let mut channels = parsed.capture.channels;
-    let block = Wiped(&mut channels);
+pub(crate) fn decoded<T>(
+    channels: &mut Vec<Vec<i32>>,
+    bytes: &[u8],
+    run: impl FnOnce(&[Vec<i32>]) -> T,
+) -> T {
+    let block = Wiped(channels);
+    Capture::decode_s32le(bytes, UL9_CHANNELS, block.0);
     run(&block.0[..])
 }
 
@@ -69,6 +69,81 @@ mod tests {
         }));
         assert!(result.is_err());
         assert!(channels.iter().flatten().all(|&sample| sample == 0));
+    }
+
+    #[cfg(feature = "simulation")]
+    #[test]
+    fn no_sample_stays_in_the_reused_buffers_after_a_period_or_a_panic() {
+        use crate::{
+            Clock, Polarity,
+            simulation::{Microphones, policy},
+        };
+        use micprobe::frame::{Capture, UL9_RATE};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicU64, Ordering},
+        };
+        let now = Arc::new(AtomicU64::new(1_000_000_000));
+        let clock: Clock = Arc::new({
+            let now = Arc::clone(&now);
+            move || now.load(Ordering::SeqCst)
+        });
+        let mut microphones = Microphones::new(Arc::clone(&clock), 3);
+        let (mut input, _tap) = Input::ul9(
+            microphones.switch(),
+            Polarity::SetMeansMuted,
+            1,
+            policy(0),
+            clock,
+        )
+        .unwrap();
+        let mut period = || {
+            let (channels, captured) = microphones.block_of(1920);
+            now.store(captured.mono_ns, Ordering::SeqCst);
+            let rate = UL9_RATE;
+            (Capture { rate, channels }.to_s32le(), captured)
+        };
+        let clean = |input: &Input<_>| {
+            let core = &input.core;
+            assert!(core.channels.iter().flatten().all(|&v| v == 0));
+            let output = &core.output;
+            assert!(
+                output
+                    .voice_mics
+                    .iter()
+                    .chain(&output.voice_refs)
+                    .chain(&output.wideband)
+                    .flatten()
+                    .all(|&v| v == 0.0)
+            );
+        };
+        let mut heard = 0;
+        for _ in 0..60 {
+            let (bytes, captured) = period();
+            input.period_with(&bytes, captured, |samples| {
+                heard += samples.iter().filter(|&&v| v != 0.0).count();
+            });
+            clean(&input);
+        }
+        assert!(heard > 1000);
+        assert_eq!(input.core.channels[0].len(), 1920);
+        assert_eq!(input.core.output.voice_mics[1].len(), 320);
+        let (bytes, captured) = period();
+        input.period(&bytes[1..], captured);
+        clean(&input);
+        let (bytes, captured) = period();
+        input.period(&bytes, captured);
+        clean(&input);
+        for _ in 0..60 {
+            let (bytes, captured) = period();
+            input.period(&bytes, captured);
+        }
+        let (bytes, captured) = period();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            input.period_with(&bytes, captured, |_| panic!("released closure"));
+        }));
+        assert!(result.is_err());
+        clean(&input);
     }
 
     #[test]

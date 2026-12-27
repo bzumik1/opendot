@@ -20,3 +20,4 @@ pub mod sync;
 pub mod synth;
 pub mod timeline;
 pub mod tone;
+pub mod wipe;

@@ -7,10 +7,11 @@ use micprobe::{
     mute::{Closed, Event, MuteReading, Policy, Profile},
     mute_events::{EventDevice, MuteEvents},
     mute_sensor::{Opener, Polarity, Status},
-    split::{Pipeline, Selection},
+    split::{Output, Pipeline, Selection},
     timeline::Anchor,
+    wipe::Wiped,
 };
-use std::{fmt, num::NonZeroUsize, sync::Arc};
+use std::{fmt, mem::take, num::NonZeroUsize, sync::Arc};
 
 pub const MAX_LATENCY_MS: u32 = 1000;
 pub const EVENTS_KEPT: usize = 256;
@@ -77,7 +78,7 @@ where
     O: SimulatedSwitch,
 {
     events: MuteEvents<O>,
-    core: Core,
+    pub(crate) core: Core,
 }
 
 pub(crate) struct Core {
@@ -87,6 +88,8 @@ pub(crate) struct Core {
     microphone: usize,
     rearming: bool,
     state: State,
+    pub(crate) channels: Vec<Vec<i32>>,
+    pub(crate) output: Output,
 }
 
 impl<O> Input<O>
@@ -200,6 +203,8 @@ impl Core {
             microphone,
             rearming: false,
             state: State::Closed(Reason::Gate(Closed::NoReading)),
+            channels: Vec::new(),
+            output: Output::default(),
         };
         Some((core, Tap(shared)))
     }
@@ -210,6 +215,23 @@ impl Core {
         captured: Captured,
         released: impl FnOnce(&[f32]),
         observe: impl FnOnce(&mut Pipeline, &Clock, &Shared) -> Result<(Status, Option<u64>), Reason>,
+    ) -> State {
+        let mut output = take(&mut self.output);
+        let state = {
+            let output = Wiped(&mut output);
+            self.deliver(block, captured, released, observe, output.0)
+        };
+        self.output = output;
+        state
+    }
+
+    fn deliver(
+        &mut self,
+        block: &[Vec<i32>],
+        captured: Captured,
+        released: impl FnOnce(&[f32]),
+        observe: impl FnOnce(&mut Pipeline, &Clock, &Shared) -> Result<(Status, Option<u64>), Reason>,
+        output: &mut Output,
     ) -> State {
         if let Some(rearm) = self.shared.take_rearm() {
             self.pipeline.fault();
@@ -232,7 +254,7 @@ impl Core {
             Ok(value) => value,
             Err(reason) => return self.doubt(reason),
         };
-        let output = self.pipeline.process(block);
+        self.pipeline.process_into(block, output);
         let gate = self.pipeline.gate();
         let open = gate.is_open() && gate.closures() == closures;
         match gate.state() {
