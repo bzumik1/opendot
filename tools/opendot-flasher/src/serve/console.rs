@@ -86,7 +86,7 @@ pub fn run(
             continue;
         }
         if count >= 2 {
-            writeln!(out, "Stopping now.")?;
+            let _ = writeln!(out, "Stopping now.");
             return Ok(if server.busy() {
                 End::Forced
             } else {

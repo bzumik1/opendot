@@ -6,7 +6,7 @@ use opendot_flasher::hardware::SystemHardware;
 use opendot_flasher::real::{self, Paths};
 use opendot_flasher::serve::assets::Assets;
 use opendot_flasher::serve::browser::{Launcher, NoBrowser, SystemBrowser};
-use opendot_flasher::serve::{Config, Limits, Server, Wifi, console};
+use opendot_flasher::serve::{Config, Limits, Server, Wifi, console, signal};
 use std::io::{self, IsTerminal};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::PathBuf;
@@ -77,7 +77,8 @@ fn page(
     options: &Options,
     backend: Arc<dyn Backend>,
     wifi: Option<Arc<dyn Wifi>>,
-) -> Result<console::End, Stop> {
+    last: impl FnOnce(),
+) -> Result<(), Stop> {
     let assets = Assets::embedded()
         .ok_or_else(|| Stop::new("E_UI", opendot_flasher::serve::assets::BUILD_HELP))?;
     let config = Config {
@@ -98,33 +99,33 @@ fn page(
     let mut out = io::stdout();
     let result = console::run(&server, browser.as_ref(), &enter, &mut out);
     browser.close();
-    if !matches!(result, Ok(console::End::Forced)) {
-        server.stop();
-    }
-    result.map_err(|error| Stop::new("E_SERVE", error.to_string()))
-}
-
-fn ended(end: console::End) {
-    if end == console::End::Forced {
+    if matches!(result, Ok(console::End::Forced)) {
+        last();
         std::process::exit(130);
     }
+    server.stop();
+    last();
+    result
+        .map(|_| ())
+        .map_err(|error| Stop::new("E_SERVE", error.to_string()))
 }
 
 fn serve(options: &Options) -> Result<(), Stop> {
     let engine = engine(options)?;
     real::watch(&engine);
-    page(options, engine, wifi()).map(ended)
+    page(options, engine, wifi(), || {})
 }
 
 fn demo(options: &Options) -> Result<(), Stop> {
     println!(
         "Demo: the Echo is simulated. No USB, serial port or Bluetooth is used, and nothing is kept."
     );
+    signal::end_on_hangup();
     let demo = Arc::new(Demo::open(&std::env::temp_dir(), PACE, Scenario::Ready)?);
     let wifi: Arc<dyn Wifi> = Arc::new(DemoWifi { pace: PACE });
-    let end = page(options, demo.clone(), Some(wifi));
+    let end = page(options, demo.clone(), Some(wifi), || demo.close());
     demo.close();
-    end.map(ended)
+    end
 }
 
 fn run(command: Command) -> Result<(), Stop> {

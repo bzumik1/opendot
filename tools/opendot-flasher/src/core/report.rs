@@ -4,6 +4,8 @@ use crate::core::plan::{Expect, FitKind, Slot};
 
 pub const TEMPLATE: &str = include_str!("../../../../web-flasher/shared/report.sh");
 
+pub const COPY_B: &str = "The Echo started copy B of the new U-Boot, not copy A. Either copy A does not start, or this Echo is set to begin with copy B. The installation cannot go on from here. Use the way back.";
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Report {
     pub slot: Slot,
@@ -239,10 +241,7 @@ pub fn judge_report(report: &Report, expect: &Expect, known: &Known) -> Outcome<
         .pair
         .is_some_and(|(_, b)| report.uboot.as_deref() == Some(b))
     {
-        return Err(Stop::new(
-            "E_COPY_B",
-            "The Echo started copy B of the new U-Boot, not copy A. Either copy A does not start, or this Echo is set to begin with copy B. The installation cannot go on from here. Use the way back.",
-        ));
+        return Err(Stop::new("E_COPY_B", COPY_B));
     }
     refuse(if known.pair.is_some() {
         "The report does not name the new U-Boot of copy A, so another U-Boot started the Echo. Use the way back."

@@ -170,6 +170,7 @@ pub struct Snapshot {
     pub mirror: Mirror,
     pub kept: bool,
     pub first: Option<First>,
+    pub barred: bool,
     pub stamped: Option<Stamped>,
     pub seen: Option<LinkKind>,
     pub demo: Option<DemoState>,
@@ -218,6 +219,10 @@ pub enum Action {
         input: StepInput,
     },
     Reveal,
+    Decline {
+        at: String,
+        phrase: String,
+    },
     Demo {
         play: Play,
     },

@@ -1,5 +1,6 @@
 import { hasher, hex, text } from '../core/bytes'
 import { parseSums } from '../core/package'
+import { Stop } from '../core/stop'
 import { readAll, type Source } from '../core/store'
 
 export interface Entry {
@@ -20,6 +21,7 @@ export interface Listing {
 }
 
 export interface Bundle {
+  all: Map<string, Entry>
   found: Found[]
   versions: string[]
   pair: boolean | null
@@ -31,6 +33,8 @@ export interface Bundle {
 const FLASHER = 'opendot-usb-flasher.itb'
 const SET = 'SET.sha256'
 const LIST_BYTES = 4194304
+const MOST = 5000
+const TOO_MANY = `This folder holds more than ${MOST} files. Choose the folder of the release itself.`
 const SINGLES = ['uboot.fit', 'uboot']
 
 const nameOf = (path: string): string => path.slice(path.lastIndexOf('/') + 1)
@@ -94,6 +98,9 @@ const releaseAt = async (entry: Entry, all: Map<string, Entry>, problems: string
 }
 
 export const readBundle = async (entries: Entry[]): Promise<Bundle> => {
+  if (entries.length > MOST) {
+    return { all: new Map(), found: [], versions: [], pair: null, set: null, skipped: 0, problems: [TOO_MANY] }
+  }
   const all = new Map(entries.map((entry) => [entry.path, entry]))
   const named = (name: string): Entry[] => entries.filter((entry) => nameOf(entry.path) === name)
   const problems: string[] = []
@@ -156,7 +163,7 @@ export const readBundle = async (entries: Entry[]): Promise<Bundle> => {
     else problems.push('SET.sha256 cannot be read, so the set cannot be checked.')
   }
   const used = found.length + (set ? 1 : 0)
-  return { found, versions: release?.versions ?? [], pair, set, skipped: entries.length - used, problems }
+  return { all, found, versions: release?.versions ?? [], pair, set, skipped: entries.length - used, problems }
 }
 
 export interface SetCheck {
@@ -170,15 +177,23 @@ export const checkSet = async (bundle: Bundle, paper: string): Promise<SetCheck>
   const { set } = bundle
   if (!set) return refused('This folder has no SET.sha256.')
   if (paper.trim().toLowerCase() !== set.sha256) return refused('SET.sha256 does not have this SHA-256. Do not use this set until you know why.')
+  if (bundle.problems.length > 0) return refused('This set is not whole or not clear. See the list of problems above.')
+  const roles = bundle.found.map(({ role }) => role)
+  const missing = ['package/SHA256SUMS', 'approved', ...(bundle.pair ? ['uboot_a', 'uboot_b'] : ['uboot'])].find((role) => !roles.includes(role))
+  if (missing) return refused(`This set has no usable file for "${missing}".`)
   const folder = folderOf(set.path)
   const sums: Record<string, string> = {}
-  for (const { path, role, source } of bundle.found) {
+  for (const { path, role } of bundle.found) {
     const wanted = path.startsWith(folder) ? set.sums.get(path.slice(folder.length)) : undefined
     if (wanted === undefined) return refused(`${path} is not in the list of the set.`)
-    if ((await digestOf(source)) !== wanted) return refused(`${path} does not match the list of the set. Copy the set again.`)
     sums[role] = wanted
   }
-  return { ok: true, text: `${bundle.found.length} files match the set.`, sums }
+  for (const [name, wanted] of set.sums) {
+    const entry = bundle.all.get(folder + name)
+    if (!entry) return refused(`${name} is in the list of the set, but not in this folder. Copy the set again.`)
+    if ((await digestOf(entry.source)) !== wanted) return refused(`${name} does not match the list of the set. Copy the set again.`)
+  }
+  return { ok: true, text: `All ${set.sums.size} files of the set match its list.`, sums }
 }
 
 interface DropEntry {
@@ -203,6 +218,7 @@ export const droppedFiles = async (roots: DropEntry[]): Promise<{ path: string; 
         const part = await new Promise<DropEntry[]>((done, failed) => reader.readEntries(done, failed))
         if (part.length === 0) break
         queue.push(...part)
+        if (files.length + queue.length > MOST) throw new Stop('E_PACKAGE', TOO_MANY)
       }
     }
   }

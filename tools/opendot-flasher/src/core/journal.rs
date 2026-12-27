@@ -159,6 +159,7 @@ pub struct Journal {
     pub presave: Option<Presaved>,
     pub provision: Provision,
     pub first: Option<First>,
+    pub barred: bool,
 }
 
 pub fn new_journal() -> Journal {
@@ -185,6 +186,7 @@ pub fn new_journal() -> Journal {
         presave: None,
         provision: Provision::No,
         first: None,
+        barred: false,
     }
 }
 
@@ -301,10 +303,11 @@ mod tests {
             "presave",
             "provision",
             "first",
+            "barred",
         ];
         assert_eq!(keys, order);
         keys.sort_unstable();
-        assert_eq!(keys.len(), 22);
+        assert_eq!(keys.len(), 23);
     }
 
     #[test]

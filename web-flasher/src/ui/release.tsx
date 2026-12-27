@@ -1,5 +1,6 @@
 import type { JSX } from 'preact'
 import { useEffect, useState } from 'preact/hooks'
+import { Stop } from '../core/stop'
 import type { Source } from '../core/store'
 import { checkSet, digestOf, droppedFiles, entriesOf, readBundle, type Bundle, type Entry, type SetCheck } from './bundle'
 import { DemoFiles, DemoPublished } from './demo'
@@ -27,7 +28,7 @@ const SignedSet = (props: { bundle: Bundle; onSums: (sums: Record<string, string
     try {
       const found = await checkSet(props.bundle, paper)
       setResult(found)
-      if (found.ok) props.onSums(found.sums)
+      props.onSums(found.ok ? found.sums : {})
     } finally {
       setWorking(false)
     }
@@ -36,7 +37,16 @@ const SignedSet = (props: { bundle: Bundle; onSums: (sums: Record<string, string
     <div class="card">
       <h3>{t.release.setTitle}</h3>
       <p>{t.release.setText}</p>
-      <Field label={t.release.setPaper} value={paper} onInput={setPaper} mono />
+      <Field
+        label={t.release.setPaper}
+        value={paper}
+        onInput={(value) => {
+          setPaper(value)
+          setResult(null)
+          props.onSums({})
+        }}
+        mono
+      />
       <Button disabled={working || !SUM.test(paper.trim().toLowerCase())} onClick={() => void compare()}>
         {t.release.setCheck}
       </Button>
@@ -87,7 +97,7 @@ export const Release = (): JSX.Element => {
   const [b, setB] = useState('')
   const [pair, setPair] = useState(snap.pair || (snap.uboots.includes('uboot_a') && snap.uboots.includes('uboot_b')))
   const [sums, setSums] = useState({ ubootSha: '', ubootShaA: '', ubootShaB: '' })
-  const [digests, setDigests] = useState<Record<string, string>>({})
+  const [digests, setDigests] = useState<Record<string, string | undefined>>({})
   const [bundle, setBundle] = useState<Bundle | null>(null)
   const [note, setNote] = useState('')
   const [reading, setReading] = useState(false)
@@ -99,6 +109,12 @@ export const Release = (): JSX.Element => {
     setB(snap.versions[1] as string)
   }, [snap.versions])
 
+  const forget = (): void => {
+    setBundle(null)
+    setDigests({})
+    setSums({ ubootSha: '', ubootShaA: '', ubootShaB: '' })
+    setSource(false)
+  }
   const send = async (files: { role: string; source: Source }[]): Promise<boolean> => {
     if (files.length === 0 || !(await put(files))) return false
     const own = files.filter(({ role }) => role.startsWith('uboot'))
@@ -109,12 +125,12 @@ export const Release = (): JSX.Element => {
   const folder = async (entries: Entry[]): Promise<void> => {
     fail(null)
     setNote('')
+    forget()
     setReading(true)
     try {
       const found = await readBundle(entries)
       setBundle(found)
-      setSource(false)
-      if (await send(found.found)) {
+      if (await send(found.found.filter(({ role }) => role !== 'flasher' || !snap.flasher))) {
         if (found.pair !== null) setPair(found.pair)
         setNote(t.release.folderResult(found.found.length, found.skipped))
       } else if (found.found.length === 0) setNote(t.release.folderResult(0, found.skipped))
@@ -125,10 +141,17 @@ export const Release = (): JSX.Element => {
     }
   }
   const sample = (): void => {
+    setBundle(null)
+    setSource(false)
     setPair(true)
     setDigests(snap.demo ? { uboot_a: snap.demo.published.a, uboot_b: snap.demo.published.b } : {})
   }
-  const single = (role: string) => (files: File[]) => void send(files.slice(0, 1).map((file) => ({ role, source: fileSource(file) })))
+  const single = (role: string) => (files: File[]) => {
+    const kept = digests
+    forget()
+    setDigests({ ...kept, [role]: undefined })
+    void send(files.slice(0, 1).map((file) => ({ role, source: fileSource(file) })))
+  }
   const options = (value: string, onChange: (value: string) => void, label: string): JSX.Element => (
     <div class="field">
       <label for={`select-${label}`}>{label}</label>
@@ -164,7 +187,7 @@ export const Release = (): JSX.Element => {
         disabled={locked}
         note={reading ? t.release.reading : note}
         onEntries={folder}
-        onFail={() => fail({ code: 'E_PACKAGE', text: t.release.unreadable })}
+        onFail={(error) => fail(error instanceof Stop ? errorOf(error) : { code: 'E_PACKAGE', text: t.release.unreadable })}
       />
       {bundle && bundle.problems.length > 0 ? (
         <div class="warning">
@@ -188,7 +211,11 @@ export const Release = (): JSX.Element => {
         <legend>{t.release.ubootKind}</legend>
         {[false, true].map((value) => (
           <label class="radio" key={String(value)}>
-            <input type="radio" name="uboot-kind" checked={pair === value} disabled={locked} onChange={() => setPair(value)} />
+            <input type="radio" name="uboot-kind" checked={pair === value} disabled={locked} onChange={() => {
+                setPair(value)
+                setSource(false)
+              }}
+            />
             <span>
               <strong>{value ? t.release.ubootPair : t.release.ubootSingle}</strong>
               <span class="help block">{value ? t.release.ubootPairHelp : t.release.ubootSingleHelp}</span>
@@ -215,7 +242,7 @@ export const Release = (): JSX.Element => {
         <SignedSet
           key={bundle.set.sha256}
           bundle={bundle}
-          onSums={(found) => setSums({ ubootSha: found.uboot ?? sums.ubootSha, ubootShaA: found.uboot_a ?? sums.ubootShaA, ubootShaB: found.uboot_b ?? sums.ubootShaB })}
+          onSums={(found) => setSums({ ubootSha: found.uboot ?? '', ubootShaA: found.uboot_a ?? '', ubootShaB: found.uboot_b ?? '' })}
         />
       ) : null}
       {uboots.map(({ role, key, text }) => (

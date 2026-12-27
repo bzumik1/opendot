@@ -1,17 +1,25 @@
 import type { JSX } from 'preact'
 import type { Snapshot } from '../core/backend'
+import { stepAt } from '../core/plan'
 import { Button, Heading } from './kit'
 import { t } from './text'
 
-const stateOf = (snap: Snapshot | null): keyof typeof t.recover.states => {
+const stateOf = (snap: Snapshot | null, lost: boolean): keyof typeof t.recover.states => {
   if (!snap) return 'start'
-  if (snap.started) return 'open'
+  if (snap.started || snap.busy?.danger || lost) return 'open'
   if (snap.mode === 'rollback') return snap.rollback === 'done' ? 'done' : 'back'
   return snap.canRollback ? 'ready' : 'none'
 }
 
-export const Recover = (props: { snap: Snapshot | null; leave: () => void; goBack: (() => void) | null }): JSX.Element => {
-  const state = stateOf(props.snap)
+export const mayCut = (snap: Snapshot | null, lost: boolean): boolean => {
+  if (!snap || lost || snap.busy || snap.started || snap.link === 'serial') return false
+  if (snap.mode === 'rollback') return snap.rollback === 'check' || snap.rollback === 'done'
+  return !snap.canRollback || ['report', 'finish'].includes(stepAt(snap.position, snap.pair).kind)
+}
+
+export const Recover = (props: { snap: Snapshot | null; lost: boolean; leave: () => void; goBack: (() => void) | null }): JSX.Element => {
+  const state = stateOf(props.snap, props.lost)
+  const dead = { q: t.recover.dead, a: mayCut(props.snap, props.lost) ? t.recover.deadClosed : t.recover.deadOpen }
   const title = props.snap ? 'stage-title' : 'help-title'
   return (
     <section class="panel" aria-labelledby={title}>
@@ -26,7 +34,7 @@ export const Recover = (props: { snap: Snapshot | null; leave: () => void; goBac
         {props.goBack ? <Button onClick={props.goBack}>{t.recover.goBack}</Button> : null}
       </div>
       <h3>{t.recover.ask}</h3>
-      {t.recover.cases.map(({ q, a }) => (
+      {[...t.recover.cases, dead].map(({ q, a }) => (
         <details key={q} class="case">
           <summary>{q}</summary>
           <ol class="steps">

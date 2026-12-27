@@ -105,11 +105,23 @@ const Shell = (props: Frame): JSX.Element => (
   </>
 )
 
+const Barred = (props: { go: () => void }): JSX.Element => (
+  <section class="panel" aria-labelledby="stage-title">
+    <Heading>{t.barred.title}</Heading>
+    <p>{t.barred.text}</p>
+    <p>{t.barred.next}</p>
+    <Button primary onClick={props.go}>
+      {t.barred.go}
+    </Button>
+  </section>
+)
+
 const Body = (props: { step: Step; stage: number; back: boolean; setBack: (value: boolean) => void }): JSX.Element => {
   const { snap, run } = useApp()
   const { step } = props
   if (snap.mode === 'rollback') return <Rollback />
   if (props.back) return <RollbackStart leave={() => props.setBack(false)} />
+  if (snap.barred) return <Barred go={() => props.setBack(true)} />
   if (props.stage === 2) {
     return (
       <section class="panel" aria-labelledby="stage-title">
@@ -238,10 +250,10 @@ const Running = (props: { session: Session; hosts: Hosts }): JSX.Element => {
           <DemoBar key={snap.demo?.scenario ?? ''} />
           <Danger />
           {lost !== null ? <Lost text={lost} /> : null}
-          <ErrorBox problem={stamped ? null : problem} position={snap.position} pair={snap.pair} rollback={snap.mode === 'rollback'} started={snap.started} restarted={snap.link === 'none' && snap.seen === 'fastboot'} />
+          <ErrorBox problem={stamped ? null : problem} position={snap.position} pair={snap.pair} rollback={snap.mode === 'rollback'} started={snap.started} />
           <Working />
           {help ? (
-            <Recover snap={snap} leave={() => setHelp(false)} goBack={snap.canRollback && !app.busy ? goBack : null} />
+            <Recover snap={snap} lost={lost !== null} leave={() => setHelp(false)} goBack={snap.canRollback && !app.busy ? goBack : null} />
           ) : (
             <>
               <Body step={step} stage={where.stage} back={back && snap.canRollback} setBack={setBack} />
@@ -265,7 +277,7 @@ export const Root = (props: { hosts: Hosts }): JSX.Element => {
   return (
     <Shell stage={1} furthest={1} canBack={false} onBack={() => {}} onHelp={() => setHelp(true)}>
       <div class="content">
-        {help ? <Recover snap={null} leave={() => setHelp(false)} goBack={null} /> : null}
+        {help ? <Recover snap={null} lost={false} leave={() => setHelp(false)} goBack={null} /> : null}
         <div hidden={help}>
           <Start hosts={props.hosts} onSession={setSession} />
         </div>

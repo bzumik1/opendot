@@ -53,7 +53,7 @@ Options:
   --help           this text
 ";
 
-const FILE_OPTIONS: [&str; 9] = [
+const NOT_FOR_DEMO: [&str; 13] = [
     "--session",
     "--copy-to",
     "--flasher",
@@ -63,6 +63,10 @@ const FILE_OPTIONS: [&str; 9] = [
     "--uboot-a",
     "--uboot-b",
     "--keys",
+    "--seq",
+    "--active",
+    "--system-a",
+    "--system-b",
 ];
 
 #[derive(Debug, Default, Clone)]
@@ -129,11 +133,11 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
     while let Some(word) = words.next() {
         let mut value = |label: &str| -> Result<String, String> {
             words
-                .next()
+                .next_if(|next| !next.starts_with("--"))
                 .cloned()
                 .ok_or_else(|| format!("{label} needs a value"))
         };
-        files |= FILE_OPTIONS.contains(&word.as_str());
+        files |= NOT_FOR_DEMO.contains(&word.as_str());
         match word.as_str() {
             "--help" | "-h" => return Ok(Command::Help),
             "--demo" => demo = true,
@@ -953,6 +957,7 @@ fn run_step(
 }
 
 const ONE_COPY: &str = "ONE COPY";
+const BARRED: &str = "The installation ends here. Start this program again with the word rollback and the same --session and --copy-to folders.";
 const PAIR_WARNING: &str = "The Echo does not start between the two copies, so this step is not tried out before both are written. Keep the service USB connection and the power connected. If the new U-Boot does not start, only that connection can repair the Echo.";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1094,7 +1099,13 @@ pub fn guided(
             if stop.code == "E_INPUT" {
                 return Err(stop);
             }
-            choice = retry(io, &stop, &backend.snapshot(), def.kind == "leave")?;
+            let now = backend.snapshot();
+            if now.barred {
+                show_error(io, &stop);
+                say(io, BARRED);
+                return Err(stop);
+            }
+            choice = retry(io, &stop, &now, def.kind == "leave")?;
         } else {
             choice = Choice::Again;
         }

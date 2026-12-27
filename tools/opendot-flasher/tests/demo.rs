@@ -3,6 +3,9 @@ use opendot_flasher::api::{
 };
 use opendot_flasher::core::plan::{Plan, StepKind};
 use opendot_flasher::demo::Demo;
+use std::fs;
+use std::io::{BufRead, BufReader};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 fn demo(scenario: Scenario) -> Demo {
@@ -195,4 +198,30 @@ fn keys_made_here_go_with_a_list_signed_by_them() {
     play(&demo, Play::Files);
     next(&demo).unwrap();
     assert_eq!(demo.snapshot().at, "forward/attach-1");
+}
+
+#[test]
+fn every_way_to_end_the_program_removes_the_folder_of_the_demo() {
+    for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
+        let scratch = std::env::temp_dir().join(format!(
+            "opendot-demo-signal-{}-{signal}",
+            std::process::id()
+        ));
+        fs::create_dir(&scratch).unwrap();
+        let mut child = Command::new(env!("CARGO_BIN_EXE_opendot-flasher"))
+            .args(["--demo", "--no-open"])
+            .env("TMPDIR", &scratch)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        assert!(lines.any(|line| line.unwrap().starts_with("Keep this window open")));
+        assert_eq!(fs::read_dir(&scratch).unwrap().count(), 1);
+        drop(lines);
+        assert_eq!(unsafe { libc::kill(child.id() as i32, signal) }, 0);
+        child.wait().unwrap();
+        assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0, "{signal}");
+        fs::remove_dir(&scratch).unwrap();
+    }
 }

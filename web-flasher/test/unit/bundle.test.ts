@@ -88,10 +88,27 @@ test('the set is accepted only with the value from paper and only when every fil
   expect(changed).toMatchObject({ ok: false, sums: {} })
   expect(changed.text).toContain('uboot_b.fit')
 
+  const damaged = { ...files, 'set/approved': 'something else' }
+  expect(await checkSet(await readBundle(entries(damaged)), paper)).toMatchObject({ ok: false, sums: {} })
+  for (const gone of ['set/uboot_a.fit', 'set/approved', 'set/opendot-usb-flasher.itb', 'set/release/1.0-a/ORIGIN']) {
+    const partial = Object.fromEntries(Object.entries(files).filter(([path]) => path !== gone))
+    expect(await checkSet(await readBundle(entries(partial)), paper), gone).toMatchObject({ ok: false, sums: {} })
+  }
+
   const outside = await checkSet(await readBundle(entries({ ...Object.fromEntries(Object.entries(files).filter(([path]) => path !== 'set/uboot_a.fit')), 'uboot_a.fit': 'copy a' })), paper)
   expect(outside).toMatchObject({ ok: false, sums: {} })
 
   expect(await checkSet(await readBundle(entries(full())), paper)).toMatchObject({ ok: false, sums: {} })
+})
+
+test('a folder with far too many files is not read', async () => {
+  const many = await readBundle(entries(Object.fromEntries(Array.from({ length: 5001 }, (_, i) => [`x/${i}`, 'x']))))
+  expect(many.found).toEqual([])
+  expect(many.problems.join()).toContain('5000')
+  let asked = 0
+  const reader = { readEntries: (done: (list: never[]) => void) => done(Array.from({ length: 100 }, () => (asked++, { isFile: true, isDirectory: false, fullPath: `/x/${asked}`, file: (give: (file: File) => void) => give(new File(['x'], 'x')) })) as never[]) }
+  await expect(droppedFiles([{ isFile: false, isDirectory: true, fullPath: '/x', createReader: () => reader }] as never)).rejects.toThrow('5000')
+  expect(asked).toBeLessThan(6000)
 })
 
 test('a list of the set with a strange line is refused as a whole', () => {

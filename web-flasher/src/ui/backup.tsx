@@ -78,7 +78,7 @@ const ChooseSecond = (): JSX.Element | null => {
   )
 }
 
-const OneCopy = (props: { title: string }): JSX.Element => {
+const OneCopy = (props: { title: string; decline?: boolean }): JSX.Element => {
   const { snap, run, busy } = useApp()
   const [phrase, setPhrase] = useState('')
   return (
@@ -86,7 +86,10 @@ const OneCopy = (props: { title: string }): JSX.Element => {
       <summary>{props.title}</summary>
       <p>{t.backup.copyWarn}</p>
       <Field label={t.backup.copyPhrase} value={phrase} onInput={setPhrase} />
-      <Button disabled={busy || phrase !== 'ONE COPY'} onClick={() => void run({ type: 'step', at: snap.at, input: { phrase } })}>
+      <Button
+        disabled={busy || phrase !== 'ONE COPY'}
+        onClick={() => void run(props.decline ? { type: 'decline', at: snap.at, phrase } : { type: 'step', at: snap.at, input: { phrase } })}
+      >
         {t.backup.copyGo}
       </Button>
     </details>
@@ -122,7 +125,7 @@ export const SecondLost = (props: { step: Step }): JSX.Element | null => {
       <p>{session.chooseSecond ? t.backup.secondText : t.backup.secondCompanion}</p>
       <ChooseSecond />
       {snap.position > provisionAt ? <p class="help">{t.backup.secondLater}</p> : null}
-      {gated && snap.link === 'serial' ? <OneCopy title={t.backup.secondWithout} /> : null}
+      {gated ? <OneCopy title={t.backup.secondWithout} decline /> : null}
     </section>
   )
 }

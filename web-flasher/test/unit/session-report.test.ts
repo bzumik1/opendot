@@ -12,7 +12,7 @@ const snap = (over: Partial<Snapshot> = {}): Snapshot => ({
   version: 1, host: 'companion', folder: home, second: '/Volumes/Other disk/copy', nonce: '0011223344556677', at: 'x',
   mode: 'forward', position: stepIndex('attach-1'), rollback: null, started: false, canRollback: false, canGoBack: false, link: 'none', busy: null, error: null,
   log: [], verified: [], seq: 4, flasher: true, versions: [], approved: true, uboots: [], pair: true, releases: { a: '1.0-a', b: '1.0-b' }, keys: null, keyFiles: [],
-  helper: [], unconfirmed: [], mirror: 'kept', kept: true, first: 'a', stamped: null, seen: null, demo: null, ...over,
+  helper: [], unconfirmed: [], mirror: 'kept', kept: true, first: 'a', barred: false, stamped: null, seen: null, demo: null, ...over,
 })
 
 test('the report holds the steps and the error, and no address, path or nonce', () => {

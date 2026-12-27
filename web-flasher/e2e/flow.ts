@@ -80,7 +80,7 @@ export const walk = async (page: Page, rig: Rig, options: Walk = {}): Promise<st
       await page.getByRole('button', { name: 'Connect to the running flasher', exact: true }).click()
     } else if (heading === 'Connect to the Echo' || (await present(page, 'Connect to the flasher'))) {
       const file = page.getByLabel('Choose the flasher image')
-      if ((await file.count()) > 0) await file.setInputFiles(join(bench.base, 'flasher.itb'))
+      if ((await file.count()) > 0 && (await page.getByText('The flasher image is in the session.').count()) === 0) await file.setInputFiles(join(bench.base, 'flasher.itb'))
       if (await present(page, 'Load the flasher')) await page.getByRole('button', { name: 'Load the flasher' }).click()
       else if (await present(page, 'Connect to U-Boot') && (await page.getByRole('button', { name: 'Connect to U-Boot' }).isEnabled())) {
         bench.usb = new MockFastboot()

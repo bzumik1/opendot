@@ -24,7 +24,7 @@ use crate::core::package::{
 };
 use crate::core::plan::{Expect, FitKind, Plan, Slot, Step, StepKind};
 use crate::core::record::{Builds, plan_record, read_record, record_image};
-use crate::core::report::{Known, Report, judge_report, parse_report};
+use crate::core::report::{COPY_B, Known, Report, judge_report, parse_report};
 use crate::core::stop::{is_link, plain};
 use crate::core::store::{Store, copy_file, digest_source, plain_digest};
 use crate::core::ubi::{
@@ -62,6 +62,7 @@ const PUBLIC: [&str; 4] = [
     "control.pub",
 ];
 const OPTIONAL: [(&str, u64); 2] = [("ha-ca.pem", 65536), ("satellite.args", 4096)];
+const BEGINS_WITH_B: &str = "The first start program of this Echo (BL2) is set to begin with copy B of U-Boot. The installation has to see copy A start, so it cannot be done safely on this Echo. Nothing was written.";
 const EARLIER: &str = "An earlier installation wrote keys to this Echo and kept the settings from before it. Once new keys are written, the way back brings back those settings";
 const SETTINGS: &str = "keys/stage/satellite.args";
 pub const LEFT: &str = "NOT RESTORED userdata/opendot, the Echo has no first backup any more and its settings differ from the saved ones";
@@ -413,6 +414,7 @@ fn placeholder() -> Snapshot {
         mirror: Mirror::None,
         kept: true,
         first: None,
+        barred: false,
         stamped: None,
         seen: None,
         demo: None,
@@ -534,6 +536,7 @@ impl Work {
             },
             kept: true,
             first: journal.first,
+            barred: journal.barred,
             stamped: self.stamped.clone(),
             seen,
             demo: None,
@@ -728,6 +731,27 @@ impl Work {
         }
     }
 
+    fn decline(&mut self, phrase: &str) -> Outcome<()> {
+        if self.journal.mode != Mode::Forward
+            || self.journal.copy != Some(CopyState::Done)
+            || self.journal.provision == Provision::Done
+        {
+            return Err(Stop::new(
+                "E_STATE",
+                "There is no second copy to give up at this point.",
+            ));
+        }
+        if phrase != "ONE COPY" {
+            return Err(Stop::new(
+                "E_CONFIRM",
+                "Type ONE COPY to go on without the second copy.",
+            ));
+        }
+        self.journal.copy = Some(CopyState::Declined);
+        self.mirrored = false;
+        self.persist()
+    }
+
     fn paired(&mut self, input: &StepInput) -> Outcome<()> {
         if self.journal.copy != Some(CopyState::Done)
             || self.journal.provision == Provision::Done
@@ -844,6 +868,7 @@ impl Work {
             Action::Step { at, .. }
             | Action::Keys { at, .. }
             | Action::Back { at }
+            | Action::Decline { at, .. }
             | Action::Rollback { at, .. } => Some(at.clone()),
             _ => None,
         };
@@ -901,6 +926,10 @@ impl Work {
                 }
                 let data = self.store.load("keys/stage/api.key", Some(256))?;
                 Ok(Some(read_api_key(&data)?.1))
+            }
+            Action::Decline { phrase, .. } => {
+                self.decline(&phrase)?;
+                Ok(None)
             }
             Action::Demo { .. } => Err(Stop::new(
                 "E_STATE",
@@ -966,10 +995,18 @@ impl Work {
             ));
         }
         let mut early = Vec::new();
-        if path == SETTINGS {
+        if path == SETTINGS || role == "flasher" {
             early.resize(size as usize, 0);
             read_body(role, body, &mut early)?;
+        }
+        if path == SETTINGS {
             check_settings(&early)?;
+        }
+        if role == "flasher" && !self.plan.flasher_fits.contains(&sha(&early)) {
+            return Err(Stop::new(
+                "E_PACKAGE",
+                "This is not a flasher image that this version knows. The session keeps the image it has.",
+            ));
         }
         let mut early = early.as_slice();
         let body: &mut dyn Read = if early.is_empty() { body } else { &mut early };
@@ -1078,6 +1115,9 @@ impl Work {
                 "The way back has begun, so the installation cannot go on.",
             ));
         }
+        if self.journal.barred {
+            return Err(Stop::new("E_COPY_B", COPY_B));
+        }
         loop {
             let step = self.step().clone();
             self.ui.working(&step.title, 0, 0, false);
@@ -1163,7 +1203,13 @@ impl Work {
             .expect
             .as_ref()
             .ok_or_else(|| plain("this step has no expectation"))?;
-        let report = self.judge(step.cold, expect, input)?;
+        let report = match self.judge(step.cold, expect, input) {
+            Err(stop) if stop.code == "E_COPY_B" => {
+                self.bar()?;
+                return Err(stop);
+            }
+            other => other?,
+        };
         if step.id == "baseline" && report.uboot.is_some() {
             self.stamped = Some(Stamped::Reported("reported"));
             self.ui
@@ -1178,6 +1224,11 @@ impl Work {
             mac: report.mac,
         });
         self.advance(Some(&format!("Report accepted: {}", step.title)))
+    }
+
+    fn bar(&mut self) -> Outcome<()> {
+        self.journal.barred = true;
+        self.persist()
     }
 
     fn hello(&mut self) -> Outcome<Hello> {
@@ -1524,10 +1575,7 @@ impl Work {
             }
         }
         if first == First::B {
-            return Err(Stop::new(
-                "E_BL2",
-                "The first start program of this Echo (BL2) is set to begin with copy B of U-Boot. The installation has to prove copy A first, so it cannot be done safely on this Echo. Nothing was written.",
-            ));
+            return Err(Stop::new("E_BL2", BEGINS_WITH_B));
         }
         self.ui.note(if first == First::A {
             "BL2 is set to begin with copy A of U-Boot"
@@ -1943,8 +1991,39 @@ impl Work {
                 ));
             }
         }
+        self.preference(&manifest)?;
         self.kit_checked = true;
         Ok(manifest)
+    }
+
+    fn preference(&mut self, manifest: &Manifest) -> Outcome<()> {
+        if self.journal.mode != Mode::Forward || self.journal.volumes.is_empty() {
+            return Ok(());
+        }
+        if self.journal.first.is_none() {
+            let plan = self.plan.clone();
+            let store = self.store.clone();
+            let source = ubi_source(&plan, &store, manifest)?;
+            let map = scan_ubi(&plan, &source, &ecc_offsets(&plan, manifest))?;
+            let mut head: Option<Vec<u8>> = None;
+            read_volume(&plan, &source, &map, "misc", &mut |data| {
+                head.get_or_insert_with(|| data.to_vec());
+                Ok(())
+            })?;
+            self.journal.first = Some(first_copy(&head.unwrap_or_default()));
+            self.persist()?;
+        }
+        if self.journal.first != Some(First::B) {
+            return Ok(());
+        }
+        if !self.journal.attached {
+            return Err(Stop::new("E_BL2", BEGINS_WITH_B));
+        }
+        self.bar()?;
+        Err(Stop::new(
+            "E_COPY_B",
+            "The backup shows that this Echo begins with copy B of U-Boot. An earlier version of this program did not look at that. The installation cannot go on from here. Use the way back.",
+        ))
     }
 
     fn same_unit(&mut self, hello: &Hello) -> Outcome<()> {
@@ -2342,12 +2421,19 @@ impl Work {
             .get("misc")
             .cloned()
             .unwrap_or_default();
-        if self.journal.started || self.holds("misc", &sum)? {
+        if self.holds("misc", &sum)? {
             return Ok(());
         }
+        let now = if self.journal.started {
+            "An earlier write of U-Boot may be cut off, so keep the power on."
+        } else {
+            "No U-Boot was written."
+        };
         Err(Stop::new(
             "E_FLASHSTATE",
-            "misc, which tells BL2 the copy of U-Boot to begin with, is not the one of the backup any more. No U-Boot was written. Use the way back.",
+            format!(
+                "misc, which tells BL2 the copy of U-Boot to begin with, is not the one of the backup any more. {now} Use the way back."
+            ),
         ))
     }
 
@@ -2359,11 +2445,11 @@ impl Work {
         if volume.starts_with("uboot_") {
             inspect_single(&self.plan, &self.whole(&path)?)?;
         }
-        if volume.starts_with("uboot_") {
-            self.same_choice()?;
-        }
         let done = Self::proof(&volume, entry.bytes, &entry.sha256);
         if !(self.journal.started && self.holds(&volume, &entry.full)?) {
+            if volume.starts_with("uboot_") {
+                self.same_choice()?;
+            }
             let (file, _) = self.send(
                 &path,
                 &format!("Copying the file for {volume} to the memory of the Echo"),

@@ -62,6 +62,14 @@ export const Start = (props: { hosts: Hosts; onSession: (session: Session) => vo
       </section>
     )
   }
+  if (hosts.served) {
+    return (
+      <section class="panel" aria-labelledby="stage-title">
+        <Heading>{t.start.companionGone}</Heading>
+        <p>{t.start.companionGoneHelp}</p>
+      </section>
+    )
+  }
   return (
     <section class="panel" aria-labelledby="stage-title">
       <Heading>{t.start.title}</Heading>

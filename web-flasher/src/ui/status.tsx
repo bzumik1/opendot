@@ -53,12 +53,12 @@ export const Working = (): JSX.Element => {
   )
 }
 
-export const ErrorBox = (props: { problem: Problem | null; position: number; pair: boolean; rollback: boolean; started: boolean; restarted: boolean }): JSX.Element | null => {
+export const ErrorBox = (props: { problem: Problem | null; position: number; pair: boolean; rollback: boolean; started: boolean }): JSX.Element | null => {
   const { problem } = props
   if (!problem) return null
   const step = stepAt(props.position, props.pair)
   const uboot = props.started && problem.code !== 'E_CONFIRM' && (props.rollback ? /uboot/.test(problem.text) : writesOf(step).some((volume) => volume.startsWith('uboot_')))
-  const next = uboot ? (props.restarted ? t.error.tornRestarted : t.error.torn) : (t.error.byCode[problem.code] ?? t.error.default)
+  const next = uboot ? t.error.torn : (t.error.byCode[problem.code] ?? t.error.default)
   return (
     <div class="error" role="alert">
       <p class="error-title">{t.error.title}</p>

@@ -681,6 +681,30 @@ fn keys_modes() {
     assert!(fake.inputs.lock().unwrap()[0].contains(&publisher));
 }
 
+#[test]
+fn guided_ends_when_only_the_way_back_is_left() {
+    let kit = kit();
+    let fake = Fake::new();
+    let index = fake
+        .list
+        .iter()
+        .position(|(_, kind, _)| kind == "report")
+        .unwrap();
+    fake.at(index);
+    fake.snap.lock().unwrap().barred = true;
+    let failing = Failing {
+        fake: &fake,
+        steps: Mutex::new(vec![Stop::new("E_COPY_B", "copy B")]),
+        serial: Mutex::new(Vec::new()),
+    };
+    let result = run("yes\nOPENDOT-REPORT 1 stub\nyes\n", false, |io| {
+        cli::guided(&failing, None, &kit.options, io)
+    });
+    assert_eq!(result.result.unwrap_err().code, "E_COPY_B");
+    assert!(result.out.contains("with the word rollback"));
+    assert!(!result.out.contains("Press Enter to try this step again"));
+}
+
 struct Failing<'a> {
     fake: &'a Fake,
     steps: Mutex<Vec<Stop>>,

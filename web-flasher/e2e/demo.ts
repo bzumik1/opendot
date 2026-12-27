@@ -1,5 +1,5 @@
 import { expect, test as base, type Page } from '@playwright/test'
-import { spawn } from 'node:child_process'
+import { spawn, type ChildProcess } from 'node:child_process'
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -16,6 +16,8 @@ interface Demo {
   page: Page
   look: Look
   errors: string[]
+  child: ChildProcess
+  scratch: string
 }
 
 base.describe.configure({ mode: 'parallel' })
@@ -46,7 +48,7 @@ const test = base.extend<{ demo: Demo }>({
       expect((await structure(page)).map((line) => `${name}: ${line}`)).toEqual([])
       await shoot(page, `demo-${String(seen.size).padStart(2, '0')}-${name}`, overflow)
     }
-    await use({ page, look, errors })
+    await use({ page, look, errors, child, scratch })
     expect(overflow).toEqual([])
     expect(await contrast(page)).toEqual([])
     if (browserName !== 'webkit') {
@@ -54,9 +56,11 @@ const test = base.extend<{ demo: Demo }>({
       expect(errors).toEqual([])
     }
     expect(rig.requests.filter((url) => !url.startsWith(new URL(link).origin))).toEqual([])
-    const ended = new Promise((done) => child.once('exit', done))
-    child.kill('SIGINT')
-    await ended
+    if (child.exitCode === null) {
+      const ended = new Promise((done) => child.once('exit', done))
+      child.kill('SIGINT')
+      await ended
+    }
     expect(readdirSync(scratch)).toEqual([])
     rmSync(scratch, { recursive: true })
   },
@@ -188,9 +192,14 @@ test('a power cut in the middle of the U-Boot pair is explained and repaired', a
   await expect(page.locator('.error')).toContainText('U-Boot')
   await look('cut')
   await press(page, 'Help and recovery')
-  await expect(page.getByText('A write has begun and is not checked yet.', { exact: false }).first()).toBeVisible()
+  await expect(page.getByText('it has begun and is not checked yet.', { exact: false }).first()).toBeVisible()
   await press(page, 'Close the help')
-  await expect(page.getByText('so it has restarted', { exact: false })).toBeVisible()
+  await expect(page.getByRole('button', { name: 'Connect to the running flasher', exact: true })).toBeEnabled()
+  await expect(page.getByRole('button', { name: 'Connect to U-Boot', exact: true })).toBeHidden()
+  await page.getByText('The Echo lost its power or has restarted', { exact: true }).click()
+  await expect(page.getByRole('button', { name: 'Connect to U-Boot', exact: true })).toBeDisabled()
+  await look('cut-restarted')
+  await page.getByLabel(/^I am sure: this Echo was without power/).check()
   await press(page, 'Connect to U-Boot')
   await go(demo, (heading) => heading === 'Wi-Fi and Home Assistant')
 })
@@ -204,8 +213,35 @@ test('an Echo that starts copy B is sent to the way back', async ({ demo }) => {
   await click(page)
   await expect(page.locator('.error code')).toHaveText('E_COPY_B')
   await look('copy-b')
-  await page.getByRole('button', { name: /Open the way back/ }).click()
+  await expect(page.locator('#stage-title')).toHaveText('The installation ends here')
+  await expect(page.getByRole('button', { name: 'Let the simulated Echo answer', exact: true })).toHaveCount(0)
+  await page.locator('main').getByRole('button', { name: 'Go back to the old software', exact: true }).click()
   await go(demo, (heading) => heading === 'The old software runs again')
+})
+
+test('a second Ctrl-C ends the program at once while the Echo works', async ({ demo }) => {
+  const { page, child, scratch } = demo
+  await go(demo, async () => has(page, 'Start the backup'))
+  await press(page, 'Start the backup')
+  await expect(page.locator('.content[aria-busy="true"]')).toBeVisible()
+  const ended = new Promise((done) => child.once('exit', done))
+  const start = Date.now()
+  child.kill('SIGINT')
+  await new Promise((done) => setTimeout(done, 300))
+  expect(child.exitCode).toBe(null)
+  child.kill('SIGINT')
+  expect(await ended).toBe(130)
+  expect(Date.now() - start).toBeLessThan(2000)
+  expect(readdirSync(scratch)).toEqual([])
+})
+
+test('a page that is loaded again without its link says how to go on', async ({ demo }) => {
+  const { page, look } = demo
+  await page.reload()
+  await expect(page.locator('#stage-title')).toHaveText('This page has no connection to the program any more')
+  await expect(page.getByText('press Enter and open the new link', { exact: false })).toBeVisible()
+  await expect(page.locator('main').getByRole('button')).toHaveCount(0)
+  await look('reloaded')
 })
 
 test('an Echo with the stamped U-Boot, or one that begins with copy B, is only read', async ({ demo }) => {

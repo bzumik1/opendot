@@ -115,8 +115,7 @@ fn refuses_a_file_that_changed_on_the_disk_after_the_check() {
     untouched(&bench);
 }
 
-#[test]
-fn the_answer_after_the_cold_start_must_name_copy_a() {
+fn answer_after_the_cold_start(later: bool) {
     let bench = stages().from("fit-1");
     let engine = bench.engine().unwrap();
     let right = bench.report(&engine, None).trim_end().to_owned();
@@ -144,12 +143,41 @@ fn the_answer_after_the_cold_start_must_name_copy_a() {
             },
         )
     };
-    let stop = act(forged(&coded("b"))).unwrap_err();
-    assert!(stop.text.contains("copy A does not start"));
     let stop = act(forged("none")).unwrap_err();
     assert!(stop.text.contains("another U-Boot"));
-    act(right.clone()).unwrap();
-    assert_eq!(engine.snapshot().at, "forward/fit-2");
+    assert!(!engine.snapshot().barred);
+    if !later {
+        act(right.clone()).unwrap();
+        assert_eq!(engine.snapshot().at, "forward/fit-2");
+        return;
+    }
+    let stop = act(forged(&coded("b"))).unwrap_err();
+    assert!(stop.text.contains("copy A does not start"));
+    assert_eq!(code(act(right.clone())), "E_COPY_B");
+    drop(engine);
+    let again = bench.engine().unwrap();
+    let now = again.snapshot();
+    assert_eq!(now.at, "forward/fit-1");
+    assert!(now.barred && now.can_rollback);
+    let input = StepInput {
+        report: Some(right),
+        cut: true,
+        ..Default::default()
+    };
+    assert_eq!(code(step(&again, "forward/fit-1", input)), "E_COPY_B");
+    bench.go_back(&again).unwrap();
+    assert_eq!(again.snapshot().rollback, Some(Back::Done));
+    bench.is_old();
+}
+
+#[test]
+fn the_answer_after_the_cold_start_must_name_copy_a() {
+    answer_after_the_cold_start(false);
+}
+
+#[test]
+fn an_answer_that_names_copy_b_leaves_only_the_way_back() {
+    answer_after_the_cold_start(true);
 }
 
 fn cut(volume: &str) -> Bench {

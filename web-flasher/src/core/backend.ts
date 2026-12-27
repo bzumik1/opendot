@@ -43,6 +43,7 @@ export interface Snapshot {
   mirror: 'none' | 'kept' | 'lost'
   kept: boolean
   first: First | null
+  barred: boolean
   stamped: { label: string; sequence: number } | 'reported' | null
   seen: 'none' | 'fastboot' | 'serial' | null
   demo: Demo | null
@@ -85,6 +86,7 @@ export type Action =
   | { type: 'back'; at: string }
   | { type: 'rollback'; at: string; input: StepInput }
   | { type: 'reveal' }
+  | { type: 'decline'; at: string; phrase: string }
   | { type: 'demo'; play: Play }
 
 export interface Backend {

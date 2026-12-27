@@ -19,6 +19,8 @@ const refuse = (message: string): never => {
   throw new Stop('E_REPORT', message)
 }
 
+export const COPY_B = 'The Echo started copy B of the new U-Boot, not copy A. Either copy A does not start, or this Echo is set to begin with copy B. The installation cannot go on from here. Use the way back.'
+
 export const reportCommand = (nonce: string): string => template.trim().replace('NONCE', nonce)
 
 const word = (value: string, name: string): string => {
@@ -77,7 +79,7 @@ export const judgeReport = (
   }
   if (!expect.fitRequired || report.uboot === (known.pair?.a ?? null)) return
   if (known.pair && report.uboot === known.pair.b) {
-    throw new Stop('E_COPY_B', 'The Echo started copy B of the new U-Boot, not copy A. Either copy A does not start, or this Echo is set to begin with copy B. The installation cannot go on from here. Use the way back.')
+    throw new Stop('E_COPY_B', COPY_B)
   }
   refuse(known.pair
     ? 'The report does not name the new U-Boot of copy A, so another U-Boot started the Echo. Use the way back.'

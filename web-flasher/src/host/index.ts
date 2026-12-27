@@ -35,6 +35,7 @@ if (typeof window !== 'undefined') {
 export const hosts: Hosts = {
   capabilities: () => detect(environment()),
   companionCode: () => (__TARGET__ === 'companion' ? code() : null),
+  served: __TARGET__ === 'companion',
   openFolder: () => openFolderSession(browserEnvironment()),
   openDownloads: (files) => openDownloadSession(browserEnvironment(), files),
   openCompanion: async (given) => {

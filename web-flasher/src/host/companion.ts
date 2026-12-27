@@ -1,4 +1,5 @@
 import type { Action, Client, Snapshot } from '../core/backend'
+import { sized } from '../core/roles'
 import { LinkLost, Stop } from '../core/stop'
 import type { Source } from '../core/store'
 import { hold, type LockEnvironment } from './guard'
@@ -162,6 +163,7 @@ export const openCompanionSession = async (env: CompanionEnvironment, code: stri
       },
       act: (action: Action) => call({ type: 'act', action }),
       putFile: async (role: string, source: Source) => {
+        sized(role, source.size)
         const parts: Uint8Array[] = []
         for (let at = 0; at < source.size; at += BLOCK) parts.push(await source.read(at, Math.min(BLOCK, source.size - at)))
         const body = new Blob(parts as BlobPart[])

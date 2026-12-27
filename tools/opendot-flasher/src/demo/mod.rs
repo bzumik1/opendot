@@ -103,7 +103,12 @@ impl Demo {
     }
 
     pub fn close(&self) {
-        let _ = fs::remove_dir_all(&self.dir);
+        for _ in 0..20 {
+            if fs::remove_dir_all(&self.dir).is_ok() || !self.dir.exists() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     pub fn echo(&self) -> Arc<Echo> {

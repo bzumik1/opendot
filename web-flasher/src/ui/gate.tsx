@@ -18,7 +18,7 @@ export const FirstWrite = (props: { ticked: string[]; onChange: (ticked: string[
   const facts: [string, string][] = [
     [rows.backup, rows.backupValue],
     [rows.place, snap.folder],
-    [rows.copy, snap.mirror === 'none' ? rows.copyNo : rows.copyYes],
+    [rows.copy, { none: rows.copyNo, kept: rows.copyYes, lost: rows.copyLost }[snap.mirror]],
     ...(snap.releases ? [[rows.release, rows.releaseValue(snap.releases.a, snap.releases.b)] as [string, string]] : []),
     [rows.uboot, snap.pair ? rows.pair : rows.single],
     ...(snap.first ? [[rows.first, snap.first === 'a' ? rows.firstA : rows.firstUnclear] as [string, string]] : []),

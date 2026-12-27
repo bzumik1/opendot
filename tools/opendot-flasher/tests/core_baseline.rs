@@ -1,8 +1,14 @@
 mod common;
 
 use common::*;
-use opendot_flasher::api::{Backend, LinkKind, Stamped, StepInput};
+use opendot_flasher::api::{Back, Backend, LinkKind, Stamped, StepInput};
+use opendot_flasher::core::backup::part_path;
 use opendot_flasher::core::bl2::First;
+use opendot_flasher::core::bytes::sha;
+use serde_json::Value;
+use std::fs;
+use std::path::Path;
+use std::sync::OnceLock;
 
 fn unit(kind: &str) -> Bench {
     let bench = Bench::new();
@@ -80,4 +86,139 @@ fn misc_that_changed_since_the_backup_stops_the_write_of_uboot() {
     for name in ["uboot_a", "uboot_b"] {
         assert_eq!(bench.volume(name), bench.original(name));
     }
+}
+
+fn stages() -> &'static Stages {
+    static STAGES: OnceLock<Stages> = OnceLock::new();
+    STAGES.get_or_init(|| Stages::build(&["attach-1", "attach-4"]))
+}
+
+fn swap(bench: &Bench) {
+    let path = bench.base.join("vol/misc");
+    let mut misc = fs::read(&path).unwrap();
+    misc[0x365..0x367].copy_from_slice(&[0x8e, 0x8f]);
+    fs::write(&path, misc).unwrap();
+}
+
+fn change(path: &Path, edit: impl FnOnce(&mut Value)) {
+    let mut value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    edit(&mut value);
+    fs::write(path, serde_json::to_vec(&value).unwrap()).unwrap();
+}
+
+fn older(bench: &Bench, begins: First) {
+    if begins == First::B {
+        let ubi = bench.plan.device.ubi_mtd as u64;
+        let record = bench.original("misc")[0x340..0x368].to_vec();
+        let mut count = 0;
+        change(&bench.session.join("backup/manifest.json"), |manifest| {
+            for part in manifest["parts"].as_array_mut().unwrap() {
+                if part["mtd"].as_u64() != Some(ubi) {
+                    continue;
+                }
+                let index = part["index"].as_u64().unwrap() as u32;
+                let path = bench.session.join(part_path(ubi as u32, index));
+                let mut data = fs::read(&path).unwrap();
+                let Some(at) = data.windows(record.len()).position(|own| own == record) else {
+                    continue;
+                };
+                count += 1;
+                data[at + 0x25..at + 0x27].copy_from_slice(&[0x8e, 0x8f]);
+                fs::write(&path, &data).unwrap();
+                part["sha256"] = sha(&data).into();
+            }
+        });
+        assert_eq!(count, 1);
+        swap(bench);
+    }
+    change(&bench.session.join("session.json"), |journal| {
+        let journal = journal.as_object_mut().unwrap();
+        journal.remove("first").unwrap();
+        journal.remove("barred").unwrap();
+        journal["volumes"]["misc"] = sha(&bench.volume("misc")).into();
+    });
+}
+
+#[test]
+fn a_session_of_an_older_version_gets_the_choice_from_its_backup() {
+    let bench = stages().from("attach-1");
+    older(&bench, First::A);
+    let engine = bench.engine().unwrap();
+    assert_eq!(engine.snapshot().first, None);
+    bench.drive(&engine, Some("cold-a")).unwrap();
+    let now = engine.snapshot();
+    assert_eq!((now.first, now.barred), (Some(First::A), false));
+}
+
+#[test]
+fn a_session_of_an_older_version_that_begins_with_copy_b_opens_no_flash() {
+    let bench = stages().from("attach-1");
+    older(&bench, First::B);
+    let before = contents(&bench);
+    let engine = bench.engine().unwrap();
+    for _ in 0..2 {
+        assert_eq!(code(bench.drive(&engine, None)), "E_BL2");
+    }
+    let now = engine.snapshot();
+    assert_eq!(now.at, "forward/attach-1");
+    assert_eq!((now.first, now.barred), (Some(First::B), false));
+    assert!(!now.can_rollback);
+    assert_eq!(contents(&bench), before);
+}
+
+#[test]
+fn a_session_of_an_older_version_that_has_written_goes_only_back() {
+    let bench = stages().from("attach-4");
+    older(&bench, First::B);
+    let engine = bench.engine().unwrap();
+    assert_eq!(code(bench.drive(&engine, None)), "E_COPY_B");
+    drop(engine);
+    let again = bench.engine().unwrap();
+    let now = again.snapshot();
+    assert_eq!(now.at, "forward/attach-4");
+    assert!(now.barred && now.can_rollback);
+    assert_eq!(code(bench.drive(&again, None)), "E_COPY_B");
+    for name in ["uboot_a", "uboot_b"] {
+        assert_eq!(bench.volume(name), bench.original(name));
+    }
+    bench.go_back(&again).unwrap();
+    assert_eq!(again.snapshot().rollback, Some(Back::Done));
+    for name in &bench.plan.writable {
+        assert!(bench.volume(name) == bench.original(name), "{name}");
+    }
+}
+
+#[test]
+fn misc_that_changed_stops_also_the_repeat_of_a_write_that_was_cut_off() {
+    let bench = stages().from("attach-4");
+    let engine = bench.engine().unwrap();
+    bench.drive(&engine, Some("uboot-a")).unwrap();
+    bench.faults("{\"tear\":{\"volume\":\"uboot_a\"}}");
+    assert_eq!(
+        code(step(&engine, "forward/uboot-a", StepInput::default())),
+        "E_LINK"
+    );
+    drop(engine);
+    swap(&bench);
+    let again = bench.engine().unwrap();
+    let stop = bench.drive(&again, None).unwrap_err();
+    assert_eq!(stop.code, "E_FLASHSTATE");
+    assert!(stop.text.contains("keep the power on"), "{stop}");
+    let now = again.snapshot();
+    assert_eq!(now.at, "forward/uboot-a");
+    assert!(now.started && now.can_rollback);
+    assert!(bench.torn("uboot_a"));
+    assert_eq!(bench.volume("uboot_b"), bench.original("uboot_b"));
+}
+
+#[test]
+fn an_image_that_is_no_known_flasher_does_not_replace_the_one_of_the_session() {
+    let bench = stages().from("attach-1");
+    let path = bench.session.join("flasher.itb");
+    let before = b"the image of the session";
+    fs::write(&path, before).unwrap();
+    let engine = bench.engine().unwrap();
+    assert_eq!(code(put(&engine, "flasher", &[0; 4096])), "E_PACKAGE");
+    assert_eq!(fs::read(&path).unwrap(), before);
+    assert!(engine.snapshot().flasher);
 }

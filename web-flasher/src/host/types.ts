@@ -27,6 +27,7 @@ export interface Session {
 export interface Hosts {
   capabilities(): Capabilities
   companionCode(): string | null
+  served: boolean
   openFolder(): Promise<Session>
   openDownloads(files: Iterable<File>): Promise<Session>
   openCompanion(code: string): Promise<Session>

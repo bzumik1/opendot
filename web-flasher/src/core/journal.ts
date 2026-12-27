@@ -63,6 +63,7 @@ export interface Journal {
   presave: { bytes: number; sha256: string; boot: string; ota: boolean } | null
   provision: 'no' | 'started' | 'done'
   first: First | null
+  barred: boolean
 }
 
 export const newJournal = (): Journal => ({
@@ -88,6 +89,7 @@ export const newJournal = (): Journal => ({
   presave: null,
   provision: 'no',
   first: null,
+  barred: false,
 })
 
 const table = (value: unknown): boolean => typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -104,7 +106,7 @@ const oneUboot = ({ package: chosen }: Journal): boolean =>
 
 const sound = (journal: Journal): boolean =>
   Number.isSafeInteger(journal.revision) && journal.revision >= 0 &&
-  typeof journal.started === 'boolean' && typeof journal.attached === 'boolean' &&
+  typeof journal.started === 'boolean' && typeof journal.attached === 'boolean' && typeof journal.barred === 'boolean' &&
   ['forward', 'rollback'].includes(journal.mode) && [null, 'write', 'leave', 'check', 'done'].includes(journal.rollback) &&
   ['no', 'started', 'done'].includes(journal.provision) && [null, 'a', 'b', 'unclear'].includes(journal.first) && [null, 'done', 'declined'].includes(journal.copy) &&
   Array.isArray(journal.verified) && journal.verified.every((line) => typeof line === 'string') &&
