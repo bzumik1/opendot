@@ -36,7 +36,7 @@ SCRIPT = (HERE / "opendot-flash.sh").read_text()
 VOLUMES = {name: (int(index), int(blocks)) for name, index, blocks in
            (item.split(":") for item in re.search(r'VOLUMES="([^"]+)"', SCRIPT)[1].split())}
 SMALL_LEB = 1024
-USED_APPLETS = "awk base64 cat cut dd find grep head kill ln mkdir mv rm sed setsid sha256sum sort stty sync tail tr usleep wc".split()
+USED_APPLETS = "awk base64 cat cut dd find grep head kill ln ls mkdir mv rm sed setsid sha256sum sort stty sync tail tr usleep wc".split()
 BUSYBOX = """#!/bin/sh
 case $1 in
 %s) exec "%s" "$@" ;;

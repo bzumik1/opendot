@@ -375,18 +375,9 @@ After Ctrl-C or a lost connection the same command goes on, as long as the Echo 
 
 ### Large files to the Echo
 
-**`put` gets slower the longer a file is.** For every block of 256 KiB the Echo counts the whole file twice to see that nothing is missing, so the time for that grows with the square of the size. A full `system_*` volume (131,088,384 bytes) makes it read about 65 GB from its RAM. In the emulator this would have taken over 40 minutes, so the lab sent it in pieces. On an Echo it is probably a few minutes for each system volume, but nobody has measured it. New systems are smaller, so mainly the way back is affected.
+For every block of 256 KiB, `put` checks the size of the file on the Echo before and after it adds the block. The helper takes the size from the file system (`busybox ls -lnLd`) and does not read the file for it, so a block costs the same at any position. How long a system volume takes on an Echo has not been measured.
 
-If it is too slow, send pieces and join them on the Echo. `opendot-flash` compares the SHA-256 of the whole file before it writes, so a wrong join is refused:
-
-```sh
-mkdir pieces && split -b 8388608 ~/opendot-volumes/system_a.bin pieces/
-python3 $T put pieces
-```
-
-```sh
-cd /run/kit && for p in pieces/*; do busybox cat $p >> system_a.bin && busybox rm $p || break; done; busybox rmdir pieces
-```
+`get` still gets slower with the position in the file: for every piece of 1 MiB the helper reads the file from its start up to the end of that piece, twice.
 
 ### What was tested
 

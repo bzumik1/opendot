@@ -35,7 +35,7 @@ place() {
 }
 
 size_of() {
-	busybox wc -c < "$1" | busybox tr -d ' '
+	busybox ls -lnLd "$1" | busybox awk '{ print $5 }'
 }
 
 digest() {
