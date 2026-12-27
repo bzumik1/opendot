@@ -8,7 +8,10 @@ docker pull --platform=linux/arm64 "$arm64_image"
 id=$(docker create --platform=linux/arm64 --network=none "$arm64_image")
 trap 'docker rm "$id" >/dev/null' EXIT
 docker cp "$id:/etc/apk/keys" "$work/keys"
-docker run --rm --platform=linux/amd64 --cap-drop ALL --security-opt=no-new-privileges -v "$work:/w" "$image" sh -ec '
+user=$(id -u):$(id -g)
+if docker info --format '{{json .SecurityOptions}}' | grep -q rootless; then user=0:0; fi
+docker run --rm --platform=linux/amd64 --cap-drop ALL --security-opt=no-new-privileges \
+    --user "$user" -v "$work:/w" "$image" sh -ec '
     apk --arch aarch64 --root /w/sysroot --initdb --no-cache --no-scripts --no-chown \
         --keys-dir /w/keys --repositories-file /etc/apk/repositories add alsa-utils alsa-lib-dev busybox musl-dev libgcc
     ln -s libgcc_s.so.1 /w/sysroot/usr/lib/libgcc_s.so
