@@ -141,7 +141,7 @@ impl Capture {
     pub fn from_s32le(bytes: &[u8], channels: usize, rate: u32) -> Parsed {
         let frame_bytes = channels * 4;
         let frames = bytes.len() / frame_bytes;
-        let mut out = vec![Vec::with_capacity(frames); channels];
+        let mut out: Vec<Vec<i32>> = (0..channels).map(|_| Vec::with_capacity(frames)).collect();
         for f in 0..frames {
             for (c, ch) in out.iter_mut().enumerate() {
                 let o = f * frame_bytes + c * 4;
