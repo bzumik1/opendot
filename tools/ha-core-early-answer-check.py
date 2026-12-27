@@ -2,11 +2,14 @@ import argparse
 import array
 import asyncio
 import bisect
+import contextlib
 import importlib.util
 import math
 import pathlib
 import random
 import re
+import select
+import socket
 import statistics
 import struct
 import sys
@@ -34,10 +37,10 @@ def load(name):
 
 answers = load("ha-core-answer-check")
 announcer, core, audio = answers.announcer, answers.core, answers.audio
+judge = load("early_answer_judge")
 say, until = core.say, core.until
 
 HOME = "http://127.0.0.1:8123"
-FADE = audio.RATE // 100
 TOOL = "opendot_lamp"
 TONES = (400, 600, 800, 1000, 1200, 1400, 1600, 1800)
 BLOCK_S = 0.05
@@ -51,6 +54,7 @@ TOOLED = (("say", 0.2, "I look at the garden lamp now."), ("tool", 3.0), ("say",
 FAILING = (("say", 0.2, TEXT), ("say", 1.0, MORE), ("fail", 2.0))
 CRASHING = (*FAILING[:2], ("crash", 2.0))
 TEXT_TIMEOUT_S = 30
+LONGEST_S = 295
 
 
 @dataclass(frozen=True)
@@ -76,7 +80,7 @@ class Turn:
         Turn.number += 1
         self.plan = plan
         self.script_chars = sum(len(step[2]) for step in plan.script if step[0] == "say")
-        self.model_start = self.model_end = self.first_audio = None
+        self.model_start = self.model_end = self.first_audio = self.failed = None
         self.samples = array.array("h")
         self.yields = []
         rate, noise = plan.rate, random.Random(Turn.number)
@@ -95,10 +99,6 @@ class Turn:
         self.yields.append((now, len(self.samples)))
         head = audio.wav_header(self.plan.rate, 1) if start == 0 else b""
         return head + data.tobytes()
-
-    def delivered_at(self, sample):
-        index = bisect.bisect_right([count for _, count in self.yields], sample)
-        return self.yields[index][0] if index < len(self.yields) else math.inf
 
     async def write(self):
         self.model_start = time.monotonic()
@@ -145,6 +145,7 @@ class Turn:
             fails = None if plan.fails_after is None else round(plan.fails_after * plan.rate)
             while position < total:
                 if fails is not None and position >= fails:
+                    self.failed = time.monotonic()
                     raise HomeAssistantError("the test speech engine fails")
                 if pauses and position >= pauses[0][0]:
                     due = max(due, time.monotonic()) + pauses.pop(0)[1]
@@ -262,114 +263,92 @@ class Watch(threading.Thread):
         return gaps
 
 
-def common(a, i, b, j):
-    limit, length, step = min(len(a) - i, len(b) - j), 0, 4096
-    while step:
-        while length + step <= limit and a[i + length : i + length + step] == b[j + length : j + length + step]:
-            length += step
-        step //= 4
-    return length
+class Stamped(list):
+    def __init__(self):
+        super().__init__()
+        self.times = []
+
+    def append(self, value):
+        self.times.append(time.monotonic())
+        super().append(value)
 
 
-def resync(heard, i, raw, j, rate):
-    k, window, misses = i, 32, 0
-    while k + window <= len(heard) and misses < 8 * FADE:
-        piece = heard[k : k + window]
-        if 0 in piece:
-            k += window - piece[::-1].index(0)
-            continue
-        needle = piece.tobytes()
-        low, high = max(0, j - rate) * 2, (j + 30 * rate) * 2
-        at = raw.find(needle, low, high)
-        while at >= 0 and at % 2:
-            at = raw.find(needle, at + 1, high)
-        if at >= 0:
-            return k, at // 2
-        k, misses = k + 1, misses + 1
-    return None
+class Proxy:
+    def __init__(self):
+        self.server = socket.create_server(("127.0.0.1", 0))
+        self.url = f"http://127.0.0.1:{self.server.getsockname()[1]}"
+        self.faults, self.requests, self.dropped = [], 0, None
+        threading.Thread(target=self.accept, daemon=True).start()
 
+    def begin(self, faults):
+        self.faults, self.requests, self.dropped = list(faults), 0, None
 
-@dataclass
-class Heard:
-    lost: float = 0
-    tail: float = 0
-    doubled: float = 0
-    changed: int = 0
-    wrong: int = 0
-    gaps: tuple = ()
+    def accept(self):
+        while True:
+            client, _ = self.server.accept()
+            threading.Thread(target=self.forward, args=(client,), daemon=True).start()
 
+    def forward(self, client):
+        with contextlib.suppress(OSError), client:
+            request = b""
+            while b"\r\n\r\n" not in request:
+                data = client.recv(4096)
+                if not data:
+                    return
+                request += data
+            fault = None
+            if b"/api/tts_proxy/" in request.split(b"\r\n", 1)[0]:
+                self.requests += 1
+                fault = self.faults.pop(0) if self.faults else None
+            hold, after = fault or (0, None)
+            if fault and after is None:
+                time.sleep(hold)
+                self.dropped = time.monotonic()
+                return
+            with socket.create_connection(("127.0.0.1", 8123)) as server:
+                server.sendall(request)
+                self.pass_on(client, server, after)
 
-def compare_exact(heard, wanted, rate):
-    raw, result, gaps = wanted.tobytes(), Heard(), []
-    i = j = 0
-    while True:
-        length = common(heard, i, wanted, j)
-        i, j = i + length, j + length
-        if i >= len(heard):
-            break
-        found = resync(heard, i, raw, j, rate)
-        if not found:
-            rest = heard[i:]
-            sound = len(rest) - rest.count(0)
-            if sound > FADE:
-                result.doubled += sound / rate
-            else:
-                result.changed = max(result.changed, sound)
-                j = min(len(wanted), j + sound)
-            break
-        k, at = found
-        zeros = heard[i:k].count(0)
-        copied, original = k - i, at - j
-        if original < 0:
-            result.doubled += -original / rate
-            original = 0
-        result.lost += max(0, original - copied) / rate
-        result.doubled += max(0, copied - original - zeros) / rate
-        result.changed = max(result.changed, min(copied, original))
-        if zeros >= rate // 1000:
-            gaps.append((j, i, max(0, copied - original) / rate))
-        i, j = k, at
-    result.tail = (len(wanted) - j) / rate
-    result.gaps = tuple(gaps)
-    return result
-
-
-def compare_tones(heard, out_rate, wanted, rate):
-    sound, gaps, zeros = array.array("h"), [], 0
-    for index, sample in enumerate(heard):
-        if sample == 0:
-            zeros += 1
-            continue
-        if zeros >= out_rate // 1000 and sound:
-            gaps.append((round(len(sound) * rate / out_rate), index - zeros, zeros / out_rate))
-        elif zeros == 1:
-            sound.append(0)
-        zeros = 0
-        sound.append(sample)
-    seconds, expected = len(sound) / out_rate, len(wanted) / rate
-    block = round(out_rate * BLOCK_S)
-    wrong = 0
-    for number in range(min(len(sound), round(expected * out_rate)) // block):
-        piece = sound[number * block : (number + 1) * block]
-        crossings = sum((a < 0) != (b < 0) for a, b in zip(piece, piece[1:]))
-        frequency = crossings / 2 / BLOCK_S
-        wrong += min(TONES, key=lambda tone: abs(tone - frequency)) != TONES[number % len(TONES)]
-    result = Heard(wrong=wrong, gaps=tuple(gaps))
-    result.tail = max(0, expected - seconds - 0.02)
-    result.doubled = max(0, seconds - expected - 0.02)
-    return result
+    def pass_on(self, client, server, after):
+        passed = 0
+        while True:
+            ready = select.select([client, server], [], [])[0]
+            if client in ready:
+                data = client.recv(4096)
+                if not data:
+                    return
+                server.sendall(data)
+            if server in ready:
+                data = server.recv(4096)
+                if not data:
+                    return
+                if after is not None and passed + len(data) >= after:
+                    client.sendall(data[: after - passed])
+                    self.dropped = time.monotonic()
+                    return
+                client.sendall(data)
+                passed += len(data)
 
 
 @dataclass
 class Result:
     turn: Turn
-    heard: Heard
+    heard: judge.Heard
     reports: list
+    reported: float
+    count: int
+    size: int
     segments: int
+    played: tuple
     first_sound: float
     last_sound: float
     starved: list
     state: str
+    spoken: float
+
+
+def latest(*times):
+    return max((at for at in times if at is not None), default=None)
 
 
 class Bench:
@@ -377,13 +356,14 @@ class Bench:
         self.hass, self.binary, self.key_file, self.port = hass, binary, key_file, port
         self.model, self.speech, self.whole = model, speech, whole
         self.directory = pathlib.Path(tempfile.mkdtemp())
-        self.agents, self.watch, self.failures = [], Watch(), []
+        self.agents, self.watch, self.proxy, self.failures = [], Watch(), Proxy(), []
         self.agent = self.satellite = self.player = self.problem = None
 
     def make_agent(self):
         capture = audio.Capture(self.directory / f"capture-{len(self.agents)}")
         core.Agent.options = (
-            "--output", "simulated", "--announce-capture", str(capture.path), "--announce-source", answers.SPEECH,
+            "--output", "simulated", "--announce-capture", str(capture.path),
+            "--announce-source", answers.SPEECH, "--announce-source", f"{self.proxy.url}/api/tts_proxy/",
         )
         self.agent = core.Agent(self.binary, self.port, str(self.key_file))
         self.agents.append(self.agent)
@@ -420,12 +400,12 @@ class Bench:
     async def run(self, plan, during=None):
         await self.engine(plan.streaming)
         await self.hass.services.async_call("tts", "clear_cache", {}, blocking=True)
-        turn = self.model.turn = self.speech.turn = self.whole.turn = Turn(plan)
+        turn = self.model.turn = self.speech.turn = self.whole.turn = await asyncio.to_thread(Turn, plan)
         await until(lambda: self.satellite.state == "idle", "the satellite is idle before the run", 5)
         mark, count, size = self.agent.mark(), len(answers.reports), self.player.capture.size
         core.check((await self.agent.command("start 20")).startswith("voice: mute off"), "a run starts")
         if during:
-            await during(turn, size)
+            await during(turn, size, mark)
         longest = plan.seconds / min(1, plan.pace) + sum(seconds for _, seconds in plan.pauses) + plan.first
         try:
             await until(lambda: len(answers.reports) > count, "Home Assistant gets a finished message", longest + 20)
@@ -434,25 +414,30 @@ class Bench:
         await until(lambda: self.satellite.state == "idle", "the satellite is idle after the run", 15)
         await asyncio.sleep(0.7)
         segments = audio.segments(self.agent.lines[mark:])
-        heard, first, last, starved = Heard(tail=len(turn.samples) / plan.rate), None, None, []
+        heard, played, first, last, starved = judge.Heard(tail=len(turn.samples) / plan.rate), None, None, None, []
+        spoken = 0
         if segments:
             begin, rate, channels = segments[0]
+            played = (rate, channels)
             samples = await self.player.capture.aread(begin)
-            if (rate, channels) == (plan.rate, 1):
-                heard = compare_exact(samples, turn.samples, rate)
-            else:
-                heard = compare_tones(samples[::channels], rate, turn.samples, plan.rate)
+            if played == (plan.rate, 1):
+                heard = judge.compare(samples, turn.samples, rate)
             sounding = next((index for index, sample in enumerate(samples) if sample), None)
             if sounding is not None:
                 ending = next(index for index in range(len(samples) - 1, -1, -1) if samples[index])
+                spoken = (ending - sounding) / (rate * channels)
                 first = self.watch.written_at(begin + 2 * sounding)
                 last = self.watch.written_at(begin + 2 * ending)
                 starved = self.watch.starved(begin, begin + 2 * ending, rate * channels)
                 heard.gaps = tuple(
-                    (position, self.watch.written_at(begin + 2 * index), seconds)
-                    for position, index, seconds in heard.gaps
+                    (position, self.watch.written_at(begin + 2 * began), self.watch.written_at(begin + 2 * ended))
+                    for position, began, ended in heard.gaps
                 )
-        return Result(turn, heard, answers.reports[count:], len(segments), first, last, starved, self.satellite.state)
+        reported = answers.reports.times[count] if len(answers.reports) > count else None
+        return Result(
+            turn, heard, answers.reports[count:], reported, count, size, len(segments), played,
+            first, last, starved, self.satellite.state, spoken,
+        )
 
     def early(self, result, expected=True):
         turn = result.turn
@@ -462,36 +447,44 @@ class Bench:
         else:
             self.expect(not before, "no sound starts before the model has written everything")
 
-    def common(self, result, success=True, whole=True):
+    def common(self, result, success=True, whole=True, since=None):
         heard, turn = result.heard, result.turn
         rate = turn.plan.rate
         self.expect(result.segments == 1, f"one sound ({result.segments})")
-        self.expect(heard.lost < 0.001 and not heard.wrong, f"all in order ({heard.lost * 1000:.0f} ms lost, {heard.wrong} wrong blocks)")
+        self.expect(*judge.judge_rate(result.played, rate))
+        self.expect(heard.lost < 0.001, f"all in order ({heard.lost * 1000:.0f} ms lost)")
         self.expect(heard.doubled < 0.001, f"nothing doubled ({heard.doubled * 1000:.0f} ms)")
         if whole:
             self.expect(heard.tail < 0.001, f"complete to its end ({heard.tail:.3f} s missing)")
-        self.expect(heard.changed <= 2 * FADE, f"only fades differ ({heard.changed} samples)")
-        early = [
-            seconds for position, written, seconds in heard.gaps
-            if turn.delivered_at(min(position + FADE, len(turn.samples) - 1)) < written - 0.1
-        ]
-        silence = sum(seconds for _, _, seconds in heard.gaps)
-        self.expect(not early, f"silence only where the engine had nothing ({silence:.2f} s, {len(early)} other gaps)")
+        if success:
+            self.expect(len(turn.samples) == len(turn.all), "the engine produced the whole answer")
+        self.expect(
+            not heard.misshapen,
+            f"samples outside the fades are exact and the fades fall and rise ({heard.misshapen} wrong places)",
+        )
+        self.expect(*judge.judge_begins(heard.gaps, turn.yields, len(turn.samples), rate // 100))
+        self.expect(*judge.judge_ends(heard.gaps, turn.yields))
         self.expect(not result.starved, f"the output never runs dry ({sum(result.starved):.2f} s dry at {rate} Hz)")
-        self.done(result, success)
+        self.done(result, success, since)
 
-    def done(self, result, success):
+    def done(self, result, success, since=None):
         self.expect(
             len(result.reports) == 1 and (success is None or result.reports == [success]),
             f"exactly one finished message{'' if success is None else f', success {success}'.lower()} ({result.reports})",
         )
         self.expect(result.state == "idle", "the satellite ends idle")
+        self.expect(*judge.judge_finished(result.reported, result.last_sound if since is None else since))
+
+    def target(self, name, values, repeat, limit, unit, **options):
+        met, message = judge.judge_series(values, repeat, limit, unit, **options)
+        self.expect(met, f"{name}: {message}")
 
     async def next_run(self):
         result = await self.run(NEXT)
         heard = result.heard
         self.expect(
-            result.segments == 1 and result.reports == [True] and not heard.lost + heard.tail + heard.doubled,
+            result.segments == 1 and result.played == (NEXT.rate, 1) and result.reports == [True]
+            and not heard.lost + heard.tail + heard.doubled + heard.misshapen,
             "the next run works",
         )
 
@@ -512,23 +505,62 @@ class Bench:
                 if not any(await self.player.capture.aread(before)):
                     return
 
-    async def stopped(self, plan, pause):
-        stopped = None
+    async def interrupted(self, when, act):
+        acted = None
 
-        async def during(turn, size):
-            nonlocal stopped
-            await self.sounding(size, 0.8)
-            if pause:
-                await self.quiet_output(size)
-            stopped = time.monotonic()
-            await self.agent.command("stop")
+        async def during(turn, size, mark):
+            nonlocal acted
+            if when == "before":
+                await self.agent.wait_for(mark, "answer playing early", 15)
+                await asyncio.sleep(0.5)
+                self.expect(not any(await self.player.capture.aread(size)), "the action comes before the first sound")
+            else:
+                await self.sounding(size, 0.8)
+                if when == "pause":
+                    await self.quiet_output(size)
+            acted = time.monotonic()
+            await act(self)
 
-        result = await self.run(plan, during)
-        return result, stopped
+        result = await self.run(INTERRUPTED[when], during)
+        return result, acted
+
+    async def after(self, result, since):
+        turn, plan = result.turn, result.turn.plan
+        whole = plan.seconds + sum(seconds for _, seconds in plan.pauses)
+        due = (turn.first_audio or since + plan.first) + whole + 1
+        await asyncio.sleep(max(0, due - time.monotonic()))
+        await until(lambda: self.satellite.state == "idle", "the satellite is idle in the end", 30)
+        samples = await self.player.capture.aread(result.size)
+        last = next((index for index in range(len(samples) - 1, -1, -1) if samples[index]), None)
+        self.expect(
+            last is None or self.watch.written_at(result.size + 2 * last) <= since + judge.SILENCE_S,
+            "nothing is heard later",
+        )
+        self.expect(len(answers.reports) - result.count == 1, "no second finished message")
+
+    @contextlib.asynccontextmanager
+    async def proxied(self, fault):
+        self.proxy.begin([fault])
+        await self.hass.config.async_update(internal_url=self.proxy.url)
+        try:
+            yield self.proxy
+        finally:
+            await self.hass.config.async_update(internal_url=HOME)
 
 
-STOP_ANSWER = Plan()
-STOP_PAUSE = Plan(pauses=((1.0, 8.0),))
+INTERRUPTED = {"before": Plan(first=3.0), "answer": Plan(), "pause": Plan(pauses=((1.0, 8.0),))}
+
+
+async def stop(bench):
+    await bench.agent.command("stop")
+
+
+async def media_stop(bench):
+    await bench.player.call("media_stop")
+
+
+async def mute(bench):
+    await bench.agent.command("mute on")
 
 
 async def long(bench):
@@ -568,9 +600,9 @@ async def model_fails(bench):
     bench.early(result)
     if result.first_sound is None:
         return
-    bench.common(result, success=None, whole=False)
+    bench.common(result, success=None, whole=False, since=latest(result.turn.model_end, result.last_sound))
     late = result.last_sound - result.turn.model_end
-    bench.expect(late <= 0.1, f"silent within 100 ms of the failure ({late * 1000:.0f} ms)")
+    bench.expect(late <= judge.SILENCE_S, f"silent within 100 ms of the failure ({late * 1000:.0f} ms)")
 
 
 async def model_fails_handled(bench):
@@ -582,13 +614,13 @@ async def model_fails_handled(bench):
 async def engine_fails_before(bench):
     result = await bench.run(Plan(script=MEDIUM, fails_after=0))
     bench.expect(result.first_sound is None, "nothing is heard")
-    bench.done(result, False)
+    bench.done(result, False, result.turn.failed)
 
 
 async def engine_fails_after(bench):
     result = await bench.run(Plan(fails_after=2.0))
     bench.early(result)
-    bench.common(result, success=None)
+    bench.common(result, success=None, since=latest(result.turn.failed, result.turn.model_end, result.last_sound))
 
 
 async def engine_slow(bench):
@@ -597,17 +629,57 @@ async def engine_slow(bench):
     bench.common(result)
 
 
-def stopping(plan, pause):
+def stopping(when, act):
     async def case(bench):
-        result, stopped = await bench.stopped(plan, pause)
+        result, acted = await bench.interrupted(when, act)
+        if when == "before":
+            bench.done(result, False, acted)
+        else:
+            bench.early(result)
+            bench.common(result, success=False, whole=False, since=acted)
+        bench.expect(*judge.judge_stop(when, acted, result.last_sound, result.reported))
+        await bench.after(result, acted)
+
+    return case
+
+
+def muting(when):
+    async def case(bench):
+        try:
+            result, _ = await bench.interrupted(when, mute)
+            bench.early(result)
+            bench.common(result)
+        finally:
+            await bench.agent.command("mute off")
+
+    return case
+
+
+async def drop(bench):
+    passed = 2
+    async with bench.proxied((0, passed * 2 * audio.RATE)) as proxy:
+        result = await bench.run(Plan())
+        bench.expect(proxy.dropped is not None, "the proxy drops the connection in the middle")
         bench.early(result)
-        bench.common(result, success=False, whole=False)
-        late = result.last_sound - stopped
-        bench.expect(late <= 0.1, f"silent within 100 ms of the stop ({late * 1000:.0f} ms)")
-        whole = plan.seconds + sum(seconds for _, seconds in plan.pauses)
-        size = bench.player.capture.size
-        await asyncio.sleep(max(0, whole - (time.monotonic() - result.turn.first_audio)) + 1)
-        bench.expect(not any(await bench.player.capture.aread(size)), "the rest of the answer is not played")
+        bench.common(result, success=False, whole=False, since=latest(proxy.dropped, result.last_sound))
+        bench.expect(
+            passed - 0.5 <= result.spoken <= passed,
+            f"what arrived before the drop is played and no more ({result.spoken:.2f} s of the {passed} s passed on)",
+        )
+        await bench.after(result, latest(result.last_sound, proxy.dropped))
+        bench.expect(proxy.requests == 1, f"not asked for again ({proxy.requests} requests)")
+
+
+def refused(plan, hold, late):
+    async def case(bench):
+        async with bench.proxied((hold, None)) as proxy:
+            result = await bench.run(plan)
+            bench.expect(
+                proxy.dropped is not None and (proxy.dropped > result.turn.model_end) == late,
+                f"the early request fails without sound {'after' if late else 'before'} TTS_END",
+            )
+            bench.common(result)
+            bench.expect(proxy.requests == 2, f"asked for once more ({proxy.requests} requests)")
 
     return case
 
@@ -649,8 +721,18 @@ CASES = {
     "engine-fails-before": engine_fails_before,
     "engine-fails-after": engine_fails_after,
     "engine-slow": engine_slow,
-    "stop-answer": stopping(STOP_ANSWER, False),
-    "stop-pause": stopping(STOP_PAUSE, True),
+    "stop-before": stopping("before", stop),
+    "stop-answer": stopping("answer", stop),
+    "stop-pause": stopping("pause", stop),
+    "media-stop-before": stopping("before", media_stop),
+    "media-stop-answer": stopping("answer", media_stop),
+    "media-stop-pause": stopping("pause", media_stop),
+    "mute-before": muting("before"),
+    "mute-answer": muting("answer"),
+    "mute-pause": muting("pause"),
+    "drop": drop,
+    "refused-early": refused(Plan(seconds=4), 0, False),
+    "refused-late": refused(Plan(script=(("say", 0.2, TEXT),), seconds=3), 2.0, True),
     "non-streaming": non_streaming,
     "twice": twice,
     "rate-16000": at_rate(16000),
@@ -675,6 +757,8 @@ async def first_sound(bench, repeat):
         engine.append(1000 * (result.first_sound - result.turn.first_audio))
         lead.append(1000 * (result.turn.model_end - result.first_sound))
         start.append(1000 * (result.first_sound - result.turn.model_start))
+    bench.target("E1", engine, repeat, judge.FIRST_SOUND_MS, "ms")
+    bench.target("E3", lead, repeat, judge.EARLIER_MS, "ms", least=True)
     return [
         row("E1 engine's first audio to first sound, ms", engine),
         row("E3 first sound before the model's end, ms", lead),
@@ -684,40 +768,65 @@ async def first_sound(bench, repeat):
 
 async def stop_times(bench, repeat):
     rows = []
-    for name, plan, pause in (("answer", STOP_ANSWER, False), ("pause", STOP_PAUSE, True)):
+    for when, name in (
+        ("answer", "stop in the answer to the last sound handed out, ms"),
+        ("pause", "stop in the pause to the finished message, ms"),
+    ):
         times = []
         for _ in range(repeat):
-            result, stopped = await bench.stopped(plan, pause)
-            if result.last_sound is not None:
-                times.append(1000 * (result.last_sound - stopped))
-        rows.append(row(f"stop in the {name} to the last sound handed out, ms", times))
+            result, acted = await bench.interrupted(when, stop)
+            silent = result.last_sound if when == "answer" else result.reported
+            if result.last_sound is not None and silent is not None:
+                times.append(1000 * (silent - acted))
+        bench.target(f"E6, stop in the {when}", times, repeat, 1000 * judge.SILENCE_S, "ms", statistic=max)
+        rows.append(row(name, times))
     return rows
 
 
-async def memory(bench, repeat):
-    before, during, after = [], [], []
+async def answer_memory(bench, seconds):
+    started = None
 
-    async def sample(turn, size):
+    async def during(turn, size, mark):
         nonlocal started
         started = time.monotonic()
 
-    for _ in range(repeat):
-        await bench.restart()
-        await bench.run(NEXT)
-        await asyncio.sleep(1)
-        before.append(bench.watch.memory[-1][1] / 1024)
-        started = None
-        result = await bench.run(Plan(seconds=60, pace=4), sample)
-        ended = time.monotonic()
-        during.append(max(kib for at, kib in bench.watch.memory if started <= at <= ended) / 1024)
-        bench.common(result)
-        await asyncio.sleep(3)
-        after.append(bench.watch.memory[-1][1] / 1024)
+    await bench.restart()
+    await bench.run(NEXT)
+    await asyncio.sleep(1)
+    before = bench.watch.memory[-1][1] / 1024
+    result = await bench.run(Plan(seconds=seconds, pace=4), during)
+    ended = time.monotonic()
+    samples = [(at, kib / 1024) for at, kib in bench.watch.memory if started <= at <= ended]
+    bench.common(result)
+    await asyncio.sleep(3)
+    return before, max(value for _, value in samples), bench.watch.memory[-1][1] / 1024, result, samples
+
+
+def memory_rows(seconds, runs):
     return [
-        row("agent RSS before a 60 s answer, MiB", before),
-        row("agent RSS peak during it, MiB", during),
-        row("agent RSS after it, MiB", after),
+        row(f"agent RSS before a {seconds} s answer, MiB", [run[0] for run in runs]),
+        row("agent RSS peak during it, MiB", [run[1] for run in runs]),
+        row("agent RSS after it, MiB", [run[2] for run in runs]),
     ]
+
+
+async def memory(bench, repeat):
+    runs = [await answer_memory(bench, 60) for _ in range(repeat)]
+    more = [peak - before for before, peak, *_ in runs]
+    bench.target("E8, more for a 60 s answer", more, repeat, judge.MEMORY_MIB, "MiB", statistic=max)
+    return memory_rows(60, runs)
+
+
+async def memory_long(bench, repeat):
+    runs = [await answer_memory(bench, LONGEST_S) for _ in range(repeat)]
+    more = [peak - before for before, peak, *_ in runs]
+    bench.target("E8, more for a 5 minute answer", more, repeat, judge.MEMORY_MIB, "MiB", statistic=max)
+    for *_, result, samples in runs:
+        sounding = [] if result.first_sound is None else [
+            (at, value) for at, value in samples if result.first_sound <= at <= result.last_sound
+        ]
+        bench.expect(*judge.judge_growth(sounding, LONGEST_S))
+    return memory_rows(LONGEST_S, runs)
 
 
 MEASURES = {
@@ -725,10 +834,13 @@ MEASURES = {
     "stop-time": (stop_times, 5),
     "memory": (memory, 1),
 }
+SEPARATE = {"memory-long": (memory_long, 1)}
+KNOWN = (*CASES, *MEASURES, *SEPARATE)
 
 
 async def early_answers(hass, binary, key_file, key, wrong_key, only):
     model, speech, whole = await add_engines(hass)
+    answers.reports = Stamped()
     answers.watch_reports()
     bench = Bench(hass, binary, key_file, core.free_port(), model, speech, whole)
     table, results = [], {}
@@ -753,7 +865,7 @@ async def early_answers(hass, binary, key_file, key, wrong_key, only):
                     await CASES[name](bench)
                     await bench.next_run()
                 else:
-                    measure, repeat = MEASURES[name]
+                    measure, repeat = {**MEASURES, **SEPARATE}[name]
                     table += await measure(bench, repeat)
                 bench.healthy()
                 broken = False
@@ -839,13 +951,13 @@ async def conversion(hass, repeat):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("agent")
-    parser.add_argument("--only", help=f"comma separated: {', '.join((*CASES, *MEASURES))}")
+    parser.add_argument("--only", help=f"comma separated: {', '.join(KNOWN)}")
     parser.add_argument("--conversion", action="store_true", help="measure what Home Assistant's conversion adds")
     parser.add_argument("--repeat", type=int, default=20)
     args = parser.parse_args()
     only = args.only.split(",") if args.only else [*CASES, *MEASURES]
-    if unknown := [name for name in only if name not in CASES and name not in MEASURES]:
-        parser.error(f"unknown: {', '.join(unknown)}; known: {', '.join((*CASES, *MEASURES))}")
+    if unknown := [name for name in only if name not in KNOWN]:
+        parser.error(f"unknown: {', '.join(unknown)}; known: {', '.join(KNOWN)}")
 
     async def scenario(hass, binary, key_file, key, wrong_key):
         if args.conversion:
