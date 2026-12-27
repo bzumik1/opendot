@@ -57,16 +57,10 @@ const SignedSet = (props: { bundle: Bundle; onSums: (sums: Record<string, string
   )
 }
 
-const Drop = (props: { disabled: boolean; note: string; onEntries: (entries: Entry[]) => Promise<void>; onFail: (error: unknown) => void }): JSX.Element => {
+const Drop = (props: { disabled: boolean; note: string; onFolder: (load: () => Promise<Entry[]>) => Promise<void> }): JSX.Element => {
   const [over, setOver] = useState(false)
-  const take = async (transfer: DataTransfer): Promise<void> => {
-    try {
-      const files = await droppedFiles(entriesOf(transfer))
-      await props.onEntries(files.map(({ path, file }) => ({ path, source: fileSource(file) })))
-    } catch (error) {
-      props.onFail(error)
-    }
-  }
+  const dropped = async (transfer: DataTransfer): Promise<Entry[]> =>
+    (await droppedFiles(entriesOf(transfer))).map(({ path, file }) => ({ path, source: fileSource(file) }))
   return (
     <div
       class={over ? 'drop over' : 'drop'}
@@ -78,7 +72,8 @@ const Drop = (props: { disabled: boolean; note: string; onEntries: (entries: Ent
       onDrop={(event) => {
         event.preventDefault()
         setOver(false)
-        if (!props.disabled && event.dataTransfer) void take(event.dataTransfer)
+        const transfer = event.dataTransfer
+        if (!props.disabled && transfer) void props.onFolder(() => dropped(transfer))
       }}
     >
       <p class="drop-title">{over ? t.release.dropping : t.release.drop}</p>
@@ -86,7 +81,7 @@ const Drop = (props: { disabled: boolean; note: string; onEntries: (entries: Ent
         label={t.release.folderChoose}
         directory
         disabled={props.disabled}
-        onFiles={(files) => void props.onEntries(files.map((file) => ({ path: relative(file), source: fileSource(file) })))}
+        onFiles={(files) => void props.onFolder(async () => files.map((file) => ({ path: relative(file), source: fileSource(file) })))}
         state={props.note || t.release.folderHelp}
       />
     </div>
@@ -128,20 +123,20 @@ export const Release = (): JSX.Element => {
     setDigests((old) => ({ ...old, ...Object.fromEntries(found.filter(([role, file]) => newest.current[role] === file).map(([role, , digest]) => [role, digest])) }))
     return true
   }
-  const folder = async (entries: Entry[]): Promise<void> => {
+  const folder = async (load: () => Promise<Entry[]>): Promise<void> => {
     fail(null)
     setNote('')
     forget()
     setReading(true)
     try {
-      const found = await readBundle(entries)
+      const found = await readBundle(await load())
       setBundle(found)
       if (await send(found.found.filter(({ role }) => role !== 'flasher' || !snap.flasher))) {
         if (found.pair !== null) setPair(found.pair)
         setNote(t.release.folderResult(found.found.length, found.skipped))
       } else if (found.found.length === 0) setNote(t.release.folderResult(0, found.skipped))
     } catch (error) {
-      fail(errorOf(error))
+      fail(error instanceof Stop ? errorOf(error) : { code: 'E_PACKAGE', text: t.release.unreadable })
     } finally {
       setReading(false)
     }
@@ -192,8 +187,7 @@ export const Release = (): JSX.Element => {
       <Drop
         disabled={locked}
         note={reading ? t.release.reading : note}
-        onEntries={folder}
-        onFail={(error) => fail(error instanceof Stop ? errorOf(error) : { code: 'E_PACKAGE', text: t.release.unreadable })}
+        onFolder={folder}
       />
       {bundle && bundle.problems.length > 0 ? (
         <div class="warning">

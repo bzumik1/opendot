@@ -219,6 +219,42 @@ test('an Echo that starts copy B is sent to the way back', async ({ demo }) => {
   await go(demo, (heading) => heading === 'The old software runs again')
 })
 
+test('a dropped folder clears the release before it is read, also when it cannot be read', async ({ demo }) => {
+  const { page } = demo
+  await go(demo, (heading) => heading === 'Choose the release')
+  const ready = async (): Promise<void> => {
+    await press(page, 'Use the sample files of the demo')
+    await expect(page.getByText('2 whole builds')).toBeVisible()
+    await press(page, 'Copy them into the fields')
+    await expect(page.getByText('This is the file you chose.')).toHaveCount(2)
+    await tick(page)
+    await expect(page.getByRole('button', { name: 'Check the release', exact: true })).toBeEnabled()
+  }
+  const drop = (count: number): Promise<void> =>
+    page.evaluate((wanted) => {
+      const gate = window as unknown as { give: () => void }
+      const file = { isFile: true, isDirectory: false, fullPath: '/x' }
+      const readEntries = (done: (list: object[]) => void): void => {
+        gate.give = () => done(Array.from({ length: wanted }, () => file))
+      }
+      const root = { isFile: false, isDirectory: true, fullPath: '/set', createReader: () => ({ readEntries }) }
+      const event = new Event('drop', { bubbles: true, cancelable: true })
+      Object.defineProperty(event, 'dataTransfer', { value: { items: [{ kind: 'file', webkitGetAsEntry: () => root }], files: [] } })
+      document.querySelector('.drop')?.dispatchEvent(event)
+    }, count)
+  await ready()
+  await drop(5001)
+  await expect(page.getByLabel('SHA-256 of the U-Boot file for copy A', { exact: true })).toHaveValue('')
+  await expect(page.getByRole('checkbox', { name: /not from this folder/ })).not.toBeChecked()
+  await expect(page.getByLabel('Choose the release folder', { exact: true })).toBeDisabled()
+  await expect(page.getByRole('button', { name: 'Check the release', exact: true })).toBeDisabled()
+  await page.evaluate(() => (window as unknown as { give: () => void }).give())
+  await expect(page.locator('.error')).toContainText('more than 5000')
+  await expect(page.getByLabel('Choose the release folder', { exact: true })).toBeEnabled()
+  await expect(page.getByRole('button', { name: 'Check the release', exact: true })).toBeDisabled()
+  await ready()
+})
+
 test('a second Ctrl-C ends the program at once while the Echo works', async ({ demo }) => {
   const { page, child, scratch } = demo
   await go(demo, async () => has(page, 'Start the backup'))

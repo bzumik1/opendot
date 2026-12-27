@@ -2,6 +2,7 @@ import type { ComponentChildren, VNode } from 'preact'
 import { expect, test } from 'vitest'
 import type { Snapshot } from '../../src/core/backend'
 import { stepIndex } from '../../src/core/plan'
+import { asksForSecond } from '../../src/ui/backup'
 import { Recover, mayCut } from '../../src/ui/recover'
 
 const words = (node: ComponentChildren): string => {
@@ -54,4 +55,10 @@ test('the help advises a power cut where no write can be open', () => {
     expect(shown(snap), name).toMatch(CUT)
   }
   expect(shown(at('backup'))).toMatch(STOP)
+})
+
+test('a session that only goes back is not told to start the program again for its second folder', () => {
+  expect(asksForSecond({ mirror: 'lost', barred: true })).toBe(false)
+  expect(asksForSecond({ mirror: 'lost', barred: false })).toBe(true)
+  expect(asksForSecond({ mirror: 'kept', barred: false })).toBe(false)
 })

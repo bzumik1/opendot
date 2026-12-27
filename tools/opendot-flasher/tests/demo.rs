@@ -5,8 +5,9 @@ use opendot_flasher::core::plan::{Plan, StepKind};
 use opendot_flasher::demo::Demo;
 use std::fs;
 use std::io::{BufRead, BufReader};
-use std::process::{Command, Stdio};
-use std::time::Duration;
+use std::path::Path;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::time::{Duration, Instant};
 
 fn demo(scenario: Scenario) -> Demo {
     Demo::open(&std::env::temp_dir(), Duration::ZERO, scenario).unwrap()
@@ -200,57 +201,79 @@ fn keys_made_here_go_with_a_list_signed_by_them() {
     assert_eq!(demo.snapshot().at, "forward/attach-1");
 }
 
+struct Program(Child);
+
+impl Program {
+    fn start(scratch: &Path, out: Stdio) -> Program {
+        fs::create_dir(scratch).unwrap();
+        let child = Command::new(env!("CARGO_BIN_EXE_opendot-flasher"))
+            .args(["--demo", "--no-open"])
+            .env("TMPDIR", scratch)
+            .stdin(Stdio::null())
+            .stdout(out)
+            .spawn()
+            .unwrap();
+        Program(child)
+    }
+
+    fn end(&mut self, signal: libc::c_int) -> ExitStatus {
+        assert_eq!(unsafe { libc::kill(self.0.id() as i32, signal) }, 0);
+        within("the end of the program", || self.0.try_wait().unwrap())
+    }
+}
+
+impl Drop for Program {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn within<T>(what: &str, mut look: impl FnMut() -> Option<T>) -> T {
+    let end = Instant::now() + Duration::from_secs(60);
+    loop {
+        if let Some(found) = look() {
+            return found;
+        }
+        assert!(Instant::now() < end, "{what} did not come");
+        std::thread::sleep(Duration::from_micros(200));
+    }
+}
+
+fn scratch(name: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("opendot-demo-{name}-{}", std::process::id()))
+}
+
+fn entries(dir: &Path) -> usize {
+    fs::read_dir(dir).unwrap().count()
+}
+
 #[test]
 fn every_way_to_end_the_program_removes_the_folder_of_the_demo() {
     for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-        let scratch = std::env::temp_dir().join(format!(
-            "opendot-demo-signal-{}-{signal}",
-            std::process::id()
-        ));
-        fs::create_dir(&scratch).unwrap();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_opendot-flasher"))
-            .args(["--demo", "--no-open"])
-            .env("TMPDIR", &scratch)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+        let scratch = scratch(&format!("ready-{signal}"));
+        let mut program = Program::start(&scratch, Stdio::piped());
+        let mut lines = BufReader::new(program.0.stdout.take().unwrap()).lines();
         assert!(lines.any(|line| line.unwrap().starts_with("Keep this window open")));
-        assert_eq!(fs::read_dir(&scratch).unwrap().count(), 1);
+        assert_eq!(entries(&scratch), 1);
         drop(lines);
-        assert_eq!(unsafe { libc::kill(child.id() as i32, signal) }, 0);
-        child.wait().unwrap();
-        assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0, "{signal}");
+        program.end(signal);
+        assert_eq!(entries(&scratch), 0, "{signal}");
         fs::remove_dir(&scratch).unwrap();
     }
 }
 
 #[test]
 fn a_signal_while_the_demo_starts_leaves_nothing_behind() {
-    for (round, signal) in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP]
-        .into_iter()
-        .cycle()
-        .take(9)
-        .enumerate()
-    {
-        let scratch =
-            std::env::temp_dir().join(format!("opendot-demo-early-{}-{round}", std::process::id()));
-        fs::create_dir(&scratch).unwrap();
-        let mut child = Command::new(env!("CARGO_BIN_EXE_opendot-flasher"))
-            .args(["--demo", "--no-open"])
-            .env("TMPDIR", &scratch)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .spawn()
-            .unwrap();
-        while fs::read_dir(&scratch).unwrap().count() == 0 {
-            assert!(child.try_wait().unwrap().is_none());
-            std::thread::yield_now();
-        }
-        assert_eq!(unsafe { libc::kill(child.id() as i32, signal) }, 0);
-        assert!(child.wait().unwrap().success(), "{signal}");
-        assert_eq!(fs::read_dir(&scratch).unwrap().count(), 0, "{signal}");
+    let signals = [libc::SIGINT, libc::SIGTERM, libc::SIGHUP];
+    for (round, signal) in signals.into_iter().cycle().take(9).enumerate() {
+        let scratch = scratch(&format!("early-{round}"));
+        let mut program = Program::start(&scratch, Stdio::null());
+        within("the folder of the demo", || {
+            (entries(&scratch) > 0).then_some(())
+        });
+        assert!(program.end(signal).success(), "{signal}");
+        assert_eq!(entries(&scratch), 0, "{signal}");
         fs::remove_dir(&scratch).unwrap();
     }
 }

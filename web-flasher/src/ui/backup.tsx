@@ -1,5 +1,6 @@
 import type { JSX } from 'preact'
 import { useState } from 'preact/hooks'
+import type { Snapshot } from '../core/backend'
 import { plan, type Step } from '../core/plan'
 import { Button, FilePick, Field, Heading } from './kit'
 import { errorOf } from './format'
@@ -115,9 +116,11 @@ export const Copy = (): JSX.Element => {
 
 const provisionAt = plan.forward.findIndex((step) => step.kind === 'provision')
 
+export const asksForSecond = (snap: Pick<Snapshot, 'mirror' | 'barred'>): boolean => snap.mirror === 'lost' && !snap.barred
+
 export const SecondLost = (props: { step: Step }): JSX.Element | null => {
   const { snap, session } = useApp()
-  if (snap.mirror !== 'lost') return null
+  if (!asksForSecond(snap)) return null
   const gated = ['attach', 'presave', 'provision'].includes(props.step.kind) && snap.position <= provisionAt
   return (
     <section class="panel" aria-labelledby="second-title">
