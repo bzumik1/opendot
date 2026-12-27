@@ -53,6 +53,7 @@ Some parts have more tests:
 | `tools/micprobe/` | The first three `cargo` commands in that directory, without `--workspace`. Its simulation record is bound to the source; see [the kernel guest](docs/mic.md#the-driver-against-a-simulated-cpld) |
 | `tools/accel/`, `tools/room-temp/` | The first three `cargo` commands in that directory, without `--workspace` |
 | `buildroot/board/cannoli/accelerometer/`, `buildroot/board/cannoli/room-temp/`, the device tree | `tools/test-sensor-patches.sh` |
+| `tools/echo-comparison.py` | `python3 -IB tools/test-echo-comparison.py` ([procedure](docs/echo-comparison.md)) |
 | `bootctl-ubi/` | `cargo test --locked` there, and [the lab](docs/bootctl-ubi-lab.md) |
 | Agent features | `cargo clippy --locked --workspace --all-targets --all-features -- -D warnings`, and the check named in the guide of the feature |
 | `custom_components/` | `tools/ha-ota-check.sh` ([guide](docs/ota-home-assistant.md)). It uses its own Home Assistant; never test on one that somebody lives with |
