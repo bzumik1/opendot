@@ -1,9 +1,24 @@
-import { describe, expect, test } from 'vitest'
+import { chmodSync, writeFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { afterEach, describe, expect, test, vi } from 'vitest'
 import { stages, written } from './stages'
 
-const { from } = stages('backup', 'attach-1')
+const { make, from } = stages('backup', 'attach-1')
+
+afterEach(() => vi.unstubAllEnvs())
 
 describe('faults on the cable', () => {
+  test('a shell that greets long before its prompt is not interrupted while it starts', async () => {
+    const bench = make()
+    const slow = join(bench.root, 'slow-shell')
+    writeFileSync(slow, '#!/bin/sh\necho greeting\nsleep 1\nexec sh -i\n')
+    chmodSync(slow, 0o755)
+    vi.stubEnv('OPENDOT_BUSYBOX', slow)
+    const engine = await bench.engine()
+    await engine.act({ type: 'link', link: 'serial' })
+    expect(engine.snapshot().link).toBe('serial')
+  })
+
   test('flipped bits in both directions are found and sent again', async () => {
     const bench = from('backup')
     bench.corrupt = [
