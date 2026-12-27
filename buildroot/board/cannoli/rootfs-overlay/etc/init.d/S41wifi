@@ -125,7 +125,7 @@ wait_for() {
 	until "$@"; do
 		uptime_cs
 		[ $((now - since)) -lt "$limit" ] || return 1
-		if [ $((now - since)) -lt 2000 ]; then usleep 100000; else sleep 1; fi
+		if [ $((now - since)) -lt 2000 ]; then sleep 0.1; else sleep 1; fi
 	done
 }
 

@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-IMAGE=${IMAGE:-alpine:3.21}
+IMAGE=${IMAGE:-docker.io/library/alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab}
 PREFIX=${PREFIX:-opendot-wifi-test}
 
 uptime_cs() {
