@@ -11,7 +11,7 @@ How OpenDot speaks an answer while the language model still writes it, sends the
 | 2 | wake word audio for the second opinion | built in [wake word v2](wake-word-ha-nextgen.md); the test against the real Voice Support app is open |
 | 3 | follow-up without a wake word | planned |
 | 4 | answers without HTTPS | [compared](answers-without-https.md); the answer over the native API is planned, Jakub decides on the rest |
-| 5 | interrupting an answer with the wake word | prepared only, off by default |
+| 5 | interrupting an answer with the wake word | built in `t3-hp/aec-engine`; here only [what it must respect](#stage-5) |
 
 ## What the protocol gives
 
@@ -72,7 +72,20 @@ Built is only what stays on the encrypted connection: an option, off by default 
 
 ### Stage 5
 
-A wake word during an answer would stop the sound, close the run and start a new one. The state machine and its tests are built behind an option that is off and says that it is experimental. The microphone stays closed during playback in every build without it. Turning it on needs proof from the [echo canceller](audio-dsp-aec.md) that the word survives the Echo's own sound, and that the Echo does not wake itself.
+A wake word during an answer stops the sound, closes the run and starts a new one. The echo canceller's branch `t3-hp/aec-engine` builds this, because the word has to survive the Echo's own sound first. It is off by default there. This branch only says what an interruption meets in the agent. All names are in `agent/src/voice.rs` as of the commit "Close the review of the early answers", unless another file is named.
+
+**Today nothing can interrupt by voice.** `attention()` returns nothing while an answer is owed or plays, `wake_with()` refuses with `Outdated`, and `begin()` refuses with `Busy` in every phase but `Idle`.
+
+1. **An answer that started early still has a run around it.** `answer_early()` starts it on `INTENT_PROGRESS` (100), and the phase stays `AwaitingEnd` for up to 5 minutes while the model writes. `TTS_END` (8) and `RUN_END` (2) can come during the sound, after it, or never, if the model fails. So an interruption cannot go by the phase alone:
+   - with `AwaitingEnd` it first has to end the run, as `stop()` does: `cut()` closes the pipeline, `hush()` stops the sound. Only then can a new run begin;
+   - with `Idle` and a sound that still plays, `begin()` already does the right thing: it calls `interrupt()` on the speaker, waits in `Quieting` and opens the microphone when the output is free.
+2. **One message 120 for each answer that started, before the next request.** `advance()` sends it from `due()` and clears `responding`. Home Assistant stays in "responding" without it, and a second one would end the next answer. The test `the_report_of_an_interrupted_answer_comes_before_the_new_run` holds the order.
+3. **A stop before the first sound lasts.** Between `INTENT_PROGRESS` and the first sample there can be many seconds without any sound. A stop then must not be undone when `TTS_END` arrives with the same address. `retry_answer()` plays that address only if the early request itself failed without a sound (`End::Unheard` in `agent/src/announce.rs`); a stopped or replaced one ends as `End::Broken`. An interruption has to end the ticket the same way, never as `Unheard`.
+4. **Late events belong to the old run.** `INTENT_PROGRESS`, `TTS_END`, `RUN_END` and `ERROR` of the interrupted run can still arrive. `takes_answer()` and `event()` drop them as long as the old run ends through `cut()` and the new one is requested only after the old pipeline's end. A direct change of the phase would let the old answer speak in the new run.
+5. **Mute during an answer closes the microphone and leaves the sound.** `change_mute()` raises `epoch` and does not cut an early answer (`speaks_early()`). With an open microphone during playback, Mute must close it at once, and a word decided before Mute must not start a run after it. `listening_epoch()` gives this: `wake_with()` compares it with the epoch at which the listening began.
+6. **An interrupted answer arms no follow-up.** Only an answer played to its last sample may open the microphone without a wake word. The code comes with stage 3 and is named here then. The interrupting word starts an ordinary run, and the count of follow-ups in a row begins again.
+7. **The wake word audio must not hold the Echo's own answer.** `attention().audio` says whether the audio is kept, `wake_history()` how much, and `start_with_history()` in `voice-input/src/tap.rs` hands it over. During playback it may come only from behind the echo canceller. If there is no clean audio, the run starts without it, which Home Assistant takes as a run without a second opinion. The audio is wiped by everything that raises the epoch, so an interruption must not carry sound from before its own listening began; `nothing_from_before_an_interruption_is_in_the_wake_audio` in `agent/src/wake.rs` checks this for the present causes.
+8. **The ring.** `answering()` gives the ring its state for an early answer, and `confirm()` must return `Fresh` for the new run before any sound leaves the device. The step from speaking to listening may not skip it.
 
 ## Privacy
 
@@ -121,7 +134,7 @@ The speech engine and the model on the server have a large part in the first num
 2. W1 to W3 with the unmodified app, its version and digest written down.
 3. F1 and F2; and that no microphone audio leaves without a confirmed ring, for every order of answer, mute, button, disconnection and `continue_conversation`, also with random sequences.
 4. The comparison, with sources and a recommendation.
-5. That the default build and default options behave byte for byte as before, and the state machine's tests.
+5. Nothing here. The proof belongs to the branch that builds it, and has to cover the eight points of [stage 5](#stage-5).
 
 ## Other branches
 
@@ -130,4 +143,4 @@ This work is stacked on `t3-hp/wake-word-v2`, because stage 2 and much of the ru
 | Branch | Shared files | Expected conflict |
 |---|---|---|
 | `t3-hp/wake-word-v2` | `agent/src/voice.rs`, `wake.rs` | small: `claim()` and new tests at the same places |
-| `t3-hp/aec-engine` | `voice-input/src/tap.rs`, `input.rs` | none from stages 1 to 4, which leave `voice-input` alone. Stage 5 meets it at the point where the microphone may stay open during playback, so it only touches the agent |
+| `t3-hp/aec-engine` | `voice-input/src/tap.rs`, `input.rs`; with the interruption also `agent/src/voice.rs`, `wake.rs` | none from stages 1 to 4 in `voice-input`, which they leave alone. In the agent both branches change how a run begins and ends, so joining them is a step of its own |
