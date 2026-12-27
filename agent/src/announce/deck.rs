@@ -452,7 +452,7 @@ impl Item {
     }
 }
 
-fn shape(piece: &mut [u8], frame: usize, gain: impl Fn(u64) -> u64, total: u64) {
+pub(super) fn shape(piece: &mut [u8], frame: usize, gain: impl Fn(u64) -> u64, total: u64) {
     for (index, frame) in piece.chunks_exact_mut(frame).enumerate() {
         let gain = gain(index as u64) as i64;
         for sample in frame.as_chunks_mut::<SAMPLE_BYTES>().0 {

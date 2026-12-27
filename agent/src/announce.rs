@@ -1,3 +1,5 @@
+#[path = "announce/answer.rs"]
+mod answer;
 #[path = "announce/deck.rs"]
 mod deck;
 
@@ -6,7 +8,7 @@ use crate::{
     http_source::{self, Body, Limits, Origin, Refusal},
     output::{Activity, Order, Output, Playback, Transport},
     pcm::{Attenuated, Format, Sink},
-    speech::{Completion, Speaker},
+    speech::{Completion, End, Speaker},
     timers::{Chimer, Sound, Started},
     wav::{DecodeError, Decoder},
 };
@@ -243,6 +245,8 @@ pub struct Report {
     pub format: Option<Format>,
     pub frames: u64,
     pub seconds: f64,
+    pub gaps: u32,
+    pub silence: Duration,
     pub outcome: Outcome,
 }
 
@@ -387,6 +391,7 @@ type OnStop = Box<dyn Fn() + Send + Sync>;
 pub struct Player {
     sources: Vec<Origin>,
     limits: Limits,
+    early: Limits,
     listening: Listening,
     on_stop: OnceLock<OnStop>,
     shared: Arc<Shared>,
@@ -406,6 +411,11 @@ impl Player {
         Self {
             sources,
             limits,
+            early: Limits {
+                response: answer::EARLY_RESPONSE,
+                stall: answer::EARLY_STALL,
+                ..limits
+            },
             listening,
             on_stop: OnceLock::new(),
             desk: Arc::new(Desk {
@@ -476,7 +486,11 @@ impl Player {
                 let shared = &worker.0;
                 let report = task.run(shared);
                 log_end(&report);
-                let played = report.outcome == Outcome::Finished;
+                let end = match report.outcome {
+                    Outcome::Finished => End::Played,
+                    _ if report.frames > 0 => End::Broken,
+                    _ => End::Unheard,
+                };
                 #[cfg(test)]
                 {
                     let mut state = shared.lock();
@@ -487,7 +501,7 @@ impl Player {
                 }
                 shared.finished(task.job.id);
                 if let Some(done) = done {
-                    done.finish(played);
+                    done.finish(end);
                 }
             });
         let Ok(handle) = spawned else {
@@ -566,6 +580,7 @@ impl Player {
             sound: None,
             cue: true,
             targets: vec![target],
+            answer: None,
             limits: self.limits,
             order,
             job,
@@ -634,6 +649,7 @@ impl Chimer for Player {
             sound: Some(sound),
             cue: false,
             targets: Vec::new(),
+            answer: None,
             limits: self.limits,
             order: Order::now(),
             job,
@@ -650,8 +666,14 @@ impl Chimer for Player {
     }
 }
 
-impl Speaker for Player {
-    fn speak(&self, urls: &[&str], order: Order, done: Completion) -> Result<u64, String> {
+impl Player {
+    fn say(
+        &self,
+        urls: &[&str],
+        answer: Option<bool>,
+        order: Order,
+        done: Completion,
+    ) -> Result<u64, String> {
         self.refuse_broken()?;
         let targets = urls
             .iter()
@@ -664,12 +686,32 @@ impl Speaker for Player {
             sound: None,
             cue: false,
             targets,
-            limits: self.limits,
+            answer,
+            limits: match answer {
+                Some(true) => self.early,
+                _ => self.limits,
+            },
             order,
             job,
         };
         self.spawn(worker, task, Some(done))?;
         Ok(id)
+    }
+}
+
+impl Speaker for Player {
+    fn speak(&self, urls: &[&str], order: Order, done: Completion) -> Result<u64, String> {
+        self.say(urls, None, order, done)
+    }
+
+    fn answer(
+        &self,
+        url: &str,
+        early: bool,
+        order: Order,
+        done: Completion,
+    ) -> Result<u64, String> {
+        self.say(&[url], Some(early), order, done)
     }
 
     fn hush(&self, id: u64) {
@@ -711,6 +753,7 @@ struct Task {
     sound: Option<Sound>,
     cue: bool,
     targets: Vec<Target>,
+    answer: Option<bool>,
     limits: Limits,
     order: Order,
     job: Job,
@@ -727,6 +770,8 @@ impl Task {
             format: None,
             frames: 0,
             seconds: 0.0,
+            gaps: 0,
+            silence: Duration::ZERO,
             outcome: Outcome::Finished,
         };
         let mut sink = shared.sink.lock().unwrap_or_else(|error| {
@@ -788,6 +833,9 @@ impl Task {
     ) -> Result<(), String> {
         if let Some(sound) = self.sound {
             return self.synthesized(sink, report, pending, sound);
+        }
+        if let Some(early) = self.answer {
+            return answer::play(self, early, shared, sink, report, pending);
         }
         let mut targets = self.targets.iter();
         if self.cue
@@ -1010,6 +1058,7 @@ fn log_end(report: &Report) {
         Outcome::Interrupted => "interrupted by the voice input".to_string(),
         Outcome::Failed(reason) => format!("failed: {reason}"),
     };
+    answer::log_gaps(report);
     eprintln!(
         "announce: ended ({outcome}) after {:.2} s of stream audio",
         report.seconds

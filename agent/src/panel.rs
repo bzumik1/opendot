@@ -132,7 +132,10 @@ fn state(status: &voice::Status, volume: Option<Volume>) -> State {
         voice::Capture::Running => scene::Capture::Running,
         voice::Capture::Over | voice::Capture::Lost => scene::Capture::Over,
     };
-    let voice = scene::Voice::from_phase(status.phase, capture);
+    let voice = match status.answering {
+        true => Some(scene::Voice::Idle),
+        false => scene::Voice::from_phase(status.phase, capture),
+    };
     let mute = match status.mute {
         _ if voice.is_none() => Mute::Unknown,
         voice::Mute::Unknown => Mute::Unknown,

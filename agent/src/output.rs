@@ -52,7 +52,9 @@ const PLAYER_FEATURES: u64 = FEATURE_PAUSE
     | FEATURE_REPEAT_SET
     | FEATURE_MEDIA_ANNOUNCE
     | FEATURE_MEDIA_ENQUEUE;
-const PURPOSES: [u64; 2] = [0, 1];
+const SOURCE_RATE: u64 = 0;
+const PURPOSE_DEFAULT: u64 = 0;
+const PURPOSE_ANNOUNCEMENT: u64 = 1;
 const PLAYED_FORMAT: pcm::Format = pcm::Format {
     rate: 48_000,
     channels: 1,
@@ -551,10 +553,13 @@ pub fn entity(key: u32, plays: bool) -> Vec<u8> {
     if plays {
         features |= PLAYER_FEATURES;
         message = message.bool(8, true);
-        for purpose in PURPOSES {
+        for (purpose, rate) in [
+            (PURPOSE_DEFAULT, PLAYED_FORMAT.rate.into()),
+            (PURPOSE_ANNOUNCEMENT, SOURCE_RATE),
+        ] {
             let format = Message::default()
                 .string(1, "wav")
-                .uint(2, PLAYED_FORMAT.rate.into())
+                .uint(2, rate)
                 .uint(3, PLAYED_FORMAT.channels.into())
                 .uint(4, purpose)
                 .uint(5, pcm::SAMPLE_BYTES as u64);
@@ -1057,7 +1062,7 @@ pub(crate) mod tests {
             formats,
             [
                 b"\x0a\x03wav\x10\x80\xf7\x02\x18\x01\x28\x02".to_vec(),
-                b"\x0a\x03wav\x10\x80\xf7\x02\x18\x01\x20\x01\x28\x02".to_vec(),
+                b"\x0a\x03wav\x18\x01\x20\x01\x28\x02".to_vec(),
             ]
         );
     }

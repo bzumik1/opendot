@@ -53,7 +53,7 @@ There is no encryption or authentication on that path: anyone who can change tra
 
 ## The entity
 
-The object id, name and key are those of the volume-only entity ([voice-peripherals.md](voice-peripherals.md)), so Home Assistant keeps its settings. With a player the feature flags are `0x36760d`: pause, volume, mute, play media, volume steps, stop, clear playlist, play, browse media, announce, enqueue, repeat. `supported_formats` lists WAV, 48 kHz, mono, 2 bytes, for the default and the announcement purpose.
+The object id, name and key are those of the volume-only entity ([voice-peripherals.md](voice-peripherals.md)), so Home Assistant keeps its settings. With a player the feature flags are `0x36760d`: pause, volume, mute, play media, volume steps, stop, clear playlist, play, browse media, announce, enqueue, repeat. `supported_formats` lists WAV, mono, 2 bytes: 48 kHz for the default purpose and [no rate](announcements.md#the-format-that-is-asked-for) for the announcement purpose.
 
 `BROWSE_MEDIA` only makes Home Assistant show its media browser. The agent has no code for it, and a chosen item arrives as a normal URL.
 

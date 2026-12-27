@@ -731,7 +731,7 @@ async def scenario(hass, binary, key_file, key, wrong_key, external=None):
                 await place.reported(True, text)
                 check(satellite.states == answers.WHOLE, f"{text}: one complete satellite cycle")
                 check(len(place.heard()) == 1, f"{text}: one reply")
-                await place.exact(array.array("h", replies[phrase] if distant else chime), text)
+                await place.exact(array.array("h", replies[phrase] if distant else chime), text, source=answers.RATE if distant else chime_rate)
                 if args.feedback and distant:
                     await asyncio.sleep(2)
                     check(not any(agent.since(overlap, token) for token in ("wake: heard", "input: started", " requested")),
@@ -778,8 +778,11 @@ if __name__ == "__main__":
 
         commands[REMOTE] = (args.recordings / "remote.pcm").read_bytes()
         replies = {REPLY: (args.recordings / "spoken.pcm").read_bytes()}
+        chime_rate = int(subprocess.check_output([
+            "ffprobe", "-v", "error", "-show_entries", "stream=sample_rate", "-of", "csv=p=0", str(ACKNOWLEDGE_PATH)
+        ], timeout=10))
         chime = subprocess.check_output([
-            "ffmpeg", "-v", "error", "-i", str(ACKNOWLEDGE_PATH), "-ar", "48000", "-ac", "1", "-f", "s16le", "-"
+            "ffmpeg", "-v", "error", "-i", str(ACKNOWLEDGE_PATH), "-ac", "1", "-f", "s16le", "-"
         ], timeout=10)
         if any(len(clip) % 2 or not any(clip) for clip in (chime, replies[REPLY])) or chime == replies[REPLY]:
             parser.error("expected a distinct non-silent S16_LE reply")

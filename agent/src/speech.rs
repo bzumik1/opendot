@@ -7,6 +7,9 @@ use std::{
 
 pub trait Speaker: Send + Sync {
     fn speak(&self, urls: &[&str], order: Order, done: Completion) -> Result<u64, String>;
+    fn answer(&self, url: &str, _: bool, order: Order, done: Completion) -> Result<u64, String> {
+        self.speak(&[url], order, done)
+    }
     fn hush(&self, id: u64);
     fn interrupt(&self);
     fn generation(&self) -> u64;
@@ -17,15 +20,22 @@ pub trait Speaker: Send + Sync {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum End {
+    Played,
+    Unheard,
+    Broken,
+}
+
 pub struct Ticket {
-    played: OnceLock<bool>,
+    end: OnceLock<End>,
     waker: Arc<UnixStream>,
 }
 
 impl Ticket {
     pub fn new(waker: Arc<UnixStream>) -> Arc<Self> {
         Arc::new(Self {
-            played: OnceLock::new(),
+            end: OnceLock::new(),
             waker,
         })
     }
@@ -34,12 +44,16 @@ impl Ticket {
         Completion(Arc::clone(self))
     }
 
-    pub fn played(&self) -> Option<bool> {
-        self.played.get().copied()
+    pub fn end(&self) -> Option<End> {
+        self.end.get().copied()
     }
 
-    fn settle(&self, played: bool) {
-        if self.played.set(played).is_ok() {
+    pub fn played(&self) -> Option<bool> {
+        self.end().map(|end| end == End::Played)
+    }
+
+    fn settle(&self, end: End) {
+        if self.end.set(end).is_ok() {
             let _ = (&*self.waker).write(&[0]);
         }
     }
@@ -48,14 +62,14 @@ impl Ticket {
 pub struct Completion(Arc<Ticket>);
 
 impl Completion {
-    pub fn finish(self, played: bool) {
-        self.0.settle(played);
+    pub fn finish(self, end: End) {
+        self.0.settle(end);
     }
 }
 
 impl Drop for Completion {
     fn drop(&mut self) {
-        self.0.settle(false);
+        self.0.settle(End::Unheard);
     }
 }
 
@@ -69,15 +83,21 @@ mod tests {
         let (mut wake, waker) = UnixStream::pair().unwrap();
         wake.set_nonblocking(true).unwrap();
         let waker = Arc::new(waker);
-        for (finish, played) in [(Some(true), true), (Some(false), false), (None, false)] {
+        for (finish, end) in [
+            (Some(End::Played), End::Played),
+            (Some(End::Broken), End::Broken),
+            (Some(End::Unheard), End::Unheard),
+            (None, End::Unheard),
+        ] {
             let ticket = Ticket::new(Arc::clone(&waker));
             let completion = ticket.completion();
             assert_eq!(ticket.played(), None);
             match finish {
-                Some(played) => completion.finish(played),
+                Some(end) => completion.finish(end),
                 None => drop(completion),
             }
-            assert_eq!(ticket.played(), Some(played));
+            assert_eq!(ticket.end(), Some(end));
+            assert_eq!(ticket.played(), Some(end == End::Played));
             let mut bytes = [0u8; 8];
             assert_eq!(wake.read(&mut bytes).unwrap(), 1);
         }

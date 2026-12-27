@@ -391,8 +391,8 @@ def check_entity(player, plain):
     check(player.feature_flags == VOLUME | PLAYBACK, "it adds pause, play, play media, stop, clear, browse, repeat, announce and enqueue to the volume and the mute")
     check(
         [(f.format, f.sample_rate, f.num_channels, f.purpose, f.sample_bytes) for f in player.supported_formats]
-        == [("wav", RATE, 1, purpose, 2) for purpose in (MediaPlayerFormatPurpose.DEFAULT, MediaPlayerFormatPurpose.ANNOUNCEMENT)],
-        "its formats are WAV, 48 kHz, mono, 16 bit",
+        == [("wav", RATE, 1, MediaPlayerFormatPurpose.DEFAULT, 2), ("wav", 0, 1, MediaPlayerFormatPurpose.ANNOUNCEMENT, 2)],
+        "its formats are WAV, mono, 16 bit, at 48 kHz for media and any rate for speech",
     )
 
 

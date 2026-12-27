@@ -32,7 +32,7 @@ There is one media player, as before: object id `announcer`, name `Announcer`, t
 
 | Message | ID | Use |
 |---|---|---|
-| `ListEntitiesMediaPlayerResponse` | 63 | `feature_flags` and, with a player, `supported_formats`: WAV, 48 kHz, mono, 2 bytes, for the default and the announcement purpose |
+| `ListEntitiesMediaPlayerResponse` | 63 | `feature_flags` and, with a player, `supported_formats`: WAV, mono, 2 bytes, 48 kHz for the default purpose and [no rate](#the-format-that-is-asked-for) for the announcement purpose |
 | `MediaPlayerStateResponse` | 64 | `IDLE`, `PLAYING` or `PAUSED`, volume, mute |
 | `MediaPlayerCommandRequest` | 65 | volume, mute, stop, [play, pause, repeat and queue](media-player.md#the-entity), or one media URL, with `announcement` true (an announcement) or unset or false (plain media) |
 
@@ -102,13 +102,16 @@ A run that waits for the end of plain media goes through the same steps. Announc
 
 ## The voice satellite
 
-With an output and a source the agent also plays what the voice satellite is given: the answer of a run (the URL in `TTS_END`) and `assist_satellite.announce` (message 119: an optional sound, then the message). Decoder, volume, mute, output, source policy, limits and logs are those above. What differs:
+With an output and a source the agent also plays what the voice satellite is given: the answer of a run (the URL in `TTS_END`, or [early](voice-satellite.md#the-end-of-a-spoken-answer) the URL in `RUN_START`) and `assist_satellite.announce` (message 119: an optional sound, then the message). Decoder, volume, mute, output, source policy, limits and logs are those above. What differs:
 
+- **An answer has its own reader.** A second thread fetches and decodes it into a queue of at most 2 s of audio and 256 KiB, and the player writes from the queue. The sound begins when 100 ms are queued, the stream has ended or 100 ms have passed since the first decoded block.
+- **A pause inside an answer** does not end in an underrun. The player always holds back the last 10 ms. When nothing more has come within about 20 ms, it fades them out and writes silence. It goes on with a 10 ms fade in when 300 ms are queued, the stream has ended or 300 ms have passed since data came again. No sample is lost or doubled, only those in the fades change. The silence does not count as audio in the report; the log says once per answer how often it paused and for how long.
+- **Longer limits for an early answer**: 30 s from the request to the first decoded sound and 20 s for a pause, because the model may still think or run a tool. An answer from `TTS_END` has the [limits](#limits) below.
 - **No local cue.** Home Assistant supplies its own announcement sounds. The player opens the next source while draining the previous sound. It starts that sound only after both operations succeed. A slow response can leave silence. A failed drain cancels the fetch and fails the announcement.
 - **Message 120 is the end of the sound.** It is sent once, when the output has played the last sample, with `success` true. After a failure, a refusal, a stop, a new run or a replacement `success` is false, and the output is silent by then. It also waits for the end of the run; only the report of an announcement does not, because Home Assistant has already cancelled that run.
 - **A new run** ends the sound, and its request is sent only after the output is silent and message 120 is out. So the microphone and the output are never open together.
 - **`stop`** on the console, `media_stop`, an error of the pipeline and the loss of the voice client end the sound, also while its source has not answered yet. `mute on` is about the microphone and lets an answer finish; the mute of the output lets it run in silence.
-- **An answer that comes after its run was aborted** is ignored while the run drains. The player accepts at most one answer per request, from the first `TTS_END` after `TTS_START`. See [speech event ordering and limits](voice-satellite.md#the-end-of-a-spoken-answer).
+- **An answer that comes after its run was aborted** is ignored while the run drains. The player accepts at most one answer per request, the early one or that of the first `TTS_END` after `TTS_START`; only an early one that failed before any sound is followed by the one of `TTS_END`. See [speech event ordering and limits](voice-satellite.md#the-end-of-a-spoken-answer).
 - **An announcement ends an open run.** If it replaces a playing sound, there is one message 120 for both: Home Assistant takes the next one that arrives as the end of the announcement, whichever sound it was for.
 - **Refused**: a conversation after the announcement (`START_CONVERSATION` is not advertised) and an announcement without audio. An announcement from a client that is not the voice client is answered as not played.
 - The log says `answer playing`, `answer reported as played` or `not played`, and the same for an announcement.
@@ -187,11 +190,26 @@ For an IP address use `subjectAltName=IP:192.0.2.10`. `ha.pem` and `ha.key` go t
 
 ## Formats and Home Assistant's own conversions
 
-Because `supported_formats` is set, Home Assistant sends the URL of its ffmpeg proxy (`/api/esphome/ffmpeg_proxy/DEVICE/ID.wav`), which delivers a chunked WAV of unknown length (`0xFFFFFFFF` sizes). Spoken answers and announced messages come from its TTS proxy (`/api/tts_proxy/TOKEN.wav`) instead, already as 48 kHz mono 16-bit WAV, because Home Assistant takes the format from the same `supported_formats`. The decoder accepts 16-bit PCM WAV, 1 or 2 channels, 8–96 kHz, known or unknown sizes, and `WAVE_FORMAT_EXTENSIBLE` with the PCM subformat.
+Because `supported_formats` is set, Home Assistant sends the URL of its ffmpeg proxy (`/api/esphome/ffmpeg_proxy/DEVICE/ID.wav`), which delivers a chunked WAV of unknown length (`0xFFFFFFFF` sizes). Spoken answers and announced messages come from its TTS proxy (`/api/tts_proxy/TOKEN.wav`) instead, as mono 16-bit WAV at the rate of the speech engine, because Home Assistant takes the format from the same `supported_formats`. The decoder accepts 16-bit PCM WAV, 1 or 2 channels, 8–96 kHz, known or unknown sizes, and `WAVE_FORMAT_EXTENSIBLE` with the PCM subformat.
 
 Home Assistant converts speech to **MP3 by default** before the proxy turns it into WAV, so the samples are then not those of the TTS engine: one second of 48 kHz sound arrives as 49,536 samples. `options: {preferred_format: wav}` in `tts.speak` avoids it, and one second arrives as exactly 48,000 samples.
 
 When Home Assistant cannot read the media, its proxy still answers 200 with an empty body; the agent reports `WAV header truncated`.
+
+### The format that is asked for
+
+For the announcement purpose the agent asks for WAV, mono and 16 bits, and for **no rate**. Home Assistant then hands on what the speech engine makes, and the [filter of the speaker output](#the-dl2-format) is the only rate conversion. If a rate is asked for and the engine has another one, Home Assistant sends the sound through ffmpeg, which collects several kilobytes before it gives out the first.
+
+Time from the engine's first piece of audio to the first audio at the client, median of 20 answers, with a stand-in engine that makes 20 ms or 100 ms at a time. **Simulated**, Home Assistant 2026.12.2 in a container, `sh tools/ha-core-check.sh AGENT conversion`:
+
+| Rate of the engine | 48 kHz asked, 20 / 100 ms pieces | No rate asked |
+|---|---|---|
+| 16 kHz | 63 / 34 ms | 0.6 / 0.6 ms |
+| 22.05 kHz | 84 / 33 ms | 0.7 / 0.6 ms |
+| 24 kHz | 84 / 27 ms | 0.4 / 0.5 ms |
+| 48 kHz | 0.5 / 0.5 ms | 0.5 / 0.4 ms |
+
+An engine that gives MP3, or stereo, still goes through ffmpeg. For media the agent asks for 48 kHz as before.
 
 ## Source policy and logs
 
@@ -259,7 +277,7 @@ opendot-agent serve-ul9 LISTEN MAC KEY_FILE MODEL SKU MIC EVENT CPLD \
 - **Start of the agent.** The routes and `Digital Volume` are written to 0 and every control is checked. This does not switch the amplifier on.
 - **Start of a stream.** The amplifier switches on with the first sample, not before: the fault state is read, the controls are checked against the card and the caps (`Speaker Volume` has to be 0 and `Safe Mode` on), `Digital Volume` goes to 67, then the routes `O04 I40` and `O05 I41` open, and the PCM is opened with 960-frame periods and a 7680-frame buffer. Every written control is read back.
 - **End of a stream.** 80 ms of zeros follow the last sample. The PCM is stopped and closed, the driver must report the amplifier off within 200 ms, then the routes close and `Digital Volume` returns to 0. A source that fails in the middle of an answer ends the same way. A stop, a replacement, a failed output and SIGTERM skip the zeros.
-- **Gaps in the source.** The PCM buffers 80 ms. If the source delivers nothing for longer, the stream ends in an underrun. The agent notices that when the next block arrives: it then closes the stream as above, opens it again with the same checks and goes on with that block, up to 8 times in one answer. The gap is audible, and a piece of the block (at most 4 KiB of the source) can sound twice. Until the block arrives the amplifier stays on with its volume and routes set; the 5 s stall limit of the source ends the wait, but a source that sends single bytes can stretch it. The log says `output: speaker underrun, playing on`.
+- **Gaps in the source.** An [answer](#the-voice-satellite) fills its pauses with silence. For announcements and media: the PCM buffers 80 ms. If the source delivers nothing for longer, the stream ends in an underrun. The agent notices that when the next block arrives: it then closes the stream as above, opens it again with the same checks and goes on with that block, up to 8 times in one answer. The gap is audible, and a piece of the block (at most 4 KiB of the source) can sound twice. Until the block arrives the amplifier stays on with its volume and routes set; the 5 s stall limit of the source ends the wait, but a source that sends single bytes can stretch it. The log says `output: speaker underrun, playing on`.
 - **Fault.** `speaker_fault` is read before and after every write. If the amplifier reports a fault, or the stop, the close, the switch-off or the control reset is not confirmed, the speaker stops for the life of the process. In all these cases but a plain fault, for which the driver has already reset the amplifier, the agent also writes `speaker_silence`, which switches the amplifier off without the PCM. The log says `output: speaker stopped for good: REASON`, `output_problem` turns on and voice input is blocked as for [any failed output](#output-health).
 - **Unusable at start.** If the property is missing, a fault is latched or the card and its controls are not exactly the expected ones, `serve-ul9` logs `output: speaker unavailable, continuing without playback: REASON` and runs without spoken answers. `output_problem` is on, media is refused and voice input works. The kernel's fault latch lasts until a reboot or a new probe of the driver, so a restart of the service after a fault ends here and not in a restart loop. `serve` exits with the reason instead.
 
@@ -273,7 +291,7 @@ Not known until the unit is measured:
 
 ## Limits
 
-These are the limits for announcements and answers. Plain media has [its own](media-player.md#limits-and-memory).
+These are the limits for announcements and answers; an [early answer](#the-voice-satellite) waits longer. Plain media has [its own](media-player.md#limits-and-memory).
 
 | Limit | Value |
 |---|---|
@@ -285,6 +303,7 @@ These are the limits for announcements and answers. Plain media has [its own](me
 | chunk size line | 256 bytes |
 | WAV header before the data chunk | 64 KiB, other chunks are skipped without buffering |
 | memory per announcement | one 4 KiB PCM block, a scaled piece of 5 ms, one 1 KiB read buffer, the cue (15 KiB, shared) |
+| memory per answer | in addition the queue: at most 2 s of audio and 256 KiB |
 | concurrent announcements | at most two worker threads (one ending, one starting); more is refused as busy |
 | cancellation | checked in 50 ms slices during TCP connection and while reading and every 10 ms while the output waits |
 
@@ -419,6 +438,7 @@ With Home Assistant the first decoded block came 35–52 ms after the command (d
 - HTTPS on a physical Echo. TLS timing and memory use on the device remain unmeasured. The [x86 and ARM checks](assist-https.md) used standalone builds and a temporary CA. The [image and CA import checks](agent-image-https.md) cover the optional Buildroot profile. On-device provisioning remains open.
 - Renewal of certificates, and revocation.
 - Continued conversation (`assist_satellite.start_conversation`, or an answer that asks back).
-- A long answer whose speech engine needs more than 10 s for the first sound: it fails with the limit above. The limit is the same for all sources.
+- An answer from `TTS_END`, without an early start, whose speech engine needs more than 10 s for the first sound: it fails with the limit above.
+- The pauses of an answer have run against a test sink only. What the amplifier does with them is not measured.
 - Ducking and a second stream at the same time. Plain media [pauses and continues](media-player.md) instead.
 - The `core` job in `voice-input.yml` runs `synthetic`, `announcements` and a separate `output-failure` build. The Core checks for spoken answers, DL2 conversion, media and HTTPS remain manual.

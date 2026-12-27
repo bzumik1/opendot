@@ -15,7 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MAX_URL_BYTES: usize = 2048;
+pub(crate) const MAX_URL_BYTES: usize = 2048;
 const MAX_HEAD_BYTES: usize = 8 * 1024;
 const MAX_CHUNK_LINE_BYTES: usize = 256;
 const READ_SLICE: Duration = Duration::from_millis(50);

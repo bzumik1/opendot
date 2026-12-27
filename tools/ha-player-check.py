@@ -86,9 +86,9 @@ async def entity(bench):
         formats
         == [
             ("wav", 48000, 1, MediaPlayerFormatPurpose.DEFAULT, 2),
-            ("wav", 48000, 1, MediaPlayerFormatPurpose.ANNOUNCEMENT, 2),
+            ("wav", 0, 1, MediaPlayerFormatPurpose.ANNOUNCEMENT, 2),
         ],
-        f"the formats are WAV 48 kHz mono for purposes 0 and 1 {formats}",
+        f"the formats are WAV mono, 48 kHz for purpose 0 and any rate for purpose 1 {formats}",
     )
     await bench.client.state(state=IDLE)
     check(len(bench.client.states) == 1, "the first state is idle")
