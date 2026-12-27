@@ -37,6 +37,7 @@ A device that advertises `SPEAKER` and `API_AUDIO` gets the answer in message 10
 - It asks the speech engine for 16 kHz, mono, 16 bits, for every answer of this device. The address that it still sends leads to the same reduced sound.
 - It sends 384 ms ahead of the clock and calls the answer finished after the last piece. The satellite shows *idle* at least 407 ms too early ([measured](announcements.md#why-not-speaker)). The agent knows better, and it is the agent that keeps the microphone closed until the last sample.
 - After a stop by the device it goes on sending until the next run begins or the answer is over. The agent has to throw that away.
+- With `SPEAKER`, the announcements that still come as an address are MP3 until the first run after a connection, and 16 kHz WAV after it, because Home Assistant sets the wanted format only when a run begins. The agent plays only WAV, so it has to refuse the first kind.
 - `SPEAKER` holds for the whole device. Taking answers this way and also starting early from the address is not possible with full quality.
 
 ### B. HTTPS as today
@@ -74,3 +75,51 @@ If it were ever built, then only with these limits: off by default, one address 
 Jakub, 27 December 2026: answers have to work for everybody, with HTTPS and without it, and without setting up a certificate. The device uses a working HTTPS address, with the early start, and otherwise A. It chooses by itself and never falls back to plain HTTP. The early start may be missing in A for now. So A is no longer a choice that is off by default, as point 1 above says. E is not built.
 
 Open: C as a recommended set-up, and the proposal to Home Assistant in point 5. The design and its state are in [ha-streaming.md](ha-streaming.md#stage-4).
+
+## Announcements without HTTPS
+
+A does not cover what Home Assistant starts by itself: `assist_satellite.announce`, `start_conversation` and `ask_question`, `tts.speak` and other media sent to the media player. A timer is not affected: its ring tone is stored on the device. Only a timer that *says* something, through an automation, is an announcement.
+
+**Home Assistant 2026.12.2 alone cannot do it.** `_do_announce()` in `esphome/assist_satellite.py` sends message 119 with an address and the text, whatever the device advertises, and the media player command holds only an address. Sound on the connection exists only in a run of the voice pipeline. A device cannot start such a run with a text, only with microphone audio.
+
+**An integration in Home Assistant can.** The connection is open and carries sound in both directions; only somebody has to put the sound on it.
+
+| | F. Helper in the OpenDot integration | G. The integration opens its own HTTPS port | H. The Echo speaks the text itself | I. Change in Home Assistant |
+|---|---|---|---|---|
+| How | the device cannot use an address, so it asks on its connection; the helper reads the sound inside Home Assistant and sends it on the same connection | the integration makes its own certificate and tells the device its fingerprint on the connection | message 119 holds the text, a small speech engine on the device reads it | Home Assistant sends announcements as message 106 |
+| Others can listen or change it | no | no | no | no |
+| The user does | installs the OpenDot integration | the same, and opens a port if Home Assistant runs in a container without the host's network | nothing | nothing, after the release that has it |
+| `assist_satellite.announce` in automations | stays as it is | stays as it is | stays as it is | stays as it is |
+| `tts.speak`, media, the chime | yes | yes | **no**, there is no text | open |
+| Voice | the user's | the user's | **another, simpler one**, and one for each language | the user's |
+| Full quality and the early start, also for answers | yes | yes | no | depends on the change |
+| Depends on | the connection object of the ESPHome integration, which is not a public interface | nothing internal | nothing | Home Assistant's maintainers |
+| Work | medium: device and integration | larger: also certificates, renewal, a server and its limits | large, with licences and memory to check | small, but not ours to decide |
+
+### F in detail
+
+1. Message 119 or a media player command names an address that the device may not use. Instead of giving up, the device sends the event `esphome.opendot_sound` with the path. ESPHome devices may always send such events; the user does not have to allow it.
+2. The helper accepts the event only from an OpenDot device, and only the two paths of spoken sound. Everything else is refused, so a device cannot use it to read other pages of Home Assistant.
+3. It takes speech from Home Assistant's memory. Converted media it reads from Home Assistant's own address **inside the same machine**. It never fetches from another one.
+4. It sends the sound at the pace of playback, a little ahead, as message 106. The device plays it and answers message 119 as always, so the action in Home Assistant waits for the real end.
+
+Limits:
+
+- Without the helper nothing changes. The device has to notice within about a second that nobody answers and say so.
+- The path in the event holds a token. Home Assistant's recorder stores events, so the token lands in its database. It opens one sound and is dropped from memory after 5 minutes without use.
+- The connection object can change with any release. A check against each new Home Assistant version has to be part of CI. The fallback is a second connection of the helper's own, with the key from the ESPHome entry; the agent already accepts one. Not tried.
+- Sound for an announcement and sound for an answer use the same message, so the device has to know which one it asked for. With the helper present it would not advertise `SPEAKER` and would ask for answers the same way.
+- HACS installs only one integration from this repository ([why](ha-integrations-quality.md#hacs)), so the helper belongs into the merged OpenDot integration, not into a third one.
+
+### What was tried
+
+Home Assistant 2026.12.2 in a container without a network, with a simulated device on the encrypted connection:
+
+- For `assist_satellite.announce` it sent message 119 with a plain `http` address and the text, and no sound on the connection, although the device advertised `SPEAKER`.
+- The helper itself (F) is still being tried.
+
+### Recommendation
+
+**Build F**, after both parts of [stage 4](ha-streaming.md#stage-4). It closes the gap in every home that installs the OpenDot integration, with no certificate, port or setting. It also gives answers their early start and full quality without HTTPS, which A cannot. A stays for a home without the integration, and there announcements stay silent with a stated reason. G only if the connection object is taken away and the second connection fails as well. H is not worth its voice. I is worth proposing together with point 5 above; that needs Jakub.
+
+**Until then** an announcement that cannot play for lack of HTTPS is reported: a sensor in Home Assistant and the log say that it was not played and why. That is part of stage 4.
