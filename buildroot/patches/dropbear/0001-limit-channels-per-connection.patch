@@ -1,0 +1,20 @@
+Subject: [PATCH] Limit the channels of one connection
+
+Every channel can hold a receive buffer of the whole window until the
+client has closed it, also after its command has ended. With 1000
+channels and the 256 KiB window of OpenDot one connection could reserve
+250 MiB. The channel table grows from one slot in steps of three, so 32
+admits 34 channels. DROPBEAR_LISTEN_BACKLOG follows this value.
+
+---
+--- a/src/sysoptions.h
++++ b/src/sysoptions.h
+@@ -247,7 +247,7 @@
+ 								RECV_WINDOWEXTEND bytes */
+ #define MAX_RECV_WINDOW (10*1024*1024) /* 10 MB should be enough */
+ 
+-#define MAX_CHANNELS 1000 /* simple mem restriction, includes each tcp/x11
++#define MAX_CHANNELS 32 /* simple mem restriction, includes each tcp/x11
+ 							connection, so can't be _too_ small */
+ 
+ #define MAX_STRING_LEN (MAX(MAX_CMD_LEN, 2400)) /* Sun SSH needs 2400 for algos,
