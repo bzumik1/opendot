@@ -156,7 +156,7 @@ The listener is fed next to the wake word's from the same input period, works wi
 
 ## Comparison with a stock Echo
 
-`tools/stop-comparison.py` makes the plan and evaluates the results; the procedure will be in `docs/stop-comparison.md`. It never contacts a device. The plan is fixed before the first trial: seed, cases, number of trials, margins and the voices, which were not used to choose the cutoffs.
+`tools/stop-comparison.py` makes the plan and evaluates the results; the procedure will be in [`docs/stop-comparison.md`](stop-comparison.md). It never contacts a device. The plan is fixed before the first trial: seed, cases, number of trials, margins and the voices, which were not used to choose the cutoffs.
 
 - **One device at a time** at the same marked place, in alternating random blocks, because two ringing devices would cover each other. The other one is unplugged.
 - **Equal levels.** Word and alarm are set with a sound level meter at the microphones and written down. The OpenDot speaker is limited to −31 dBFS today, which is a whisper, so a valid comparison needs Jakub's separate approval of a louder ceiling. Without it the tool labels the result "not comparable".
