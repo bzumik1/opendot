@@ -488,8 +488,8 @@ impl Player {
                 log_end(&report);
                 let end = match report.outcome {
                     Outcome::Finished => End::Played,
-                    _ if report.frames > 0 => End::Broken,
-                    _ => End::Unheard,
+                    Outcome::Failed(_) if report.frames == 0 => End::Unheard,
+                    _ => End::Broken,
                 };
                 #[cfg(test)]
                 {

@@ -475,6 +475,7 @@ struct Speech {
     announcement: bool,
     early: bool,
     limit: Option<Instant>,
+    finished: Option<(String, Order)>,
     ticket: Arc<Ticket>,
 }
 
@@ -1011,6 +1012,20 @@ impl Inner {
         }
     }
 
+    #[cfg(feature = "announce")]
+    fn speaks_early(&self) -> bool {
+        matches!(self.phase, Phase::AwaitingEnd { .. })
+            && self
+                .speech
+                .as_ref()
+                .is_some_and(|speech| speech.early && speech.ticket.end().is_none())
+    }
+
+    #[cfg(not(feature = "announce"))]
+    fn speaks_early(&self) -> bool {
+        false
+    }
+
     #[cfg(all(
         feature = "announce",
         any(
@@ -1403,19 +1418,59 @@ impl Voice {
     fn answer(&self, id: u64, payload: &[u8], order: Order) -> io::Result<()> {
         let mut inner = self.lock();
         inner.follow_answer(Instant::now(), self.timing.end);
-        let sounding = inner
-            .speech
-            .as_ref()
-            .is_some_and(|speech| speech.early && speech.ticket.end() != Some(End::Unheard));
-        if !self.takes_answer(&inner, id) || sounding {
+        if !self.takes_answer(&inner, id) {
             return Ok(());
         }
-        let Some(url) = answer_url(payload)? else {
+        let url = answer_url(payload)?;
+        if let Some(speech) = inner.speech.as_mut().filter(|speech| speech.early) {
+            speech.finished = url.map(|url| (url.to_owned(), order));
+            self.retry_answer(&mut inner);
+            return Ok(());
+        }
+        let Some(url) = url else {
             eprintln!("voice: the answer has no audio");
             return Ok(());
         };
         self.say_answer(&mut inner, url, None, order);
         Ok(())
+    }
+
+    #[cfg(feature = "announce")]
+    fn retry_answer(&self, inner: &mut Inner) {
+        let Some(speech) = &mut inner.speech else {
+            return;
+        };
+        let Some(end) = speech.ticket.end() else {
+            return;
+        };
+        let wanted = end == End::Unheard
+            && matches!(inner.phase, Phase::AwaitingEnd { .. } | Phase::Idle)
+            && self.closing().is_none();
+        if let Some((url, order)) = speech.finished.take().filter(|_| wanted) {
+            self.say_answer(inner, &url, None, order);
+        }
+    }
+
+    #[cfg(feature = "announce")]
+    fn limit_answer(&self, inner: &mut Inner, now: Instant) -> Wait {
+        let Some(speech) = &mut inner.speech else {
+            return Wait::default();
+        };
+        match speech.limit {
+            Some(limit) if now < limit => Wait::until(limit),
+            Some(_) => {
+                speech.limit = None;
+                eprintln!("voice: run {} answer is too long", inner.run);
+                self.hush(inner);
+                Wait::default()
+            }
+            None => Wait::default(),
+        }
+    }
+
+    #[cfg(not(feature = "announce"))]
+    fn limit_answer(&self, _: &mut Inner, _: Instant) -> Wait {
+        Wait::default()
     }
 
     #[cfg(feature = "announce")]
@@ -1452,6 +1507,7 @@ impl Voice {
                     announcement: false,
                     early,
                     limit,
+                    finished: None,
                     ticket,
                 });
                 if let Some(deadline) = limit {
@@ -1515,6 +1571,7 @@ impl Voice {
             announcement: true,
             early: false,
             limit: None,
+            finished: None,
             ticket,
         });
         Ok(None)
@@ -2207,7 +2264,9 @@ impl Voice {
             if before == Mute::Off {
                 inner.closings += 1;
             }
-            self.cut(&mut inner, "muted");
+            if !inner.speaks_early() {
+                self.cut(&mut inner, "muted");
+            }
             inner.wake();
         }
     }
@@ -2396,6 +2455,8 @@ impl Voice {
             }
             Phase::Streaming { .. } | Phase::AwaitingEnd { .. } if error || port != 0 => {
                 inner.abort("the client took its answer back");
+                #[cfg(feature = "announce")]
+                self.hush(&inner);
             }
             Phase::Draining { .. } if answered && inner.ended => {
                 inner.settle(Phase::Idle, "ended by the client");
@@ -2630,6 +2691,7 @@ impl Voice {
             #[cfg(feature = "announce")]
             if self.closing().is_none() {
                 inner.follow_answer(now, self.timing.end);
+                self.retry_answer(inner);
             }
             if let Some(played) = inner.due()
                 && outlet.writable()?
@@ -2653,7 +2715,7 @@ impl Voice {
                 Phase::Idle if inner.due().is_some() => {
                     return Ok(Wait::writable(now + self.timing.drain));
                 }
-                Phase::Idle => return Ok(Wait::default()),
+                Phase::Idle => return Ok(self.limit_answer(inner, now)),
                 Phase::Quieting { .. } if !self.healthy() => {
                     inner.settle(Phase::Idle, "the output failed");
                 }
@@ -8197,7 +8259,7 @@ pub(crate) mod tests {
         }
 
         #[test]
-        fn an_early_answer_without_sound_is_replaced_only_by_a_later_end() {
+        fn an_early_answer_without_sound_is_played_from_its_end() {
             let (voice, fake, _, mut client) = speaking();
             for played in [true, false] {
                 streaming_answer(&voice, &fake, &mut client);
@@ -8212,15 +8274,37 @@ pub(crate) mod tests {
                 assert_eq!(client.expect(RESPONSE_FINISHED).is_empty(), !played);
                 expect_silence(&mut client);
             }
+            for ends_first in [true, false] {
+                streaming_answer(&voice, &fake, &mut client);
+                event(&mut client, EVENT_TTS_START);
+                tts_end(&mut client, "url", OTHER_URL.as_bytes());
+                sync(&mut client);
+                assert!(fake.calls().is_empty());
+                if ends_first {
+                    event(&mut client, EVENT_RUN_END);
+                    wait_phase(&voice, "idle");
+                }
+                fake.end(End::Unheard);
+                expect_silence(&mut client);
+                assert_eq!(fake.calls(), [OTHER_URL]);
+                if !ends_first {
+                    event(&mut client, EVENT_RUN_END);
+                    expect_silence(&mut client);
+                }
+                fake.finish(ends_first);
+                assert_eq!(client.expect(RESPONSE_FINISHED).is_empty(), !ends_first);
+                expect_silence(&mut client);
+                assert!(fake.calls().is_empty());
+            }
             streaming_answer(&voice, &fake, &mut client);
             event(&mut client, EVENT_TTS_START);
             tts_end(&mut client, "url", URL.as_bytes());
             sync(&mut client);
+            voice.stop();
             fake.end(End::Unheard);
-            expect_silence(&mut client);
-            event(&mut client, EVENT_RUN_END);
+            stopped(&voice, &mut client);
             assert!(client.expect(RESPONSE_FINISHED).is_empty());
-            assert!(fake.calls().is_empty());
+            assert_eq!(fake.calls(), ["hush 8"]);
             streaming_answer(&voice, &fake, &mut client);
             fake.end(End::Unheard);
             event(&mut client, EVENT_RUN_END);
@@ -8274,6 +8358,90 @@ pub(crate) mod tests {
                 assert!(client.expect(RESPONSE_FINISHED).is_empty());
                 expect_silence(&mut client);
             }
+            plays_and_reports_once(&voice, &fake, &mut client);
+        }
+
+        #[test]
+        fn a_mute_lets_an_early_answer_finish_and_keeps_the_microphone_closed() {
+            let (voice, fake, _, mut client) = speaking();
+            for ends_first in [true, false] {
+                streaming_answer(&voice, &fake, &mut client);
+                voice.set_mute(Mute::On);
+                expect_silence(&mut client);
+                assert_eq!(voice.status().phase, "awaiting the end");
+                if ends_first {
+                    fake.finish(true);
+                }
+                full_answer(&mut client, URL);
+                wait_phase(&voice, "idle");
+                if !ends_first {
+                    fake.finish(true);
+                }
+                assert_eq!(client.expect(RESPONSE_FINISHED), [8, 1]);
+                assert!(matches!(voice.start(1), Err(Refused::Muted)));
+                expect_silence(&mut client);
+                assert!(fake.calls().is_empty());
+                voice.set_mute(Mute::Off);
+            }
+            plays_and_reports_once(&voice, &fake, &mut client);
+        }
+
+        #[test]
+        fn a_client_that_takes_its_answer_back_ends_an_early_answer() {
+            let (voice, fake, _, mut client) = speaking();
+            streaming_answer(&voice, &fake, &mut client);
+            client.send(
+                RUN_RESPONSE as u16,
+                &Message::default().bool(2, true).into_bytes(),
+            );
+            stopped(&voice, &mut client);
+            assert_eq!(fake.calls(), ["hush 0"]);
+            fake.end(End::Broken);
+            assert!(client.expect(RESPONSE_FINISHED).is_empty());
+            plays_and_reports_once(&voice, &fake, &mut client);
+        }
+
+        #[test]
+        fn an_announcement_takes_the_place_of_an_early_answer() {
+            let (voice, fake, _, mut client) = speaking();
+            streaming_answer(&voice, &fake, &mut client);
+            let replaced = fake.done.lock().unwrap().take().unwrap();
+            announce(&mut client, OTHER_URL, "", false);
+            assert!(client.expect(RUN_REQUEST).is_empty());
+            replaced.finish(End::Broken);
+            full_answer(&mut client, URL);
+            wait_phase(&voice, "idle");
+            expect_silence(&mut client);
+            assert_eq!(fake.calls(), [OTHER_URL]);
+            fake.finish(true);
+            assert_eq!(client.expect(RESPONSE_FINISHED), [8, 1]);
+            plays_and_reports_once(&voice, &fake, &mut client);
+        }
+
+        #[test]
+        fn an_early_answer_has_its_limit_also_after_the_end_of_the_run() {
+            let (voice, fake, mut client) = brisk(5_000, 500);
+            streaming_answer(&voice, &fake, &mut client);
+            let started = Instant::now();
+            full_answer(&mut client, URL);
+            wait_phase(&voice, "idle");
+            sync(&mut client);
+            assert!(fake.calls().is_empty());
+            let deadline = started + Duration::from_secs(5);
+            let calls = loop {
+                let calls = fake.calls();
+                if !calls.is_empty() {
+                    break calls;
+                }
+                assert!(Instant::now() < deadline);
+                thread::sleep(Duration::from_millis(5));
+            };
+            assert_eq!(calls, ["hush 0"]);
+            assert!(started.elapsed() >= Duration::from_millis(400));
+            fake.end(End::Broken);
+            assert!(client.expect(RESPONSE_FINISHED).is_empty());
+            expect_silence(&mut client);
+            assert!(fake.calls().is_empty());
             plays_and_reports_once(&voice, &fake, &mut client);
         }
 

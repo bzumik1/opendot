@@ -418,13 +418,11 @@ fn only_an_early_answer_waits_long_for_sound_and_through_a_pause() {
         bench.settle();
         let (_, second) = bench.ask(halting.addr, early);
         bench.settle();
-        match early {
-            true => assert_eq!(
-                (first.end(), second.end()),
-                (Some(End::Played), Some(End::Played))
-            ),
-            false => assert_eq!(second.end(), Some(End::Broken)),
-        }
+        let ends = match early {
+            true => (End::Played, End::Played),
+            false => (End::Unheard, End::Broken),
+        };
+        assert_eq!((first.end(), second.end()), (Some(ends.0), Some(ends.1)));
     }
 }
 
@@ -499,12 +497,7 @@ fn cancelling_is_quick_in_every_state() {
         let report = bench.settle();
         assert!(cancelled.elapsed() < PROMPT, "{:?}", cancelled.elapsed());
         assert_eq!(report.outcome, Outcome::Stopped);
-        let expected = if sound == 0 {
-            End::Unheard
-        } else {
-            End::Broken
-        };
-        assert_eq!(ticket.end(), Some(expected));
+        assert_eq!(ticket.end(), Some(End::Broken));
         assert!(sound == 0 || bench.heard.lock().unwrap().discards > 0);
         let _ = hold.send(());
         script.handle.join().unwrap();

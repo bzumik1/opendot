@@ -67,9 +67,9 @@ Checked on 2026-12-19 against the message descriptors and client code of aioesph
 
 With an output the answer can start while the language model still writes. The agent keeps the `url` of the first `RUN_START` of a run, up to 2048 bytes. `INTENT_PROGRESS` (event 100) with `tts_start_streaming` = `1` makes it fetch that address at once, one time per run, only for the client that owns the voice and only while the run is accepted and running. Home Assistant sends the event when the speech engine takes text as a stream ([ha-streaming.md](ha-streaming.md#design)). The microphone is closed before the first sample. From here on:
 
-- `TTS_START` and `TTS_END` start nothing while the early answer runs or has sounded. Without the event, without an address, or when the early request fails before its first sound and `TTS_END` comes later, the answer plays from `TTS_END`. If `TTS_END` was there before the failure, the answer is reported as not played.
-- `RUN_END` does not end the answer. While the answer lasts, the run waits for `RUN_END` for at most 5 minutes from the early start. When the answer is over first, the 60 s count from that moment, within the same 5 minutes.
-- An answer that breaks off after its first sound while `RUN_END` is still missing aborts the run with the usual stop. `ERROR` ends the answer at once.
+- `TTS_START` and `TTS_END` start nothing while the early answer runs or has sounded. Without the event, without an address, or when the early request fails before its first sound, the answer plays from `TTS_END`, once. It makes no difference whether `TTS_END` comes before or after the failure. An answer that was stopped or replaced before its first sound is not tried again.
+- `RUN_END` does not end the answer. While the answer lasts, the run waits for `RUN_END` for at most 5 minutes from the early start. The answer itself has the same limit, also after `RUN_END`. When the answer is over first, the 180 s count from that moment, within the same 5 minutes.
+- An answer that breaks off after its first sound while `RUN_END` is still missing aborts the run with the usual stop. `ERROR` ends the answer at once. Mute does not: the microphone is closed already, and the answer and its run go on.
 - The ring shows what it shows during an answer after `RUN_END`, from the early start until the sound is over: *speaking* where it has that state, else nothing. Then it is dark, also while `RUN_END` is missing.
 - The run counts as having an answer from the early start, so message 120 follows once, also without a `TTS_START`.
 
