@@ -14,6 +14,7 @@ reconnect) check=ha-core-reconnect-check.py ;;
 stop) check=ha-core-stop-check.py ;;
 answers | flite) check=ha-core-answer-check.py ;;
 early-answers | conversion) check=ha-core-early-answer-check.py ;;
+follow-up) check=ha-core-follow-up-check.py ;;
 wake-light | wake-light:stepped | wake-light:age50 | wake-light:age50:stepped | wake-light-gap | wake-light-gap:stepped | wake-light-answer | wake-light-answer:stepped | wake-light-feedback | wake-light-feedback:stepped | wake-light-reconnect | wake-light-loss) check=ha-core-light-check.py ;;
 wake | wake:stepped | wake:age50 | wake:age50:stepped) check=ha-core-wake-check.py ;;
 wake-audio | wake-audio:stepped) check=ha-core-wake-audio-check.py ;;
@@ -33,6 +34,7 @@ case $source in
 wake-audio-app*) most=5 files=yes ;;
 wake* | satellite*) most=4 files=yes ;;
 early-answers | conversion) most=4 files= ;;
+follow-up) most=6 files=yes ;;
 *) most=2 files= ;;
 esac
 if [ $# -lt 1 ] || [ $# -gt $most ] || [ ! -f "$1" ] || [ -z "$check" ] ||
@@ -43,6 +45,7 @@ if [ $# -lt 1 ] || [ $# -gt $most ] || [ ! -f "$1" ] || [ -z "$check" ] ||
 	echo "       $0 STATIC_X86_64_AGENT wake-audio-app|wake-audio-app:stepped MODEL RECORDINGS APP_DATA" >&2
 	echo "       $0 STATIC_X86_64_AGENT early-answers [--only CASE,...]" >&2
 	echo "       $0 STATIC_X86_64_AGENT conversion [--repeat N]" >&2
+	echo "       $0 STATIC_X86_64_AGENT follow-up MODEL RECORDINGS [--only CASE,...]" >&2
 	echo "       HA_SOAK_MINUTES=N sets the length of satellite-soak, default 30" >&2
 	exit 2
 fi
@@ -66,6 +69,13 @@ early-answers | conversion)
 	shift 2
 	[ "$source" = early-answers ] || set -- --conversion "$@"
 	set -- "$first" "$@"
+	;;
+follow-up)
+	first=$1
+	model=$(realpath "$3")
+	recordings=$(realpath "$4")
+	shift 4
+	set -- "$first" /model /recordings "$@"
 	;;
 timers-unattended) set -- "$1" --unattended ;;
 simulated-dl2:control) set -- "$1" --output simulated --expect-refusal ;;

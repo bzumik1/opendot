@@ -309,6 +309,11 @@ const OPTIONS: &[(&str, &str)] = &[
         "--wake-audio MS",
         "Offer Home Assistant 2026.12 the last MS milliseconds before the decision, so that it can check the wake word itself. MS is 100-5000, 1500 is typical. The audio stays in memory, Mute erases it, and it is sent only when Home Assistant asked for it and the wake word was detected. Off without this option. Needs --wake-word.",
     ),
+    #[cfg(feature = "announce")]
+    (
+        "--follow-up",
+        "Listen again without the wake word when an answer asks a question or Home Assistant starts a conversation. Only after the sound was played to its end and the ring shows that the microphone is open, at most five times in a row. Takes no value. Off without this option. Needs --voice, --announce-source and a ring.",
+    ),
     (
         "--timers memory|FILE",
         "Keep the voice timers of Home Assistant on the device: they count down, ring and light the ring without a connection. FILE holds them over a restart, memory does not. Sounds need --announce-source. Needs --voice.",
@@ -878,6 +883,8 @@ fn serve(args: &[OsString]) -> Result<(), String> {
     let mut acoustic_report = None;
     let mut ultrasound = None;
     let mut playback_disabled = false;
+    #[cfg(feature = "announce")]
+    let mut follow_up = false;
     let mut options = Options::default();
     let mut timers = None;
     #[cfg(any(
@@ -917,6 +924,11 @@ fn serve(args: &[OsString]) -> Result<(), String> {
         let flag = flag.to_str().ok_or("arguments must be UTF-8")?;
         if flag == "--playback-disabled" {
             playback_disabled = true;
+            continue;
+        }
+        #[cfg(feature = "announce")]
+        if flag == "--follow-up" {
+            follow_up = true;
             continue;
         }
         let value = args
@@ -1023,6 +1035,8 @@ fn serve(args: &[OsString]) -> Result<(), String> {
             return Err("--wake-word and --simulated-speech need --voice".into());
         }
         None if options.wake_audio.is_some() => return Err("--wake-audio needs --voice".into()),
+        #[cfg(feature = "announce")]
+        None if follow_up => return Err("--follow-up needs --voice".into()),
         None => None,
         Some(name) => Some((
             choose(name, &options, key_file.is_some(), &mut pending)?,
@@ -1132,6 +1146,10 @@ fn serve(args: &[OsString]) -> Result<(), String> {
         return Err("--output speaker needs --announce-source".into());
     }
     #[cfg(feature = "announce")]
+    if follow_up && announce_sources.is_empty() {
+        return Err("--follow-up needs --announce-source".into());
+    }
+    #[cfg(feature = "announce")]
     if !announce_sources.is_empty() || !media_sources.is_empty() || capture.is_some() {
         if announce_sources.is_empty() {
             return Err("--announce-capture and --media-source need --announce-source".into());
@@ -1155,6 +1173,16 @@ fn serve(args: &[OsString]) -> Result<(), String> {
             )?;
             announcing = Some(Arc::clone(&player));
             config.player = Some(player);
+        }
+    }
+    #[cfg(feature = "announce")]
+    if follow_up && let Some(voice) = &config.voice {
+        if announcing.is_none() {
+            eprintln!("follow-up: off, playback is disabled");
+        } else if voice.offer_follow_up() {
+            eprintln!("follow-up: on, after a question or a started conversation");
+        } else {
+            eprintln!("follow-up: off, there is no ring to show it");
         }
     }
     let proc = proc.unwrap_or_else(|| "/proc".into());
@@ -1519,6 +1547,7 @@ mod tests {
             ("--wake-word", wake),
             ("--simulated-speech", voice_input),
             ("--wake-audio", voice_input || wake),
+            ("--follow-up", announce),
             ("--timers", true),
             ("--playback-disabled", true),
             ("--output", output),
@@ -1540,6 +1569,7 @@ mod tests {
         for (flag, supported) in options {
             let refused = match flag {
                 "--playback-disabled" => refusal(&[flag, "--end", "x"]),
+                "--follow-up" if announce => refusal(&[flag, "--end", "x"]),
                 _ => refusal(&[flag, "x", "--end", "x"]),
             };
             let known = refused != format!("unknown option {flag}");
@@ -1646,6 +1676,9 @@ mod tests {
             ("--simulated-speech", "needs --voice simulated-ul9"),
             ("--wake-audio", "needs --wake-word"),
             ("--wake-audio", "off without this option"),
+            ("--follow-up", "needs --voice, --announce-source and a ring"),
+            ("--follow-up", "off without this option"),
+            ("--follow-up", "takes no value"),
             ("--output", "needs --encryption-key-file"),
             ("--announce-source", "needs --output"),
             ("--announce-ca", "needs an HTTPS --announce-source"),
@@ -1689,6 +1722,15 @@ mod tests {
                 "--wake-audio needs a --voice that can detect a wake word"
             );
         }
+    }
+
+    #[cfg(feature = "announce")]
+    #[test]
+    fn a_follow_up_needs_a_voice_and_an_announcement_source() {
+        let device = ["--mac", "02:00:00:00:00:01", "--follow-up"];
+        assert_eq!(refusal(&device), "--follow-up needs --voice");
+        let options = [&device[..], &["--voice", "synthetic"]].concat();
+        assert_eq!(refusal(&options), "--follow-up needs --announce-source");
     }
 
     #[test]

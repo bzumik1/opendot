@@ -43,7 +43,7 @@ Checked on 2026-12-19 against the message descriptors and client code of aioesph
 | `VoiceAssistantConfigurationRequest` / `Response` | 121 / 122 | both | answered empty: no wake words to choose from. With `--wake-audio` the wake word and whether it is on |
 | `VoiceAssistantSetConfiguration` | 123 | from the client | switches the wake word on or off, only with `--wake-audio` ([wake-word-ha-nextgen.md](wake-word-ha-nextgen.md#protocol)) |
 
-`DeviceInfoResponse` field 17 advertises `VOICE_ASSISTANT` (1) and `API_AUDIO` (4) only. With the software output of [announcements.md](announcements.md#the-voice-satellite) it also advertises `ANNOUNCE` (16), with `--timers` `TIMERS` (8), and with `--wake-audio` `WAKE_WORD_AUDIO` (128). `SPEAKER` and `START_CONVERSATION` are never advertised; `VoiceAssistantAudio` from the client is ignored, and so are announcements without that output and timer messages without `--timers`.
+`DeviceInfoResponse` field 17 advertises `VOICE_ASSISTANT` (1) and `API_AUDIO` (4) only. With the software output of [announcements.md](announcements.md#the-voice-satellite) it also advertises `ANNOUNCE` (16), with `--timers` `TIMERS` (8), and with `--wake-audio` `WAKE_WORD_AUDIO` (128). `START_CONVERSATION` (32) is advertised only with `--follow-up` ([follow-up conversation](#follow-up-conversation)). `SPEAKER` is never advertised; `VoiceAssistantAudio` from the client is ignored, and so are announcements without that output and timer messages without `--timers`.
 
 **Subscribe flag.** `api.proto` names 1 as the API audio flag of message 89, while aioesphomeapi sends 4. The agent takes either. A subscription with neither flag would need UDP audio and is ignored.
 
@@ -165,6 +165,37 @@ ESPHome refuses at once. The agent first pings the current client, because a hal
 - It does not answer within 10 s: its connection is closed and the new client is subscribed. If the current client leaves by itself while the new one waits for the result, the new one is subscribed too. If several wait, the last one counts.
 
 In no case does a run or its audio move to another client. The run of the closed connection is over, and the new client hears nothing before the next `start`. Every run has exactly one client from its request to its end, so a stop always goes to the client that got the audio.
+
+## Follow-up conversation
+
+With `--follow-up` the satellite listens again by itself, without the wake word, when Home Assistant expects a reply. **It is off by default**, and without the option the agent sends the same bytes as before and does not advertise `START_CONVERSATION`.
+
+```sh
+opendot-agent serve … --voice ul9 --announce-source https://HOME-ASSISTANT/api/tts_proxy/ --follow-up
+```
+
+It needs `--voice`, `--announce-source` with an output that can play answers, and a ring. On an installed satellite `--follow-up` goes on its own line in `/etc/opendot/satellite.args` ([satellite.md](satellite.md)). The log says `follow-up: on, …` at the start, or why it is off: `follow-up: off, there is no ring to show it`.
+
+**When the microphone opens.** In two cases only:
+
+- the answer asks back: Home Assistant sends `continue_conversation` with the result, in practice when the answer ends with a question;
+- Home Assistant starts a conversation with `assist_satellite.start_conversation`, for example from an automation. It can do that at any time, so with this option an automation can open the microphone after it has said its message. Without a ring or without Mute being off it does not.
+
+It opens after the answer or message has been played to its very end, never while it sounds, and only when the run is over, Mute is off, no timer rings and nothing else plays. If one of these does not hold at that moment, nothing happens later.
+
+**How it shows.** The ring shows the same listening state as after the wake word. No audio leaves the Echo before the ring is confirmed to show it. There is no sound of its own.
+
+**How to end it.** Say nothing: after 8 s without speech the agent ends the run, without an error sound. The action button and Mute end it at once, as they end every run. Pressing the button or Mute during the answer means that no follow-up starts.
+
+**Limits.**
+
+- At most 5 follow-ups in a row. The sixth question is played and the satellite then waits for the wake word. The wake word or the button starts the count again.
+- The request names no wake word, and nothing recorded before the follow-up began is sent.
+- Media that was paused or turned down for the answer stays so between the answer and the follow-up.
+- A conversation that ends in `ERROR`, an answer that was not played to the end, an answer without sound, or a lost client or ring opens nothing.
+- Whatever is said near the Echo while the ring shows listening goes to Home Assistant, also if it was not meant for it.
+
+The log says `voice: follow-up armed`, `voice: run N started as follow-up K of 5`, `voice: follow-up dropped, …` with the reason, `voice: follow-up ended, nobody spoke` or `voice: follow-up limit of 5 reached`, and never text or an address. It has been checked in tests and against Home Assistant Core with simulated devices ([announcements.md](announcements.md#home-assistant-itself)), not on an Echo.
 
 ## Privacy and memory
 

@@ -8,6 +8,11 @@ use crate::{
     output::Order,
     speech::{End, Speaker, Ticket},
 };
+mod follow_up;
+
+#[cfg(feature = "announce")]
+use follow_up::EVENT_INTENT_END;
+use follow_up::{EVENT_STT_VAD_START, FollowUp};
 use std::{
     fmt,
     io::{self, BufRead, ErrorKind, Read, Write},
@@ -36,6 +41,8 @@ const FEATURE_VOICE_ASSISTANT: u64 = 1;
 const FEATURE_API_AUDIO: u64 = 4;
 #[cfg(feature = "announce")]
 const FEATURE_ANNOUNCE: u64 = 16;
+#[cfg(feature = "announce")]
+const FEATURE_START_CONVERSATION: u64 = 32;
 const FEATURE_WAKE_WORD_AUDIO: u64 = 128;
 const FEATURES: u64 = FEATURE_VOICE_ASSISTANT | FEATURE_API_AUDIO;
 
@@ -407,6 +414,7 @@ pub struct Timing {
     pub run: Duration,
     pub close: Duration,
     pub verdict: Duration,
+    pub speech: Duration,
     #[cfg(any(
         feature = "simulated-peripherals",
         all(feature = "panel-ring", opendot_ul9)
@@ -437,6 +445,7 @@ impl Default for Timing {
             run: Duration::from_secs(32),
             close: Duration::from_millis(2500),
             verdict: Duration::from_secs(4),
+            speech: Duration::from_secs(8),
             #[cfg(any(
                 feature = "simulated-peripherals",
                 all(feature = "panel-ring", opendot_ul9)
@@ -571,6 +580,7 @@ struct Inner {
     remembered: Option<u64>,
     owed: Vec<Owed>,
     unreported: Vec<u64>,
+    follow: FollowUp,
 }
 
 struct Lost {
@@ -701,6 +711,7 @@ impl Inner {
     }
 
     fn cancel(&mut self, why: &str) -> bool {
+        self.disarm(why);
         let phase = match self.phase {
             Phase::Idle | Phase::Aborting | Phase::Draining { .. } | Phase::Retiring { .. } => {
                 return false;
@@ -821,6 +832,7 @@ impl Inner {
     fn enter(&mut self, phrase: Option<&'static str>) {
         self.run = self.run.wrapping_add(1);
         self.epoch += 1;
+        self.follow.entered();
         self.phrase = phrase;
         self.sent = 0;
         self.notice = false;
@@ -970,6 +982,7 @@ impl Inner {
         all(feature = "panel-ring", opendot_ul9)
     ))]
     fn lose_ring(&mut self, why: &str) {
+        self.disarm("the ring is lost");
         if let Some(ring) = &mut self.ring {
             ring.ready = false;
         }
@@ -1267,6 +1280,7 @@ impl Voice {
                 remembered: None,
                 owed: Vec::new(),
                 unreported: Vec::new(),
+                follow: FollowUp::default(),
             }),
             observer: OnceLock::new(),
             #[cfg(feature = "announce")]
@@ -1545,9 +1559,10 @@ impl Voice {
         inner.epoch += 1;
         self.cut(&mut inner, "an announcement came");
         inner.unreported.retain(|&link| link != id);
+        let mut follows = conversation && self.offers_follow_up(&inner);
         let spoken = if self.closing().is_some() {
             Err("the agent stops".into())
-        } else if conversation {
+        } else if conversation && !follows {
             Err("a conversation after it is not supported".into())
         } else if urls.is_empty() {
             Err("it has no audio".into())
@@ -1562,6 +1577,7 @@ impl Voice {
             Err(reason) => {
                 eprintln!("voice: the announcement is not played, {reason}");
                 self.hush(&inner);
+                follows = false;
                 0
             }
         };
@@ -1574,6 +1590,9 @@ impl Voice {
             finished: None,
             ticket,
         });
+        if follows {
+            inner.arm_after_announcement();
+        }
         Ok(None)
     }
 
@@ -1650,6 +1669,10 @@ impl Voice {
         #[cfg(feature = "announce")]
         if self.speaker.get().is_some() {
             features |= FEATURE_ANNOUNCE;
+        }
+        #[cfg(feature = "announce")]
+        if self.offers_follow_up(&self.guard()) {
+            features |= FEATURE_START_CONVERSATION;
         }
         if self.timers.get().is_some() {
             features |= timers::FEATURE;
@@ -1779,7 +1802,7 @@ impl Voice {
     }
 
     pub fn start(&self, frames: u32) -> Result<(), Refused> {
-        self.begin(self.lock(), frames, None, || None)
+        self.begin(&mut self.lock(), frames, None, || None)
     }
 
     #[cfg(test)]
@@ -1828,7 +1851,7 @@ impl Voice {
         paired: Option<u64>,
         open: impl FnOnce() -> Option<Opening>,
     ) -> Result<(), Refused> {
-        let inner = self.lock();
+        let mut inner = self.lock();
         if inner.waiting.is_some()
             || inner.responding
             || self.playing()
@@ -1847,7 +1870,7 @@ impl Voice {
             epoch,
             paired,
         };
-        self.begin(inner, MAX_FRAMES, Some(word), || {
+        self.begin(&mut inner, MAX_FRAMES, Some(word), || {
             wanted.then(open).flatten()
         })
     }
@@ -1889,12 +1912,12 @@ impl Voice {
 
     fn begin(
         &self,
-        mut inner: Locked<'_>,
+        inner: &mut Inner,
         frames: u32,
         word: Option<Word>,
         open: impl FnOnce() -> Option<Opening>,
     ) -> Result<(), Refused> {
-        self.admit(&inner, frames)?;
+        self.admit(inner, frames)?;
         if inner.phase != Phase::Idle {
             return Err(Refused::Busy);
         }
@@ -1930,7 +1953,7 @@ impl Voice {
                 None,
             ),
         };
-        let current = |word: &Word| self.quiet() && self.listening_epoch(&inner) == word.epoch;
+        let current = |word: &Word| self.quiet() && self.listening_epoch(inner) == word.epoch;
         if !word.as_ref().is_none_or(current) {
             return Err(Refused::Outdated);
         }
@@ -1938,7 +1961,7 @@ impl Voice {
         let commit = || {
             inner.enter(word.map(|word| word.phrase));
             inner.audio = audio;
-            self.open(&mut inner, source);
+            self.open(inner, source);
         };
         match (paired, self.timers.get()) {
             (Some(calm), Some(timers)) => {
@@ -2020,18 +2043,19 @@ impl Voice {
         all(feature = "ul9-button", opendot_ul9)
     ))]
     pub(crate) fn action_release(&self, press: &ActionPress) -> Result<(), Refused> {
-        let inner = self.lock();
+        let mut inner = self.lock();
         if press.epoch != inner.epoch
             || press.run != inner.run
             || press.idle != (inner.phase == Phase::Idle)
         {
             return Err(Refused::Outdated);
         }
+        inner.disarm("the action button");
         if press.idle {
             if self.dismiss(Dismissal::Action) {
                 return Err(Refused::Dismissed);
             }
-            self.begin(inner, MAX_FRAMES, None, || None)
+            self.begin(&mut inner, MAX_FRAMES, None, || None)
         } else {
             self.stop_locked(inner);
             Ok(())
@@ -2352,6 +2376,7 @@ impl Voice {
             inner.attempt = None;
         }
         inner.drop_run(why);
+        inner.disarm("the client is gone");
         if mem::take(&mut inner.responding) && stays {
             inner.cut_answer(id);
         }
@@ -2521,6 +2546,9 @@ impl Voice {
             return false;
         }
         inner.expire(Instant::now());
+        if kind == EVENT_ERROR {
+            inner.disarm("an error");
+        }
         if inner.phase == Phase::Idle && kind == EVENT_RUN_END && inner.find() {
             eprintln!("voice: previous pipeline ended after reconnect");
         }
@@ -2539,6 +2567,9 @@ impl Voice {
         eprintln!("voice: run {} event {}", inner.run, event_name(kind));
         if kind == EVENT_RUN_START {
             inner.started = true;
+        }
+        if kind == EVENT_STT_VAD_START {
+            inner.follow.spoke();
         }
         if kind == EVENT_TTS_START {
             inner.responding = true;
@@ -2630,8 +2661,9 @@ impl Voice {
                 "no end of the pipeline from before the subscription",
             ));
         }
+        let armed = inner.follow.waits_until(self.timing.drain);
         let decided = Wait {
-            until: inner.verdict.into_iter().chain(owed).min(),
+            until: inner.verdict.into_iter().chain(owed).chain(armed).min(),
             writable: false,
         };
         Ok(wait.or(alive).or(watched).or(decided))
@@ -2704,12 +2736,16 @@ impl Voice {
                 let finished = Message::default().bool(1, played);
                 outlet.send(RESPONSE_FINISHED, &finished.into_bytes())?;
                 inner.responding = false;
+                inner.reported(played, now);
                 #[cfg(feature = "announce")]
                 {
                     inner.speech = None;
                 }
                 let played = if played { "played" } else { "not played" };
                 eprintln!("voice: {what} reported as {played}");
+            }
+            if self.follow_up(inner, now) {
+                continue;
             }
             match inner.phase {
                 Phase::Idle if inner.due().is_some() => {
@@ -2775,6 +2811,9 @@ impl Voice {
                     return Ok(Wait::until(deadline));
                 }
                 Phase::Streaming { started } => {
+                    if self.follow_up_silent(inner, started, now) {
+                        continue;
+                    }
                     let live = inner.sent.saturating_sub(inner.lead);
                     let early = inner.sent - live;
                     let due = started + self.timing.frame * live;
@@ -3120,6 +3159,11 @@ impl Link<'_> {
                     return Ok(None);
                 }
                 #[cfg(feature = "announce")]
+                if event == EVENT_INTENT_END {
+                    let asks_back = event_data(payload, b"continue_conversation")? == Some(b"1");
+                    self.voice.intent_ended(self.id, asks_back);
+                }
+                #[cfg(feature = "announce")]
                 match event {
                     EVENT_RUN_START => self.voice.keep_url(self.id, payload)?,
                     EVENT_INTENT_PROGRESS => self.voice.answer_early(self.id, self.order()),
@@ -3358,6 +3402,7 @@ pub(crate) mod tests {
             run: Duration::from_secs(30),
             close: Duration::from_secs(5),
             verdict: Duration::from_secs(5),
+            speech: Duration::from_secs(5),
             #[cfg(any(
                 feature = "simulated-peripherals",
                 all(feature = "panel-ring", opendot_ul9)
@@ -7905,6 +7950,9 @@ pub(crate) mod tests {
             atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
             mpsc,
         };
+
+        #[cfg(feature = "simulated-peripherals")]
+        mod follow_up;
 
         const URL: &str = "http://127.0.0.1:8123/api/tts_proxy/token.wav";
 
