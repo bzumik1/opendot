@@ -11,7 +11,7 @@ describe('faults on the cable', () => {
   test('a shell that greets long before its prompt is not interrupted while it starts', async () => {
     const bench = make()
     const slow = join(bench.root, 'slow-shell')
-    writeFileSync(slow, '#!/bin/sh\necho greeting\nsleep 1\nexec sh -i\n')
+    writeFileSync(slow, '#!/bin/sh\necho greeting\nsleep 1\nPS1="~ # " exec sh -i\n')
     chmodSync(slow, 0o755)
     vi.stubEnv('OPENDOT_BUSYBOX', slow)
     const engine = await bench.engine()
