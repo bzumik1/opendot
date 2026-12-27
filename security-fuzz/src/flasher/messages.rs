@@ -1,12 +1,12 @@
 use crate::source::Source;
-use opendot_flasher::api::{Action, KeyMode, LinkKind, StepInput};
+use opendot_flasher::api::{Action, KeyMode, LinkKind, Play, Scenario, StepInput, Trouble};
 use serde_json::{Map, Value, json};
 
-const TAGS: [&str; 8] = [
-    "link", "unlink", "boot", "step", "keys", "back", "rollback", "reveal",
-];
 const LINKS: [&str; 3] = ["none", "fastboot", "serial"];
 const MODES: [&str; 3] = ["import", "no-updates", "generate"];
+const SCENARIOS: [&str; 3] = ["ready", "stamped", "copy-b-first"];
+const TROUBLES: [&str; 3] = ["cut", "flip", "copy-b"];
+const PLAYS: [&str; 4] = ["files", "answer", "trouble", "restart"];
 const INPUT: [&str; 13] = [
     "confirm",
     "report",
@@ -22,7 +22,7 @@ const INPUT: [&str; 13] = [
     "approver",
     "off",
 ];
-const WORDS: [&str; 40] = [
+const WORDS: [&str; 48] = [
     "type",
     "link",
     "unlink",
@@ -63,6 +63,14 @@ const WORDS: [&str; 40] = [
     "auth",
     "token",
     "wifi",
+    "decline",
+    "demo",
+    "play",
+    "do",
+    "trouble",
+    "restart",
+    "scenario",
+    "stamped",
 ];
 
 pub fn word(source: &mut Source) -> String {
@@ -109,9 +117,18 @@ fn input(source: &mut Source) -> Value {
     Value::Object(out)
 }
 
+fn playing(source: &mut Source) -> Value {
+    match source.pick(&PLAYS) {
+        "trouble" if source.bool() => json!({"do": "trouble", "trouble": source.pick(&TROUBLES)}),
+        "trouble" => json!({"do": "trouble", "trouble": null}),
+        "restart" => json!({"do": "restart", "scenario": source.pick(&SCENARIOS)}),
+        name => json!({"do": name}),
+    }
+}
+
 pub fn sound(source: &mut Source) -> Value {
     let at = word(source);
-    match source.below(8) {
+    match source.below(10) {
         0 => json!({"type": "link", "link": source.pick(&LINKS)}),
         1 => json!({"type": "unlink"}),
         2 => json!({"type": "boot"}),
@@ -119,6 +136,8 @@ pub fn sound(source: &mut Source) -> Value {
         4 => json!({"type": "keys", "at": at, "mode": source.pick(&MODES), "phrase": word(source)}),
         5 => json!({"type": "back", "at": at}),
         6 => json!({"type": "rollback", "at": at, "input": input(source)}),
+        7 => json!({"type": "decline", "at": at, "phrase": word(source)}),
+        8 => json!({"type": "demo", "play": playing(source)}),
         _ => json!({"type": "reveal"}),
     }
 }
@@ -149,26 +168,32 @@ fn bend(source: &mut Source, value: &mut Value) {
             }
         }
         3 => {
-            if let Some(slot) = map.get_mut("input") {
-                bend(source, slot);
+            for name in ["input", "play"] {
+                if let Some(slot) = map.get_mut(name) {
+                    bend(source, slot);
+                }
             }
         }
         4 => *value = listed(value.take()),
         5 => {
-            if let Some(slot) = map.get_mut("input") {
-                *slot = listed(slot.take());
+            for name in ["input", "play"] {
+                if let Some(slot) = map.get_mut(name) {
+                    *slot = listed(slot.take());
+                }
             }
         }
         6 => {
-            for name in ["link", "mode"] {
+            for name in ["link", "mode", "trouble", "scenario"] {
                 if let Some(slot) = map.get_mut(name) {
                     *slot = json!({slot.as_str().unwrap_or("x"): node(source, 2)});
                 }
             }
         }
         _ => {
-            if let Some(slot) = map.get_mut("type") {
-                *slot = json!(source.below(9));
+            for name in ["type", "do"] {
+                if let Some(slot) = map.get_mut(name) {
+                    *slot = json!(source.below(9));
+                }
             }
         }
     }
@@ -246,62 +271,95 @@ fn step_input(value: &Value) -> Option<Value> {
     Some(Value::Object(out))
 }
 
-pub fn model(raw: &Value) -> Option<Value> {
+fn tagged(
+    raw: &Value,
+    key: &str,
+    fields: impl Fn(&str) -> Option<&'static [&'static str]>,
+    read: impl Fn(&str, Option<&Value>) -> Option<Value>,
+) -> Option<Value> {
     let (tag, names, rest): (&Value, Option<Vec<&str>>, Vec<&Value>) = match raw {
         Value::Object(map) => (
-            map.get("type")?,
+            map.get(key)?,
             Some(
                 map.keys()
                     .map(String::as_str)
-                    .filter(|key| *key != "type")
+                    .filter(|own| *own != key)
                     .collect(),
             ),
             map.iter()
-                .filter(|(key, _)| *key != "type")
+                .filter(|(own, _)| *own != key)
                 .map(|(_, value)| value)
                 .collect(),
         ),
         Value::Array(list) => (list.first()?, None, list[1..].iter().collect()),
         _ => return None,
     };
-    let tag = match tag {
-        Value::String(name) => TAGS.iter().position(|own| own == name)?,
-        _ => return None,
-    };
-    let fields: &[&str] = match TAGS[tag] {
-        "link" => &["link"],
-        "step" | "rollback" => &["at", "input"],
-        "keys" => &["at", "mode", "phrase"],
-        "back" => &["at"],
-        _ => {
-            return (names.is_some() || rest.is_empty()).then(|| json!({"type": TAGS[tag]}));
-        }
-    };
-    let field = |name: &str| -> Option<&Value> {
-        let at = match &names {
-            Some(names) => names.iter().position(|own| *own == name)?,
-            None => fields.iter().position(|own| *own == name)?,
-        };
-        rest.get(at).copied()
-    };
+    let tag = tag.as_str()?;
+    let fields = fields(tag)?;
+    let mut out = Map::new();
+    out.insert(key.to_owned(), json!(tag));
+    if fields.is_empty() {
+        return (names.is_some() || rest.is_empty()).then_some(Value::Object(out));
+    }
     match &names {
         Some(names) if names.iter().any(|name| !fields.contains(name)) => return None,
         None if rest.len() != fields.len() => return None,
         _ => {}
     }
-    let mut out = Map::new();
-    out.insert("type".to_owned(), json!(TAGS[tag]));
     for name in fields {
-        let value = match *name {
-            "link" => kind(field(name)?, &LINKS),
-            "mode" => kind(field(name)?, &MODES),
-            "input" => step_input(field(name)?),
-            "phrase" => maybe(field(name)),
-            _ => text(field(name)?),
+        let at = match &names {
+            Some(names) => names.iter().position(|own| own == name),
+            None => fields.iter().position(|own| own == name),
         };
-        out.insert((*name).to_owned(), value?);
+        let value = at.and_then(|at| rest.get(at).copied());
+        out.insert((*name).to_owned(), read(name, value)?);
     }
     Some(Value::Object(out))
+}
+
+fn play(raw: &Value) -> Option<Value> {
+    tagged(
+        raw,
+        "do",
+        |tag| match tag {
+            "files" | "answer" => Some(&[]),
+            "trouble" => Some(&["trouble"]),
+            "restart" => Some(&["scenario"]),
+            _ => None,
+        },
+        |name, value| match name {
+            "scenario" => kind(value?, &SCENARIOS),
+            _ => match value {
+                None | Some(Value::Null) => Some(Value::Null),
+                Some(value) => kind(value, &TROUBLES),
+            },
+        },
+    )
+}
+
+pub fn model(raw: &Value) -> Option<Value> {
+    tagged(
+        raw,
+        "type",
+        |tag| match tag {
+            "unlink" | "boot" | "reveal" => Some(&[]),
+            "link" => Some(&["link"]),
+            "step" | "rollback" => Some(&["at", "input"]),
+            "keys" => Some(&["at", "mode", "phrase"]),
+            "back" => Some(&["at"]),
+            "decline" => Some(&["at", "phrase"]),
+            "demo" => Some(&["play"]),
+            _ => None,
+        },
+        |name, value| match name {
+            "link" => kind(value?, &LINKS),
+            "mode" => kind(value?, &MODES),
+            "input" => step_input(value?),
+            "phrase" => maybe(value),
+            "play" => play(value?),
+            _ => text(value?),
+        },
+    )
 }
 
 fn shaped(input: &StepInput) -> Value {
@@ -320,6 +378,25 @@ fn shaped(input: &StepInput) -> Value {
         "approver": input.approver,
         "off": input.off,
     })
+}
+
+fn played(play: &Play) -> Value {
+    match play {
+        Play::Files => json!({"do": "files"}),
+        Play::Answer => json!({"do": "answer"}),
+        Play::Trouble { trouble } => json!({"do": "trouble", "trouble": trouble.map(|kind| {
+            match kind {
+                Trouble::Cut => "cut",
+                Trouble::Flip => "flip",
+                Trouble::CopyB => "copy-b",
+            }
+        })}),
+        Play::Restart { scenario } => json!({"do": "restart", "scenario": match scenario {
+            Scenario::Ready => "ready",
+            Scenario::Stamped => "stamped",
+            Scenario::CopyBFirst => "copy-b-first",
+        }}),
+    }
 }
 
 pub fn shape(action: &Action) -> Value {
@@ -342,6 +419,8 @@ pub fn shape(action: &Action) -> Value {
             json!({"type": "rollback", "at": at, "input": shaped(input)})
         }
         Action::Reveal => json!({"type": "reveal"}),
+        Action::Decline { at, phrase } => json!({"type": "decline", "at": at, "phrase": phrase}),
+        Action::Demo { play } => json!({"type": "demo", "play": played(play)}),
     }
 }
 

@@ -89,6 +89,11 @@ impl Backend for Fake {
             started: false,
             mirror: Mirror::None,
             kept: false,
+            first: None,
+            barred: false,
+            stamped: None,
+            seen: None,
+            demo: None,
         }
     }
 

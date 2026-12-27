@@ -198,8 +198,19 @@ fn matched(report: &Report, expect: &Expect, known: &Known) -> bool {
         }
 }
 
+fn second(report: &Report, expect: &Expect, known: &Known) -> bool {
+    expect.fit_required
+        && known.mac.is_none_or(|mac| mac == report.mac)
+        && !known.boots.contains(&report.boot)
+        && known
+            .pair
+            .is_some_and(|(_, copy)| report.uboot.as_deref() == Some(copy))
+}
+
 fn judged(report: &Report, expect: &Expect, known: &Known) -> bool {
-    matched(report, expect, known) && (!expect.fit_required || started(report, known))
+    matched(report, expect, known)
+        && !second(report, expect, known)
+        && (!expect.fit_required || started(report, known))
 }
 
 pub fn report(data: &[u8]) {
@@ -274,16 +285,14 @@ pub fn report(data: &[u8]) {
         pair: pair.as_ref().map(|(a, b)| (a.as_str(), b.as_str())),
     };
     let verdict = judge_report(&report, &expect, &known);
+    let second = second(&report, &expect, &known);
     if let Err(stop) = &verdict {
-        assert_eq!(stop.code, "E_REPORT");
+        assert_eq!(stop.code, if second { "E_COPY_B" } else { "E_REPORT" });
+        assert_eq!(stop.text.contains("copy B of the new U-Boot"), second);
     }
     assert_eq!(verdict.is_ok(), judged(&report, &expect, &known));
     if matched(&report, &expect, &known) && expect.fit_required && !started(&report, &known) {
         let stop = verdict.unwrap_err();
-        let second = known
-            .pair
-            .is_some_and(|(_, b)| report.uboot.as_deref() == Some(b));
-        assert_eq!(stop.text.contains("copy B of the new U-Boot"), second);
         assert_eq!(
             stop.text.contains("another U-Boot started"),
             !second && known.pair.is_some()
