@@ -1,0 +1,21 @@
+--- a/include/linux/watchdog.h
++++ b/include/linux/watchdog.h
+@@ -121 +121,2 @@
+-	struct list_head deferred;
++#define WDOG_KEEP_ON_RESTART	6
++	struct list_head deferred;
+--- a/drivers/watchdog/mtk_wdt.c
++++ b/drivers/watchdog/mtk_wdt.c
+@@ -445 +445,3 @@
+-	watchdog_stop_on_reboot(&mtk_wdt->wdt_dev);
++	if (of_device_is_compatible(dev->of_node, "mediatek,mt8519-wdt"))
++		set_bit(WDOG_KEEP_ON_RESTART, &mtk_wdt->wdt_dev.status);
++	watchdog_stop_on_reboot(&mtk_wdt->wdt_dev);
+--- a/drivers/watchdog/watchdog_core.c
++++ b/drivers/watchdog/watchdog_core.c
+@@ -164 +164,4 @@
+-	if (code == SYS_DOWN || code == SYS_HALT || code == SYS_POWER_OFF) {
++	if (code == SYS_RESTART && stop_on_reboot == -1 &&
++	    test_bit(WDOG_KEEP_ON_RESTART, &wdd->status))
++		return NOTIFY_DONE;
++	if (code == SYS_DOWN || code == SYS_HALT || code == SYS_POWER_OFF) {
