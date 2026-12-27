@@ -5,12 +5,12 @@ import numpy as np
 import tensorflow as tf
 from wwt import window
 
-SEED = 26001226
+from inputs import SEED
+
 EPS = 1.0e-3
 SCALE = np.float32(26 / 255)
 BATCH = 96
 WEIGHTS = tf.constant([0.3] * 15 + [1.0] * 9 + [3.0] * 16 + [2.0] * 40)
-LABELS = tf.constant([1.0] * 24 + [0.0] * 72)
 
 
 def rate(step, total):
@@ -35,10 +35,12 @@ def layout(name):
         depth = out
 
 
-def reduce_bags(scores, edges):
+def bag_losses(scores, edges):
     weak = tf.reduce_max((scores[:15, 1:] + scores[:15, :-1]) * 0.5, axis=1)
-    strong = tf.gather(scores[15:], edges[15:], batch_dims=1)
-    return tf.concat((weak, strong), axis=0)
+    strong = tf.gather(scores[15:24], edges[15:24], batch_dims=1)
+    positive = tf.nn.softplus(-tf.concat((weak, strong), axis=0))
+    negative = tf.reduce_mean(tf.nn.softplus(scores[24:]), axis=1)
+    return tf.concat([positive, negative], axis=0)
 
 
 class Network:
@@ -96,9 +98,8 @@ class Network:
             logits = tf.squeeze(
                 tf.matmul(tf.squeeze(x, axis=2), self.params[-2]) + self.params[-1], axis=2
             )
-            predicted = reduce_bags(logits, edges)
+            bce = bag_losses(logits, edges)
             weights = tf.concat([WEIGHTS, tf.fill([16], mined + 2.0)], axis=0)
-            bce = tf.nn.sigmoid_cross_entropy_with_logits(labels=LABELS, logits=predicted)
             loss = tf.reduce_sum(weights * bce) / tf.reduce_sum(weights)
         gradients, _ = tf.clip_by_global_norm(tape.gradient(loss, self.params), 5.0)
         self.opt.apply_gradients(zip(gradients, self.params, strict=True))

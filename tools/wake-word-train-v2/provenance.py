@@ -9,7 +9,7 @@ import sys
 import tempfile
 
 from corpus import SPLIT
-from inputs import BASE, BIN, HERE, OUT, PREP, ROOT, digest, write
+from inputs import BASE, BIN, HERE, OUT, PREP, ROOT, SEED, MULTI, digest, write
 from labels import PINS
 from wwt import bundle, manifest, window
 from wwt.train import processor
@@ -87,6 +87,33 @@ def corpora():
                 "derived_from": [],
             }
         )
+    source = json.loads((MULTI / "multi-speech-train.json").read_bytes())
+    address = "https://huggingface.co/datasets/google/fleurs"
+    result.append(
+        {
+            "id": "fleurs",
+            "title": "FLEURS training speech",
+            "kind": "speech",
+            "license": "CC-BY-4.0",
+            "files": [
+                {
+                    "name": "multi-speech-train.json",
+                    "url": f"{address}/tree/{source['revision']}/data",
+                    "sha256": digest(MULTI / "multi-speech-train.json"),
+                },
+                {
+                    "name": "multi-speech-train.bin",
+                    "url": f"{address}/tree/{source['revision']}/data",
+                    "sha256": source["sha256"],
+                },
+            ],
+            "non_commercial": False,
+            "evidence_url": f"{address}/tree/{source['revision']}",
+            "attribution": "Google, FLEURS, CC BY 4.0. Training excerpts resampled and mixed.",
+            "use": ["train"],
+            "derived_from": [],
+        }
+    )
     bundle.check_training_corpus(
         {"non_commercial": False, "statement": bundle.NOTE, "corpora": result},
         uses=bundle.WINDOW_USES,
@@ -181,7 +208,7 @@ def pack(key, point, paired, score):
         "model_sha256": pin,
         "name": "okay_nabu",
         "phrase": "Okay Nabu",
-        "seed": 26001226,
+        "seed": SEED,
         "processor": processor(min(os.sched_getaffinity(0))),
         "recipe": digest(OUT / "freeze.json"),
         "code": freeze["code"],

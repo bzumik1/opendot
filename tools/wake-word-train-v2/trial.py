@@ -4,14 +4,27 @@ import subprocess
 import time
 
 from fit import smoke
-from inputs import BIN, HERE, OUT, Source, digest, inventory
+from inputs import BIN, HERE, OUT, Source, digest, inventory, write
 from replay import command, SWEEP
 from runtime import Graph
 import numpy as np
 from render import main as render
 
 
+def check_loss():
+    from network import bag_losses
+    import tensorflow as tf
+
+    scores = tf.Variable(tf.zeros([96, 6]))
+    with tf.GradientTape() as tape:
+        loss = tf.reduce_sum(bag_losses(scores, tf.ones([96], tf.int32)))
+    gradients = tape.gradient(loss, scores).numpy()
+    np.testing.assert_allclose(gradients[24:], 1 / 12)
+    np.testing.assert_allclose(gradients[:24].sum(1), -0.5)
+
+
 def probe():
+    check_loss()
     pcm = Source("speech-train", inventory()[0])
     x = pcm[pcm.ids[0]][:96000]
     with ExitStack() as stack:
@@ -44,6 +57,10 @@ def probe():
                 ]:
                     raise ValueError("smoke sweep mismatch")
             print("probe", name, len(actual))
+    write(
+        OUT / "probe.json",
+        {n: digest(OUT / "straight" / n / "export/model.tflite") for n in ("T", "T-L")},
+    )
 
 
 def trial(start):

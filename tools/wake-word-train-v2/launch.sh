@@ -2,9 +2,10 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
 set -eu
 D=/workspace/od-wakeword3
-R=$D/run/train
+case ${RUN_KIND:-full} in full|pilot) ;; *) exit 2 ;; esac
+R=$D/run/round4/astra/${RUN_KIND:-full}
 T=$(dirname "$(realpath "$0")")
-mkdir -p "$R/tmp"
+mkdir -p "$R/tmp" "$R/locked"
 export TMPDIR="$R/tmp" KERAS_HOME="$R/keras" MPLCONFIGDIR="$R/mpl" XDG_CACHE_HOME="$R/cache"
 export HF_HUB_OFFLINE=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 PYTHONDONTWRITEBYTECODE=1 PYTHONHASHSEED=0
 export TF_ENABLE_ONEDNN_OPTS=1 TF_NUM_INTRAOP_THREADS=3 TF_NUM_INTEROP_THREADS=1 TF_CPP_MIN_LOG_LEVEL=2

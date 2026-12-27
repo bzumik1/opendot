@@ -249,7 +249,7 @@ It is a new set beside the present one, chosen from lists, checksums and duratio
 | Czech, Slovak | 0 | 0 |
 
 - Sorted by a hash, the first 120 sessions of a group go to the test, the next 40 to development, the rest to training. A group with fewer gives all to the test.
-- A group needs 80 usable sessions for a verdict. With one recording a session, 6 misses in 80 (7.5 %) bound the rate below 14.3 %, and 11 in 120 (9.2 %) below 14.7 %. Smaller groups stay open, and each language inside a group is printed as well.
+- A group needs 80 usable sessions for a verdict. With one recording a session, 6 misses in 80 (7.5 %) bound the rate below 14.3 %, and 11 in 120 (9.2 %) below 14.7 %. Smaller groups stay open, and each language inside a group is printed as well. The verdict counts one file of each session, the first after sorting by the SHA-256 of its name. All files together are printed beside it, with an interval that resamples whole sessions.
 - The split was made on 27 December 2026 by [multilingual.py](../tools/wake-word-bench/multilingual.py), before anyone trained on or opened a file. The test has 7,621 files. Its list has the SHA-256 `fc354d99ff9d777220538b9407c062cb7cf2d862d5c73d865c8e131c4bb8af7e`; its audio has not been downloaded, and the script refuses to. Development and training take at most eight files a session. German, English, French, Dutch and Slavic have 40 development sessions each, Spanish 9 and Nordic 5. The other groups have none, so development can warn about a weak group but give no verdict.
 - **Czech and Slovak have nothing left.** Every file of theirs is in the present split. They need new recordings, or the people of the [first run](wake-word-first-run.md).
 - **The files name no speakers.** This part can be called session-disjoint, not speaker-disjoint. The proof with different people has to come from volunteers who are counted, or from a source with speaker names.
@@ -266,7 +266,7 @@ It is a new set beside the present one, chosen from lists, checksums and duratio
 | [Multilingual LibriSpeech](https://www.openslr.org/94/) | CC BY 4.0 | 8 | read books; for training only |
 
 - The test takes 20 armed hours of each language where they exist. Up to four false accepts in 20 hours bound the rate below 0.5; none bound it below 0.15. The goal of 0.10 needs 30 hours without a single one, so it is shown for the total and not for one language.
-- With 20 languages some land above four by chance even at a good rate: at 0.10 an hour each does with 5.3 % probability, and at least one of twenty with 66 %. Five leave a language open; only from eleven on is the measured rate itself above 0.5. The number of languages tested is therefore printed next to the worst one.
+- With 20 languages some land above four by chance even at a good rate: at 0.10 an hour each does with 5.3 % probability, and at least one of twenty with 66 % if the languages are independent. Five leave a language open; only from eleven on is the measured rate itself above 0.5. The number of languages tested is therefore printed next to the worst one.
 - Outside Europe only FLEURS remains, with less than 20 hours. Those languages will mostly stay open.
 - Speakers of the training, development and test parts are disjoint wherever the source names them, otherwise days or documents.
 - Common Voice is left out for now: new releases need an account and [terms](https://datacollective.mozillafoundation.org/terms) on top of its CC0 licence.

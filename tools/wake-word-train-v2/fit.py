@@ -7,12 +7,10 @@ import sys
 import time
 
 from freeze import sha
-from inputs import BASE, BIN, HERE, OUT, ROOT, digest, write
+from inputs import BASE, BIN, HERE, OUT, ROOT, SEED, PILOT, digest, write
 import numpy as np
-from render import CHUNK, DIMS, pick
+from render import CHUNK, DIMS, VARIANTS, pick
 from scenes import draw
-
-SEED = 26001226
 
 
 def identity(total, full):
@@ -37,9 +35,10 @@ def identity(total, full):
 
 
 class Sampler:
-    def __init__(self):
+    def __init__(self, legacy=False, cold=True):
         plan = json.loads((OUT / "plan.json").read_bytes())
-        self.groups, self.bounds = plan["groups"], plan["bounds"]
+        self.groups, self.bounds = plan["groups"]["legacy" if legacy else "human"], plan["bounds"]
+        self.cold = int(cold)
         manifest = json.loads((OUT / "render.json").read_bytes())
         self.parts = []
         for name in sorted(manifest["chunks"], key=lambda k: int(Path(k).stem)):
@@ -49,7 +48,10 @@ class Sampler:
                 or digest(path) != manifest["chunks"][name]
             ):
                 raise ValueError("features changed")
-            self.parts.append(np.memmap(path, "i1", "r").reshape(-1, *DIMS))
+            raw = np.memmap(path, "i1", "r")
+            self.parts.append(
+                raw.reshape(-1, 2, *DIMS)[:, self.cold] if PILOT else raw.reshape(-1, *DIMS)
+            )
         if sum(map(len, self.parts)) != self.bounds["noise"][1]:
             raise ValueError("incomplete features")
 
@@ -57,7 +59,7 @@ class Sampler:
         rng = draw("train", SEED, "batch", step)
         ids = []
         for bucket in rng.choice(["cs", "en", "other"], 15, p=[0.3, 0.4, 0.3]):
-            ids.append(pick(rng, pick(rng, self.groups[bucket])) + int(rng.integers(2)))
+            ids.append(pick(rng, pick(rng, self.groups[bucket])) + int(rng.integers(VARIANTS)))
         for kind, n in (
             ("positive", 9),
             ("near", 16),
@@ -71,11 +73,8 @@ class Sampler:
             x[j] = self.parts[i // CHUNK][i % CHUNK]
         if mined is not None:
             for j in range(80, 96):
-                offset = int(rng.integers(17))
-                x[j] = mined[int(rng.integers(len(mined))), offset : offset + DIMS[0]]
+                x[j] = mined[int(rng.integers(len(mined)))]
         edges = rng.integers(1, 6, 96, dtype=np.int32)
-        if mined is not None:
-            edges[80:] = 5
         masked = np.flatnonzero(rng.random(96) < 0.5)
         for j in masked:
             a = int(rng.integers(DIMS[0] - 4))
@@ -146,16 +145,19 @@ def fit(name, tag, target, total, start):
     tf.random.set_seed(SEED)
     directory = OUT / tag / name
     directory.mkdir(exist_ok=True, parents=True)
-    sampler = Sampler()
+    if PILOT and tag == "runs":
+        raise ValueError("pilot banks cannot train selection candidates")
+    sampler = Sampler(tag.startswith("old-"), not tag.endswith("-warm"))
     network = Network(name)
-    pin = identity(total, tag == "runs")
+    cell = "smoke" if tag in ("straight", "split") else tag
+    pin = sha((identity(total, tag == "runs") + cell + name).encode())
     first = restore(directory, network, pin)
     print("resume", name, tag, first, target, pin)
     mined = None
     if tag == "runs":
         from mine import bank
 
-        mined = bank(name, first, total)
+        mined = bank(name, first, total, target)
     before = time.monotonic()
     elapsed = 0.0
     for step in range(first + 1, target + 1):
@@ -185,7 +187,7 @@ def fit(name, tag, target, total, start):
             print("checkpoint", step, digest(ckpt))
             if stop:
                 return
-    if target == 500 and tag != "runs":
+    if target in (500, 3000) and tag != "runs":
         if first < target:
             write(directory / "timing.json", {"steps": target - first - 1, "seconds": elapsed})
         export(network, sampler, directory / "export")

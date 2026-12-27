@@ -6,7 +6,7 @@ import sys
 import time
 
 from freeze import sha
-from inputs import BASE, BIN, HERE, OUT, digest, write
+from inputs import BASE, BIN, HERE, OUT, SEED, PILOT, open_banks, digest, write
 from mine import stages
 from replay import config, ORIGINAL, SWEEP
 from score import implementation, versions
@@ -17,6 +17,7 @@ def fingerprint(files):
 
 
 def pins():
+    open_banks()
     run = json.loads((ORIGINAL / "run.json").read_bytes())
     sys.path.insert(0, config()["trainer"])
     if (
@@ -33,6 +34,8 @@ def pins():
         for name in (
             "banks.json",
             "labels.json",
+            "evidence.json",
+            "retention.json",
             "render.json",
             "plan.json",
             "readers.json",
@@ -60,16 +63,21 @@ def pins():
 
 def estimate():
     measured = {}
+    tested = json.loads((OUT / "probe.json").read_bytes())
     for key in ("T", "T-L"):
         for path in ("000500.npz", "export.float.npz", "export/model.tflite"):
             if digest(OUT / "straight" / key / path) != digest(OUT / "split" / key / path):
                 raise ValueError("smoke failed")
+        if tested[key] != digest(OUT / "straight" / key / "export/model.tflite"):
+            raise ValueError("unverified smoke export")
         timing = json.loads((OUT / "straight" / key / "timing.json").read_bytes())
         measured[key] = timing["steps"] / timing["seconds"]
     return measured
 
 
 def lock(total):
+    if PILOT or total != 60000:
+        raise ValueError("full banks and reviewed schedule required")
     timing = estimate()
     code, data, requirements = pins()
     snapshot = {
@@ -81,7 +89,7 @@ def lock(total):
         "versions": requirements,
         "steps": total,
         "steps_per_second": timing,
-        "seed": 26001226,
+        "seed": SEED,
         "checkpoints": [total // 2, total],
         "mining": stages(total),
         "models": ["T", "T-L"],
