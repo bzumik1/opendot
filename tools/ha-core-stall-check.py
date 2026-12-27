@@ -1,9 +1,10 @@
 import argparse
 import asyncio
 import importlib.util
+import json
 import pathlib
-import socket
-import threading
+import subprocess
+import sys
 
 spec = importlib.util.spec_from_file_location("base", pathlib.Path(__file__).with_name("ha-core-check.py"))
 base = importlib.util.module_from_spec(spec)
@@ -16,64 +17,45 @@ FRAMES = 60
 CUT = 10
 
 
+class Flow:
+    def __init__(self, proxy):
+        self.proxy = proxy
+
+    def set(self):
+        self.proxy.ask("flow")
+
+    def clear(self):
+        self.proxy.ask("pause")
+
+
 class Proxy:
     def __init__(self, target):
-        self.target = target
-        self.flowing = threading.Event()
-        self.flowing.set()
-        self.accepting = True
-        self.accepted = 0
-        self.pairs = []
-        self.listener = socket.create_server(("127.0.0.1", 0))
-        self.port = self.listener.getsockname()[1]
-        threading.Thread(target=self.serve, daemon=True).start()
+        script = pathlib.Path(__file__).with_name("ha-loopback-proxy.py")
+        self.process = subprocess.Popen(
+            [sys.executable, str(script), str(target)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
+        )
+        self.port = self.ask("port")
+        self.flowing = Flow(self)
 
-    def serve(self):
-        while True:
-            client, _ = self.listener.accept()
-            if not self.accepting:
-                client.close()
-                continue
-            agent = socket.socket()
-            agent.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 2048)
-            try:
-                agent.connect(("127.0.0.1", self.target))
-            except OSError:
-                client.close()
-                continue
-            for end in (client, agent):
-                end.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            self.accepted += 1
-            self.pairs.append((client, agent))
-            for source, sink in ((client, agent), (agent, client)):
-                threading.Thread(target=self.pump, args=(source, sink), daemon=True).start()
+    def ask(self, command):
+        self.process.stdin.write(f"{command}\n")
+        self.process.stdin.flush()
+        answer = self.process.stdout.readline()
+        if not answer:
+            raise SystemExit(f"FAIL: the loopback proxy ended at '{command}'")
+        return json.loads(answer)
 
-    def pump(self, source, sink):
-        try:
-            while True:
-                self.flowing.wait()
-                data = source.recv(2048)
-                self.flowing.wait()
-                if not data:
-                    break
-                sink.sendall(data)
-        except OSError:
-            pass
-        for end in (source, sink):
-            self.shut(end)
+    def accept(self, accepting):
+        self.ask("accept" if accepting else "refuse")
 
-    @staticmethod
-    def shut(end):
-        try:
-            end.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
+    accepting = property(fset=accept)
+
+    @property
+    def accepted(self):
+        return self.ask("accepted")
 
     def cut(self):
-        for pair in self.pairs:
-            for end in pair:
-                self.shut(end)
-        self.pairs.clear()
+        self.ask("cut")
 
 
 class Lab:
