@@ -8,7 +8,7 @@ Saying "Stop", without a wake word, silences a ringing timer or alarm and stops 
 opendot-agent serve --encryption-key-file KEY --voice ul9 --timers memory --local-stop stop.tflite
 ```
 
-**Status: design.** Labels: `[P]` proven on hardware, `[S]` shown by reading code or files, `[M]` measured on a computer with simulated or recorded input, `[U]` untested, `[A]` assumed. `[M]` is never proof for the Echo. Nothing here is `[P]` today.
+**Status: design, reviewed three times, not built.** Labels: `[P]` proven on hardware, `[S]` shown by reading code or files, `[M]` measured on a computer with simulated or recorded input, `[U]` untested, `[A]` assumed. `[M]` is never proof for the Echo. Nothing here is `[P]` today.
 
 ## Targets
 
@@ -58,6 +58,7 @@ All of this is read under the lock of `Voice`. If one item fails there is no per
 3. the agent is not closing and the output is healthy
 4. the voice input is not open and is not being opened
 5. there is a target
+6. no mute change is announced and waiting for the lock (the flag below); this counts when a hit acts, too
 
 | Target | Present while | Identity |
 |---|---|---|
@@ -149,7 +150,7 @@ The listener is fed next to the wake word's from the same input period, works wi
 
 ## Tests
 
-- Unit and property tests: permission table over all combinations of mute, ring, input, client and target; token outdated by mute, new job, new session; a timer that starts to ring during the word; a mute from another thread during a step; a hit dropped by a failed freshness check; a played word at every offset around the end of the reference's warm-up; an announcement with the word while a timer rings; random event sequences where no action may happen without a permission at that time; veto window, gap, start and full queue; reset and zeroing; both pins refuse each other's files.
+- Unit and property tests: permission table over all combinations of mute, ring, input, client and target; token outdated by mute, new job, new session; a timer that starts to ring during the word; a mute from another thread during a step, and one announced between the last step and the action; a hit dropped by a failed freshness check; a played word at every offset around the end of the reference's warm-up; an announcement with the word while a timer rings; random event sequences where no action may happen without a permission at that time; veto window, gap, start and full queue; reset and zeroing; both pins refuse each other's files.
 - Simulated satellite with the real model and synthetic speech (ignored without the files, as for the wake word): dismissal over the melody and in the pause, muted, unknown, without a client.
 - Home Assistant Core check `local-stop` with `--network none`: a timer rings, the word is played into the simulated input over the melody, the output falls silent; the same with the connection cut and after a restart; the mute refuses it; music and speech without the word keep playing; without the option the word does nothing.
 

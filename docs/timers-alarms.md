@@ -168,7 +168,7 @@ With the wake word model and a speech sample, one of the ignored tests, `the_wak
 
 ## Planned: service, tap and alarms
 
-**Status: design, not built.** [Local "Stop"](local-stop.md) is a separate option.
+**Status: design, reviewed three times, not built.** [Local "Stop"](local-stop.md) is a separate option.
 
 ### Service
 
@@ -207,7 +207,7 @@ The second is chosen. With `--alarms` the device offers three actions with respo
 
 `due` is the time of the next occurrence and `now` the time of the call, both in Unix seconds from Home Assistant. Home Assistant knows the time zone, summer time and the calendar; the device rings `due − now` seconds after the call by its monotonic clock, alone. Because every call carries the time, the device needs no clock and no time server. The result comes back with message 131, so a refused or lost call is an error in the automation. The integers of the protocol end in January 2038.
 
-An **occurrence** is the pair of `alarm_id` and `due`. For each `alarm_id` the device keeps at most one armed occurrence, and the latest `due` that rang or was dropped as too old: the *served* mark, also over a restart. An occurrence counts as served if its `due` is at the mark or up to one hour before it. That can only happen when the clock of Home Assistant was set back; after a larger step back an alarm may ring again, which is the safe side.
+An **occurrence** is the pair of `alarm_id` and `due`. For each `alarm_id` the device keeps at most one armed occurrence, and the exact `due` of the last eight that rang or were dropped as too old: the *served* ones, also over a restart. So an alarm does not ring twice when the clock of Home Assistant is set back a little, and a new time between two served ones still rings.
 
 A call is handled in this order:
 
@@ -229,11 +229,11 @@ What follows from the rules:
 
 Calls of one connection arrive in order. A call from a connection that is older than the one of the last accepted call is refused under the lock of the alarms, and the agent closes that connection. So a delayed call of a lost connection cannot undo a newer one, and a second client that is still alive reconnects and is accepted again.
 
-**What the answer means.** With a file, success is sent only after the change is on the disk; a call that changes nothing is answered at once. If saving fails the alarm works in memory and the answer is the error `armed, not saved` or `cleared, not saved`. The answer comes later from the writer's thread, and the connection does not wait for it. With `memory` success means in memory. If the answer does not come, the caller must repeat the call.
+**What the answer means.** With a file, success is sent only after the change is on the disk; a call that changes nothing is answered at once only if the state it asks for is already on the disk, otherwise it starts the write again and waits for it. If saving fails the alarm works in memory and the answer is the error `armed, not saved` or `cleared, not saved`. The answer comes later from the writer's thread, and the connection does not wait for it. With `memory` success means in memory. If the answer does not come, the caller must repeat the call.
 
 To silence from Home Assistant use `media_player.media_stop`, as for a timer.
 
-A blueprint, `home-assistant/blueprints/automation/opendot_next_alarm.yaml`, takes any entity with a time (`input_datetime`, the next alarm sensor of the companion app) and an optional switch. It sends the next occurrence when the entity changes, when Home Assistant starts, when the device returns, and every ten minutes. Runs are queued, and the times are computed when the run starts. Each run sends `alarm_time` first, whatever the entity shows, so an alarm that came due during a power cut rings as soon as the device is back. It clears when the switch is off, and when the entity has had no time for ten minutes, because sensors have none for a moment after a restart.
+A blueprint, `home-assistant/blueprints/automation/opendot_next_alarm.yaml`, takes any entity with a time (`input_datetime`, the next alarm sensor of the companion app) and an optional switch. It sends the next occurrence when the entity changes, when Home Assistant starts, when the device returns, and every ten minutes. Runs are queued, and the times are computed when the run starts. A run with a next occurrence sends only `alarm_set`, and one that clears only `alarm_clear`, because both set all alarms by the time as well and a call before them could let the old time ring. If the entity has no time yet, it sends `alarm_time` at once, so an alarm that came due during a power cut rings as soon as the device is back. It clears when the switch is off, and when the entity has had no time for ten minutes, because sensors have none for a moment after a restart.
 
 Alarms and timers have separate identifiers and share the melody, the limits of the sounds and all ways of dismissal. An alarm makes no cue when it is set and has no countdown on the ring; only the ringing shows. It rings for up to 10 minutes.
 
@@ -258,7 +258,7 @@ A **timer** after a power cut needs no correction of its own: Home Assistant kee
 
 ### Planned checks
 
-Unit and property tests of the sync rules against a simple model, with random calls, restarts, clock offsets and dismissals: no armed occurrence is lost, none rings twice, with clocks set back by up to an hour, calls from old connections, and a crash before and after each answer. The state file with truncated and altered input. Service tests for each data state, a link and a wrong mode. Home Assistant Core check `alarms`: set, repeat, move, clear and refuse with the error text, connection cut over the due time, restart of both sides, a restart without a clock, and the unchanged `timers` check.
+Unit and property tests of the sync rules against a simple model, with random calls, restarts, clock offsets and dismissals: no armed occurrence is lost, none rings twice, with clocks set back, a failed write followed by a repeated call, calls from old connections, and a crash before and after each answer. The state file with truncated and altered input. Service tests for each data state, a link and a wrong mode. Home Assistant Core check `alarms`: set, repeat, move, clear and refuse with the error text, connection cut over the due time, restart of both sides, a restart without a clock, and the unchanged `timers` check.
 
 ## Not connected yet
 
