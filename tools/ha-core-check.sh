@@ -13,6 +13,7 @@ loss) check=ha-core-loss-check.py ;;
 reconnect) check=ha-core-reconnect-check.py ;;
 stop) check=ha-core-stop-check.py ;;
 answers | flite) check=ha-core-answer-check.py ;;
+early-answers | conversion) check=ha-core-early-answer-check.py ;;
 wake-light | wake-light:stepped | wake-light:age50 | wake-light:age50:stepped | wake-light-gap | wake-light-gap:stepped | wake-light-answer | wake-light-answer:stepped | wake-light-feedback | wake-light-feedback:stepped | wake-light-reconnect | wake-light-loss) check=ha-core-light-check.py ;;
 wake | wake:stepped | wake:age50 | wake:age50:stepped) check=ha-core-wake-check.py ;;
 wake-audio | wake-audio:stepped) check=ha-core-wake-audio-check.py ;;
@@ -28,13 +29,16 @@ https) check=ha-core-https-check.py ;;
 *) check= ;;
 esac
 case $source in
-wake* | satellite*) most=4 ;;
-*) most=2 ;;
+wake* | satellite*) most=4 files=yes ;;
+early-answers | conversion) most=4 files= ;;
+*) most=2 files= ;;
 esac
 if [ $# -lt 1 ] || [ $# -gt $most ] || [ ! -f "$1" ] || [ -z "$check" ] ||
-	{ [ $most = 4 ] && { [ ! -f "${3:-}" ] || [ ! -d "${4:-}" ]; }; }; then
+	{ [ -n "$files" ] && { [ ! -f "${3:-}" ] || [ ! -d "${4:-}" ]; }; }; then
 	echo "usage: $0 STATIC_X86_64_AGENT [synthetic|announcements|output-failure|answers|flite|stall|loss|reconnect|stop|simulated-ul9|simulated-ul9:stepped|simulated-ul9:age50|simulated-ul9:age50:stepped|simulated-lp5036|simulated-is31fl3246|simulated-dl2|simulated-dl2:control|media|player|timers|timers-unattended|https]" >&2
 	echo "       $0 STATIC_X86_64_AGENT wake-light|wake-light:stepped|wake-light:age50|wake-light:age50:stepped|wake-light-gap|wake-light-gap:stepped|wake-light-answer|wake-light-answer:stepped|wake-light-feedback|wake-light-feedback:stepped|wake-light-reconnect|wake-light-loss|wake|wake:stepped|wake:age50|wake:age50:stepped|wake-audio|wake-audio:stepped|wake-media|wake-media:stepped|satellite|satellite-soak MODEL RECORDINGS" >&2
+	echo "       $0 STATIC_X86_64_AGENT early-answers [--only CASE,...]" >&2
+	echo "       $0 STATIC_X86_64_AGENT conversion [--repeat N]" >&2
 	echo "       HA_SOAK_MINUTES=N sets the length of satellite-soak, default 30" >&2
 	exit 2
 fi
@@ -50,6 +54,12 @@ flite)
 	set -- "$1" --flite /recordings/reply.wav
 	;;
 simulated-dl2) set -- "$1" ;;
+early-answers | conversion)
+	first=$1
+	shift 2
+	[ "$source" = early-answers ] || set -- --conversion "$@"
+	set -- "$first" "$@"
+	;;
 timers-unattended) set -- "$1" --unattended ;;
 simulated-dl2:control) set -- "$1" --output simulated --expect-refusal ;;
 simulated-*) set -- "$1" --source "$source" ;;
