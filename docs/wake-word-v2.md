@@ -136,7 +136,7 @@ Only CC0, CC BY 4.0, MIT and Apache-2.0. No recording and no model is committed.
 | [Home voice commands](https://huggingface.co/datasets/domdomegg/home-voice-commands) v1.0, test part | CC BY 4.0 | 916 phrases of one speaker | sealed, a case study |
 | Synthetic speech of Rounds 1 and 2 (Piper, approved voices only) | CC0, CC BY 4.0; Piper MIT | 17,989 wake words, 8,949 similar phrases | training |
 | LibriSpeech, Speech Commands, DEMAND, the CC0 part of FSD50K, SLR26 rooms | CC BY 4.0, CC0, Apache-2.0 | 464 h training speech before reservation, 11 h noise, 4,000 rooms | reserve 30.171 h from 79 LibriSpeech readers for development, excluded from fitting, mixing and mining. Add both spent reading and noise banks to development |
-| [FLEURS](https://huggingface.co/datasets/google/fleurs), Czech | CC BY 4.0 | none | planned as Czech training speech without the phrase, but not used in this round |
+| [FLEURS](https://huggingface.co/datasets/google/fleurs), training part, revision `70bb2e84` | CC BY 4.0 | 56.0 h in 25 languages: Czech 6 h, Slovak 4 h, the others 2 h | speech without the phrase for the second run; not used in the first |
 | [ICSI meetings](https://groups.inf.ed.ac.uk/ami/icsi/) | CC BY 4.0 | 50.888 h | calibration of false accepts |
 | [AMI meetings](https://groups.inf.ed.ac.uk/ami/corpus/) | CC BY 4.0 | 70.164 h | final false accepts |
 | [VoxPopuli](https://github.com/facebookresearch/voxpopuli), Czech recordings of the European Parliament | CC0; its code and models are non-commercial and not used | 4.373 h development, 5.824 h calibration, 30.012 h test | false accepts and test overlap. Days are disjoint, speakers recur |
@@ -149,7 +149,7 @@ What the recordings cannot show:
 - **They carry no speaker names.** Uploads close in time are kept together, so no session is in two parts, but one person can have uploaded twice. No text may call the split speaker-disjoint.
 - **Nobody has listened to them.** A speech recogniser confirms a part; the rest are weakly labelled.
 - **The stock model may have been trained on some of them**, which would help it and not us.
-- **Speech without the phrase is English and Czech only**, and in training English only. [Every language](#every-language) says what follows from that.
+- **Speech without the phrase is English and Czech only**, and in the first training run English only. The second adds 25 languages to training, none to the tests. [Every language](#every-language) says what follows from that.
 - **No licence-clean Czech television or conversation was found.** Parliament speech is not the same.
 
 ## Rules fixed before training
@@ -160,6 +160,17 @@ What the recordings cannot show:
 4. Set cutoffs once on calibration with the same ranking and a pooled cap over English ICSI and Czech VoxPopuli. Show both language rates beside the pooled rate. Count every local paired ring start against its own 2 per armed hour cap, including downstream rejections. Use the lower cutoff only with at least 22,400 samples of history before a 10 ms block since start or reset. If no standalone point meets the limits, the test stays sealed.
 5. The test is read once. The stock model at 247 and Round 2's at 179 are scored on the same audio, at their own cutoffs and at cutoffs that the calibration part gives them under the same limit of false accepts. The rates they then really reach on the test are printed next to the misses, because they will differ.
 6. Misses get intervals from resampling whole sessions, false accepts exact Poisson bounds. Any part that is missing or too small is called incomplete. Recordings whose word nobody confirmed only give a rate of files with a hit, and it is not mixed with the misses of those where the place of the word is known.
+
+### Added for the second training run
+
+The first run ended at rule 3: [no model qualified](wake-word-model-v2.md). Calibration and test are still closed. Fixed on 27 December 2026, before the second run's full training:
+
+1. Every limit, both models, both export steps, the ranking by three groups, calibration and the test stay as they are. If development fails again, the run stops again.
+2. T and T-L are trained once each more, with the [corrected recipe](wake-word-model-v2.md#second-run-recipe-fixed-before-the-short-fits) and a new seed. The verifier V is dropped, and its reserved training sessions go to T and T-L.
+3. Training gains two sources: the training part of the [free wake word recordings](#a-separate-multilingual-test), 3,843 files with 6.95 h in German, French, Dutch, English and Slavic sessions, and 56 h of FLEURS speech in 25 languages. Some FLEURS languages were recorded about 20 dB quieter than others, Czech among them, so speech without the phrase is brought to the same range of loudness as the phrase. Otherwise a model could learn that quiet means no. Finnish, Greek and Ukrainian recordings of the phrase stay out of training, also inside a mixed upload.
+4. All looks at development are counted: 508 operating points of the first run, 8 of the short diagnostic fits, 508 planned, and the paired ones separately. After that many looks its intervals only describe.
+5. Identical audio in training and development is removed and counted. When the test is opened, a rule fixed beforehand removes what also occurs in training, without looking at a model's answer.
+6. The new development groups are shown separately and do not rank. A later ranking by the worst of all groups needs minimum group sizes and a matching calibration part, both fixed first.
 
 ## Every language
 
@@ -180,8 +191,10 @@ The wake word has to work for people of any mother tongue, and stay quiet while 
 They equal the limits for the total, so no group gets a softer one. For each group and limit there are three possible results, with one-sided 95 % bounds:
 
 - **met**: the upper bound is at or below the limit;
-- **failed**: the measured value is above the limit;
-- **open**: the measured value is within the limit and the bound is not. A group that is too small is open whatever was measured.
+- **failed**: the measured value is above the limit in a group large enough for a verdict;
+- **open**: the measured value is within the limit and the bound is not. A group that is too small is open whatever was measured, and a measured value above the limit is flagged there.
+
+The bounds hold for one group at a time. A statement about several groups needs every group named beforehand to pass, and gives their number. An accent group is only the language an uploader chose. It is not a spoken language, and the two are never exchanged.
 
 "Works in every language" may be written only about groups that have met both limits, misses and false accepts, and with their names. A group without real speakers is marked "synthetic only" and never counts as met.
 
@@ -237,6 +250,7 @@ It is a new set beside the present one, chosen from lists, checksums and duratio
 
 - Sorted by a hash, the first 120 sessions of a group go to the test, the next 40 to development, the rest to training. A group with fewer gives all to the test.
 - A group needs 80 usable sessions for a verdict. With one recording a session, 6 misses in 80 (7.5 %) bound the rate below 14.3 %, and 11 in 120 (9.2 %) below 14.7 %. Smaller groups stay open, and each language inside a group is printed as well.
+- The split was made on 27 December 2026 by [multilingual.py](../tools/wake-word-bench/multilingual.py), before anyone trained on or opened a file. The test has 7,621 files. Its list has the SHA-256 `fc354d99ff9d777220538b9407c062cb7cf2d862d5c73d865c8e131c4bb8af7e`; its audio has not been downloaded, and the script refuses to. Development and training take at most eight files a session. German, English, French, Dutch and Slavic have 40 development sessions each, Spanish 9 and Nordic 5. The other groups have none, so development can warn about a weak group but give no verdict.
 - **Czech and Slovak have nothing left.** Every file of theirs is in the present split. They need new recordings, or the people of the [first run](wake-word-first-run.md).
 - **The files name no speakers.** This part can be called session-disjoint, not speaker-disjoint. The proof with different people has to come from volunteers who are counted, or from a source with speaker names.
 - English has to be split by accent, which this source cannot do.
@@ -252,7 +266,7 @@ It is a new set beside the present one, chosen from lists, checksums and duratio
 | [Multilingual LibriSpeech](https://www.openslr.org/94/) | CC BY 4.0 | 8 | read books; for training only |
 
 - The test takes 20 armed hours of each language where they exist. Up to four false accepts in 20 hours bound the rate below 0.5; none bound it below 0.15. The goal of 0.10 needs 30 hours without a single one, so it is shown for the total and not for one language.
-- With 20 languages some land above four by chance even at a good rate: at 0.10 an hour one language in twenty does. The number of languages tested is therefore printed next to the worst one.
+- With 20 languages some land above four by chance even at a good rate: at 0.10 an hour each does with 5.3 % probability, and at least one of twenty with 66 %. Five leave a language open; only from eleven on is the measured rate itself above 0.5. The number of languages tested is therefore printed next to the worst one.
 - Outside Europe only FLEURS remains, with less than 20 hours. Those languages will mostly stay open.
 - Speakers of the training, development and test parts are disjoint wherever the source names them, otherwise days or documents.
 - Common Voice is left out for now: new releases need an account and [terms](https://datacollective.mozillafoundation.org/terms) on top of its CC0 licence.
