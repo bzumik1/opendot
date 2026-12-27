@@ -21,13 +21,13 @@ The rule is: at least as good as a stock Echo Dot 5. Stock figures are not publi
 | 3 | A ringing timer is silenced by one of at most two attempts | ≥ 99 % at 0 dB | as 1 |
 | 4 | Time from the end of the word | to the order to silence, 95th percentile ≤ 300 ms | to silence in the recording: 95th percentile ≤ 700 ms, and the median is not above stock by more than 100 ms |
 | 5 | The melody dismisses itself | 0 in 30 hours of ringing over all levels (limit 0.1 per hour) | 0 in 10 hours (limit 0.3 per hour) |
-| 6 | Speech without the word dismisses a ringing timer | limit ≤ 1 per hour of continuous speech | the observed rate is not above stock; the limit of the difference is reported |
+| 6 | Speech without the word dismisses a ringing timer | limit ≤ 1 per hour of continuous speech | limit of the difference to stock ≤ 0.5 per hour. With no event on either device that takes 6 hours each |
 | 7 | Played music or speech stops itself | limit ≤ 0.1 per hour, 30 hours or more | 0 in 30 hours, which several nights give |
-| 8 | Speech in the room without the word stops the playback | limit ≤ 0.3 per hour, 10 hours or more | as 6 |
+| 8 | Speech in the room without the word stops the playback | limit ≤ 0.3 per hour, 10 hours or more | limit of the difference to stock ≤ 0.3 per hour, 10 hours each or more |
 | 9 | "Stop" over an answer, an announcement and music | reported per speech-to-echo ratio | as 1. Expected to fail without an echo canceller |
 | 10 | Detector runs while nothing sounds | exactly 0 inferences | 0 inferences, no measurable CPU |
 | 11 | Detector runs, or acts, while the mute is on or unknown | exactly 0 | 0 |
-| 12 | Cost while it runs | ≥ 50 times faster than real time per detector on the host | ≤ 5 % of one A55 core, no capture overrun |
+| 12 | Cost while it runs | ≥ 50 times faster than real time per detector on the host | ≤ 5 % of one A55 core, no capture overrun; longest wait of a mute change for the detector ≤ 10 ms, longest input callback ≤ half the period |
 | 13 | Works without a client, without Wi-Fi and after a restart | yes | yes, **audibly**. Not met today: the speaker starts at volume 0 ([alarms](timers-alarms.md#alarms)) |
 
 A stock Echo needs "Alexa" before "stop" for music `[A]`; whether it accepts a bare "stop" for a ringing alarm has no public source and is measured as its own case. A target that is missed or not measured keeps the feature off by default.
@@ -67,7 +67,7 @@ All of this is read under the lock of `Voice`. If one item fails there is no per
 
 `Ringing` wins over the others. No client is needed for any of them.
 
-**The mute wins over a running step.** The model runs on steps of 10 ms, and each step runs while the lock of `Voice` is held, after the permission was read under the same hold. A mute change takes the same lock. So once the mute is published no step starts, and one that runs ends within one step. Nothing else is locked during a step.
+**The mute wins over a running step.** The model runs on steps of 10 ms, and each step runs while the lock of `Voice` is held, after the permission was read under the same hold. A mute change that is not `Off` first sets an atomic flag and then takes the same lock. Before each step the listener checks that flag and that the reading of the switch is still fresh; if either fails it stops and clears. So once a mute is announced no further step starts, and the change waits for one step at most. No other lock is held during a step. A step is 10 ms of audio, not 10 ms of work: how long it takes on the A55, and how long mute, API and playback wait for it, is measured on the Echo and is part of target 12.
 
 **A hit is not acted on inside the capture callback.** The input checks once more after the callback that the reading of the switch is still fresh (`finish_release`). Only when it says `Open` does the listener act on the hit; otherwise the hit is dropped with everything else.
 
@@ -100,7 +100,8 @@ The dismissal does not wait for the network. If a client is connected, Home Assi
 - A wrapper around the player's `Sink` copies each accepted block into preallocated storage for 1 s, with the job's kind. It uses `try_lock` and never waits; if it cannot store a block it marks a gap. It is built only with `--local-stop`.
 - The capture thread converts and scores the reference of speech and media, at most 40 ms of it per 10 ms of input. Blocks of the melody are not scored.
 - A reference score at or above the lowest cutoff refuses hits of the microphone for the next 2 s. A block is written at most the 160 ms of the output buffer before it sounds, also after an underrun, and a hit comes within about 0.3 s of the word; the rest is room for reverberation.
-- A hit is also refused while the reference is not known: after a gap or a start, until that detector has passed its warm-up of 1 s again. The microphone's detector starts at the same moment and needs the same second, so a start costs nothing extra.
+- A hit is also refused while the reference is not known: after a gap or a start, until that detector has passed its warm-up of 1 s, **and for 1 s more**. A word played at the end of the warm-up is suppressed in the reference but reaches the microphone's detector later, by at most the 160 ms of the buffer and the 0.3 s of a hit.
+- The reference must have been scored up to the time of the hit. Blocks that wait to be scored refuse it.
 - For `Ringing` both rules apply only if speech or media was written in the last 2 s. With the melody alone nothing can refuse the word.
 
 The storage overflows only if the capture thread stands still for a second, which the capture reports as an overrun of its own. The time in which hits were refused, and why, is counted and printed by the console command `stop-word`. Refusing is the safe side: button, tap and app still work.
@@ -148,7 +149,7 @@ The listener is fed next to the wake word's from the same input period, works wi
 
 ## Tests
 
-- Unit and property tests: permission table over all combinations of mute, ring, input, client and target; token outdated by mute, new job, new session; a timer that starts to ring during the word; a mute from another thread during a step; a hit dropped by a failed freshness check; an announcement with the word while a timer rings; random event sequences where no action may happen without a permission at that time; veto window, gap, start and full queue; reset and zeroing; both pins refuse each other's files.
+- Unit and property tests: permission table over all combinations of mute, ring, input, client and target; token outdated by mute, new job, new session; a timer that starts to ring during the word; a mute from another thread during a step; a hit dropped by a failed freshness check; a played word at every offset around the end of the reference's warm-up; an announcement with the word while a timer rings; random event sequences where no action may happen without a permission at that time; veto window, gap, start and full queue; reset and zeroing; both pins refuse each other's files.
 - Simulated satellite with the real model and synthetic speech (ignored without the files, as for the wake word): dismissal over the melody and in the pause, muted, unknown, without a client.
 - Home Assistant Core check `local-stop` with `--network none`: a timer rings, the word is played into the simulated input over the melody, the output falls silent; the same with the connection cut and after a restart; the mute refuses it; music and speech without the word keep playing; without the option the word does nothing.
 

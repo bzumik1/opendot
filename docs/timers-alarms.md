@@ -197,21 +197,22 @@ The model is part of an image only with `OPENDOT_LOCAL_STOP=1` (default 0, needs
 | An automation calls `timer_list.create_timer` before the alarm | nothing to build | the list is in the memory of Home Assistant: after its restart the timer on the device can no longer be changed or cancelled. A call made while the device is away is lost without an error. The ring counts down in the bedroom |
 | ESPHome device actions (messages 41, 42 and 131) | can be repeated without effect, acknowledged, named; the timer protocol stays as it is | a few messages more in the agent |
 
-The second is chosen. With `--alarms` the device offers two actions with response status:
+The second is chosen. With `--alarms` the device offers three actions with response status:
 
 | Action | Arguments |
 |---|---|
 | `alarm_set` | `alarm_id` string of 1–64 bytes, `due` and `now` integers, `name` string |
 | `alarm_clear` | `alarm_id`, `now` |
+| `alarm_time` | `now` |
 
 `due` is the time of the next occurrence and `now` the time of the call, both in Unix seconds from Home Assistant. Home Assistant knows the time zone, summer time and the calendar; the device rings `due − now` seconds after the call by its monotonic clock, alone. Because every call carries the time, the device needs no clock and no time server. The result comes back with message 131, so a refused or lost call is an error in the automation. The integers of the protocol end in January 2038.
 
-An **occurrence** is the pair of `alarm_id` and `due`. For each `alarm_id` the device keeps at most one armed occurrence, and the `due` of the last one that rang or was dropped as too old: the *served* one, also over a restart.
+An **occurrence** is the pair of `alarm_id` and `due`. For each `alarm_id` the device keeps at most one armed occurrence, and the latest `due` that rang or was dropped as too old: the *served* mark, also over a restart. An occurrence counts as served if its `due` is at the mark or up to one hour before it. That can only happen when the clock of Home Assistant was set back; after a larger step back an alarm may ring again, which is the safe side.
 
 A call is handled in this order:
 
 1. Refused with a text and without effect: wrong arguments, `due` not 1 to 604800 s after `now`, a `now` before 2026, more than 32 alarms.
-2. If an armed occurrence of this `alarm_id` has `due ≤ now`, it has come by the clock of Home Assistant although the device has not rung it yet. It rings now if it is less than ten minutes late, otherwise it is dropped and logged. In both cases it is served.
+2. Every armed occurrence of every `alarm_id` is set by `now`: it is due in `due − now`. One with `due ≤ now` has come although the device has not rung it yet. It rings now if it is less than ten minutes late, otherwise it is dropped and logged. In both cases it is served. `alarm_time` ends here.
 3. `alarm_set`: an occurrence that is ringing or served changes nothing. Otherwise it is armed, in place of the armed one.
 4. `alarm_clear`: the armed occurrence is removed. A ringing one goes on.
 
@@ -226,15 +227,17 @@ What follows from the rules:
 | the phone's sensor forgets the alarm when it begins to ring | a clear does not silence what rings |
 | the same alarm cleared and set again | armed again |
 
-Calls of one connection arrive in order. After a lost connection an old call could be read shortly after a new one; the next repetition repairs that.
+Calls of one connection arrive in order. A call from a connection that is older than the one of the last accepted call is refused under the lock of the alarms, and the agent closes that connection. So a delayed call of a lost connection cannot undo a newer one, and a second client that is still alive reconnects and is accepted again.
+
+**What the answer means.** With a file, success is sent only after the change is on the disk; a call that changes nothing is answered at once. If saving fails the alarm works in memory and the answer is the error `armed, not saved` or `cleared, not saved`. The answer comes later from the writer's thread, and the connection does not wait for it. With `memory` success means in memory. If the answer does not come, the caller must repeat the call.
 
 To silence from Home Assistant use `media_player.media_stop`, as for a timer.
 
-A blueprint, `home-assistant/blueprints/automation/opendot_next_alarm.yaml`, takes any entity with a time (`input_datetime`, the next alarm sensor of the companion app) and an optional switch. It sends the next occurrence when the entity changes, when Home Assistant starts, when the device returns, and every ten minutes. Runs are queued, and the times are computed when the run starts. It clears when the switch is off, and when the entity has had no time for ten minutes, because sensors have none for a moment after a restart.
+A blueprint, `home-assistant/blueprints/automation/opendot_next_alarm.yaml`, takes any entity with a time (`input_datetime`, the next alarm sensor of the companion app) and an optional switch. It sends the next occurrence when the entity changes, when Home Assistant starts, when the device returns, and every ten minutes. Runs are queued, and the times are computed when the run starts. Each run sends `alarm_time` first, whatever the entity shows, so an alarm that came due during a power cut rings as soon as the device is back. It clears when the switch is off, and when the entity has had no time for ten minutes, because sensors have none for a moment after a restart.
 
 Alarms and timers have separate identifiers and share the melody, the limits of the sounds and all ways of dismissal. An alarm makes no cue when it is set and has no countdown on the ring; only the ringing shows. It rings for up to 10 minutes.
 
-**State.** Alarms have a file of their own, so the format and the content of the timer file do not change, and an older agent in the other slot neither reads nor overwrites them. It follows the rules of the [state file](#state-file): strict reader, atomic writer, mode 0600, boot identifier, monotonic and wall stamp. Per alarm it has `id`, `name`, `due`, the time left, and the last served `due`; for a ringing one the time to its limit. A dismissal is written within a second; a power cut in that second makes the alarm ring again.
+**State.** Alarms have a file of their own, so the format and the content of the timer file do not change, and an older agent in the other slot neither reads nor overwrites them. It follows the rules of the [state file](#state-file): strict reader, atomic writer, mode 0600, boot identifier, monotonic and wall stamp. Per alarm it has `id`, `name`, `due`, the time left, and the last served `due`; for a ringing one the time to its limit. A dismissal is written at once; a power cut before that makes the alarm ring again.
 
 | Situation | Alarm rings |
 |---|---|
@@ -255,7 +258,7 @@ A **timer** after a power cut needs no correction of its own: Home Assistant kee
 
 ### Planned checks
 
-Unit and property tests of the sync rules against a simple model, with random calls, restarts, clock offsets and dismissals: no armed occurrence is lost, none rings twice. The state file with truncated and altered input. Service tests for each data state, a link and a wrong mode. Home Assistant Core check `alarms`: set, repeat, move, clear and refuse with the error text, connection cut over the due time, restart of both sides, a restart without a clock, and the unchanged `timers` check.
+Unit and property tests of the sync rules against a simple model, with random calls, restarts, clock offsets and dismissals: no armed occurrence is lost, none rings twice, with clocks set back by up to an hour, calls from old connections, and a crash before and after each answer. The state file with truncated and altered input. Service tests for each data state, a link and a wrong mode. Home Assistant Core check `alarms`: set, repeat, move, clear and refuse with the error text, connection cut over the due time, restart of both sides, a restart without a clock, and the unchanged `timers` check.
 
 ## Not connected yet
 
