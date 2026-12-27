@@ -201,7 +201,8 @@ env_satellite() {
 	exec env -u OPENDOT_AGENT FAKE_DIR="$WORK" OPENDOT_AGENT_SATELLITE="${SAT_BIN:-$WORK/satellite}" OPENDOT_API_KEY="$WORK/api.key" \
 		OPENDOT_ADDRESS_SET="$WORK/address-set" OPENDOT_PIDFILE="$WORK/supervise.pid" OPENDOT_CHILDFILE="$WORK/supervise.child" \
 		OPENDOT_NAME_FILE="$WORK/name" OPENDOT_SATELLITE_ARGS="$WORK/satellite.args" OPENDOT_WAKE_MODEL="$WORK/model.tflite" \
-		OPENDOT_PORT="$SAT_PORT" OPENDOT_LEDS="$LEDS" "$@"
+		OPENDOT_PORT="$SAT_PORT" OPENDOT_LEDS="$LEDS" \
+		OPENDOT_DATA_STATE="$WORK/data-state" OPENDOT_DATA_DIR="$WORK/data" OPENDOT_STOP_MODEL="$WORK/stop.tflite" "$@"
 }
 
 start_satellite() {
@@ -358,6 +359,100 @@ check '[ "$(calls | sed -n 4p)" = "$SAT_KEYED --wake-word $WORK/model.tflite" ] 
 stop_supervisor
 SAT_BIN=
 rm -f "$WORK/satellite.args"
+
+printf 'synthetic\n' > "$WORK/api.key"
+BASE="$SAT_KEYED --wake-word $WORK/model.tflite"
+SAVED="--timers $WORK/data/timers.json --alarms $WORK/data/alarms.json"
+args_file() {
+	printf '%s\n' "$@" > "$WORK/satellite.args"
+	chmod 600 "$WORK/satellite.args"
+}
+data_ready() {
+	rm -rf "$WORK/data" "$WORK/data-state" "$WORK/real-data" "$WORK/real-state"
+	mkdir "$WORK/data"
+	chmod 700 "$WORK/data"
+	echo persistent > "$WORK/data-state"
+}
+memory_only() {
+	sat_run "$BASE --timers memory --alarms memory" && grep -qF -- "--timers auto: memory only, $1" "$WORK/log" && grep -qF -- "--alarms auto: memory only, $1" "$WORK/log"
+}
+args_file --timers auto '' --alarms auto
+data_ready
+check 'sat_run "$BASE $SAVED" && grep -qF -- "--timers auto: saving in $WORK/data/timers.json" "$WORK/log"' "auto: persistent data and a private directory give the two files"
+printf persistent > "$WORK/data-state"
+check 'sat_run "$BASE $SAVED"' "auto: the state is accepted without a newline"
+rm "$WORK/data-state"
+check 'memory_only "$WORK/data-state is not a plain file"' "auto: a missing data state means memory"
+for state in "" "pending" "persistent: did not stop" "read-only: no space" "persistent " "persistentx"; do
+	printf '%s\n' "$state" > "$WORK/data-state"
+	check 'memory_only "$WORK/data-state does not say persistent"' "auto: the data state '$state' means memory"
+done
+printf 'persistent\n\n' > "$WORK/data-state"
+check 'memory_only "$WORK/data-state does not say persistent"' "auto: a data state with a second line means memory"
+data_ready
+mv "$WORK/data-state" "$WORK/real-state"
+ln -s "$WORK/real-state" "$WORK/data-state"
+check 'memory_only "$WORK/data-state is not a plain file"' "auto: a data state that is a link means memory"
+data_ready
+rmdir "$WORK/data"
+check 'memory_only "$WORK/data is not a directory"' "auto: a missing data directory means memory"
+: > "$WORK/data"
+check 'memory_only "$WORK/data is not a directory"' "auto: a file in place of the data directory means memory"
+data_ready
+mv "$WORK/data" "$WORK/real-data"
+ln -s "$WORK/real-data" "$WORK/data"
+check 'memory_only "$WORK/data is not a directory"' "auto: a data directory that is a link means memory"
+for mode in 755 750 701 500 1700; do
+	data_ready
+	chmod "$mode" "$WORK/data"
+	check 'memory_only "$WORK/data does not have"' "auto: a data directory with mode $mode means memory"
+	chmod 700 "$WORK/data"
+done
+data_ready
+mkdir "$WORK/other-id"
+printf '#!/bin/sh\necho 54321\n' > "$WORK/other-id/id"
+chmod 755 "$WORK/other-id/id"
+saved_path=$PATH
+PATH=$WORK/other-id:$PATH
+check 'memory_only "$WORK/data does not have"' "auto: a data directory of another user means memory"
+PATH=$saved_path
+
+printf 'model\n' > "$WORK/stop.tflite"
+args_file --local-stop auto
+check 'sat_run "$BASE --local-stop $WORK/stop.tflite" && grep -qF -- "--local-stop auto: using $WORK/stop.tflite" "$WORK/log"' "auto: a readable stop model is used"
+rm "$WORK/stop.tflite"
+check 'sat_run "$BASE" && grep -qF -- "--local-stop auto: left out, no readable stop model at $WORK/stop.tflite" "$WORK/log" && ! grep -q adding "$WORK/log"' "auto: without a stop model both lines are left out"
+mkdir "$WORK/stop.tflite"
+check 'sat_run "$BASE"' "auto: a stop model that is a directory is left out"
+rmdir "$WORK/stop.tflite"
+printf 'model\n' > "$WORK/stop.tflite"
+chmod 000 "$WORK/stop.tflite"
+if [ -r "$WORK/stop.tflite" ]; then
+	echo "skip auto: an unreadable stop model (running as root)"
+else
+	check 'sat_run "$BASE"' "auto: an unreadable stop model is left out"
+fi
+chmod 644 "$WORK/stop.tflite"
+rm "$WORK/stop.tflite"
+args_file --local-stop auto --output alsa
+check 'sat_run "$BASE --output alsa"' "auto: leaving the stop option out keeps the ones after it"
+
+data_ready
+printf 'model\n' > "$WORK/stop.tflite"
+args_file --timers /x/timers.json --alarms memory --local-stop /x/stop.tflite auto --timers=auto
+check 'sat_run "$BASE --timers /x/timers.json --alarms memory --local-stop /x/stop.tflite auto --timers=auto" && ! grep -q "auto:" "$WORK/log"' "auto: other values and other options stay untouched"
+args_file --output auto --timers
+check 'sat_run "$BASE --output auto --timers"' "auto: auto after another option stays, and a last option without a value is passed on"
+check '[ ! -e "$WORK/data/timers.json" ] && [ ! -e "$WORK/data/alarms.json" ]' "auto: the supervisor writes no state file"
+rm -f "$WORK/satellite.args"
+check 'sat_run "$BASE"' "auto: without an options file no new option is passed"
+
+args_file --timers auto --local-stop auto --bad
+start_satellite
+check 'wait_for "[ \$(calls | wc -l) -ge 4 ]" 150 && [ "$(calls | sed -n 1p)" = "$BASE --timers $WORK/data/timers.json --local-stop $WORK/stop.tflite --bad" ] && [ "$(calls | sed -n 4p)" = "$BASE" ]' "auto: the resolved options are dropped after three quick failures"
+stop_supervisor
+rm -f "$WORK/satellite.args" "$WORK/stop.tflite"
+rm -rf "$WORK/data" "$WORK/data-state"
 
 mkdir -p "$WORK/drivers/lp50xx" "$WORK/drivers/other" "$WORK/chip" "$WORK/foreign"
 ln -s "$WORK/drivers/lp50xx" "$WORK/chip/driver"

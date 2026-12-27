@@ -20,6 +20,9 @@ elif [ -f "$WAKE_DIR/local.tflite" ]; then
 else
 	WAKE_MODEL=$WAKE_DIR/okay_nabu.tflite
 fi
+STOP_MODEL=${OPENDOT_STOP_MODEL:-/usr/share/opendot/stop-word/stop.tflite}
+DATA_STATE=${OPENDOT_DATA_STATE:-/run/opendot/data-state}
+DATA_DIR=${OPENDOT_DATA_DIR:-/data/opendot}
 ARGS_LIMIT=4096
 FAST_SECONDS=5
 FAST_LIMIT=3
@@ -223,6 +226,29 @@ args_file_ok() {
 	fi
 }
 
+data_obstacle() {
+	if [ -L "$DATA_STATE" ] || [ ! -f "$DATA_STATE" ]; then
+		echo "$DATA_STATE is not a plain file"
+	elif ! echo persistent | cmp -s - "$DATA_STATE" && ! printf persistent | cmp -s - "$DATA_STATE"; then
+		echo "$DATA_STATE does not say persistent"
+	elif [ -L "$DATA_DIR" ] || [ ! -d "$DATA_DIR" ]; then
+		echo "$DATA_DIR is not a directory"
+	elif [ -z "$(find "$DATA_DIR" -maxdepth 0 -user "$(id -u)" -perm 700 2> /dev/null)" ]; then
+		echo "$DATA_DIR does not have the agent's owner and mode 0700"
+	fi
+}
+
+state_value() {
+	obstacle=$(data_obstacle)
+	if [ -z "$obstacle" ]; then
+		value=$DATA_DIR/${1#--}.json
+		say "$1 auto: saving in $value"
+	else
+		value=memory
+		say "$1 auto: memory only, $obstacle"
+	fi
+}
+
 case "${1:-}" in
 "") ;;
 stop) stop_supervisor; exit ;;
@@ -272,11 +298,41 @@ while :; do
 				say "extra options stay dropped"
 			elif args_file_ok; then
 				base=$#
+				held=
 				while IFS= read -r line || [ -n "$line" ]; do
 					case "$line" in
-					*[![:space:]]*) set -- "$@" "$line" ;;
+					*[![:space:]]*) ;;
+					*) continue ;;
+					esac
+					case "$held" in
+					--timers | --alarms)
+						set -- "$@" "$held"
+						if [ "$line" = auto ]; then
+							state_value "$held"
+							line=$value
+						fi
+						;;
+					--local-stop)
+						if [ "$line" != auto ]; then
+							set -- "$@" "$held"
+						elif [ -f "$STOP_MODEL" ] && [ -r "$STOP_MODEL" ]; then
+							set -- "$@" "$held"
+							say "$held auto: using $STOP_MODEL"
+							line=$STOP_MODEL
+						else
+							say "$held auto: left out, no readable stop model at $STOP_MODEL"
+							held=
+							continue
+						fi
+						;;
+					esac
+					held=
+					case "$line" in
+					--timers | --alarms | --local-stop) held=$line ;;
+					*) set -- "$@" "$line" ;;
 					esac
 				done < "$ARGS_FILE"
+				[ -z "$held" ] || set -- "$@" "$held"
 				if [ "$#" -gt "$base" ]; then
 					extras=1
 					say "adding $(($# - base)) options from $ARGS_FILE"

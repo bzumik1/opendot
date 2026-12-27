@@ -258,6 +258,23 @@ sleep 0.3
 check '[ "$(living_satellite)" = 1 ]' "satellite: a killed supervisor leaves its satellite agent"
 check 'service stop && wait_for "! grep -Fq \"$WORK/satellite\" /proc/$old/cmdline 2> /dev/null" 60' "satellite: stop ends the satellite agent of a killed supervisor"
 check 'service start && wait_for "[ \"\$(living_satellite)\" = 1 ]" 30 && service restart && wait_for "[ \"\$(living_satellite)\" = 1 ] && [ \"\$(tail -n 1 \"$WORK/pids\")\" != \"$old\" ]" 30' "satellite: start and restart work again afterwards"
+printf '%s\n' --timers auto --local-stop auto > "$WORK/satellite.args"
+chmod 600 "$WORK/satellite.args"
+mkdir -m 700 "$WORK/data"
+export OPENDOT_SATELLITE_ARGS="$WORK/satellite.args" OPENDOT_DATA_STATE="$WORK/data-state" OPENDOT_DATA_DIR="$WORK/data" OPENDOT_STOP_MODEL="$WORK/stop.tflite"
+resolved() {
+	wait_for "tail -n 1 \"$WORK/satellite.calls\" 2> /dev/null | grep -q -- \"$1\"" 30
+}
+service stop
+rm -f "$WORK/satellite.calls"
+check 'service start && resolved " --timers memory\$"' "auto: the start before the data is ready uses memory and no stop model"
+echo persistent > "$WORK/data-state"
+printf 'synthetic\n' > "$WORK/stop.tflite"
+check 'service restart && resolved " --timers $WORK/data/timers.json --local-stop $WORK/stop.tflite\$"' "auto: a restart resolves the options again"
+echo "read-only: test" > "$WORK/data-state"
+check 'kill "$(tail -n 1 "$WORK/pids")" && resolved " --timers memory --local-stop $WORK/stop.tflite\$"' "auto: every start of the agent resolves them again"
+service stop
+unset OPENDOT_SATELLITE_ARGS OPENDOT_DATA_STATE OPENDOT_DATA_DIR OPENDOT_STOP_MODEL
 rm -f "$WORK/api.key"
 
 fresh
