@@ -104,7 +104,7 @@ Fixed before the first measurement. The rule is that OpenDot is at least as good
 
 ### Against a stock Echo
 
-For Jakub, later, with both devices in one room and one recorder that hears both; no Echo is touched for it before that. The same 20 commands for each device, and four numbers from the recording:
+For Jakub, later, with one device at a time on the same spot; no Echo is touched for it before that. The same 20 commands for each device, two rounds, and four numbers. The [procedure and its tool](echo-comparison.md) are ready, but have only read generated recordings so far:
 
 | Number | How it is read | Goal |
 |---|---|---|
