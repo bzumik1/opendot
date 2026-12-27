@@ -146,7 +146,7 @@ connect() {
 	else
 		log "not associated after $ASSOC_SECONDS s; starting DHCP anyway"
 	fi
-	udhcpc -b -i "$IFACE" -p "$DHCP_PID" -x "hostname:$(hostname)" >> "$RUN/udhcpc.log" 2>&1
+	udhcpc -b -A 3 -i "$IFACE" -p "$DHCP_PID" -x "hostname:$(hostname)" >> "$RUN/udhcpc.log" 2>&1
 }
 
 start() {
