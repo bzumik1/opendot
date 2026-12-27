@@ -501,6 +501,16 @@ class TransferTest(Bench):
                 self.assertIn("was already there", self.run_tool("get", "/run/before.tar", target))
                 target.unlink()
 
+    @unittest.skipUnless(Path("/proc/filesystems").is_file(), "needs the /proc of Linux")
+    def test_download_of_a_file_without_a_stored_size(self):
+        source = Path("/proc/filesystems")
+        self.assertEqual(source.stat().st_size, 0)
+        (self.device.root / "run/filesystems").symlink_to(source)
+        target = self.base / "filesystems"
+        self.run_tool("check")
+        self.run_tool("get", "/run/filesystems", target)
+        self.assertEqual(target.read_bytes(), source.read_bytes())
+
     def test_download_continues_in_a_new_run(self):
         data = self.big_remote()
         target = self.base / "before.tar"

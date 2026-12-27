@@ -377,7 +377,7 @@ After Ctrl-C or a lost connection the same command goes on, as long as the Echo 
 
 For every block of 256 KiB, `put` checks the size of the file on the Echo before and after it adds the block. The helper takes the size from the file system (`busybox ls -lnLd`) and does not read the file for it, so a block costs the same at any position. How long a system volume takes on an Echo has not been measured.
 
-`get` still gets slower with the position in the file: for every piece of 1 MiB the helper reads the file from its start up to the end of that piece, twice.
+`get` still gets slower the longer a file is: for every piece of 1 MiB the helper counts the whole file and then reads it from its start up to the end of that piece, twice. It counts because the size that the file system gives for a file in `/proc` or `/sys` is not its length.
 
 ### What was tested
 
@@ -415,6 +415,6 @@ docker run --rm --init --network=none -v "$PWD:/repo:ro" -v "$PWD/out/kit/lab:/l
   opendot-usb-flasher-tools tools/usb-flasher/lab/run_save.py /lab /work
 ```
 
-The first `restore` ran into its time limit while it sent `system_a`, because of the slow `put` above. `forward` and `restore` then ran with `--virtio-kernel`, an `Image` of `lab/build-save-kernel.sh` that has a virtio console in place of the emulated UART, and `restore` sent the two system volumes in pieces of 8 MiB. The later runs used that `Image` in every phase, so the columns do not compare speed. **So nobody has sent a full system volume as one file.** The flasher FIT is the final one of [the record](#record-of-the-session) in its scripts and programs, but the lab boots the lab kernel, not the kernel of the FIT.
+The first `restore` ran into its time limit while it sent `system_a`, because `put` at that time counted the whole file on the Echo twice for every block. `forward` and `restore` then ran with `--virtio-kernel`, an `Image` of `lab/build-save-kernel.sh` that has a virtio console in place of the emulated UART, and `restore` sent the two system volumes in pieces of 8 MiB. The later runs used that `Image` in every phase, so the columns do not compare speed. **So nobody has sent a full system volume as one file.** The flasher FIT is the final one of [the record](#record-of-the-session) in its scripts and programs, but the lab boots the lab kernel, not the kernel of the FIT.
 
 **Not tested:** a real Echo, its USB serial port and its speed, and macOS. The lab kernel has a UART instead of the USB gadget. So run `check` on the Mac or PC of the session, with the Echo in the flasher, before anything depends on it.

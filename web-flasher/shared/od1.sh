@@ -35,6 +35,10 @@ place() {
 }
 
 size_of() {
+	busybox wc -c < "$1" | busybox tr -d ' '
+}
+
+stored_size() {
 	busybox ls -lnLd "$1" | busybox awk '{ print $5 }'
 }
 
@@ -109,7 +113,7 @@ do_put() {
 	number "$3"
 	[ "$3" -gt 0 ] && [ "$3" -le 1048576 ] || fail E_SIZE "$3"
 	have=0
-	[ ! -f "$path" ] || have=$(size_of "$path")
+	[ ! -f "$path" ] || have=$(stored_size "$path")
 	[ "$have" -eq "$2" ] || fail E_OFFSET "$have"
 	[ "$(memory)" -gt $(($3 / 1024 + 49152)) ] || fail E_SPACE "$(memory)"
 	mkdir -p "${path%/*}"
@@ -129,7 +133,7 @@ do_put() {
 		rm -f "$path"
 		fail E_SPACE append
 	}
-	reply "OK $(size_of "$path")"
+	reply "OK $(stored_size "$path")"
 }
 
 do_get() {
