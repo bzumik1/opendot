@@ -23,7 +23,7 @@ for name in usr/sbin/dropbear usr/bin/opendot-boot-observe lib/libc.so etc/passw
     file="$scratch/image/$name"
     [ -s "$file" ] && [ -f "$file" ] && [ ! -L "$file" ] || { echo "missing image file: $name" >&2; exit 1; }
 done
-grep -Fxq 'DROPBEAR_ARGS="-s"' "$scratch/image/etc/default/dropbear"
+grep -Fxq 'DROPBEAR_ARGS="-s -W 262144"' "$scratch/image/etc/default/dropbear"
 [ "$(readlink "$scratch/image/usr/bin/dropbearkey")" = ../sbin/dropbear ]
 [ "$(readlink "$scratch/image/lib/ld-musl-aarch64.so.1")" = libc.so ]
 cp -a "$work/root-health" "$scratch/guest"
