@@ -242,6 +242,15 @@ pub enum Refused {
     #[cfg_attr(not(feature = "simulated-voice-input"), allow(dead_code))]
     Outdated,
     Unsure,
+    #[cfg_attr(
+        not(any(
+            feature = "simulated-peripherals",
+            feature = "simulated-voice-input",
+            all(feature = "ul9-button", opendot_ul9)
+        )),
+        allow(dead_code)
+    )]
+    EndedFollowUp,
 }
 
 impl fmt::Display for Refused {
@@ -264,6 +273,7 @@ impl fmt::Display for Refused {
             Self::Dismissed => f.write_str("it silenced the finished timer"),
             Self::Outdated => f.write_str("the conditions changed since it was heard"),
             Self::Unsure => f.write_str("it needs a second opinion and there is none"),
+            Self::EndedFollowUp => f.write_str("it ended the follow-up"),
         }
     }
 }
@@ -415,6 +425,7 @@ pub struct Timing {
     pub close: Duration,
     pub verdict: Duration,
     pub speech: Duration,
+    pub unreported: Duration,
     #[cfg(any(
         feature = "simulated-peripherals",
         all(feature = "panel-ring", opendot_ul9)
@@ -446,6 +457,7 @@ impl Default for Timing {
             close: Duration::from_millis(2500),
             verdict: Duration::from_secs(4),
             speech: Duration::from_secs(8),
+            unreported: Duration::from_secs(14),
             #[cfg(any(
                 feature = "simulated-peripherals",
                 all(feature = "panel-ring", opendot_ul9)
@@ -983,7 +995,7 @@ impl Inner {
         all(feature = "panel-ring", opendot_ul9)
     ))]
     fn lose_ring(&mut self, why: &str) {
-        self.disarm("the ring is lost");
+        self.refuse_follow_up("the ring is lost");
         if let Some(ring) = &mut self.ring {
             ring.ready = false;
         }
@@ -2045,13 +2057,17 @@ impl Voice {
     ))]
     pub(crate) fn action_release(&self, press: &ActionPress) -> Result<(), Refused> {
         let mut inner = self.lock();
+        inner.refuse_follow_up("the action button");
+        if press.run != inner.run && inner.follow.chain > 0 && inner.phase != Phase::Idle {
+            self.stop_locked(inner);
+            return Err(Refused::EndedFollowUp);
+        }
         if press.epoch != inner.epoch
             || press.run != inner.run
             || press.idle != (inner.phase == Phase::Idle)
         {
             return Err(Refused::Outdated);
         }
-        inner.disarm("the action button");
         if press.idle {
             if self.dismiss(Dismissal::Action) {
                 return Err(Refused::Dismissed);
@@ -3405,6 +3421,7 @@ pub(crate) mod tests {
             close: Duration::from_secs(5),
             verdict: Duration::from_secs(5),
             speech: Duration::from_secs(5),
+            unreported: Duration::from_secs(5),
             #[cfg(any(
                 feature = "simulated-peripherals",
                 all(feature = "panel-ring", opendot_ul9)
@@ -7966,6 +7983,7 @@ pub(crate) mod tests {
             calls: Mutex<Vec<String>>,
             done: Mutex<Option<Completion>>,
             refuse: Mutex<bool>,
+            silent: AtomicBool,
             ids: AtomicU64,
         }
 
@@ -8023,6 +8041,10 @@ pub(crate) mod tests {
 
             fn quiet(&self) -> bool {
                 !self.busy.load(Ordering::SeqCst)
+            }
+
+            fn audible(&self) -> bool {
+                !self.silent.load(Ordering::SeqCst)
             }
 
             fn healthy(&self) -> bool {

@@ -369,6 +369,35 @@ fn stop_and_the_button_take_it_before_the_run_ends() {
 }
 
 #[test]
+fn a_button_held_over_the_end_of_the_sound_ends_the_follow_up() {
+    let mut bench = bench();
+    bench.question();
+    let press = bench.voice.action_press();
+    bench.finish();
+    bench.opened();
+    let release = bench.voice.action_release(&press);
+    assert_eq!(release, Err(Refused::EndedFollowUp));
+    bench.stopped();
+    bench.nothing_follows();
+}
+
+#[test]
+fn a_button_held_over_the_end_of_the_run_takes_it() {
+    let mut bench = bench();
+    bench.start();
+    bench.intent(b"1");
+    bench.sound();
+    wait_phase(&bench.voice, "awaiting the end");
+    sync(&mut bench.client);
+    let press = bench.voice.action_press();
+    bench.end_of_run();
+    let release = bench.voice.action_release(&press);
+    assert_eq!(release, Err(Refused::Outdated));
+    bench.finish();
+    bench.nothing_follows();
+}
+
+#[test]
 fn stop_takes_it_while_the_answer_plays() {
     let mut bench = bench();
     bench.question();
@@ -464,6 +493,34 @@ fn a_lost_ring_takes_it_even_when_it_comes_back() {
 }
 
 #[test]
+fn a_ring_lost_during_an_answer_spoken_early_takes_it_for_good() {
+    let mut bench = bench();
+    streaming_answer(&bench.voice, &bench.fake, &mut bench.client);
+    bench.voice.set_ring(false);
+    bench.voice.set_ring(true);
+    bench.intent(b"1");
+    full_answer(&mut bench.client, URL);
+    wait_phase(&bench.voice, "idle");
+    bench.finish();
+    bench.nothing_follows();
+}
+
+#[test]
+fn a_question_nobody_could_hear_opens_nothing() {
+    let mut bench = bench();
+    bench.fake.silent.store(true, Ordering::SeqCst);
+    bench.question();
+    bench.finish();
+    bench.nothing_follows();
+    bench.announce(true);
+    bench.finish();
+    bench.nothing_follows();
+    bench.fake.silent.store(false, Ordering::SeqCst);
+    bench.nothing_follows();
+    assert_eq!(bench.voice.status().run, 1);
+}
+
+#[test]
 fn another_sound_or_a_ringing_timer_holds_it_back_for_good() {
     let mut bench = bench();
     bench.question();
@@ -517,7 +574,9 @@ fn a_follow_up_nobody_answers_ends_by_itself() {
         speech: Duration::from_millis(400),
         ..timing()
     });
-    bench.question();
+    bench.start();
+    bench.spoken();
+    bench.replied(b"1");
     bench.finish();
     let asked = Instant::now();
     bench.opened();
@@ -533,9 +592,28 @@ fn a_follow_up_nobody_answers_ends_by_itself() {
 }
 
 #[test]
+fn a_follow_up_waits_longer_when_home_assistant_reports_no_speech() {
+    let mut bench = bench_with(Timing {
+        speech: Duration::from_millis(100),
+        unreported: Duration::from_millis(600),
+        ..timing()
+    });
+    bench.question();
+    bench.finish();
+    let asked = Instant::now();
+    bench.opened();
+    assert_eq!(bench.expect(RUN_REQUEST), STOP_REQUEST);
+    let waited = asked.elapsed();
+    assert!(waited >= Duration::from_millis(600), "{waited:?}");
+    bench.end_of_run();
+    bench.nothing_follows();
+}
+
+#[test]
 fn speech_keeps_a_follow_up_open_and_other_runs_have_no_such_limit() {
     let mut bench = bench_with(Timing {
         speech: Duration::from_millis(300),
+        unreported: Duration::from_millis(300),
         ..timing()
     });
     bench.question();
@@ -653,12 +731,17 @@ fn an_announcement_that_did_not_play_or_was_cut_opens_nothing() {
         bench.finish();
         bench.nothing_follows();
     }
-    bench.voice.set_mute(Mute::On);
-    bench.announce(true);
-    bench.finish();
-    bench.nothing_follows();
-    bench.voice.set_mute(Mute::Off);
-    bench.nothing_follows();
+    for unmuted_during_it in [false, true] {
+        bench.voice.set_mute(Mute::On);
+        bench.announce(true);
+        if unmuted_during_it {
+            bench.voice.set_mute(Mute::Off);
+        }
+        bench.finish();
+        bench.nothing_follows();
+        bench.voice.set_mute(Mute::Off);
+        bench.nothing_follows();
+    }
     *bench.fake.refuse.lock().unwrap() = true;
     announce(&mut bench.client, URL, "", true);
     assert!(bench.expect(RESPONSE_FINISHED).is_empty());
@@ -731,6 +814,8 @@ struct Seen {
     longest: u32,
     silent: u32,
     audio: u32,
+    early: u32,
+    held_over: u32,
 }
 
 struct World<'a> {
@@ -739,6 +824,9 @@ struct World<'a> {
     link: Option<Link<'a>>,
     report: Option<bool>,
     spoiled: bool,
+    refused: bool,
+    held: Option<ActionPress>,
+    early: bool,
     open_run: bool,
     intent: bool,
     in_a_row: u32,
@@ -770,7 +858,7 @@ impl<'a> World<'a> {
             self.voice.lock().phase,
             Phase::Requested { .. } | Phase::Streaming { .. } | Phase::AwaitingEnd { .. }
         );
-        if flag == "1" && current && self.link.is_some() {
+        if flag == "1" && current && self.link.is_some() && !self.refused {
             self.spoiled = false;
         }
         self.intent = true;
@@ -797,9 +885,31 @@ impl<'a> World<'a> {
     }
 
     fn button(&mut self) {
+        self.press();
+        self.release();
+    }
+
+    fn press(&mut self) {
+        self.held = Some(self.voice.action_press());
+    }
+
+    fn release(&mut self) {
+        if let Some(press) = self.held.take() {
+            self.refuse();
+            let ended = self.voice.action_release(&press) == Err(Refused::EndedFollowUp);
+            self.seen.held_over += u32::from(ended);
+        }
+    }
+
+    fn refuse(&mut self) {
         self.spoiled = true;
-        let press = self.voice.action_press();
-        let _ = self.voice.action_release(&press);
+        self.refused = true;
+    }
+
+    fn speak_early(&mut self) {
+        self.event(EVENT_INTENT_PROGRESS, "tts_start_streaming", "1");
+        let spoken = self.voice.lock().speech.as_ref().is_some_and(|s| s.early);
+        self.seen.early += u32::from(spoken);
     }
 
     fn wake_word(&mut self) {
@@ -826,6 +936,7 @@ impl<'a> World<'a> {
         self.receive(ANNOUNCE_REQUEST, &request);
         if conversation && self.voice.lock().follow.armed.is_some() {
             self.spoiled = false;
+            self.refused = false;
             self.in_a_row = 0;
         }
     }
@@ -834,7 +945,7 @@ impl<'a> World<'a> {
         let mut inner = self.voice.lock();
         let listening = inner.follow.listening == Some(inner.run);
         if let Phase::Streaming { started } = &mut inner.phase
-            && let Some(earlier) = started.checked_sub(self.voice.timing.speech)
+            && let Some(earlier) = started.checked_sub(self.voice.timing.unreported)
         {
             *started = earlier;
             self.seen.silent += u32::from(listening);
@@ -893,22 +1004,30 @@ impl<'a> World<'a> {
         }
         self.report = None;
         self.spoiled = false;
+        self.refused = false;
+        self.early = !self.early;
         self.open_run = true;
         self.intent = false;
     }
 
     fn onward(&mut self) {
-        let (phase, confirmed, tts) = {
+        let (phase, confirmed, tts, started) = {
             let inner = self.voice.lock();
             let confirmed = inner.ring.as_ref().is_some_and(|r| r.checked.is_some());
-            (inner.phase, confirmed, inner.tts)
+            (inner.phase, confirmed, inner.tts, inner.early)
         };
         match phase {
-            Phase::Requested { .. } => self.receive(RUN_RESPONSE, &[]),
+            Phase::Requested { .. } => {
+                self.receive(RUN_RESPONSE, &[]);
+                self.event(EVENT_RUN_START, "url", URL);
+            }
             Phase::Streaming { .. } if !confirmed => self.confirm(),
             Phase::Streaming { .. } => {
                 self.event(EVENT_STT_VAD_START, "", "");
                 self.event(EVENT_STT_VAD_END, "", "");
+            }
+            Phase::AwaitingEnd { .. } if !self.intent && self.early && !started => {
+                self.speak_early();
             }
             Phase::AwaitingEnd { .. } if !self.intent => self.intent_end("1"),
             Phase::AwaitingEnd { .. } if tts == Tts::Waiting => {
@@ -936,7 +1055,7 @@ impl<'a> World<'a> {
     }
 
     fn disturb(&mut self, dice: &mut Dice) {
-        match dice.roll(18) {
+        match dice.roll(21) {
             0 => self.button(),
             1 => self.wake_word(),
             2 => self.receive(RUN_RESPONSE, &[]),
@@ -953,7 +1072,7 @@ impl<'a> World<'a> {
             10 => self.sound_ends([End::Played, End::Unheard, End::Broken][dice.roll(3) as usize]),
             11 => self.announce(dice.roll(2) == 0),
             12 => {
-                self.spoiled = true;
+                self.refuse();
                 self.voice.set_mute(Mute::On);
                 if dice.roll(2) == 0 {
                     self.voice.set_mute(Mute::Off);
@@ -965,7 +1084,7 @@ impl<'a> World<'a> {
                 self.voice.stop();
             }
             15 => {
-                self.spoiled = true;
+                self.refuse();
                 self.voice.set_ring(false);
                 if dice.roll(2) == 0 {
                     self.voice.set_ring(true);
@@ -977,6 +1096,9 @@ impl<'a> World<'a> {
                     self.join();
                 }
             }
+            17 => self.press(),
+            18 => self.release(),
+            19 => self.speak_early(),
             _ => self.silence(),
         }
     }
@@ -1023,6 +1145,7 @@ fn any_order_of_events_keeps_the_promises() {
         close: hour,
         verdict: hour,
         speech: Duration::from_secs(1),
+        unreported: Duration::from_secs(1),
         signal: hour,
         fresh: hour,
     };
@@ -1041,6 +1164,9 @@ fn any_order_of_events_keeps_the_promises() {
             link: None,
             report: None,
             spoiled: false,
+            refused: false,
+            held: None,
+            early: false,
             open_run: false,
             intent: false,
             in_a_row: 0,
@@ -1062,9 +1188,13 @@ fn any_order_of_events_keeps_the_promises() {
         total.longest = total.longest.max(world.seen.longest);
         total.silent += world.seen.silent;
         total.audio += world.seen.audio;
+        total.early += world.seen.early;
+        total.held_over += world.seen.held_over;
     }
     assert!(total.follow_ups > 500, "{}", total.follow_ups);
     assert_eq!(total.longest, LIMIT);
     assert!(total.silent > 20, "{}", total.silent);
     assert!(total.audio > 1000, "{}", total.audio);
+    assert!(total.early > 500, "{}", total.early);
+    assert!(total.held_over > 5, "{}", total.held_over);
 }

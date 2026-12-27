@@ -738,6 +738,11 @@ impl Speaker for Player {
         self.shared.workers.load(Ordering::SeqCst) == 0 && !state.deck.sounding
     }
 
+    fn audible(&self) -> bool {
+        let level = self.shared.output.level();
+        !level.muted && level.percent > 0
+    }
+
     fn healthy(&self) -> bool {
         self.shared.healthy()
     }

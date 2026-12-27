@@ -9,7 +9,7 @@ How OpenDot speaks an answer while the language model still writes it, sends the
 | 0 | this plan | done |
 | 1 | speaking while the answer is still written | built and [simulated](#stage-1-1); not yet on an Echo |
 | 2 | wake word audio for the second opinion | built in [wake word v2](wake-word-ha-nextgen.md); the test against the real Voice Support app is open |
-| 3 | follow-up without a wake word | planned |
+| 3 | follow-up without a wake word | built, off by default, and [simulated](#stage-3-1); not yet on an Echo |
 | 4 | answers without HTTPS | [compared](answers-without-https.md) and [decided](#stage-4): the device picks HTTPS or the encrypted connection; planned |
 | 5 | interrupting an answer with the wake word | built in `t3-hp/aec-engine`; here only [what it must respect](#stage-5) |
 
@@ -61,7 +61,7 @@ Nothing new on the device is planned. The real Voice Support app runs in a conta
 
 1. An option, off by default as everything that opens the microphone. Then `INTENT_END` with `continue_conversation` arms one follow-up, and `START_CONVERSATION` is offered.
 2. The follow-up starts only if the answer was played to its end, with the last sample out of the speaker, message 120 sent, Mute open and the ring confirmed as listening, the same steps as for every run. An answer that was stopped, failed or replaced arms nothing. A mute, a lost client or the button takes the arming away for good: with an answer that started early this also holds when Home Assistant asks for the follow-up only after the mute, and when Mute is off again by then.
-3. **It ends by itself.** If Home Assistant hears no speech (`STT_VAD_START`) within 8 s, the agent stops the run. There are at most 5 follow-ups in a row; then a wake word is needed. The button and Mute end it at once.
+3. **It ends by itself.** If Home Assistant hears no speech (`STT_VAD_START`) within 8 s, the agent stops the run; 14 s if Home Assistant did not report the speech of the run before, as with a speech engine that finds the end of the speech itself. There are at most 5 follow-ups in a row; then the wake word, the button or a conversation that Home Assistant starts is needed. The button and Mute end it at once.
 4. A follow-up names no wake word and carries no audio from before it began.
 
 ### Stage 4
@@ -133,7 +133,7 @@ Fixed before the first measurement. The rule is that OpenDot is at least as good
 | W2 | app missing, off or stuck: speech recognition still gets the command | always, at most 3 s late |
 | W3 | rejected word: microphone closed after the event, ring dark after the run's end | at most 100 ms and 200 ms, no sound |
 | F1 | follow-up: last sample out until the microphone is open | at most 500 ms, never before the last sample |
-| F2 | follow-up without speech ends | 8 s ± 0.5 s |
+| F2 | follow-up without speech ends | 8 s ± 0.5 s; 14 s ± 0.5 s if Home Assistant did not report the speech of the run before |
 
 ### Against a stock Echo
 
@@ -170,7 +170,7 @@ The speech engine and the model on the server have a large part in the first num
 | E4 | nothing lost, doubled or out of order; compared with what the engine made, exactly outside the short fades around a pause | none |
 | E5 | the output never ran dry with pauses of 50 ms, 300 ms, 1 s, 6 s and 10 s | none |
 | E6 | stop during the sound: at most 0.5 ms; during a pause: at most 49 ms until the run is reported as finished (5 each) | at most 100 ms |
-| E7 | exactly one message 120, an idle satellite and a next run, started by command, after each of the 31 cases. The check neither looks at the ring nor speaks a wake word: that the agent reports the answer as over is covered by its unit tests, and the start by a wake word after an early answer is still to be shown. When the speech engine fails after its first sound, the message comes about 2.7 s after the last sound, because Home Assistant ends the run only when the model has finished | within 1 s after the run's end |
+| E7 | exactly one message 120, an idle satellite and a next run, started by command, after each of the 31 cases. The check neither looks at the ring nor speaks a wake word: that the agent reports the answer as over is covered by its unit tests, and the start by a wake word after an early answer was shown [with stage 3](#stage-3-1). When the speech engine fails after its first sound, the message comes about 2.7 s after the last sound, because Home Assistant ends the run only when the model has finished | within 1 s after the run's end |
 | E8 | 0.18 MiB more for an answer of 60 s and for one of 295 s, without growth | at most 1 MiB |
 
 The cases and how each is judged are in [announcements.md](announcements.md). A stricter version of the check, made after the first one had passed, found five faults in the first code. All are fixed in "Close the review of the early answers": a media stop before the first sound did not last and the answer played later; Mute cut an answer before, during and in a pause of the sound; and an address that Home Assistant refused late had no second request.
@@ -182,6 +182,23 @@ Known and left as it is:
 - An early answer needs a speech engine that takes text as a stream. With any other the answer starts at `TTS_END`, as before.
 
 Open until there is an Echo to measure: whether the clock of the output runs so much faster than real time that a very long answer uses up its small reserve (20 ms, about 3 minutes at 100 ppm), what the amplifier does in a pause, and the comparison with a stock Echo.
+
+### Stage 3
+
+27 December 2026. **Simulated**, set up as for stage 1, with the real detector on made-up microphone sound and a stand-in for the model that asks back. How to use it and what it promises is in [voice-satellite.md](voice-satellite.md#follow-up-conversation).
+
+| Number | Result | Target |
+|---|---|---|
+| F1 | from the last sample to the agent's report that the microphone stream runs 57 ms (56–58, 10 runs), to the first audio at speech recognition 459 ms (453–469) | at most 500 ms, never before the last sample |
+| F2 | 8.01 s (2 runs) and 14.00 s (1 run) after the microphone opened | 8 s and 14 s, ± 0.5 s |
+
+- **No microphone audio leaves without a lit ring and an open Mute.** Tests with 300 random sequences of answers, mutes, presses, lost clients, ring faults and requests for a follow-up look at every audio message.
+- Against Home Assistant: a follow-up after a whole and after an early answer; Mute and the button during the answer and during the follow-up; a press held over the end of the answer; five in a row and no sixth; `start_conversation`; and the option off.
+- An independent review of the first code found a follow-up that opened although Mute had been pressed during an early answer, one after an answer that nobody could hear, and a limit that cut people off when the speech engine finds the end of the speech itself. All are fixed.
+
+**The wake word right after an answer.** A recorded word that starts 0.4 s or more after the end of an answer starts a run, after a whole answer and after one that started early (at 0.4, 0.7, 1.0 and 1.5 s, one try each). One that starts 0.1 s after it is missed both times, because the detector begins anew after every sound of the Echo ([limits](wake-word.md#limits)). A user who answers at once without a follow-up has to say it again.
+
+Not shown: media that was playing before the answer, a room, and how the ring looks on an Echo.
 
 ## Other branches
 

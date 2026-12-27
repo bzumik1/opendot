@@ -181,15 +181,15 @@ It needs `--voice`, `--announce-source` with an output that can play answers, an
 - the answer asks back: Home Assistant sends `continue_conversation` with the result, in practice when the answer ends with a question;
 - Home Assistant starts a conversation with `assist_satellite.start_conversation`, for example from an automation. It can do that at any time, so with this option an automation can open the microphone after it has said its message. Without a ring or without Mute being off it does not.
 
-It opens after the answer or message has been played to its very end, never while it sounds, and only when the run is over, Mute is off, no timer rings and nothing else plays. If one of these does not hold at that moment, nothing happens later.
+It opens after the answer or message has been played to its very end, never while it sounds, and only when the run is over, Mute is off, no timer rings, nothing else plays and the sound is neither muted nor at volume 0, because a question that nobody could hear must not open the microphone. If one of these does not hold at that moment, nothing happens later.
 
 **How it shows.** The ring shows the same listening state as after the wake word. No audio leaves the Echo before the ring is confirmed to show it. There is no sound of its own.
 
-**How to end it.** Say nothing: after 8 s without speech the agent ends the run, without an error sound. The action button and Mute end it at once, as they end every run. Pressing the button or Mute during the answer means that no follow-up starts, also when Mute is off again before the answer ends.
+**How to end it.** Say nothing: after about 8 s without speech the agent ends the run, without an error sound. Home Assistant needs about 0.3 s of speech before it reports it, so whoever starts in the last moment is cut off. Some speech engines find the end of the speech themselves, and Home Assistant then reports no speech at all. If it reported none in the last answered run, or there was none yet, the limit is 14 s, so that somebody who is speaking is less likely to be cut off; a reply that lasts longer than that is lost with such an engine. The action button and Mute end it at once, as they end every run. The press has to be shorter than 1 s; a longer one is not an Assist press. Pressing the button or Mute during the answer means that no follow-up starts, also when Mute is off again before the answer ends. A button that is pressed during the answer and released after the microphone has opened ends the follow-up. A message that Home Assistant starts while Mute is on is played, but opens nothing, also when Mute is switched off during it.
 
 **Limits.**
 
-- At most 5 follow-ups in a row. The sixth question is played and the satellite then waits for the wake word. The wake word or the button starts the count again.
+- At most 5 follow-ups in a row. The sixth question is played and the satellite then waits for the wake word. The wake word, the button or `assist_satellite.start_conversation` starts the count again, so the limit does not cover an automation that starts one conversation after another. Such an automation opens the microphone each time, with the ring lit and never with Mute on.
 - The request names no wake word, and nothing recorded before the follow-up began is sent.
 - Media that was paused or turned down for the answer stays so between the answer and the follow-up.
 - A conversation that ends in `ERROR`, an answer that was not played to the end, an answer without sound, or a lost client or ring opens nothing.

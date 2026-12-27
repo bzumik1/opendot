@@ -15,6 +15,9 @@ pub trait Speaker: Send + Sync {
     fn generation(&self) -> u64;
     fn playing(&self) -> bool;
     fn quiet(&self) -> bool;
+    fn audible(&self) -> bool {
+        true
+    }
     fn healthy(&self) -> bool {
         true
     }

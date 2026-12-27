@@ -33,13 +33,18 @@ say, until = core.say, core.until
 QUESTION = "Which lamp should I switch on?"
 OPENING = "The window is still open. Shall I remind you later?"
 REPLY = "It is switched on."
-WORDS = ("lamp", "window", "remind", "switched", "tts_proxy", "http:")
+EARLY_REPLY = ((0.1, early.TEXT), (1.5, "It is dry."))
+EARLY_QUESTION = ((0.1, early.TEXT), (2.5, "Shall I water it now?"))
+WORDS = ("garden", "lamp", "window", "remind", "switched", "tts_proxy", "http:")
 LIMIT = 5
 HELD = "voice: refused, the input is not open"
-NO_SPEECH_S, NO_SPEECH_SLACK_S = 8, 0.5
+NO_SPEECH_S, UNREPORTED_S, NO_SPEECH_SLACK_S = 8, 14, 0.5
 OPENS_WITHIN_S = 0.5
+CLOCKS_DIFFER_MS = 20
 OPENINGS = 10
 QUIET_S = 2
+AFTER_ANSWER_S = (0.1, 0.4, 0.7, 1.0, 1.5)
+WORD_S = 2.0
 SPOKEN_BYTES = 3 * 16000
 STARTED = re.compile(rf"voice: run (\d+) started as follow-up (\d+) of {LIMIT}")
 
@@ -58,7 +63,8 @@ class Agent(core.Agent):
 
 
 def turn(text, seconds):
-    return early.Turn(early.Plan(script=(("say", 0.1, text),), seconds=seconds, first=0.1))
+    parts = ((0.1, text),) if isinstance(text, str) else text
+    return early.Turn(early.Plan(script=tuple(("say", *part) for part in parts), seconds=seconds, first=0.1))
 
 
 class Bench:
@@ -155,6 +161,11 @@ class Bench:
         await self.agent.wait_for(mark, "event run-end")
         await until(lambda: any(self.capture.read(self.size)), "the answer is heard")
 
+    async def playing_early(self, mark):
+        await self.agent.wait_for(mark, "answer playing early")
+        await until(lambda: any(self.capture.read(self.size)), "the answer is heard")
+        self.expect(not self.agent.since(mark, "event intent-end"), "the answer is heard before the text is complete")
+
     async def tap(self):
         mark = self.agent.mark()
         self.agent.process.send("panel tap action")
@@ -182,7 +193,9 @@ class Bench:
 
 async def asks(bench):
     mark = await bench.ask((QUESTION, 0.6), (REPLY, 0.6))
-    await bench.listening(mark, 1)
+    run = await bench.listening(mark, 1)
+    await bench.agent.wait_for(mark, f"voice: run {run} blue written")
+    bench.expect((await output.panel(bench.agent))["lit"], "the ring is lit while the follow-up listens")
     await bench.reply(2)
     await bench.idle()
     first, second = bench.asked
@@ -202,30 +215,79 @@ async def asks(bench):
 
 
 async def silence(bench):
-    waits = []
-    for _ in range(2):
-        mark = await bench.ask((QUESTION, 0.6))
+    waits = {NO_SPEECH_S: [], UNREPORTED_S: []}
+    for limit in (NO_SPEECH_S, NO_SPEECH_S, UNREPORTED_S):
+        number = 2 if limit == NO_SPEECH_S else 1
+        mark = await bench.ask(*[(QUESTION, 0.6)] * number)
         run = await bench.listening(mark, 1)
+        if number == 2:
+            await bench.reply(2)
+            run = await bench.listening(mark, 2)
         size = bench.capture.size
-        await bench.agent.wait_for(mark, "follow-up ended, nobody spoke", 12)
-        waits.append(
-            bench.agent.seen_at(mark, "follow-up ended") - bench.agent.seen_at(mark, f"voice: run {run} streaming")
-        )
+        await bench.agent.wait_for(mark, "follow-up ended, nobody spoke", limit + 4)
+        waited = bench.agent.seen_at(mark, "follow-up ended") - bench.agent.seen_at(mark, f"voice: run {run} streaming")
+        waits[limit].append(waited)
         bench.expect(
-            abs(waits[-1] - NO_SPEECH_S) <= NO_SPEECH_SLACK_S,
-            f"F2: the follow-up ends {waits[-1]:.2f} s after the microphone opened",
+            abs(waited - limit) <= NO_SPEECH_SLACK_S,
+            f"F2: the follow-up ends {waited:.2f} s after the microphone opened, the limit is {limit} s",
         )
         await bench.idle()
-        bench.expect(len(bench.asked) == 1, "nothing is taken for a reply")
+        bench.expect(len(bench.asked) == number, "nothing is taken for a reply")
         bench.expect(not any(await bench.capture.aread(size)), "no sound at the end")
         bench.expect(not (await output.panel(bench.agent))["lit"], "the ring is dark")
-        await bench.nothing_follows(mark, 1)
-    bench.table.append(row("F2 microphone open to the end without speech, s", waits, 2))
+        await bench.nothing_follows(mark, number)
+    for limit, values in waits.items():
+        bench.table.append(row(f"F2 microphone open to the end, limit {limit} s, s", values, 2))
     mark = await bench.prepare()
     await bench.agent.command("say 2")
     await bench.agent.wait_for(mark, "input: started at frame", 10)
     await bench.agent.wait_for(mark, "streaming", 10)
     bench.expect(not bench.follow_ups(mark), "the wake word starts a run again")
+    await bench.tap()
+    await bench.idle()
+
+
+async def wake_after(bench):
+    for name, answer in (("a whole", ((REPLY, 2.0),)), ("an early", ((EARLY_REPLY, 4.0),))):
+        heard = []
+        for pause in AFTER_ANSWER_S:
+            mark = await bench.ask(*answer)
+            await bench.agent.wait_for(mark, "answer reported as played", 12)
+            early_start = bool(bench.agent.since(mark, "answer playing early"))
+            core.check(early_start == (name == "an early"), f"{name} answer is played")
+            await asyncio.sleep(pause)
+            spoken = bench.agent.mark()
+            await bench.agent.command("say 2")
+            await asyncio.sleep(WORD_S)
+            heard.append(bool(bench.agent.since(spoken, "input: started at frame")))
+            if heard[-1]:
+                await bench.agent.wait_for(spoken, "streaming", 10)
+                await bench.tap()
+            bench.expect(not bench.follow_ups(mark), "no follow-up is started")
+        bench.expect(heard[-1], f"the wake word is heard {AFTER_ANSWER_S[-1]} s after {name} answer")
+        result = ", ".join(f"{pause} s {'heard' if ok else 'missed'}" for pause, ok in zip(AFTER_ANSWER_S, heard))
+        bench.table.append(f"wake word this long after {name} answer: {result}")
+    await bench.idle()
+
+
+async def mute_early(bench):
+    for event in ("intent-progress", "intent-end"):
+        mark = await bench.ask((EARLY_QUESTION, 5.0))
+        await bench.playing_early(mark)
+        await bench.agent.wait_for(mark, f"event {event}")
+        await bench.switch(True)
+        await bench.switch(False)
+        bench.expect(
+            bool(bench.agent.since(mark, "event intent-end")) == (event == "intent-end"),
+            f"Mute is switched on and off after {event}",
+        )
+        await bench.agent.wait_for(mark, "answer reported as played", 12)
+        bench.expect(bench.agent.since(mark, "ended (finished) after 5.00 s"), "Mute lets the early answer finish")
+        await bench.nothing_follows(mark)
+    mark = await bench.ask((EARLY_QUESTION, 5.0))
+    await bench.playing_early(mark)
+    await bench.listening(mark, 1)
+    bench.expect(True, "without Mute the same early answer is followed")
     await bench.tap()
     await bench.idle()
 
@@ -269,6 +331,22 @@ async def button_answer(bench):
     await bench.silent("the button cuts the answer")
     bench.expect(bench.agent.since(mark, "follow-up dropped"), "the button takes the follow-up away")
     await bench.nothing_follows(mark)
+
+
+async def button_held(bench):
+    mark = await bench.ask((QUESTION, 1.6))
+    await bench.playing(mark)
+    await asyncio.sleep(1.0)
+    bench.agent.process.send("panel press action")
+    bench.expect(not bench.follow_ups(mark), "the button is pressed before the end of the answer")
+    await bench.listening(mark, 1)
+    released = bench.agent.mark()
+    bench.agent.process.send("panel release action")
+    line = await bench.agent.wait_for(released, "panel: action ")
+    bench.expect("it ended the follow-up" in line, "a button held over the end of the answer ends the follow-up")
+    await bench.idle()
+    await bench.nothing_follows(mark, 1)
+    bench.expect(len(bench.asked) == 1, "nothing is taken for a reply")
 
 
 async def button_listening(bench):
@@ -334,6 +412,7 @@ async def opening(bench):
         await bench.idle()
     bench.table.append(row("F1 last sample to the agent reporting the stream, ms", logged))
     bench.table.append(row("F1 last sample to the first audio at the STT, ms", received))
+    bench.expect(min(logged) >= -CLOCKS_DIFFER_MS, f"F1: the microphone opens {min(logged):.0f} ms after the last sample")
     bench.expect(max(received) <= 1000 * OPENS_WITHIN_S, f"F1: audio at the STT within {max(received):.0f} ms")
 
 
@@ -367,9 +446,12 @@ async def option_off(bench):
 CASES = {
     "asks": asks,
     "silence": silence,
+    "wake-after": wake_after,
+    "mute-early": mute_early,
     "mute-answer": mute_answer,
     "mute-listening": mute_listening,
     "button-answer": button_answer,
+    "button-held": button_held,
     "button-listening": button_listening,
     "limit": limit,
     "start-conversation": start_conversation,

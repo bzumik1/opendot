@@ -17,6 +17,8 @@ pub(super) struct FollowUp {
     pub(super) armed: Option<Armed>,
     pub(super) listening: Option<u32>,
     pub(super) refused: bool,
+    pub(super) heard: bool,
+    pub(super) reports_speech: bool,
     pub(super) chain: u32,
 }
 
@@ -30,11 +32,13 @@ impl FollowUp {
         self.armed = None;
         self.listening = None;
         self.refused = false;
+        self.heard = false;
         self.chain = 0;
     }
 
     pub(super) fn spoke(&mut self) {
         self.listening = None;
+        self.heard = true;
     }
 
     pub(super) fn waits_until(&self, rest: Duration) -> Option<Instant> {
@@ -67,6 +71,10 @@ impl Inner {
         let Some(owner) = &self.owner else {
             return;
         };
+        if self.mute() != Mute::Off {
+            eprintln!("voice: follow-up not armed, muted");
+            return;
+        }
         if self.follow.chain >= LIMIT {
             eprintln!("voice: follow-up limit of {LIMIT} reached");
             return;
@@ -105,6 +113,9 @@ impl Voice {
             inner.phase,
             Phase::Requested { .. } | Phase::Streaming { .. } | Phase::AwaitingEnd { .. }
         );
+        if current && inner.owned_by(id) {
+            inner.follow.reports_speech = inner.follow.heard;
+        }
         let wanted = asks_back && current && !inner.follow.refused;
         if wanted && inner.owned_by(id) && self.offers_follow_up(&inner) {
             inner.arm();
@@ -167,11 +178,23 @@ impl Voice {
             Some("a timer rings")
         } else if self.playing() {
             Some("something else plays")
+        } else if !self.audible() {
+            Some("the sound is off")
         } else if !inner.has_ring() {
             Some("there is no ring")
         } else {
             None
         }
+    }
+
+    #[cfg(feature = "announce")]
+    fn audible(&self) -> bool {
+        self.speaker.get().is_some_and(|speaker| speaker.audible())
+    }
+
+    #[cfg(not(feature = "announce"))]
+    fn audible(&self) -> bool {
+        false
     }
 
     pub(super) fn follow_up_silent(
@@ -180,7 +203,12 @@ impl Voice {
         started: Instant,
         now: Instant,
     ) -> bool {
-        if inner.follow.listening != Some(inner.run) || now < started + self.timing.speech {
+        let limit = if inner.follow.reports_speech {
+            self.timing.speech
+        } else {
+            self.timing.unreported
+        };
+        if inner.follow.listening != Some(inner.run) || now < started + limit {
             return false;
         }
         inner.follow.listening = None;
