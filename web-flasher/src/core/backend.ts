@@ -1,3 +1,4 @@
+import type { First } from './bl2'
 import type { KeyMode } from './journal'
 import type { Port } from './od1'
 import type { UsbPipe } from './fastboot'
@@ -41,7 +42,23 @@ export interface Snapshot {
   unconfirmed: string[]
   mirror: 'none' | 'kept' | 'lost'
   kept: boolean
+  first: First | null
+  stamped: { label: string; sequence: number } | 'reported' | null
+  seen: 'none' | 'fastboot' | 'serial' | null
+  demo: Demo | null
 }
+
+export type Scenario = 'ready' | 'stamped' | 'copy-b-first'
+export type Trouble = 'cut' | 'flip' | 'copy-b'
+
+export interface Demo {
+  scenario: Scenario
+  trouble: Trouble | null
+  mac: string
+  published: { a: string; b: string }
+}
+
+export type Play = { do: 'files' } | { do: 'answer' } | { do: 'trouble'; trouble: Trouble | null } | { do: 'restart'; scenario: Scenario }
 
 export interface StepInput {
   confirm?: string[]
@@ -68,6 +85,7 @@ export type Action =
   | { type: 'back'; at: string }
   | { type: 'rollback'; at: string; input: StepInput }
   | { type: 'reveal' }
+  | { type: 'demo'; play: Play }
 
 export interface Backend {
   snapshot(): Snapshot

@@ -4,6 +4,7 @@ import { describe, expect, test } from 'vitest'
 import { sha } from '../../src/core/bytes'
 import { plan } from '../../src/core/plan'
 import { bytesSource } from '../../src/core/store'
+import type { Engine } from '../../src/core/engine'
 import type { Bench } from '../../testkit/node'
 import { doneSteps, orderOf } from '../../src/ui/rollback'
 import { isOld, pairStages, written } from './stages'
@@ -100,16 +101,28 @@ describe('an installation with a stamped pair', () => {
   })
 })
 
+const cutInside = async (bench: Bench, engine: Engine, volume: 'uboot_a' | 'uboot_b'): Promise<void> => {
+  const starts = bench.starts()
+  bench.faults({ tear: { volume } })
+  await expect(bench.drive(engine)).rejects.toMatchObject({ code: 'E_LINK' })
+  expect(readFileSync(join(bench.base, 'faults.json'), 'utf8')).toBe('{}')
+  expect(bench.starts()).toBe(starts + 1)
+  expect(engine.snapshot()).toMatchObject({ at: 'forward/uboot-a', started: true, link: 'none' })
+  expect(written(engine.snapshot().verified)).not.toContain('PAIR')
+  expect(['uboot_a', 'uboot_b'].filter((name) => bench.torn(name))).toEqual([volume])
+  const image = file(bench, `${volume}.fit`)
+  const left = bench.half(volume)
+  expect(left.subarray(0, image.length / 2).equals(image.subarray(0, image.length / 2))).toBe(true)
+  expect(left.subarray(image.length / 2).every((byte) => byte === 0xff)).toBe(true)
+  if (volume === 'uboot_a') expect(bench.volume('uboot_b').equals(bench.original('uboot_b'))).toBe(true)
+  else expect(bench.volume('uboot_a').equals(file(bench, 'uboot_a.fit'))).toBe(true)
+}
+
 describe('a power cut while the pair is written', () => {
   for (const volume of ['uboot_a', 'uboot_b'] as const) {
     test(`during ${volume}: the step is repeated`, async () => {
       const bench = from('attach-4')
-      bench.faults({ tear: { volume } })
-      const engine = await bench.engine()
-      await expect(bench.drive(engine)).rejects.toMatchObject({ code: 'E_LINK' })
-      expect(engine.snapshot().at).toBe('forward/uboot-a')
-      expect(engine.snapshot().started).toBe(true)
-      expect(bench.torn(volume)).toBe(true)
+      await cutInside(bench, await bench.engine(), volume)
       const again = await bench.engine()
       expect(again.snapshot().started).toBe(true)
       await bench.drive(again)
@@ -119,9 +132,7 @@ describe('a power cut while the pair is written', () => {
 
     test(`during ${volume}: the way back begins with the copy that is not whole`, async () => {
       const bench = from('attach-4')
-      bench.faults({ tear: { volume } })
-      const engine = await bench.engine()
-      await expect(bench.drive(engine)).rejects.toMatchObject({ code: 'E_LINK' })
+      await cutInside(bench, await bench.engine(), volume)
       const again = await bench.engine()
       await bench.goBack(again)
       const { verified, rollback } = again.snapshot()

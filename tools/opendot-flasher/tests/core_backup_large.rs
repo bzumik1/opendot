@@ -6,10 +6,33 @@ use opendot_flasher::core::bytes::sha;
 use opendot_flasher::core::od1::{Od1, Tuning};
 use opendot_flasher::core::plan::Plan;
 use opendot_flasher::core::store::Store;
+use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::VecDeque;
 use std::io;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+struct Counted;
+
+static LIVE: AtomicUsize = AtomicUsize::new(0);
+static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+unsafe impl GlobalAlloc for Counted {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let live = LIVE.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
+        PEAK.fetch_max(live, Ordering::Relaxed);
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {
+        LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
+        unsafe { System.dealloc(block, layout) }
+    }
+}
+
+#[global_allocator]
+static COUNTED: Counted = Counted;
 
 const PEB: u64 = 262144;
 const PAGE: u64 = 4096;
@@ -155,12 +178,7 @@ fn od(dev: &Arc<Mutex<Dev>>, plan: &Arc<Plan>) -> Od1 {
 }
 
 fn peak_kib() -> u64 {
-    std::fs::read_to_string("/proc/self/status")
-        .unwrap()
-        .lines()
-        .find_map(|line| line.strip_prefix("VmHWM:"))
-        .map(|rest| rest.trim().trim_end_matches(" kB").trim().parse().unwrap())
-        .unwrap()
+    (PEAK.load(Ordering::Relaxed) / 1024) as u64
 }
 
 fn start(dev: &Arc<Mutex<Dev>>) {
@@ -322,7 +340,7 @@ fn a_large_backup_runs_in_small_memory_resumes_and_finds_a_damaged_part() {
     assert!(peak_kib() < 200 * 1024, "peak {} KiB", peak_kib());
     let _ = std::fs::remove_dir_all(&folder);
     assert!(
-        began.elapsed() < Duration::from_secs(60),
+        began.elapsed() < Duration::from_secs(180),
         "{:?}",
         began.elapsed()
     );

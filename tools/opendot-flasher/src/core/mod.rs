@@ -1,4 +1,5 @@
 pub mod backup;
+pub mod bl2;
 pub mod bytes;
 pub mod engine;
 pub mod fastboot;

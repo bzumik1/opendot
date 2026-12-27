@@ -55,7 +55,7 @@ export const structure = async (page: Page): Promise<string[]> =>
         }
       }
     }
-    if (document.querySelectorAll('[style]').length > 0) problems.push('inline style attribute')
+    if (document.querySelectorAll('[style]:not([style=""])').length > 0) problems.push('inline style attribute')
     if (document.querySelectorAll('script:not([src])').length > 0) problems.push('inline script')
     return problems
   })
@@ -83,7 +83,7 @@ export const ratio = (a: string, b: string): number => {
 
 const PAIRS: [string, string][] = [
   ['--fg', '--bg'], ['--fg', '--panel'], ['--muted', '--bg'], ['--muted', '--panel'], ['--accent', '--bg'], ['--accent', '--panel'],
-  ['--accent-fg', '--accent'], ['--alarm-fg', '--alarm'], ['--ok', '--bg'], ['--ok', '--panel'], ['--warn', '--panel'], ['--fg', '--code'],
+  ['--accent-fg', '--accent'], ['--alarm-fg', '--alarm'], ['--ok', '--bg'], ['--ok', '--panel'], ['--bad', '--panel'], ['--warn', '--panel'], ['--fg', '--code'],
 ]
 
 export const contrast = async (page: Page): Promise<string[]> => {

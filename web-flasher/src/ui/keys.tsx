@@ -3,6 +3,7 @@ import { useState } from 'preact/hooks'
 import type { KeyMode } from '../core/journal'
 import { Button, Command, Field, FilePick, Heading } from './kit'
 import { fileSource } from './format'
+import { DemoFiles, DemoMac } from './demo'
 import { useApp } from './hooks'
 import { t } from './text'
 
@@ -59,6 +60,7 @@ export const Keys = (): JSX.Element => {
           </p>
           {chosen.devicePub ? <Command label={t.keys.devicePub} text={chosen.devicePub} /> : null}
           {chosen.devicePub ? <p class="help">{t.keys.devicePubHelp}</p> : null}
+          {chosen.mode !== 'no-updates' ? <DemoFiles /> : null}
           {chosen.mode === 'import' ? (
             <>
               <h3>{t.keys.importFiles}</h3>
@@ -84,6 +86,7 @@ export const Keys = (): JSX.Element => {
           ) : null}
           {chosen.mode === 'no-updates' ? <Field label={t.keys.approverLabel} value={approver} onInput={setApprover} mono /> : null}
           <FilePick label={t.keys.caChoose} disabled={busy} onFiles={single('stage/ha-ca.pem')} state={present('ha-ca.pem')} />
+          <DemoMac onFill={setMac} />
           <Field label={t.keys.mac} help={t.keys.macHelp} value={mac} onInput={setMac} />
           <Field label={t.keys.name} help={t.keys.nameHelp} value={name} onInput={setName} />
           <Button

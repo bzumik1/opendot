@@ -1,4 +1,4 @@
-use super::UDEV_HINT;
+use super::ACCESS_HINT;
 use crate::api::{Outcome, Stop, UsbPipe};
 use nusb::transfer::{Buffer, Bulk, In, Out, TransferError};
 use nusb::{Endpoint, Interface, MaybeFuture};
@@ -39,7 +39,7 @@ pub fn pick(candidates: &[Candidate]) -> Outcome<usize> {
         [] => Err(Stop::new(
             "E_LINK",
             format!(
-                "No Echo in U-Boot fastboot mode was found on USB (18d1:4ee0). Start the U-Boot of OpenDot from RAM with your own method, then try again. {UDEV_HINT}"
+                "No Echo in U-Boot fastboot mode was found on USB (18d1:4ee0). Start the U-Boot of OpenDot from RAM with your own method, then try again. {ACCESS_HINT}"
             ),
         )),
         [one] => Ok(*one),
@@ -60,19 +60,15 @@ pub struct Pipe {
 fn stop(error: impl std::fmt::Display, what: &str) -> Stop {
     let text = error.to_string();
     let hint = if text.to_lowercase().contains("permission") {
-        format!(" {UDEV_HINT}")
+        format!(" {ACCESS_HINT}")
     } else {
         String::new()
     };
     Stop::new("E_LINK", format!("{what}: {text}.{hint}"))
 }
 
-pub fn open_system() -> Outcome<Box<dyn UsbPipe>> {
-    let devices: Vec<nusb::DeviceInfo> = nusb::list_devices()
-        .wait()
-        .map_err(|error| stop(error, "The USB devices could not be listed"))?
-        .collect();
-    let candidates: Vec<Candidate> = devices
+fn candidates(devices: &[nusb::DeviceInfo]) -> Vec<Candidate> {
+    devices
         .iter()
         .map(|info| Candidate {
             vendor: info.vendor_id(),
@@ -89,7 +85,24 @@ pub fn open_system() -> Outcome<Box<dyn UsbPipe>> {
                 })
                 .collect(),
         })
+        .collect()
+}
+
+pub fn is_present() -> Option<bool> {
+    let devices: Vec<nusb::DeviceInfo> = nusb::list_devices().wait().ok()?.collect();
+    Some(
+        candidates(&devices)
+            .iter()
+            .any(|candidate| matching_interface(candidate).is_some()),
+    )
+}
+
+pub fn open_system() -> Outcome<Box<dyn UsbPipe>> {
+    let devices: Vec<nusb::DeviceInfo> = nusb::list_devices()
+        .wait()
+        .map_err(|error| stop(error, "The USB devices could not be listed"))?
         .collect();
+    let candidates = candidates(&devices);
     let index = pick(&candidates)?;
     let number = matching_interface(&candidates[index]).unwrap_or(0);
     let device = devices[index]

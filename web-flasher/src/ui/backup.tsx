@@ -12,6 +12,7 @@ export const Backup = (): JSX.Element => {
     <section class="panel" aria-labelledby="stage-title">
       <Heading>{t.backup.title}</Heading>
       <p>{t.backup.intro}</p>
+      {snap.stamped === 'reported' ? <p class="warning">{t.stamped.reported}</p> : null}
       <p class="help">{t.backup.resume}</p>
       <Button primary disabled={busy} onClick={() => void run({ type: 'step', at: snap.at, input: {} })}>
         {t.backup.start}
@@ -20,8 +21,37 @@ export const Backup = (): JSX.Element => {
   )
 }
 
+const Stamped = (props: { label: string; sequence: number }): JSX.Element => (
+  <section class="panel" aria-labelledby="stage-title">
+    <Heading>{t.stamped.title}</Heading>
+    <p class="note">{t.stamped.found(props.label, props.sequence)}</p>
+    <p>{t.stamped.why}</p>
+    <h3>{t.stamped.doneTitle}</h3>
+    <p>{t.stamped.done}</p>
+    <h3>{t.stamped.nextTitle}</h3>
+    <ol class="steps">
+      {t.stamped.next.map((line) => (
+        <li key={line}>{line}</li>
+      ))}
+    </ol>
+    <p>{t.stamped.leave}</p>
+  </section>
+)
+
+const CopyB = (): JSX.Element => (
+  <section class="panel" aria-labelledby="stage-title">
+    <Heading>{t.copyB.title}</Heading>
+    <p>{t.copyB.why}</p>
+    <h3>{t.stamped.doneTitle}</h3>
+    <p>{t.stamped.done}</p>
+    <p>{t.stamped.leave}</p>
+  </section>
+)
+
 export const Extract = (): JSX.Element => {
   const { snap, run, busy } = useApp()
+  if (snap.stamped !== null && snap.stamped !== 'reported') return <Stamped {...snap.stamped} />
+  if (snap.error?.code === 'E_BL2') return <CopyB />
   return (
     <section class="panel" aria-labelledby="stage-title">
       <Heading>{t.backup.extractTitle}</Heading>

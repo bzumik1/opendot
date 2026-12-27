@@ -44,6 +44,10 @@ pub fn blank() -> Snapshot {
         started: false,
         mirror: Mirror::None,
         kept: true,
+        first: None,
+        stamped: None,
+        seen: None,
+        demo: None,
     }
 }
 

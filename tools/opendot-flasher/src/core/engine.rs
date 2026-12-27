@@ -1,10 +1,11 @@
 use crate::api::{
     Action, Back, Backend, Busy, Hardware, KeyMode, KeyState, LinkKind, Mirror, Mode, Outcome,
-    Releases, Snapshot, StepInput, Stop,
+    Releases, Snapshot, Stamped, StepInput, Stop,
 };
 use crate::core::backup::{
     ecc_offsets, part_path, read_manifest, run_backup, ubi_source, verify_backup,
 };
+use crate::core::bl2::{First, first_copy};
 use crate::core::bytes::{clean, hex, is_hex, random, sha, text};
 use crate::core::fastboot::Fastboot;
 use crate::core::fdt::fdt_size;
@@ -268,6 +269,7 @@ struct Work {
     ui: Ui,
     shared: Arc<Shared>,
     kit_checked: bool,
+    stamped: Option<Stamped>,
     open_boot: Option<String>,
     present: Present,
     mirrored: bool,
@@ -276,6 +278,7 @@ struct Work {
 
 pub struct Engine {
     shared: Arc<Shared>,
+    hardware: Arc<dyn Hardware>,
     work: Mutex<Work>,
 }
 
@@ -322,7 +325,7 @@ impl Engine {
             plan,
             store,
             second,
-            hardware,
+            hardware: hardware.clone(),
             tuning,
             saved: journal.clone(),
             broken: false,
@@ -336,6 +339,7 @@ impl Engine {
             },
             shared: shared.clone(),
             kit_checked: false,
+            stamped: None,
             open_boot: None,
             present: Present::default(),
             mirrored: false,
@@ -349,8 +353,19 @@ impl Engine {
         work.changed();
         Ok(Engine {
             shared,
+            hardware,
             work: Mutex::new(work),
         })
+    }
+
+    pub fn look(&self) {
+        if self.shared.lock().0.busy.is_some() {
+            return;
+        }
+        let seen = self.hardware.seen();
+        if self.shared.lock().0.seen != seen {
+            self.shared.update(|snapshot| snapshot.seen = seen);
+        }
     }
 
     fn exclusive<T>(&self, label: &str, job: impl FnOnce(&mut Work) -> Outcome<T>) -> Outcome<T> {
@@ -397,6 +412,10 @@ fn placeholder() -> Snapshot {
         started: false,
         mirror: Mirror::None,
         kept: true,
+        first: None,
+        stamped: None,
+        seen: None,
+        demo: None,
     }
 }
 
@@ -470,6 +489,7 @@ impl Work {
 
     fn build(&self) -> Snapshot {
         let journal = &self.journal;
+        let seen = self.shared.lock().0.seen;
         Snapshot {
             version: 1,
             host: "companion",
@@ -513,6 +533,10 @@ impl Work {
                 Mirror::Lost
             },
             kept: true,
+            first: journal.first,
+            stamped: self.stamped.clone(),
+            seen,
+            demo: None,
         }
     }
 
@@ -878,6 +902,10 @@ impl Work {
                 let data = self.store.load("keys/stage/api.key", Some(256))?;
                 Ok(Some(read_api_key(&data)?.1))
             }
+            Action::Demo { .. } => Err(Stop::new(
+                "E_STATE",
+                "Only the demo can do this. Start the program with --demo.",
+            )),
         }
     }
 
@@ -1136,6 +1164,11 @@ impl Work {
             .as_ref()
             .ok_or_else(|| plain("this step has no expectation"))?;
         let report = self.judge(step.cold, expect, input)?;
+        if step.id == "baseline" && report.uboot.is_some() {
+            self.stamped = Some(Stamped::Reported("reported"));
+            self.ui
+                .note("This Echo already starts with a stamped OpenDot U-Boot");
+        }
         self.journal.reports.push(ReportEntry {
             step: step.id.clone(),
             boot: report.boot,
@@ -1379,6 +1412,7 @@ impl Work {
         })?;
         let source = ubi_source(&plan, &store, &manifest)?;
         let mut volumes: BTreeMap<String, String> = BTreeMap::new();
+        let mut first = First::Unclear;
         let scanned = (|| -> Outcome<()> {
             let map = scan_ubi(&plan, &source, &ecc_offsets(&plan, &manifest))?;
             let mut shapes: BTreeMap<String, (Vec<u8>, usize)> = BTreeMap::new();
@@ -1399,6 +1433,7 @@ impl Work {
                 volumes.insert(volume.name.clone(), done.sha256);
                 shapes.insert(volume.name.clone(), (head.unwrap_or_default(), done.used));
             }
+            first = first_copy(shapes.get("misc").map_or(&[], |(head, _)| head));
             for name in &plan.writable {
                 let (head, used) = shapes
                     .get(name)
@@ -1450,6 +1485,25 @@ impl Work {
         if self.journal.idme_peb.is_none() {
             return Err(refuse("The identity volume is empty."));
         }
+        let halves = [
+            store.load("old/uboot_a", None)?,
+            store.load("old/uboot_b", None)?,
+        ];
+        self.stamped = None;
+        if let Ok((own, _)) = inspect_pair(&plan, &halves[0], &halves[1]) {
+            let stop = Stop::new(
+                "E_STAMPED",
+                format!(
+                    "Both U-Boot copies of this Echo already hold the stamped OpenDot build {}, sequence {}. This kit can only bring back the first U-Boot of a new unit, so it writes nothing here. The backup is complete and stays. Update this Echo over Wi-Fi.",
+                    own.label, own.sequence
+                ),
+            );
+            self.stamped = Some(Stamped::Pair {
+                label: own.label,
+                sequence: own.sequence,
+            });
+            return Err(stop);
+        }
         for slot in ["a", "b"] {
             let entry = self.file(&format!("old/uboot_{slot}"))?;
             if !plan.known_uboot.contains(&entry.sha256) {
@@ -1469,6 +1523,17 @@ impl Work {
                 )));
             }
         }
+        if first == First::B {
+            return Err(Stop::new(
+                "E_BL2",
+                "The first start program of this Echo (BL2) is set to begin with copy B of U-Boot. The installation has to prove copy A first, so it cannot be done safely on this Echo. Nothing was written.",
+            ));
+        }
+        self.ui.note(if first == First::A {
+            "BL2 is set to begin with copy A of U-Boot"
+        } else {
+            "The backup does not show for certain which copy of U-Boot BL2 begins with. The first cold start with the new U-Boot proves it"
+        });
         let Some(found) = read_record(&store.load("old/cache", None)?, plan.leb()) else {
             return Err(refuse(
                 "The slot record is missing or its two copies differ.",
@@ -1509,6 +1574,7 @@ impl Work {
         }
         let unchanged = self.journal.resume.is_some();
         self.journal.volumes = volumes;
+        self.journal.first = Some(first);
         self.kit_checked = false;
         if unchanged {
             let resume = self.journal.resume.take().unwrap_or(0);
@@ -2269,6 +2335,22 @@ impl Work {
         Ok((od.path(name), entry))
     }
 
+    fn same_choice(&mut self) -> Outcome<()> {
+        let sum = self
+            .journal
+            .volumes
+            .get("misc")
+            .cloned()
+            .unwrap_or_default();
+        if self.journal.started || self.holds("misc", &sum)? {
+            return Ok(());
+        }
+        Err(Stop::new(
+            "E_FLASHSTATE",
+            "misc, which tells BL2 the copy of U-Boot to begin with, is not the one of the backup any more. No U-Boot was written. Use the way back.",
+        ))
+    }
+
     fn write(&mut self, step: &Step) -> Outcome<()> {
         let volume = step.volume.clone().unwrap_or_default();
         let path = step.file.clone().unwrap_or_default();
@@ -2276,6 +2358,9 @@ impl Work {
         let entry = self.file(&path)?;
         if volume.starts_with("uboot_") {
             inspect_single(&self.plan, &self.whole(&path)?)?;
+        }
+        if volume.starts_with("uboot_") {
+            self.same_choice()?;
         }
         let done = Self::proof(&volume, entry.bytes, &entry.sha256);
         if !(self.journal.started && self.holds(&volume, &entry.full)?) {
@@ -2326,6 +2411,7 @@ impl Work {
         );
         let mut wanted = Vec::new();
         if writing {
+            self.same_choice()?;
             self.journal.started = true;
             self.persist()?;
             wanted.push(Self::proof("uboot_a", a.bytes, &a.sha256));

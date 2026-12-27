@@ -117,7 +117,7 @@ do_put() {
 	restore() {
 		[ -z "$saved" ] || busybox stty "$saved" 2> /dev/null
 	}
-	trap 'restore; rm -f "$D/part"' EXIT
+	trap 'trap "" HUP INT TERM; restore; rm -f "$D/part"' EXIT
 	trap 'exit 1' HUP INT TERM
 	[ -z "$saved" ] || busybox stty -echo -icanon min 0 time 255
 	reply READY

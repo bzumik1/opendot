@@ -56,6 +56,8 @@ test('stage 1 works with the keyboard alone', async ({ page }) => {
   const first = await page.evaluate(() => document.activeElement?.textContent ?? '')
   expect(first.toLowerCase()).toContain('skip')
   await page.keyboard.press('Tab')
+  await expect(page.getByRole('button', { name: 'Help and recovery' })).toBeFocused()
+  await page.keyboard.press('Tab')
   await expect(page.getByRole('button', { name: 'Choose a folder for this session' })).toBeFocused()
   await page.keyboard.press('Enter')
   await expect(page.locator('#stage-title')).toHaveText('Confirm that everything is ready')

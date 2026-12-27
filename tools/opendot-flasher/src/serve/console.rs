@@ -20,7 +20,8 @@ pub fn present_code(
     match launcher.open(&url) {
         Ok(()) => writeln!(
             out,
-            "The page is open in your browser. If it is not, press Enter to see a link."
+            "The page is open in your browser at http://127.0.0.1:{}. If it is not, press Enter to see a link.",
+            server.port()
         ),
         Err(_) => print_link(&url, out),
     }
@@ -70,6 +71,7 @@ pub fn run(
     signal::install();
     signal::reset();
     present_code(server, launcher, out)?;
+    writeln!(out, "Keep this window open. Press Ctrl-C to end.")?;
     let mut warned = false;
     loop {
         match enter.recv_timeout(Duration::from_millis(200)) {

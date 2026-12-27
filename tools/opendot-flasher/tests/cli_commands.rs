@@ -63,6 +63,12 @@ fn parse_accepts_the_documented_forms() {
     assert!(
         matches!(cli::parse(&words("--port 4000")).unwrap(), Command::Serve(options) if options.port == 4000)
     );
+    assert!(
+        matches!(cli::parse(&words("--no-open")).unwrap(), Command::Serve(options) if options.no_open)
+    );
+    assert!(
+        matches!(cli::parse(&words("--demo --no-open --port 4000")).unwrap(), Command::Demo(options) if options.no_open && options.port == 4000)
+    );
     assert!(matches!(
         cli::parse(&words("--cli")).unwrap(),
         Command::Guided(_)
@@ -125,6 +131,14 @@ fn parse_refuses_bad_input() {
         "record --seq 1 --active a",
         "record --seq 1 --active a one two",
         "--session",
+        "--demo --session s",
+        "--demo --copy-to s",
+        "--demo --flasher f",
+        "--demo --cli",
+        "--cli --demo",
+        "rollback --demo",
+        "--cli --no-open",
+        "status --no-open",
     ] {
         assert!(cli::parse(&words(bad)).is_err(), "{bad}");
     }

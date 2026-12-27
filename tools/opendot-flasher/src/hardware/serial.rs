@@ -1,4 +1,4 @@
-use super::UDEV_HINT;
+use super::ACCESS_HINT;
 use crate::api::{Outcome, Port, Stop};
 use std::fs;
 use std::io::{self, Read, Write};
@@ -51,10 +51,12 @@ fn find_system() -> io::Result<Vec<PathBuf>> {
     let mut found = Vec::new();
     if let Ok(ports) = serialport::available_ports() {
         for port in ports {
-            if let serialport::SerialPortType::UsbPort(info) = port.port_type {
-                if info.vid == VENDOR && info.pid == PRODUCT && port.port_name.contains("/cu.") {
-                    found.push(PathBuf::from(port.port_name));
-                }
+            if let serialport::SerialPortType::UsbPort(info) = port.port_type
+                && info.vid == VENDOR
+                && info.pid == PRODUCT
+                && port.port_name.contains("/cu.")
+            {
+                found.push(PathBuf::from(port.port_name));
             }
         }
     }
@@ -67,12 +69,16 @@ fn find_system() -> io::Result<Vec<PathBuf>> {
     find_in_sysfs(Path::new("/sys"), Path::new("/dev"))
 }
 
+pub fn is_present() -> Option<bool> {
+    find_system().ok().map(|found| !found.is_empty())
+}
+
 pub fn choose(mut found: Vec<PathBuf>) -> Outcome<PathBuf> {
     match found.len() {
         0 => Err(Stop::new(
             "E_LINK",
             format!(
-                "No serial port of the flasher was found. The Echo shows one only after the flasher has been loaded. {UDEV_HINT}"
+                "No serial port of the flasher was found. The Echo shows one only after the flasher has been loaded. {ACCESS_HINT}"
             ),
         )),
         1 => Ok(found.remove(0)),
@@ -98,8 +104,12 @@ pub struct Serial {
 }
 
 pub fn open_path(path: &Path) -> Outcome<Box<dyn Port>> {
+    open_at(path, BAUD)
+}
+
+pub fn open_at(path: &Path, baud: u32) -> Outcome<Box<dyn Port>> {
     let name = path.to_string_lossy().into_owned();
-    let port = serialport::new(name, BAUD)
+    let port = serialport::new(name, baud)
         .data_bits(serialport::DataBits::Eight)
         .parity(serialport::Parity::None)
         .stop_bits(serialport::StopBits::One)
@@ -124,7 +134,7 @@ fn open_error(error: &serialport::Error) -> Stop {
     if denied {
         Stop::new(
             "E_LINK",
-            format!("The serial port may not be opened by this user. {UDEV_HINT}"),
+            format!("The serial port may not be opened by this user. {ACCESS_HINT}"),
         )
     } else if busy {
         Stop::new(
@@ -145,8 +155,7 @@ impl Port for Serial {
         self.port
             .set_timeout(Duration::from_secs(10))
             .map_err(io::Error::from)?;
-        self.port.write_all(data)?;
-        self.port.flush()
+        self.port.write_all(data)
     }
 
     fn receive(&mut self, buffer: &mut [u8], limit: Duration) -> io::Result<usize> {

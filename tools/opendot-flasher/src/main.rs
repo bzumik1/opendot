@@ -1,9 +1,11 @@
-use opendot_flasher::api::{Backend, Stop};
+use opendot_flasher::api::{Backend, Scenario, Stop};
 use opendot_flasher::cli::{self, Command, Io, Options};
+use opendot_flasher::core::engine::Engine;
+use opendot_flasher::demo::{Demo, DemoWifi, PACE};
 use opendot_flasher::hardware::SystemHardware;
 use opendot_flasher::real::{self, Paths};
 use opendot_flasher::serve::assets::Assets;
-use opendot_flasher::serve::browser::{Launcher, SystemBrowser};
+use opendot_flasher::serve::browser::{Launcher, NoBrowser, SystemBrowser};
 use opendot_flasher::serve::{Config, Limits, Server, Wifi, console};
 use std::io::{self, IsTerminal};
 use std::os::unix::fs::DirBuilderExt;
@@ -38,7 +40,7 @@ fn session_dir(options: &Options) -> Result<PathBuf, Stop> {
     Ok(dir)
 }
 
-fn backend(options: &Options) -> Result<Arc<dyn Backend>, Stop> {
+fn engine(options: &Options) -> Result<Arc<Engine>, Stop> {
     let paths = Paths {
         session: session_dir(options)?,
         second: options.copy_to.clone(),
@@ -71,30 +73,58 @@ fn with_io<T>(work: impl FnOnce(&mut Io) -> Result<T, Stop>) -> Result<T, Stop> 
     work(&mut io)
 }
 
-fn serve(options: &Options) -> Result<(), Stop> {
+fn page(
+    options: &Options,
+    backend: Arc<dyn Backend>,
+    wifi: Option<Arc<dyn Wifi>>,
+) -> Result<console::End, Stop> {
     let assets = Assets::embedded()
         .ok_or_else(|| Stop::new("E_UI", opendot_flasher::serve::assets::BUILD_HELP))?;
     let config = Config {
         port: options.port,
-        backend: backend(options)?,
+        backend,
         assets,
-        wifi: wifi(),
+        wifi,
         limits: Limits::default(),
     };
     let mut server = Server::start(config)
         .map_err(|error| Stop::new("E_SERVE", format!("The server could not start: {error}")))?;
     let enter = console::enter_keys();
-    let browser = SystemBrowser::default();
+    let browser: Box<dyn Launcher> = if options.no_open {
+        Box::new(NoBrowser)
+    } else {
+        Box::new(SystemBrowser::default())
+    };
     let mut out = io::stdout();
-    let result = console::run(&server, &browser, &enter, &mut out);
+    let result = console::run(&server, browser.as_ref(), &enter, &mut out);
     browser.close();
-    if matches!(result, Ok(console::End::Forced)) {
+    if !matches!(result, Ok(console::End::Forced)) {
+        server.stop();
+    }
+    result.map_err(|error| Stop::new("E_SERVE", error.to_string()))
+}
+
+fn ended(end: console::End) {
+    if end == console::End::Forced {
         std::process::exit(130);
     }
-    server.stop();
-    result
-        .map(|_| ())
-        .map_err(|error| Stop::new("E_SERVE", error.to_string()))
+}
+
+fn serve(options: &Options) -> Result<(), Stop> {
+    let engine = engine(options)?;
+    real::watch(&engine);
+    page(options, engine, wifi()).map(ended)
+}
+
+fn demo(options: &Options) -> Result<(), Stop> {
+    println!(
+        "Demo: the Echo is simulated. No USB, serial port or Bluetooth is used, and nothing is kept."
+    );
+    let demo = Arc::new(Demo::open(&std::env::temp_dir(), PACE, Scenario::Ready)?);
+    let wifi: Arc<dyn Wifi> = Arc::new(DemoWifi { pace: PACE });
+    let end = page(options, demo.clone(), Some(wifi));
+    demo.close();
+    end.map(ended)
 }
 
 fn run(command: Command) -> Result<(), Stop> {
@@ -104,14 +134,15 @@ fn run(command: Command) -> Result<(), Stop> {
             Ok(())
         }
         Command::Serve(options) => serve(&options),
+        Command::Demo(options) => demo(&options),
         Command::Guided(options) => {
-            let backend = backend(&options)?;
+            let engine = engine(&options)?;
             let provider = wifi();
-            with_io(|io| cli::guided(backend.as_ref(), provider.as_deref(), &options, io))
+            with_io(|io| cli::guided(engine.as_ref(), provider.as_deref(), &options, io))
         }
         Command::Rollback(options) => {
-            let backend = backend(&options)?;
-            with_io(|io| cli::rollback(backend.as_ref(), &options, io))
+            let engine = engine(&options)?;
+            with_io(|io| cli::rollback(engine.as_ref(), &options, io))
         }
         Command::Status(options) => {
             let dir = session_dir(&options)?;

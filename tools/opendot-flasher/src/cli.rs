@@ -25,7 +25,8 @@ const REPORT: &str = include_str!(concat!(
 pub const HELP: &str = "OpenDot flasher
 
 Usage:
-  opendot-flasher [serve] [--port N] [--session DIR] [--copy-to DIR]
+  opendot-flasher [serve] [--port N] [--no-open] [--session DIR] [--copy-to DIR]
+  opendot-flasher --demo [--port N] [--no-open]
   opendot-flasher --cli [options]
   opendot-flasher status --session DIR
   opendot-flasher verify-backup --session DIR
@@ -33,7 +34,12 @@ Usage:
   opendot-flasher wifi
   opendot-flasher rollback [options]
 
+With no arguments the page opens in your browser. It is served only to this computer.
+
 Options:
+  --demo           try the page with a simulated Echo: no USB, serial port or Bluetooth
+                   is used, and the files of the demo are removed when it ends
+  --no-open        print the link instead of opening the browser
   --session DIR    folder that holds the backup and the state of this install
   --copy-to DIR    second folder for a copy of the backup
   --flasher FILE   flasher image
@@ -47,6 +53,18 @@ Options:
   --help           this text
 ";
 
+const FILE_OPTIONS: [&str; 9] = [
+    "--session",
+    "--copy-to",
+    "--flasher",
+    "--package",
+    "--approved",
+    "--uboot",
+    "--uboot-a",
+    "--uboot-b",
+    "--keys",
+];
+
 #[derive(Debug, Default, Clone)]
 pub struct Options {
     pub session: Option<PathBuf>,
@@ -59,6 +77,7 @@ pub struct Options {
     pub uboot_b: Option<PathBuf>,
     pub keys: Option<PathBuf>,
     pub port: u16,
+    pub no_open: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +92,7 @@ pub struct RecordArgs {
 #[derive(Debug, Clone)]
 pub enum Command {
     Serve(Options),
+    Demo(Options),
     Guided(Options),
     Rollback(Options),
     Status(Options),
@@ -99,6 +119,8 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         }
     }
     let mut options = Options::default();
+    let mut demo = false;
+    let mut files = false;
     let mut seq = None;
     let mut active = None;
     let mut system_a = None;
@@ -111,8 +133,11 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
                 .cloned()
                 .ok_or_else(|| format!("{label} needs a value"))
         };
+        files |= FILE_OPTIONS.contains(&word.as_str());
         match word.as_str() {
             "--help" | "-h" => return Ok(Command::Help),
+            "--demo" => demo = true,
+            "--no-open" => options.no_open = true,
             "--session" => options.session = Some(PathBuf::from(value("--session")?)),
             "--copy-to" => options.copy_to = Some(PathBuf::from(value("--copy-to")?)),
             "--flasher" => options.flasher = Some(PathBuf::from(value("--flasher")?)),
@@ -147,10 +172,23 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             None => Ok(()),
         }
     };
+    if demo && (name != "serve" || files) {
+        return Err(
+            "--demo runs on its own with the page. It goes only with --port and --no-open."
+                .to_owned(),
+        );
+    }
+    if options.no_open && name != "serve" {
+        return Err("--no-open is only for the page".to_owned());
+    }
     match name {
         "serve" => {
             plain(&rest)?;
-            Ok(Command::Serve(options))
+            Ok(if demo {
+                Command::Demo(options)
+            } else {
+                Command::Serve(options)
+            })
         }
         "cli" => {
             plain(&rest)?;

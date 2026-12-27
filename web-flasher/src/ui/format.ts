@@ -21,15 +21,6 @@ export const relative = (file: File): string => {
   return at < 0 ? path : path.slice(at + 1)
 }
 
-export const releaseRole = (path: string, allowed: readonly string[]): string | null => {
-  const parts = path.split('/')
-  if (parts.length === 1 && parts[0] === 'SHA256SUMS') return 'package/SHA256SUMS'
-  if (parts.length === 2 && /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(parts[0] as string) && allowed.includes(parts[1] as string)) {
-    return `package/${path}`
-  }
-  return null
-}
-
 export const errorOf = (error: unknown): { code: string; text: string } => {
   const found = error as { code?: unknown; message?: unknown; text?: unknown } | null
   const code = typeof found?.code === 'string' ? found.code : 'E_UNEXPECTED'

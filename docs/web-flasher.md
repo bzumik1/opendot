@@ -27,13 +27,23 @@ The tool contains no BootROM exploit, no secure boot bypass, no vendor download 
 
 ## Quick start
 
+### Try it first, without an Echo
+
+```sh
+tools/opendot-flasher/install.sh --demo
+```
+
+This opens the whole installer with a simulated Echo ([Demo](#demo)). It uses no USB, serial port or Bluetooth.
+
 ### Companion (recommended, every browser)
 
 ```sh
 tools/opendot-flasher/install.sh
 ```
 
-The script builds the page and the program from this checkout with your own `cargo` and `npm`, starts the program and opens the page. The build downloads the libraries and build tools that `Cargo.lock` and `package-lock.json` name, with their checksums, but runs no install script of an npm package. When the sources have changed, the next start builds again; `--rebuild` does it at once. The script never uses `sudo`. On Linux, `install.sh --udev` prints the udev rule that lets your account use the Echo, and the commands to install it.
+The script builds the page and the program from this checkout with your own `cargo` and `npm`, starts the program and opens the page. The build downloads the libraries and build tools that `Cargo.lock` and `package-lock.json` name, with their checksums, but runs no install script of an npm package. When the sources have changed, the next start builds again; `--rebuild` does it at once. The script never uses `sudo`. It needs Rust and Node.js; on macOS also the command line tools of Xcode (`xcode-select --install`), and no driver. On Linux, `install.sh --udev` prints the udev rule that lets your account use the Echo, and the commands to install it.
+
+The program opens the page in the default browser and prints its link. `--no-open` only prints the link. Keep the terminal window open; Ctrl-C there ends the program. If a write runs, the first Ctrl-C only warns.
 
 For a real installation prefer the companion over the direct mode: it goes on when the tab sleeps or closes, it writes files with `fsync`, and it needs nothing from the browser.
 
@@ -73,16 +83,41 @@ While `serve` runs, Enter in its terminal shows a new link with a fresh code, fo
 
 ### The session
 
-1. **Hardware and safety.** Checklist, browser check, and a first report from the running Echo.
+1. **Hardware and safety.** Checklist, a check of this computer and browser, and a first report from the running Echo.
 2. **Connect.** Read-only fastboot checks, then the flasher image starts from RAM.
 3. **Backup.** The whole NAND with OOB. It cannot be skipped.
-4. **Release.** Every file is checked against `SHA256SUMS` and the signed list.
+4. **Release.** Drop one folder; every file is checked against `SHA256SUMS` and the signed list ([The release folder](#the-release-folder)).
 5. **Keys.** Keys for this Echo are made on your computer.
-6. **Install.** Slot B, proof, slot A, proof, then U-Boot: the first copy, proof, the second copy; or both copies of a stamped pair, then the proof.
+6. **Install.** Slot B, proof, slot A, proof, then U-Boot: the first copy, proof, the second copy; or both copies of a stamped pair, then the proof. Directly before the first step that can write, the page shows once more what it is about to use and where the backup is, and asks for three confirmations.
 7. **Go back.** One button starts it, at any time after the flash was first opened. Before that nothing was written, so there is nothing to bring back.
 8. **Wi-Fi and Home Assistant.**
 
 You can stop at any point where no write runs. The state is in the session folder; open the same folder to go on.
+
+### Help and recovery
+
+The button at the top of every page opens a page that says what has been written so far, what to do for each thing you may see (the tool stopped, the Echo lost its power, it does not start, copy B started, the page was closed, the Echo is not found), and what this tool cannot repair. As soon as a way back exists, it leads there with one more click.
+
+The companion looks every 1.5 seconds which of the two devices is on USB, U-Boot (`18d1:4ee0`) or the flasher (`0525:a4a7`). It only reads the list of the system and opens nothing. The page shows the result next to the connect button. If a write was interrupted and the Echo is back in U-Boot, it has restarted: the page then asks for a new start of the flasher instead of a connection to the running one. The direct mode cannot look without asking, so there you decide.
+
+"Log and session report" at the bottom shows the messages of the session and saves them as a text file, with the place in the plan, the checks passed and the last error. Keys and passwords never reach the log; the page also removes the Wi-Fi address, the nonce and folder names from the file. It is made on your computer and sent nowhere.
+
+### The release folder
+
+Drop the folder on the page or choose it. These files get their place by name; everything else in the folder is only counted:
+
+| File | Used as |
+|---|---|
+| `SHA256SUMS` with one folder per build | the release |
+| `approved` | the signed list of approved builds |
+| `uboot_a.fit` and `uboot_b.fit` | a stamped pair |
+| `uboot.fit` or `uboot` | one U-Boot file for both copies |
+| `opendot-usb-flasher.itb` | the flasher image |
+| `SET.sha256` | the list of the whole [signing set](signing-ceremony.md) |
+
+The page does not guess: a file that is there twice, half a pair, a release with a missing file or two releases in one folder are named, and that part is not taken. The files can also be chosen one by one.
+
+The U-Boot values must come from another place than the folder. There are two ways: copy the SHA-256 values from the page of the release, or, for a folder with `SET.sha256`, type the one value from paper. The page then checks `SET.sha256` against it and every file it uses against that list, and only then fills in the U-Boot values. In both cases you confirm where the value came from, and the engine compares it again with the bytes it is about to write. This loader only fills in the form; each check of the engine stays as it is.
 
 If the flasher already runs, for example after a pulled cable or a lost tab, choose "Connect to the running flasher" in step 2. Fastboot is not needed then.
 
@@ -92,18 +127,26 @@ A browser without folder access can only offer downloads, and it does not tell t
 
 The journal is kept in the storage of this browser (IndexedDB) after every change. It holds hashes and the position in the plan, no keys. It is also a file: before the first command that can write to the Echo, and again before `provision`, the current `opendot--session-NNNN.json` must be on the disk and chosen again. To go on later, choose all `opendot--…` files under "Files of an earlier session". The highest number wins, and a newer journal in the browser wins over an older file. If the browser has lost its data, the file alone leads back to the way back.
 
+## Demo
+
+`opendot-flasher --demo` runs the real program, page, server and engine with an Echo that exists only in memory. It makes its own backup, release and keys in a new folder under the temporary directory and removes that folder at the end. The program cannot open a USB device, a serial port or Bluetooth in this mode, and `--demo` refuses every option that names a file or a session. A line at the top of the page says that it is a demo, and the session report says so too.
+
+Where a real session needs your files or an answer from the Echo, a button gives the sample. "Try another situation" chooses what goes wrong next: the power fails in the middle of a write, a write reads back wrong, or the Echo starts copy B of U-Boot. It also starts the demo again with an Echo that this tool refuses: one with the stamped U-Boot, or one that begins with copy B.
+
+The demo shows the steps and the texts. It proves nothing about a real Echo, and its speed says nothing about a real installation.
+
 ## What works where
 
-| | Chrome, Edge (computer) | Safari, Firefox | Companion on Linux | Companion on macOS | Companion on Windows |
+| | Chrome, Edge (computer) | Safari, Firefox | Companion on Linux | Companion on macOS (Apple silicon) | Companion on Windows |
 |---|---|---|---|---|---|
-| Fastboot over USB | yes; Windows needs the WinUSB driver, Linux the udev rule | no | yes, with the udev rule | built for it, not run | not supported |
-| Serial console | yes | no | yes | built for it, not run | not supported |
+| Fastboot over USB | yes; Windows needs the WinUSB driver, Linux the udev rule | no | yes, with the udev rule | yes, not run with a device | not supported |
+| Serial console | yes | no | yes | yes, tested with a pseudo terminal only | not supported |
 | Backup to a folder | yes | no | yes, with `fsync` | yes | not supported |
 | Backup by downloads | yes, each file must be chosen again and is hashed | no | not needed | not needed | not supported |
 | Wi-Fi over Bluetooth | yes; on Linux it depends on the Chrome build | no | yes, tested with a simulated radio only | built for it, not run | not supported |
 | Goes on when the tab closes | the write on the Echo does, the session waits | – | yes | yes | – |
 
-Phones are not supported in either mode. "Built for it, not run" means that no macOS machine was available for a test.
+Phones are not supported in either mode. On macOS all suites below have run, with the simulator in place of the Echo; the USB, serial and Bluetooth parts have not met a device there. The first use of Bluetooth makes macOS ask for a permission for the terminal program that started the companion.
 
 The released image does not start the [Improv service](improv-ble.md) yet, so the Wi-Fi step is optional and says so.
 
@@ -147,7 +190,14 @@ What a report cannot prove:
 - **That the power was off.** It proves a new boot of the expected slot, not that you pulled the plug instead of restarting. The page asks for ten seconds without power, and that part is your word.
 - **That the new U-Boot build starts from NAND.** The `dryrun` step starts a U-Boot from RAM and reads its slot decision. It shows that the decision is right for the present record; it does not show that the RAM copy is the same build as the container that is written next. The proof for the written copy is `fit-1` to `fit-3`. With a single file `uboot_b` keeps the old build until they pass. With a pair both copies are new by then.
 - **That copy B of a pair starts.** The stamp in the report names the copy that started. The plan expects copy A, and copy B is only read back.
-- **Why copy B of a pair started.** BL2 chooses the copy from its own record in `misc`. Neither `write-pair` nor this tool reads that record first. If copy B starts, copy A may be broken, or this Echo may be set to begin with copy B. How BL2 chooses is still open (question Q5 in [mainline-uboot.md](mainline-uboot.md#8-open-questions)). The checkpoint stops in both cases. In the RAM flasher `opendot-flash block status UNIT_SHA256`, after `detach` and with the SHA-256 of `idme_nand` that also `attach` takes, prints which copy BL2 looks at first; look there before you write U-Boot again.
+- **Why copy B of a pair started.** BL2 chooses the copy from its own record in `misc`. The tool reads that record from the backup ([below](#echos-that-the-tool-refuses)), but it knows its meaning only from reading BL2, not from a test. If copy B starts all the same, copy A may be broken, or the record means something else. How BL2 chooses is still open (question Q5 in [mainline-uboot.md](mainline-uboot.md#8-open-questions)). The checkpoint stops with `E_COPY_B` in both cases, and only the way back leads on. In the RAM flasher `opendot-flash block status UNIT_SHA256`, after `detach` and with the SHA-256 of `idme_nand` that also `attach` takes, prints which copy BL2 looks at first; look there before you write U-Boot again.
+
+### Echos that the tool refuses
+
+Two states are found in the backup, after it is complete and before anything is written. In both, the backup stays, and the Echo runs as before after a normal start.
+
+- **`E_BL2`: BL2 is set to begin with copy B.** The order of the steps relies on copy A being tried first. The record is 8 bytes at `0x360` of `misc`: `00 41 42 42`, a version, one byte for copy A, one for copy B. The low four bits are the priority, and the higher one goes first; if they are equal, copy A. If copy B is first and valid, the tool stops. If the record is missing or its first copy is not marked as good, the page and the log say that it is not certain, and `fit-1` is the proof, as for every Echo. Before the first write of a U-Boot copy the tool compares `misc` on the Echo with the backup and stops if it has changed.
+- **`E_STAMPED`: both copies already hold a stamped OpenDot pair.** A way back needs the U-Boot in `knownUboot` of `plan.json`, and the kit cannot promise to write a stamped pair back. Nothing about the anti-rollback version, the hashes or the signatures is relaxed for such an Echo. The page shows the build and its sequence and the three ways on: an update over Wi-Fi with the controller, the way back of the session that wrote the pair, or nothing at all. The first report already hints at it, and the backup can still be made.
 
 ### What can never be written
 
@@ -279,7 +329,7 @@ After a power cut the flasher is gone. The host first checks which content the v
 |---|---|
 | Transfer and device | `E_LINE` damaged line, `E_ARGS`, `E_OFFSET` wrong position, `E_SIZE`, `E_HASH`, `E_SPACE` not enough RAM, `E_NOFILE`, `E_READ`, `E_TOOL` tool missing, `E_BUSY`, `E_NOJOB`, `E_TIMEOUT`, `E_LINK` link lost, `E_SHELL` no shell |
 | Session | `E_STATE` not this step, `E_AGAIN` try the step again, `E_CONFIRM` confirmation missing, `E_SESSION`, `E_FILE`, `E_DISK`, `E_COPY` the second folder is missing or not of this session |
-| Safety gates | `E_BACKUP`, `E_BASELINE` this unit cannot be rolled back, `E_PACKAGE`, `E_KEYS`, `E_REPORT`, `E_DEVICE` another unit or content, `E_DRYRUN`, `E_FLASHSTATE` |
+| Safety gates | `E_BACKUP`, `E_BASELINE` this unit cannot be rolled back, `E_PACKAGE`, `E_KEYS`, `E_REPORT`, `E_DEVICE` another unit or content, `E_DRYRUN`, `E_FLASHSTATE`, `E_STAMPED`, `E_BL2`, `E_COPY_B` ([refused](#echos-that-the-tool-refuses)) |
 | Flashing | `E_FLASH` `opendot-flash` failed, `E_POWER` |
 | Other links | `E_USB`, `E_SERIAL`, `E_FASTBOOT`, `E_WIFI`, `E_COMPANION`, `E_CODE` |
 
@@ -319,13 +369,14 @@ cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 
-cargo build --locked --example simulated_echo
+cargo build --locked --bins --example simulated_echo
 cd ../../web-flasher
 npx playwright install chromium firefox webkit
-npx playwright test -c playwright.companion.config.ts
+npx playwright test -c playwright.companion.config.ts companion.ts
+npx playwright test -c playwright.companion.config.ts --workers=3 demo.ts
 ```
 
-The last command drives the companion's own page in three browsers. The example `simulated_echo` is the real server and engine with the simulator in place of the USB devices; `OPENDOT_SIMULATED_ECHO` names another build of it. WebKit reports a blocked inline style for every `<select>` a page creates under `style-src 'self'`, also for a bare one. The element looks the same with and without the policy, so the policy stays strict. In WebKit the test accepts exactly this report, and one console message for each. Playwright 1.64 also sometimes never returns from choosing a folder in WebKit (16 of 2000 calls on a bare page), although the page already has the files. There the test stops waiting for that call after 10 s, and the page must still say that the files were read.
+The page must be built before the program, because the program carries it. The last two commands drive the companion's own page in three browsers. `demo.ts` clicks through the program itself with `--demo`: the whole installation, the help page, a power cut in the U-Boot pair, copy B and the refused Echos; `OPENDOT_FLASHER` names another build of it. In Chromium it also leaves pictures of every state, light, dark and 360 pixels wide, in the folder `OPENDOT_SHOTS`. The example `simulated_echo` is the real server and engine with the simulator in place of the USB devices; `OPENDOT_SIMULATED_ECHO` names another build of it. WebKit reports a blocked inline style for every `<select>` a page creates under `style-src 'self'`, also for a bare one. The element looks the same with and without the policy, so the policy stays strict. In WebKit the test accepts exactly this report, and one console message for each. Playwright 1.64 also sometimes never returns from choosing a folder in WebKit (16 of 2000 calls on a bare page), although the page already has the files. There the test stops waiting for that call after 10 s, and the page must still say that the files were read.
 
 Both engines must understand the same session folder. The first command leaves one that the TypeScript engine made, the others open it with the Rust engine, once with a single U-Boot file and once with a pair:
 
@@ -337,7 +388,7 @@ OPENDOT_TS_SESSION=DIR/session OPENDOT_TS_PLAN=DIR/plan.json cargo test --locked
 OPENDOT_TS_SESSION=DIR/pair/session OPENDOT_TS_PLAN=DIR/pair/plan.json cargo test --locked --test core_interop -- --ignored
 ```
 
-`testkit/device.py` simulates the Echo: NAND with a real UBI layout, the serial line, reports of a start, and faults such as flipped bits, a lost link and a power cut in the middle of a write. It runs the real `od1.sh` with BusyBox. `OPENDOT_BUSYBOX` names the binary, and `unshare -rm` must work for the browser tests. Run only one of the simulator suites at a time in one checkout. The page tests use the ports 4173 and 4174; `OPENDOT_TEST_PORT` names another first port.
+`testkit/device.py` simulates the Echo: NAND with a real UBI layout, the serial line, reports of a start, and faults such as flipped bits, a lost link and a power cut in the middle of a write. It runs the real `od1.sh` with BusyBox. `OPENDOT_BUSYBOX` names the binary, and on Linux `unshare -rm` must work for the browser tests. macOS has no BusyBox: there `od1.sh` runs with `/bin/sh` and the tools of the system, and the few that differ get a stand-in, so a run on Linux stays the reference. In place of `unshare`, the test build of the page there names a folder of the simulator as the root of the Echo. If Firefox ends with "Could not find profile folder" on macOS, set `CFFIXED_USER_HOME` to an empty folder that holds `Library/Application Support`. Run only one of the simulator suites at a time in one checkout. The page tests use the ports 4173 and 4174; `OPENDOT_TEST_PORT` names another first port.
 
 `python3 testkit/device.py fixtures DIR` writes the U-Boot files that both suites judge: good ones, true and false pairs, and one file for each reason to refuse. With the kit's directory as a second argument it adds the fixtures of the kit itself, so that both engines are held to the same files as `check_uboot.py`.
 

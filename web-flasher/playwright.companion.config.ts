@@ -2,7 +2,7 @@ import { defineConfig } from '@playwright/test'
 
 export default defineConfig({
   testDir: 'e2e',
-  testMatch: 'companion.ts',
+  testMatch: ['companion.ts', 'demo.ts'],
   timeout: 420000,
   expect: { timeout: 30000 },
   workers: 1,

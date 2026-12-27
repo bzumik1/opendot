@@ -408,6 +408,12 @@ def quiet(check, *args):
     return None
 
 
+def choice(a, b, magic=b"\0ABB"):
+    data = bytearray(noise("misc", LEB // 2))
+    data[0x360:0x368] = magic + bytes([1, a, b, 0])
+    return bytes(data).ljust(LEB, b"\xff")
+
+
 def squashfs(seed, length):
     body = bytearray(noise(seed, length))
     body[0:4] = b"hsqs"
@@ -599,6 +605,16 @@ class Sim:
     def attached(self):
         return (self.root / "sys/class/ubi/ubi0").is_dir()
 
+    def end_job(self):
+        try:
+            job = int((self.root / "run/od1/job/pid").read_text())
+            if os.getpgid(job) == os.getpgid(0):
+                os.kill(job, signal.SIGKILL)
+            else:
+                os.killpg(job, signal.SIGKILL)
+        except (OSError, ValueError):
+            pass
+
     def power(self):
         down = self.base / "down"
         down.touch()
@@ -606,11 +622,34 @@ class Sim:
         after = self.base / "generation.new"
         after.write_text(str(int(count.read_text()) + 1))
         after.replace(count)
+        self.end_job()
         (self.root / "proc/sys/kernel/random/boot_id").write_text(f"{uuid.uuid4()}\n")
         self.detach()
-        shutil.rmtree(self.root / "run", ignore_errors=True)
+        old = self.base / f"run.{uuid.uuid4().hex}"
+        (self.root / "run").rename(old)
         (self.root / "run").mkdir()
         down.unlink()
+        shutil.rmtree(old, ignore_errors=True)
+
+
+NATIVE = '''case $1 in
+usleep) exec sleep 0.05 ;;
+setsid)
+	shift
+	exec python3 -c 'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' "$@"
+	;;
+base64)
+	case ${2:-} in
+	-d) exec python3 -c 'import base64, sys; source = open(sys.argv[1], "rb") if sys.argv[1:] else sys.stdin.buffer; sys.stdout.buffer.write(base64.b64decode(source.read()))' ${3:+"$3"} ;;
+	esac
+	exec python3 -c 'import base64, sys; base64.encode(sys.stdin.buffer, sys.stdout.buffer)'
+	;;
+stty)
+	case $* in *" time 255") exec stty -echo -icanon min 0 time 254 ;; esac
+	;;
+esac
+export COPYFILE_DISABLE=1
+exec "$@"'''
 
 
 def wrapper(path, body):
@@ -632,6 +671,7 @@ def init(base, script):
     for entry in plan["volumes"]:
         old[entry["name"]] = noise(entry["name"], LEB // 2 + entry["id"] * 1000)
     old["uboot_a"] = old["uboot_b"] = container("old uboot", 2)
+    old["misc"] = choice(0x8F, 0x8E)
     for slot in "ab":
         old[f"boot_{slot}"] = fdt(noise(f"old boot {slot}", 200000 + ord(slot)))
         old[f"system_{slot}"] = squashfs(f"old system {slot}", 300000 + ord(slot))
@@ -684,7 +724,7 @@ def init(base, script):
     for tool in ("nanddump", "ubiattach", "ubidetach", "ubiupdatevol"):
         wrapper(root / f"bin/{tool}", f'exec python3 "{Path(__file__).resolve()}" {tool} "$OD1_ROOT/.." "$@"')
     real = os.environ.get("OPENDOT_BUSYBOX") or shutil.which("busybox")
-    rest = f'exec "{real}" "$@"' if real else 'case $1 in usleep) exec sleep 0.05 ;; esac\nexec "$@"'
+    rest = f'exec "{real}" "$@"' if real else NATIVE
     wrapper(
         root / "bin/busybox",
         f'''case $1 in
@@ -737,6 +777,21 @@ esac
     plan["rebootTools"] = [sha(helper)]
     (base / "plan.json").write_text(json.dumps(plan))
     sim.power()
+
+
+def remake(base, kind):
+    sim = Sim(base)
+    changes = {
+        "stamped": {"uboot_a": half("present", b"a", 11, b"0.9.0"), "uboot_b": half("present", b"b", 11, b"0.9.0")},
+        "copy-b": {"misc": choice(0x8E, 0x8F)},
+        "no-choice": {"misc": choice(0x8F, 0x8E, b"\xff" * 4)},
+    }[kind]
+    for name, data in changes.items():
+        (sim.vol / name).write_bytes(data)
+    contents = {entry["name"]: (sim.vol / entry["name"]).read_bytes() for entry in sim.plan["volumes"]}
+    image = ubi_image(sim.plan["volumes"], contents)
+    (sim.root / "dev/mtd7").write_bytes(image)
+    (sim.root / "sys/class/mtd/mtd7/size").write_text(f"{len(image) // (PAGE + OOB) * PAGE}\n")
 
 
 def say(line):
@@ -1147,7 +1202,9 @@ def nanddump(sim, *args):
 
 
 def boot(sim, nonce, trial=None):
-    running = next((name for name in ("uboot_a", "uboot_b") if not sim.torn(name) and sim.content(name).startswith(bytes.fromhex("d00dfeed"))), None)
+    misc = sim.content("misc")
+    first = sorted(("uboot_a", "uboot_b"), key=lambda name: -(misc[0x365 + "ab".index(name[-1])] & 15))
+    running = next((name for name in first if not sim.torn(name) and sim.content(name).startswith(bytes.fromhex("d00dfeed"))), None)
     if not running:
         sys.exit("DEAD no U-Boot")
     old = sha(sim.content(running)) in sim.plan["knownUboot"]
@@ -1185,7 +1242,7 @@ def shell(sim):
         "PATH": f"{sim.root}/bin:{os.environ['PATH']}", "OD1_ROOT": str(sim.root), "PS1": "~ # ", "TERM": "vt100", "HOME": "/", "LC_ALL": "C",
     }
     real = os.environ.get("OPENDOT_BUSYBOX") or shutil.which("busybox")
-    command = [real, "ash", "-i"] if real else ["sh", "-i"]
+    command = [real, "ash", "-i"] if real else [shutil.which("dash") or "sh", "-i"]
     child = subprocess.Popen(command, stdin=slave, stdout=slave, stderr=slave, env=environment, cwd=sim.root, start_new_session=True, preexec_fn=lambda: __import__("fcntl").ioctl(0, termios.TIOCSCTTY, 0))
     os.close(slave)
     return master, child
@@ -1200,12 +1257,16 @@ def current(sim):
 
 def pump(sim, source, sink):
     master, child = shell(sim)
+    os.set_blocking(master, False)
+    os.set_blocking(sink, False)
     generation = current(sim)
     pending = b""
+    answer = b""
     prompt = False
     try:
         while child.poll() is None and current(sim) == generation:
-            ready, writable, _ = select.select([master, source], [master] if pending and prompt else [], [], 0.2)
+            wanted = ([master] if pending and prompt else []) + ([sink] if answer else [])
+            ready, writable, _ = select.select([master, source], wanted, [], 0.2)
             if master in ready:
                 prompt = True
                 try:
@@ -1214,8 +1275,7 @@ def pump(sim, source, sink):
                     break
                 if current(sim) != generation:
                     break
-                while data:
-                    data = data[os.write(sink, data):]
+                answer += data
             if source in ready and len(pending) < 65536:
                 try:
                     data = os.read(source, 65536)
@@ -1224,8 +1284,12 @@ def pump(sim, source, sink):
                 if not data:
                     break
                 pending += data
-            if writable:
-                pending = pending[os.write(master, pending[:1024]):]
+            if master in writable:
+                with contextlib.suppress(BlockingIOError):
+                    pending = pending[os.write(master, pending[:1024]):]
+            if answer:
+                with contextlib.suppress(BlockingIOError):
+                    answer = answer[os.write(sink, answer[:4096]):]
     finally:
         os.killpg(child.pid, signal.SIGHUP) if child.poll() is None else None
         os.close(master)
@@ -1250,6 +1314,9 @@ def main():
         return
     if command == "init":
         init(base, rest[0] if rest else None)
+        return
+    if command == "remake":
+        remake(base, *rest)
         return
     sim = Sim(base)
     if command == "flash":

@@ -122,6 +122,7 @@ export const walk = async (page: Page, rig: Rig, options: Walk = {}): Promise<st
       await page.getByLabel('Build for slot A').selectOption(a)
       await page.getByLabel('Build for slot B').selectOption(b)
       for (const { suffix, sum } of bench.uboots()) await page.getByLabel(`SHA-256 of the U-Boot file${suffix}`, { exact: true }).fill(sum)
+      await page.getByRole('checkbox', { name: /not from this folder/ }).check()
       await page.getByRole('button', { name: 'Check the release' }).click()
     } else if (heading === 'Keys for this Echo') {
       if (await present(page, 'Use this way')) {
@@ -145,6 +146,7 @@ export const walk = async (page: Page, rig: Rig, options: Walk = {}): Promise<st
     } else if (await present(page, 'Connect to the flasher', true)) {
       await page.getByRole('button', { name: 'Connect to the flasher', exact: true }).first().click()
     } else if (await present(page, 'Run this step', true)) {
+      for (const box of await page.locator('.gate').getByRole('checkbox').all()) await box.check()
       await page.getByRole('button', { name: 'Run this step', exact: true }).click()
     } else if (await present(page, 'Close the flash and restart', true)) {
       await page.getByRole('button', { name: 'Close the flash and restart', exact: true }).click()

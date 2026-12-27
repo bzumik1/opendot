@@ -1,3 +1,4 @@
+use crate::core::bl2::First;
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::io::{self, Read};
@@ -90,6 +91,52 @@ pub enum Mirror {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum Stamped {
+    Reported(&'static str),
+    Pair { label: String, sequence: u32 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Scenario {
+    Ready,
+    Stamped,
+    CopyBFirst,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Trouble {
+    Cut,
+    Flip,
+    CopyB,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Published {
+    pub a: String,
+    pub b: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DemoState {
+    pub scenario: Scenario,
+    pub trouble: Option<Trouble>,
+    pub mac: String,
+    pub published: Published,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(tag = "do", rename_all = "lowercase", deny_unknown_fields)]
+pub enum Play {
+    Files,
+    Answer,
+    Trouble { trouble: Option<Trouble> },
+    Restart { scenario: Scenario },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Snapshot {
     pub version: u32,
@@ -122,6 +169,10 @@ pub struct Snapshot {
     pub started: bool,
     pub mirror: Mirror,
     pub kept: bool,
+    pub first: Option<First>,
+    pub stamped: Option<Stamped>,
+    pub seen: Option<LinkKind>,
+    pub demo: Option<DemoState>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -167,6 +218,9 @@ pub enum Action {
         input: StepInput,
     },
     Reveal,
+    Demo {
+        play: Play,
+    },
 }
 
 pub trait Backend: Send + Sync {
@@ -189,4 +243,8 @@ pub trait UsbPipe: Send {
 pub trait Hardware: Send + Sync {
     fn serial(&self) -> Outcome<Box<dyn Port>>;
     fn usb(&self) -> Outcome<Box<dyn UsbPipe>>;
+
+    fn seen(&self) -> Option<LinkKind> {
+        None
+    }
 }

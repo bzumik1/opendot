@@ -6,12 +6,15 @@ import type { Hosts, Session } from '../host/types'
 import { Backup, Copy, Extract, SecondLost, Unconfirmed } from './backup'
 import { CheckpointPanel, Preflight } from './checkpoint'
 import { Connect } from './connect'
+import { DemoBar } from './demo'
 import { Finish } from './finish'
 import { errorOf } from './format'
 import { AppContext, useApp, type App, type Problem } from './hooks'
 import { DeviceStep, Dryrun, StepList, Verified } from './install'
-import { Heading } from './kit'
+import { Button, Heading } from './kit'
 import { Keys } from './keys'
+import { LogPanel } from './log'
+import { Recover } from './recover'
 import { Release } from './release'
 import { Rollback, RollbackStart } from './rollback'
 import { Start } from './start'
@@ -28,7 +31,7 @@ const stageOf = (snap: Snapshot, back: boolean): { stage: number; key: string } 
   return { stage: step.stage, key: step.id }
 }
 
-const Nav = (props: { stage: number; furthest: number; canBack: boolean; inBack: boolean; onBack: () => void }): JSX.Element => (
+const Nav = (props: { stage: number; furthest: number; canBack: boolean; onBack: () => void }): JSX.Element => (
   <nav aria-label={t.app.stagesLabel}>
     <ol class="stages">
       {stages.map((name, index) => {
@@ -56,18 +59,44 @@ const Nav = (props: { stage: number; furthest: number; canBack: boolean; inBack:
   </nav>
 )
 
-const Shell = (props: { stage: number; furthest: number; canBack: boolean; inBack: boolean; onBack: () => void; children: JSX.Element | JSX.Element[]; info?: string }): JSX.Element => (
+interface Frame {
+  stage: number
+  furthest: number
+  canBack: boolean
+  onBack: () => void
+  onHelp: () => void
+  snap?: Snapshot
+  children: JSX.Element | JSX.Element[]
+}
+
+const Logo = (): JSX.Element => (
+  <svg class="mark" viewBox="0 0 32 32" aria-hidden="true">
+    <circle cx="16" cy="16" r="13" />
+    <path d="M7 21a10 10 0 0 0 18 0" />
+  </svg>
+)
+
+const Shell = (props: Frame): JSX.Element => (
   <>
     <a class="skip" href="#main">
       {t.app.skip}
     </a>
     <header>
-      <h1>{t.app.title}</h1>
-      <p>{t.app.subtitle}</p>
-      {props.info ? <p class="help">{props.info}</p> : null}
+      <Logo />
+      <div class="name">
+        <h1>{t.app.title}</h1>
+        <p>{t.app.subtitle}</p>
+      </div>
+      {props.snap ? (
+        <p class="link-state" data-link={props.snap.link}>
+          <span class="dot" aria-hidden="true" />
+          {t.app.link[props.snap.link]}
+        </p>
+      ) : null}
+      <Button onClick={props.onHelp}>{t.app.recovery}</Button>
     </header>
     <div class="layout">
-      <Nav stage={props.stage} furthest={props.furthest} canBack={props.canBack} inBack={props.inBack} onBack={props.onBack} />
+      <Nav stage={props.stage} furthest={props.furthest} canBack={props.canBack} onBack={props.onBack} />
       <main id="main">{props.children}</main>
     </div>
     <footer>
@@ -134,6 +163,7 @@ const Running = (props: { session: Session; hosts: Hosts }): JSX.Element => {
   const [local, setLocal] = useState<Problem | null>(null)
   const [lost, setLost] = useState<string | null>(null)
   const [back, setBack] = useState(false)
+  const [help, setHelp] = useState(false)
   const main = useRef<HTMLElement | null>(null)
 
   useEffect(() => {
@@ -179,7 +209,6 @@ const Running = (props: { session: Session; hosts: Hosts }): JSX.Element => {
 
   const app: App = { snap, session, hosts, pending, busy: pending || snap.busy !== null, run, put, fail: setLocal }
   const step = stepAt(snap.position, snap.pair)
-  const inBack = snap.mode === 'rollback' || back
   const where = stageOf(snap, back && snap.canRollback)
   const forward = snap.mode === 'forward' ? (step.kind === 'backup' && snap.link !== 'serial' ? 2 : step.stage) : step.stage
   useEffect(() => {
@@ -188,7 +217,7 @@ const Running = (props: { session: Session; hosts: Hosts }): JSX.Element => {
   useEffect(() => {
     const heading = main.current?.querySelector<HTMLElement>('#stage-title')
     heading?.focus()
-  }, [where.key])
+  }, [where.key, help])
   useEffect(() => {
     if (!snap.busy?.danger) return undefined
     const guard = (event: BeforeUnloadEvent): void => event.preventDefault()
@@ -197,20 +226,32 @@ const Running = (props: { session: Session; hosts: Hosts }): JSX.Element => {
   }, [snap.busy?.danger])
 
   const problem = local ?? snap.error
-  const info = `${snap.folder}${snap.second ? ` + ${snap.second}` : ''}`
+  const goBack = (): void => {
+    setHelp(false)
+    setBack(true)
+  }
+  const stamped = problem?.code === 'E_STAMPED' && snap.stamped !== null
   return (
     <AppContext.Provider value={app}>
-      <Shell stage={where.stage} furthest={forward} canBack={snap.canRollback} inBack={inBack} onBack={() => setBack(true)} info={info}>
+      <Shell stage={where.stage} furthest={forward} canBack={snap.canRollback} onBack={goBack} onHelp={() => setHelp(true)} snap={snap}>
         <div ref={(node) => void (main.current = node)} class="content" aria-busy={app.busy ? 'true' : 'false'}>
+          <DemoBar key={snap.demo?.scenario ?? ''} />
           <Danger />
           {lost !== null ? <Lost text={lost} /> : null}
-          <ErrorBox problem={problem} position={snap.position} pair={snap.pair} rollback={snap.mode === 'rollback'} started={snap.started} />
+          <ErrorBox problem={stamped ? null : problem} position={snap.position} pair={snap.pair} rollback={snap.mode === 'rollback'} started={snap.started} restarted={snap.link === 'none' && snap.seen === 'fastboot'} />
           <Working />
-          <Body step={step} stage={where.stage} back={back && snap.canRollback} setBack={setBack} />
-          <SecondLost step={step} />
-          <Unconfirmed />
-          {step.stage === 6 && snap.mode === 'forward' ? <StepList /> : null}
-          {snap.mode === 'forward' && step.stage !== 6 ? <Verified lines={snap.verified.slice(-3)} title={t.install.verifiedTitle} /> : null}
+          {help ? (
+            <Recover snap={snap} leave={() => setHelp(false)} goBack={snap.canRollback && !app.busy ? goBack : null} />
+          ) : (
+            <>
+              <Body step={step} stage={where.stage} back={back && snap.canRollback} setBack={setBack} />
+              <SecondLost step={step} />
+              <Unconfirmed />
+              {step.stage === 6 && snap.mode === 'forward' ? <StepList /> : null}
+              {snap.mode === 'forward' && step.stage !== 6 ? <Verified lines={snap.verified.slice(-3)} title={t.install.verifiedTitle} /> : null}
+            </>
+          )}
+          <LogPanel />
         </div>
       </Shell>
     </AppContext.Provider>
@@ -219,11 +260,15 @@ const Running = (props: { session: Session; hosts: Hosts }): JSX.Element => {
 
 export const Root = (props: { hosts: Hosts }): JSX.Element => {
   const [session, setSession] = useState<Session | null>(null)
+  const [help, setHelp] = useState(false)
   if (session) return <Running session={session} hosts={props.hosts} />
   return (
-    <Shell stage={1} furthest={1} canBack={false} inBack={false} onBack={() => {}}>
+    <Shell stage={1} furthest={1} canBack={false} onBack={() => {}} onHelp={() => setHelp(true)}>
       <div class="content">
-        <Start hosts={props.hosts} onSession={setSession} />
+        {help ? <Recover snap={null} leave={() => setHelp(false)} goBack={null} /> : null}
+        <div hidden={help}>
+          <Start hosts={props.hosts} onSession={setSession} />
+        </div>
       </div>
     </Shell>
   )

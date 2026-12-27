@@ -1,11 +1,14 @@
-use crate::api::{Hardware, Outcome, Port, UsbPipe};
+use crate::api::{Hardware, LinkKind, Outcome, Port, UsbPipe};
 
 #[cfg(feature = "ble")]
 pub mod ble;
 pub mod serial;
 pub mod usb;
 
-pub const UDEV_HINT: &str = "On Linux the rule file 70-opendot-flasher.rules gives your user access to the Echo without sudo. Run tools/opendot-flasher/install.sh --udev to see how to install it, then unplug and plug the cable again.";
+#[cfg(not(target_os = "macos"))]
+pub const ACCESS_HINT: &str = "On Linux the rule file 70-opendot-flasher.rules gives your user access to the Echo without sudo. Run tools/opendot-flasher/install.sh --udev to see how to install it, then unplug and plug the cable again.";
+#[cfg(target_os = "macos")]
+pub const ACCESS_HINT: &str = "On a Mac allow the accessory if macOS asks, use a cable that carries data, plug it in without a hub, and close every other program that uses the Echo, such as adb, fastboot or a serial terminal.";
 
 pub struct SystemHardware;
 
@@ -16,6 +19,17 @@ impl Hardware for SystemHardware {
 
     fn usb(&self) -> Outcome<Box<dyn UsbPipe>> {
         usb::open_system()
+    }
+
+    fn seen(&self) -> Option<LinkKind> {
+        if serial::is_present()? {
+            return Some(LinkKind::Serial);
+        }
+        Some(if usb::is_present()? {
+            LinkKind::Fastboot
+        } else {
+            LinkKind::None
+        })
     }
 }
 

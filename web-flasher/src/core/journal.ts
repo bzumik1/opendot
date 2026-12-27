@@ -1,3 +1,4 @@
+import type { First } from './bl2'
 import { nonce, text, utf8 } from './bytes'
 import type { SlotRecord } from './record'
 import type { Build, Uboot } from './package'
@@ -61,6 +62,7 @@ export interface Journal {
   keys: { mode: KeyMode; devicePub: string | null; stage: { name: string; bytes: number; sha256: string }[] } | null
   presave: { bytes: number; sha256: string; boot: string; ota: boolean } | null
   provision: 'no' | 'started' | 'done'
+  first: First | null
 }
 
 export const newJournal = (): Journal => ({
@@ -85,6 +87,7 @@ export const newJournal = (): Journal => ({
   keys: null,
   presave: null,
   provision: 'no',
+  first: null,
 })
 
 const table = (value: unknown): boolean => typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -103,7 +106,7 @@ const sound = (journal: Journal): boolean =>
   Number.isSafeInteger(journal.revision) && journal.revision >= 0 &&
   typeof journal.started === 'boolean' && typeof journal.attached === 'boolean' &&
   ['forward', 'rollback'].includes(journal.mode) && [null, 'write', 'leave', 'check', 'done'].includes(journal.rollback) &&
-  ['no', 'started', 'done'].includes(journal.provision) && [null, 'done', 'declined'].includes(journal.copy) &&
+  ['no', 'started', 'done'].includes(journal.provision) && [null, 'a', 'b', 'unclear'].includes(journal.first) && [null, 'done', 'declined'].includes(journal.copy) &&
   Array.isArray(journal.verified) && journal.verified.every((line) => typeof line === 'string') &&
   Array.isArray(journal.reports) && journal.reports.every((entry) => table(entry) && typeof entry.boot === 'string') &&
   table(journal.files) && Object.values(journal.files).every((file) => table(file) && typeof file.path === 'string' && digest(file.sha256)) &&

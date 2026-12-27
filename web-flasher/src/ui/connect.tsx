@@ -2,8 +2,10 @@ import type { JSX } from 'preact'
 import { useState } from 'preact/hooks'
 import { Button, FilePick } from './kit'
 import { fileSource } from './format'
+import { DemoFiles } from './demo'
 import { useApp } from './hooks'
 import { t } from './text'
+import { Seen, Wiring } from './wiring'
 
 export const Connect = (props: { need: 'serial' | 'fastboot' }): JSX.Element => {
   const { snap, run, put, busy } = useApp()
@@ -15,6 +17,7 @@ export const Connect = (props: { need: 'serial' | 'fastboot' }): JSX.Element => 
         <p class="ok" role="status">
           {need === 'serial' ? t.connect.serialConnected : t.connect.fastbootConnected}
         </p>
+        {snap.seen === 'none' && !busy ? <p class="warning">{t.wiring.gone}</p> : null}
         <Button disabled={busy} onClick={() => void run({ type: 'unlink' })}>
           {t.connect.disconnect}
         </Button>
@@ -50,9 +53,11 @@ export const Connect = (props: { need: 'serial' | 'fastboot' }): JSX.Element => 
       <div class="panel">
         <p>{t.connect.own}</p>
         <p>{t.connect.own2}</p>
+        <Seen />
         <Button primary disabled={busy} onClick={link('fastboot')}>
           {t.connect.fastboot}
         </Button>
+        <Wiring />
       </div>
     )
   }
@@ -61,23 +66,42 @@ export const Connect = (props: { need: 'serial' | 'fastboot' }): JSX.Element => 
       {snap.flasher ? (
         <p class="ok">{t.connect.flasherHave}</p>
       ) : (
-        <FilePick
-          label={t.connect.flasherChoose}
-          disabled={busy}
-          onFiles={(files) => void put(files.slice(0, 1).map((file) => ({ role: 'flasher', source: fileSource(file) })))}
-        />
+        <>
+          <DemoFiles />
+          <FilePick
+            label={t.connect.flasherChoose}
+            disabled={busy}
+            onFiles={(files) => void put(files.slice(0, 1).map((file) => ({ role: 'flasher', source: fileSource(file) })))}
+          />
+        </>
       )}
       <p>{t.connect.own}</p>
       <p>{t.connect.own2}</p>
-      <Button primary={!snap.started} disabled={busy || !snap.flasher} onClick={link('fastboot')}>
+      <Button primary={!snap.started || snap.seen === 'fastboot'} disabled={busy || !snap.flasher} onClick={link('fastboot')}>
         {t.connect.fastboot}
       </Button>
     </>
   )
+  if (snap.started && snap.seen === 'fastboot') {
+    return (
+      <div class="panel">
+        <p class="warning">{t.connect.restarted}</p>
+        <Seen />
+        {flasher}
+        <details>
+          <summary>{t.connect.already}</summary>
+          <Button disabled={busy} onClick={link('serial')}>
+            {t.connect.runningGo}
+          </Button>
+        </details>
+      </div>
+    )
+  }
   if (snap.started) {
     return (
       <div class="panel">
         <p class="warning">{t.connect.running}</p>
+        <Seen />
         <Button primary disabled={busy} onClick={link('serial')}>
           {t.connect.runningGo}
         </Button>
@@ -92,6 +116,9 @@ export const Connect = (props: { need: 'serial' | 'fastboot' }): JSX.Element => 
   return (
     <div class="panel">
       <p>{t.connect.intro}</p>
+      {snap.stamped === 'reported' ? <p class="warning">{t.stamped.reported}</p> : null}
+      <Wiring open={!loaded && !snap.demo} />
+      <Seen />
       {loaded ? (
         <>
           <p>{t.connect.loadAfter}</p>

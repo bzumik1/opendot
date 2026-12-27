@@ -72,8 +72,9 @@ jobs:
           cargo fmt --check
           cargo clippy --locked --all-targets -- -D warnings
           cargo test --locked
-          cargo build --locked --example simulated_echo
+          cargo build --locked --bins --example simulated_echo
       - working-directory: web-flasher
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          npx playwright test -c playwright.companion.config.ts
+          npx playwright test -c playwright.companion.config.ts companion.ts
+          npx playwright test -c playwright.companion.config.ts --workers=3 demo.ts

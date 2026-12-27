@@ -1,14 +1,24 @@
 mod server;
 
-use opendot_flasher::api::Port;
-use opendot_flasher::hardware::serial;
+use opendot_flasher::api::{Backend, Hardware, LinkKind, Outcome, Port, UsbPipe};
+use opendot_flasher::core::engine::Engine;
+use opendot_flasher::core::od1::Tuning;
+use opendot_flasher::core::plan::Plan;
 use opendot_flasher::hardware::usb::{self, Candidate};
+use opendot_flasher::hardware::{ACCESS_HINT, serial};
 use server::*;
 use std::ffi::CStr;
 use std::io::Read;
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+const PTY_BAUD: u32 = if cfg!(target_os = "macos") {
+    0
+} else {
+    serial::BAUD
+};
 
 fn device(temp: &Temp, bus: &str, tty: &str, vendor: &str, product: &str) {
     let base = temp.path(&format!("sys/devices/pci0/{bus}"));
@@ -49,7 +59,7 @@ fn serial_lookup_without_a_device() {
     let found = serial::find_in_sysfs(&temp.path("sys"), &PathBuf::from("/dev")).unwrap();
     let error = serial::choose(found).unwrap_err();
     assert_eq!(error.code, "E_LINK");
-    assert!(error.text.contains("70-opendot-flasher.rules"));
+    assert!(error.text.contains(ACCESS_HINT));
     assert!(!error.text.contains("sudo cp"));
 }
 
@@ -99,7 +109,7 @@ fn usb_interface_selection() {
     assert_eq!(usb::pick(&others[..2]).unwrap(), 1);
     assert_eq!(usb::pick(&others).unwrap_err().code, "E_LINK");
     let none = usb::pick(&others[..1]).unwrap_err();
-    assert!(none.text.contains("70-opendot-flasher.rules"));
+    assert!(none.text.contains(ACCESS_HINT));
     assert!(!none.text.contains("sudo cp"));
 }
 
@@ -118,8 +128,8 @@ fn pty() -> Pty {
             &mut master,
             &mut slave,
             name.as_mut_ptr(),
-            std::ptr::null(),
-            std::ptr::null(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
         )
     };
     assert_eq!(status, 0);
@@ -153,7 +163,7 @@ fn serial_port_over_a_pty() {
     use std::io::Write;
     let mut pty = pty();
     raw_mode(&pty);
-    let mut port: Box<dyn Port> = serial::open_path(&pty.slave).unwrap();
+    let mut port: Box<dyn Port> = serial::open_at(&pty.slave, PTY_BAUD).unwrap();
     port.send(b"hello flasher\n").unwrap();
     std::thread::sleep(Duration::from_millis(200));
     let mut got = [0u8; 64];
@@ -175,8 +185,8 @@ fn serial_port_over_a_pty() {
 #[test]
 fn serial_port_is_exclusive() {
     let pty = pty();
-    let first = serial::open_path(&pty.slave).unwrap();
-    let second = serial::open_path(&pty.slave);
+    let first = serial::open_at(&pty.slave, PTY_BAUD).unwrap();
+    let second = serial::open_at(&pty.slave, PTY_BAUD);
     assert!(second.is_err());
     assert!(!second.err().unwrap().text.is_empty());
     drop(first);
@@ -188,4 +198,45 @@ fn serial_path_that_is_not_there() {
         .err()
         .unwrap();
     assert_eq!(error.code, "E_LINK");
+}
+
+struct Plugged(Mutex<Option<LinkKind>>);
+
+impl Hardware for Plugged {
+    fn serial(&self) -> Outcome<Box<dyn Port>> {
+        panic!("looking opens nothing")
+    }
+
+    fn usb(&self) -> Outcome<Box<dyn UsbPipe>> {
+        panic!("looking opens nothing")
+    }
+
+    fn seen(&self) -> Option<LinkKind> {
+        *self.0.lock().unwrap()
+    }
+}
+
+#[test]
+fn what_is_plugged_in_is_told_without_opening_it() {
+    let temp = Temp::new();
+    let hardware = Arc::new(Plugged(Mutex::new(None)));
+    let engine = Engine::open(
+        temp.path("session"),
+        None,
+        hardware.clone(),
+        Arc::new(Plan::shipped()),
+        Tuning::default(),
+    )
+    .unwrap();
+    let mut version = engine.wait(0, Duration::ZERO);
+    for seen in [LinkKind::None, LinkKind::Fastboot, LinkKind::Serial] {
+        *hardware.0.lock().unwrap() = Some(seen);
+        engine.look();
+        assert_eq!(engine.snapshot().seen, Some(seen));
+        let next = engine.wait(0, Duration::ZERO);
+        assert!(next > version);
+        engine.look();
+        assert_eq!(engine.wait(0, Duration::ZERO), next);
+        version = next;
+    }
 }

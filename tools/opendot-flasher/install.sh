@@ -16,7 +16,11 @@ Usage:
   tools/opendot-flasher/install.sh [ARGUMENTS]
 
 With no arguments the program starts the local page in your browser.
-Arguments are passed on, for example:  install.sh --cli --session DIR
+Arguments are passed on, for example:
+
+  install.sh --demo               try the page with a simulated Echo, without any hardware
+  install.sh --no-open            print the link instead of opening the browser
+  install.sh --cli --session DIR  answer the questions in the terminal
 
   --udev      print the udev rule and the commands to install it, then stop
   --rebuild   build the page and the program again, then stop
