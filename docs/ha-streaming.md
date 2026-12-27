@@ -7,7 +7,7 @@ How OpenDot speaks an answer while the language model still writes it, sends the
 | Stage | Content | State |
 |---|---|---|
 | 0 | this plan | done |
-| 1 | speaking while the answer is still written | planned |
+| 1 | speaking while the answer is still written | built and [simulated](#stage-1-1); not yet on an Echo |
 | 2 | wake word audio for the second opinion | built in [wake word v2](wake-word-ha-nextgen.md); the test against the real Voice Support app is open |
 | 3 | follow-up without a wake word | planned |
 | 4 | answers without HTTPS | [compared](answers-without-https.md); the answer over the native API is planned, Jakub decides on the rest |
@@ -27,7 +27,7 @@ Read on 27 December 2026 in Home Assistant 2026.12.2 (the image pinned in `tools
 
 ### Conversion
 
-Home Assistant converts the answer to the format that the device lists for announcements. The agent lists WAV, 48 kHz, mono, 16 bits. An engine with another rate then goes through ffmpeg, which hands over its output in blocks. If the engine streams a WAV with 16 bits and the requested rate and channels, or the device names no rate, Home Assistant passes the samples on without ffmpeg (`tts/__init__.py`, `_async_convert_audio`). The agent's own converter takes 8 to 192 kHz, so it does not need Home Assistant's.
+Home Assistant converts the answer to the format that the device lists for announcements. The agent listed WAV, 48 kHz, mono, 16 bits; since stage 1 it names no rate. An engine with another rate then goes through ffmpeg, which hands over its output in blocks. If the engine streams a WAV with 16 bits and the requested rate and channels, or the device names no rate, Home Assistant passes the samples on without ffmpeg (`tts/__init__.py`, `_async_convert_audio`). The agent takes WAV from 8 to 96 kHz and converts it itself, so it does not need Home Assistant's.
 
 ### Wake word audio
 
@@ -135,6 +135,33 @@ The speech engine and the model on the server have a large part in the first num
 3. F1 and F2; and that no microphone audio leaves without a confirmed ring, for every order of answer, mute, button, disconnection and `continue_conversation`, also with random sequences.
 4. The comparison, with sources and a recommendation.
 5. Nothing here. The proof belongs to the branch that builds it, and has to cover the eight points of [stage 5](#stage-5).
+
+## Results
+
+### Stage 1
+
+27 December 2026, the commit "Close the review of the early answers" checked with the scripts of "Run the early answer check's self test in CI". **Simulated**: an unchanged Home Assistant 2026.12.2 in a container without a network, a stand-in for the language model and one for the speech engine, the agent as a debug build for x86-64 and its simulated `DL2` output. The Echo's CPU, Wi-Fi and amplifier are not in these numbers.
+
+| Number | Result | Target |
+|---|---|---|
+| E1 | 81.6 ms (80.6–83.4, 20 runs) | at most 150 ms |
+| E2 | Without a named rate 0.4 to 0.7 ms at 16, 22.05, 24 and 48 kHz. With 48 kHz named 63 to 84 ms with pieces of 20 ms and 27 to 34 ms with pieces of 100 ms, except for an engine that already gives 48 kHz (0.5 ms) | avoided above 20 ms: the agent names no rate |
+| E3 | 4,625 ms before the end of the model's text (4,623–4,628, 20 runs), 583 ms after it began | at least 4,500 ms |
+| E4 | nothing lost, doubled or out of order; compared with what the engine made, exactly outside the short fades around a pause | none |
+| E5 | the output never ran dry with pauses of 50 ms, 300 ms, 1 s, 6 s and 10 s | none |
+| E6 | stop during the sound: at most 0.5 ms; during a pause: at most 49 ms until the run is reported as finished (5 each) | at most 100 ms |
+| E7 | exactly one message 120, an idle satellite and a next run, started by command, after each of the 31 cases. The check neither looks at the ring nor speaks a wake word: that the agent reports the answer as over is covered by its unit tests, and the start by a wake word after an early answer is still to be shown. When the speech engine fails after its first sound, the message comes about 2.7 s after the last sound, because Home Assistant ends the run only when the model has finished | within 1 s after the run's end |
+| E8 | 0.18 MiB more for an answer of 60 s and for one of 295 s, without growth | at most 1 MiB |
+
+The cases and how each is judged are in [announcements.md](announcements.md). A stricter version of the check, made after the first one had passed, found five faults in the first code. All are fixed in "Close the review of the early answers": a media stop before the first sound did not last and the answer played later; Mute cut an answer before, during and in a pause of the sound; and an address that Home Assistant refused late had no second request.
+
+Known and left as it is:
+
+- Home Assistant writes "Error getting audio for [Streaming TTS]" in its log when an early answer is stopped. One entry for each stop, without another effect in these runs.
+- An answer outside 8 to 96 kHz is refused. Home Assistant converted it before.
+- An early answer needs a speech engine that takes text as a stream. With any other the answer starts at `TTS_END`, as before.
+
+Open until there is an Echo to measure: whether the clock of the output runs so much faster than real time that a very long answer uses up its small reserve (20 ms, about 3 minutes at 100 ppm), what the amplifier does in a pause, and the comparison with a stock Echo.
 
 ## Other branches
 
