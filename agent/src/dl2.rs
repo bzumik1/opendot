@@ -3,9 +3,10 @@ use crate::{
     pcm::{Format, Sink},
 };
 use std::{
+    borrow::Cow,
     f64::consts::PI,
     sync::{
-        Arc,
+        Arc, LazyLock,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -21,7 +22,7 @@ const STEPS: usize = 256;
 const SLICE_FRAMES: usize = 240;
 const BLOCK_BYTES: usize = 3_840;
 const COMPACT: u64 = 4_096;
-const TABLED_WEIGHTS: u64 = 640 * 54;
+const TABLED_PHASES: u64 = 640;
 
 fn gcd(a: u64, b: u64) -> u64 {
     if b == 0 { a } else { gcd(b, a % b) }
@@ -40,13 +41,23 @@ fn bessel(x: f64) -> f64 {
     sum
 }
 
-fn kernel(rate: u32) -> (Vec<f64>, u64) {
+static BELOW: LazyLock<(Vec<f64>, u64)> = LazyLock::new(|| windowed(PASS));
+
+fn kernel(rate: u32) -> (Cow<'static, [f64]>, u64) {
     if rate == FORMAT.rate {
         let mut table = vec![0.0; STEPS + 2];
         table[0] = 1.0;
-        return (table, 1);
+        return (table.into(), 1);
     }
-    let cut = PASS * (f64::from(FORMAT.rate) / f64::from(rate)).min(1.0);
+    if rate < FORMAT.rate {
+        let (table, radius) = &*BELOW;
+        return (Cow::Borrowed(table), *radius);
+    }
+    let (table, radius) = windowed(PASS * (f64::from(FORMAT.rate) / f64::from(rate)));
+    (table.into(), radius)
+}
+
+fn windowed(cut: f64) -> (Vec<f64>, u64) {
     let radius = (LOBES / cut).ceil() as usize;
     let table = (0..=radius * STEPS + 1)
         .map(|index| {
@@ -70,7 +81,7 @@ struct Resampler {
     up: u64,
     down: u64,
     radius: u64,
-    table: Vec<f64>,
+    table: Cow<'static, [f64]>,
     weights: Vec<f64>,
     sums: Vec<f64>,
     window: Vec<f64>,
@@ -95,7 +106,7 @@ impl Resampler {
             total: 0,
             next: 0,
         };
-        if filter.up * filter.taps() as u64 <= TABLED_WEIGHTS {
+        if rate <= FORMAT.rate && filter.up <= TABLED_PHASES {
             filter.tabulate();
         }
         filter
@@ -1058,9 +1069,49 @@ mod tests {
             assert_eq!(filter.sums.len() as u64, tabled, "{rate}");
             assert_eq!(filter.weights.len(), filter.sums.len() * filter.taps());
         }
-        for rate in [8_001, 8_125, 95_999, 191_850, 191_999] {
+        for rate in [8_001, 95_999, 96_150, 176_400, 192_000] {
             let filter = Resampler::new(rate);
-            assert!(filter.weights.is_empty() && filter.sums.is_empty());
+            assert!(
+                filter.weights.is_empty() && filter.sums.is_empty(),
+                "{rate}"
+            );
+        }
+    }
+
+    #[test]
+    fn rates_below_the_output_share_one_kernel() {
+        for rate in [8_000, 11_025, 22_050, 48_000, 95_999] {
+            let cut = PASS * (f64::from(FORMAT.rate) / f64::from(rate)).min(1.0);
+            let (own, radius) = windowed(cut);
+            let (shared, width) = kernel(rate);
+            assert!(matches!(shared, Cow::Borrowed(_)), "{rate}");
+            assert_eq!(width, radius);
+            let bits = |table: &[f64]| table.iter().map(|w| w.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&shared), bits(&own), "{rate}");
+        }
+    }
+
+    #[test]
+    fn every_stored_row_gives_the_direct_formula_to_the_last_bit() {
+        let mut ends = std::collections::BTreeMap::new();
+        for rate in 8_000..=FORMAT.rate {
+            let up = u64::from(FORMAT.rate) / gcd(FORMAT.rate.into(), rate.into());
+            if up <= TABLED_PHASES {
+                ends.entry(up).or_insert((rate, rate)).1 = rate;
+            }
+        }
+        for (up, (lowest, highest)) in ends {
+            for rate in [lowest, highest] {
+                let mut filter = Resampler::new(rate);
+                let count = filter.down as usize + filter.taps();
+                let mut heard = Vec::new();
+                for sample in noise(count) {
+                    filter.push(f64::from(sample));
+                    heard.push(f64::from(sample));
+                }
+                check(&mut filter, &heard, true);
+                assert!(filter.next >= up, "{rate}");
+            }
         }
     }
 
@@ -1078,6 +1129,103 @@ mod tests {
         assert!(dl2.write(&bytes(&signal), &cancel) && dl2.drain(&cancel));
         let alone = whole(22_050, 1, &signal);
         assert_eq!(dl2.sink.segments, [alone.clone(), alone]);
+    }
+
+    struct Quiet;
+
+    impl Sink for Quiet {
+        fn begin(&mut self, _: Format) {}
+
+        fn write(&mut self, _: &[u8], _: &AtomicBool) -> bool {
+            true
+        }
+
+        fn drain(&mut self, _: &AtomicBool) -> bool {
+            true
+        }
+    }
+
+    const HEAP_LIMIT: usize = 505 * 1024;
+
+    #[test]
+    fn replacing_streams_stays_within_the_heap_limit() {
+        let shared = BELOW.0.capacity() * size_of::<f64>();
+        let cancel = AtomicBool::new(false);
+        let pcm = bytes(&noise(6_000));
+        for (first, second) in [
+            (22_050, 22_050),
+            (89_850, 22_050),
+            (44_100, 89_850),
+            (192_000, 22_050),
+            (192_000, 192_000),
+            (11_025, 11_025),
+        ] {
+            let used = heap::peak(|| {
+                let mut dl2 = Dl2::new(Quiet, Arc::new(Output::default()));
+                for rate in [first, second, first] {
+                    dl2.begin(format(rate, 1));
+                    assert!(dl2.write(&pcm, &cancel));
+                }
+                assert!(dl2.drain(&cancel));
+            });
+            let held = used + shared;
+            println!("MEASURE {first} then {second}: {used} + {shared} bytes");
+            assert!(held <= HEAP_LIMIT, "{first} then {second}: {held} bytes");
+        }
+    }
+
+    mod heap {
+        use std::{
+            alloc::{GlobalAlloc, Layout, System},
+            cell::Cell,
+        };
+
+        thread_local! {
+            static LIVE: Cell<isize> = const { Cell::new(0) };
+            static PEAK: Cell<isize> = const { Cell::new(0) };
+        }
+
+        struct Counted;
+
+        #[global_allocator]
+        static HEAP: Counted = Counted;
+
+        fn note(change: isize) {
+            let _ = LIVE.try_with(|live| {
+                let now = live.get().wrapping_add(change);
+                live.set(now);
+                let _ = PEAK.try_with(|peak| peak.set(peak.get().max(now)));
+            });
+        }
+
+        unsafe impl GlobalAlloc for Counted {
+            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                note(layout.size().cast_signed());
+                unsafe { System.alloc(layout) }
+            }
+
+            unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+                note(layout.size().cast_signed());
+                unsafe { System.alloc_zeroed(layout) }
+            }
+
+            unsafe fn realloc(&self, old: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+                note(size.cast_signed() - layout.size().cast_signed());
+                unsafe { System.realloc(old, layout, size) }
+            }
+
+            unsafe fn dealloc(&self, old: *mut u8, layout: Layout) {
+                note(-layout.size().cast_signed());
+                unsafe { System.dealloc(old, layout) }
+            }
+        }
+
+        pub fn peak(work: impl FnOnce()) -> usize {
+            let before = LIVE.get();
+            PEAK.set(before);
+            work();
+            usize::try_from(PEAK.get() - before).unwrap_or(0)
+        }
     }
 
     #[test]
