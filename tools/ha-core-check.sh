@@ -29,24 +29,26 @@ media) check=ha-core-media-check.py ;;
 player) check=ha-core-player-check.py ;;
 timers | timers-unattended) check=ha-core-timers-check.py ;;
 https) check=ha-core-https-check.py ;;
+https-choice) check=ha-core-https-choice-check.py ;;
 *) check= ;;
 esac
 case $source in
 wake-audio-app*) most=5 files=yes ;;
 wake* | satellite*) most=4 files=yes ;;
-early-answers | conversion | connection-answers) most=4 files= ;;
+early-answers | conversion | connection-answers | https-choice) most=4 files= ;;
 follow-up) most=6 files=yes ;;
 *) most=2 files= ;;
 esac
 if [ $# -lt 1 ] || [ $# -gt $most ] || [ ! -f "$1" ] || [ -z "$check" ] ||
 	{ [ -n "$files" ] && { [ ! -f "${3:-}" ] || [ ! -d "${4:-}" ]; }; } ||
 	{ [ $most = 5 ] && [ ! -d "${5:-}" ]; }; then
-	echo "usage: $0 STATIC_X86_64_AGENT [synthetic|announcements|output-failure|answers|flite|stall|loss|reconnect|stop|simulated-ul9|simulated-ul9:stepped|simulated-ul9:age50|simulated-ul9:age50:stepped|simulated-lp5036|simulated-is31fl3246|simulated-dl2|simulated-dl2:control|media|player|timers|timers-unattended|https]" >&2
+	echo "usage: $0 STATIC_X86_64_AGENT [synthetic|announcements|output-failure|answers|flite|stall|loss|reconnect|stop|simulated-ul9|simulated-ul9:stepped|simulated-ul9:age50|simulated-ul9:age50:stepped|simulated-lp5036|simulated-is31fl3246|simulated-dl2|simulated-dl2:control|media|player|timers|timers-unattended|https|https-choice]" >&2
 	echo "       $0 STATIC_X86_64_AGENT wake-light|wake-light:stepped|wake-light:age50|wake-light:age50:stepped|wake-light-gap|wake-light-gap:stepped|wake-light-answer|wake-light-answer:stepped|wake-light-feedback|wake-light-feedback:stepped|wake-light-reconnect|wake-light-loss|wake|wake:stepped|wake:age50|wake:age50:stepped|wake-audio|wake-audio:stepped|wake-media|wake-media:stepped|satellite|satellite-soak MODEL RECORDINGS" >&2
 	echo "       $0 STATIC_X86_64_AGENT wake-audio-app|wake-audio-app:stepped MODEL RECORDINGS APP_DATA" >&2
 	echo "       $0 STATIC_X86_64_AGENT early-answers [--only CASE,...]" >&2
 	echo "       $0 STATIC_X86_64_AGENT conversion [--repeat N]" >&2
 	echo "       $0 STATIC_X86_64_AGENT connection-answers [--only CASE,...]" >&2
+	echo "       STATIC_X86_64_AGENT for https-choice is a debug build with --cfg opendot_test_authority; [--measure=N]" >&2
 	echo "       $0 STATIC_X86_64_AGENT follow-up MODEL RECORDINGS [--only CASE,...]" >&2
 	echo "       HA_SOAK_MINUTES=N sets the length of satellite-soak, default 30" >&2
 	exit 2
@@ -66,7 +68,7 @@ flite)
 	set -- "$1" --flite /recordings/reply.wav
 	;;
 simulated-dl2) set -- "$1" ;;
-early-answers | conversion | connection-answers)
+early-answers | conversion | connection-answers | https-choice)
 	first=$1
 	shift 2
 	[ "$source" != conversion ] || set -- --conversion "$@"
@@ -126,6 +128,9 @@ wake*)
 esac
 shift
 
+hosts=
+[ "$source" != https-choice ] || hosts=yes
+
 overlay=
 if [ "$source" = loss ] || [ "$source" = wake-light-loss ]; then
 	scratch=$(mktemp -d "$PWD/target/ha-loss.XXXXXXXX")
@@ -153,6 +158,7 @@ else
 fi
 
 nice -n 10 docker run --rm --init --pull "${HA_PULL:-missing}" ${HA_CPUS:+--cpus "$HA_CPUS"} \
+	${hosts:+--add-host home.test:127.0.0.1 --add-host second.test:127.0.0.1 --add-host other.test:127.0.0.1} \
 	${overlay:+--mount "$overlay"} --network "$network" ${dns:+"$dns"} ${cidfile:+"$cidfile"} ${control:+"$control"} \
 	--read-only --cap-drop ALL --security-opt no-new-privileges \
 	--tmpfs /tmp:mode=1777,size=256m \

@@ -1,4 +1,6 @@
 use super::{Inner, Phase, Speech, Tts, Voice, answer_url, malformed};
+#[cfg(feature = "announce-https")]
+use crate::way::Way;
 use crate::{
     output::Order,
     proto::{Fields, Value},
@@ -83,6 +85,10 @@ impl Voice {
     }
 
     pub(super) fn streams(&self) -> bool {
+        #[cfg(feature = "announce-https")]
+        if let Some(chooser) = self.chooser.get() {
+            return chooser.wanted() == Way::Connection && self.speaker.get().is_some();
+        }
         self.streams.load(Ordering::SeqCst) && self.speaker.get().is_some()
     }
 

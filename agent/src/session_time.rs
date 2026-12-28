@@ -250,7 +250,7 @@ impl Clock {
         self.changed.notify_all();
     }
 
-    #[cfg(feature = "weekly-lab")]
+    #[cfg(feature = "announce-https")]
     pub fn is_closed(&self) -> bool {
         self.lock().closed
     }

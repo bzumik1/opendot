@@ -97,6 +97,11 @@ After that decision the speaker is turned on for each device with [extra argumen
 ```
 --output
 speaker
+```
+
+Nothing else is needed: the agent [picks how the answers come](announcements.md#which-way-an-answer-takes), over HTTPS where Home Assistant names an address with a public certificate and otherwise over the encrypted connection. To name Home Assistant's address instead, or to trust a private authority:
+
+```
 --announce-source
 https://HOST[:PORT]/api/esphome/ffmpeg_proxy/
 --announce-source

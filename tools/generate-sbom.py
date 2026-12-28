@@ -42,7 +42,7 @@ LICENSES = frozenset(
     """0BSD Apache-1.1 Apache-2.0 Artistic-1.0-Perl Artistic-2.0 BSD-1-Clause BSD-2-Clause BSD-2-Clause-Patent
     BSD-3-Clause BSD-3-Clause-Clear BSD-4-Clause BSD-4-Clause-UC BSL-1.0 BlueOak-1.0.0 CC-BY-3.0 CC-BY-4.0
     CC-BY-NC-4.0 CC-BY-NC-ND-4.0 CC-BY-NC-SA-4.0 CC-BY-ND-4.0 CC-BY-SA-3.0 CC-BY-SA-4.0 CC0-1.0 CDDL-1.0 CDDL-1.1
-    EPL-1.0 EPL-2.0 FSFAP FTL HPND ICU IJG ISC Libpng MIT MIT-0 MPL-1.1 MPL-2.0 NCSA NTP OFL-1.1 OLDAP-2.8 OpenSSL
+    CDLA-Permissive-2.0 EPL-1.0 EPL-2.0 FSFAP FTL HPND ICU IJG ISC Libpng MIT MIT-0 MPL-1.1 MPL-2.0 NCSA NTP OFL-1.1 OLDAP-2.8 OpenSSL
     PSF-2.0 Python-2.0 Sleepycat TCL Unicode-3.0 Unicode-DFS-2016 Unlicense Vim W3C WTFPL X11 Zlib blessing
     bzip2-1.0.6 curl libtiff zlib-acknowledgement""".split()
 ) | frozenset(f"{name}-{suffix}" for name in GNU for suffix in ("only", "or-later"))

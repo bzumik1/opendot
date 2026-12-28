@@ -337,7 +337,7 @@ impl Output {
         self.activity() == Activity::Playing
     }
 
-    #[cfg(all(test, feature = "announce"))]
+    #[cfg(any(feature = "announce-https", all(test, feature = "announce")))]
     pub fn activity(&self) -> Activity {
         self.lock().activity
     }

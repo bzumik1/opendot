@@ -3,6 +3,7 @@ use crate::output::Order;
 use crate::{
     https_source::{Fault, Identity, Pin, Site, Stream, Trust},
     session_time::Missing,
+    way::Watch,
 };
 use std::{
     io::{self, ErrorKind, Read, Write},
@@ -38,6 +39,8 @@ pub struct Origin {
     foreign: bool,
     #[cfg(feature = "announce-https")]
     identity: Option<Identity>,
+    #[cfg(feature = "announce-https")]
+    watch: Option<Watch>,
 }
 
 const MAX_MEDIA_ORIGINS: usize = 4;
@@ -70,6 +73,8 @@ impl MediaOrigin {
             foreign: true,
             #[cfg(feature = "announce-https")]
             identity: None,
+            #[cfg(feature = "announce-https")]
+            watch: None,
         }))
     }
 
@@ -117,6 +122,8 @@ impl Origin {
             foreign: false,
             #[cfg(feature = "announce-https")]
             identity: None,
+            #[cfg(feature = "announce-https")]
+            watch: None,
         })
     }
 
@@ -130,7 +137,27 @@ impl Origin {
             prefix: site.prefix().to_string(),
             foreign: false,
             identity: Some(identity),
+            watch: None,
         })
+    }
+
+    #[cfg(feature = "announce-https")]
+    pub fn learned(
+        addr: SocketAddr,
+        authority: &str,
+        prefix: &str,
+        identity: Identity,
+        watch: Watch,
+    ) -> Self {
+        Self {
+            scheme: "https://",
+            addr,
+            host: authority.to_string(),
+            prefix: prefix.to_string(),
+            foreign: false,
+            identity: Some(identity),
+            watch: Some(watch),
+        }
     }
 
     pub fn admit<'a>(&self, url: &'a str) -> Result<&'a str, Refusal> {
@@ -468,6 +495,8 @@ enum Framing {
 pub struct Body {
     wire: Wire,
     framing: Framing,
+    #[cfg(feature = "announce-https")]
+    watch: Option<Watch>,
     pub responded: Instant,
 }
 
@@ -515,6 +544,19 @@ impl Body {
 
 impl Read for Body {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let read = self.framed(out);
+        #[cfg(feature = "announce-https")]
+        if let (Err(error), Some(watch)) = (&read, &self.watch)
+            && !self.wire.cancel.load(Ordering::SeqCst)
+        {
+            watch.report(Refusal::from_io(error));
+        }
+        read
+    }
+}
+
+impl Body {
+    fn framed(&mut self, out: &mut [u8]) -> io::Result<usize> {
         match &mut self.framing {
             Framing::Close => self.wire.read(out),
             Framing::Length(left) => {
@@ -569,6 +611,21 @@ pub fn fetch(
     cancel: Arc<AtomicBool>,
     order: &Order,
 ) -> Result<Body, Refusal> {
+    let body = request(origin, target, limits, cancel, order);
+    #[cfg(feature = "announce-https")]
+    if let (Err(refusal), Some(watch)) = (&body, &origin.watch) {
+        watch.report(*refusal);
+    }
+    body
+}
+
+fn request(
+    origin: &Origin,
+    target: &str,
+    limits: Limits,
+    cancel: Arc<AtomicBool>,
+    order: &Order,
+) -> Result<Body, Refusal> {
     let mut started = Instant::now();
     let mut stream = Transport::open(origin, limits, &cancel, order)?;
     if origin.secured() {
@@ -598,6 +655,8 @@ pub fn fetch(
     Ok(Body {
         wire,
         framing,
+        #[cfg(feature = "announce-https")]
+        watch: origin.watch.clone(),
         responded: Instant::now(),
     })
 }

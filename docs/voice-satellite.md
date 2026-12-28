@@ -43,7 +43,7 @@ Checked on 2026-12-19 against the message descriptors and client code of aioesph
 | `VoiceAssistantConfigurationRequest` / `Response` | 121 / 122 | both | answered empty: no wake words to choose from. With `--wake-audio` the wake word and whether it is on |
 | `VoiceAssistantSetConfiguration` | 123 | from the client | switches the wake word on or off, only with `--wake-audio` ([wake-word-ha-nextgen.md](wake-word-ha-nextgen.md#protocol)) |
 
-`DeviceInfoResponse` field 17 advertises `VOICE_ASSISTANT` (1) and `API_AUDIO` (4) only. With the software output of [announcements.md](announcements.md#the-voice-satellite) it also advertises `ANNOUNCE` (16), with `--timers` `TIMERS` (8), and with `--wake-audio` `WAKE_WORD_AUDIO` (128). `START_CONVERSATION` (32) is advertised only with `--follow-up` ([follow-up conversation](#follow-up-conversation)). `SPEAKER` (2) is advertised only with `--answer-way connection` ([answers over the connection](announcements.md#answers-over-the-connection)); without it `VoiceAssistantAudio` from the client is ignored. Announcements without that output and timer messages without `--timers` are ignored too.
+`DeviceInfoResponse` field 17 advertises `VOICE_ASSISTANT` (1) and `API_AUDIO` (4) only. With the software output of [announcements.md](announcements.md#the-voice-satellite) it also advertises `ANNOUNCE` (16), with `--timers` `TIMERS` (8), and with `--wake-audio` `WAKE_WORD_AUDIO` (128). `START_CONVERSATION` (32) is advertised only with `--follow-up` ([follow-up conversation](#follow-up-conversation)). `SPEAKER` (2) is advertised only on a connection that takes [answers over the connection](announcements.md#answers-over-the-connection), because of `--answer-way connection` or the [choice of the agent](announcements.md#which-way-an-answer-takes); without it `VoiceAssistantAudio` from the client is ignored. Announcements without that output and timer messages without `--timers` are ignored too.
 
 **Subscribe flag.** `api.proto` names 1 as the API audio flag of message 89, while aioesphomeapi sends 4. The agent takes either. A subscription with neither flag would need UDP audio and is ignored.
 
@@ -177,7 +177,7 @@ With `--follow-up` the satellite listens again by itself, without the wake word,
 opendot-agent serve … --voice ul9 --announce-source https://HOME-ASSISTANT/api/tts_proxy/ --follow-up
 ```
 
-It needs `--voice`, `--announce-source` with an output that can play answers, and a ring. On an installed satellite `--follow-up` goes on its own line in `/etc/opendot/satellite.args` ([satellite.md](satellite.md)). The log says `follow-up: on, …` at the start, or why it is off: `follow-up: off, there is no ring to show it`.
+It needs `--voice`, an output that can play answers, and a ring. On an installed satellite `--follow-up` goes on its own line in `/etc/opendot/satellite.args` ([satellite.md](satellite.md)). The log says `follow-up: on, …` at the start, or why it is off: `follow-up: off, there is no ring to show it`.
 
 **When the microphone opens.** In two cases only:
 

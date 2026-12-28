@@ -1,6 +1,4 @@
 use crate::proto::{Fields, FrameError, Message, Value};
-#[cfg(feature = "announce-https")]
-use crate::session_time::Clock;
 use crate::timers::{self, Dismissal, Timers};
 #[cfg(feature = "announce")]
 use crate::{
@@ -8,6 +6,8 @@ use crate::{
     output::Order,
     speech::{End, Speaker, Ticket},
 };
+#[cfg(feature = "announce-https")]
+use crate::{session_time::Clock, way::Chooser};
 mod follow_up;
 #[cfg(feature = "announce")]
 mod stream;
@@ -1240,6 +1240,8 @@ pub struct Voice {
     speaker: OnceLock<Arc<dyn Speaker>>,
     #[cfg(feature = "announce")]
     streams: AtomicBool,
+    #[cfg(feature = "announce-https")]
+    chooser: OnceLock<Arc<Chooser>>,
     timers: OnceLock<Arc<Timers>>,
     wake_word: OnceLock<WakeWord>,
     closing: OnceLock<Instant>,
@@ -1330,6 +1332,8 @@ impl Voice {
             speaker: OnceLock::new(),
             #[cfg(feature = "announce")]
             streams: AtomicBool::new(false),
+            #[cfg(feature = "announce-https")]
+            chooser: OnceLock::new(),
             timers: OnceLock::new(),
             wake_word: OnceLock::new(),
             closing: OnceLock::new(),
@@ -1340,6 +1344,55 @@ impl Voice {
     #[cfg(feature = "announce")]
     pub fn set_speaker(&self, speaker: Arc<dyn Speaker>) -> bool {
         self.speaker.set(speaker).is_ok()
+    }
+
+    #[cfg(feature = "announce-https")]
+    pub fn set_chooser(&self, chooser: Arc<Chooser>) -> bool {
+        self.chooser.set(chooser).is_ok()
+    }
+
+    #[cfg(feature = "announce-https")]
+    pub fn chooser(&self) -> Option<&Arc<Chooser>> {
+        self.chooser.get()
+    }
+
+    #[cfg(feature = "announce-https")]
+    pub fn settled(&self, id: u64) -> bool {
+        let rings = |timers: &Arc<Timers>| {
+            matches!(timers.light(Instant::now()), timers::Light::Ringing(_))
+        };
+        if self.timers.get().is_some_and(rings) {
+            return false;
+        }
+        let inner = self.lock();
+        self.closing().is_none()
+            && inner.owned_by(id)
+            && inner.waiting.is_none()
+            && inner.held.is_none()
+            && matches!(inner.phase, Phase::Idle)
+            && !inner.unanswered
+            && !inner.responding
+            && inner.speech.is_none()
+            && inner.follow.armed.is_none()
+            && inner.follow.listening.is_none()
+            && !self.playing()
+            && self.quiet()
+    }
+
+    #[cfg(feature = "announce-https")]
+    pub fn owns(&self, id: u64) -> bool {
+        self.lock().owned_by(id)
+    }
+
+    #[cfg(feature = "announce-https")]
+    fn learn(&self, id: u64, payload: &[u8]) -> io::Result<()> {
+        let Some(chooser) = self.chooser.get().filter(|_| self.owns(id)) else {
+            return Ok(());
+        };
+        if let Some(url) = answer_url(payload)? {
+            chooser.learn(url);
+        }
+        Ok(())
     }
 
     pub fn set_timers(&self, timers: Arc<Timers>) -> bool {
@@ -3282,7 +3335,7 @@ impl Link<'_> {
         self.voice.features()
     }
 
-    fn streams(&self) -> bool {
+    pub fn streams(&self) -> bool {
         #[cfg(feature = "announce")]
         return self.streams;
         #[cfg(not(feature = "announce"))]
@@ -3331,6 +3384,10 @@ impl Link<'_> {
                 if event == EVENT_INTENT_END {
                     let asks_back = event_data(payload, b"continue_conversation")? == Some(b"1");
                     self.voice.intent_ended(self.id, asks_back);
+                }
+                #[cfg(feature = "announce-https")]
+                if matches!(event, EVENT_RUN_START | EVENT_TTS_END) {
+                    self.voice.learn(self.id, payload)?;
                 }
                 #[cfg(feature = "announce")]
                 match event {
@@ -9003,6 +9060,64 @@ pub(crate) mod tests {
             tts_end(client, "url", URL.as_bytes());
             event(client, EVENT_RUN_END);
             wait_phase(voice, "idle");
+        }
+
+        #[cfg(feature = "announce-https")]
+        #[test]
+        fn the_way_of_the_answers_changes_only_when_nothing_is_going_on() {
+            let (voice, fake, addr, mut client) = speaking();
+            let id = voice.lock().owner.as_ref().unwrap().id;
+            assert!(voice.settled(id));
+            assert!(!voice.settled(id + 1));
+
+            for flag in [&fake.playing, &fake.busy] {
+                flag.store(true, Ordering::SeqCst);
+                assert!(!voice.settled(id));
+                flag.store(false, Ordering::SeqCst);
+                assert!(voice.settled(id));
+            }
+
+            asked(&voice, &mut client);
+            assert!(!voice.settled(id), "a run");
+            tts_end(&mut client, "url", URL.as_bytes());
+            event(&mut client, EVENT_RUN_END);
+            wait_phase(&voice, "idle");
+            assert!(!voice.settled(id), "an answer that still sounds");
+            fake.finish(true);
+            client.expect(RESPONSE_FINISHED);
+            sync(&mut client);
+            assert!(voice.settled(id));
+
+            let mut second = connect(addr);
+            subscribe(&mut second, 4);
+            assert!(!voice.settled(id), "a second client that waits");
+            drop(second);
+            crate::timers::tests::wait("the second client gone", || voice.settled(id));
+
+            let (timers, _) = timed(&voice);
+            timer_event(&mut client, 0, "a", 1);
+            assert!(voice.settled(id), "a timer that only counts down");
+            crate::timers::tests::wait("the end", || timers.describe().contains("1 ringing"));
+            assert!(!voice.settled(id), "a timer that rings");
+            assert_eq!(command(&voice, "dismiss"), Ok(()));
+            crate::timers::tests::wait("quiet again", || voice.settled(id));
+
+            asked(&voice, &mut client);
+            client.send(SUBSCRIBE_REQUEST as u16, &[]);
+            sync(&mut client);
+            assert!(!voice.settled(id), "a run that is held");
+
+            let direct = Voice::synthetic();
+            let link = direct.attach().unwrap();
+            let request = Message::default().bool(1, true).uint(2, 4).into_bytes();
+            link.receive(SUBSCRIBE_REQUEST, &request).unwrap();
+            direct.set_mute(Mute::Off);
+            assert!(direct.settled(link.id));
+            direct.lock().arm_after_announcement();
+            assert!(direct.lock().follow.armed.is_some());
+            assert!(!direct.settled(link.id), "an armed follow-up");
+            direct.lock().disarm("the test is over");
+            assert!(direct.settled(link.id));
         }
 
         #[test]

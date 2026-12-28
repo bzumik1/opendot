@@ -3,6 +3,8 @@ mod answer;
 #[path = "announce/deck.rs"]
 mod deck;
 
+#[cfg(feature = "announce-https")]
+use crate::way::Chooser;
 use crate::{
     chime,
     http_source::{self, Body, Limits, Origin, Refusal, plain_to_another_machine},
@@ -401,6 +403,8 @@ type OnStop = Box<dyn Fn() + Send + Sync>;
 
 pub struct Player {
     sources: Vec<Origin>,
+    #[cfg(feature = "announce-https")]
+    learned: OnceLock<Arc<Chooser>>,
     limits: Limits,
     early: Limits,
     listening: Listening,
@@ -421,6 +425,8 @@ impl Player {
         let input = Arc::clone(&listening);
         Self {
             sources,
+            #[cfg(feature = "announce-https")]
+            learned: OnceLock::new(),
             limits,
             early: Limits {
                 response: answer::EARLY_RESPONSE,
@@ -452,13 +458,26 @@ impl Player {
         self
     }
 
+    #[cfg(feature = "announce-https")]
+    pub fn learn_from(&self, chooser: Arc<Chooser>) -> bool {
+        self.learned.set(chooser).is_ok()
+    }
+
     pub fn on_stop(&self, observer: OnStop) -> bool {
         self.on_stop.set(observer).is_ok()
     }
 
     fn admit(&self, url: &str) -> Result<Target, String> {
         let mut refusal = Refusal::NotApproved;
-        for origin in &self.sources {
+        #[cfg(feature = "announce-https")]
+        let learned = self
+            .learned
+            .get()
+            .map(|chooser| chooser.origins())
+            .unwrap_or_default();
+        #[cfg(not(feature = "announce-https"))]
+        let learned: [Origin; 0] = [];
+        for origin in self.sources.iter().chain(&learned) {
             match origin.admit(url) {
                 Ok(path) => {
                     return Ok(Target {

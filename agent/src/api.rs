@@ -1,8 +1,6 @@
 use crate::diagnostics::{self, Diagnostics};
 #[cfg(feature = "media-output")]
 use crate::output::{self, Output};
-#[cfg(feature = "announce-https")]
-use crate::session_time::{self, Clock};
 use crate::{
     ambient::{self, Ambient},
     noise::{NoiseKey, Session, Step},
@@ -11,6 +9,12 @@ use crate::{
     sensors::{self, Sensors},
     telemetry::{self, Telemetry},
     voice::{self, Outlet, Voice, Wait},
+};
+#[cfg(feature = "announce-https")]
+use crate::{
+    output::Activity,
+    session_time::{self, Clock},
+    way::{self, Way},
 };
 use std::{
     collections::VecDeque,
@@ -38,6 +42,10 @@ const MODEL: &str = "Echo Dot (5th Gen)";
 pub const PROJECT_NAME: &str = "opendot.agent";
 const MAX_CLIENTS: usize = 4;
 const MAX_WAITING_BYTES: usize = 4096;
+#[cfg(feature = "announce-https")]
+const WAY_RETRY: Duration = Duration::from_millis(250);
+#[cfg(feature = "announce-https")]
+const HANG_UP_WAIT: Duration = Duration::from_millis(500);
 
 pub const HELLO_REQUEST: u32 = 1;
 pub const HELLO_RESPONSE: u32 = 2;
@@ -355,6 +363,8 @@ struct Connection<'a> {
     outbox: Outbox,
     #[cfg(feature = "announce-https")]
     time: Option<Timekeeper>,
+    #[cfg(feature = "announce-https")]
+    way: Option<way::Link>,
     config: &'a Config,
     noise: Option<Session<'a>>,
     buffer: Vec<u8>,
@@ -381,6 +391,8 @@ impl<'a> Connection<'a> {
             outbox: Outbox::default(),
             #[cfg(feature = "announce-https")]
             time: None,
+            #[cfg(feature = "announce-https")]
+            way: None,
             config,
             noise: config
                 .encryption
@@ -419,6 +431,12 @@ impl<'a> Connection<'a> {
         if let Some(voice) = self.config.voice.as_deref() {
             limit_send_buffer(&self.stream)?;
             self.voice = Some(voice.attach()?);
+            #[cfg(feature = "announce-https")]
+            if let Some(chooser) = voice.chooser() {
+                let streams = self.voice.as_ref().is_some_and(|link| link.streams());
+                self.way =
+                    Some(chooser.attach(if streams { Way::Connection } else { Way::Https })?);
+            }
         }
         #[cfg(feature = "media-output")]
         if let Some(output) = self.config.output.as_deref() {
@@ -509,7 +527,20 @@ impl<'a> Connection<'a> {
             step.writable |= self.report_notice()?;
             step.writable |= self.report_output()?;
             step.writable |= self.report_diagnostics()?;
+            #[cfg(feature = "announce-https")]
+            {
+                step.writable |= self.report_way()?;
+            }
             self.flush()?;
+            #[cfg(feature = "announce-https")]
+            match self.change_of_way() {
+                Some(true) => {
+                    self.hang_up();
+                    return Ok("the way of the answers changes");
+                }
+                Some(false) => step = step.or(Wait::until(Instant::now() + WAY_RETRY)),
+                None => {}
+            }
             if let Some((voice, id)) = voice
                 && let Some(deadline) = voice.closing()
             {
@@ -567,6 +598,8 @@ impl<'a> Connection<'a> {
         let voice = voice.chain(self.output.iter().map(|link| &link.wake));
         #[cfg(feature = "announce-https")]
         let voice = voice.chain(self.time.iter().map(|time| &time.wake));
+        #[cfg(feature = "announce-https")]
+        let voice = voice.chain(self.way.iter().map(|way| &way.wake));
         voice
             .chain(self.diagnostics.iter().map(|link| &link.wake))
             .chain(self.ambient.iter().map(|link| &link.wake))
@@ -762,6 +795,52 @@ impl<'a> Connection<'a> {
         Ok(false)
     }
 
+    #[cfg(feature = "announce-https")]
+    fn report_way(&mut self) -> io::Result<bool> {
+        let Some(status) = self.way.as_ref().and_then(way::Link::pending) else {
+            return Ok(false);
+        };
+        if !self.writable()? {
+            return Ok(true);
+        }
+        let state = way::Link::state(fnv1_hash(way::OBJECT_ID), &status);
+        self.send(way::STATE_RESPONSE, &state)?;
+        if let Some(link) = &mut self.way {
+            link.reported(status);
+        }
+        Ok(false)
+    }
+
+    #[cfg(feature = "announce-https")]
+    fn change_of_way(&mut self) -> Option<bool> {
+        let (way, link) = self.way.as_mut().zip(self.voice.as_ref())?;
+        if !link.voice.owns(link.id) {
+            return None;
+        }
+        if let Some(time) = &self.time {
+            way.chooser.attend(&time.clock);
+        }
+        let (outbox, config) = (&self.outbox, self.config);
+        way.change(Instant::now(), || {
+            let silent = config
+                .output
+                .as_ref()
+                .is_none_or(|output| output.activity() == Activity::Idle);
+            silent && outbox.is_empty() && link.voice.settled(link.id)
+        })
+    }
+
+    #[cfg(feature = "announce-https")]
+    fn hang_up(&mut self) {
+        let _ = self.stream.shutdown(std::net::Shutdown::Write);
+        if self.stream.set_read_timeout(Some(HANG_UP_WAIT)).is_err() {
+            return;
+        }
+        let deadline = Instant::now() + HANG_UP_WAIT;
+        let mut chunk = [0u8; 256];
+        while Instant::now() < deadline && matches!(self.stream.read(&mut chunk), Ok(1..)) {}
+    }
+
     fn poll(&self, wait: Duration, step: Wait) -> io::Result<bool> {
         let mut events = 0;
         if !self.outbox.is_full() {
@@ -878,6 +957,11 @@ impl<'a> Connection<'a> {
                         self.send(kind, &entity)?;
                     }
                 }
+                #[cfg(feature = "announce-https")]
+                if self.way.is_some() {
+                    let key = fnv1_hash(way::OBJECT_ID);
+                    self.send(way::LIST_RESPONSE, &way::Link::entity(key))?;
+                }
                 self.send(LIST_ENTITIES_DONE_RESPONSE, &[])?;
             }
             SUBSCRIBE_STATES_REQUEST => {
@@ -911,6 +995,10 @@ impl<'a> Connection<'a> {
                     link.subscribe();
                 }
                 if let Some(link) = &mut self.presence {
+                    link.subscribe();
+                }
+                #[cfg(feature = "announce-https")]
+                if let Some(link) = &mut self.way {
                     link.subscribe();
                 }
             }

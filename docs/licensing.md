@@ -150,9 +150,9 @@ Outside the crates, `custom_components/`, the scripts in `tools/`, the init scri
 
 ### Registry crates
 
-The repository has 15 lock files with 207 packages from crates.io. [`tools/supply-chain/crate-licenses.json`](../tools/supply-chain/crate-licenses.json) lists every one with its licence and its use, and [reproducible-sbom.md](reproducible-sbom.md) describes how that table is made and checked. All declare a licence, and none is under the GPL or LGPL without another choice. One is under the MPL without another choice: `serialport` 4.10.1 (MPL-2.0) in `tools/opendot-flasher`, a program for the owner's computer. It is not in the image. Whoever publishes a binary of that program has to say where the source of `serialport` is.
+The repository has 15 lock files with 208 packages from crates.io. [`tools/supply-chain/crate-licenses.json`](../tools/supply-chain/crate-licenses.json) lists every one with its licence and its use, and [reproducible-sbom.md](reproducible-sbom.md) describes how that table is made and checked. All declare a licence, and none is under the GPL or LGPL without another choice. One is under the MPL without another choice: `serialport` 4.10.1 (MPL-2.0) in `tools/opendot-flasher`, a program for the owner's computer. It is not in the image. Whoever publishes a binary of that program has to say where the source of `serialport` is.
 
-The table below covers the crates of the root workspace, `bootctl-ubi` and its lab programs: 90 packages. "Linked into" was read with `cargo tree --target aarch64-unknown-linux-musl -e normal`: "agent" means every agent, "HTTPS" the feature `announce-https`, "Improv" `ul9-improv` and `ul9-ring`, and "observer" the read-only boot observer. The rest serve builds, tests, the update controller or other systems.
+The table below covers the crates of the root workspace, `bootctl-ubi` and its lab programs: 91 packages. "Linked into" was read with `cargo tree --target aarch64-unknown-linux-musl -e normal`: "agent" means every agent, "HTTPS" the feature `announce-https`, "Improv" `ul9-improv` and `ul9-ring`, and "observer" the read-only boot observer. The rest serve builds, tests, the update controller or other systems.
 
 | Licence | Linked into | Packages |
 |---|---|---|
@@ -166,6 +166,7 @@ The table below covers the crates of the root workspace, `bootctl-ubi` and its l
 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | build, test or other target | wasi 0.11.1+wasi-snapshot-preview1 |
 | BSD-3-Clause | agent, observer | curve25519-dalek 5.1.0, subtle 2.6.1 |
 | BSD-3-Clause | observer | ed25519-dalek 3.0.0 |
+| CDLA-Permissive-2.0 | HTTPS | webpki-roots 1.0.12 |
 | CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception | build, test or other target | blake3 1.8.9 |
 | CC0-1.0 OR MIT-0 OR Apache-2.0 | build, test or other target | constant_time_eq 0.6.2 |
 | ISC | HTTPS | rustls-webpki 0.103.17 |
@@ -183,6 +184,7 @@ Three points to know:
 
 - `ring` is the only package in an agent that forces Apache-2.0 on the binary. Its ISC part needs its own notice.
 - `unicode-ident` adds Unicode-3.0, but only the compiler uses it.
+- `webpki-roots` is the list of Mozilla's public certificate authorities and is under a data licence, CDLA-Permissive-2.0, which asks that its text goes with the data. The image notices hold it. The supply-chain policy accepts it for this one package only.
 - The notices for the agent and the observer come from the packages that Cargo really compiled ([agent-notices.md](agent-notices.md)), not from this table.
 
 `tools/accel` and `tools/player-loop` have only `libc`, and `tools/room-temp`, `tools/micprobe` and `tools/acoustic-emi-diag` have no registry package (the tests of `tools/room-temp` bring `libc`). To make the table again, run `cargo metadata --locked --format-version 1` in the root, `bootctl-ubi`, `bootctl-ubi/pair`, `tools/accel`, `tools/room-temp`, `tools/micprobe` and `tools/player-loop`, and read `name`, `version` and `license`. [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) can refuse a new licence in CI.

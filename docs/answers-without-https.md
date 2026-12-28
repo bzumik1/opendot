@@ -40,7 +40,7 @@ A device that advertises `SPEAKER` and `API_AUDIO` gets the answer in message 10
 - With `SPEAKER`, the announcements that still come as an address are MP3 until the first run after a connection, and 16 kHz WAV after it, because Home Assistant sets the wanted format only when a run begins. The agent plays only WAV, so it has to refuse the first kind.
 - `SPEAKER` holds for the whole device. Taking answers this way and also starting early from the address is not possible with full quality.
 
-The way itself is built as [`--answer-way connection`](announcements.md#answers-over-the-connection). The device does not choose it by itself yet.
+The way itself is built as [`--answer-way connection`](announcements.md#answers-over-the-connection), and the device [chooses it by itself](announcements.md#which-way-an-answer-takes) when HTTPS does not work (simulated only).
 
 ### B. HTTPS as today
 
