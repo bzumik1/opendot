@@ -1,7 +1,16 @@
 import json
+import os
 import socket
 import sys
 import threading
+
+failures = []
+
+
+def thread_failed(arguments):
+    failures.append(arguments.exc_type)
+    threading.__excepthook__(arguments)
+    os._exit(1)
 
 
 class Proxy:
@@ -79,6 +88,8 @@ class Proxy:
 
 
 if __name__ == "__main__":
+    threading.excepthook = thread_failed
     proxy = Proxy(int(sys.argv[1]))
     for line in sys.stdin:
         print(json.dumps(proxy.answer(line.strip())), flush=True)
+    sys.exit(1 if failures else 0)

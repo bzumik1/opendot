@@ -1,61 +1,18 @@
 import argparse
 import asyncio
 import importlib.util
-import json
 import pathlib
-import subprocess
-import sys
 
 spec = importlib.util.spec_from_file_location("base", pathlib.Path(__file__).with_name("ha-core-check.py"))
 base = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(base)
 check, say, until = base.check, base.say, base.until
+Proxy = base.check_run.Proxy
 
 STALL_SECONDS = 6
 RECOGNITION_SECONDS = 1.5
 FRAMES = 60
 CUT = 10
-
-
-class Flow:
-    def __init__(self, proxy):
-        self.proxy = proxy
-
-    def set(self):
-        self.proxy.ask("flow")
-
-    def clear(self):
-        self.proxy.ask("pause")
-
-
-class Proxy:
-    def __init__(self, target):
-        script = pathlib.Path(__file__).with_name("ha-loopback-proxy.py")
-        self.process = subprocess.Popen(
-            [sys.executable, str(script), str(target)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
-        )
-        self.port = self.ask("port")
-        self.flowing = Flow(self)
-
-    def ask(self, command):
-        self.process.stdin.write(f"{command}\n")
-        self.process.stdin.flush()
-        answer = self.process.stdout.readline()
-        if not answer:
-            raise SystemExit(f"FAIL: the loopback proxy ended at '{command}'")
-        return json.loads(answer)
-
-    def accept(self, accepting):
-        self.ask("accept" if accepting else "refuse")
-
-    accepting = property(fset=accept)
-
-    @property
-    def accepted(self):
-        return self.ask("accepted")
-
-    def cut(self):
-        self.ask("cut")
 
 
 class Lab:
