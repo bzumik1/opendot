@@ -164,15 +164,14 @@ class Proxy:
         early = self.process.poll()
         with contextlib.suppress(OSError):
             self.process.stdin.close()
-        try:
-            code = self.process.wait(EOF_SECONDS)
-        except subprocess.TimeoutExpired:
-            self.process.kill()
-            self.process.wait()
+        limit = threading.Timer(EOF_SECONDS, self.process.kill)
+        limit.start()
+        code = self.process.wait()
+        limit.cancel()
+        if early is None and code == -signal.SIGKILL:
             fault("the loopback proxy did not end")
-        else:
-            if early is not None or code:
-                fault(f"the loopback proxy ended by itself with status {code}")
+        elif early is not None or code:
+            fault(f"the loopback proxy ended by itself with status {code}")
         self.process.stdout.close()
 
 

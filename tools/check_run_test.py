@@ -244,9 +244,14 @@ async def wait_for_end(proxy):
         await asyncio.to_thread(proxy.process.wait, 5)
 
 
+def refused_sleep(seconds):
+    raise RuntimeError("Home Assistant refuses to sleep in its main thread")
+
+
 async def proxy_ends():
     with connection() as (proxy, _):
         check_run.check(proxy.accepted == 1, "the proxy answers")
+    time.sleep = refused_sleep
 
 
 async def proxy_accept_fails():
