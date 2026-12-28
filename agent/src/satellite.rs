@@ -6,6 +6,7 @@ pub(crate) mod ul9;
 use crate::{
     keys::{self, Keys},
     stop::Closing,
+    stop_word,
     tap_voice::{self, TapSource},
     voice::{FRAME_SAMPLES, Mute, Timing as VoiceTiming, Voice},
     wake::Listener,
@@ -313,9 +314,15 @@ impl Worker {
     }
 }
 
+struct Ears<'a> {
+    wake: &'a mut Option<Listener>,
+    stop: Option<(&'a mut stop_word::Listener, Tap)>,
+}
+
 struct Context {
     mic: Box<dyn Microphone>,
     detector: Option<Detector>,
+    stop: Option<stop_word::Listener>,
     voice: Arc<Voice>,
     slot: Slot,
     latch: Arc<Latch>,
@@ -365,7 +372,7 @@ fn steady(state: State) -> bool {
 fn serve(
     voice: &Voice,
     input: &mut dyn Input,
-    listener: &mut Option<Listener>,
+    ears: &mut Ears,
     worker: &Worker,
     timing: (&Clock, Duration),
     reporter: &mut Reporter,
@@ -382,22 +389,29 @@ fn serve(
         }
         let mut bad_clock = false;
         let state = input.period(&mut |samples, end_ns| {
-            if let Some(listener) = listener.as_mut() {
-                listener.hear(samples, end_ns, || {
-                    let now = clock();
-                    if now == 0 || now < end_ns {
-                        bad_clock = true;
-                        u64::MAX
-                    } else {
-                        now
-                    }
-                });
+            let mut now = || {
+                let now = clock();
+                if now == 0 || now < end_ns {
+                    bad_clock = true;
+                    u64::MAX
+                } else {
+                    now
+                }
+            };
+            if let Some(listener) = ears.wake.as_mut() {
+                listener.hear(samples, end_ns, &mut now);
+            }
+            if let Some((stop, tap)) = &mut ears.stop {
+                stop.hear(tap, samples, end_ns, &mut now);
             }
         })?;
         if bad_clock {
             return Err("invalid wake listener clock".into());
         }
-        tap_voice::update(voice, listener.as_mut(), last, state);
+        tap_voice::update(voice, ears.wake.as_mut(), last, state);
+        if let Some((stop, _)) = &mut ears.stop {
+            stop.after(state);
+        }
         last = state;
         if input.suspended() {
             begun = Instant::now();
@@ -452,6 +466,7 @@ fn session(ctx: &mut Context) -> Ended {
         ctx.voice.set_mute(Mute::On);
     }
     *ctx.slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(tap.clone());
+    let mut stop_ears = ctx.stop.as_mut().map(|stop| (stop, tap.clone()));
     let mut listener = ctx
         .detector
         .take()
@@ -462,7 +477,10 @@ fn session(ctx: &mut Context) -> Ended {
         Ok(worker) => serve(
             &ctx.voice,
             &mut *input,
-            &mut listener,
+            &mut Ears {
+                wake: &mut listener,
+                stop: stop_ears.take(),
+            },
             worker,
             (&clock, ctx.pace.warmup),
             &mut ctx.reporter,
@@ -472,6 +490,9 @@ fn session(ctx: &mut Context) -> Ended {
     };
     ctx.slot.lock().unwrap_or_else(|e| e.into_inner()).take();
     ctx.detector = listener.map(Listener::into_detector);
+    if let Some(stop) = &mut ctx.stop {
+        stop.clear();
+    }
     ctx.voice.set_mute(Mute::Unknown);
     ctx.voice.set_switch(Mute::Unknown);
     let joined = worker.and_then(|worker| worker.stop(ctx.pace.join));
@@ -563,6 +584,7 @@ impl Satellite {
             context: Context {
                 mic,
                 detector,
+                stop: None,
                 voice,
                 slot: Arc::clone(slot),
                 latch,
@@ -573,6 +595,12 @@ impl Satellite {
             #[cfg(all(feature = "satellite-ring", opendot_ul9))]
             ring: None,
         }
+    }
+
+    pub(crate) fn with_stop_word(mut self, parts: Option<stop_word::Parts>) -> Self {
+        self.context.stop =
+            parts.map(|parts| stop_word::Listener::new(Arc::clone(&self.voice), parts));
+        self
     }
 
     #[cfg(all(feature = "satellite-ring", opendot_ul9))]

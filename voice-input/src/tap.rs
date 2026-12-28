@@ -235,6 +235,10 @@ impl Tap {
         })
     }
 
+    pub fn fresh(&self) -> bool {
+        self.0.finish_release()
+    }
+
     pub fn skipped_samples(&self) -> usize {
         self.0.skip.delay_samples()
     }

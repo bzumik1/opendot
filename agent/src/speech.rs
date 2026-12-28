@@ -5,7 +5,22 @@ use std::{
     sync::{Arc, OnceLock},
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Sounding {
+    Speech(u64),
+    Media(u64),
+}
+
 pub trait Speaker: Send + Sync {
+    fn sounding(&self) -> Option<Sounding> {
+        None
+    }
+    fn hush_speech(&self, _job: u64) -> bool {
+        false
+    }
+    fn pause_session(&self, _session: u64) -> bool {
+        false
+    }
     fn speak(&self, urls: &[&str], order: Order, done: Completion) -> Result<u64, String>;
     fn hush(&self, id: u64);
     fn interrupt(&self);

@@ -429,7 +429,11 @@ mod tests {
     }
 
     fn options(wake_word: Option<PathBuf>, speech: Vec<PathBuf>) -> Options {
-        Options { wake_word, speech }
+        Options {
+            wake_word,
+            speech,
+            ..Options::default()
+        }
     }
 
     struct Rig {

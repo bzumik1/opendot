@@ -321,6 +321,18 @@ impl Book {
 
     pub fn dismiss(&mut self) -> usize {
         let ringing = std::mem::take(&mut self.ringing);
+        self.dismissed(ringing)
+    }
+
+    pub fn dismiss_before(&mut self, instant: Instant) -> usize {
+        let (old, newer) = std::mem::take(&mut self.ringing)
+            .into_iter()
+            .partition(|ringing| ringing.since < instant);
+        self.ringing = newer;
+        self.dismissed(old)
+    }
+
+    fn dismissed(&mut self, ringing: Vec<Ringing>) -> usize {
         let count = ringing.len();
         for ringing in ringing {
             self.forget(ringing.id);
@@ -452,6 +464,16 @@ pub enum Dismissal {
     Console,
     #[cfg_attr(not(feature = "announce"), allow(dead_code))]
     MediaStop,
+    #[cfg_attr(
+        not(any(
+            feature = "simulated-voice-input",
+            all(feature = "satellite", opendot_ul9)
+        )),
+        allow(dead_code)
+    )]
+    StopWord,
+    #[cfg_attr(not(test), allow(dead_code))]
+    TopTap,
 }
 
 impl Dismissal {
@@ -461,11 +483,16 @@ impl Dismissal {
             Self::WakeWord => "the wake word",
             Self::Console => "a command",
             Self::MediaStop => "a media stop",
+            Self::StopWord => "the Stop word",
+            Self::TopTap => "a tap on top",
         }
     }
 
     fn needs_notice(self) -> bool {
-        matches!(self, Self::Action | Self::WakeWord)
+        matches!(
+            self,
+            Self::Action | Self::WakeWord | Self::StopWord | Self::TopTap
+        )
     }
 
     fn acknowledged(self) -> bool {
@@ -800,17 +827,28 @@ impl Timers {
     }
 
     pub fn dismiss(&self, by: Dismissal) -> bool {
+        self.dismiss_if(by, Book::dismiss)
+    }
+
+    pub fn dismiss_before(&self, by: Dismissal, instant: Instant) -> bool {
+        self.dismiss_if(by, |book| book.dismiss_before(instant))
+    }
+
+    fn dismiss_if(&self, by: Dismissal, take: impl FnOnce(&mut Book) -> usize) -> bool {
         let mut state = self.lock();
         if state.closed || (by.needs_notice() && !state.open) {
             return false;
         }
-        let count = state.book.dismiss();
+        let count = take(&mut state.book);
         if count == 0 {
             return false;
         }
-        let hushed = state.mute();
-        if by.acknowledged() {
-            state.cue(Sound::Ack, ACK_LIFE, Instant::now());
+        let mut hushed = None;
+        if !state.book.is_ringing() {
+            hushed = state.mute();
+            if by.acknowledged() {
+                state.cue(Sound::Ack, ACK_LIFE, Instant::now());
+            }
         }
         drop(state);
         self.changed.notify_all();
@@ -1380,6 +1418,46 @@ pub(crate) mod tests {
         timers.gate(true);
         thread::sleep(Duration::from_millis(50));
         assert_eq!(chimer.sounds().len(), 1);
+        end(&timers);
+    }
+
+    #[test]
+    fn only_what_rang_before_the_instant_is_dismissed() {
+        let (timers, chimer) = service(LIMIT);
+        timers.gate(true);
+        timers.receive(event(Kind::Finished, "a", 0));
+        wait("the melody", || chimer.sounds().len() == 1);
+        thread::sleep(Duration::from_millis(5));
+        let between = Instant::now();
+        thread::sleep(Duration::from_millis(5));
+        timers.receive(event(Kind::Finished, "b", 0));
+        assert_eq!(ringing(&timers), 2);
+        assert!(timers.dismiss_before(Dismissal::StopWord, between));
+        assert_eq!(ringing(&timers), 1);
+        assert!(matches!(timers.light(Instant::now()), Light::Ringing(_)));
+        assert!(!timers.dismiss_before(Dismissal::TopTap, between));
+        assert!(!chimer.sounds().contains(&Sound::Ack));
+        assert!(timers.dismiss_before(Dismissal::StopWord, Instant::now()));
+        wait("the acknowledgement", || {
+            chimer.sounds().contains(&Sound::Ack)
+        });
+        assert_eq!(ringing(&timers), 0);
+        end(&timers);
+    }
+
+    #[test]
+    fn nothing_that_started_ringing_later_is_dismissed() {
+        let (timers, _chimer) = service(LIMIT);
+        timers.gate(true);
+        timers.receive(event(Kind::Started, "c", 500));
+        let spoken = Instant::now();
+        thread::sleep(Duration::from_millis(5));
+        timers.receive(event(Kind::Finished, "a", 0));
+        assert!(!timers.dismiss_before(Dismissal::StopWord, spoken));
+        assert_eq!(ringing(&timers), 1);
+        assert_eq!(timers.lock().book.counts().0, 1);
+        timers.gate(false);
+        assert!(!timers.dismiss_before(Dismissal::StopWord, Instant::now()));
         end(&timers);
     }
 

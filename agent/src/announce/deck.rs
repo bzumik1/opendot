@@ -2,7 +2,7 @@ use super::{Attenuated, Device, Player, STOPPING, Shared, State, Target, failed,
 use crate::{
     http_source::{self, Limits, MediaOrigin, Refusal},
     output::{Activity, Order, Transport},
-    pcm::{Format, SAMPLE_BYTES, Sink},
+    pcm::{Format, Label, SAMPLE_BYTES, Sink},
     wav::{BLOCK_BYTES, DecodeError, Decoder},
 };
 use std::{
@@ -67,6 +67,7 @@ struct Entry {
 }
 
 struct Session {
+    id: u64,
     cancel: Arc<AtomicBool>,
     queue: VecDeque<Entry>,
     paused: bool,
@@ -76,6 +77,7 @@ struct Session {
 #[derive(Default)]
 pub(super) struct Deck {
     session: Option<Session>,
+    sessions: u64,
     pub(super) sounding: bool,
     yields: bool,
     repeats: bool,
@@ -101,6 +103,21 @@ impl Deck {
         if let Some(session) = self.session.take() {
             session.cancel.store(true, Ordering::SeqCst);
         }
+    }
+
+    pub(super) fn audible(&self) -> Option<u64> {
+        let session = self.session.as_ref().filter(|session| !session.paused)?;
+        (self.sounding && !self.yields).then_some(session.id)
+    }
+
+    pub(super) fn pause(&mut self, id: u64) -> bool {
+        if self.audible() != Some(id) {
+            return false;
+        }
+        if let Some(session) = &mut self.session {
+            session.paused = true;
+        }
+        true
     }
 
     fn paused(&self) -> bool {
@@ -130,7 +147,9 @@ impl Player {
             }
             _ => {
                 state.deck.end();
+                state.deck.sessions += 1;
                 state.deck.session = Some(Session {
+                    id: state.deck.sessions,
                     cancel: Arc::default(),
                     queue: VecDeque::from([entry]),
                     paused: false,
@@ -701,6 +720,7 @@ impl Runner {
             self.shared.fail_output();
             return Pass::Done(Ending::Broken);
         }
+        sink.label(Label::Media);
         let pass = self.sound(item, &mut sink, cancel);
         if !sink.healthy() {
             self.shared.fail_output();

@@ -1,0 +1,583 @@
+use crate::{
+    voice::{Counters, StopToken, Target, Voice},
+    wake::Heard,
+};
+use std::{
+    hint::black_box,
+    path::Path,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use voice_input::{State, Tap, pcm};
+use wake_word::{Detector, STOP};
+
+pub const RINGING_CUTOFF: u8 = STOP.cutoff;
+pub const PLAYING_CUTOFF: u8 = STOP.cutoff;
+
+const CHUNK: usize = 160;
+const SECOND: usize = 16_000;
+const DEAF: usize = SECOND;
+#[cfg_attr(not(feature = "announce"), allow(dead_code))]
+const VETO: usize = 2 * SECOND;
+const SPOKEN_BEFORE: Duration = Duration::from_millis(500);
+#[cfg(feature = "announce")]
+const KNOWN_AFTER: usize = 2 * SECOND;
+#[cfg(feature = "announce")]
+const WRITTEN: Duration = Duration::from_secs(2);
+#[cfg(feature = "announce")]
+const CATCH_UP: u64 = 4;
+
+pub trait Word: Send {
+    fn hit(&mut self, samples: &[i16], cutoff: u8) -> bool;
+    #[cfg_attr(not(feature = "announce"), allow(dead_code))]
+    fn reaches(&mut self, samples: &[i16], cutoff: u8) -> bool;
+    fn reset(&mut self);
+}
+
+impl Word for Detector {
+    fn hit(&mut self, samples: &[i16], cutoff: u8) -> bool {
+        self.set_cutoff(cutoff);
+        self.push(samples).is_some()
+    }
+
+    fn reaches(&mut self, samples: &[i16], cutoff: u8) -> bool {
+        Detector::reaches(self, samples, cutoff)
+    }
+
+    fn reset(&mut self) {
+        Detector::reset(self);
+    }
+}
+
+pub trait Reading: Send {
+    fn fresh(&self) -> bool;
+    fn drop_leading(&self, heard: &mut Heard, samples: usize, end_ns: u64) -> usize;
+}
+
+impl Reading for Tap {
+    fn fresh(&self) -> bool {
+        Tap::fresh(self)
+    }
+
+    fn drop_leading(&self, heard: &mut Heard, samples: usize, end_ns: u64) -> usize {
+        heard.drop_leading(self, samples, end_ns)
+    }
+}
+
+#[cfg(feature = "announce")]
+pub struct Output {
+    pub word: Box<dyn Word>,
+    pub reader: crate::pcm::reference::Reader,
+    fed: usize,
+}
+
+#[cfg(feature = "announce")]
+impl Output {
+    pub fn new(word: Box<dyn Word>, reader: crate::pcm::reference::Reader) -> Self {
+        Self {
+            word,
+            reader,
+            fed: 0,
+        }
+    }
+}
+
+pub struct Parts {
+    pub word: Box<dyn Word>,
+    #[cfg(feature = "announce")]
+    pub output: Option<Output>,
+}
+
+#[cfg(feature = "announce")]
+pub fn prepare(path: &Path) -> Result<(Parts, crate::OutputTap), String> {
+    use crate::pcm::reference::{Tapped, reference};
+    let model = crate::tap_voice::read(path, wake_word::MAX_MODEL)?;
+    let (writer, reader) = reference();
+    let parts = Parts {
+        word: Box::new(Detector::load_stop(&model)?),
+        output: Some(Output::new(Box::new(Detector::load_stop(&model)?), reader)),
+    };
+    let tap: crate::OutputTap = Some(Box::new(move |sink| Box::new(Tapped::new(sink, writer))));
+    Ok((parts, tap))
+}
+
+#[cfg(not(feature = "announce"))]
+pub fn prepare(path: &Path) -> Result<(Parts, ()), String> {
+    let model = crate::tap_voice::read(path, wake_word::MAX_MODEL)?;
+    let word = Box::new(Detector::load_stop(&model)?);
+    Ok((Parts { word }, ()))
+}
+
+struct Hit {
+    token: StopToken,
+    spoken: Instant,
+}
+
+pub struct Listener {
+    voice: Arc<Voice>,
+    parts: Parts,
+    heard: Option<(StopToken, Heard)>,
+    pending: Option<Hit>,
+    deaf: usize,
+    veto: usize,
+    counters: Arc<Counters>,
+}
+
+impl Listener {
+    pub fn new(voice: Arc<Voice>, parts: Parts) -> Self {
+        let counters = Arc::new(Counters::default());
+        voice.set_stop_counters(Arc::clone(&counters));
+        Self {
+            voice,
+            parts,
+            heard: None,
+            pending: None,
+            deaf: 0,
+            veto: 0,
+            counters,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        if self.pending.take().is_some() {
+            count(&self.counters.dropped);
+        }
+        self.forget();
+    }
+
+    fn forget(&mut self) {
+        if self.heard.take().is_some() {
+            self.parts.word.reset();
+        }
+    }
+
+    pub fn hear(
+        &mut self,
+        reading: &dyn Reading,
+        samples: &[f32],
+        end_ns: u64,
+        now: impl FnOnce() -> u64,
+    ) {
+        self.clear_hit();
+        self.veto = self.veto.saturating_sub(samples.len());
+        let scored = self.hear_output(samples.len());
+        let Some(token) = self.voice.with_stop_target(|token| token) else {
+            self.forget();
+            return;
+        };
+        if self.heard.as_ref().is_some_and(|(held, _)| *held != token) {
+            self.forget();
+        }
+        let (_, heard) = self
+            .heard
+            .get_or_insert_with(|| (token, Heard::begin(0, now)));
+        let skipped = reading.drop_leading(heard, samples.len(), end_ns);
+        let cutoff = match token.target {
+            Target::Ringing => RINGING_CUTOFF,
+            Target::Speech(_) | Target::Media(_) => PLAYING_CUTOFF,
+        };
+        let mut chunk = [0i16; CHUNK];
+        for part in samples[skipped..].chunks(CHUNK) {
+            for (out, sample) in chunk.iter_mut().zip(part) {
+                *out = pcm(*sample);
+            }
+            let word = &mut self.parts.word;
+            let hit = self.voice.with_stop_target(|current| {
+                (current == Some(token) && reading.fresh())
+                    .then(|| word.hit(&chunk[..part.len()], cutoff))
+            });
+            let deaf = self.deaf > 0;
+            self.deaf = self.deaf.saturating_sub(part.len());
+            match hit {
+                None => {
+                    self.forget();
+                    break;
+                }
+                Some(true) if !deaf => {
+                    self.judge(token, scored);
+                    break;
+                }
+                Some(_) => {}
+            }
+        }
+        chunk.fill(0);
+        black_box(&chunk);
+    }
+
+    fn clear_hit(&mut self) {
+        if self.pending.take().is_some() {
+            count(&self.counters.dropped);
+        }
+    }
+
+    fn judge(&mut self, token: StopToken, scored: bool) {
+        self.deaf = DEAF;
+        if let Some((refused, why)) = self.refusal(token.target, scored) {
+            count(refused);
+            eprintln!(
+                "stop word: heard for {}, refused, {why}",
+                token.target.name()
+            );
+            return;
+        }
+        let now = Instant::now();
+        self.pending = Some(Hit {
+            token,
+            spoken: now.checked_sub(SPOKEN_BEFORE).unwrap_or(now),
+        });
+    }
+
+    #[cfg(feature = "announce")]
+    fn refusal(&self, target: Target, scored: bool) -> Option<(&AtomicU64, &'static str)> {
+        let output = self.parts.output.as_ref()?;
+        if target == Target::Ringing && !output.reader.played_within(WRITTEN) {
+            return None;
+        }
+        if self.veto > 0 {
+            Some((&self.counters.echo, "the output said it"))
+        } else if output.reader.gapped() || output.fed < KNOWN_AFTER {
+            Some((&self.counters.unknown, "the output is not yet known"))
+        } else if !scored {
+            Some((&self.counters.behind, "the output is not yet scored"))
+        } else {
+            None
+        }
+    }
+
+    #[cfg(not(feature = "announce"))]
+    fn refusal(&self, _: Target, _: bool) -> Option<(&AtomicU64, &'static str)> {
+        None
+    }
+
+    #[cfg(feature = "announce")]
+    fn hear_output(&mut self, samples: usize) -> bool {
+        let Some(output) = &mut self.parts.output else {
+            return true;
+        };
+        if output.reader.take_gap() {
+            output.word.reset();
+            output.fed = 0;
+        }
+        let budget = Duration::from_micros(samples as u64 * CATCH_UP * 1_000_000 / SECOND as u64);
+        let (word, fed, veto) = (&mut output.word, &mut output.fed, &mut self.veto);
+        output.reader.take(budget, |piece| {
+            if word.reaches(piece, RINGING_CUTOFF.min(PLAYING_CUTOFF)) {
+                *veto = VETO;
+            }
+            *fed = fed.saturating_add(piece.len());
+        })
+    }
+
+    #[cfg(not(feature = "announce"))]
+    fn hear_output(&mut self, _: usize) -> bool {
+        true
+    }
+
+    pub fn after(&mut self, state: State) {
+        if state == State::Open {
+            self.act();
+        } else {
+            self.clear();
+        }
+    }
+
+    fn act(&mut self) {
+        let Some(hit) = self.pending.take() else {
+            return;
+        };
+        let acted = self.voice.stop_word(hit.token, hit.spoken);
+        let (counter, result) = if acted {
+            (&self.counters.acted, "stopped")
+        } else {
+            (&self.counters.outdated, "nothing to stop any more")
+        };
+        count(counter);
+        eprintln!("stop word: heard for {}, {result}", hit.token.target.name());
+        self.forget();
+    }
+}
+
+fn count(counter: &AtomicU64) {
+    counter.fetch_add(1, Ordering::Relaxed);
+}
+
+#[cfg(all(test, feature = "announce", feature = "simulated-voice-input"))]
+mod tests {
+    use super::*;
+    use crate::{
+        pcm::{
+            Format, Label, Sink,
+            reference::{Tapped, Writer, reference},
+        },
+        speech::Sounding,
+        voice::{Mute, stop_rig::Rig},
+    };
+    use std::sync::{Mutex, atomic::AtomicBool};
+
+    const MARK: i16 = 12_345;
+    const WARM: usize = 2 * SECOND / CHUNK;
+
+    #[derive(Default)]
+    struct Heard10 {
+        say: bool,
+        steps: usize,
+        resets: usize,
+        cutoff: u8,
+    }
+
+    #[derive(Clone, Default)]
+    struct Model(Arc<Mutex<Heard10>>);
+
+    impl Word for Model {
+        fn hit(&mut self, _: &[i16], cutoff: u8) -> bool {
+            let mut state = self.0.lock().unwrap();
+            state.steps += 1;
+            state.cutoff = cutoff;
+            std::mem::take(&mut state.say)
+        }
+
+        fn reaches(&mut self, samples: &[i16], _: u8) -> bool {
+            samples.contains(&MARK)
+        }
+
+        fn reset(&mut self) {
+            self.0.lock().unwrap().resets += 1;
+        }
+    }
+
+    struct Input(Arc<AtomicBool>);
+
+    impl Reading for Input {
+        fn fresh(&self) -> bool {
+            self.0.load(Ordering::SeqCst)
+        }
+
+        fn drop_leading(&self, _: &mut Heard, _: usize, _: u64) -> usize {
+            0
+        }
+    }
+
+    struct Null;
+
+    impl Sink for Null {
+        fn begin(&mut self, _: Format) {}
+        fn write(&mut self, _: &[u8], _: &AtomicBool) -> bool {
+            true
+        }
+        fn drain(&mut self, _: &AtomicBool) -> bool {
+            true
+        }
+    }
+
+    struct Bench {
+        rig: Rig,
+        listener: Listener,
+        model: Model,
+        fresh: Arc<AtomicBool>,
+        output: Tapped<Null>,
+    }
+
+    impl Bench {
+        fn new() -> Self {
+            let rig = Rig::new();
+            let model = Model::default();
+            let (writer, reader): (Writer, _) = reference();
+            let parts = Parts {
+                word: Box::new(model.clone()),
+                output: Some(Output::new(Box::new(Model::default()), reader)),
+            };
+            let listener = Listener::new(Arc::clone(&rig.voice), parts);
+            let mut output = Tapped::new(Null, writer);
+            output.begin(Format {
+                rate: 16_000,
+                channels: 1,
+            });
+            Self {
+                rig,
+                listener,
+                model,
+                fresh: Arc::new(AtomicBool::new(true)),
+                output,
+            }
+        }
+
+        fn write(&mut self, value: i16, chunks: usize) {
+            let pcm: Vec<u8> = std::iter::repeat_n(value.to_le_bytes(), CHUNK)
+                .flatten()
+                .collect();
+            for _ in 0..chunks {
+                self.output.write(&pcm, &AtomicBool::new(false));
+            }
+        }
+
+        fn ring(&self, id: &str) {
+            self.rig.ring(id);
+            std::thread::sleep(SPOKEN_BEFORE + Duration::from_millis(10));
+        }
+
+        fn hear(&mut self, chunks: usize) {
+            let input = Input(Arc::clone(&self.fresh));
+            for _ in 0..chunks {
+                self.listener.hear(&input, &[0.0; CHUNK], 1, || 1);
+                self.listener.after(State::Open);
+            }
+        }
+
+        fn play(&mut self, value: i16, chunks: usize) {
+            for _ in 0..chunks {
+                self.write(value, 1);
+                self.hear(1);
+            }
+        }
+
+        fn say(&mut self) {
+            self.model.0.lock().unwrap().say = true;
+            self.hear(1);
+        }
+
+        fn steps(&self) -> usize {
+            self.model.0.lock().unwrap().steps
+        }
+
+        fn counts(&self) -> [u64; 6] {
+            let c = &self.listener.counters;
+            [
+                &c.acted,
+                &c.outdated,
+                &c.dropped,
+                &c.echo,
+                &c.unknown,
+                &c.behind,
+            ]
+            .map(|count| count.load(Ordering::Relaxed))
+        }
+    }
+
+    #[test]
+    fn without_a_target_the_model_is_never_run() {
+        let mut bench = Bench::new();
+        bench.say();
+        bench.hear(50);
+        assert_eq!(bench.steps(), 0);
+        bench.ring("a");
+        bench.rig.voice.set_mute(Mute::On);
+        bench.hear(50);
+        assert_eq!(bench.steps(), 0);
+    }
+
+    #[test]
+    fn a_word_ends_the_ring_only_while_the_input_stays_open_and_fresh() {
+        let mut bench = Bench::new();
+        bench.ring("a");
+        bench.model.0.lock().unwrap().say = true;
+        let input = Input(Arc::clone(&bench.fresh));
+        bench.listener.hear(&input, &[0.0; CHUNK], 1, || 1);
+        bench.listener.after(State::Rearming);
+        assert!(bench.rig.rings());
+        assert_eq!(bench.counts(), [0, 0, 1, 0, 0, 0]);
+        bench.fresh.store(false, Ordering::SeqCst);
+        let steps = bench.steps();
+        bench.hear(DEAF / CHUNK);
+        assert_eq!(bench.steps(), steps);
+        bench.fresh.store(true, Ordering::SeqCst);
+        bench.hear(DEAF / CHUNK);
+        bench.say();
+        assert!(!bench.rig.rings());
+        assert_eq!(bench.counts(), [1, 0, 1, 0, 0, 0]);
+        assert_eq!(bench.model.0.lock().unwrap().cutoff, RINGING_CUTOFF);
+    }
+
+    #[test]
+    fn after_a_hit_the_listener_is_deaf_for_a_second() {
+        let mut bench = Bench::new();
+        bench.ring("a");
+        bench.say();
+        bench.ring("b");
+        bench.say();
+        assert!(bench.rig.rings());
+        bench.hear(DEAF / CHUNK);
+        bench.say();
+        assert!(!bench.rig.rings());
+        assert_eq!(bench.counts()[0], 2);
+    }
+
+    #[test]
+    fn a_new_target_resets_the_model() {
+        let mut bench = Bench::new();
+        bench.rig.speaker.sound(Some(Sounding::Media(1)));
+        bench.hear(3);
+        let before = bench.model.0.lock().unwrap().resets;
+        bench.rig.speaker.sound(Some(Sounding::Media(2)));
+        bench.hear(1);
+        assert_eq!(bench.model.0.lock().unwrap().resets, before + 1);
+        assert_eq!(bench.model.0.lock().unwrap().cutoff, PLAYING_CUTOFF);
+    }
+
+    #[test]
+    fn playing_is_stopped_only_once_the_output_is_known() {
+        for (chunks, stopped) in [(1, false), (WARM - 2, false), (WARM, true)] {
+            let mut bench = Bench::new();
+            bench.rig.speaker.sound(Some(Sounding::Media(1)));
+            bench.play(0, chunks);
+            bench.write(0, 1);
+            bench.say();
+            assert_eq!(!bench.rig.speaker.calls().is_empty(), stopped, "{chunks}");
+            assert_eq!(bench.counts()[4], u64::from(!stopped), "{chunks}");
+        }
+    }
+
+    #[test]
+    fn a_word_in_the_output_refuses_the_microphone_for_two_seconds() {
+        let mut bench = Bench::new();
+        bench.rig.speaker.sound(Some(Sounding::Speech(1)));
+        bench.play(0, WARM);
+        bench.play(MARK, 1);
+        bench.play(0, VETO / CHUNK - 2);
+        bench.say();
+        assert!(bench.rig.speaker.calls().is_empty());
+        assert_eq!(bench.counts()[3], 1);
+        bench.play(0, DEAF / CHUNK);
+        bench.say();
+        assert_eq!(bench.rig.speaker.calls(), ["speech 1"]);
+    }
+
+    #[test]
+    fn unscored_output_and_a_gap_refuse_the_word() {
+        let mut bench = Bench::new();
+        bench.rig.speaker.sound(Some(Sounding::Media(1)));
+        bench.play(0, WARM);
+        bench.write(0, 100);
+        bench.say();
+        assert!(bench.rig.speaker.calls().is_empty());
+        assert_eq!(bench.counts()[5], 1);
+        bench.hear(DEAF / CHUNK);
+        bench.write(0, 4_000);
+        bench.say();
+        assert!(bench.rig.speaker.calls().is_empty());
+        assert_eq!(bench.counts()[4], 1);
+        bench.hear(1_000);
+        bench.play(0, WARM);
+        bench.say();
+        assert_eq!(bench.rig.speaker.calls(), ["media 1"]);
+    }
+
+    #[test]
+    fn the_ring_is_refused_by_played_speech_but_not_by_the_melody() {
+        let mut bench = Bench::new();
+        bench.ring("a");
+        bench.output.label(Label::Chime);
+        bench.play(MARK, 10);
+        bench.say();
+        assert!(!bench.rig.rings());
+        let mut bench = Bench::new();
+        bench.ring("a");
+        bench.play(0, WARM);
+        bench.play(MARK, 10);
+        bench.say();
+        assert!(bench.rig.rings());
+        assert_eq!(bench.counts()[3], 1);
+    }
+}

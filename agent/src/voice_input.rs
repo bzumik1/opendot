@@ -1,5 +1,5 @@
 use crate::{
-    Console, Options,
+    Console, Options, stop_word,
     tap_voice::{read, voice},
     voice::{Mute, SAMPLE_RATE, Voice},
     wake::Listener,
@@ -158,6 +158,10 @@ fn build(profile: Profile, options: &Options) -> Result<Built, String> {
     let voice = Arc::new(voice(tap.clone()));
     let listener =
         detector.map(|detector| Listener::new(Arc::clone(&voice), detector, tap.clone()));
+    let stop = options
+        .stop
+        .take()
+        .map(|parts| stop_word::Listener::new(Arc::clone(&voice), parts));
     let listens = match &listener {
         Some(listener) => format!("on, {:?}", listener.phrase()),
         None => "off".into(),
@@ -173,6 +177,7 @@ fn build(profile: Profile, options: &Options) -> Result<Built, String> {
         seen,
         tap,
         listener,
+        stop,
         speech,
         blocks: Blocks::default(),
     };
@@ -268,6 +273,7 @@ struct Capture {
     seen: State,
     tap: Tap,
     listener: Option<Listener>,
+    stop: Option<stop_word::Listener>,
     speech: Vec<Arc<[i16]>>,
     blocks: Blocks,
 }
@@ -362,6 +368,9 @@ impl Capture {
             if let Some(listener) = &mut self.listener {
                 started = listener.hear(samples, end_ns, || clock());
             }
+            if let Some(stop) = &mut self.stop {
+                stop.hear(&self.tap, samples, end_ns, || clock());
+            }
         });
         if started {
             eprintln!("input: started at frame {}", self.microphones.frame());
@@ -372,6 +381,9 @@ impl Capture {
 
     fn follow(&mut self, state: State) {
         crate::tap_voice::update(&self.voice, self.listener.as_mut(), self.seen, state);
+        if let Some(stop) = &mut self.stop {
+            stop.after(state);
+        }
         if state != self.seen {
             let frame = self.microphones.frame();
             match state {
@@ -546,6 +558,7 @@ mod tests {
         Options {
             wake_word,
             speech: Vec::new(),
+            ..Options::default()
         }
     }
 
@@ -850,6 +863,7 @@ mod tests {
             input,
             tap,
             listener: None,
+            stop: None,
             speech: Vec::new(),
             blocks: Blocks::default(),
         };

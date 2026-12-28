@@ -1619,9 +1619,16 @@ pub(crate) mod tests {
         });
         let output = Arc::new(Output::default());
         let sources = vec![origin(source.addr)];
-        let player =
-            crate::player_with_sink(sources, Vec::new(), sink, Arc::clone(&output), None, true)
-                .unwrap();
+        let player = crate::player_with_sink(
+            sources,
+            Vec::new(),
+            sink,
+            Arc::clone(&output),
+            None,
+            true,
+            None,
+        )
+        .unwrap();
         let mut config = noise_config();
         config.output = Some(Arc::clone(&output));
         config.player = Some(Arc::clone(&player) as Arc<dyn Playback>);

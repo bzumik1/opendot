@@ -14,14 +14,14 @@ pub struct Listener {
     pub(crate) trace: Option<Vec<i16>>,
 }
 
-struct Heard {
+pub(crate) struct Heard {
     epoch: u64,
     since_ns: u64,
     skip: Option<usize>,
 }
 
 impl Heard {
-    fn begin(epoch: u64, now: impl FnOnce() -> u64) -> Self {
+    pub(crate) fn begin(epoch: u64, now: impl FnOnce() -> u64) -> Self {
         Self {
             epoch,
             since_ns: now(),
@@ -29,7 +29,7 @@ impl Heard {
         }
     }
 
-    fn drop_leading(&mut self, tap: &Tap, samples: usize, end_ns: u64) -> usize {
+    pub(crate) fn drop_leading(&mut self, tap: &Tap, samples: usize, end_ns: u64) -> usize {
         let Some(skip) = &mut self.skip else {
             if end_ns > self.since_ns {
                 let since = tap.skipped_samples_since(end_ns - self.since_ns);
