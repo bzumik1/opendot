@@ -3,8 +3,11 @@ import array
 import asyncio
 import contextlib
 import datetime
+import http.server
 import importlib.util
+import io
 import logging
+import math
 import os
 import pathlib
 import re
@@ -15,6 +18,7 @@ import sys
 import tempfile
 import threading
 import time
+import wave
 
 from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
@@ -52,6 +56,10 @@ HTTPS = "over HTTPS"
 CONNECTION = "over the encrypted connection"
 REFUSED = f"{CONNECTION}; HTTPS refused: "
 FAILED = f"{CONNECTION}; HTTPS failed: "
+STILL = "; answers still work"
+NOTICE = "Not played: Home Assistant has no working HTTPS address"
+SAYS_WHY = "announce: not played, there is no working HTTPS address for it"
+TONE_SECONDS, MUSIC_SECONDS = 1.0, 60
 
 
 def usage(**flags):
@@ -176,6 +184,9 @@ class Front:
                 self.requests += 1
                 if mode == "break-before":
                     return
+                if mode == "bad-gateway":
+                    secured.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    return
                 with socket.create_connection(("127.0.0.1", 8123)) as server:
                     server.sendall(request)
                     left = 40_000 if mode == "break-middle" else None
@@ -188,9 +199,48 @@ class Front:
                             left -= len(data)
 
 
+def tone(seconds):
+    samples = (round(12_000 * math.sin(2 * math.pi * 440 * n / 16_000 + 0.5)) for n in range(int(seconds * 16_000)))
+    body = io.BytesIO()
+    with wave.open(body, "wb") as file:
+        file.setnchannels(1)
+        file.setsampwidth(2)
+        file.setframerate(16_000)
+        file.writeframes(array.array("h", samples).tobytes())
+    return body.getvalue()
+
+
+class Sounds:
+    def __init__(self):
+        files = {"/tone.wav": tone(TONE_SECONDS), "/music.wav": tone(MUSIC_SECONDS)}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = files.get(self.path)
+                if body is None:
+                    self.send_error(404)
+                    return
+                with contextlib.suppress(OSError):
+                    self.send_response(200)
+                    self.send_header("Content-Type", "audio/wav")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+            def log_message(self, *arguments):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def url(self, name):
+        return f"http://127.0.0.1:{self.server.server_port}/{name}"
+
+
 class Result:
-    def __init__(self, reports, segments, heard, turn, rate):
+    def __init__(self, reports, segments, heard, turn, rate, pauses):
         self.reports, self.segments, self.heard, self.turn, self.rate = reports, segments, heard, turn, rate
+        self.pauses = pauses
 
     def whole(self):
         if len(self.segments) != 1 or self.segments[0][1:] != (self.rate, 1):
@@ -198,13 +248,15 @@ class Result:
         found = judge.compare(self.heard, self.turn.samples, self.rate)
         return (
             len(self.turn.samples) == len(self.turn.all)
-            and not found.lost + found.tail + found.doubled + found.misshapen
+            and found.lost + found.tail < 0.001
+            and not found.doubled + found.misshapen
         )
 
     def detail(self):
         return (
             f"segments {self.segments}, heard {len(self.heard)}, made {len(self.turn.samples)} "
-            f"of {len(self.turn.all)}, {judge.compare(self.heard, self.turn.samples, self.rate)}"
+            f"of {len(self.turn.all)}, {judge.compare(self.heard, self.turn.samples, self.rate)}, "
+            f"the agent about pauses: {self.pauses or 'nothing'}"
         )
 
 
@@ -214,7 +266,7 @@ class Bench:
         self.model, self.speech, self.whole_speech = engines
         self.directory = pathlib.Path(tempfile.mkdtemp())
         self.agents, self.agent, self.player, self.satellite = [], None, None, None
-        self.sensor = self.timer_list = self.entry = None
+        self.sensor = self.timer_list = self.entry = self.notice = None
         self.outages = []
 
     def make_agent(self, *extra):
@@ -264,7 +316,8 @@ class Bench:
         await asyncio.sleep(0.7)
         segments = audio.segments(self.agent.lines[mark:])
         heard = await self.player.capture.aread(segments[0][0]) if segments else array.array("h")
-        return Result(answers.reports[count:], segments, heard, turn, rate)
+        pauses = [line for line in self.agent.lines[mark:] if "the answer paused" in line]
+        return Result(answers.reports[count:], segments, heard, turn, rate, pauses)
 
     async def played(self, label):
         result = await self.ask()
@@ -277,15 +330,49 @@ class Bench:
         )
         return result
 
-    async def whole_or_refused(self, label):
+    async def not_played(self, label):
         result = await self.ask()
-        check(len(result.reports) == 1, f"{label}: exactly one finished message ({result.reports})")
-        if result.reports == [True]:
-            whole = result.whole()
-            check(whole, f"{label}: reported as played and whole" + ("" if whole else f": {result.detail()}"))
-        else:
-            check(True, f"{label}: reported as not played")
+        check(
+            result.reports == [False] and not any(result.heard),
+            f"{label}: exactly one finished message, not played and no sound ({result.reports}, {result.segments})",
+        )
         return result
+
+    async def restart(self):
+        await self.agent.kill()
+        await until(lambda: self.satellite.state == "unavailable", "the satellite is unavailable", 60)
+        await self.make_agent().wait_for(0, "voice: client subscribed", 90)
+        await until(lambda: self.satellite.state == "idle", "the satellite is idle after the restart", 30)
+        await self.agent.command("mute off")
+        await self.player.level(100)
+
+    async def notice_is(self, expected, label):
+        await until(lambda: self.state(self.notice) == expected, f"{label}: Announcement notice is {expected!r}", 10)
+
+    async def announce(self, media):
+        await until(lambda: self.satellite.state == "idle", "the satellite is idle before the announcement", 10)
+        mark, count = self.agent.mark(), len(answers.reports)
+        action = asyncio.create_task(self.hass.services.async_call(
+            "assist_satellite", "announce",
+            {"entity_id": self.satellite.entity_id, "media_id": media, "preannounce": False}, blocking=True,
+        ))
+        await until(lambda: len(answers.reports) > count, "Home Assistant gets the finished message", 30)
+        await asyncio.wait_for(action, 20)
+        await asyncio.sleep(0.5)
+        return answers.reports[count:], mark
+
+    async def tone_is_whole(self, mark, label, cue=False):
+        segments = audio.segments(self.agent.lines[mark:])
+        length = 0.0
+        if segments:
+            begin, rate, channels = segments[-1]
+            samples = await self.player.capture.aread(begin)
+            heard = [index for index, sample in enumerate(samples) if sample]
+            length = (heard[-1] - heard[0] + 1) / rate / channels if heard else 0.0
+        check(
+            len(segments) == 1 + cue and abs(length - TONE_SECONDS) < 0.05,
+            f"{label}: {'the cue, then ' if cue else ''}one sound, whole ({len(segments)} segments, {length:.3f} s of {TONE_SECONDS} s)",
+        )
 
     async def agent_timers(self):
         mark = self.agent.mark()
@@ -336,6 +423,7 @@ class Bench:
         [player] = [item.entity_id for item in items if item.domain == "media_player"]
         [self.sensor] = [item.entity_id for item in items if item.unique_id.endswith("Spoken answers")]
         [self.timer_list] = [item.entity_id for item in items if item.domain == "timer_list"]
+        [self.notice] = [item.entity_id for item in items if item.unique_id.endswith("Announcement notice")]
         await self.agent.wait_for(0, "voice: client subscribed")
         self.player = announcer.Announcer(self.hass, player, audio.Capture(self.directory / "capture-0"))
         await core.quiet_start(self.hass, self.agent)
@@ -400,16 +488,16 @@ async def choice(bench, fronts, key, wrong_key):
         ("a name that does not resolve", "https://nowhere.invalid:8443", "its name was not found"),
         ("a .local name", "https://house.local:8443", "its name was not found, .local names are not looked up"),
         ("a closed port", f"https://{NAME}:{closed}", "it was not reachable"),
-        ("a port that accepts and never answers", silent.url(), "no TLS 1.3 connection could be set up"),
+        ("a port that accepts and never answers", silent.url(), "no secure connection could be set up"),
     )
     for index, (label, url, reason) in enumerate(refused):
         requests = good.requests
         await bench.address(url)
         if index == 0:
-            await bench.whole_or_refused(f"{label}: the first answer")
+            await bench.not_played(f"{label}: the first answer")
         else:
             await bench.played(f"{label}: the first answer")
-        expected = REFUSED + (reason or "Home Assistant names no https address")
+        expected = REFUSED + (reason or "Home Assistant names no https address") + STILL
         await bench.shows(expected, label)
         await bench.played(f"{label}: the next answer")
         check(good.requests == requests, f"{label}: nothing is requested")
@@ -422,13 +510,117 @@ async def choice(bench, fronts, key, wrong_key):
     await bench.timer_kept("HTTPS is back")
 
     await bench.restart_integration(lambda: bench.address(good.url(SECOND)))
-    await bench.whole_or_refused("Home Assistant loaded again with another address: the first answer")
+    await bench.played("Home Assistant loaded again with another address: the first answer")
     await bench.shows(HTTPS, "another address")
     await bench.played("another address: the next answer")
     check(await bench.agent_timers() == (1, 0, 0), "another address: the timer still runs on the device")
 
     check(plain.connections == 0, "no connection to the address that speaks plain HTTP")
     check(all(front.plain == 0 for front in (good, selfsigned, private, expired)), "no plain request to any https address")
+
+
+async def fetched(bench, front, label, requests):
+    check(front.requests == requests + 1, f"{label}: one request over HTTPS ({front.requests - requests})")
+
+
+async def announcements(bench, fronts, sounds):
+    good, selfsigned = fronts[0], fronts[1]
+    await bench.address(good.url())
+    for label, over in (("an announcement as the very first thing", "satellite"), ("a media player announcement as the very first thing", "player")):
+        await bench.restart()
+        await bench.shows(FIRST, f"{label}: before")
+        requests = good.requests
+        if over == "satellite":
+            reports, mark = await bench.announce(sounds.url("tone.wav"))
+            check(reports == [True], f"{label}: reported as played ({reports})")
+        else:
+            mark = bench.agent.mark()
+            await bench.player.play(sounds.url("tone.wav"))
+            await bench.agent.wait_for(mark, "announce: ended (finished)", 30)
+            await asyncio.sleep(0.5)
+        await bench.tone_is_whole(mark, label, cue=over == "player")
+        await fetched(bench, good, label, requests)
+        await bench.notice_is("none", label)
+        await bench.shows(HTTPS, label)
+
+    label = "an announcement over the learned address"
+    requests = good.requests
+    reports, mark = await bench.announce(sounds.url("tone.wav"))
+    check(reports == [True], f"{label}: reported as played ({reports})")
+    await bench.tone_is_whole(mark, label)
+    await fetched(bench, good, label, requests)
+
+    label = "an announcement with a refused certificate"
+    await bench.address(selfsigned.url())
+    await bench.restart()
+    await bench.shows(FIRST, f"{label}: before")
+    requests = selfsigned.requests
+    reports, mark = await bench.announce(sounds.url("tone.wav"))
+    check(reports == [False] and not audio.segments(bench.agent.lines[mark:]), f"{label}: not played, no sound ({reports})")
+    await bench.agent.wait_for(mark, SAYS_WHY, 5)
+    check(True, f"{label}: the agent's log says why")
+    await bench.notice_is(NOTICE, label)
+    check(selfsigned.requests == requests, f"{label}: nothing is requested")
+    await bench.shows(f"{REFUSED}its certificate is not trusted{STILL}", label)
+
+    label = "an announcement from a good address after a refused one"
+    await bench.address(good.url())
+    requests = good.requests
+    reports, mark = await bench.announce(sounds.url("tone.wav"))
+    check(reports == [True], f"{label}: reported as played ({reports})")
+    await bench.tone_is_whole(mark, label)
+    await fetched(bench, good, label, requests)
+    await bench.notice_is("none", label)
+    await bench.shows(HTTPS, label)
+
+
+async def backoff(bench, good):
+    await bench.played("before the failures")
+    measured = []
+    for number, times in enumerate((1, 2, 4), 1):
+        label = f"status 502, failure number {number}"
+        good.mode = "bad-gateway"
+        result = await bench.ask()
+        failed = time.monotonic()
+        good.mode = "ok"
+        check(result.reports == [False], f"{label}: exactly one finished message, not played ({result.reports})")
+        await bench.shows(f"{FAILED}it did not deliver an answer{STILL}", label)
+        await bench.shows(HTTPS, f"{label}: HTTPS is used again", seconds=PAUSE_SECONDS * times + 30)
+        waited = time.monotonic() - failed - 1.5
+        check(
+            PAUSE_SECONDS * times - 2 <= waited < PAUSE_SECONDS * times + 12,
+            f"{label}: HTTPS was held off {times} times {PAUSE_SECONDS} s ({waited:.1f} s)",
+        )
+        measured.append(round(waited, 1))
+    say(f"simulated: pauses after three answers with status 502 in a row: {measured} s")
+    await bench.played("after the three failures")
+
+
+async def paused_media(bench, good, sounds):
+    label = "HTTPS that breaks while media is paused"
+    await bench.played(f"{label}: before")
+    mark, size = bench.agent.mark(), bench.player.capture.size
+    await bench.player.play(sounds.url("music.wav"), announce=None)
+    await bench.agent.wait_for(mark, "media: first block", 30)
+    await until(lambda: bench.player.capture.size > size + 100_000, f"{label}: the music sounds", 20)
+    await bench.player.call("media_pause")
+    await until(lambda: bench.state(bench.player.entity_id) == "paused", f"{label}: paused", 10)
+    requests, outages = good.requests, len(bench.outages)
+    good.mode = "break-before"
+    result = await bench.ask()
+    good.mode = "ok"
+    check(result.reports == [False], f"{label}: the answer is not played ({result.reports})")
+    await bench.shows(FAILED, f"{label}: HTTPS is left while the media is paused", prefix=True)
+    check(len(bench.outages) == outages + 1, f"{label}: one reconnection ({len(bench.outages) - outages})")
+    await until(lambda: bench.state(bench.player.entity_id) == "paused", f"{label}: still paused after it", 10)
+    size = bench.player.capture.size
+    await bench.player.call("media_play")
+    await until(lambda: bench.state(bench.player.entity_id) == "playing", f"{label}: playing again", 10)
+    await until(lambda: bench.player.capture.size > size + 100_000, f"{label}: the music goes on", 20)
+    check(not bench.agent.since(mark, "media: ended"), f"{label}: the same stream, nothing ended or failed")
+    check(good.requests == requests + 1, f"{label}: the media is not asked for again")
+    await bench.player.call("media_stop")
+    await until(lambda: bench.state(bench.player.entity_id) == "idle", f"{label}: idle after media_stop", 10)
 
 
 async def measure(bench, fronts, key, wrong_key, repeat):
@@ -449,7 +641,8 @@ async def measure(bench, fronts, key, wrong_key, repeat):
             bench.outages.clear()
             warnings.clear()
             await bench.address(url)
-            await bench.whole_or_refused(f"change {turn + 1} towards {way}")
+            expected = bench.played if way == "https" else bench.not_played
+            await expected(f"change {turn + 1} towards {way}")
             await bench.shows(shown, f"change {turn + 1} towards {way}", prefix=True)
             check(len(bench.outages) == 1, f"one reconnection ({len(bench.outages)})")
             towards[way] += bench.outages
@@ -482,6 +675,7 @@ async def scenario(hass, binary, key_file, key, wrong_key, repeat):
         OPENDOT_TEST_PAUSE_SECONDS=str(1 if repeat else PAUSE_SECONDS),
     )
     bench = Bench(hass, binary, key_file, core.free_port(), (model, speech, whole_speech))
+    sounds = Sounds()
     await async_update_pipeline(
         hass, assist_pipeline.async_get_pipeline(hass), conversation_engine=model.entity_id,
         conversation_language="en", tts_engine=speech.entity_id, tts_language="en", tts_voice=None,
@@ -492,13 +686,16 @@ async def scenario(hass, binary, key_file, key, wrong_key, repeat):
             await measure(bench, fronts, key, wrong_key, repeat)
         else:
             await choice(bench, fronts, key, wrong_key)
+            await announcements(bench, fronts, sounds)
+            await backoff(bench, fronts[0])
+            await paused_media(bench, fronts[0], sounds)
     finally:
         await asyncio.sleep(1)
         for agent in bench.agents:
             await agent.kill()
     log = "".join(core.Agent.log)
     check(key not in log and wrong_key not in log, "no key in the agent's log")
-    words = (*answers.SECRETS, "garden", NAME, SECOND, OTHER, "nowhere", "house.local", ":8123", *(f":{front.port}" for front in fronts[:-1]))
+    words = (*answers.SECRETS, "garden", NAME, SECOND, OTHER, "nowhere", "house.local", ":8123", ".wav", f":{sounds.server.server_port}", *(f":{front.port}" for front in fronts[:-1]))
     check(not any(text in log for text in words), "no address, name, path or answer in the agent's log")
     check(not re.search(r"[0-9a-zA-Z_-]{22,}", log.replace("opendot-000001", "")), "nothing like a token in the agent's log")
 

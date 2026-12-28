@@ -1,7 +1,7 @@
 use super::{Attenuated, Device, Player, STOPPING, Shared, State, Target, failed, output_failed};
 use crate::{
     http_source::{self, Limits, MediaOrigin, Refusal},
-    output::{Activity, Order, Transport},
+    output::{Activity, Notice, Order, Transport},
     pcm::{Format, SAMPLE_BYTES, Sink},
     wav::{BLOCK_BYTES, DecodeError, Decoder},
 };
@@ -9,7 +9,7 @@ use std::{
     collections::VecDeque,
     io::Read,
     sync::{
-        Arc, MutexGuard, PoisonError, TryLockError,
+        Arc, MutexGuard, OnceLock, PoisonError, TryLockError,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
     },
@@ -64,6 +64,7 @@ struct Entry {
     target: Target,
     order: Order,
     repeatable: bool,
+    unreached: Arc<AtomicBool>,
 }
 
 struct Session {
@@ -164,12 +165,10 @@ impl Player {
         for origin in &self.desk.origins {
             if let Ok(path) = origin.origin().admit(url) {
                 return Ok(Entry {
-                    target: Target {
-                        origin: origin.origin().clone(),
-                        path: path.to_string(),
-                    },
+                    target: Target::ready(origin.origin(), path),
                     order,
                     repeatable: false,
+                    unreached: Arc::default(),
                 });
             }
         }
@@ -177,6 +176,7 @@ impl Player {
             target: self.admit(url)?,
             order,
             repeatable: true,
+            unreached: Arc::default(),
         })
     }
 
@@ -273,18 +273,34 @@ impl Reader {
         let _ = self.sender.send(last);
     }
 
+    fn unreached(&self) {
+        if !self.cancel.load(Ordering::SeqCst) {
+            self.entry.unreached.store(true, Ordering::SeqCst);
+        }
+    }
+
     fn read(&self) -> Result<(), String> {
+        let address = self
+            .entry
+            .target
+            .resolve(&self.cancel, &OnceLock::new())
+            .inspect_err(|_| self.unreached())?;
         let started = Instant::now();
         let limits = self.desk.limits;
         let late = started + limits.response;
         let mut body = http_source::fetch(
-            &self.entry.target.origin,
-            &self.entry.target.path,
+            &address.origin,
+            &address.path,
             limits,
             Arc::clone(&self.cancel),
             &self.entry.order,
         )
-        .map_err(Refusal::describe)?;
+        .map_err(|refusal| {
+            if address.lost(refusal) {
+                self.unreached();
+            }
+            refusal.describe()
+        })?;
         body.within(late, Refusal::ResponseTimeout);
         let mut decoder = Decoder::open(body).map_err(failed)?;
         let format = decoder.format();
@@ -531,6 +547,9 @@ impl Runner {
                 }
                 Ending::Failed(reason) => {
                     eprintln!("media: ended (failed: {reason})");
+                    if entry.unreached.swap(false, Ordering::SeqCst) {
+                        self.shared.no_https();
+                    }
                     self.failed(state, &cancel);
                 }
                 Ending::Broken => {
@@ -746,6 +765,9 @@ impl Runner {
                 continue;
             }
             if !open {
+                if item.frames == 0 {
+                    self.shared.output.set_notice(Notice::None);
+                }
                 sink.begin(item.format);
                 open = true;
             }

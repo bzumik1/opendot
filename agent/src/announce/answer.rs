@@ -9,7 +9,7 @@ use crate::{
 use std::{
     collections::VecDeque,
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, PoisonError,
+        Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
     thread::{self, JoinHandle},
@@ -193,6 +193,7 @@ struct Reader {
     limits: Limits,
     early: bool,
     cancel: Arc<AtomicBool>,
+    hold: Arc<OnceLock<Instant>>,
     order: Order,
 }
 
@@ -212,10 +213,11 @@ impl Reader {
     }
 
     fn read(&self) -> Result<(), String> {
+        let address = self.target.resolve(&self.cancel, &self.hold)?;
         let started = Instant::now();
         let mut body = http_source::fetch(
-            &self.target.origin,
-            &self.target.path,
+            &address.origin,
+            &address.path,
             self.limits,
             Arc::clone(&self.cancel),
             &self.order,
@@ -245,6 +247,8 @@ impl Reader {
             }
         }
         if heard {
+            #[cfg(feature = "announce-https")]
+            decoder.source().delivered();
             Ok(())
         } else {
             Err("no audio in the stream".into())
@@ -268,6 +272,7 @@ impl Reading {
             limits: task.limits,
             early,
             cancel: Arc::clone(&cancel),
+            hold: Arc::clone(&task.job.hold),
             order: task.order.clone(),
         };
         let thread = thread::Builder::new()

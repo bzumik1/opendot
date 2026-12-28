@@ -377,7 +377,9 @@ struct Connection<'a> {
     accepted: Instant,
     last_received: Instant,
     ping_sent: bool,
-    keepalive_unanswered: bool,
+    pings_owed: u32,
+    #[cfg(feature = "announce-https")]
+    pings_before_flushed: u32,
 }
 
 impl<'a> Connection<'a> {
@@ -408,7 +410,9 @@ impl<'a> Connection<'a> {
             accepted,
             last_received: accepted,
             ping_sent: false,
-            keepalive_unanswered: false,
+            pings_owed: 0,
+            #[cfg(feature = "announce-https")]
+            pings_before_flushed: 0,
         }
     }
 
@@ -488,9 +492,8 @@ impl<'a> Connection<'a> {
             if self.greeted && !self.ping_sent {
                 let ping_due = self.last_received + self.config.keepalive;
                 if now >= ping_due {
-                    self.send(PING_REQUEST, &[])?;
+                    self.ping()?;
                     self.ping_sent = true;
-                    self.keepalive_unanswered = true;
                     continue;
                 }
                 wait = wait.min(ping_due - now);
@@ -535,6 +538,7 @@ impl<'a> Connection<'a> {
             #[cfg(feature = "announce-https")]
             match self.change_of_way() {
                 Some(true) => {
+                    drop(self.voice.take());
                     self.hang_up();
                     return Ok("the way of the answers changes");
                 }
@@ -701,10 +705,33 @@ impl<'a> Connection<'a> {
 
     #[cfg(feature = "announce-https")]
     fn ask_time(&mut self) -> io::Result<()> {
+        if self.time.as_ref().is_some_and(|t| t.clock.take_flush()) {
+            self.ping()?;
+            self.pings_before_flushed = self.pings_owed;
+        }
         if self.time.as_ref().is_some_and(|t| t.clock.take_request()) {
             self.send(session_time::REQUEST, &[])?;
         }
         Ok(())
+    }
+
+    fn ping(&mut self) -> io::Result<()> {
+        self.send(PING_REQUEST, &[])?;
+        self.pings_owed += 1;
+        Ok(())
+    }
+
+    fn pinged_back(&mut self) {
+        self.pings_owed -= 1;
+        #[cfg(feature = "announce-https")]
+        if self.pings_before_flushed > 0 {
+            self.pings_before_flushed -= 1;
+            if self.pings_before_flushed == 0
+                && let Some(time) = &self.time
+            {
+                time.clock.flushed();
+            }
+        }
     }
 
     #[cfg(not(feature = "media-output"))]
@@ -821,11 +848,16 @@ impl<'a> Connection<'a> {
             way.chooser.attend(&time.clock);
         }
         let (outbox, config) = (&self.outbox, self.config);
+        let leaving_https = way.serving == Way::Https;
         way.change(Instant::now(), || {
             let silent = config
                 .output
                 .as_ref()
-                .is_none_or(|output| output.activity() == Activity::Idle);
+                .is_none_or(|output| match output.activity() {
+                    Activity::Idle => true,
+                    Activity::Paused => leaving_https,
+                    Activity::Playing => false,
+                });
             silent && outbox.is_empty() && link.voice.settled(link.id)
         })
     }
@@ -912,7 +944,7 @@ impl<'a> Connection<'a> {
             }
             DISCONNECT_RESPONSE => return Ok(Flow::Close("disconnect confirmed")),
             PING_REQUEST => self.send(PING_RESPONSE, &[])?,
-            PING_RESPONSE if self.keepalive_unanswered => self.keepalive_unanswered = false,
+            PING_RESPONSE if self.pings_owed > 0 => self.pinged_back(),
             DEVICE_INFO_REQUEST => {
                 let features = self.voice.as_ref().map_or(0, |link| link.features());
                 let response = device_info(&self.config.identity, features);
@@ -1004,6 +1036,13 @@ impl<'a> Connection<'a> {
             }
             #[cfg(feature = "media-output")]
             output::COMMAND_REQUEST => {
+                #[cfg(feature = "announce-https")]
+                if let Some(link) = &self.voice {
+                    let key = fnv1_hash(output::OBJECT_ID);
+                    if let Some(url) = output::commanded_url(key, &frame.payload) {
+                        link.voice.hint(link.id, &url);
+                    }
+                }
                 if let Some(link) = &mut self.output {
                     let player = self.config.player.as_deref();
                     link.receive(fnv1_hash(output::OBJECT_ID), &frame.payload, player)?;
@@ -2094,6 +2133,44 @@ pub(crate) mod tests {
         plain.send(SUBSCRIBE_STATES_REQUEST, &[]);
         plain.expect(SENSOR_STATE_RESPONSE);
         assert!(rx.try_recv().is_err());
+    }
+
+    #[cfg(feature = "announce-https")]
+    #[test]
+    fn a_time_request_nobody_answers_is_fenced_off_by_a_ping() {
+        use std::sync::atomic::AtomicBool;
+        let mut config = noise_config();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        config.maintenance = Some(tx);
+        let (addr, _slots) = start_counted(config);
+        let mut client = NoiseClient::connect(addr);
+        client.session();
+        client.answers_pings = false;
+        let clock = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let ask = || {
+            let clock = Arc::clone(&clock);
+            thread::spawn(move || clock.sample(&AtomicBool::new(false)))
+        };
+        let answer = |client: &mut NoiseClient, epoch| {
+            client.send(
+                session_time::RESPONSE as u16,
+                &session_time::tests::response(epoch),
+            );
+        };
+        let first = ask();
+        client.expect(session_time::REQUEST);
+        assert!(first.join().unwrap().is_err());
+        thread::sleep(Duration::from_millis(30));
+        let second = ask();
+        client.expect(PING_REQUEST);
+        answer(&mut client, 1_800_000_000);
+        client.send(PING_RESPONSE as u16, &[]);
+        client.expect(session_time::REQUEST);
+        answer(&mut client, 1_800_000_007);
+        assert_eq!(
+            second.join().unwrap().unwrap().now().as_secs(),
+            1_800_000_007
+        );
     }
 
     #[cfg(feature = "announce-https")]

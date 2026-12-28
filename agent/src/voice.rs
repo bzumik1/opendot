@@ -1385,6 +1385,13 @@ impl Voice {
     }
 
     #[cfg(feature = "announce-https")]
+    pub fn hint(&self, id: u64, url: &str) {
+        if let Some(chooser) = self.chooser.get().filter(|_| self.owns(id)) {
+            chooser.hint(url);
+        }
+    }
+
+    #[cfg(feature = "announce-https")]
     fn learn(&self, id: u64, payload: &[u8]) -> io::Result<()> {
         let Some(chooser) = self.chooser.get().filter(|_| self.owns(id)) else {
             return Ok(());
@@ -1651,6 +1658,10 @@ impl Voice {
     #[cfg(feature = "announce")]
     fn announce(&self, id: u64, payload: &[u8], order: Order) -> io::Result<Reply> {
         let (urls, conversation) = announcement(payload)?;
+        #[cfg(feature = "announce-https")]
+        for url in &urls {
+            self.hint(id, url);
+        }
         let Some(speaker) = self.speaker.get() else {
             return Ok(None);
         };

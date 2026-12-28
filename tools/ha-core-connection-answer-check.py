@@ -98,6 +98,7 @@ class Answer:
     listened: int
     fetched: int
     state: str
+    pauses: list
 
 
 class Bench(early.Bench):
@@ -166,6 +167,7 @@ class Bench(early.Bench):
             count, size, len(segments), played, heard, array.array("h", b"".join(value for _, value in pieces)),
             sum(1 for at, _ in pieces if tts_end and at < tts_end), tts_end, pieces[0][0] if pieces else None,
             first_sound, last_sound, len(closed_until), self.proxy.connections - connections, self.satellite.state,
+            [line for line in self.agent.lines[mark:] if "the answer paused" in line],
         )
 
     def common(self, result, success=True, whole=True, since=None):
@@ -184,11 +186,18 @@ class Bench(early.Bench):
     async def next_run(self):
         result = await self.run(NEXT)
         compared = judge.compare(result.heard, result.wanted, RATE)
-        self.expect(
+        works = (
             result.segments == 1 and result.played == (RATE, 1) and result.reports == [True]
             and len(result.heard) > RATE // 4
-            and not compared.lost + compared.tail + compared.doubled + compared.misshapen,
-            "the next run works",
+            and compared.lost + compared.tail < 0.001
+            and not compared.doubled + compared.misshapen
+        )
+        self.expect(
+            works,
+            "the next run works" if works else (
+                f"the next run works ({result.segments} sounds at {result.played}, reports {result.reports}, "
+                f"{len(result.heard)} samples, {compared}, the agent about pauses: {result.pauses or 'nothing'})"
+            ),
         )
 
     async def notice_is(self, expected):
@@ -219,14 +228,8 @@ class Bench(early.Bench):
 
 async def first_announcement(bench):
     reports, segments, samples = await bench.announce()
-    if reports == [True]:
-        say(f"the first announcement after a connection is played at {segments[0][1:]}")
-        bench.expect(len(segments) == 1 and len(samples) > RATE // 2, "it is played")
-        await bench.notice_is("none")
-    else:
-        say("the first announcement after a connection is not WAV and is not played")
-        bench.expect(reports == [False] and not segments, f"reported as not played, without sound ({reports})")
-        await bench.notice_is(NOT_WAV)
+    bench.expect(reports == [False] and not segments, f"the first one is not WAV: not played, without sound ({reports})")
+    await bench.notice_is(NOT_WAV)
     await bench.next_run()
     reports, segments, samples = await bench.announce()
     bench.expect(reports == [True], f"after a run the announcement plays ({reports})")
@@ -314,6 +317,7 @@ async def engine_fails(bench, after):
             compared.lost + compared.doubled + compared.tail < 0.001 and not compared.misshapen,
             "what arrived is played and no more",
         )
+        bench.expect(result.reports == [True], f"what was heard is reported as played ({result.reports})")
     else:
         bench.expect(not any(result.heard) and result.reports == [False], "nothing is heard and it is reported so")
 

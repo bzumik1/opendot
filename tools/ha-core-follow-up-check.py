@@ -31,6 +31,7 @@ answers, announcer, core, audio = early.answers, early.announcer, early.core, ea
 say, until = core.say, core.until
 
 QUESTION = "Which lamp should I switch on?"
+HELD_QUESTION = "Which lamp should stay on?"
 OPENING = "The window is still open. Shall I remind you later?"
 REPLY = "It is switched on."
 EARLY_REPLY = ((0.1, early.TEXT), (1.5, "It is dry."))
@@ -334,7 +335,7 @@ async def button_answer(bench):
 
 
 async def button_held(bench):
-    mark = await bench.ask((QUESTION, 1.6))
+    mark = await bench.ask((HELD_QUESTION, 1.6))
     await bench.playing(mark)
     await asyncio.sleep(1.0)
     bench.agent.process.send("panel press action")

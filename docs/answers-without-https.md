@@ -37,7 +37,7 @@ A device that advertises `SPEAKER` and `API_AUDIO` gets the answer in message 10
 - It asks the speech engine for 16 kHz, mono, 16 bits, for every answer of this device. The address that it still sends leads to the same reduced sound.
 - It sends 384 ms ahead of the clock and calls the answer finished after the last piece. The satellite shows *idle* at least 407 ms too early ([measured](announcements.md#why-not-speaker)). The agent knows better, and it is the agent that keeps the microphone closed until the last sample.
 - After a stop by the device it goes on sending until the next run begins or the answer is over. The agent has to throw that away.
-- With `SPEAKER`, the announcements that still come as an address are MP3 until the first run after a connection, and 16 kHz WAV after it, because Home Assistant sets the wanted format only when a run begins. The agent plays only WAV, so it has to refuse the first kind.
+- With `SPEAKER`, the announcements that still come as an address are MP3 until the first run after Home Assistant has set up the device, and 16 kHz WAV after it, because Home Assistant sets the wanted format only when a run begins. The agent plays only WAV, so it has to refuse the first kind.
 - `SPEAKER` holds for the whole device. Taking answers this way and also starting early from the address is not possible with full quality.
 
 The way itself is built as [`--answer-way connection`](announcements.md#answers-over-the-connection), and the device [chooses it by itself](announcements.md#which-way-an-answer-takes) when HTTPS does not work (simulated only).
@@ -130,4 +130,4 @@ Home Assistant 2026.12.2 in a container without a network, with a simulated devi
 
 **Build F**, after both parts of [stage 4](ha-streaming.md#stage-4). It closes the gap in every home that installs the OpenDot integration, with no certificate, port or setting. It also gives answers their early start and full quality without HTTPS, which A cannot. A stays for a home without the integration, and there announcements stay silent with a stated reason. G only if the connection object is taken away and the second connection fails as well. H is not worth its voice. I is worth proposing together with point 5 above; that needs Jakub.
 
-**Until then** an announcement that cannot play for lack of HTTPS is reported: the sensor [Announcement notice](announcements.md#an-announcement-without-a-working-https-address) in Home Assistant and the log say that it was not played and why.
+**Until then** an announcement that cannot play for lack of HTTPS, because its address is plain HTTP or because the `https` address of Home Assistant does not work, is reported: the sensor [Announcement notice](announcements.md#an-announcement-without-a-working-https-address) in Home Assistant and the log say that it was not played and why.

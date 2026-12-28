@@ -4,7 +4,7 @@ mod answer;
 mod deck;
 
 #[cfg(feature = "announce-https")]
-use crate::way::Chooser;
+use crate::way::{self, Chooser};
 use crate::{
     chime,
     http_source::{self, Body, Limits, Origin, Refusal, plain_to_another_machine},
@@ -265,6 +265,8 @@ struct Job {
     cancel: Arc<AtomicBool>,
     fetch: Arc<AtomicBool>,
     why: Arc<OnceLock<Outcome>>,
+    hold: Arc<OnceLock<Instant>>,
+    unreached: Arc<AtomicBool>,
 }
 
 impl Job {
@@ -346,12 +348,18 @@ impl Shared {
         self.changed.notify_all();
     }
 
-    fn note_announcement(&self, report: &Report) {
+    fn no_https(&self) {
+        self.output.set_notice(Notice::NoHttps);
+        eprintln!("announce: not played, there is no working HTTPS address for it");
+    }
+
+    fn note_announcement(&self, report: &Report, job: &Job) {
         match &report.outcome {
             Outcome::Failed(reason) if reason == WavError::NotWav.describe() => {
                 self.output.set_notice(Notice::NotWav);
                 eprintln!("announce: the announcement was not played, it was not WAV audio");
             }
+            Outcome::Failed(_) if job.unreached.load(Ordering::SeqCst) => self.no_https(),
             _ if report.frames > 0 => self.output.set_notice(Notice::None),
             _ => {}
         }
@@ -469,32 +477,33 @@ impl Player {
 
     fn admit(&self, url: &str) -> Result<Target, String> {
         let mut refusal = Refusal::NotApproved;
-        #[cfg(feature = "announce-https")]
-        let learned = self
-            .learned
-            .get()
-            .map(|chooser| chooser.origins())
-            .unwrap_or_default();
-        #[cfg(not(feature = "announce-https"))]
-        let learned: [Origin; 0] = [];
-        for origin in self.sources.iter().chain(&learned) {
+        for origin in &self.sources {
             match origin.admit(url) {
-                Ok(path) => {
-                    return Ok(Target {
-                        origin: origin.clone(),
-                        path: path.to_string(),
-                    });
-                }
+                Ok(path) => return Ok(Target::ready(origin, path)),
                 Err(reason) => refusal = reason,
+            }
+        }
+        #[cfg(feature = "announce-https")]
+        if let Some(chooser) = self.learned.get() {
+            if chooser.awaits(url) {
+                return Ok(Target::Awaited(Arc::clone(chooser), url.to_string()));
+            }
+            for origin in chooser.origins() {
+                match origin.admit(url) {
+                    Ok(path) => return Ok(Target::ready(&origin, path)),
+                    Err(reason) => refusal = reason,
+                }
             }
         }
         Err(refusal.describe())
     }
 
     fn report_refused(&self, url: &str) {
-        if plain_to_another_machine(url) {
-            self.shared.output.set_notice(Notice::NoHttps);
-            eprintln!("announce: not played, there is no working HTTPS address for it");
+        let unreached = plain_to_another_machine(url);
+        #[cfg(feature = "announce-https")]
+        let unreached = unreached || way::proxied(url);
+        if unreached {
+            self.shared.no_https();
         }
     }
 
@@ -524,7 +533,7 @@ impl Player {
                 let report = task.run(shared);
                 log_end(&report);
                 if task.sound.is_none() && task.answer.is_none() {
-                    shared.note_announcement(&report);
+                    shared.note_announcement(&report, &task.job);
                 }
                 let end = match report.outcome {
                     Outcome::Finished => End::Played,
@@ -597,6 +606,8 @@ impl Player {
             cancel: Arc::default(),
             fetch: Arc::default(),
             why: Arc::default(),
+            hold: Arc::default(),
+            unreached: Arc::default(),
         };
         if let Some(previous) = state.current.replace(job.clone()) {
             previous.end(Outcome::Replaced);
@@ -821,9 +832,54 @@ impl Speaker for Player {
 }
 
 #[derive(Clone)]
-struct Target {
+struct Address {
     origin: Origin,
     path: String,
+}
+
+impl Address {
+    fn lost(&self, refusal: Refusal) -> bool {
+        #[cfg(feature = "announce-https")]
+        {
+            self.origin.secured() && way::proxy_path(&self.path) && refusal.of_the_way()
+        }
+        #[cfg(not(feature = "announce-https"))]
+        {
+            let _ = refusal;
+            false
+        }
+    }
+}
+
+#[derive(Clone)]
+enum Target {
+    Ready(Address),
+    #[cfg(feature = "announce-https")]
+    Awaited(Arc<Chooser>, String),
+}
+
+impl Target {
+    fn ready(origin: &Origin, path: &str) -> Self {
+        Self::Ready(Address {
+            origin: origin.clone(),
+            path: path.to_string(),
+        })
+    }
+
+    #[cfg_attr(not(feature = "announce-https"), allow(unused_variables))]
+    fn resolve(&self, cancel: &AtomicBool, until: &OnceLock<Instant>) -> Result<Address, String> {
+        match self {
+            Self::Ready(address) => Ok(address.clone()),
+            #[cfg(feature = "announce-https")]
+            Self::Awaited(chooser, url) => {
+                let until = *until.get_or_init(|| Instant::now() + way::HOLD);
+                chooser
+                    .settled(url, cancel, until)
+                    .map(|(origin, path)| Address { origin, path })
+                    .ok_or_else(|| Refusal::NotApproved.describe())
+            }
+        }
+    }
 }
 
 enum Answer {
@@ -1076,15 +1132,28 @@ impl Task {
     }
 
     fn open(&self, report: &mut Report, target: &Target) -> Result<Opened, String> {
-        let cancel = Arc::clone(&self.job.fetch);
+        let fetch = &self.job.fetch;
+        let unreached = || {
+            if !fetch.load(Ordering::SeqCst) {
+                self.job.unreached.store(true, Ordering::SeqCst);
+            }
+        };
+        let address = target
+            .resolve(fetch, &self.job.hold)
+            .inspect_err(|_| unreached())?;
         let body = http_source::fetch(
-            &target.origin,
-            &target.path,
+            &address.origin,
+            &address.path,
             self.limits,
-            cancel,
+            Arc::clone(fetch),
             &self.order,
         )
-        .map_err(Refusal::describe)?;
+        .map_err(|refusal| {
+            if address.lost(refusal) {
+                unreached();
+            }
+            refusal.describe()
+        })?;
         report.response = Some(body.responded - self.order.received);
         let mut decoder = Decoder::open(body).map_err(failed)?;
         report.format = Some(decoder.format());
@@ -3748,5 +3817,248 @@ pub(crate) mod tests {
             late.expect(output::NOTICE_STATE_RESPONSE),
             state(Notice::NoHttps)
         );
+    }
+
+    #[cfg(all(
+        feature = "announce-https",
+        any(feature = "simulated-output", not(feature = "speaker-output"))
+    ))]
+    mod secured {
+        use super::*;
+        use crate::{
+            https_source::tests::{AROUND_NOW, Home, address_leaf},
+            session_time::tests::{NOW, answering},
+        };
+
+        const SPEECH: &str = "/api/tts_proxy/";
+        const MEDIA: &str = "/api/esphome/ffmpeg_proxy/";
+
+        fn home() -> Home {
+            Home::serving(address_leaf(AROUND_NOW), |tls, head| {
+                if head.contains("missing") {
+                    let text = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+                    return tls.write_all(text).is_ok();
+                }
+                let mut body = header(16_000, 1, Some(3200));
+                body.extend_from_slice(&pcm(3200));
+                let length = body.len();
+                if head.contains("cut") {
+                    body.truncate(length - 1600);
+                }
+                let head_line = format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\n\r\n");
+                let _ = tls.write_all(head_line.as_bytes());
+                let _ = tls.write_all(&body);
+                length == body.len()
+            })
+        }
+
+        fn over_tls() -> Order {
+            Order {
+                clock: Some(answering(NOW)),
+                ..Order::now()
+            }
+        }
+
+        struct Set {
+            h: Harness,
+            chooser: Arc<Chooser>,
+            home: Home,
+        }
+
+        impl Set {
+            fn new() -> Self {
+                let home = home();
+                let h = harness(home.addr);
+                let chooser = Chooser::unchecked(&Self::address(&home, SPEECH, "a"));
+                assert!(h.player.learn_from(Arc::clone(&chooser)));
+                Self { h, chooser, home }
+            }
+
+            fn address(home: &Home, path: &str, file: &str) -> String {
+                format!("https://{}{path}{file}", home.addr)
+            }
+
+            fn url(&self, path: &str, file: &str) -> String {
+                Self::address(&self.home, path, file)
+            }
+
+            fn finish(&self, passes: bool) {
+                thread::sleep(Duration::from_millis(100));
+                assert_eq!(self.home.connections(), 0);
+                self.chooser.finish_check(passes.then_some(self.home.addr));
+            }
+        }
+
+        #[test]
+        fn an_announcement_waits_for_the_check_of_its_address() {
+            for path in [MEDIA, SPEECH] {
+                let set = Set::new();
+                let player = &set.h.player;
+                player.announce(&set.url(path, "a"), over_tls()).unwrap();
+                set.finish(true);
+                let report = settle(player);
+                assert_eq!(report.outcome, Outcome::Finished, "{path}");
+                assert_eq!(report.frames, 1600);
+                assert_eq!(player.notice(), Notice::None);
+            }
+        }
+
+        #[test]
+        fn a_spoken_answer_waits_for_the_check_of_its_address() {
+            for early in [false, true] {
+                let set = Set::new();
+                let done = ticket();
+                let url = set.url(SPEECH, "a");
+                set.h
+                    .player
+                    .answer(&url, early, over_tls(), done.completion())
+                    .unwrap();
+                set.finish(true);
+                assert!(played(&done), "{early}");
+            }
+        }
+
+        #[test]
+        fn media_waits_for_the_check_of_its_address() {
+            let set = Set::new();
+            let player = &set.h.player;
+            player.shared.output.set_notice(Notice::NoHttps);
+            set.h.record.lock().unwrap().plain = true;
+            player.play(&set.url(MEDIA, "a"), over_tls()).unwrap();
+            set.finish(true);
+            wait_media_idle(player);
+            assert_eq!(set.home.requests().len(), 1);
+            assert_eq!(set.h.samples().len(), 1600);
+            assert_eq!(player.notice(), Notice::None);
+        }
+
+        #[test]
+        fn what_cannot_be_played_after_the_check_says_why() {
+            let set = Set::new();
+            let player = &set.h.player;
+            player.announce(&set.url(MEDIA, "a"), over_tls()).unwrap();
+            set.finish(false);
+            assert!(matches!(settle(player).outcome, Outcome::Failed(_)));
+            assert_eq!(player.notice(), Notice::NoHttps);
+            assert_eq!(set.home.connections(), 0);
+
+            for play in [false, true] {
+                player.shared.output.set_notice(Notice::None);
+                let url = set.url(MEDIA, "a");
+                if play {
+                    assert!(player.play(&url, over_tls()).is_err());
+                } else {
+                    assert!(player.announce(&url, over_tls()).is_err());
+                }
+                assert_eq!(player.notice(), Notice::NoHttps, "{play}");
+            }
+            player.shared.output.set_notice(Notice::None);
+            for url in [
+                "https://radio.example/stream.wav",
+                "https://ha.example/local/a.wav",
+            ] {
+                assert!(player.announce(url, over_tls()).is_err());
+                assert!(player.play(url, over_tls()).is_err());
+                assert_eq!(player.notice(), Notice::None, "{url}");
+            }
+
+            let set = Set::new();
+            let player = &set.h.player;
+            player.play(&set.url(MEDIA, "a"), over_tls()).unwrap();
+            set.finish(false);
+            wait_media_idle(player);
+            assert_eq!(player.notice(), Notice::NoHttps);
+        }
+
+        #[test]
+        fn only_a_fault_of_the_way_says_there_is_no_https() {
+            for (file, clock, wanted) in [
+                ("cut", true, Notice::None),
+                ("missing", true, Notice::None),
+                ("a", false, Notice::NoHttps),
+            ] {
+                for media in [false, true] {
+                    let set = Set::new();
+                    set.chooser.finish_check(Some(set.home.addr));
+                    let player = &set.h.player;
+                    let order = if clock { over_tls() } else { Order::now() };
+                    let url = set.url(MEDIA, file);
+                    if media {
+                        player.play(&url, order).unwrap();
+                        wait_media_idle(player);
+                    } else {
+                        player.announce(&url, order).unwrap();
+                        let report = settle(player);
+                        assert!(matches!(report.outcome, Outcome::Failed(_)), "{file}");
+                    }
+                    assert_eq!(player.notice(), wanted, "{file} {media}");
+                }
+            }
+        }
+
+        #[test]
+        fn a_stop_ends_the_wait_without_a_notice() {
+            for media in [false, true] {
+                let set = Set::new();
+                let player = &set.h.player;
+                let url = set.url(MEDIA, "a");
+                if media {
+                    player.play(&url, over_tls()).unwrap();
+                } else {
+                    player.announce(&url, over_tls()).unwrap();
+                }
+                thread::sleep(Duration::from_millis(100));
+                let started = Instant::now();
+                player.stop();
+                if media {
+                    wait_media_idle(player);
+                } else {
+                    assert_eq!(settle(player).outcome, Outcome::Stopped);
+                }
+                assert!(started.elapsed() < Duration::from_secs(2), "{media}");
+                assert_eq!(player.notice(), Notice::None, "{media}");
+                assert_eq!(set.home.connections(), 0);
+            }
+        }
+
+        #[test]
+        fn an_output_that_fails_during_the_wait_is_not_blamed_on_https() {
+            let home = home();
+            let log = Arc::new(Log::default());
+            let player = logged_player(&[home.addr], Logged::new(&log, 1, 0));
+            let chooser = Chooser::unchecked(&Set::address(&home, SPEECH, "a"));
+            assert!(player.learn_from(chooser));
+            player
+                .announce(&Set::address(&home, MEDIA, "a"), over_tls())
+                .unwrap();
+            let report = settle(&player);
+            assert_eq!(report.outcome, Outcome::Failed(output_failed()));
+            assert_eq!(player.notice(), Notice::None);
+            assert_eq!(home.connections(), 0);
+        }
+
+        #[test]
+        fn closing_ends_the_wait_at_once() {
+            let set = Set::new();
+            let url = set.url(MEDIA, "a");
+            set.h.player.announce(&url, over_tls()).unwrap();
+            thread::sleep(Duration::from_millis(100));
+            let started = Instant::now();
+            drop(set.h.player);
+            assert!(started.elapsed() < Duration::from_secs(2));
+        }
+
+        #[test]
+        fn the_wait_has_one_limit_for_the_whole_sound() {
+            let chooser = Chooser::unchecked("https://ha.example/api/tts_proxy/a");
+            let url = "https://ha.example/api/tts_proxy/a".to_string();
+            let target = Target::Awaited(chooser, url);
+            let hold = OnceLock::new();
+            let _ = hold.set(Instant::now() + Duration::from_millis(100));
+            let started = Instant::now();
+            assert!(target.resolve(&AtomicBool::new(false), &hold).is_err());
+            assert!(started.elapsed() >= Duration::from_millis(100));
+            assert!(started.elapsed() < Duration::from_secs(2));
+        }
     }
 }

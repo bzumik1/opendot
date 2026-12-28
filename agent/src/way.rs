@@ -1,5 +1,5 @@
 use crate::{
-    http_source::{Limits, MAX_URL_BYTES, Origin, Refusal, clean_path},
+    http_source::{Limits, MAX_URL_BYTES, Origin, Refusal, clean_path, under},
     https_source::{Fault, Site, Stream, Trust},
     proto::Message,
     session_time::Clock,
@@ -10,7 +10,7 @@ use std::{
     os::unix::net::UnixStream,
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak,
-        atomic::AtomicBool,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError},
     },
     thread,
@@ -19,12 +19,16 @@ use std::{
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(300);
 const PAUSE: Duration = Duration::from_secs(600);
+const LONGEST_PAUSE: Duration = Duration::from_secs(24 * 3600);
+pub const HOLD: Duration = Duration::from_secs(8);
+const HOLD_SLICE: Duration = Duration::from_millis(20);
 const LOOKUP_PATIENCE: Duration = Duration::from_secs(5);
 const IDLE_SLICE: Duration = Duration::from_millis(500);
 const MAX_ADDRESSES: usize = 4;
 const SETTLE: Duration = Duration::from_secs(1);
 const SPEECH_PATH: &str = "/api/tts_proxy/";
 const MEDIA_PATH: &str = "/api/esphome/ffmpeg_proxy/";
+const PROXY_PATHS: [&str; 2] = [SPEECH_PATH, MEDIA_PATH];
 pub const OBJECT_ID: &str = "spoken_answers";
 const NAME: &str = "Spoken answers";
 pub const LIST_RESPONSE: u32 = 18;
@@ -64,7 +68,7 @@ impl Reason {
             Self::NotFound => "its name was not found",
             Self::LocalName => "its name was not found, .local names are not looked up",
             Self::Unreachable => "it was not reachable",
-            Self::Handshake => "no TLS 1.3 connection could be set up",
+            Self::Handshake => "no secure connection could be set up",
             Self::Untrusted => "its certificate is not trusted",
             Self::WrongName => "its certificate is for another name",
             Self::Expired => "its certificate has expired",
@@ -100,6 +104,18 @@ enum Named {
 }
 
 fn named(url: &str) -> Option<Named> {
+    named_under(url, &[SPEECH_PATH])
+}
+
+pub fn proxy_path(path: &str) -> bool {
+    PROXY_PATHS.iter().any(|proxy| path.starts_with(proxy))
+}
+
+pub fn proxied(url: &str) -> bool {
+    url.starts_with("https://") && named_under(url, &PROXY_PATHS).is_some()
+}
+
+fn named_under(url: &str, paths: &[&str]) -> Option<Named> {
     if url.len() > MAX_URL_BYTES
         || !url.bytes().all(|b| (0x21..0x7f).contains(&b))
         || url.contains(['@', '#', '\\'])
@@ -111,7 +127,8 @@ fn named(url: &str) -> Option<Named> {
         None => (false, url.strip_prefix("http://")?),
     };
     let (authority, path) = rest.split_at(rest.find('/')?);
-    if authority.is_empty() || !path.starts_with(SPEECH_PATH) || !clean_path(path) {
+    let proxy = paths.iter().any(|proxy| path.starts_with(proxy));
+    if authority.is_empty() || !proxy || !clean_path(path) {
         return None;
     }
     if !secure {
@@ -139,6 +156,7 @@ struct State {
     origins: Vec<Origin>,
     failed: Option<Reason>,
     held: Option<Instant>,
+    failures: u32,
     raised: Option<Instant>,
     used: Option<Way>,
     due: bool,
@@ -156,6 +174,7 @@ impl State {
             origins: Vec::new(),
             failed: None,
             held: None,
+            failures: 0,
             raised: None,
             used: None,
             due: false,
@@ -183,13 +202,28 @@ impl State {
             self.raised = Some(now);
         }
         self.used = Some(way);
+        if way == Way::Connection && matches!(self.check, Check::Refused(_)) {
+            self.origins.clear();
+        }
         changed
     }
 
     fn learn(&mut self, url: &str) -> bool {
-        let Some(named) = named(url).filter(|named| *named != self.named) else {
+        named(url).is_some_and(|named| self.adopt(named))
+    }
+
+    fn hint(&mut self, url: &str) -> bool {
+        let open = self.named == Named::Nothing || matches!(self.check, Check::Refused(_));
+        match named_under(url, &PROXY_PATHS) {
+            Some(named @ Named::Secure(_)) if open => self.adopt(named),
+            _ => false,
+        }
+    }
+
+    fn adopt(&mut self, named: Named) -> bool {
+        if named == self.named {
             return false;
-        };
+        }
         self.check = match &named {
             Named::Useless(reason) => Check::Refused(*reason),
             _ => Check::Pending,
@@ -200,7 +234,23 @@ impl State {
         self.origins.clear();
         self.failed = None;
         self.held = None;
+        self.failures = 0;
         true
+    }
+
+    fn awaits(&self, url: &str) -> bool {
+        match (&self.named, self.check) {
+            (Named::Secure(site), Check::Pending) => PROXY_PATHS
+                .iter()
+                .any(|proxy| under(url, "https://", site.authority(), proxy).is_some()),
+            _ => false,
+        }
+    }
+
+    fn delivered(&mut self, generation: u64) {
+        if generation == self.generation {
+            self.failures = 0;
+        }
     }
 
     fn checked(&mut self, generation: u64, outcome: Result<Vec<Origin>, Reason>) -> bool {
@@ -215,7 +265,9 @@ impl State {
             }
             Err(reason) => {
                 self.check = Check::Refused(reason);
-                self.origins.clear();
+                if self.used != Some(Way::Https) {
+                    self.origins.clear();
+                }
             }
         }
         before != self.check
@@ -226,8 +278,14 @@ impl State {
             return false;
         }
         self.failed = Some(reason);
-        self.held = Some(now + self.pause);
         self.due = true;
+        if self.held.is_none_or(|until| now >= until) {
+            let pause = self
+                .pause
+                .saturating_mul(2u32.saturating_pow(self.failures));
+            self.held = Some(now + pause.min(LONGEST_PAUSE.max(self.pause)));
+            self.failures = self.failures.saturating_add(1);
+        }
         true
     }
 
@@ -239,17 +297,22 @@ impl State {
         let failed = self
             .failed
             .filter(|_| self.held.is_some_and(|until| now < until));
+        let refused = self.named != Named::Nothing && matches!(self.check, Check::Refused(_));
+        let still = match serving {
+            Way::Connection if failed.is_some() || refused => "; answers still work",
+            _ => "",
+        };
         let detail = match (failed, &self.named, self.check) {
             (Some(reason), ..) => format!("HTTPS failed: {}", reason.describe()),
             (None, Named::Nothing, _) => "no https address from Home Assistant yet".into(),
             (None, _, Check::Refused(reason)) => format!("HTTPS refused: {}", reason.describe()),
             (None, _, Check::Pending) => "HTTPS is being checked".into(),
             (None, _, Check::Passed) if serving == Way::Connection => {
-                "HTTPS works, used again later".into()
+                "HTTPS works, used soon".into()
             }
             (None, _, Check::Passed) => return lead.into(),
         };
-        format!("{lead}; {detail}")
+        format!("{lead}; {detail}{still}")
     }
 }
 
@@ -261,13 +324,24 @@ pub struct Watch {
 }
 
 impl Watch {
-    pub fn report(&self, refusal: Refusal) {
-        let answered = matches!(refusal, Refusal::Redirect | Refusal::Status(_));
-        if refusal == Refusal::Cancelled || (answered && !self.speech) {
-            return;
-        }
-        if let Some(chooser) = self.chooser.upgrade() {
+    pub fn report(&self, refusal: Refusal, reading: bool) {
+        let counts = match refusal {
+            Refusal::Cancelled | Refusal::NotApproved => false,
+            Refusal::Connect | Refusal::Tls(_) => true,
+            Refusal::Io => self.speech || !reading,
+            Refusal::ResponseTimeout | Refusal::Stalled | Refusal::Status(500) => false,
+            Refusal::BadResponse | Refusal::Redirect | Refusal::Status(_) => self.speech,
+        };
+        if counts && let Some(chooser) = self.chooser.upgrade() {
             chooser.lost(self.generation, refusal.into());
+        }
+    }
+
+    pub fn delivered(&self) {
+        if self.speech
+            && let Some(chooser) = self.chooser.upgrade()
+        {
+            chooser.lock().delivered(self.generation);
         }
     }
 }
@@ -451,6 +525,45 @@ impl Chooser {
             None => eprintln!("voice: HTTPS address learned, checking it"),
         }
         self.notify();
+    }
+
+    pub fn hint(&self, url: &str) {
+        if !self.lock().hint(url) {
+            return;
+        }
+        eprintln!("voice: HTTPS address learned, checking it");
+        self.notify();
+    }
+
+    pub fn awaits(&self, url: &str) -> bool {
+        self.lock().awaits(url)
+    }
+
+    pub fn settled(
+        &self,
+        url: &str,
+        cancel: &AtomicBool,
+        until: Instant,
+    ) -> Option<(Origin, String)> {
+        let mut state = self.lock();
+        while state.awaits(url) {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() || cancel.load(Ordering::SeqCst) {
+                break;
+            }
+            state = self
+                .changed
+                .wait_timeout(state, left.min(HOLD_SLICE))
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        if cancel.load(Ordering::SeqCst) {
+            return None;
+        }
+        state
+            .origins
+            .iter()
+            .find_map(|origin| Some((origin.clone(), origin.admit(url).ok()?.to_string())))
     }
 
     pub fn attend(&self, clock: &Arc<Clock>) {
@@ -654,11 +767,29 @@ impl Link {
     test,
     any(feature = "simulated-output", not(feature = "speaker-output"))
 ))]
+impl Chooser {
+    pub(crate) fn unchecked(url: &str) -> Arc<Self> {
+        let trust = crate::https_source::tests::usual_trust();
+        let chooser = Self::new(false, trust, CHECK_INTERVAL, PAUSE);
+        chooser.learn(url);
+        chooser
+    }
+
+    pub(crate) fn finish_check(self: &Arc<Self>, addr: Option<SocketAddr>) {
+        let generation = self.lock().generation;
+        self.checked(generation, addr.ok_or(Reason::Untrusted));
+    }
+}
+
+#[cfg(all(
+    test,
+    any(feature = "simulated-output", not(feature = "speaker-output"))
+))]
 mod tests {
     use super::*;
     use crate::{
         api::{
-            HELLO_REQUEST, HELLO_RESPONSE,
+            HELLO_REQUEST, HELLO_RESPONSE, fnv1_hash,
             tests::{KEY, NoiseClient, noise_config, start},
         },
         http_source::fetch,
@@ -670,7 +801,7 @@ mod tests {
         session_time::tests::{NOW, answering},
         speech::{Completion, Speaker},
         voice::{
-            Voice,
+            ANNOUNCE_REQUEST, RESPONSE_FINISHED, Voice,
             tests::{subscribe, sync},
         },
     };
@@ -824,7 +955,7 @@ mod tests {
         state.learn(PLAIN);
         assert_eq!(
             connection(&state),
-            "over the encrypted connection; HTTPS refused: Home Assistant names no https address"
+            "over the encrypted connection; HTTPS refused: Home Assistant names no https address; answers still work"
         );
         state.learn(FIRST);
         assert_eq!(
@@ -842,13 +973,15 @@ mod tests {
         ] {
             fails(&mut state, reason);
             let text = connection(&state);
-            assert!(text.ends_with(reason.describe()), "{text}");
+            let end = format!("{}; answers still work", reason.describe());
+            assert!(text.ends_with(&end), "{text}");
+            assert!(text.len() < 256, "{text}");
             seen.push(text);
         }
         passes(&mut state);
         assert_eq!(
             connection(&state),
-            "over the encrypted connection; HTTPS works, used again later"
+            "over the encrypted connection; HTTPS works, used soon"
         );
         assert_eq!(state.status(Way::Https, at(1)), "over HTTPS");
         let generation = state.generation;
@@ -856,7 +989,7 @@ mod tests {
         seen.push(connection(&state));
         assert_eq!(
             seen.last().unwrap(),
-            "over the encrypted connection; HTTPS failed: it did not deliver an answer"
+            "over the encrypted connection; HTTPS failed: it did not deliver an answer; answers still work"
         );
         for text in seen {
             assert!(
@@ -962,6 +1095,12 @@ mod tests {
                 assert!(
                     chooser.origins().iter().all(|origin| origin.secured()),
                     "{context}"
+                );
+                assert_eq!(
+                    status.ends_with("; answers still work"),
+                    served == Way::Connection
+                        && (status.contains("HTTPS failed") || status.contains("HTTPS refused")),
+                    "{context} {status}"
                 );
                 if change != Some(true) {
                     continue;
@@ -1088,6 +1227,9 @@ mod tests {
         assert_eq!(chooser.wanted(), Way::Https);
         thread::sleep(SETTLE + Duration::from_millis(700));
         sync(&mut client);
+        output.set_activity(Activity::Paused);
+        thread::sleep(SETTLE + Duration::from_millis(700));
+        sync(&mut client);
 
         output.set_activity(Activity::Idle);
         let idle = Instant::now();
@@ -1096,6 +1238,83 @@ mod tests {
 
         let (_client, speaker) = satellite(addr);
         assert!(!speaker);
+    }
+
+    fn served() -> (Arc<Voice>, Arc<Chooser>, Arc<Output>, SocketAddr) {
+        let voice = Arc::new(Voice::synthetic());
+        assert!(voice.set_speaker(Arc::new(Unused)));
+        let chooser = chooser(false);
+        assert!(voice.set_chooser(Arc::clone(&chooser)));
+        let output = Arc::new(Output::default());
+        let mut config = noise_config();
+        config.enable_voice(Arc::clone(&voice)).unwrap();
+        config.output = Some(Arc::clone(&output));
+        let addr = start(config);
+        (voice, chooser, output, addr)
+    }
+
+    #[test]
+    fn leaving_https_does_not_wait_for_paused_media_and_frees_the_voice_first() {
+        let (voice, chooser, output, addr) = served();
+        chooser.learn(FIRST);
+        let generation = chooser.lock().generation;
+        chooser.checked(generation, Ok(SocketAddr::from(([192, 0, 2, 7], 8123))));
+        let (mut client, speaker) = satellite(addr);
+        assert!(!speaker);
+        sync(&mut client);
+        output.set_activity(Activity::Playing);
+        chooser.lost(generation, Reason::Unreachable);
+        assert_eq!(chooser.wanted(), Way::Connection);
+        thread::sleep(SETTLE + Duration::from_millis(700));
+        sync(&mut client);
+        assert!(voice.status().subscribed);
+
+        output.set_activity(Activity::Paused);
+        assert!(client.receive().is_none());
+        assert!(!voice.status().subscribed);
+        assert_eq!(output.activity(), Activity::Paused);
+        let (_client, speaker) = satellite(addr);
+        assert!(speaker);
+    }
+
+    #[test]
+    fn only_the_satellite_teaches_an_address_by_what_it_plays() {
+        const COMMANDED: &str = "https://ha.example:8123/api/esphome/ffmpeg_proxy/a/b.wav";
+        const ANNOUNCED: &str = "https://other.example/api/esphome/ffmpeg_proxy/c/d.wav";
+        let command = |url: &str| {
+            Message::default()
+                .fixed32(1, fnv1_hash(crate::output::OBJECT_ID))
+                .bool(6, true)
+                .string(7, url)
+                .into_bytes()
+        };
+        for announced in [false, true] {
+            let (_voice, chooser, _output, addr) = served();
+            let url = if announced { ANNOUNCED } else { COMMANDED };
+            let (kind, payload) = if announced {
+                let message = Message::default().string(1, url).into_bytes();
+                (ANNOUNCE_REQUEST, message)
+            } else {
+                (crate::output::COMMAND_REQUEST, command(url))
+            };
+            let mut stranger = NoiseClient::connect(addr);
+            stranger.handshake(KEY).unwrap();
+            stranger.send(HELLO_REQUEST as u16, &[]);
+            stranger.expect(HELLO_RESPONSE);
+            let (mut client, _) = satellite(addr);
+            let play = |client: &mut NoiseClient| {
+                client.send(kind as u16, &payload);
+                if announced {
+                    client.expect(RESPONSE_FINISHED);
+                }
+                sync(client);
+            };
+            play(&mut stranger);
+            assert!(chooser.lock().named == Named::Nothing, "{announced}");
+            play(&mut client);
+            let taught = named_under(url, &PROXY_PATHS).unwrap();
+            assert!(chooser.lock().named == taught, "{announced}");
+        }
     }
 
     #[test]
@@ -1202,6 +1421,8 @@ mod tests {
                 "HTTP/1.1 200 OK\r\nContent-Length: 40\r\n\r\nRIFF"
             } else if head.contains("good") {
                 "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nRIFF"
+            } else if head.contains("error") {
+                "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n"
             } else {
                 "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n"
             };
@@ -1210,9 +1431,11 @@ mod tests {
         for (origin, file, lost) in [
             (0, "good", false),
             (0, "broken", true),
+            (0, "error", false),
             (1, "broken", false),
+            (1, "error", false),
             (0, "cut", true),
-            (1, "cut", true),
+            (1, "cut", false),
         ] {
             let chooser = chooser(false);
             let base = format!("https://{}", home.addr);
@@ -1240,5 +1463,217 @@ mod tests {
             assert_eq!(read.is_ok(), file == "good", "{origin} {file}");
             assert_eq!(chooser.wanted() == Way::Connection, lost, "{origin} {file}");
         }
+    }
+
+    #[test]
+    fn only_faults_of_the_way_count() {
+        let chooser = chooser(false);
+        chooser.learn(FIRST);
+        for (refusal, reading, speech, media) in [
+            (Refusal::Cancelled, false, false, false),
+            (Refusal::NotApproved, false, false, false),
+            (Refusal::Connect, false, true, true),
+            (Refusal::Tls(Fault::Expired), false, true, true),
+            (Refusal::Tls(Fault::Handshake), true, true, true),
+            (Refusal::Io, false, true, true),
+            (Refusal::Io, true, true, false),
+            (Refusal::ResponseTimeout, false, false, false),
+            (Refusal::Stalled, true, false, false),
+            (Refusal::Status(500), false, false, false),
+            (Refusal::Status(502), false, true, false),
+            (Refusal::Status(404), false, true, false),
+            (Refusal::Redirect, false, true, false),
+            (Refusal::BadResponse, true, true, false),
+        ] {
+            for (speech_path, counts) in [(true, speech), (false, media)] {
+                let generation = chooser.lock().generation;
+                chooser.lock().failed = None;
+                let watch = Watch {
+                    chooser: Arc::downgrade(&chooser),
+                    generation,
+                    speech: speech_path,
+                };
+                watch.report(refusal, reading);
+                assert_eq!(
+                    chooser.lock().failed.is_some(),
+                    counts,
+                    "{refusal:?} {reading} {speech_path}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn each_failure_in_a_row_doubles_the_pause() {
+        let start = Instant::now();
+        let at = |seconds| start + Duration::from_secs(seconds);
+        let mut state = State::new(false, PAUSE);
+        state.learn(FIRST);
+        passes(&mut state);
+        let lost = |state: &mut State, seconds| {
+            let generation = state.generation;
+            assert!(state.lost(generation, Reason::Unreachable, at(seconds)));
+            state.serving(Way::Connection, at(seconds));
+        };
+        let back = |state: &mut State, seconds: u64| {
+            passes(state);
+            assert_eq!(state.wanted(at(seconds - 1)), Way::Connection, "{seconds}");
+            assert_eq!(state.wanted(at(seconds)), Way::Https, "{seconds}");
+            state.serving(Way::Https, at(seconds));
+        };
+        state.serving(Way::Https, at(0));
+        lost(&mut state, 0);
+        lost(&mut state, 100);
+        back(&mut state, 600);
+        lost(&mut state, 700);
+        back(&mut state, 700 + 1200);
+        lost(&mut state, 2000);
+        back(&mut state, 2000 + 2400);
+        let generation = state.generation;
+        state.delivered(generation.wrapping_sub(1));
+        lost(&mut state, 5000);
+        back(&mut state, 5000 + 4800);
+        state.delivered(generation);
+        lost(&mut state, 10_000);
+        back(&mut state, 10_000 + 600);
+        lost(&mut state, 11_000);
+        back(&mut state, 11_000 + 1200);
+        assert!(state.learn(OTHER));
+        passes(&mut state);
+        lost(&mut state, 20_000);
+        back(&mut state, 20_000 + 600);
+    }
+
+    #[test]
+    fn the_pause_stops_growing_after_a_day() {
+        let start = Instant::now();
+        let day = Duration::from_secs(24 * 3600);
+        for (pause, longest) in [(PAUSE, day), (day * 2, day * 2)] {
+            let mut state = State::new(false, pause);
+            state.learn(FIRST);
+            state.failures = 40;
+            let generation = state.generation;
+            assert!(state.lost(generation, Reason::Unreachable, start));
+            assert_eq!(state.held, Some(start + longest));
+        }
+    }
+
+    #[test]
+    fn an_announcement_teaches_only_when_no_address_is_known_or_it_was_refused() {
+        const MEDIA: &str = "https://ha.example:8123/api/esphome/ffmpeg_proxy/a/b.wav?token=t";
+        const AWAY: &str = "https://other.example/api/esphome/ffmpeg_proxy/a/b.wav";
+        let mut state = State::new(false, PAUSE);
+        assert!(!state.learn(MEDIA));
+        for url in [
+            PLAIN,
+            ELSEWHERE,
+            "http://192.0.2.7:8123/api/esphome/ffmpeg_proxy/a",
+            "https://ha.example:8123/local/a.wav",
+        ] {
+            assert!(!state.hint(url), "{url}");
+            assert!(state.named == Named::Nothing, "{url}");
+        }
+        assert!(state.hint(MEDIA));
+        assert!(state.check == Check::Pending && state.due);
+        assert!(!state.hint(AWAY));
+        passes(&mut state);
+        assert!(!state.hint(AWAY));
+        assert!(!state.hint(OTHER));
+        fails(&mut state, Reason::WrongName);
+        assert!(!state.hint(MEDIA));
+        assert!(!state.hint(PLAIN));
+        assert!(state.check == Check::Refused(Reason::WrongName));
+        assert!(state.hint(OTHER));
+        assert!(state.check == Check::Pending);
+
+        let mut state = State::new(false, PAUSE);
+        assert!(state.learn(PLAIN));
+        assert!(state.hint(FIRST));
+        assert!(state.check == Check::Pending);
+    }
+
+    #[test]
+    fn a_failed_periodic_check_keeps_the_address_until_the_way_has_changed() {
+        let addr: SocketAddr = "192.0.2.7:8123".parse().unwrap();
+        let now = Instant::now();
+        let chooser = chooser(false);
+        chooser.learn(FIRST);
+        let generation = chooser.lock().generation;
+        chooser.checked(generation, Ok(addr));
+        chooser.lock().serving(Way::Https, now);
+        chooser.checked(generation, Err(Reason::Unreachable));
+        assert_eq!(chooser.wanted(), Way::Connection);
+        assert!(!chooser.origins().is_empty());
+        assert!(!chooser.awaits(FIRST));
+        chooser.lock().serving(Way::Https, now);
+        assert!(!chooser.origins().is_empty());
+        chooser.lock().serving(Way::Connection, now);
+        assert!(chooser.origins().is_empty());
+        chooser.checked(generation, Ok(addr));
+        chooser.checked(generation, Err(Reason::Unreachable));
+        assert!(chooser.origins().is_empty());
+        chooser.checked(generation, Ok(addr));
+        chooser.lock().serving(Way::Https, now);
+        chooser.learn(OTHER);
+        assert!(chooser.origins().is_empty());
+    }
+
+    #[test]
+    fn an_address_that_waits_for_its_check_is_waited_for() {
+        const MEDIA: &str = "https://ha.example:8123/api/esphome/ffmpeg_proxy/a/b.wav?token=t";
+        assert_eq!(HOLD, Duration::from_secs(8));
+        let addr: SocketAddr = "192.0.2.7:8123".parse().unwrap();
+        let chooser = chooser(false);
+        assert!(!chooser.awaits(FIRST));
+        chooser.learn(FIRST);
+        assert!(chooser.awaits(FIRST) && chooser.awaits(MEDIA));
+        for url in [OTHER, PLAIN, ELSEWHERE] {
+            assert!(!chooser.awaits(url), "{url}");
+        }
+        let soon = |millis| Instant::now() + Duration::from_millis(millis);
+        let running = AtomicBool::new(false);
+
+        let started = Instant::now();
+        assert!(chooser.settled(FIRST, &running, soon(150)).is_none());
+        assert!(started.elapsed() >= Duration::from_millis(150));
+        assert!(chooser.awaits(FIRST));
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&cancel);
+        let stopper = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            stop.store(true, Ordering::SeqCst);
+        });
+        let started = Instant::now();
+        assert!(chooser.settled(FIRST, &cancel, soon(30_000)).is_none());
+        assert!(started.elapsed() < Duration::from_secs(2));
+        stopper.join().unwrap();
+
+        let generation = chooser.lock().generation;
+        let checking = Arc::clone(&chooser);
+        let check = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            checking.checked(generation, Ok(addr));
+        });
+        let started = Instant::now();
+        let (origin, path) = chooser.settled(MEDIA, &running, soon(30_000)).unwrap();
+        assert!(started.elapsed() >= Duration::from_millis(100));
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(origin.secured());
+        assert_eq!(path, "/api/esphome/ffmpeg_proxy/a/b.wav?token=t");
+        check.join().unwrap();
+        assert!(chooser.settled(MEDIA, &cancel, soon(30_000)).is_none());
+
+        chooser.learn(OTHER);
+        let generation = chooser.lock().generation;
+        let checking = Arc::clone(&chooser);
+        let check = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(100));
+            checking.checked(generation, Err(Reason::Untrusted));
+        });
+        let started = Instant::now();
+        assert!(chooser.settled(OTHER, &running, soon(30_000)).is_none());
+        assert!(started.elapsed() < Duration::from_secs(2));
+        check.join().unwrap();
     }
 }

@@ -477,6 +477,13 @@ impl Request {
     }
 }
 
+#[cfg(feature = "announce-https")]
+pub fn commanded_url(key: u32, payload: &[u8]) -> Option<String> {
+    let request = Request::parse(payload).ok()?;
+    let ours = (request.key, request.device) == (key, 0);
+    String::from_utf8(request.media.filter(|_| ours)?).ok()
+}
+
 pub struct Link<'a> {
     output: &'a Output,
     id: u64,

@@ -161,19 +161,7 @@ impl Origin {
     }
 
     pub fn admit<'a>(&self, url: &'a str) -> Result<&'a str, Refusal> {
-        if url.len() > MAX_URL_BYTES || url.bytes().any(|b| !(0x21..0x7f).contains(&b)) {
-            return Err(Refusal::NotApproved);
-        }
-        let (host, target) = split_url(url, self.scheme).ok_or(Refusal::NotApproved)?;
-        let path = target.split(['?', '#']).next().unwrap_or_default();
-        if host != self.host
-            || target.contains('#')
-            || !path.starts_with(&self.prefix)
-            || !clean_path(path)
-        {
-            return Err(Refusal::NotApproved);
-        }
-        Ok(target)
+        under(url, self.scheme, &self.host, &self.prefix).ok_or(Refusal::NotApproved)
     }
 
     pub fn addr(&self) -> SocketAddr {
@@ -187,6 +175,16 @@ impl Origin {
     pub fn host(&self) -> &str {
         &self.host
     }
+}
+
+pub fn under<'a>(url: &'a str, scheme: &str, host: &str, prefix: &str) -> Option<&'a str> {
+    if url.len() > MAX_URL_BYTES || url.bytes().any(|b| !(0x21..0x7f).contains(&b)) {
+        return None;
+    }
+    let (named, target) = split_url(url, scheme)?;
+    let path = target.split(['?', '#']).next().unwrap_or_default();
+    let inside = path.starts_with(prefix) && clean_path(path);
+    (named == host && !target.contains('#') && inside).then_some(target)
 }
 
 pub fn split_url<'a>(text: &'a str, scheme: &str) -> Option<(&'a str, &'a str)> {
@@ -274,6 +272,11 @@ impl Refusal {
             #[cfg(feature = "announce-https")]
             Self::Tls(fault) => fault.describe().into(),
         }
+    }
+
+    #[cfg(feature = "announce-https")]
+    pub fn of_the_way(self) -> bool {
+        matches!(self, Self::Connect | Self::Io | Self::Tls(_))
     }
 
     pub fn from_io(error: &io::Error) -> Self {
@@ -513,6 +516,13 @@ impl Body {
         self.wire.deadline_kind = late;
     }
 
+    #[cfg(feature = "announce-https")]
+    pub fn delivered(&self) {
+        if let Some(watch) = &self.watch {
+            watch.delivered();
+        }
+    }
+
     pub fn capacity(&self) -> usize {
         receive_buffer(self.wire.stream.socket()).unwrap_or(0)
     }
@@ -549,7 +559,7 @@ impl Read for Body {
         if let (Err(error), Some(watch)) = (&read, &self.watch)
             && !self.wire.cancel.load(Ordering::SeqCst)
         {
-            watch.report(Refusal::from_io(error));
+            watch.report(Refusal::from_io(error), true);
         }
         read
     }
@@ -614,7 +624,7 @@ pub fn fetch(
     let body = request(origin, target, limits, cancel, order);
     #[cfg(feature = "announce-https")]
     if let (Err(refusal), Some(watch)) = (&body, &origin.watch) {
-        watch.report(*refusal);
+        watch.report(*refusal, false);
     }
     body
 }
