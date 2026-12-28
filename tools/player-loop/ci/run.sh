@@ -11,6 +11,7 @@ elif [ $# -ne 0 ]; then
     exit 2
 fi
 root=$(mktemp -d "$work/guest.XXXXXX")
+chmod 755 "$root"
 mkdir -p "$root"/bin "$root"/lib "$root"/usr/bin "$root"/usr/lib "$root"/usr/share "$root"/dev "$root"/proc "$root"/sys "$root"/tmp
 cp "$work/sysroot/bin/busybox" "$root/bin"
 ln -s busybox "$root/bin/sh"

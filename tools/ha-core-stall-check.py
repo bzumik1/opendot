@@ -2,78 +2,17 @@ import argparse
 import asyncio
 import importlib.util
 import pathlib
-import socket
-import threading
 
 spec = importlib.util.spec_from_file_location("base", pathlib.Path(__file__).with_name("ha-core-check.py"))
 base = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(base)
 check, say, until = base.check, base.say, base.until
+Proxy = base.check_run.Proxy
 
 STALL_SECONDS = 6
 RECOGNITION_SECONDS = 1.5
 FRAMES = 60
 CUT = 10
-
-
-class Proxy:
-    def __init__(self, target):
-        self.target = target
-        self.flowing = threading.Event()
-        self.flowing.set()
-        self.accepting = True
-        self.accepted = 0
-        self.pairs = []
-        self.listener = socket.create_server(("127.0.0.1", 0))
-        self.port = self.listener.getsockname()[1]
-        threading.Thread(target=self.serve, daemon=True).start()
-
-    def serve(self):
-        while True:
-            client, _ = self.listener.accept()
-            if not self.accepting:
-                client.close()
-                continue
-            agent = socket.socket()
-            agent.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 2048)
-            try:
-                agent.connect(("127.0.0.1", self.target))
-            except OSError:
-                client.close()
-                continue
-            for end in (client, agent):
-                end.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            self.accepted += 1
-            self.pairs.append((client, agent))
-            for source, sink in ((client, agent), (agent, client)):
-                threading.Thread(target=self.pump, args=(source, sink), daemon=True).start()
-
-    def pump(self, source, sink):
-        try:
-            while True:
-                self.flowing.wait()
-                data = source.recv(2048)
-                self.flowing.wait()
-                if not data:
-                    break
-                sink.sendall(data)
-        except OSError:
-            pass
-        for end in (source, sink):
-            self.shut(end)
-
-    @staticmethod
-    def shut(end):
-        try:
-            end.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
-
-    def cut(self):
-        for pair in self.pairs:
-            for end in pair:
-                self.shut(end)
-        self.pairs.clear()
 
 
 class Lab:
