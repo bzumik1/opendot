@@ -1,7 +1,7 @@
 use super::{Settings, lease::Lease, linux::Trial, packet, wpa::Wpa};
 use std::{
     fmt::Write,
-    fs, io,
+    fs, io, mem,
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::{
@@ -286,6 +286,47 @@ fn check(cancel: &AtomicBool) -> io::Result<()> {
     }
 }
 
+fn disabled(control: &mut impl Control, id: u32) -> io::Result<bool> {
+    let reply = control.request(b"LIST_NETWORKS")?;
+    let row = format!("{id}\t");
+    Ok(reply
+        .split(|&b| b == b'\n')
+        .any(|line| line.starts_with(row.as_bytes()) && line.ends_with(b"[TEMP-DISABLED]")))
+}
+
+const PATIENCE: Duration = Duration::from_secs(15);
+const AFTER_FIRST_REJECTION: Duration = Duration::from_secs(7);
+
+#[derive(Default)]
+struct Handshake {
+    pending: bool,
+    first_rejection: Option<Duration>,
+}
+
+impl Handshake {
+    fn observe(
+        &mut self,
+        control: &mut impl Control,
+        id: u32,
+        status: &str,
+        waited: Duration,
+    ) -> io::Result<()> {
+        if status
+            .lines()
+            .any(|line| line == "wpa_state=4WAY_HANDSHAKE")
+        {
+            self.pending = true;
+        } else if mem::take(&mut self.pending) && disabled(control, id)? {
+            let first = *self.first_rejection.get_or_insert(waited);
+            if waited >= PATIENCE.max(first + AFTER_FIRST_REJECTION) {
+                return Err(io::ErrorKind::PermissionDenied.into());
+            }
+            control.ok(&format!("SELECT_NETWORK {id}"))?;
+        }
+        Ok(())
+    }
+}
+
 struct Candidate {
     selection: Selection<Wpa>,
     lease: Lease,
@@ -310,6 +351,7 @@ impl Candidate {
         };
         let id = candidate.selection.select(&candidate.credentials, cancel)?;
         let mut associated = false;
+        let mut handshake = Handshake::default();
         while start.elapsed() < super::CONNECTION {
             check(cancel)?;
             let status = candidate.status()?;
@@ -320,6 +362,9 @@ impl Candidate {
             } else if status.lines().any(|line| line == "wpa_state=COMPLETED") {
                 candidate.lease.renew(id, &status)?;
                 associated = true;
+            } else {
+                let waited = start.elapsed();
+                handshake.observe(&mut candidate.selection.control, id, &status, waited)?;
             }
             thread::sleep(Duration::from_millis(100));
         }
