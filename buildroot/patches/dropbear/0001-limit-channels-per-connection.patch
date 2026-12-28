@@ -6,7 +6,30 @@ channels and the 256 KiB window of OpenDot one connection could reserve
 250 MiB. The channel table grows from one slot in steps of three, so 32
 admits 34 channels. DROPBEAR_LISTEN_BACKLOG follows this value.
 
+The help text names the limit, so that the image build can read from the
+binary which value it was built with.
+
 ---
+--- a/src/svr-runopts.c
++++ b/src/svr-runopts.c
+@@ -39,6 +39,9 @@
+ static void loadhostkey(const char *keyfile, int fatal_duplicate);
+ static void addhostkey(const char *keyfile);
+ static void load_banner();
++
++#define TEXT(value) #value
++#define AS_TEXT(value) TEXT(value)
+ 
+ static void printhelp(const char * progname) {
+ 
+@@ -112,6 +115,7 @@
+ 					"-i		Start for inetd\n"
+ #endif
+ 					"-W <receive_window_buffer> (default %d, larger may be faster, max 10MB)\n"
++					"		(built with MAX_CHANNELS " AS_TEXT(MAX_CHANNELS) ")\n"
+ 					"-K <keepalive>  (0 is never, default %d, in seconds)\n"
+ 					"-I <idle_timeout>  (0 is never, default %d, in seconds)\n"
+ 					"-M <max_duration>  (0 is off, default %d, in seconds)\n"
 --- a/src/sysoptions.h
 +++ b/src/sysoptions.h
 @@ -247,7 +247,7 @@

@@ -42,7 +42,7 @@ tools/build-image.sh
 
 It clones Buildroot 2026.02.3 (checked against commit `679b9ead`) into `out/`, runs `opendot_cannoli_defconfig` and `make` with `BR2_JLEVEL=8` (`OPENDOT_JOBS` changes it), and leaves the images, with `SHA256SUMS`, in `out/build/images/`. Downloads are kept in `out/dl/`; `out/` is ignored by git. The repository is mounted read-only. Buildroot targets can be given as arguments, for example `tools/build-image.sh linux-rebuild all`. `OPENDOT_STOCK_LOADER=1` makes the development build for Amazon's loader (see "System binding").
 
-An existing build tree keeps its old Dropbear after a change to its options or patches: run `tools/build-image.sh dropbear-dirclean all`.
+An existing build tree keeps its old Dropbear after a change to its options or patches: run `tools/build-image.sh dropbear-dirclean all`. The settings in `/etc/default/dropbear` change at once, so an old Dropbear would get the large receive window without the limit of channels. `check-dropbear.sh` therefore reads the limit from the program in the target directory before each image, and stops the build if it is missing or different.
 
 The kernel extraction step records the hashes and paths of the echo64 drivers and patches, the Linux patch series and source hash, the base configuration and the configuration fragment. Before binding, the build compares those inputs with the record and checks the applied patch order. A changed patch under the same name requires a new extraction. A missing record on an older build also stops the build. After changing Linux inputs, run `tools/build-image.sh linux-dirclean` followed by `tools/build-image.sh all`. This retains downloaded sources and the toolchain.
 
