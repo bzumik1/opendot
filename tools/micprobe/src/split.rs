@@ -12,26 +12,70 @@ pub struct Output {
     pub voice_refs: Vec<Vec<f32>>,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct Selection<'a> {
+    pub mics: &'a [usize],
+    pub refs: &'a [usize],
+}
+
+fn decimators(
+    dec: &Decimator,
+    channels: usize,
+    wanted: &[usize],
+) -> Option<Vec<Option<Decimator>>> {
+    if wanted.iter().any(|&k| k >= channels) {
+        return None;
+    }
+    Some(
+        (0..channels)
+            .map(|k| wanted.contains(&k).then(|| dec.clone()))
+            .collect(),
+    )
+}
+
+fn normalised(channel: &[i32]) -> Vec<f64> {
+    channel.iter().map(|&s| f64::from(s) / FULL_SCALE).collect()
+}
+
+fn filtered(dec: &mut Option<Decimator>, x: &[f64]) -> Vec<f32> {
+    dec.as_mut().map_or_else(Vec::new, |d| {
+        d.run(x).into_iter().map(|v| v as f32).collect()
+    })
+}
+
 #[derive(Clone, Debug)]
 pub struct FrontEnd {
     mics: Vec<usize>,
     refs: Vec<usize>,
     decimation: usize,
-    mic_dec: Vec<Decimator>,
-    ref_dec: Vec<Decimator>,
+    mic_dec: Vec<Option<Decimator>>,
+    ref_dec: Vec<Option<Decimator>>,
     wideband: bool,
 }
 
 impl FrontEnd {
     pub fn new(layout: &Layout, wideband: bool) -> Option<FrontEnd> {
+        let mics: Vec<usize> = (0..layout.mics().len()).collect();
+        let refs: Vec<usize> = (0..layout.refs().len()).collect();
+        let all = Selection {
+            mics: &mics,
+            refs: &refs,
+        };
+        FrontEnd::selecting(layout, wideband, all)
+    }
+
+    pub fn selecting(
+        layout: &Layout,
+        wideband: bool,
+        selection: Selection<'_>,
+    ) -> Option<FrontEnd> {
         let mics = layout.mics();
         let refs = layout.refs();
         let dec = Decimator::to_voice(layout.rate)?;
-        let dec_factor = dec.factor();
         Some(FrontEnd {
-            mic_dec: vec![dec.clone(); mics.len()],
-            ref_dec: vec![dec; refs.len()],
-            decimation: dec_factor,
+            mic_dec: decimators(&dec, mics.len(), selection.mics)?,
+            ref_dec: decimators(&dec, refs.len(), selection.refs)?,
+            decimation: dec.factor(),
             mics,
             refs,
             wideband,
@@ -43,13 +87,17 @@ impl FrontEnd {
     }
 
     pub fn discard(&mut self) {
-        self.mic_dec.iter_mut().for_each(Decimator::clear_history);
+        self.mic_dec
+            .iter_mut()
+            .flatten()
+            .for_each(Decimator::clear_history);
     }
 
     pub fn restart(&mut self) {
         self.mic_dec
             .iter_mut()
             .chain(&mut self.ref_dec)
+            .flatten()
             .for_each(Decimator::restart);
     }
 
@@ -63,31 +111,24 @@ impl FrontEnd {
     }
 
     pub fn process(&mut self, gated: &[Vec<i32>]) -> Output {
-        let norm =
-            |c: &[i32]| -> Vec<f64> { c.iter().map(|&s| f64::from(s) / FULL_SCALE).collect() };
         let mut out = Output::default();
-        for (k, &m) in self.mics.iter().enumerate() {
-            let x = norm(&gated[m]);
+        for (dec, &m) in self.mic_dec.iter_mut().zip(&self.mics) {
+            if !self.wideband && dec.is_none() {
+                out.voice_mics.push(Vec::new());
+                continue;
+            }
+            let x = normalised(&gated[m]);
             if self.wideband {
                 out.wideband.push(x.iter().map(|&v| v as f32).collect());
             }
-            out.voice_mics.push(
-                self.mic_dec[k]
-                    .run(&x)
-                    .into_iter()
-                    .map(|v| v as f32)
-                    .collect(),
-            );
+            out.voice_mics.push(filtered(dec, &x));
         }
-        for (k, &r) in self.refs.iter().enumerate() {
-            let x = norm(&gated[r]);
-            out.voice_refs.push(
-                self.ref_dec[k]
-                    .run(&x)
-                    .into_iter()
-                    .map(|v| v as f32)
-                    .collect(),
-            );
+        for (dec, &r) in self.ref_dec.iter_mut().zip(&self.refs) {
+            let samples = match dec {
+                Some(_) => filtered(dec, &normalised(&gated[r])),
+                None => Vec::new(),
+            };
+            out.voice_refs.push(samples);
         }
         out
     }
@@ -104,13 +145,27 @@ pub struct Pipeline {
 
 impl Pipeline {
     pub fn new(layout: &Layout, policy: Policy, wideband: bool) -> Option<Pipeline> {
+        Pipeline::with_front(layout, policy, FrontEnd::new(layout, wideband)?)
+    }
+
+    pub fn selecting(
+        layout: &Layout,
+        policy: Policy,
+        wideband: bool,
+        selection: Selection<'_>,
+    ) -> Option<Pipeline> {
+        let front = FrontEnd::selecting(layout, wideband, selection)?;
+        Pipeline::with_front(layout, policy, front)
+    }
+
+    fn with_front(layout: &Layout, policy: Policy, front: FrontEnd) -> Option<Pipeline> {
         if policy.rate != layout.rate {
             return None;
         }
         Some(Pipeline {
             channels: layout.channels(),
             gate: Gate::new(policy, layout.mics()),
-            front: FrontEnd::new(layout, wideband)?,
+            front,
             closures: 0,
             discarded_blocks: 0,
         })

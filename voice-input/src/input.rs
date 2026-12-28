@@ -7,7 +7,7 @@ use micprobe::{
     mute::{Closed, Event, MuteReading, Policy, Profile},
     mute_events::{EventDevice, MuteEvents},
     mute_sensor::{Opener, Polarity, Status},
-    split::Pipeline,
+    split::{Pipeline, Selection},
     timeline::Anchor,
 };
 use std::{fmt, num::NonZeroUsize, sync::Arc};
@@ -187,7 +187,11 @@ impl Core {
             return None;
         }
         let shared = Shared::new(&policy, Arc::clone(&clock));
-        let mut pipeline = Pipeline::new(&layout, policy, false)?;
+        let selection = Selection {
+            mics: &[microphone],
+            refs: &[],
+        };
+        let mut pipeline = Pipeline::selecting(&layout, policy, false, selection)?;
         pipeline.limit_events(NonZeroUsize::new(EVENTS_KEPT)?);
         let core = Self {
             pipeline,
