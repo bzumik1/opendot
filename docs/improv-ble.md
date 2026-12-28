@@ -205,7 +205,7 @@ Read the results with these limits.
 
 - The simulated radio passes ATT messages in the same process. Inside a window it feeds button events one at a time with the current time, where the real listener passes the whole batch with its own timestamps. The batch rules have their own tests in `peripherals/`. The kernel sockets are covered by the ARM64 guest runs described below, which use `opendot-improv` code and not this binary.
 - User-mode QEMU passes system calls to the host kernel, so it checks the ARM64 code and not the OpenDot kernel.
-- The supplicant reports a wrong passphrase only by not completing. The client sees `UNABLE_TO_CONNECT` after the 45 s limit, not at once.
+- After a handshake that ended without a connection, the trial looks for `[TEMP-DISABLED]` on its own entry, which is how the supplicant marks a connection lost during the handshake, as with a wrong passphrase. It then tries again at once. The client sees `UNABLE_TO_CONNECT` when such a handshake ends 15 s or more after the start and 7 s or more after the first one. If the 100 ms status poll never sees the handshake, or the access point refuses the client before it, the client sees it after the 45 s limit.
 - The request buffers and the passphrase are overwritten with zeros after use. These are ordinary writes, which a compiler may in principle remove, and no test inspects freed memory. The copy of the SSID in the [trial](../peripherals/src/improv/wifi.rs) is freed without being cleared.
 
 ## Linux button owner
