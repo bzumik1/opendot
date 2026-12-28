@@ -94,6 +94,8 @@ impl Backend for Fake {
             stamped: None,
             seen: None,
             demo: None,
+            simple: None,
+            language: None,
         }
     }
 
@@ -110,6 +112,10 @@ impl Backend for Fake {
             Action::Boot => Err(Stop::new("E_STATE", "refused")),
             _ => Ok(None),
         }
+    }
+
+    fn wifi_allowed(&self) -> bool {
+        true
     }
 
     fn put_file(&self, role: &str, size: u64, body: &mut dyn Read) -> Outcome<()> {
