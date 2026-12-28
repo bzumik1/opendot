@@ -354,7 +354,7 @@ export const Root = (props: { hosts: Hosts; language?: string | null }): JSX.Ele
         : { kind: 'none' }
 
   let view: JSX.Element
-  if (session && simple && snap) view = <SimpleSession client={session.client} snap={snap} simple={simple} lost={lost} />
+  if (session && simple && snap) view = <SimpleSession client={session.client} snap={snap} simple={simple} lost={lost} machine={hosts.capabilities()} />
   else if (session) view = <Running session={session} hosts={hosts} home={switched.current} />
   else if (expert) view = <ExpertStart hosts={hosts} code={code} opening={opening} close={() => choose(false)} />
   else view = <Entry state={before} onExpert={() => choose(true)} />

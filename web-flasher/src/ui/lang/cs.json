@@ -288,6 +288,17 @@
     "title": "Původní software je zpátky",
     "text": "Program obnovil původní software a zkontroloval ho. Nemohl ověřit, jestli se Echo spustí. Zálohu si nechte."
   },
+  "compat": {
+    "summary": "Nahlásit toto Echo, aby mohlo být podporované",
+    "what": "Je to krátký anglický seznam toho, v čem se toto Echo liší, bez jakýchkoli osobních údajů.",
+    "label": "Text hlášení",
+    "public": "Hlášení bude veřejné a potřebujete účet na GitHubu; před zveřejněním vám ho GitHub ještě jednou ukáže.",
+    "demo": "Toto Echo je jen simulované.",
+    "open": "Otevřít hlášení na GitHubu",
+    "copy": "Zkopírovat hlášení",
+    "copied": "Hlášení je zkopírované.",
+    "failed": "Hlášení se nepodařilo zkopírovat. Označte text a zkopírujte ho sami."
+  },
   "stopped": {
     "title": "Instalace se zastavila",
     "back": "Návrat původního softwaru se zastavil",

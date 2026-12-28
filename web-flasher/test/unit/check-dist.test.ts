@@ -57,6 +57,16 @@ describe('dist checker', () => {
     expect(problems({ 'assets/app.js': 'item.webkitGetAsEntry()' })).toEqual([])
   })
 
+  test('the address for new issues of this project passes, and nothing close to it', () => {
+    const issues = ['https:', '', 'github.com', 'bzumik1', 'opendot', 'issues', 'new'].join('/')
+    expect(problems({ 'assets/app.js': `"${issues}"` })).toEqual([])
+    expect(companion({ 'assets/app.js': `"${issues}"` })).toEqual([])
+    for (const other of [`${issues}/x`, `${issues}?body=x`, `${issues}.example.org`, issues.replace('bzumik1', 'other'), issues.replace('https', 'http'), issues.replace('github.com', 'github.com.example.org'), issues.replace('/issues/new', '')]) {
+      expect(problems({ 'assets/app.js': `"${other}"` }), other).not.toEqual([])
+      expect(companion({ 'assets/app.js': `"${other}"` }), other).not.toEqual([])
+    }
+  })
+
   test('eval and new Function are found', () => {
     expect(problems({ 'assets/app.js': 'eval("1")' })).not.toEqual([])
     expect(problems({ 'assets/app.js': 'new Function("return 1")' })).not.toEqual([])

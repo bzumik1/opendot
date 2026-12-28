@@ -1,7 +1,7 @@
 import type { JSX } from 'preact'
 import { useEffect, useRef, useState } from 'preact/hooks'
 import type { Action, Client, Fault, SimpleDo, Simple, Snapshot } from '../../core/backend'
-import type { LostReason } from '../../host/types'
+import type { Capabilities, LostReason } from '../../host/types'
 import { errorOf } from '../format'
 import { useLang } from '../lang'
 import { Confirm } from './dialog'
@@ -54,8 +54,8 @@ const Demo = (props: { snap: Snapshot; busy: boolean; run: (action: Action) => P
 const lostView = (reason: LostReason) =>
   reason === 'taken' ? ({ title: 'gone.taken.title', text: 'gone.taken.text' } as const) : ({ title: 'gone.title', text: 'gone.text' } as const)
 
-export const SimpleSession = (props: { client: Client; snap: Snapshot; simple: Simple; lost: LostReason | null }): JSX.Element => {
-  const { client, snap, simple, lost } = props
+export const SimpleSession = (props: { client: Client; snap: Snapshot; simple: Simple; lost: LostReason | null; machine: Capabilities }): JSX.Element => {
+  const { client, snap, simple, lost, machine } = props
   const { t, code } = useLang()
   const turn = `${snap.nonce}/${simple.rev}`
   const problem = simple.problem
@@ -185,6 +185,7 @@ export const SimpleSession = (props: { client: Client; snap: Snapshot; simple: S
           send={send}
           reveal={() => run({ type: 'reveal' })}
           openHelp={setHelp}
+          machine={machine}
           demo={snap.demo !== null}
           ssid={ssid}
           setSsid={(value) => setTyped({ nonce: snap.nonce, ssid: value })}

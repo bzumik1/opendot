@@ -605,3 +605,85 @@ test('the page without the program offers expert mode only', async ({ page }) =>
   await press(page, 'Leave expert mode')
   await expect(page.locator('#stage-title')).toHaveText(cs.noProgram.title)
 })
+
+const differs = (over: Partial<Parameters<typeof state>[0]> = {}) => state({ screen: 'stopped', stage: 3, problem: stop('E_DEVICE', 'help', ['misc', 'aa:bb:cc:dd:ee:ff']), ...over })
+const opened = (page: Page): Promise<string[][]> => page.evaluate(() => (window as unknown as { opened: string[][] }).opened)
+const catchOpen = (page: Page): Promise<unknown> =>
+  page.addInitScript(() => {
+    const calls: string[][] = []
+    Object.assign(window, {
+      opened: calls,
+      open: (...given: string[]) => {
+        calls.push(given)
+        return null
+      },
+    })
+  })
+
+for (const [code, texts] of [
+  ['en', en],
+  ['cs', cs],
+] as const) {
+  test(`an unsupported Echo can be reported in ${code}`, async ({ page, context }) => {
+    await page.setViewportSize({ width: 360, height: 800 })
+    await context.grantPermissions(['clipboard-read', 'clipboard-write'])
+    await catchOpen(page)
+    const mock = await mockCompanion(page, differs())
+    await mock.open()
+    if (code === 'cs') await press(page, `${cs.language.short}, ${cs.language.name}`)
+    const report = page.locator('details.compat')
+    await expect(report.locator('summary')).toHaveText(texts.compat.summary)
+    await expect(report).not.toHaveAttribute('open')
+    await expect(report.locator('pre')).toBeHidden()
+    await report.locator('summary').click()
+    await expect(report.locator('pre')).toContainText('- Release: 1.0\n')
+    await expect(report.locator('pre')).toContainText('- misc\n- other')
+    await expect(report.locator('pre')).not.toContainText('aa:bb')
+    await expect(report.getByText(texts.compat.public)).toBeVisible()
+    await expect(report.getByText(texts.compat.demo)).toHaveCount(0)
+    expect(await primaries(page)).toBe(1)
+    expect(await fits(page)).toBe(true)
+    await press(page, texts.compat.copy)
+    await expect(report.getByText(texts.compat.copied)).toBeVisible()
+    const text = await report.locator('pre').textContent()
+    expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(text)
+    expect(await opened(page)).toEqual([])
+    await press(page, texts.compat.open)
+    const calls = await opened(page)
+    expect(calls).toHaveLength(1)
+    expect(calls[0]?.slice(1)).toEqual(['_blank', 'noopener,noreferrer'])
+    expect(new URL(calls[0]?.[0] ?? '').searchParams.get('body')).toBe(text)
+    expect(mock.actions.filter((action) => action.type === 'simple')).toEqual([])
+  })
+}
+
+test('the report of an unsupported Echo is offered only when nothing was written', async ({ page }) => {
+  const mock = await mockCompanion(page, differs())
+  await mock.open()
+  const report = page.locator('details.compat')
+  await expect(report).toHaveCount(1)
+  for (const [over, title] of [
+    [{ untouched: false }, en.stopped.title],
+    [{ recovery: true }, en.stopped.title],
+    [{ problem: stop('E_DEVICE', 'help') }, en.stopped.title],
+  ] as const) {
+    await mock.show(differs(over))
+    await expect(report).toHaveCount(0)
+    await expect(page.locator('#stage-title')).toHaveText(title)
+    await mock.show(differs())
+    await expect(report).toHaveCount(1)
+  }
+})
+
+test('the report of a simulated Echo cannot be opened on GitHub', async ({ page }) => {
+  await catchOpen(page)
+  const mock = await mockCompanion(page, differs(), { demo: true })
+  await mock.open()
+  const report = page.locator('details.compat')
+  await report.locator('summary').click()
+  await expect(report.locator('pre')).toContainText('- misc')
+  await expect(report.getByText(en.compat.demo)).toBeVisible()
+  await expect(report.getByRole('button', { name: en.compat.copy })).toBeVisible()
+  await expect(report.getByRole('button', { name: en.compat.open })).toHaveCount(0)
+  await expect(report.getByText(en.compat.public)).toHaveCount(0)
+})

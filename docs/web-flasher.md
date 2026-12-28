@@ -88,6 +88,8 @@ npm run build
 
 Serve `web-flasher/dist/hosted` from `localhost` or over HTTPS and open it. A hosted copy needs an origin of its own: any other page on the same origin could reach the granted USB and serial devices.
 
+The simple installation does not run in this mode. It would have to catch the BL2 window (`0e8d:2000`, open for about half a second) at three of its four plug cycles, and a browser can only use a port that the person has allowed. In the source of Chromium (December 2026) that permission survives unplugging on macOS and Linux only if the device reports a USB serial number, for Web Serial and WebUSB alike. Whether the BL2 of this Echo reports one has not been checked `[U]`. A mocked browser cannot answer this.
+
 ### Terminal only
 
 ```sh
@@ -138,6 +140,8 @@ If the computer or its disk failed, the second copy can do the same from another
 #### Which Echo is accepted
 
 The backup decides, not the person. Before anything is written, `src/core/identify.rs` compares the dump with the software that OpenDot was tested with: partition table, equal BL2 copies and their version, `tee`, `scp`, `mcupm`, the U-Boot kind, anti-rollback version 2 in both copies, `misc`, both volume tables and a complete identity volume with a network address. Any difference is a stop with "Nothing was changed". After the UBI of the Echo is attached for the first time, still before the first write, the seven saved volumes are compared with the Echo again, and `userdata` must hold no folder of TECHO5 or OpenDot.
+
+If the backup differs, the page offers a report for the issues of this project. It names the release, the kind of computer and browser, and which checks differ, all from fixed lists (`web-flasher/src/core/compat.ts`); anything else becomes `other`. It holds no hash, address, serial number, path or text from the Echo. The page shows the whole text first and opens GitHub only after a click; the demo only shows it.
 
 #### The BL2 USB loader
 

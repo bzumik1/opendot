@@ -288,6 +288,17 @@
     "title": "The original software is back",
     "text": "The program restored the original software and checked it. It could not check whether the Echo starts. Keep the backup."
   },
+  "compat": {
+    "summary": "Report this Echo so that it can be supported",
+    "what": "This is a short list in English of what differs on this Echo, without any personal data.",
+    "label": "Text of the report",
+    "public": "The report is public and you need a GitHub account; GitHub shows it to you once more before it is published.",
+    "demo": "This Echo is only simulated.",
+    "open": "Open the report on GitHub",
+    "copy": "Copy the report",
+    "copied": "The report is copied.",
+    "failed": "The report could not be copied. Select the text and copy it yourself."
+  },
   "stopped": {
     "title": "The installation stopped",
     "back": "The return of the original software stopped",

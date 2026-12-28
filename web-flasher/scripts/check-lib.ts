@@ -14,6 +14,7 @@ const NAMESPACES = [
 ]
 const URL_PATTERN = /\b(?:https?|wss?):\/\/[^\s"'`)<>\\,;]*/gi
 const LOCAL = /^(?:http|ws):\/\/127\.0\.0\.1(?::[0-9]{1,5}|:\$\{[^}]*\})?(?:\/[^\s]*)?$/
+const ISSUES = 'https://github.com/bzumik1/opendot/issues/new'
 const NAMES =
   /fonts\.googleapis|fonts\.gstatic|use\.typekit|cdn\.|jsdelivr|unpkg\.|cdnjs|googletagmanager|google-analytics|googleapis|gtag\(|plausible|segment\.(?:com|io)|(?<![a-z])sentry|hotjar|mixpanel|matomo|posthog|amplitude|analytics\./i
 const NETWORK = /\bfetch\s*\(|XMLHttpRequest|\bWebSocket\b|sendBeacon|EventSource|\bimport\s*\(\s*["'`]https?:/
@@ -56,7 +57,7 @@ export const checkDist = (dir: string, target: Target): string[] => {
     if (/sourceMappingURL/.test(body)) fail(file, 'source map reference')
     for (const found of body.match(URL_PATTERN) ?? []) {
       if (NAMESPACES.some((space) => found === space || found.startsWith(space))) continue
-      if (LOCAL.test(found)) continue
+      if (LOCAL.test(found) || found === ISSUES) continue
       fail(file, `network address ${found.slice(0, 80)}`)
     }
     if (/(?:src|href|action|data)\s*=\s*["']?\/\/[^/\s]/i.test(body)) fail(file, 'protocol-relative address')

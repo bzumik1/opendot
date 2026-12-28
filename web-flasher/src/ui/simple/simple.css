@@ -734,6 +734,25 @@
   margin-top: 1.25rem;
 }
 
+.compat {
+  margin-top: 1.25rem;
+}
+
+.compat pre {
+  margin: 0 0 0.75rem;
+  padding: 0.75rem;
+  border: 1px dashed var(--line-strong);
+  border-radius: 3px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: all;
+}
+
+.compat .link {
+  display: block;
+  margin-bottom: 0.75rem;
+}
+
 .numbered {
   margin: 0;
   padding: 0;

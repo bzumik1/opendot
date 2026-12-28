@@ -1,6 +1,8 @@
 import type { JSX } from 'preact'
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'preact/hooks'
 import type { Simple, SimpleDo } from '../../core/backend'
+import { compatLink, compatReport, type CompatInput } from '../../core/compat'
+import type { Capabilities } from '../../host/types'
 import { copyText, percent } from '../format'
 import { useLang, type Key } from '../lang'
 import { Countdown, Echo } from './art'
@@ -15,6 +17,7 @@ export interface Props {
   send: (action: SimpleDo) => void
   reveal: () => Promise<string | null>
   openHelp: (entry: Entry | 'all') => void
+  machine: Pick<Capabilities, 'system' | 'browser'>
 }
 
 const Primary = (props: { disabled?: boolean; onClick?: () => void; type?: 'button' | 'submit'; children: string }): JSX.Element => (
@@ -458,7 +461,38 @@ const Restored = ({ simple }: Props): JSX.Element => {
   )
 }
 
-const Stopped = ({ simple, busy, send, reveal, openHelp }: Props): JSX.Element => {
+const Compat = ({ input, demo }: { input: CompatInput; demo: boolean }): JSX.Element => {
+  const { t } = useLang()
+  const [copied, setCopied] = useState<'done' | 'failed' | null>(null)
+  const report = compatReport(input)
+  return (
+    <details class="compat">
+      <summary>{t('compat.summary')}</summary>
+      <p>{t('compat.what')}</p>
+      <pre tabIndex={0} aria-label={t('compat.label')}>
+        {report}
+      </pre>
+      {demo ? (
+        <p class="hint">{t('compat.demo')}</p>
+      ) : (
+        <>
+          <p class="hint">{t('compat.public')}</p>
+          <button type="button" class="link" onClick={() => void window.open(compatLink(input), '_blank', 'noopener,noreferrer')}>
+            {t('compat.open')}
+          </button>
+        </>
+      )}
+      <button type="button" class="button" onClick={() => void copyText(report).then((ok) => setCopied(ok ? 'done' : 'failed'))}>
+        {t('compat.copy')}
+      </button>
+      <p class="hint" role="status">
+        {copied === 'done' ? t('compat.copied') : copied === 'failed' ? t('compat.failed') : ''}
+      </p>
+    </details>
+  )
+}
+
+const Stopped = ({ simple, busy, send, reveal, openHelp, demo, machine }: Props & Wifi): JSX.Element => {
   const { t } = useLang()
   const eyebrow = useEyebrow(simple)
   const problem = simple.problem ?? { code: 'E_UNEXPECTED', kind: 'help' as const, checks: [], interrupted: false }
@@ -495,6 +529,9 @@ const Stopped = ({ simple, busy, send, reveal, openHelp }: Props): JSX.Element =
         </>
       ) : null}
       {view.key ? <HomeKey key={problem.code} reveal={reveal} busy={busy} secondary /> : null}
+      {unchanged && !simple.recovery ? (
+        <Compat key={problem.checks.join()} demo={demo} input={{ checks: problem.checks, release: simple.release.name, system: machine.system, browser: machine.browser }} />
+      ) : null}
     </Card>
   )
 }
