@@ -14,7 +14,7 @@ use micprobe::{
     split::Pipeline,
     timeline::TimedReading,
 };
-use std::{io, path::Path, sync::Arc};
+use std::{io, mem::take, path::Path, sync::Arc};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RouteProfile {
@@ -401,11 +401,13 @@ impl Pump {
                 return Err(error);
             }
         };
-        let state = decoded(&self.scratch.0, |block| {
+        let mut channels = take(&mut self.core.channels);
+        let state = decoded(&mut channels, &self.scratch.0, |block| {
             let end = timing.end.mono_ns.saturating_sub(timing.end.uncertainty_ns);
             self.core
                 .process(block, timing.end, |samples| released(samples, end), observe)
         });
+        self.core.channels = channels;
         self.scratch.wipe();
         if !matches!(
             state,

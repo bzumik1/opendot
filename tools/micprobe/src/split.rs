@@ -3,6 +3,7 @@ use crate::frame::{FULL_SCALE, Layout};
 use crate::hardware::HardwareReading;
 use crate::mute::{Gate, Policy};
 use crate::timeline::{Anchor, TimedReading};
+use crate::wipe::Wiped;
 use std::num::NonZeroUsize;
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -33,14 +34,26 @@ fn decimators(
     )
 }
 
-fn normalised(channel: &[i32]) -> Vec<f64> {
-    channel.iter().map(|&s| f64::from(s) / FULL_SCALE).collect()
+fn normalise(channel: &[i32], into: &mut Vec<f64>) {
+    into.clear();
+    into.extend(channel.iter().map(|&s| f64::from(s) / FULL_SCALE));
 }
 
-fn filtered(dec: &mut Option<Decimator>, x: &[f64]) -> Vec<f32> {
-    dec.as_mut().map_or_else(Vec::new, |d| {
-        d.run(x).into_iter().map(|v| v as f32).collect()
-    })
+fn narrow(wide: &[f64], into: &mut Vec<f32>) {
+    into.extend(wide.iter().map(|&v| v as f32));
+}
+
+fn filtered(dec: &mut Decimator, x: &[f64], down: &mut Vec<f64>, into: &mut Vec<f32>) {
+    let down = Wiped(down);
+    down.0.clear();
+    down.0.reserve(x.len() / dec.factor() + 1);
+    dec.process(x, down.0);
+    narrow(down.0, into);
+}
+
+fn emptied(channels: &mut Vec<Vec<f32>>, count: usize) {
+    channels.resize_with(count, Vec::new);
+    channels.iter_mut().for_each(Vec::clear);
 }
 
 #[derive(Clone, Debug)]
@@ -51,6 +64,8 @@ pub struct FrontEnd {
     mic_dec: Vec<Option<Decimator>>,
     ref_dec: Vec<Option<Decimator>>,
     wideband: bool,
+    normalised: Vec<f64>,
+    down: Vec<f64>,
 }
 
 impl FrontEnd {
@@ -79,6 +94,8 @@ impl FrontEnd {
             mics,
             refs,
             wideband,
+            normalised: Vec::new(),
+            down: Vec::new(),
         })
     }
 
@@ -102,35 +119,46 @@ impl FrontEnd {
     }
 
     pub fn empty(&self) -> Output {
+        let mut out = Output::default();
+        self.empty_into(&mut out);
+        out
+    }
+
+    fn empty_into(&self, out: &mut Output) {
         let wideband = if self.wideband { self.mics.len() } else { 0 };
-        Output {
-            wideband: vec![Vec::new(); wideband],
-            voice_mics: vec![Vec::new(); self.mics.len()],
-            voice_refs: vec![Vec::new(); self.refs.len()],
-        }
+        emptied(&mut out.wideband, wideband);
+        emptied(&mut out.voice_mics, self.mics.len());
+        emptied(&mut out.voice_refs, self.refs.len());
     }
 
     pub fn process(&mut self, gated: &[Vec<i32>]) -> Output {
         let mut out = Output::default();
-        for (dec, &m) in self.mic_dec.iter_mut().zip(&self.mics) {
+        self.process_into(gated, &mut out);
+        out
+    }
+
+    pub fn process_into(&mut self, gated: &[Vec<i32>], out: &mut Output) {
+        self.empty_into(out);
+        for (k, (dec, &m)) in self.mic_dec.iter_mut().zip(&self.mics).enumerate() {
             if !self.wideband && dec.is_none() {
-                out.voice_mics.push(Vec::new());
                 continue;
             }
-            let x = normalised(&gated[m]);
+            let x = Wiped(&mut self.normalised);
+            normalise(&gated[m], x.0);
             if self.wideband {
-                out.wideband.push(x.iter().map(|&v| v as f32).collect());
+                narrow(x.0, &mut out.wideband[k]);
             }
-            out.voice_mics.push(filtered(dec, &x));
+            if let Some(dec) = dec {
+                filtered(dec, x.0, &mut self.down, &mut out.voice_mics[k]);
+            }
         }
-        for (dec, &r) in self.ref_dec.iter_mut().zip(&self.refs) {
-            let samples = match dec {
-                Some(_) => filtered(dec, &normalised(&gated[r])),
-                None => Vec::new(),
-            };
-            out.voice_refs.push(samples);
+        for (k, (dec, &r)) in self.ref_dec.iter_mut().zip(&self.refs).enumerate() {
+            if let Some(dec) = dec {
+                let x = Wiped(&mut self.normalised);
+                normalise(&gated[r], x.0);
+                filtered(dec, x.0, &mut self.down, &mut out.voice_refs[k]);
+            }
         }
-        out
     }
 }
 
@@ -139,6 +167,7 @@ pub struct Pipeline {
     channels: usize,
     gate: Gate,
     front: FrontEnd,
+    gated: Vec<Vec<i32>>,
     closures: u64,
     discarded_blocks: u64,
 }
@@ -166,6 +195,7 @@ impl Pipeline {
             channels: layout.channels(),
             gate: Gate::new(policy, layout.mics()),
             front,
+            gated: Vec::new(),
             closures: 0,
             discarded_blocks: 0,
         })
@@ -220,19 +250,31 @@ impl Pipeline {
     }
 
     pub fn process(&mut self, block: &[Vec<i32>]) -> Output {
+        let mut out = Output::default();
+        self.process_into(block, &mut out);
+        out
+    }
+
+    pub fn process_into(&mut self, block: &[Vec<i32>], out: &mut Output) {
         if block.len() != self.channels || block.iter().any(|c| c.len() != block[0].len()) {
             self.fault();
             self.discarded_blocks += 1;
-            return self.front.empty();
+            self.front.empty_into(out);
+            return;
         }
-        let mut gated = block.to_vec();
-        self.gate.process(&mut gated);
+        let gated = Wiped(&mut self.gated);
+        gated.0.resize_with(block.len(), Vec::new);
+        for (into, channel) in gated.0.iter_mut().zip(block) {
+            into.clear();
+            into.extend_from_slice(channel);
+        }
+        self.gate.process(gated.0);
         let closed_now = self.gate.closures() != self.closures;
         self.closures = self.gate.closures();
         if closed_now || !self.gate.is_open() {
             self.front.discard();
         }
-        let mut out = self.front.process(&gated);
+        self.front.process_into(gated.0, out);
         if closed_now || !self.gate.is_open() {
             self.discarded_blocks += 1;
             for v in out.wideband.iter_mut().chain(out.voice_mics.iter_mut()) {
@@ -240,6 +282,49 @@ impl Pipeline {
             }
             self.front.discard();
         }
-        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::frame::{Sku, UL9_CHANNELS};
+    use crate::mute::MuteReading;
+    use crate::wipe::Wipe;
+
+    #[test]
+    fn no_sample_stays_in_the_scratch_after_a_block() {
+        let layout = Layout::ul9(Sku::Tlv320adc5140);
+        let policy = Policy::synthetic(layout.rate);
+        let mut pipe = Pipeline::new(&layout, policy, true).unwrap();
+        let mut out = Output::default();
+        let mut heard = false;
+        for index in 0..60 {
+            let frame = index * 1920;
+            pipe.anchor(Anchor::nominal(frame + 1920, layout.rate));
+            pipe.observe(TimedReading {
+                reading: MuteReading::Unmuted,
+                taken_ns: Anchor::nominal(frame, layout.rate).mono_ns,
+            });
+            let block = vec![vec![1 << 29; 1920]; UL9_CHANNELS];
+            pipe.process_into(&block, &mut out);
+            heard |= out.voice_mics[0].iter().any(|&v| v != 0.0);
+            assert!(pipe.gated.iter().flatten().all(|&v| v == 0));
+            assert!(pipe.front.normalised.iter().all(|&v| v == 0.0));
+            assert!(pipe.front.down.iter().all(|&v| v == 0.0));
+        }
+        assert!(heard);
+        assert_eq!(pipe.gated.len(), UL9_CHANNELS);
+        assert!(!pipe.front.down.is_empty());
+        out.wipe();
+        assert!(out.voice_mics.iter().flatten().all(|&v| v == 0.0));
+        assert_eq!(out.voice_mics[0].len(), 320);
+        pipe.process_into(&vec![vec![1; 3]; 2], &mut out);
+        assert!(
+            out.voice_mics
+                .iter()
+                .chain(&out.wideband)
+                .all(Vec::is_empty)
+        );
     }
 }

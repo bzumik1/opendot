@@ -43,6 +43,27 @@ fn s32le_round_trip_and_trailing_bytes() {
 }
 
 #[test]
+fn every_sample_is_decoded_into_its_channel_for_any_channel_count() {
+    let bytes: Vec<u8> = (0..1003).map(|i| (i * 7 + i / 13) as u8).collect();
+    let mut out = Vec::new();
+    for channels in (1..=8).chain([6, 2]) {
+        Capture::decode_s32le(&bytes, channels, &mut out);
+        let frames = bytes.len() / (channels * 4);
+        let expected: Vec<Vec<i32>> = (0..channels)
+            .map(|c| {
+                (0..frames)
+                    .map(|f| {
+                        let at = (f * channels + c) * 4;
+                        i32::from_le_bytes(bytes[at..at + 4].try_into().unwrap())
+                    })
+                    .collect()
+            })
+            .collect();
+        assert_eq!(out, expected, "{channels} channels");
+    }
+}
+
+#[test]
 fn levels_of_known_signals() {
     let n = 96_000;
     let fs: Vec<i32> = (0..n)
