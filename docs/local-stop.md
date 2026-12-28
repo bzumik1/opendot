@@ -98,14 +98,14 @@ The dismissal does not wait for the network. If a client is connected, Home Assi
 
 **Speech and media** can contain the word, and they can sound while a timer rings: an announcement replaces the melody, or the melody waits for it. So the veto depends on what was played, not on the target. A second instance of the same model listens to the reference: what the agent writes to the output, as 16 kHz mono.
 
-- A wrapper around the player's `Sink` copies each accepted block into preallocated storage for 1 s, with the job's kind. It uses `try_lock` and never waits; if it cannot store a block it marks a gap. It is built only with `--local-stop`.
+- A wrapper around the player's `Sink` copies each accepted block into preallocated storage for more than 1 s, with the job's kind. The storage is a lock-free ring with one writer and one reader, so the wrapper never waits; if it cannot store a block it marks a gap. It is built only with `--local-stop`.
 - The capture thread converts and scores the reference of speech and media, at most 40 ms of it per 10 ms of input. Blocks of the melody are not scored.
 - A reference score at or above the lowest cutoff refuses hits of the microphone for the next 2 s. A block is written at most the 160 ms of the output buffer before it sounds, also after an underrun, and a hit comes within about 0.3 s of the word; the rest is room for reverberation.
 - A hit is also refused while the reference is not known: after a gap or a start, until that detector has passed its warm-up of 1 s, **and for 1 s more**. A word played at the end of the warm-up is suppressed in the reference but reaches the microphone's detector later, by at most the 160 ms of the buffer and the 0.3 s of a hit.
 - The reference must have been scored up to the time of the hit. Blocks that wait to be scored refuse it.
 - For `Ringing` both rules apply only if speech or media was written in the last 2 s. With the melody alone nothing can refuse the word.
 
-The storage overflows only if the capture thread stands still for a second, which the capture reports as an overrun of its own. The time in which hits were refused, and why, is counted and printed by the console command `stop-word`. Refusing is the safe side: button, tap and app still work.
+The storage overflows only if the capture thread stands still for more than a second, which the capture reports as an overrun of its own. The time in which hits were refused, and why, is counted and printed by the console command `stop-word`. Refusing is the safe side: button, tap and app still work.
 
 The price: who says "stop" within 2 s of a played "stop" must repeat it, and a recording that says it all the time cannot be stopped by voice.
 
