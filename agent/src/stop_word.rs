@@ -14,8 +14,10 @@ use std::{
 use voice_input::{State, Tap, pcm};
 use wake_word::{Detector, STOP};
 
-pub const RINGING_CUTOFF: u8 = STOP.cutoff;
-pub const PLAYING_CUTOFF: u8 = STOP.cutoff;
+pub const RINGING_CUTOFF: u8 = 242;
+pub const PLAYING_CUTOFF: u8 = 242;
+#[cfg(feature = "announce")]
+const VETO_CUTOFF: u8 = STOP.cutoff;
 
 const CHUNK: usize = 160;
 const SECOND: usize = 16_000;
@@ -264,7 +266,7 @@ impl Listener {
         let budget = Duration::from_micros(samples as u64 * CATCH_UP * 1_000_000 / SECOND as u64);
         let (word, fed, veto) = (&mut output.word, &mut output.fed, &mut self.veto);
         output.reader.take(budget, |piece| {
-            if word.reaches(piece, RINGING_CUTOFF.min(PLAYING_CUTOFF)) {
+            if word.reaches(piece, VETO_CUTOFF) {
                 *veto = VETO;
             }
             *fed = fed.saturating_add(piece.len());
@@ -318,6 +320,8 @@ mod tests {
     use std::sync::{Mutex, atomic::AtomicBool};
 
     const MARK: i16 = 12_345;
+    const FAINT: i16 = 6_789;
+    const FAINT_SCORE: u8 = 200;
     const WARM: usize = 2 * SECOND / CHUNK;
 
     #[derive(Default)]
@@ -339,8 +343,8 @@ mod tests {
             std::mem::take(&mut state.say)
         }
 
-        fn reaches(&mut self, samples: &[i16], _: u8) -> bool {
-            samples.contains(&MARK)
+        fn reaches(&mut self, samples: &[i16], cutoff: u8) -> bool {
+            samples.contains(&MARK) || samples.contains(&FAINT) && cutoff <= FAINT_SCORE
         }
 
         fn reset(&mut self) {
@@ -542,6 +546,19 @@ mod tests {
         bench.play(0, DEAF / CHUNK);
         bench.say();
         assert_eq!(bench.rig.speaker.calls(), ["speech 1"]);
+    }
+
+    #[test]
+    fn a_fainter_word_in_the_output_than_a_hit_needs_still_refuses_it() {
+        const { assert!(VETO_CUTOFF <= FAINT_SCORE) };
+        const { assert!(FAINT_SCORE < RINGING_CUTOFF && FAINT_SCORE < PLAYING_CUTOFF) };
+        let mut bench = Bench::new();
+        bench.rig.speaker.sound(Some(Sounding::Speech(1)));
+        bench.play(0, WARM);
+        bench.play(FAINT, 1);
+        bench.say();
+        assert!(bench.rig.speaker.calls().is_empty());
+        assert_eq!(bench.counts()[3], 1);
     }
 
     #[test]
