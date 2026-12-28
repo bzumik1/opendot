@@ -1,8 +1,10 @@
-use super::ACCESS_HINT;
+use super::{ACCESS_HINT, serial};
 use crate::api::{Outcome, Stop, UsbPipe};
 use nusb::transfer::{Buffer, Bulk, In, Out, TransferError};
 use nusb::{Endpoint, Interface, MaybeFuture};
+use std::fs;
 use std::io;
+use std::path::Path;
 use std::time::Duration;
 
 pub const VENDOR: u16 = 0x18d1;
@@ -88,6 +90,32 @@ fn candidates(devices: &[nusb::DeviceInfo]) -> Vec<Candidate> {
         .collect()
 }
 
+pub fn find_in_sysfs(sys: &Path) -> io::Result<bool> {
+    let mut found = false;
+    for entry in fs::read_dir(sys.join("bus/usb/devices"))? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let device = name
+            .as_encoded_bytes()
+            .iter()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'-' | b'.'));
+        if !device {
+            continue;
+        }
+        let path = entry.path();
+        let read = serial::device_ids(&path)
+            .and_then(|ids| ids.ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData)));
+        found |= serial::still_listed(&path, read)? == Some((VENDOR, PRODUCT));
+    }
+    Ok(found)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn is_present() -> Option<bool> {
+    find_in_sysfs(Path::new("/sys")).ok()
+}
+
+#[cfg(target_os = "macos")]
 pub fn is_present() -> Option<bool> {
     let devices: Vec<nusb::DeviceInfo> = nusb::list_devices().wait().ok()?.collect();
     Some(

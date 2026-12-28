@@ -50,6 +50,7 @@ fn serial_port_is_found_through_sysfs() {
 #[test]
 fn serial_lookup_without_a_device() {
     let temp = Temp::new();
+    std::fs::create_dir_all(temp.path("sys/class/tty")).unwrap();
     assert!(
         serial::find_in_sysfs(&temp.path("sys"), &PathBuf::from("/dev"))
             .unwrap()
@@ -61,6 +62,88 @@ fn serial_lookup_without_a_device() {
     assert_eq!(error.code, "E_LINK");
     assert!(error.text.contains(ACCESS_HINT));
     assert!(!error.text.contains("sudo cp"));
+}
+
+fn ttys(temp: &Temp) -> std::io::Result<Vec<PathBuf>> {
+    serial::find_in_sysfs(&temp.path("sys"), &PathBuf::from("/dev"))
+}
+
+#[test]
+fn a_tty_list_that_cannot_be_read_is_not_an_empty_one() {
+    let temp = Temp::new();
+    assert!(ttys(&temp).is_err());
+}
+
+#[test]
+fn a_tty_that_goes_away_while_it_is_read_is_no_error() {
+    let temp = Temp::new();
+    device(&temp, "1-2", "ttyACM0", "0525", "a4a7");
+    std::os::unix::fs::symlink(temp.path("gone"), temp.path("sys/class/tty/ttyACM9")).unwrap();
+    assert_eq!(ttys(&temp).unwrap(), vec![PathBuf::from("/dev/ttyACM0")]);
+}
+
+#[test]
+fn a_tty_whose_identity_cannot_be_told_is_unknown_and_not_absent() {
+    for (file, content) in [
+        ("idVendor", Some("zz\n")),
+        ("idProduct", Some("")),
+        ("idProduct", None),
+        ("idVendor", None),
+    ] {
+        let temp = Temp::new();
+        device(&temp, "1-2", "ttyACM0", "0525", "a4a7");
+        let path = temp.path("sys/devices/pci0/1-2").join(file);
+        match content {
+            Some(content) => std::fs::write(path, content).unwrap(),
+            None => std::fs::remove_file(path).unwrap(),
+        }
+        assert!(ttys(&temp).is_err(), "{file} {content:?}");
+    }
+    let temp = Temp::new();
+    device(&temp, "1-2", "ttyACM0", "0525", "a4a7");
+    let path = temp.path("sys/devices/pci0/1-2/idVendor");
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert!(ttys(&temp).is_err());
+    let temp = Temp::new();
+    device(&temp, "1-2", "ttyACM0", "0525", "a4a7");
+    for file in ["idVendor", "idProduct"] {
+        std::fs::remove_file(temp.path("sys/devices/pci0/1-2").join(file)).unwrap();
+        std::fs::write(temp.path("sys/devices/pci0").join(file), "1d6b\n").unwrap();
+    }
+    assert!(ttys(&temp).is_err());
+}
+
+fn listed(temp: &Temp, name: &str, vendor: Option<&str>, product: Option<&str>) {
+    let base = temp.path(&format!("sys/bus/usb/devices/{name}"));
+    std::fs::create_dir_all(&base).unwrap();
+    for (file, value) in [("idVendor", vendor), ("idProduct", product)] {
+        if let Some(value) = value {
+            std::fs::write(base.join(file), format!("{value}\n")).unwrap();
+        }
+    }
+}
+
+#[test]
+fn the_usb_list_of_linux_is_complete_or_unknown() {
+    let temp = Temp::new();
+    assert!(usb::find_in_sysfs(&temp.path("sys")).is_err());
+    listed(&temp, "usb1", None, None);
+    listed(&temp, "1-1:1.0", None, None);
+    listed(&temp, "1-1", Some("1234"), Some("4ee0"));
+    std::os::unix::fs::symlink(temp.path("gone"), temp.path("sys/bus/usb/devices/1-9")).unwrap();
+    assert!(!usb::find_in_sysfs(&temp.path("sys")).unwrap());
+    listed(&temp, "1-2", Some("18d1"), Some("4ee0"));
+    assert!(usb::find_in_sysfs(&temp.path("sys")).unwrap());
+    for (vendor, product) in [
+        (Some("18d1"), None),
+        (Some("?"), Some("4ee0")),
+        (None, None),
+    ] {
+        let temp = Temp::new();
+        listed(&temp, "1-3", vendor, product);
+        assert!(usb::find_in_sysfs(&temp.path("sys")).is_err());
+    }
 }
 
 #[test]

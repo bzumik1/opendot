@@ -1,7 +1,12 @@
 use crate::api::{Hardware, LinkKind, Outcome, Port, UsbPipe};
+use std::sync::atomic::AtomicBool;
+use std::time::Duration;
 
+pub mod bl2;
 #[cfg(feature = "ble")]
 pub mod ble;
+pub mod disks;
+pub mod reach;
 pub mod serial;
 pub mod usb;
 
@@ -19,6 +24,10 @@ impl Hardware for SystemHardware {
 
     fn usb(&self) -> Outcome<Box<dyn UsbPipe>> {
         usb::open_system()
+    }
+
+    fn bl2(&self, limit: Duration, stop: &AtomicBool) -> Outcome<Box<dyn Port>> {
+        bl2::wait(limit, stop)
     }
 
     fn seen(&self) -> Option<LinkKind> {

@@ -1,0 +1,18 @@
+{
+  "en": {
+    "opened": "The page is open in your browser at",
+    "notOpened": "If it is not, press Enter to see a link.",
+    "openLink": "Open this link in your browser. It works once and for one minute:",
+    "newLink": "Press Enter for a new link.",
+    "keepOpen": "Keep this window open. Press Ctrl-C to end.",
+    "demo": "Demo: the Echo is simulated. No USB, serial port or Bluetooth is used, and nothing is kept."
+  },
+  "cs": {
+    "opened": "Stránka je otevřená v prohlížeči na adrese",
+    "notOpened": "Pokud není, stiskněte Enter a ukáže se odkaz.",
+    "openLink": "Otevřete tento odkaz v prohlížeči. Funguje jednou a jednu minutu:",
+    "newLink": "Nový odkaz ukáže Enter.",
+    "keepOpen": "Toto okno nechte otevřené. Program ukončíte klávesami Ctrl-C.",
+    "demo": "Demo: Echo je simulované. Nepoužívá se USB, sériový port ani Bluetooth a nic se neukládá."
+  }
+}

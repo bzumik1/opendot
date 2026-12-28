@@ -392,6 +392,9 @@ export class Engine implements Backend {
           return null
         case 'demo':
           throw new Stop('E_STATE', 'Only the demo can do this. Start the program with --demo.')
+        case 'simple':
+        case 'language':
+          throw new Stop('E_STATE', 'Only the OpenDot program can do this.')
       }
     })
   }

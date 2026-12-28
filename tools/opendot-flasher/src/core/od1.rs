@@ -244,6 +244,43 @@ impl Od1 {
         self.until(&format!("OD1C{mark}."), None)
     }
 
+    pub fn probe(&mut self) -> Outcome<()> {
+        self.sync()?;
+        let mark = nonce();
+        self.type_line(&format!(
+            "echo OD1P''{mark}.$(command -v nanddump >/dev/null 2>&1 && t=$(command -v opendot-flash) && busybox sha256sum < \"$t\" | busybox cut -c1-64)"
+        ))?;
+        let reply = self.until(&format!("OD1P{mark}."), None)?;
+        let known = reply
+            .get(..64)
+            .is_some_and(|sum| self.plan.flash_tools.iter().any(|tool| tool == sum));
+        if !known {
+            return Err(Stop::new(
+                "E_TOOL",
+                "What answers on the cable is not the installer system that this program knows.",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn log_holds(&mut self, text: &str) -> Outcome<bool> {
+        if !text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b','))
+        {
+            return Err(Stop::new(
+                "E_ARGS",
+                "A command holds an unexpected character.",
+            ));
+        }
+        let mark = nonce();
+        self.type_line(&format!(
+            "echo OD1W''{mark}.$(dmesg 2>/dev/null | busybox grep -c '{text}')"
+        ))?;
+        let reply = self.until(&format!("OD1W{mark}."), None)?;
+        Ok(reply.trim().parse::<u64>().is_ok_and(|count| count > 0))
+    }
+
     pub fn start(&mut self) -> Outcome<Hello> {
         self.sync()?;
         self.ack("busybox stty sane -echo; busybox stty echo")?;

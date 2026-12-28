@@ -133,6 +133,9 @@ export const checkJournal = (value: Partial<Journal> | null): Journal => {
 }
 
 export const readJournal = async (store: Store): Promise<Journal | null> => {
+  if (await store.open('simple.json')) {
+    throw new Stop('E_SESSION', 'This folder belongs to the simple installation. Open it with the program.')
+  }
   if (!(await store.open('session.json'))) return null
   let value: Partial<Journal> | null
   try {

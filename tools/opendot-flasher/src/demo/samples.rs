@@ -4,9 +4,12 @@ use crate::core::keys::{Seed, public_hex, ssh_public};
 use crate::core::package::{Build, approved_text};
 use crate::core::plan::{Plan, Slot, Volume};
 use crate::core::record::{SlotRecord, record_image};
+use crate::core::release;
 use crate::core::store::Digest;
+use ed25519_dalek::{Signer, SigningKey};
+use serde_json::{Value, json};
 use sha2::Digest as _;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub const LEB: usize = 258_048;
 pub const PEB: usize = 262_144;
@@ -69,6 +72,7 @@ pub struct Samples {
     pub release: Vec<(String, Vec<u8>)>,
     pub uboots: [Vec<u8>; 2],
     pub public: Vec<(&'static str, Vec<u8>)>,
+    pub published: BTreeMap<String, Vec<u8>>,
     builds: Vec<Build>,
     approver: Seed,
 }
@@ -155,6 +159,12 @@ fn fit(name: &str, length: usize) -> Vec<u8> {
 }
 
 fn uboot(data: Vec<u8>) -> Vec<u8> {
+    let mut out = container(data);
+    out.resize(4 * LEB, 0);
+    out
+}
+
+fn container(data: Vec<u8>) -> Vec<u8> {
     let number = LOAD.to_be_bytes().to_vec();
     let sum = sha2::Sha256::digest(&data).to_vec();
     let hash = node(
@@ -200,9 +210,7 @@ fn uboot(data: Vec<u8>) -> Vec<u8> {
             ),
         ],
     );
-    let mut out = tree(&root);
-    out.resize(4 * LEB, 0);
-    out
+    tree(&root)
 }
 
 fn stamped(name: &str, slot: Slot, sequence: u32, label: &str) -> Vec<u8> {
@@ -268,7 +276,7 @@ fn raw_peb(ec: &[u8], vid: &[u8], data: &[u8]) -> Vec<u8> {
     out
 }
 
-fn volume_table(volumes: &[Volume]) -> Vec<u8> {
+fn volume_table(volumes: &[Volume], marked: &BTreeSet<String>) -> Vec<u8> {
     let mut out = Vec::new();
     for index in 0..128u32 {
         let own = volumes.iter().find(|volume| volume.id == index);
@@ -279,7 +287,7 @@ fn volume_table(volumes: &[Volume]) -> Vec<u8> {
             .to_vec();
         entry.extend(u32::from(own.is_some()).to_be_bytes());
         entry.extend(0u32.to_be_bytes());
-        entry.extend([u8::from(own.is_some()), 0]);
+        entry.extend([u8::from(own.is_some()), u8::from(marked.contains(name))]);
         entry.extend((name.len() as u16).to_be_bytes());
         entry.extend(name.bytes());
         entry.resize(168, 0);
@@ -288,9 +296,14 @@ fn volume_table(volumes: &[Volume]) -> Vec<u8> {
     out
 }
 
-fn ubi_image(volumes: &[Volume], contents: &BTreeMap<String, Vec<u8>>) -> Vec<u8> {
+pub fn ubi_image(
+    volumes: &[Volume],
+    contents: &BTreeMap<String, Vec<u8>>,
+    marked: &BTreeSet<String>,
+    pebs: usize,
+) -> Vec<u8> {
     let ec = ec_header();
-    let table = volume_table(volumes);
+    let table = volume_table(volumes, marked);
     let mut out = Vec::new();
     let mut sqnum = 100;
     for lnum in 0..2 {
@@ -311,6 +324,9 @@ fn ubi_image(volumes: &[Volume], contents: &BTreeMap<String, Vec<u8>>) -> Vec<u8
         }
     }
     out.extend(raw_peb(&ec, &[], &[]));
+    while out.len() < pebs * (PEB / PAGE) * (PAGE + OOB) {
+        out.extend(raw_peb(&ec, &[], &[]));
+    }
     out
 }
 
@@ -328,6 +344,21 @@ fn boot_record(unit: Scenario) -> [u8; 8] {
         Scenario::Ready | Scenario::Stamped => (0x8f, 0x8e),
     };
     [0x00, 0x41, 0x42, 0x42, 1, a, b, 0]
+}
+
+fn identity_volume() -> Vec<u8> {
+    let mut data = b"beefdeed2.1".to_vec();
+    data.resize(16, 0);
+    for (name, value) in [("serial", "DEMO"), ("mac_addr", "020000000001")] {
+        let mut record = name.as_bytes().to_vec();
+        record.resize(16, 0);
+        record.extend((value.len() as u32).to_le_bytes());
+        record.resize(28, 0);
+        record.extend(value.as_bytes());
+        data.extend(record);
+    }
+    data.resize(LEB, 0);
+    data
 }
 
 fn old_volumes(unit: Scenario) -> Outcome<BTreeMap<String, Vec<u8>>> {
@@ -387,7 +418,7 @@ fn flash_of(plan: &Plan, volumes: &BTreeMap<String, Vec<u8>>) -> Vec<Partition> 
         .collect();
     flash.push(Partition {
         name: "ubi0".to_owned(),
-        raw: ubi_image(&plan.volumes, volumes),
+        raw: ubi_image(&plan.volumes, volumes, &BTreeSet::new(), 0),
     });
     flash
 }
@@ -475,9 +506,156 @@ impl Samples {
                 stamped("new pair", Slot::B, 12, "1.0.0"),
             ],
             public,
+            published: BTreeMap::new(),
             builds,
             approver,
         })
+    }
+
+    pub fn factory(other_firmware: bool) -> Outcome<Samples> {
+        let mut samples = Samples::new(Scenario::Ready)?;
+        let plan = &mut samples.plan;
+        let firmware = |name: &str, lebs: usize| {
+            let mut data = container(noise(name, 100_000));
+            data.resize(lebs * LEB, 0xff);
+            data
+        };
+        let tee = firmware("factory tee", 1);
+        let loader = uboot(noise("factory uboot", LOADER_BYTES));
+        let mut volumes: BTreeMap<String, Vec<u8>> = SIZES
+            .iter()
+            .map(|(name, lebs)| {
+                let mut data = noise(&format!("factory {name}"), LEB / 2);
+                data.resize(lebs * LEB, 0xff);
+                ((*name).to_owned(), data)
+            })
+            .collect();
+        for name in ["uboot_a", "uboot_b"] {
+            volumes.insert(name.to_owned(), loader.clone());
+        }
+        let held = if other_firmware {
+            firmware("another tee", 1)
+        } else {
+            tee.clone()
+        };
+        for name in ["tee1", "tee2"] {
+            volumes.insert(name.to_owned(), held.clone());
+        }
+        for (first, second) in [("scp_a", "scp_b"), ("mcupm_a", "mcupm_b")] {
+            let twin = volumes[first].clone();
+            volumes.insert(second.to_owned(), twin);
+        }
+        if let Some(misc) = volumes.get_mut("misc") {
+            misc[BL2_RECORD..BL2_RECORD + 8].copy_from_slice(&boot_record(Scenario::Ready));
+        }
+        volumes.insert("cache".to_owned(), vec![0xff; 3 * LEB]);
+        volumes.insert("idme_nand".to_owned(), identity_volume());
+        let bl2 = noise("bl2", LEB);
+        let ubi: usize = SIZES.iter().map(|(_, lebs)| lebs).sum::<usize>() + 6;
+        samples.flash = PARTS
+            .iter()
+            .map(|(name, _)| Partition {
+                name: (*name).to_owned(),
+                raw: raw_peb(
+                    &[],
+                    &[],
+                    &if name.starts_with("brhgptlk") {
+                        bl2.clone()
+                    } else {
+                        noise(name, LEB)
+                    },
+                ),
+            })
+            .collect();
+        samples.flash.push(Partition {
+            name: "ubi0".to_owned(),
+            raw: ubi_image(&plan.volumes, &volumes, &BTreeSet::new(), ubi),
+        });
+        plan.known.partitions = samples
+            .flash
+            .iter()
+            .map(|part| crate::core::plan::Partition {
+                name: part.name.clone(),
+                bytes: part.size() as u64,
+            })
+            .collect();
+        let mut first_copy = vec![0xff; PEB];
+        first_copy[PAGE..PAGE + bl2.len()].copy_from_slice(&bl2);
+        plan.known.bl2_prefix = sha(&first_copy)[..8].to_owned();
+        plan.known.firmware.tee = sha(&tee);
+        plan.known.firmware.scp = sha(&volumes["scp_a"]);
+        plan.known.firmware.mcupm = sha(&volumes["mcupm_a"]);
+        plan.known_uboot = vec![sha(&loader)];
+        samples.volumes = volumes;
+        samples.publish()?;
+        Ok(samples)
+    }
+
+    fn publish(&mut self) -> Outcome<()> {
+        let version = VERSIONS[0];
+        let prefix = format!("package/{version}/");
+        let mut files: BTreeMap<String, Vec<u8>> = self
+            .release
+            .iter()
+            .filter_map(|(name, data)| Some((name.strip_prefix(&prefix)?.to_owned(), data.clone())))
+            .collect();
+        let sums: String = files
+            .iter()
+            .map(|(name, data)| format!("{}  {version}/{name}\n", sha(data)))
+            .collect();
+        let approved = approved_text(1, &self.builds[..1], self.approver.bytes());
+        let [a, b] = &self.uboots;
+        for (role, data) in [
+            ("ram-uboot", uboot(noise("ram uboot", LOADER_BYTES))),
+            ("flasher", self.flasher.clone()),
+            ("uboot_a", a.clone()),
+            ("uboot_b", b.clone()),
+            ("sums", sums.into_bytes()),
+            ("approved", approved.into_bytes()),
+            ("reboot-arg", self.helper.clone()),
+        ] {
+            files.insert(role.to_owned(), data);
+        }
+        let name_of = |role: &str| match role {
+            "ram-uboot" | "flasher" | "uboot_a" | "uboot_b" | "sums" | "approved"
+            | "reboot-arg" => format!("demo-{role}"),
+            _ => role.to_owned(),
+        };
+        let listed: Vec<Value> = files
+            .iter()
+            .map(|(role, data)| {
+                json!({"role": role, "name": name_of(role), "bytes": data.len(), "sha256": sha(data)})
+            })
+            .collect();
+        let approver = SigningKey::from_bytes(self.approver.bytes());
+        let document = json!({
+            "version": 1,
+            "product": "cannoli",
+            "name": "0.0-demo",
+            "serial": self.plan.release_serial.max(1),
+            "files": listed,
+            "approver": hex(&approver.verifying_key().to_bytes()),
+            "checked": {
+                "uboot_a": sha(&files["uboot_a"]),
+                "uboot_b": sha(&files["uboot_b"]),
+                "system": sha(&files["system-cannoli-base.sqfs"]),
+            },
+        });
+        let text = serde_json::to_vec(&document)
+            .map_err(|_| Stop::new("E_UNEXPECTED", "The demo release cannot be made."))?;
+        let key = SigningKey::from_bytes(Seed::generate().bytes());
+        let signature = key.sign(&[release::CONTEXT, &text].concat());
+        self.plan.release_keys = vec![hex(&key.verifying_key().to_bytes())];
+        self.published = files
+            .into_iter()
+            .map(|(role, data)| (name_of(&role), data))
+            .collect();
+        self.published.insert(release::JSON_NAME.to_owned(), text);
+        self.published.insert(
+            release::SIGNATURE_NAME.to_owned(),
+            format!("{}\n", hex(&signature.to_bytes())).into_bytes(),
+        );
+        Ok(())
     }
 
     pub fn approved(&self, seed: Option<&[u8; 32]>) -> Vec<u8> {

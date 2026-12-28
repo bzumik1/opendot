@@ -1,7 +1,10 @@
 use opendot_flasher::api::{
-    Action, Back, Backend, KeyMode, LinkKind, Mode, Play, Scenario, StepInput, Stop, Trouble,
+    Action, Back, Backend, Fault, Go, KeyMode, LinkKind, Mode, Play, Scenario, StepInput, Stop,
+    Trouble,
 };
+use opendot_flasher::api::{ReleaseState, Screen};
 use opendot_flasher::core::plan::{Plan, StepKind};
+use opendot_flasher::core::release::open_release;
 use opendot_flasher::demo::Demo;
 use std::fs;
 use std::io::{BufRead, BufReader};
@@ -9,8 +12,18 @@ use std::path::Path;
 use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
-fn demo(scenario: Scenario) -> Demo {
-    Demo::open(&std::env::temp_dir(), Duration::ZERO, scenario).unwrap()
+fn switch(demo: &Demo, run: Go) -> Result<(), Stop> {
+    demo.act(Action::Simple { rev: 0, run }).map(|_| ())
+}
+
+fn simple() -> Demo {
+    Demo::open(&std::env::temp_dir(), Duration::ZERO).unwrap()
+}
+
+fn demo() -> Demo {
+    let demo = simple();
+    switch(&demo, Go::Expert).unwrap();
+    demo
 }
 
 fn play(demo: &Demo, play: Play) -> Option<String> {
@@ -113,7 +126,7 @@ fn go_back(demo: &Demo) {
 
 #[test]
 fn the_whole_installation_runs_in_the_demo() {
-    let demo = demo(Scenario::Ready);
+    let demo = demo();
     drive(&demo, "adopt");
     let now = demo.snapshot();
     assert!(now.pair && now.error.is_none());
@@ -124,7 +137,7 @@ fn the_whole_installation_runs_in_the_demo() {
 #[test]
 fn the_way_back_brings_every_volume_back() {
     for until in ["cold-a", "fit-1", "adopt"] {
-        let demo = demo(Scenario::Ready);
+        let demo = demo();
         let echo = demo.echo();
         let settings = echo.settings();
         drive(&demo, until);
@@ -141,7 +154,7 @@ fn the_way_back_brings_every_volume_back() {
 
 #[test]
 fn a_power_cut_a_flipped_bit_and_a_start_of_copy_b_can_be_shown() {
-    let demo = demo(Scenario::Ready);
+    let demo = demo();
     let trouble = |trouble| play(&demo, Play::Trouble { trouble });
     drive(&demo, "attach-4");
     link(&demo, true).unwrap();
@@ -171,23 +184,29 @@ fn a_power_cut_a_flipped_bit_and_a_start_of_copy_b_can_be_shown() {
 
 #[test]
 fn a_restart_gives_a_new_session_and_the_end_leaves_nothing() {
-    let demo = demo(Scenario::Ready);
+    let demo = demo();
     drive(&demo, "backup");
     let (nonce, seen) = (demo.snapshot().nonce, demo.wait(0, Duration::ZERO));
-    let scenario = Scenario::Ready;
-    play(&demo, Play::Restart { scenario });
+    play(
+        &demo,
+        Play::Restart {
+            scenario: Scenario::Ready,
+            fault: Fault::None,
+            speed: None,
+        },
+    );
     assert!(demo.wait(0, Duration::ZERO) > seen);
     assert_eq!(demo.snapshot().at, "forward/preflight");
     assert_ne!(demo.snapshot().nonce, nonce);
     let dir = demo.dir().to_path_buf();
-    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
     drop(demo);
     assert!(!dir.exists());
 }
 
 #[test]
 fn keys_made_here_go_with_a_list_signed_by_them() {
-    let demo = demo(Scenario::Ready);
+    let demo = demo();
     drive(&demo, "keys");
     let phrase = Some("NO CONTROLLER".to_owned());
     demo.act(Action::Keys {
@@ -201,13 +220,94 @@ fn keys_made_here_go_with_a_list_signed_by_them() {
     assert_eq!(demo.snapshot().at, "forward/attach-1");
 }
 
+#[test]
+fn the_demo_starts_in_the_simple_flow_and_the_expert_view_can_be_left() {
+    let demo = simple();
+    let start = demo.snapshot();
+    assert_eq!(start.simple.unwrap().screen, Screen::Check);
+    assert!(start.demo.is_some());
+    let seen = demo.wait(0, Duration::ZERO);
+    let refused = demo.act(Action::Demo { play: Play::Files }).unwrap_err();
+    assert_eq!(refused.code, "E_STATE");
+    switch(&demo, Go::Expert).unwrap();
+    assert!(demo.wait(0, Duration::ZERO) > seen);
+    let expert = demo.snapshot();
+    assert!(expert.simple.is_none());
+    assert_eq!(expert.at, "forward/preflight");
+    switch(&demo, Go::Home).unwrap();
+    assert_eq!(demo.snapshot().simple.unwrap().screen, Screen::Check);
+    switch(&demo, Go::Expert).unwrap();
+    play(&demo, Play::Files);
+    link(&demo, true).unwrap();
+}
+
+#[test]
+fn the_language_is_shown_in_both_views() {
+    let demo = simple();
+    demo.act(Action::Language {
+        code: "cs".to_owned(),
+    })
+    .unwrap();
+    assert_eq!(demo.snapshot().language.as_deref(), Some("cs"));
+    switch(&demo, Go::Expert).unwrap();
+    assert_eq!(demo.snapshot().language.as_deref(), Some("cs"));
+}
+
+#[test]
+fn an_end_in_the_middle_of_a_step_leaves_no_folder() {
+    let demo = std::sync::Arc::new(simple());
+    let dir = demo.dir().to_path_buf();
+    let view = |demo: &Demo| demo.snapshot().simple.unwrap();
+    within("the demo release", || {
+        (view(&demo).release.state == ReleaseState::Ready).then_some(())
+    });
+    let other = demo.clone();
+    let job = std::thread::spawn(move || {
+        let confirm = ["unit", "cable", "only", "power", "stay", "loss"]
+            .map(str::to_owned)
+            .to_vec();
+        let rev = other.snapshot().simple.unwrap().rev;
+        other.act(Action::Simple {
+            rev,
+            run: Go::Check { confirm },
+        })
+    });
+    within("the request to unplug", || view(&demo).plug.map(|_| ()));
+    demo.close();
+    assert!(job.join().unwrap().is_err());
+    assert!(!dir.exists());
+}
+
+#[test]
+fn the_release_of_the_demo_is_refused_outside_of_the_demo() {
+    let shipped = Plan::shipped();
+    assert!(shipped.release_keys.is_empty());
+    let demo = simple();
+    let dir = demo.dir().join("0/session");
+    within("the demo release", || {
+        dir.join("release.sig").is_file().then_some(())
+    });
+    let json = fs::read(dir.join("release.json")).unwrap();
+    let signature = fs::read(dir.join("release.sig")).unwrap();
+    let stop = open_release(&shipped, &json, &signature).unwrap_err();
+    assert_eq!(stop.code, "E_RELEASE");
+    let mut other = shipped;
+    other.release_keys = vec!["11".repeat(32)];
+    assert!(open_release(&other, &json, &signature).is_err());
+}
+
 struct Program(Child);
 
 impl Program {
     fn start(scratch: &Path, out: Stdio) -> Program {
+        Program::with(scratch, &[], out)
+    }
+
+    fn with(scratch: &Path, more: &[&str], out: Stdio) -> Program {
         fs::create_dir(scratch).unwrap();
         let child = Command::new(env!("CARGO_BIN_EXE_opendot-flasher"))
             .args(["--demo", "--no-open"])
+            .args(more)
             .env("TMPDIR", scratch)
             .stdin(Stdio::null())
             .stdout(out)
@@ -276,4 +376,16 @@ fn a_signal_while_the_demo_starts_leaves_nothing_behind() {
         assert_eq!(entries(&scratch), 0, "{signal}");
         fs::remove_dir(&scratch).unwrap();
     }
+}
+
+#[test]
+fn the_demo_in_czech_gives_a_czech_link_and_lines() {
+    let scratch = scratch("czech");
+    let mut program = Program::with(&scratch, &["--lang", "cs"], Stdio::piped());
+    let mut lines = BufReader::new(program.0.stdout.take().unwrap()).lines();
+    assert!(lines.any(|line| line.unwrap().contains("&lang=cs")));
+    drop(lines);
+    program.end(libc::SIGTERM);
+    assert_eq!(entries(&scratch), 0);
+    fs::remove_dir(&scratch).unwrap();
 }

@@ -1,0 +1,148 @@
+use super::{ACCESS_HINT, serial, usb};
+use crate::api::{Outcome, Port, Stop};
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+pub const VENDOR: u16 = 0x0e8d;
+pub const PRODUCT: u16 = 0x2000;
+pub const BAUD: u32 = 921_600;
+const POLL: Duration = Duration::from_millis(10);
+const DENIED_GRACE: Duration = Duration::from_millis(300);
+const DRAIN_LIMIT: Duration = Duration::from_secs(10);
+
+pub fn find_in_sysfs(sys: &Path, dev: &Path) -> io::Result<Vec<PathBuf>> {
+    serial::find_usb_in_sysfs(sys, dev, VENDOR, PRODUCT)
+}
+
+fn find_system() -> io::Result<Vec<PathBuf>> {
+    serial::find_usb(VENDOR, PRODUCT)
+}
+
+struct Download(serial::Serial);
+
+impl Port for Download {
+    fn send(&mut self, data: &[u8]) -> io::Result<()> {
+        self.0.send(data)?;
+        self.0.drain(DRAIN_LIMIT)
+    }
+
+    fn receive(&mut self, buffer: &mut [u8], limit: Duration) -> io::Result<usize> {
+        self.0.receive(buffer, limit)
+    }
+}
+
+fn open(path: &Path) -> serialport::Result<Box<dyn Port>> {
+    use serialport::SerialPort;
+    let mut port = serial::open_tty(path, BAUD)?;
+    port.write_data_terminal_ready(false)?;
+    port.write_request_to_send(true)?;
+    Ok(Box::new(Download(serial::Serial::new(port))))
+}
+
+fn other_echo() -> Option<bool> {
+    Some(serial::is_present()? | usb::is_present()?)
+}
+
+pub fn wait(limit: Duration, stop: &AtomicBool) -> Outcome<Box<dyn Port>> {
+    wait_with(limit, stop, &mut find_system, &mut other_echo, &mut open)
+}
+
+pub fn wait_with(
+    limit: Duration,
+    stop: &AtomicBool,
+    find: &mut dyn FnMut() -> io::Result<Vec<PathBuf>>,
+    other: &mut dyn FnMut() -> Option<bool>,
+    open: &mut dyn FnMut(&Path) -> serialport::Result<Box<dyn Port>>,
+) -> Outcome<Box<dyn Port>> {
+    let deadline = Instant::now() + limit;
+    let mut failure = None;
+    let mut denied_since = None;
+    loop {
+        if stop.load(Ordering::SeqCst) {
+            return Err(Stop::new(
+                "E_BL2",
+                "Waiting for the download window was stopped. Nothing was sent.",
+            ));
+        }
+        match find() {
+            Ok(found) => match found.as_slice() {
+                [] => {}
+                [path] => {
+                    match other() {
+                        Some(false) => {}
+                        Some(true) => {
+                            return Err(Stop::new(
+                                "E_LINK",
+                                "Another Echo is connected, in fastboot mode or with the flasher running. Unplug it and try again.",
+                            ));
+                        }
+                        None => {
+                            return Err(Stop::new(
+                                "E_LINK",
+                                "The connected devices could not be listed, so another Echo cannot be ruled out. Nothing was sent.",
+                            ));
+                        }
+                    }
+                    match open(path) {
+                        Ok(port) => return Ok(port),
+                        Err(error) => {
+                            if matches!(
+                                error.kind,
+                                serialport::ErrorKind::Io(io::ErrorKind::PermissionDenied)
+                            ) && denied_since.get_or_insert_with(Instant::now).elapsed()
+                                >= DENIED_GRACE
+                            {
+                                return Err(denied());
+                            }
+                            failure = Some(error);
+                        }
+                    }
+                }
+                _ => {
+                    return Err(Stop::new(
+                        "E_LINK",
+                        "More than one Echo in download mode is connected. Unplug every other Echo and try again.",
+                    ));
+                }
+            },
+            Err(error) => {
+                return Err(Stop::new(
+                    "E_LINK",
+                    format!("The serial ports could not be listed: {error}"),
+                ));
+            }
+        }
+        if Instant::now() >= deadline {
+            break;
+        }
+        sleep(POLL);
+    }
+    Err(match failure {
+        Some(error)
+            if matches!(
+                error.kind,
+                serialport::ErrorKind::Io(io::ErrorKind::PermissionDenied)
+            ) =>
+        {
+            denied()
+        }
+        Some(error) => Stop::new(
+            "E_LINK",
+            format!("The download port of the Echo could not be opened: {error}"),
+        ),
+        None => Stop::new(
+            "E_BL2",
+            "The download window of the Echo did not appear. Nothing was sent. Unplug the cable, plug it in again and retry.",
+        ),
+    })
+}
+
+fn denied() -> Stop {
+    Stop::new(
+        "E_LINK",
+        format!("The download port of the Echo may not be opened by this user. {ACCESS_HINT}"),
+    )
+}

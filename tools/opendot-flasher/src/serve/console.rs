@@ -1,13 +1,28 @@
 use super::Server;
 use super::browser::Launcher;
 use super::signal;
+use crate::cli::{StartTexts, start_texts};
 use std::io::{self, BufRead, Write};
 use std::sync::mpsc::{self, Receiver};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+const SETTLE: Duration = Duration::from_secs(3);
 
 pub fn link(server: &Server, code: &str) -> String {
-    format!("http://127.0.0.1:{}/#code={}", server.port(), code)
+    let language = server
+        .language()
+        .map_or_else(String::new, |language| format!("&lang={language}"));
+    format!(
+        "http://127.0.0.1:{}/#code={}{}",
+        server.port(),
+        code,
+        language
+    )
+}
+
+fn texts(server: &Server) -> &'static StartTexts {
+    start_texts(server.language().as_deref())
 }
 
 pub fn present_code(
@@ -17,28 +32,28 @@ pub fn present_code(
 ) -> io::Result<()> {
     let code = server.new_code();
     let url = link(server, &code);
+    let texts = texts(server);
     match launcher.open(&url) {
         Ok(()) => writeln!(
             out,
-            "The page is open in your browser at http://127.0.0.1:{}. If it is not, press Enter to see a link.",
-            server.port()
+            "{} http://127.0.0.1:{}. {}",
+            texts.opened,
+            server.port(),
+            texts.not_opened
         ),
-        Err(_) => print_link(&url, out),
+        Err(_) => print_link(texts, &url, out),
     }
 }
 
-fn print_link(url: &str, out: &mut dyn Write) -> io::Result<()> {
-    writeln!(
-        out,
-        "Open this link in your browser. It works once and for one minute:"
-    )?;
+fn print_link(texts: &StartTexts, url: &str, out: &mut dyn Write) -> io::Result<()> {
+    writeln!(out, "{}", texts.open_link)?;
     writeln!(out, "{url}")?;
-    writeln!(out, "Press Enter for a new link.")
+    writeln!(out, "{}", texts.new_link)
 }
 
 pub fn new_link(server: &Server, out: &mut dyn Write) -> io::Result<()> {
     let code = server.new_code();
-    print_link(&link(server, &code), out)
+    print_link(texts(server), &link(server, &code), out)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -73,7 +88,7 @@ pub fn run(
         return Ok(End::Idle);
     }
     present_code(server, launcher, out)?;
-    writeln!(out, "Keep this window open. Press Ctrl-C to end.")?;
+    writeln!(out, "{}", texts(server).keep_open)?;
     let mut warned = false;
     loop {
         match enter.recv_timeout(Duration::from_millis(200)) {
@@ -87,8 +102,13 @@ pub fn run(
         if count == 0 {
             continue;
         }
+        let waiting = server.stop_waiting_for_person();
         if count >= 2 {
             let _ = writeln!(out, "Stopping now.");
+            let end = Instant::now() + SETTLE;
+            while waiting && server.busy() && Instant::now() < end {
+                thread::sleep(Duration::from_millis(20));
+            }
             return Ok(if server.busy() {
                 End::Forced
             } else {
@@ -96,12 +116,12 @@ pub fn run(
             });
         }
         if server.busy() {
-            if !warned {
+            if !warned && !waiting {
                 warned = true;
-                writeln!(
+                let _ = writeln!(
                     out,
                     "A device step is running. The program ends when it is done. Press Ctrl-C again to stop now."
-                )?;
+                );
             }
             continue;
         }

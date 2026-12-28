@@ -49,6 +49,8 @@ pub fn blank() -> Snapshot {
         stamped: None,
         seen: None,
         demo: None,
+        simple: None,
+        language: None,
     }
 }
 
@@ -62,6 +64,9 @@ pub struct Mock {
     pub receiving: AtomicBool,
     pub refuse_files: AtomicBool,
     pub started: AtomicBool,
+    pub takes: AtomicBool,
+    pub simple_view: AtomicBool,
+    pub stopped: AtomicBool,
 }
 
 impl Mock {
@@ -76,6 +81,9 @@ impl Mock {
             receiving: AtomicBool::new(false),
             refuse_files: AtomicBool::new(false),
             started: AtomicBool::new(false),
+            takes: AtomicBool::new(false),
+            simple_view: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
         })
     }
 
@@ -106,14 +114,30 @@ impl Backend for Mock {
 
     fn act(&self, action: Action) -> Outcome<Option<String>> {
         self.started.store(true, Ordering::SeqCst);
-        let delay = *self.act_delay.lock().unwrap();
-        std::thread::sleep(delay);
+        if !matches!(action, Action::Reveal | Action::Language { .. }) {
+            let end = std::time::Instant::now() + *self.act_delay.lock().unwrap();
+            while std::time::Instant::now() < end && !self.stopped.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
         self.acts.lock().unwrap().push(format!("{action:?}"));
         match action {
             Action::Reveal => Ok(Some("answer-text".into())),
             Action::Boot => Err(Stop::new("E_LINK", "The Echo did not answer.")),
             _ => Ok(None),
         }
+    }
+
+    fn stop_waiting(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+    }
+
+    fn wifi_allowed(&self) -> bool {
+        !self.simple_view.load(Ordering::SeqCst)
+    }
+
+    fn nudge(&self, _action: &Action) -> bool {
+        self.takes.load(Ordering::SeqCst)
     }
 
     fn put_file(&self, role: &str, size: u64, body: &mut dyn Read) -> Outcome<()> {

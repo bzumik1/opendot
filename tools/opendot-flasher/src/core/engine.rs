@@ -3,7 +3,7 @@ use crate::api::{
     Releases, Snapshot, Stamped, StepInput, Stop,
 };
 use crate::core::backup::{
-    ecc_offsets, part_path, read_manifest, run_backup, ubi_source, verify_backup,
+    ecc_offsets, identity_check, part_path, read_manifest, run_backup, ubi_source, verify_backup,
 };
 use crate::core::bl2::{First, first_copy};
 use crate::core::bytes::{clean, hex, is_hex, random, sha, text};
@@ -25,11 +25,10 @@ use crate::core::package::{
 use crate::core::plan::{Expect, FitKind, Plan, Slot, Step, StepKind};
 use crate::core::record::{Builds, plan_record, read_record, record_image};
 use crate::core::report::{COPY_B, Known, Report, judge_report, parse_report};
+use crate::core::simple;
 use crate::core::stop::{is_link, plain};
 use crate::core::store::{Store, copy_file, digest_source, plain_digest};
-use crate::core::ubi::{
-    Geometry, IdmeCheck, RawSource, compare_idme, image_length, peb_of, read_volume, scan_ubi,
-};
+use crate::core::ubi::{IdmeCheck, image_length, peb_of, read_volume, scan_ubi};
 use crate::core::uboot::{inspect_pair, inspect_single};
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -103,7 +102,7 @@ fn bare(value: &str) -> &str {
     value.trim_matches([' ', '\t', '\r', '\n'])
 }
 
-fn passed(outcome: JobResult, wanted: &[String]) -> Outcome<JobResult> {
+pub(crate) fn passed(outcome: JobResult, wanted: &[String]) -> Outcome<JobResult> {
     let missing = wanted
         .iter()
         .any(|line| !outcome.lines.contains(&format!("{FLASH_LINE}{line}")));
@@ -311,6 +310,9 @@ impl Engine {
             Some(path) => Some(Arc::new(Store::open_session(&path)?)),
             None => None,
         };
+        if store.open(simple::journal::NAME)?.is_some() {
+            return Err(Stop::new("E_SESSION", simple::journal::FOREIGN));
+        }
         let found = read_journal(&plan, &store)?;
         let fresh = found.is_none();
         let journal = found.unwrap_or_else(new_journal);
@@ -362,6 +364,12 @@ impl Engine {
         })
     }
 
+    pub fn opened_flash(&self) -> bool {
+        self.work
+            .try_lock()
+            .map_or(true, |work| work.journal.attached)
+    }
+
     pub fn look(&self) {
         if self.shared.lock().0.busy.is_some() {
             return;
@@ -384,7 +392,7 @@ impl Engine {
     }
 }
 
-fn placeholder() -> Snapshot {
+pub(crate) fn placeholder() -> Snapshot {
     Snapshot {
         version: 1,
         host: "companion",
@@ -421,10 +429,16 @@ fn placeholder() -> Snapshot {
         stamped: None,
         seen: None,
         demo: None,
+        simple: None,
+        language: None,
     }
 }
 
 impl Backend for Engine {
+    fn wifi_allowed(&self) -> bool {
+        true
+    }
+
     fn snapshot(&self) -> Snapshot {
         self.shared.lock().0.clone()
     }
@@ -543,6 +557,8 @@ impl Work {
             stamped: self.stamped.clone(),
             seen,
             demo: None,
+            simple: None,
+            language: None,
         }
     }
 
@@ -938,6 +954,10 @@ impl Work {
             Action::Demo { .. } => Err(Stop::new(
                 "E_STATE",
                 "Only the demo can do this. Start the program with --demo.",
+            )),
+            Action::Simple { .. } | Action::Language { .. } => Err(Stop::new(
+                "E_STATE",
+                "This belongs to the simple installation.",
             )),
         }
     }
@@ -2074,16 +2094,7 @@ impl Work {
             .idme_peb
             .ok_or_else(|| plain("the identity volume is not known"))?;
         let od = self.link.serial()?;
-        let read = od.nand(
-            plan.device.ubi_mtd as u32,
-            (peb * plan.limits.peb) as u64,
-            plan.limits.peb as u64,
-        )?;
-        let now = od.get("chunk", read.size, &read.sha256, &mut noop)?;
-        od.remove("chunk")?;
-        let raw = Geometry::of(&plan).raw_peb();
-        let dump = ubi_source(&plan, &store, manifest)?.read((peb * raw) as u64, raw)?;
-        if compare_idme(&plan, &dump, &now)? == IdmeCheck::Different {
+        if identity_check(&plan, od, &store, manifest, peb as u32)? == IdmeCheck::Different {
             return Err(Stop::new("E_DEVICE", OTHER_ECHO));
         }
         Ok(())

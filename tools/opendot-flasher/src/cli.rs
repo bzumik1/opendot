@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -27,6 +28,7 @@ pub const HELP: &str = "OpenDot flasher
 Usage:
   opendot-flasher [serve] [--port N] [--no-open] [--session DIR] [--copy-to DIR]
   opendot-flasher --demo [--port N] [--no-open]
+  opendot-flasher --app [--port N] [--session DIR] [--lang cs|en]
   opendot-flasher --cli [options]
   opendot-flasher status --session DIR
   opendot-flasher verify-backup --session DIR
@@ -40,6 +42,8 @@ Options:
   --demo           try the page with a simulated Echo: no USB, serial port or Bluetooth
                    is used, and the files of the demo are removed when it ends
   --no-open        print the link instead of opening the browser
+  --lang cs|en     language of the page and of the first lines in the terminal
+  --app            macOS only: run without a terminal, as OpenDot.app does
   --session DIR    folder that holds the backup and the state of this install
   --copy-to DIR    second folder for a copy of the backup
   --flasher FILE   flasher image
@@ -52,6 +56,31 @@ Options:
   --port N         port for serve (default: any free port)
   --help           this text
 ";
+
+const START: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../web-flasher/shared/start.json"
+));
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct StartTexts {
+    pub opened: String,
+    pub not_opened: String,
+    pub open_link: String,
+    pub new_link: String,
+    pub keep_open: String,
+    pub demo: String,
+}
+
+pub fn start_texts(language: Option<&str>) -> &'static StartTexts {
+    static TEXTS: LazyLock<BTreeMap<String, StartTexts>> =
+        LazyLock::new(|| serde_json::from_str(START).expect("the shipped start lines are valid"));
+    &TEXTS[match language {
+        Some("cs") => "cs",
+        _ => "en",
+    }]
+}
 
 const NOT_FOR_DEMO: [&str; 13] = [
     "--session",
@@ -82,6 +111,7 @@ pub struct Options {
     pub keys: Option<PathBuf>,
     pub port: u16,
     pub no_open: bool,
+    pub lang: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -97,6 +127,8 @@ pub struct RecordArgs {
 pub enum Command {
     Serve(Options),
     Demo(Options),
+    App(Options),
+    AppRun(Options),
     Guided(Options),
     Rollback(Options),
     Status(Options),
@@ -124,6 +156,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
     }
     let mut options = Options::default();
     let mut demo = false;
+    let mut app = None;
     let mut files = false;
     let mut seq = None;
     let mut active = None;
@@ -141,6 +174,14 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         match word.as_str() {
             "--help" | "-h" => return Ok(Command::Help),
             "--demo" => demo = true,
+            "--app" | "--app-run" => app = Some(word == "--app-run"),
+            "--lang" => {
+                let language = value("--lang")?;
+                if language != "cs" && language != "en" {
+                    return Err("--lang takes cs or en".to_owned());
+                }
+                options.lang = Some(language);
+            }
             "--no-open" => options.no_open = true,
             "--session" => options.session = Some(PathBuf::from(value("--session")?)),
             "--copy-to" => options.copy_to = Some(PathBuf::from(value("--copy-to")?)),
@@ -185,13 +226,19 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
     if options.no_open && name != "serve" {
         return Err("--no-open is only for the page".to_owned());
     }
+    if app.is_some() && (demo || options.no_open || name != "serve") {
+        return Err(
+            "--app runs on its own, not with --demo, --no-open or another command".to_owned(),
+        );
+    }
     match name {
         "serve" => {
             plain(&rest)?;
-            Ok(if demo {
-                Command::Demo(options)
-            } else {
-                Command::Serve(options)
+            Ok(match app {
+                Some(true) => Command::AppRun(options),
+                Some(false) => Command::App(options),
+                None if demo => Command::Demo(options),
+                None => Command::Serve(options),
             })
         }
         "cli" => {
@@ -295,7 +342,7 @@ fn sentence(id: &str) -> &'static str {
         "cable" => "I use the power supply of the Echo and a USB cable that carries data.",
         "power" => "The laptop is on mains power and sleep is switched off.",
         "unlocked" => {
-            "The Echo is unlocked and I can start the U-Boot of OpenDot from RAM with my own method."
+            "The OpenDot U-Boot can already run from the memory of this Echo, and I can start it myself."
         }
         "computer" => "I will stay at the Echo and will not unplug anything while the tool writes.",
         _ => "This is true.",

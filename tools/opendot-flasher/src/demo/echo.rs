@@ -1,4 +1,4 @@
-use super::samples::{BL2_RECORD, FLASH_TOOL, LEB, OOB, PAGE, PEB, Samples, word};
+use super::samples::{BL2_RECORD, FLASH_TOOL, LEB, OOB, PAGE, PEB, Samples, ubi_image, word};
 use crate::api::{Hardware, LinkKind, Outcome, Port, Stop, Trouble, UsbPipe};
 use crate::core::bytes::{hex, random, sha};
 use crate::core::fdt::fdt_size;
@@ -7,14 +7,14 @@ use crate::core::record::{SlotRecord, decode_record, read_record, squashfs_lengt
 use crate::core::uboot::{Stamp, inspect_pair, inspect_uboot};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Runs {
+pub(super) enum Runs {
     Linux,
     Loader,
     Flasher,
@@ -32,6 +32,7 @@ struct Job {
     started: Instant,
     lasts: Duration,
     cut: bool,
+    snap: bool,
 }
 
 struct Transfer {
@@ -58,11 +59,17 @@ struct State {
     job: Option<Job>,
     trialed: bool,
     trouble: Option<Trouble>,
+    access: BTreeMap<String, Vec<u8>>,
+    changed: bool,
+    read: BTreeSet<(usize, usize)>,
+    breaks: Vec<(String, u32)>,
+    cuts: Vec<String>,
 }
 
 pub struct Echo {
     samples: Samples,
     pace: Duration,
+    speed: Option<u32>,
     state: Mutex<State>,
 }
 
@@ -211,6 +218,7 @@ impl Tool<'_> {
             next[3] ^= 1;
         }
         let whole = self.whole(name, &next);
+        self.state.changed = true;
         self.state.volumes.insert(
             name.to_owned(),
             Content {
@@ -415,6 +423,66 @@ impl Tool<'_> {
         Ok(())
     }
 
+    fn begin_factory(&mut self, path: &str, sum: &str) -> Result<(), String> {
+        if !self.state.rollback.is_empty() {
+            return Err("REFUSED: a rollback is already in progress".to_owned());
+        }
+        self.file(path, sum)?;
+        let mut order = ["uboot_b", "uboot_a"];
+        if !self.sound("uboot_a") && self.sound("uboot_b") {
+            order.reverse();
+        }
+        self.state.rollback = [
+            "system_b", "boot_b", "system_a", "boot_a", "cache", order[0], order[1], "userdata",
+        ]
+        .iter()
+        .map(|name| format!("{name} factory"))
+        .collect();
+        self.say(format!(
+            "factory rollback order: system_b, boot_b, system_a, boot_a, the saved cache, {}, {}, userdata",
+            order[0], order[1]
+        ));
+        Ok(())
+    }
+
+    fn access(&mut self, folder: &str) -> Result<(), String> {
+        let name = folder
+            .rsplit_once("/files/")
+            .map_or(folder, |(_, name)| name);
+        let prefix = format!("{name}/");
+        let staged: Vec<(String, Vec<u8>)> = self
+            .state
+            .files
+            .iter()
+            .filter_map(|(file, data)| Some((file.strip_prefix(&prefix)?.to_owned(), data.clone())))
+            .collect();
+        if staged.len() != 4 {
+            return Err("REFUSED: the folder does not hold the four access files".to_owned());
+        }
+        for (file, data) in staged {
+            let path = match file.as_str() {
+                "dropbear_ed25519_host_key" => format!("dropbear/{file}"),
+                _ => file,
+            };
+            self.say(format!("VERIFIED userdata/techo5-linux/{path}"));
+            self.state.access.insert(path, data);
+        }
+        self.say("VERIFIED the rest of userdata unchanged");
+        Ok(())
+    }
+
+    fn access_undo(&mut self) -> Result<(), String> {
+        if !self.state.settings.is_empty() || self.state.first.is_some() {
+            return Err(
+                "REFUSED: userdata still holds opendot or its first backup, take them back first with: opendot-flash rollback"
+                    .to_owned(),
+            );
+        }
+        self.state.access.clear();
+        self.say("VERIFIED userdata has no techo5-linux, the rest of userdata unchanged");
+        Ok(())
+    }
+
     fn begin(&mut self) {
         let mut order = ["uboot_a", "uboot_b"];
         if !self.sound("uboot_b") && self.sound("uboot_a") {
@@ -469,6 +537,10 @@ impl Tool<'_> {
         }
         match words {
             ["attach", unit] => self.attach(unit),
+            ["status"] => {
+                self.status();
+                Ok(())
+            }
             ["detach"] => {
                 self.state.attached = false;
                 self.state.unit = None;
@@ -481,6 +553,9 @@ impl Tool<'_> {
             ["verify-pair", rest @ ..] => self.pair(rest, false),
             ["provision", _, backup] => self.provision(backup),
             ["baseline", path] => self.baseline(path),
+            ["access", "undo", _] => self.access_undo(),
+            ["access", folder] => self.access(folder),
+            ["rollback", "factory", path, sum] => self.begin_factory(path, sum),
             ["rollback", "begin"] => {
                 self.begin();
                 Ok(())
@@ -521,13 +596,121 @@ impl Echo {
             job: None,
             trialed: false,
             trouble: None,
+            access: BTreeMap::new(),
+            changed: false,
+            read: BTreeSet::new(),
+            breaks: Vec::new(),
+            cuts: Vec::new(),
         };
         state.power();
         Arc::new(Echo {
             samples,
             pace,
+            speed: None,
             state: Mutex::new(state),
         })
+    }
+
+    pub(super) fn factory(samples: Samples, speed: u32) -> Arc<Echo> {
+        let volumes = samples
+            .volumes
+            .iter()
+            .map(|(name, data)| {
+                let content = Content {
+                    data: data.clone(),
+                    torn: false,
+                };
+                (name.clone(), content)
+            })
+            .collect();
+        let echo = Echo::new(samples, Duration::ZERO);
+        {
+            let mut state = echo.lock();
+            state.volumes = volumes;
+            state.settings.clear();
+        }
+        let mut echo = Arc::into_inner(echo).expect("one owner");
+        echo.speed = Some(speed.max(1));
+        Arc::new(echo)
+    }
+
+    fn delay(&self, units: u32, millis: u64) {
+        sleep(self.lasting(units, millis));
+    }
+
+    fn lasting(&self, units: u32, millis: u64) -> Duration {
+        match self.speed {
+            Some(speed) => Duration::from_millis(millis) / speed,
+            None => self.pace * units,
+        }
+    }
+
+    fn job_time(&self, words: &[&str]) -> Duration {
+        let writes = matches!(words[0], "write" | "write-pair" | "provision" | "rollback");
+        let millis = match words {
+            ["write", name, ..] | ["rollback", name, ..] if name.starts_with("system_") => 8000,
+            ["write", name, ..] if name.starts_with("boot_") => 4000,
+            ["write-pair", ..] => 6000,
+            ["rollback", ..] => 4000,
+            ["verify-pair", ..] => 3000,
+            ["write", ..] | ["provision", ..] | ["access", ..] => 2500,
+            ["baseline", ..] => 1000,
+            ["verify", ..] => 900,
+            _ => 500,
+        };
+        self.lasting(if writes { 60 } else { 6 }, millis)
+    }
+
+    pub(super) fn runs(&self) -> Runs {
+        self.lock().runs
+    }
+
+    pub(super) fn run_loader(&self) {
+        let mut state = self.lock();
+        state.power();
+        state.runs = Runs::Loader;
+    }
+
+    pub fn break_at(&self, command: &str, after: u32) {
+        self.lock().breaks.push((command.to_owned(), after));
+    }
+
+    pub fn cut_at(&self, command: &str) {
+        self.lock().cuts.push(command.to_owned());
+    }
+
+    pub(super) fn access_file(&self, name: &str) -> Option<Vec<u8>> {
+        self.lock().access.get(name).cloned()
+    }
+
+    pub(super) fn serial_port(self: &Arc<Self>) -> Outcome<Box<dyn Port>> {
+        let state = self.lock();
+        if state.runs != Runs::Flasher {
+            return Err(Stop::new(
+                "E_LINK",
+                "No serial port of the flasher was found.",
+            ));
+        }
+        Ok(Box::new(Line {
+            echo: self.clone(),
+            generation: state.generation,
+            wire: Wire::default(),
+        }))
+    }
+
+    pub(super) fn loader_pipe(self: &Arc<Self>) -> Outcome<Box<dyn UsbPipe>> {
+        let state = self.lock();
+        if state.runs != Runs::Loader {
+            return Err(Stop::new("E_LINK", "No U-Boot was found."));
+        }
+        Ok(Box::new(Loader {
+            echo: self.clone(),
+            generation: state.generation,
+            answers: VecDeque::new(),
+            left: 0,
+            image: Vec::new(),
+            dry: String::new(),
+        }))
     }
 
     pub fn samples(&self) -> &Samples {
@@ -560,7 +743,11 @@ impl Echo {
         self.lock().settings.clone()
     }
 
-    fn loader(&self, state: &mut State) -> Outcome<(&'static str, Option<Stamp>)> {
+    fn loader(
+        &self,
+        trouble: &mut Option<Trouble>,
+        state: &State,
+    ) -> Outcome<(&'static str, Option<Stamp>)> {
         let misc = state.content("misc");
         let priority = |at: usize| misc.get(BL2_RECORD + at).copied().unwrap_or(0) & 0x0f;
         let mut order = ["uboot_a", "uboot_b"];
@@ -571,8 +758,8 @@ impl Echo {
             let Ok(stamp) = inspect_uboot(&self.samples.plan, state.content(name)) else {
                 continue;
             };
-            if stamp.is_some() && name == "uboot_a" && state.trouble == Some(Trouble::CopyB) {
-                state.trouble = None;
+            if stamp.is_some() && name == "uboot_a" && *trouble == Some(Trouble::CopyB) {
+                *trouble = None;
                 continue;
             }
             return Ok((name, stamp));
@@ -586,24 +773,46 @@ impl Echo {
     pub fn start(&self, nonce: &str, trial: Option<Slot>) -> Outcome<String> {
         let mut state = self.lock();
         state.power();
-        let (name, stamp) = self.loader(&mut state)?;
+        let mut trouble = state.trouble;
+        let loader = self.loader(&mut trouble, &state)?;
+        state.trouble = trouble;
+        let record = state.record();
+        let slot = record.as_ref().map_or(Slot::A, |record| record.active);
+        let reason = if state.trialed {
+            "trial-failed"
+        } else {
+            "normal"
+        };
+        state.trialed = trial.is_some();
+        let slot = trial.unwrap_or(slot);
+        let reason = if trial.is_some() { "trial" } else { reason };
+        self.line_of(&state, loader, nonce, slot, reason, &self.samples.mac)
+    }
+
+    pub(super) fn report(&self, nonce: &str, trial: Option<Slot>, mac: &str) -> Outcome<String> {
+        let state = self.lock();
+        let record = state.record();
+        let slot = trial.unwrap_or(record.as_ref().map_or(Slot::A, |record| record.active));
+        let reason = if trial.is_some() { "trial" } else { "normal" };
+        let loader = self.loader(&mut None, &state)?;
+        self.line_of(&state, loader, nonce, slot, reason, mac)
+    }
+
+    fn line_of(
+        &self,
+        state: &State,
+        (name, stamp): (&'static str, Option<Stamp>),
+        nonce: &str,
+        slot: Slot,
+        reason: &str,
+        mac: &str,
+    ) -> Outcome<String> {
         let old = self
             .samples
             .plan
             .known_uboot
             .contains(&sha(state.content(name)));
         let record = state.record();
-        let mut slot = record.as_ref().map_or(Slot::A, |record| record.active);
-        let mut reason = if state.trialed {
-            "trial-failed"
-        } else {
-            "normal"
-        };
-        state.trialed = trial.is_some();
-        if let Some(trial) = trial {
-            slot = trial;
-            reason = "trial";
-        }
         let image = state.content(&format!("boot_{}", slot.letter()));
         let system = state.content(&format!("system_{}", slot.letter()));
         let whole = fdt_size(image).ok().and_then(|size| image.get(..size));
@@ -632,12 +841,12 @@ impl Echo {
             "{nonce} slot={} reason={} trial={:08x} seq={:08x} fit={} uboot={} boot={} up=61 mac={}",
             word(slot.letter()),
             word(reason),
-            u8::from(trial.is_some()),
+            u8::from(reason == "trial"),
             record.map_or(0, |record| record.seq),
             if old { "none".to_owned() } else { sha(whole) },
             stamp.map_or("none".to_owned(), |stamp| word(&stamp.id)),
             state.boot,
-            sha(format!("{nonce}{}", self.samples.mac).as_bytes())
+            sha(format!("{nonce}{mac}").as_bytes())
         );
         Ok(format!(
             "OPENDOT-REPORT 1 {body} sum={}",
@@ -657,14 +866,29 @@ impl Echo {
             tool.say(reason.clone());
         }
         let (lines, cut) = (tool.lines, tool.cut);
-        let writes = matches!(words[0], "write" | "write-pair" | "provision" | "rollback");
         state.job = Some(Job {
             lines,
             code: i32::from(result.is_err()),
             started: Instant::now(),
-            lasts: self.pace * if writes { 60 } else { 6 },
+            lasts: self.job_time(words),
             cut,
+            snap: false,
         });
+    }
+
+    fn image_now(&self, state: &State, pebs: usize) -> Vec<u8> {
+        let contents = state
+            .volumes
+            .iter()
+            .map(|(name, volume)| (name.clone(), volume.data.clone()))
+            .collect();
+        let marked = state
+            .volumes
+            .iter()
+            .filter(|(_, volume)| volume.torn)
+            .map(|(name, _)| name.clone())
+            .collect();
+        ubi_image(&self.samples.plan.volumes, &contents, &marked, pebs)
     }
 
     fn command(&self, state: &mut State, mark: &str, words: &[&str], wire: &mut Wire) -> Said {
@@ -760,7 +984,7 @@ impl Echo {
                 let part = data
                     .get(from..from + length)
                     .ok_or_else(|| format!("E_SIZE {}", data.len()))?;
-                sleep(self.pace * 2);
+                self.delay(2, 40);
                 wire.say(mark, &format!("DATA {length} {}", sha(part)));
                 for line in part.chunks(57) {
                     wire.raw(&STANDARD.encode(line));
@@ -776,12 +1000,16 @@ impl Echo {
             }
             ["nand", _, _, _] => {
                 idle(job)?;
-                sleep(self.pace * 6);
-                let part = self.samples.flash.get(number(1)?).ok_or("E_ARGS mtd")?;
+                let index = number(1)?;
+                let again = !state.read.insert((index, number(2)?));
+                self.delay(6, if again { 300 } else { 1000 });
+                let part = self.samples.flash.get(index).ok_or("E_ARGS mtd")?;
+                let live = (self.speed.is_some() && index + 1 == self.samples.flash.len())
+                    .then(|| self.image_now(state, part.size() / PEB));
+                let whole = live.as_ref().unwrap_or(&part.raw);
                 let raw = |bytes: usize| bytes / PAGE * (PAGE + OOB);
                 let (from, length) = (raw(number(2)?), raw(number(3)?));
-                let data = part
-                    .raw
+                let data = whole
                     .get(from..from + length)
                     .ok_or("E_READ range")?
                     .to_vec();
@@ -847,6 +1075,35 @@ impl Echo {
         }])
     }
 
+    fn obey(&self, state: &mut State, mark: &str, words: &[&str], wire: &mut Wire) -> Said {
+        let joined = words.join(" ");
+        if let Some(at) = state.cuts.iter().position(|cut| joined.starts_with(cut)) {
+            state.cuts.remove(at);
+            state.trouble = Some(Trouble::Cut);
+        }
+        let mut broken = false;
+        if let Some(at) = state
+            .breaks
+            .iter()
+            .position(|(command, _)| joined.starts_with(command.as_str()))
+        {
+            if state.breaks[at].1 == 0 {
+                state.breaks.remove(at);
+                broken = true;
+            } else {
+                state.breaks[at].1 -= 1;
+            }
+        }
+        let said = self.command(state, mark, words, wire);
+        if broken {
+            match (words.first(), state.job.as_mut()) {
+                (Some(&"flash"), Some(job)) => job.snap = true,
+                _ => wire.dead = true,
+            }
+        }
+        said
+    }
+
     fn line(&self, state: &mut State, line: &str, wire: &mut Wire) {
         if let Some(mut transfer) = wire.transfer.take() {
             if line != "." {
@@ -856,7 +1113,7 @@ impl Echo {
                 wire.transfer = Some(transfer);
                 return;
             }
-            sleep(self.pace);
+            self.delay(1, 20);
             let data = STANDARD.decode(&transfer.body).unwrap_or_default();
             if data.len() != transfer.size || sha(&data) != transfer.sum {
                 wire.say(&transfer.mark, "ERR E_HASH sum");
@@ -870,6 +1127,10 @@ impl Echo {
         }
         if let Some(mark) = mark_of(line, "OD1B") {
             wire.raw(&format!("OD1B{mark}"));
+        } else if let Some(mark) = mark_of(line, "OD1P") {
+            wire.raw(&format!("OD1P{mark}.{}", sha(FLASH_TOOL)));
+        } else if let Some(mark) = mark_of(line, "OD1W") {
+            wire.raw(&format!("OD1W{mark}.1"));
         } else if let Some(mark) = mark_of(line, "OD1S") {
             let sum = if state.helper.is_empty() {
                 String::new()
@@ -895,7 +1156,7 @@ impl Echo {
                 wire.say(mark, "ERR E_LINE sum");
                 return;
             }
-            match self.command(state, mark, words, wire) {
+            match self.obey(state, mark, words, wire) {
                 Ok(lines) => lines.iter().for_each(|line| wire.say(mark, line)),
                 Err(reason) => wire.say(mark, &format!("ERR {reason}")),
             }
@@ -909,6 +1170,7 @@ struct Wire {
     partial: Vec<u8>,
     transfer: Option<Transfer>,
     off: bool,
+    dead: bool,
 }
 
 impl Wire {
@@ -939,6 +1201,9 @@ impl Line {
 
 impl Port for Line {
     fn send(&mut self, data: &[u8]) -> io::Result<()> {
+        if self.wire.dead {
+            return Err(Self::gone());
+        }
         let echo = self.echo.clone();
         let mut state = echo.lock();
         for byte in data {
@@ -963,6 +1228,17 @@ impl Port for Line {
                         self.wire.out.clear();
                         return Err(Self::gone());
                     }
+                    if let Some(job) = state.job.as_mut()
+                        && job.snap
+                        && job.started.elapsed() * 2 >= job.lasts
+                    {
+                        job.snap = false;
+                        self.wire.dead = true;
+                    }
+                    if self.wire.dead {
+                        self.wire.out.clear();
+                        return Err(Self::gone());
+                    }
                 }
                 other => self.wire.partial.push(*other),
             }
@@ -974,6 +1250,9 @@ impl Port for Line {
     }
 
     fn receive(&mut self, buffer: &mut [u8], limit: Duration) -> io::Result<usize> {
+        if self.wire.dead {
+            return Err(Self::gone());
+        }
         if self.wire.out.is_empty() {
             if self.echo.lock().generation != self.generation {
                 return Err(Self::gone());
@@ -1024,6 +1303,7 @@ impl Loader {
                 "FAILbad image".to_owned()
             }
         } else if line == "oem board:ab-dryrun" {
+            self.echo.delay(0, 2000);
             let record = self.echo.lock().record();
             self.dry = record.map_or("rec=0 fc=0 slot=a act=BOOT fit=ok".to_owned(), |record| {
                 format!(
@@ -1051,7 +1331,7 @@ impl UsbPipe for Loader {
     fn send(&mut self, data: &[u8]) -> io::Result<()> {
         self.present()?;
         if self.left > 0 {
-            sleep(self.echo.pace * 2);
+            self.echo.delay(2, 200);
             self.image.extend(data);
             self.left = self.left.saturating_sub(data.len());
             if self.left == 0 {

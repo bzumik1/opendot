@@ -4,7 +4,7 @@ use crate::core::journal::{Manifest, MtdInfo, Part};
 use crate::core::od1::{Mtd, Od1};
 use crate::core::plan::Plan;
 use crate::core::store::{Store, digest_source};
-use crate::core::ubi::{Geometry, RawSource};
+use crate::core::ubi::{Geometry, IdmeCheck, RawSource, compare_idme};
 use std::sync::Mutex;
 
 const MANIFEST: &str = "backup/manifest.json";
@@ -329,6 +329,26 @@ impl RawSource for BackupUbi<'_> {
         }
         Ok(data[start..start + length].to_vec())
     }
+}
+
+pub fn identity_check(
+    plan: &Plan,
+    od: &mut Od1,
+    store: &Store,
+    manifest: &Manifest,
+    peb: u32,
+) -> Outcome<IdmeCheck> {
+    let peb = u64::from(peb);
+    let read = od.nand(
+        plan.device.ubi_mtd as u32,
+        peb * plan.limits.peb as u64,
+        plan.limits.peb as u64,
+    )?;
+    let now = od.get("chunk", read.size, &read.sha256, &mut |_| {})?;
+    od.remove("chunk")?;
+    let raw = Geometry::of(plan).raw_peb();
+    let dump = ubi_source(plan, store, manifest)?.read(peb * raw as u64, raw)?;
+    compare_idme(plan, &dump, &now)
 }
 
 pub fn ecc_offsets(plan: &Plan, manifest: &Manifest) -> Vec<u64> {
