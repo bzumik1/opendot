@@ -264,6 +264,8 @@ Before forking it also opens `/sys`, which stays usable after `switch_root`, and
 
 There is no NTP, Bluetooth stack or audio daemon. The update programs are in the image only with `OPENDOT_OTA=1` ([ota-device.md](ota-device.md)).
 
+`S41wifi` measures its waits for `wlan0` and for the association on `/proc/uptime` and looks every 100 ms for the first 20 s, then once a second. `tools/test-wifi-start.sh` measures them with stubbed Wi-Fi tools.
+
 ## Sizes
 
 Historical measurements recorded at `b446564` without local settings. For the later build at `04a71a7`, see [integration checks](cannoli-integration-20261219.md).
