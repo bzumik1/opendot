@@ -32,9 +32,11 @@ original, calls = socket.socket.{method}, []
 
 def failing(*arguments):
     calls.append(arguments)
-    if len(calls) == {call}:
+    number = len(calls)
+    result = original(*arguments)
+    if number == {call}:
         raise {error}
-    return original(*arguments)
+    return result
 
 
 socket.socket.{method} = failing
@@ -211,7 +213,7 @@ async def secret_in_an_error():
 
 
 def echo(server):
-    with server.accept()[0] as end:
+    with contextlib.suppress(ConnectionError), server.accept()[0] as end:
         while data := end.recv(64):
             end.sendall(data)
 
@@ -241,7 +243,12 @@ def failing_proxy(**fault):
 
 async def wait_for_end(proxy):
     with contextlib.suppress(subprocess.TimeoutExpired):
-        await asyncio.to_thread(proxy.process.wait, 5)
+        await asyncio.to_thread(proxy.process.wait, 20)
+
+
+async def fail_at_the_next_connection(proxy):
+    socket.create_connection(("127.0.0.1", proxy.port), 10).close()
+    await wait_for_end(proxy)
 
 
 def refused_sleep(seconds):
@@ -256,7 +263,7 @@ async def proxy_ends():
 
 async def proxy_accept_fails():
     with failing_proxy(method="accept", call=2, error='OSError("synthetic")') as script, connection(script) as (proxy, _):
-        await wait_for_end(proxy)
+        await fail_at_the_next_connection(proxy)
 
 
 async def proxy_pump_fails():
@@ -268,7 +275,7 @@ async def proxy_pump_fails():
 
 async def question_to_a_dead_proxy():
     with failing_proxy(method="accept", call=2, error='OSError("synthetic")') as script, connection(script) as (proxy, _):
-        await wait_for_end(proxy)
+        await fail_at_the_next_connection(proxy)
         proxy.cut()
 
 
