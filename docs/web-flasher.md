@@ -11,19 +11,48 @@ There are two ways to use it, with one page and one plan:
 | Direct mode | `web-flasher/`, a static page | Chrome or Edge, through WebUSB, Web Serial and Web Bluetooth |
 | Companion | `tools/opendot-flasher/`, one Rust program | the program; any browser shows the same page from `http://127.0.0.1` |
 
+## Two ways through the installation
+
+| | Simple installation | Expert mode |
+|---|---|---|
+| For | an Echo Dot 5th generation with its original software, new or used | the bench, updates of an Echo that already runs OpenDot |
+| Person does | four steps, no files, four times unplug and plug in | every single step, chooses every file |
+| Language | Czech and English | English |
+| Where | companion only | companion and direct mode |
+| State | `simple.json` in the session folder | `session.json` in the session folder |
+
+The program opens in the simple installation. "Expert mode" in the header leads to the other one, as long as the simple installation has written nothing. Each of the two refuses a session folder of the other.
+
+**The simple installation is switched off for real Echos.** It installs only a release that is signed by a key in `releaseKeys` of `web-flasher/shared/plan.json`, and that list is empty. The page then says that there is no official release yet, and no action touches USB, serial or the network. [What must be shown first](#before-a-release-key-is-added) comes before any key. The [demo](#demo) shows the whole way.
+
 ## Before you start
 
 You need all of this. The tool cannot do any of it for you.
 
-- An Echo Dot 5th generation, opened, with its service USB pads wired to a USB data cable. This is a one-time hardware job.
-- A unit that is **already unlocked** and can start the OpenDot U-Boot from RAM with your own method. That U-Boot shows up as fastboot `18d1:4ee0` ([mainline U-Boot](mainline-uboot.md)).
+- An Echo Dot 5th generation, opened, with its service USB pads wired to a USB data cable. This is a one-time hardware job. Without the soldered cable, for example over Wi-Fi or from Fire OS alone, the tool cannot help.
+- A computer on mains power, and about 4 GB of free space; better also a second disk for a copy of the backup.
+
+Expert mode also needs:
+
+- A unit on which the OpenDot U-Boot already runs from RAM. It must show up as fastboot `18d1:4ee0` ([mainline U-Boot](mainline-uboot.md)).
 - A working OpenDot baseline in slot A with SSH, and OpenDot U-Boot in both copies. A unit with stock software gets "not supported" and no write.
 - The flasher image of the USB flasher kit, the U-Boot file or the stamped pair of U-Boot files, a release folder with `SHA256SUMS`, and the signed list `approved`.
-- A computer on mains power with sleep switched off, and about 2 GB of free space; better also a second disk for a copy of the backup.
 
-### No bypass
+### What it uses to reach the Echo
 
-The tool contains no BootROM exploit, no secure boot bypass, no vendor download agent and no SLA code, and it does not point to any. It uses open interfaces only: fastboot of our own U-Boot, a serial console of our own flasher, and Bluetooth LE. If your Echo is not unlocked yet, stop: this tool does not help you.
+The program contains no BootROM exploit, no secure boot bypass, no vendor download agent and no SLA code, and it does not point to any. It uses three interfaces:
+
+- the USB window that the BL2 of the factory opens for a moment at power-on (`0e8d:2000`), to load our own U-Boot into the memory of the Echo ([the loader](#the-bl2-usb-loader)),
+- fastboot of that U-Boot (`18d1:4ee0`),
+- the serial console of our own flasher (`0525:a4a7`).
+
+What is shown and what is not, in the terms of [mainline U-Boot](mainline-uboot.md):
+
+| | |
+|---|---|
+| Shown on a bench unit | The BL2 of the factory ran our U-Boot, over USB and from the NAND. |
+| Read in the files | The stock `uboot_a` FIT has no `/signature` node. |
+| Untested on hardware | Everything in this directory: the Rust loader, the simple installation, the single session, the U-Boot files that CI packs, and a fresh factory Echo. |
 
 ## Quick start
 
@@ -33,7 +62,7 @@ The tool contains no BootROM exploit, no secure boot bypass, no vendor download 
 tools/opendot-flasher/install.sh --demo
 ```
 
-This opens the whole installer with a simulated Echo ([Demo](#demo)). It uses no USB, serial port or Bluetooth.
+This opens the whole installer with a simulated Echo ([Demo](#demo)). It uses no USB, serial port or Bluetooth. `--lang cs` or `--lang en` sets the language; without it the page follows the browser, and the header has a switch.
 
 ### Companion (recommended, every browser)
 
@@ -48,6 +77,8 @@ The program opens the page in the default browser and prints its link. `--no-ope
 For a real installation prefer the companion over the direct mode: it goes on when the tab sleeps or closes, it writes files with `fsync`, and it needs nothing from the browser.
 
 ### Direct mode (Chrome or Edge on a computer)
+
+Expert mode only.
 
 ```sh
 cd web-flasher
@@ -79,9 +110,72 @@ Some answers have to be typed in full, so that Enter alone never does something 
 | `NO CONTROLLER` | keys | make every key here |
 | `GO BACK` | way back | bring the old software back |
 
-While `serve` runs, Enter in its terminal shows a new link with a fresh code, for example for another browser. The same is needed after the page was loaded again: the code works once, so the page then has no connection and says how to get the new link. It never falls back to the direct mode.
+While `serve` runs, Enter in its terminal shows a new link with a fresh code, for example for another browser. The same is needed after the page was loaded again: the code works once, so the page then has no connection and says how to get the new link; the app opens a new page when its icon is started again. It never falls back to the direct mode.
 
-### The session
+### The simple installation
+
+| Step | The person | The program |
+|---|---|---|
+| 1. Check | ticks six points | downloads the release and checks its signature, sizes and SHA-256 |
+| 2. Connect | unplugs and plugs in (1) | sends our U-Boot through the BL2 window, starts the flasher from RAM, checks the watchdog, the flash layout and the cable |
+| 3. Back up | one click; second copy or a separate "continue with one copy" | reads the whole NAND twice, checks that this Echo is a [known one](#which-echo-is-accepted) and saves seven volumes; the UBI of the Echo is not attached yet |
+| 4. Install | Wi-Fi, one confirmation; unplugs and plugs in (2), (3) and (4) | compares the volumes with the Echo and has it accept the way back, all before the first write; settings, slot B, slot A, proof of every volume, dry run of the new start, both U-Boot copies, proof; then the first start from the flash and its check |
+
+Leave the USB cable connected all the time. While something is written the page says "Do not disconnect anything". Each unplugging is asked for by the page, with a countdown of 10 seconds. The countdown runs only while the Echo is really gone from USB; if it shows up too early, the page asks to unplug it again. An unplugging after an error comes on top of the four.
+
+**Wi-Fi is needed.** OpenDot 1.0 does not start without a Wi-Fi profile, so the page asks for it before it writes. The program derives the key of the network from the password on the computer. Only that key goes to the Echo and into the session folder; it still opens this Wi-Fi, so the folder is a secret. A second copy of the backup receives the same Wi-Fi profile and the access keys of the Echo before the installation writes, because without them it could not bring the original software back after the first disk failed. Protect both copies and give them to nobody; the page says so before it copies.
+
+**Proof of the start.** The program makes the login key and the host key of the Echo in advance. After the fourth plugging in it asks the Echo over the home network and compares slot, start reason, record, system, U-Boot and network address with the release. Then it starts slot A once for a trial and sees slot B come back. This takes up to about half an hour, and the key for Home Assistant can be used meanwhile: it is shown when you ask for it. The results are kept apart: "OpenDot is running", "installed, the reserve copy was not checked", "could not verify that OpenDot started", "running, but Home Assistant may not find it" and "could not confirm the return to the normal system". A missing answer never counts as a successful start. While the check of the reserve still runs, the page says so and asks to leave both cables connected; "OpenDot is running" without a remark comes only after it. Until then the page shows the key, but neither the steps for Home Assistant nor the way back.
+
+**Way back.** Once writing has begun, "Return the original software" is offered whenever the program can stop safely, so not while it works. It writes the seven saved volumes and removes the settings of OpenDot. If the Echo has started from its flash since the backup, the whole NAND is first read again into a folder of its own and checked. The program shows that the bytes are back; it does not see Fire OS start.
+
+If the computer or its disk failed, the second copy can do the same from another computer. Copy its folder to a private place on that computer first, then start `opendot-flasher serve --session FOLDER` with the copied folder. Such a session can only bring the original software back; it never installs.
+
+**After a stop.** The page says in one sentence what happened and offers one next step; the code of the error is under "Details". After an interrupted write it offers "Try again" first and asks not to unplug an Echo that still has power; "The Echo already lost power" asks a second time. A page that lost its link frees the browser for a new link, and a page that another tab replaced says where to go on.
+
+**What does not work after it.** No voice control and no sound yet ([status](../README.md#status)). The simple installation makes no update keys, so later updates need the USB cable.
+
+#### Which Echo is accepted
+
+The backup decides, not the person. Before anything is written, `src/core/identify.rs` compares the dump with the software that OpenDot was tested with: partition table, equal BL2 copies and their version, `tee`, `scp`, `mcupm`, the U-Boot kind, anti-rollback version 2 in both copies, `misc`, both volume tables and a complete identity volume with a network address. Any difference is a stop with "Nothing was changed". After the UBI of the Echo is attached for the first time, still before the first write, the seven saved volumes are compared with the Echo again, and `userdata` must hold no folder of TECHO5 or OpenDot.
+
+#### The BL2 USB loader
+
+`src/core/bl2usb.rs` speaks the plain download protocol of the window at `0e8d:2000`: handshake, address, length, data, checksum, jump. It sends only one image, the `ram-uboot` of the signed release, only to the fixed address `0x200000`, and only after its SHA-256, its FIT header and `anti-rollback-version` 2 were checked. The window is open for about half a second after power-on, so the program waits for the port before the power is connected. Only the first greeting is searched for in what the port sends; every later answer must be exact, and any other byte stops the transfer. If it misses the window, the Echo starts from its flash as usual and the page asks to try again.
+
+#### The signed release
+
+`release.json` names every file with role, size and SHA-256, a serial number, the approver key of the package and what the signer checked; `release.sig` is its Ed25519 signature. The program
+
+- takes only HTTPS from the releases of this repository, with the system `curl`,
+- accepts only keys of `releaseKeys`, and no serial lower than `releaseSerial` or the highest one seen on this computer,
+- compares every file again at the moment it is used,
+- keeps the release in the session folder, so that the way back needs no network.
+
+The demo has a key of its own, which the real program does not know.
+
+#### Before a release key is added
+
+An independent review of the hardware risk, with these results from a bench unit:
+
+1. The RAM image, the USB loader and the anti-rollback behaviour, reviewed and shown on a locked factory unit.
+2. Repeated reliable starts through the window, the identity of the flasher, the watchdog, detached UBI, transfer checks and recovery after a missed window.
+3. Two equal full reads, the identification, the comparison of the seven volumes, a checked independent backup and the accepted way back.
+4. The complete way back with exactly the released flasher and tools, including `userdata`, removal of the access and a working start of the original software.
+5. Every signed FIT configuration verified against the packed pair and system, acceptance by the loader, the dry run and the read-back.
+6. Interrupted writes, restart of the program, loss of cable and power, stale sessions and a wrong unit.
+7. Three cold starts of slot B, the trial of slot A, the return to B by itself and a later cold start of B; kernel, guard, network address, SSH identity, encrypted API, microphones and speaker limits.
+8. The whole installation with its four plug cycles again, with the program as it is distributed.
+
+### The app for macOS
+
+```sh
+tools/opendot-flasher/install.sh --app
+```
+
+makes `OpenDot.app` in `~/Applications` from this checkout. A double-click starts the program without a terminal and opens the page; a second one opens the page again. The program ends after 30 minutes without a page, never while it works or a write is open. The app is not signed by a registered developer and is meant for the computer that built it.
+
+### The expert session
 
 1. **Hardware and safety.** Checklist, a check of this computer and browser, and a first report from the running Echo.
 2. **Connect.** Read-only fastboot checks, then the flasher image starts from RAM.
@@ -96,7 +190,7 @@ You can stop at any point where no write runs. The state is in the session folde
 
 ### Help and recovery
 
-The button at the top of every page opens a page that says what has been written so far, what to do for each thing you may see (the tool stopped, the Echo lost its power, it does not start, copy B started, the page was closed, the Echo is not found), and what this tool cannot repair. As soon as a way back exists, it leads there with one more click.
+This part is about the expert mode; the simple installation has a short help of its own, which opens beside the step. The button at the top of every page opens a page that says what has been written so far, what to do for each thing you may see (the tool stopped, the Echo lost its power, it does not start, copy B started, the page was closed, the Echo is not found), and what this tool cannot repair. As soon as a way back exists, it leads there with one more click.
 
 The companion looks every 1.5 seconds which of the two devices is on USB, U-Boot (`18d1:4ee0`) or the flasher (`0525:a4a7`). It only reads the list of the system and opens nothing. The page shows the result next to the connect button. It is a hint and no proof: a device in U-Boot can be another one. If a write was interrupted, the page therefore always offers the connection to the running flasher first, also when it sees U-Boot. A new start of the flasher is one level deeper and needs your confirmation that this Echo was without power or was restarted by you. The help page advises to cut the power only when no write can be running and nothing half written is known.
 
@@ -141,9 +235,21 @@ The journal is kept in the storage of this browser (IndexedDB) after every chang
 
 ## Demo
 
-`opendot-flasher --demo` runs the real program, page, server and engine with an Echo that exists only in memory. It makes its own backup, release and keys in a new folder under the temporary directory and removes that folder at the end. The program cannot open a USB device, a serial port or Bluetooth in this mode, and `--demo` refuses every option that names a file or a session. A line at the top of the page says that it is a demo, and the session report says so too.
+`opendot-flasher --demo` runs the real program, page, server and engine with an Echo that exists only in memory. It makes its own backup, release and keys in a new folder under the temporary directory and removes that folder at the end. The program cannot open a USB device, a serial port or Bluetooth in this mode, and `--demo` refuses every option that names a file or a session. The page always says that the Echo is simulated, and the session report of the expert mode says so too.
 
-Where a real session needs your files or an answer from the Echo, a button gives the sample. "Try another situation" chooses what goes wrong next: the power fails in the middle of a write, a write reads back wrong, or the Echo starts copy B of U-Boot. It also starts the demo again with an Echo that this tool refuses: one with the stamped U-Boot, or one that begins with copy B.
+The demo starts with the simple installation, in Czech with `--lang cs`. The box "Demo" under the card starts it again with a fault and at another speed:
+
+| Fault | What the page must do |
+|---|---|
+| The Echo is plugged in too late | say that it did not start from the computer, and try again |
+| The USB cable comes loose | stop during the backup and during a write, and go on after each |
+| The power fails | ask twice whether the power is off, then finish the interrupted write |
+| The Echo has other software | stop before the first write and say that nothing was changed |
+| OpenDot does not start | not call it a success, and offer the original software |
+
+At speed 1 the whole way takes about three minutes; 10 and 60 are for tests. "Return the original software" works in the demo too.
+
+In expert mode a button gives the sample wherever a real session needs your files or an answer from the Echo. "Try another situation" chooses what goes wrong next: the power fails in the middle of a write, a write reads back wrong, or the Echo starts copy B of U-Boot. It also starts the demo again with an Echo that this tool refuses: one with the stamped U-Boot, or one that begins with copy B.
 
 The demo shows the steps and the texts. It proves nothing about a real Echo, and its speed says nothing about a real installation.
 
@@ -160,11 +266,11 @@ The demo shows the steps and the texts. It proves nothing about a real Echo, and
 
 Phones are not supported in either mode. On macOS all suites below have run, with the simulator in place of the Echo; the USB, serial and Bluetooth parts have not met a device there. The first use of Bluetooth makes macOS ask for a permission for the terminal program that started the companion.
 
-The released image does not start the [Improv service](improv-ble.md) yet, so the Wi-Fi step is optional and says so.
+The simple installation needs the companion. It puts the Wi-Fi profile into the settings of the Echo over USB and does not use Bluetooth; the companion refuses Bluetooth while the simple page is shown. The released image does not start the [Improv service](improv-ble.md) yet, so the Wi-Fi step of the expert mode is optional and says so. The check of the start uses the system `ssh` over the home network and has not met an Echo.
 
 ## The plan
 
-[`web-flasher/shared/plan.json`](../web-flasher/shared/plan.json) is the only place that holds the order. The TypeScript engine (direct mode) and the Rust engine (companion) both read it. A session is one position in that list; only the step at that position can run, and neither engine has a way to skip one. Every request names the position it was made for, so a late click or a second tab cannot run the next step.
+[`web-flasher/shared/plan.json`](../web-flasher/shared/plan.json) is the only place that holds the order of the expert mode; the simple installation has an engine of its own in `src/core/simple` of the companion, with the same gates and its own journal. The TypeScript engine (direct mode) and the Rust engine (companion) both read it. A session is one position in that list; only the step at that position can run, and neither engine has a way to skip one. Every request names the position it was made for, so a late click or a second tab cannot run the next step.
 
 | Steps | What happens | What must hold to go on |
 |---|---|---|
@@ -253,7 +359,7 @@ The gate is not a flag. Before the first device command that can write, and at e
 
 Next, the tool takes the UBI volumes out of the raw dump on the computer and builds all files of a rollback: both U-Boots, both boot images, both systems, the saved `cache` and two records. If `opendot-flash rollback` would refuse one of them, nothing is ever written. After the first attach, all 17 volumes on the Echo must equal those files, before anything is mounted. This also proves that the backup belongs to this unit. After every new connection the identity volume is read again before the first command that writes, also in a rollback, so a swapped cable cannot send files to another Echo. The same hash goes to `opendot-flash attach`, which refuses every write until it has found that identity itself. This fingerprint names one unit, so the page, the log and the error texts never show it; it is only in the session folder.
 
-You are asked for a second copy on another disk. To go on without one, type `ONE COPY`. The second folder also receives the session file, the new U-Boot and the saved settings as they come, so that it can be opened as a session of its own and go back if the first disk fails. A browser forgets the second folder when the page is reloaded, and the companion knows only the folder given with `--copy-to`. Until the keys are written the installation therefore stops with `E_COPY` when the second folder is missing or cannot be written: choose it again, or type `ONE COPY`. In the page this only gives up the second copy; the confirmations before the first write are still asked. The tool first checks that the folder belongs to this session and holds the same backup, and writes nothing into any other folder. Then it looks for every file of the backup and of the way back in that folder and compares the size. A file that is missing or cut off, also the list `SHA256SUMS`, is copied again from the first folder, but only if the first one still has its right hash, and the new copy is hashed. A file of the right size is not hashed again here, because that would read 565 MB at every choice; the copy step and opening the folder as a session of its own do hash everything. Later steps and the way back go on without it.
+The expert mode asks you for a second copy on another disk; the simple installation has its own step for it and a confirmation without typing. To go on without one, type `ONE COPY`. The second folder also receives the session file, the new U-Boot and the saved settings as they come, so that it can be opened as a session of its own and go back if the first disk fails. A browser forgets the second folder when the page is reloaded, and the companion knows only the folder given with `--copy-to`. Until the keys are written the installation therefore stops with `E_COPY` when the second folder is missing or cannot be written: choose it again, or type `ONE COPY`. In the page this only gives up the second copy; the confirmations before the first write are still asked. The tool first checks that the folder belongs to this session and holds the same backup, and writes nothing into any other folder. Then it looks for every file of the backup and of the way back in that folder and compares the size. A file that is missing or cut off, also the list `SHA256SUMS`, is copied again from the first folder, but only if the first one still has its right hash, and the new copy is hashed. A file of the right size is not hashed again here, because that would read 565 MB at every choice; the copy step and opening the folder as a session of its own do hash everything. Later steps and the way back go on without it.
 
 ### Your settings
 
@@ -283,7 +389,7 @@ If a U-Boot copy is torn, the page says **keep the power on**. Do not restart th
 | Without updates | `api.key` only | no; a later change needs USB again |
 | Make every key | all pairs; type `NO CONTROLLER` | not with today's controller, which always makes its own keys |
 
-Random bytes come from `crypto.getRandomValues` or from the operating system. In the companion, key files have mode `0600` in directories of mode `0700`. No key is in a log, an error text, the journal or a report, and no key leaves your computer except to the Echo over USB. The session folder must not be inside a git work tree.
+Random bytes come from `crypto.getRandomValues` or from the operating system. In the companion, key files have mode `0600` in directories of mode `0700`. No key is in a log, an error text, the journal or a report, and no key leaves your computer except to the Echo over USB and to the folder of a second copy. The simple installation also saves the Wi-Fi profile and the access keys on the disk of the second backup, if you choose one. Keep both backups private. The session folder must not be inside a git work tree.
 
 The Noise key for Home Assistant is shown once you ask for it on the last page, with a copy button. In every mode the release needs a signed list `approved` that names exactly the bytes to be written.
 
@@ -357,13 +463,16 @@ Before `fastboot boot` the tool reads `product`, `opendot-build`, `opendot-el` a
 - **DNS rebinding.** Every request, also for static files, must carry exactly `Host: 127.0.0.1:PORT`.
 - **Other web sites.** `Origin` must be exactly the own address when it is present, and it must be present on every `POST` and WebSocket. A foreign `Sec-Fetch-Site` is refused, except for opening the page itself, which the launcher does from a local file. No CORS header is ever sent.
 - **Page.** `Content-Security-Policy` with `default-src 'self'` and `connect-src 'self' ws://127.0.0.1:PORT`, no frames, no inline code, trusted types; `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`, `Cross-Origin-Opener-Policy` and `Cross-Origin-Resource-Policy: same-origin`, `Cache-Control: no-store`.
-- **One page at a time.** A second page with the token takes over; the first one says so. Every page gets an identifier of its own, and an upload must name the page that holds the session. An upload that still runs when another page takes over, or when its page goes away, is broken off and leaves nothing behind. The new page gets its first picture of the session only after that.
+- **One page at a time.** A second tab of the same browser is refused by a lock of the browser and says that the installation is open elsewhere. A page that authenticates in another way, for example in another browser with a fresh link, takes over; the first one says so. Every page gets an identifier of its own, and an upload must name the page that holds the session. An upload that still runs when another page takes over, or when its page goes away, is broken off and leaves nothing behind. The new page gets its first picture of the session only after that.
+
+- **Closing the program.** The app takes a request to quit from the page that holds the session only, and refuses it while an action runs or waits.
+- **Keys of the simple installation.** The login key, the host key and the key for Home Assistant are made on the computer and kept in the session folder with mode `0600`. The folder of a second copy receives them too. The program accepts only the host key that it made itself, and `ssh` reads no settings of yours.
 
 A program that runs as you on the same computer is outside of this protection: it could use the USB device without us.
 
-**No telemetry.** Neither mode sends anything to the internet. The build fails if the page contains an external address, and a hosted build forbids every connection with `connect-src 'none'`. The session folder holds secrets and an image of your Echo: do not share it.
+**No telemetry.** Neither mode sends anything about you or the Echo. The companion downloads the signed release from the releases of this repository; the page itself never connects to the internet. The build fails if the page contains an external address, and a hosted build forbids every connection with `connect-src 'none'`. The session folder holds secrets and an image of your Echo: do not share it.
 
-The Wi-Fi name and password go over the air in plain form, as the Improv standard defines it. The Echo accepts them only while its setup window is open and after a press on its action button. Both modes offer only a device whose Bluetooth name starts with `OpenDot`. Chrome asks you to choose it. The companion looks at all devices again twice a second for up to 60 seconds, because a name often arrives later than the service, shows the name it connected to and stops if it finds two. A name proves nothing about a device, so do this step at home, near the Echo.
+The simple installation does not use Bluetooth. In expert mode the Wi-Fi name and password go over the air in plain form, as the Improv standard defines it. The Echo accepts them only while its setup window is open and after a press on its action button. Both modes offer only a device whose Bluetooth name starts with `OpenDot`. Chrome asks you to choose it. The companion looks at all devices again twice a second for up to 60 seconds, because a name often arrives later than the service, shows the name it connected to and stops if it finds two. A name proves nothing about a device, so do this step at home, near the Echo.
 
 ## Tests
 
@@ -386,9 +495,10 @@ cd ../../web-flasher
 npx playwright install chromium firefox webkit
 npx playwright test -c playwright.companion.config.ts companion.ts
 npx playwright test -c playwright.companion.config.ts --workers=3 demo.ts
+npx playwright test -c playwright.companion.config.ts --workers=3 guided.ts
 ```
 
-The page must be built before the program, because the program carries it. The last two commands drive the companion's own page in three browsers. `demo.ts` clicks through the program itself with `--demo`: the whole installation, the help page, a power cut in the U-Boot pair, copy B, the refused Echos, a dropped folder that cannot be read, a forced end and a page that is loaded again; `OPENDOT_FLASHER` names another build of it. In Chromium it also leaves pictures of every state, light, dark and 360 pixels wide, in the folder `OPENDOT_SHOTS`. The example `simulated_echo` is the real server and engine with the simulator in place of the USB devices; `OPENDOT_SIMULATED_ECHO` names another build of it. WebKit reports a blocked inline style for every `<select>` a page creates under `style-src 'self'`, also for a bare one. The element looks the same with and without the policy, so the policy stays strict. In WebKit the test accepts exactly this report, and one console message for each. Playwright 1.64 also sometimes never returns from choosing a folder in WebKit (16 of 2000 calls on a bare page), although the page already has the files. There the test stops waiting for that call after 10 s, and the page must still say that the files were read.
+The page must be built before the program, because the program carries it. The last three commands drive the companion's own page in three browsers. `guided.ts` clicks through the simple installation of `--demo` in both languages: the whole way with the way back, and each fault of the table above. With `OPENDOT_SHOTS_DIR` it leaves pictures of the screens it meets there, and `shots.spec.ts` of the main suite leaves one of every screen. `demo.ts` clicks through the program itself with `--demo`: the whole installation, the help page, a power cut in the U-Boot pair, copy B, the refused Echos, a dropped folder that cannot be read, a forced end and a page that is loaded again; `OPENDOT_FLASHER` names another build of it. In Chromium it also leaves pictures of every state, light, dark and 360 pixels wide, in the folder `OPENDOT_SHOTS`. The example `simulated_echo` is the real server and engine with the simulator in place of the USB devices; `OPENDOT_SIMULATED_ECHO` names another build of it. WebKit reports a blocked inline style for every `<select>` a page creates under `style-src 'self'`, also for a bare one. The element looks the same with and without the policy, so the policy stays strict. In WebKit the test accepts exactly this report, and one console message for each. Playwright 1.64 also sometimes never returns from choosing a folder in WebKit (16 of 2000 calls on a bare page), although the page already has the files. There the test stops waiting for that call after 10 s, and the page must still say that the files were read.
 
 Both engines must understand the same session folder. The first command leaves one that the TypeScript engine made, the others open it with the Rust engine, once with a single U-Boot file and once with a pair:
 
