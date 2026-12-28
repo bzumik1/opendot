@@ -28,8 +28,10 @@ cleanup() {
     fi
 }
 trap cleanup EXIT
+user=$(id -u):$(id -g)
+if docker info --format '{{json .SecurityOptions}}' | grep -q rootless; then user=0:0; fi
 guest=$(docker create -i --pull=never --network=none --cpus 1 --memory 1800m \
-    --read-only --tmpfs /run:size=128m --cap-drop ALL --security-opt no-new-privileges --user 0 \
+    --read-only --tmpfs /run:size=128m,mode=1777 --cap-drop ALL --security-opt no-new-privileges --user "$user" \
     -e LIMIT="$limit" -e GROUP="$group" -v "$root:/root-ro:ro" -v "$kernel:/Image:ro" \
     --entrypoint nice "$image" -n 19 sh -euc '
     (cd /root-ro && find . | LC_ALL=C sort | cpio -o -H newc --quiet --reproducible -R 0:0 > /run/initrd)

@@ -203,10 +203,11 @@ Some logs of passing checks held binary bytes, also after the final `PASS`, with
 - each line is one write and one flush under one lock;
 - an agent is stopped in one place: kill, wait, read its log to the end. Before, its last lines could miss the check that no key is in the log;
 - `PASS` is the last thing printed, after the event loop and its threads are gone. An agent that panicked or ended by itself, an agent log that is not text, a failed thread and an asyncio task whose exception nobody read now fail the run. The damaged bytes are counted, not printed;
+- the loopback proxy of the checks with a stalled or lost connection is a process of its own, so the check cannot see its threads. A thread that fails there ends the proxy with status 1. Before `PASS` the proxy has to be running still and to end with status 0 within 10 s once its input closes; anything else fails the run;
 - a failed check with a running agent stops it and ends, instead of waiting for it forever.
 - a URL in any line, traceback or reason of a failure is replaced by `<URL>`, because the URLs of spoken answers carry tokens; failure messages do not quote the agent's log.
 
-`python -I tools/check_run_test.py` covers this without an agent: whole lines from two threads into a slow pipe, the full log of a killed agent, and the exit status, reason and last line of fourteen endings. It fails in 5 of 5 runs with `print`, and likewise without each of: the wait for the log, the asyncio handler, the thread handler, the exit status check, the final check for faults and the stop of agents left running. Without the lock alone it passes: the flush per line is enough in 3.11.2, the lock only spares relying on that.
+`python -I tools/check_run_test.py` covers this without an agent: whole lines from two threads into a slow pipe, the full log of a killed agent, and the exit status, reason and last line of 23 endings, among them the real proxy with a failure put into its accepting thread and into one that carries data. It fails in 5 of 5 runs with `print`, and likewise without each of: the wait for the log, the asyncio handler, the thread handler, the exit status check, the final check for faults, the stop of agents left running, the exit of the proxy after a failed thread and the check of its status. Without the lock alone it passes: the flush per line is enough in 3.11.2, the lock only spares relying on that.
 
 The repeated runs found two races of their own, both hidden on an idle machine:
 
