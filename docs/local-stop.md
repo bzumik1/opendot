@@ -100,7 +100,7 @@ The dismissal does not wait for the network. If a client is connected, Home Assi
 
 - A wrapper around the player's `Sink` copies each accepted block into preallocated storage for more than 1 s, with the job's kind. The storage is a lock-free ring with one writer and one reader, so the wrapper never waits; if it cannot store a block it marks a gap. It is built only with `--local-stop`.
 - The capture thread converts and scores the reference of speech and media, at most 40 ms of it per 10 ms of input. Blocks of the melody are not scored.
-- A reference score at or above the lowest cutoff refuses hits of the microphone for the next 2 s. A block is written at most the 160 ms of the output buffer before it sounds, also after an underrun, and a hit comes within about 0.3 s of the word; the rest is room for reverberation.
+- A reference score at or above 0.5, the model's own cutoff, refuses hits of the microphone for the next 2 s. It is lower than the cutoff for the microphone on purpose, because the room can raise the score of a word a little. Playing speech or music, that refuses hits 0.3 to 0.5 % of the time `[M]`. A block is written at most the 160 ms of the output buffer before it sounds, also after an underrun, and a hit comes within about 0.3 s of the word; the rest is room for reverberation.
 - A hit is also refused while the reference is not known: after a gap or a start, until that detector has passed its warm-up of 1 s, **and for 1 s more**. A word played at the end of the warm-up is suppressed in the reference but reaches the microphone's detector later, by at most the 160 ms of the buffer and the 0.3 s of a hit.
 - The reference must have been scored up to the time of the hit. Blocks that wait to be scored refuse it.
 - For `Ringing` both rules apply only if speech or media was written in the last 2 s. With the melody alone nothing can refuse the word.
@@ -135,7 +135,7 @@ Two constants, one for `Ringing` and one for `Speech` and `Media`. The rule was 
 - **By the rule both cutoffs are 242**, because no tested one meets target 6 or 8.
 - Target 1 is met in the quiet room (97.0 %) and missed in the pause of the melody (88.0 %). Targets 2 (54.0 %) and 3 are missed. Target 4 is met for the detector alone. Target 6 is missed (limit 3.1 per hour against 1), and target 8 (against 0.3) as well.
 - Target 5 is met at every cutoff: no hit in 32.6 hours of ringing with random room, level (100 to 20,000 RMS) and noise, limit 0.09 per hour. The highest score was 107, below the lowest cutoff. The Echo's own speaker distortion is not in it.
-- Target 7 is not measured: it depends on the reference veto, and there is no music in the test set.
+- Target 7 is met with the veto of the [reference](#not-hearing-itself) at 0.5: nothing got through in 40.7 hours of simulated playback (LibriSpeech 36.6, music clips of FSD50K 4.1; random room, level, noise and delay), limit 0.07 per hour. The microphone's detector had 10 hits, all in speech. With the veto at 242, as first designed, 3 of them would have stopped the playback. The music is little and the clips are short, and the speaker's distortion is not in it.
 - Lower cutoffs reach the recall and make many more false stops, so no cutoff repairs this. It needs a model trained against similar words and with the melody mixed in, by an open recipe like that of the [wake word](wake-word.md), and probably an echo canceller for the low ratios.
 
 ## Parts
