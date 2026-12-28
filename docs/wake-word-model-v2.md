@@ -513,7 +513,7 @@ From 27 December, 17:05 to 20:41 UTC, the training used a lock of its own beside
 
 ## A third round
 
-Joint view of both models on 28 December 2026. Nothing below has been started, and Jakub decides.
+Joint view of both models on 28 December 2026. Point 1 has been done since, with [the result below](#earlier-speech-and-noise-apart). Nothing else has been started, and Jakub decides.
 
 **No full training run now.** The likely causes, from the most to the least probable:
 
@@ -529,3 +529,34 @@ The order would be:
 4. **Then one run of T.** T-L serves for diagnosis only.
 
 If the development part fails again, the run stops again. Our joint guess, which is a judgment and not a calculation, is a chance of about 10 % that one more run of this kind meets all limits of the development part. It says nothing about the sealed test or about single languages. The diagnosis is cheap and worth doing; the long run is worth it only if the diagnosis points to something that can be fixed.
+
+### Earlier speech and noise, apart
+
+Point 1, run once on 28 December 2026 with [`crossed.py`](../tools/wake-word-train-v2/crossed.py), without training. The meaning of every outcome was written down first. The second model checked that plan and the script once and asked for four corrections, which were made before the run; it has not read the result.
+
+1,500 dry development words (146 pairs of voice and reader) and 998 similar phrases (136 pairs) were each rendered four times. The four share the word, its place, the room, the level, the noise floor and one peak gain. The added speech and noise follow the ranges of the timed panel. On that panel itself the scoring gave the recorded 440 misses for T 30k and 944 for stock. The fixed rule: an effect counts if its whole 95 % interval lies above 5 points. Missed words, in per cent:
+
+| Model and cutoff | Neither | Earlier speech | Noise | Both | Effect of speech, points | Effect of noise, points |
+|---|---:|---:|---:|---:|---:|---:|
+| **T 30k at 254 (primary)** | 11.9 | 22.7 | 23.7 | 36.7 | **11.9 (6.4 to 16.8)** | **12.9 (10.4 to 15.4)** |
+| T 60k at 254 | 8.8 | 19.0 | 17.1 | 29.8 | 11.4 (6.0 to 16.5) | 9.6 (7.3 to 12.1) |
+| T-L 30k at 254 | 7.3 | 16.6 | 16.6 | 28.3 | 10.5 (5.1 to 16.1) | 10.5 (8.8 to 12.4) |
+| T-L 60k at 254 | 3.2 | 12.7 | 10.5 | 21.3 | 10.2 (4.3 to 16.3) | 8.0 (6.7 to 9.2) |
+| Stock at 247 | 23.1 | 55.4 | 55.8 | 73.5 | 25.0 (21.1 to 28.2) | 25.4 (21.7 to 28.7) |
+| Round 2 at 179 | 5.5 | 8.3 | 13.2 | 17.1 | 3.4 (1.2 to 5.6) | 8.2 (5.6 to 10.5) |
+
+- **Both earlier speech and noise cost T 30k words, about equally** (outcome C of the plan). The difference between them is −1.0 point (−7.1 to 4.9), so no order is claimed.
+- They add up. The interaction is 2.3 points (−0.6 to 4.8), below the margin.
+- The halves agree: earlier speech costs 10.7 points without noise and 13.0 with it, noise 11.7 without earlier speech and 14.0 with it.
+- **Without either, T 30k misses 11.9 % (7.5 to 18.4).** Whether that is under 15 % stays open. The other three exports are under it with the whole interval. This arm still has rooms and a noise floor, and it is not the clear panel of point 3.
+- Weighed as the timed panel mixes them, the four give 27.6 % where the panel gives 29.3 %. The renders have no babble, and that agreement does not prove the effects.
+- Earlier speech lowers the hits on similar phrases too, for T 30k by 1.8 points (0.2 to 3.3). A hit by the midpoint of a word that is then missed is rare, at most 0.2 % in any arm.
+- The models are not at equal false accepts, so the rows do not rank them.
+
+**What it points to.** The [training sound of the second run](../tools/wake-word-train-v2/render.py) had no separate speech before the word: speech in the background ran through about a fifth of the altered renders, at least 3 dB below the word. Noise in it was mostly mild as well: 5 to 25 dB in 70 % of the altered renders, and −3 to 5 dB in 10 %. Where the timed panel adds noise, about a third of it lies in that lowest range. Round 2 did train with louder speech before half of its positives, in the range of the panel, and its loss to earlier speech is the smallest of the six. All this fits a gap in the rendering, but Round 2 also differs in design, data and cutoff, so it is a hypothesis. Only training can test it.
+
+**What it does not touch.** The second cause above, hits in ordinary speech, was not measured here. Words that are easier to find after speech could also bring more such hits. The judgment of about 10 % is therefore not raised.
+
+**The smallest next step, if Jakub wants one:** two short fits of T from the same seed, with the old rendering and with loud speech before half of the words and more loud noise. It would count as support only if both effects fall and the hits in development speech do not rise at the same share of missed words. Short fits cannot show that a full run would pass.
+
+This was one more look at the development part: six models at one cutoff each. No limit was changed, no model qualifies by it, and calibration and test stay closed. The words are synthetic, every clip starts a fresh detector, and nothing ran on an Echo.

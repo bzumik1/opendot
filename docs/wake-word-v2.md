@@ -9,7 +9,7 @@ This is the plan for a better wake word on the Echo Dot 5: a stronger detector o
 | Design, targets, licences | this page | fixed on 26 December 2026 |
 | Second opinion from Home Assistant | [wake-word-ha-nextgen.md](wake-word-ha-nextgen.md) | in the agent, off by default |
 | Offline bench | [wake-word-bench.md](wake-word-bench.md) | locked on 26 December 2026; calibration and test are sealed |
-| Training and results | [wake-word-model-v2.md](wake-word-model-v2.md) | two runs, **no model met the limits**; stopped on 28 December 2026, a third run needs Jakub's decision |
+| Training and results | [wake-word-model-v2.md](wake-word-model-v2.md) | two runs, **no model met the limits**; stopped on 28 December 2026; [earlier speech and noise both cost words](wake-word-model-v2.md#earlier-speech-and-noise-apart), and a third run needs Jakub's decision |
 | The agent's side of the new detector | [wake-word.md](wake-word.md#models-that-see-a-whole-window) | in the agent and the image build, off: no image contains such a model |
 | First run on an Echo and the comparison with Alexa | [wake-word-first-run.md](wake-word-first-run.md) | planned; waits for a unit and for Jakub |
 
