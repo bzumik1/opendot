@@ -16,3 +16,6 @@ lto = true
 codegen-units = 1
 opt-level = "s"
 panic = "abort"
+
+[profile.release.package.micprobe]
+opt-level = 3

@@ -10,6 +10,7 @@ scratch=$(mktemp -d "$work/.dropbear.XXXXXXXX")
 trap 'rm -rf "$scratch"' EXIT
 cross=$build/host/bin/aarch64-linux-
 cp -R "$build"/build/dropbear-* "$scratch/client"
+[ "$(grep -c DO_HOST_LOOKUP "$scratch/client/localoptions.h")" = 0 ]
 make -C "$scratch/client" -j2 OBJ_DIR=./labobj PROGRAMS=dbclient MULTI=0 \
     CC="${cross}gcc" AR="${cross}gcc-ar" RANLIB="${cross}gcc-ranlib" dbclient >"$scratch/client.log" 2>&1 || {
     tail -30 "$scratch/client.log" >&2
@@ -23,7 +24,8 @@ for name in usr/sbin/dropbear usr/bin/opendot-boot-observe lib/libc.so etc/passw
     file="$scratch/image/$name"
     [ -s "$file" ] && [ -f "$file" ] && [ ! -L "$file" ] || { echo "missing image file: $name" >&2; exit 1; }
 done
-grep -Fxq 'DROPBEAR_ARGS="-s"' "$scratch/image/etc/default/dropbear"
+grep -Fxq 'DROPBEAR_ARGS="-s -W 262144"' "$scratch/image/etc/default/dropbear"
+sh "$(dirname "$0")/../../buildroot/board/cannoli/check-dropbear.sh" "$scratch/image/usr/sbin/dropbear"
 [ "$(readlink "$scratch/image/usr/bin/dropbearkey")" = ../sbin/dropbear ]
 [ "$(readlink "$scratch/image/lib/ld-musl-aarch64.so.1")" = libc.so ]
 cp -a "$work/root-health" "$scratch/guest"

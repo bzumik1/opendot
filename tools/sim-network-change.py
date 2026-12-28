@@ -158,6 +158,7 @@ def main():
     args = parser.parse_args()
     command = shlex.split(args.ip)
 
+    ip(command, "link", "set", "lo", "up")
     ip(command, "link", "add", IFACE, "type", "dummy")
     ip(command, "link", "set", IFACE, "multicast", "on")
     ip(command, "link", "set", IFACE, "up")

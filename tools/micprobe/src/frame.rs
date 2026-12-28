@@ -140,25 +140,36 @@ impl Capture {
 
     pub fn from_s32le(bytes: &[u8], channels: usize, rate: u32) -> Parsed {
         let frame_bytes = channels * 4;
-        let frames = bytes.len() / frame_bytes;
-        let mut out = vec![Vec::with_capacity(frames); channels];
-        for f in 0..frames {
-            for (c, ch) in out.iter_mut().enumerate() {
-                let o = f * frame_bytes + c * 4;
-                ch.push(i32::from_le_bytes([
-                    bytes[o],
-                    bytes[o + 1],
-                    bytes[o + 2],
-                    bytes[o + 3],
-                ]));
-            }
-        }
+        let mut out = Vec::new();
+        Capture::decode_s32le(bytes, channels, &mut out);
         Parsed {
             capture: Capture {
                 rate,
                 channels: out,
             },
-            trailing_bytes: bytes.len() - frames * frame_bytes,
+            trailing_bytes: bytes.len() % frame_bytes,
+        }
+    }
+
+    pub fn decode_s32le(bytes: &[u8], channels: usize, out: &mut Vec<Vec<i32>>) {
+        let frame_bytes = channels * 4;
+        let frames = bytes.len() / frame_bytes;
+        out.resize_with(channels, Vec::new);
+        for channel in out.iter_mut() {
+            channel.clear();
+            channel.reserve_exact(frames);
+        }
+        let samples = bytes.as_chunks::<4>().0;
+        if channels == UL9_CHANNELS {
+            let lanes = samples.as_chunks::<UL9_CHANNELS>().0;
+            for (c, channel) in out.iter_mut().enumerate() {
+                channel.extend(lanes.iter().map(|lane| i32::from_le_bytes(lane[c])));
+            }
+        } else {
+            for (c, channel) in out.iter_mut().enumerate() {
+                let lanes = samples.chunks_exact(channels);
+                channel.extend(lanes.map(|lane| i32::from_le_bytes(lane[c])));
+            }
         }
     }
 

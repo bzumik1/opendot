@@ -37,8 +37,10 @@ fi
 raw=$(mktemp "$work/.serial.XXXXXXXX")
 trap 'rm -f "$raw"' EXIT
 result=0
+user=$(id -u):$(id -g)
+if docker info --format '{{json .SecurityOptions}}' | grep -q rootless; then user=0:0; fi
 docker run --rm --name "$name" --pull=never --network=none --cpus 1 --memory 1800m \
-	--read-only --tmpfs /run:size=128m --cap-drop ALL --security-opt no-new-privileges --user 0 \
+	--read-only --tmpfs /run:size=128m,mode=1777 --cap-drop ALL --security-opt no-new-privileges --user "$user" \
 	-v "$work/${LAB_ROOT:-root-pair}:/root-ro:ro" -v "$kernel:/Image:ro" \
 	-e GROUPS_ARG="$groups" -e LAB_LOGLEVEL="${LAB_LOGLEVEL:-3}" -e LIMIT="${LAB_TIMEOUT:-14400}" \
 	--entrypoint nice "$image" -n 19 sh -euc '

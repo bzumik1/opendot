@@ -68,6 +68,7 @@ def self_test():
         "10 % too fast": (timeline(94, speed=1.1),),
         "half speed": (timeline(94, speed=0.5),),
         "a break of 1 s": ([at + (at >= 1.0) for at in timeline(94)],),
+        "28 frames held for 0.9 s with a receiver that never stood still": (held_up(timeline(60), 0.064, 0.9),),
         "a receiver that stood still for 2 s": (timeline(94), 2.0),
     }
     yield from ((name, pace_fault(*case) is None) for name, case in good.items())
