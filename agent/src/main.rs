@@ -10,6 +10,7 @@ compile_error!("the satellite build takes no simulated ultrasound");
 #[cfg(not(test))]
 #[macro_use]
 mod log;
+mod alarms;
 #[cfg(all(
     feature = "announce",
     any(test, opendot_aloop, feature = "speaker-output")
@@ -317,6 +318,10 @@ const OPTIONS: &[(&str, &str)] = &[
     (
         "--timers memory|FILE",
         "Keep the voice timers of Home Assistant on the device: they count down, ring and light the ring without a connection. FILE holds them over a restart, memory does not. Sounds need --announce-source. Needs --voice.",
+    ),
+    (
+        "--alarms memory|FILE",
+        "Ring alarms that Home Assistant sets with the actions alarm_set, alarm_clear and alarm_time, also without a connection. FILE, which is not the timer file, holds them over a restart, memory does not. Off without it. Needs --timers.",
     ),
     (
         "--playback-disabled",
@@ -819,6 +824,17 @@ type Sounder = announce::Player;
 #[cfg(not(feature = "announce"))]
 enum Sounder {}
 
+fn keep_alarms(place: &str, timers: &timers::Timers) -> Result<(), String> {
+    let store = match place {
+        "memory" => None,
+        file => Some(alarms::Store::open(PathBuf::from(file))?),
+    };
+    let kept = if store.is_some() { "a file" } else { "memory" };
+    timers.enable_alarms(store, alarms::LIMIT);
+    eprintln!("alarms: kept in {kept}");
+    Ok(())
+}
+
 fn keep_timers(
     place: &str,
     voice: &Arc<voice::Voice>,
@@ -890,6 +906,7 @@ fn serve(args: &[OsString]) -> Result<(), String> {
     let mut playback_disabled = false;
     let mut options = Options::default();
     let mut timers = None;
+    let mut alarms = None;
     #[cfg(any(
         feature = "simulated-voice-input",
         all(feature = "satellite", opendot_ul9)
@@ -955,6 +972,7 @@ fn serve(args: &[OsString]) -> Result<(), String> {
             "--encryption-key-file" => key_file = Some(PathBuf::from(value)),
             "--voice" => voice = Some(value),
             "--timers" => timers = Some(value),
+            "--alarms" => alarms = Some(value),
             "--sensors" => sensors = Some(PathBuf::from(value)),
             "--room-temperature" => room_temperature = Some(PathBuf::from(value)),
             "--proc" => proc = Some(PathBuf::from(value)),
@@ -1149,6 +1167,12 @@ fn serve(args: &[OsString]) -> Result<(), String> {
     if timers.is_some() && config.voice.is_none() {
         return Err("--timers needs --voice".into());
     }
+    if alarms.is_some() && timers.is_none() {
+        return Err("--alarms needs --timers".into());
+    }
+    if alarms.is_some() && alarms == timers && alarms.as_deref() != Some("memory") {
+        return Err("--alarms needs a file of its own".into());
+    }
     if playback_disabled {
         eprintln!("playback is disabled, nothing is played");
     }
@@ -1224,6 +1248,10 @@ fn serve(args: &[OsString]) -> Result<(), String> {
         }
         _ => None,
     };
+    if let (Some(place), Some(timers)) = (&alarms, &timers) {
+        keep_alarms(place, timers)?;
+        config.alarms = Some(Arc::clone(timers));
+    }
     if let Some(root) = sensors {
         if let Some(mode) = ultrasound {
             let sources = presence::Sources {
@@ -1566,6 +1594,7 @@ mod tests {
             ("--simulated-speech", voice_input),
             ("--local-stop", wake),
             ("--timers", true),
+            ("--alarms", true),
             ("--playback-disabled", true),
             ("--output", output),
             ("--speaker-ceiling-dbfs", speaker),
@@ -1715,6 +1744,8 @@ mod tests {
             ("--ultrasound-presence", "needs --sensors"),
             ("--ultrasound-presence", "off without this option"),
             ("--timers", "needs --voice"),
+            ("--alarms", "needs --timers"),
+            ("--alarms", "off without it"),
             ("--playback-disabled", "takes no value"),
         ] {
             if let Some((_, text)) = meaning(flag) {
@@ -1737,6 +1768,20 @@ mod tests {
         let timers = keep_timers("memory", &voice, None).unwrap();
         assert_eq!(voice.features() & timers::FEATURE, timers::FEATURE);
         assert!(keep_timers("memory", &voice, None).is_err());
+        stop::Closing::close(&*timers);
+    }
+
+    #[test]
+    fn alarms_need_timers_and_a_file_of_their_own() {
+        let device = ["--mac", "02:00:00:00:00:01"];
+        let alone = [&device[..], &["--alarms", "memory"]].concat();
+        assert_eq!(refusal(&alone), "--alarms needs --timers");
+        let (voice, _) = synthetic_voice();
+        let timers = keep_timers("memory", &voice, None).unwrap();
+        assert!(!timers.has_alarms());
+        assert!(keep_alarms("/", &timers).is_err());
+        keep_alarms("memory", &timers).unwrap();
+        assert!(timers.has_alarms());
         stop::Closing::close(&*timers);
     }
 
