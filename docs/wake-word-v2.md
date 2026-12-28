@@ -93,7 +93,7 @@ The stock model has 60 KB and does 0.8 M multiplications a second.
 - **T and T-L get the same training.** T-L is taken only if it is better by the rule written below. It alone may use 256 KiB, which is the size the runtime accepts today.
 - **V is optional.** It is trained only if the trigger proposes nearly all real wake words (98 % clear, 95 % in noise), at most 30 candidates an hour, and at least half of the false ones are similar phrases. It stays only if it lowers the misses of the worst language by at least one percentage point, and misses no more of the Czech wake words and of those followed by the command at once.
 - **Every 40 ms** the trigger gives a score from 0 to 255. Alone, it accepts when the mean of three scores exceeds a cutoff. With Home Assistant's check agreed it may use a lower one, so that fewer people are missed and Home Assistant removes the extra false accepts. That needs at least 1.4 s (22,400 samples) of unbroken sound that this client may have, before the piece of sound being heard; with less, for example right after an unmute, the ordinary cutoff applies. The lower cutoff may light the ring for nothing at most twice an hour. If it does not find more wake words than the ordinary cutoff, it is not used.
-- **Another phrase** needs its own data and training, and nothing else: the phrase, its name and its cutoffs belong to the model's entry. Home Assistant's check also knows `hey_jarvis` and `hey_mycroft`.
+- **Another phrase** needs its own data and training. The detector and the agent take its name, phrase and cutoffs from the model's entry; the build, the bench and the test tools need changes ([list](#other-wake-words)). Home Assistant's check also knows `hey_jarvis` and `hey_mycroft`.
 
 **Alternatives considered.** BC-ResNet and MatchboxNet do well on short commands. BC-ResNet's normalisation per frequency band has no counterpart among the operators here, and its two-dimensional maps make the state between steps much larger. T takes from MatchboxNet what fits: separable convolutions over time with growing width. Transformers and recurrent layers cannot be compiled. A single large network that is always on would spend the processor time that the echo canceller needs.
 
@@ -277,7 +277,9 @@ It is a new set beside the present one, chosen from lists, checksums and duratio
 
 ### If a group turns out weak
 
-The present stage ends as it was planned, with its one reading of the sealed test. The multilingual development part is then scored. If a group with a verdict fails a limit there, another training round follows. It adds speech without the phrase in many languages (VoxPopuli, FLEURS and Multilingual LibriSpeech, never the speakers or days of the tests), the free sessions above, and similar phrases per language. Synthetic voices may help to train, but show nothing about a language. The ranking then uses the worst of all groups instead of the present three.
+The plan was to score the multilingual development part after the one reading of the sealed test. The second training ended before that: no model passed the development part, so the sealed test was not read. The multilingual development part was scored all the same, as a [diagnosis](wake-word-model-v2.md#second-run-development-verdict) that selects nothing. Its sealed test is untouched and is read only if a later model passes everything before it.
+
+A later training round adds what the diagnosis asks for: speech without the phrase in many languages (VoxPopuli, FLEURS and Multilingual LibriSpeech, never the speakers or days of the tests), the free sessions above that were not used yet, and similar phrases per language. Synthetic voices may help to train, but show nothing about a language. The ranking then uses the worst of all groups instead of the present three.
 
 ## Other wake words
 
@@ -286,7 +288,7 @@ Prepared on 28 December 2026, after the second training. Nothing was trained or 
 | Phrase | [Stock model](https://github.com/esphome/micro-wake-word-models/tree/40ff33f57f8fc6ad71a75ef085abbf742495b225/models/v2), Apache-2.0, trained for English | Checked by [Voice Support 0.4.0](https://github.com/OHF-Voice/app-voice-support/blob/0.4.0/voice_support/wake.yaml) | In the agent |
 |---|---|---|---|
 | Okay Nabu | yes, cutoff 0.97 | yes | yes, in the image |
-| Hey Jarvis | yes, 0.97 | yes, tuned on 120 recordings from one household | known to the detector; no image contains it |
+| Hey Jarvis | yes, 0.97 | yes; its [changelog](https://github.com/OHF-Voice/app-voice-support/blob/0.4.0/voice_support/CHANGELOG.md#L16-L21) reports a measurement on 120 recordings from a household | known to the detector; no image contains it |
 | Hey Mycroft | yes, 0.95 | yes | the same |
 
 - The same directory has a model for "Alexa" and four [experiments](https://github.com/esphome/micro-wake-word-models/tree/40ff33f57f8fc6ad71a75ef085abbf742495b225/models/v2/experiments): Choo Choo Homie, Hey Home Assistant, Hey Peppa Pig, Okay Computer. Voice Support checks none of them, so they would work without a second opinion. OpenDot ships no "Alexa" model, in the repository or in a release.
@@ -299,13 +301,14 @@ Prepared on 28 December 2026, after the second training. Nothing was trained or 
 | `buildroot/board/cannoli/post-build.sh`, the agent's supervisor script, `tools/check-wake-word-image.sh` | the stock file is always `okay_nabu.tflite`; choosing another stock word needs a build option |
 | `tools/wake-word-bench`, `tools/wake-word-train-v2` | recordings, spellings, the similar phrases and the check of the transcripts are written for this phrase |
 | `tools/wake-word-first-run.py`, `tools/ha-core-*.py` | the phrase that is said or expected |
+| `tools/wake-word-recordings.py` | "Hey Jarvis" is its control phrase, which must not trigger; for that word another one has to take its place |
 
 **What one more word costs.**
 
 | | "Okay Nabu", second run | Another word |
 |---|---|---|
-| Recordings of real people | more than 47,640 files, CC0 | none found under a free licence for the other two. The search covered Hugging Face and the Mycroft community's repositories; [OpenVoiceOS](https://huggingface.co/datasets/OpenVoiceOS/synthetic-wakeword-hey_mycroft) has synthetic ones for "Hey Mycroft", CC BY 4.0 |
-| Speech and noise without the phrase | 490 h and 11 h | the same can be used again |
+| Recordings of real people | 59,526 files under CC0 in the release. The bench chose 11,886 of them; from the other 47,640 the second training used 11,818 pieces of sound in 10,034 files | none found under a free licence for the other two. The search covered Hugging Face and the Mycroft community's repositories; [OpenVoiceOS](https://huggingface.co/datasets/OpenVoiceOS/synthetic-wakeword-hey_mycroft) has synthetic ones for "Hey Mycroft", CC BY 4.0 |
+| Speech and noise without the phrase | 490 h and 11 h | the same sources, but searched again for the new phrase and for what sounds like it |
 | Training T and T-L | 8 h of work, 16 h with the queue | about the same |
 | Scoring | 1 h | about the same |
 | Disk | 4 GB more | about the same, and the recordings |

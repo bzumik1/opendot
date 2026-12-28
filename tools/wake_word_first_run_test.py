@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
 import collections
-import csv
 import importlib.util
 import pathlib
 import random
@@ -49,8 +48,8 @@ def hit(number, ms, *after):
     return [START, f"wake: run {number}", stop(ms), HEARD, blue(number), *after]
 
 
-def count(*pieces, most=None):
-    lines = run.hours([(str(at), piece) for at, piece in enumerate(pieces)], most)
+def count(*pieces, **options):
+    lines = run.hours([(str(at), piece) for at, piece in enumerate(pieces)], **options)
     found = {}
     for line in lines:
         name, text = line.split(": ", 1)
@@ -68,12 +67,33 @@ def count(*pieces, most=None):
 class Hours(unittest.TestCase):
     def test_a_hit_ends_its_own_stretch_wherever_its_blue_line_arrives(self):
         texts = [START, "wake: run 1", stop(400), HEARD, START, blue(1), stop(70)]
-        for at in (3, 4, 5, 6):
+        for at in (2, 3, 4, 5, 6):
             moved = [text for text in texts if text != blue(1)]
             moved.insert(at, blue(1))
             ms, lit, found, _ = count(log(AGENT, *moved, START, stop(0)))
             self.assertEqual((ms, lit), (470, 1))
-            self.assertEqual(found["light-up"], ["Dec 26 21:00:03, run 1"])
+            place = "Dec 26 21:00:04, run 1" if at == 2 else "Dec 26 21:00:03, run 1"
+            self.assertEqual(found["light-up"], [place])
+
+    def test_a_light_that_comes_before_the_end_of_its_stretch_is_not_open_any_more(self):
+        early = log(START, "wake: run 1", blue(1), stop(300), HEARD)
+        self.assertEqual(count(early)[:2], (300, 1))
+        self.assertEqual(count(early, log(START, stop(7), first=50))[:2], (307, 1))
+
+    def test_a_hit_that_started_a_run_without_its_number_is_no_quiet_time(self):
+        ms, lit, found, _ = count(log(START, stop(9), HEARD, START, stop(5)))
+        self.assertEqual((ms, lit), (5, 0))
+        self.assertIn("without a number", found["not counted"][0])
+
+    def test_a_piece_that_ends_within_a_line_still_joins(self):
+        whole = log(*hit(1, 300), START, stop(5000))
+        expected = count(whole)
+        self.assertEqual(expected[:2], (5300, 1))
+        for lines in range(1, len(whole)):
+            for kept in range(len(whole[lines])):
+                self.assertEqual(count([*whole[:lines], whole[lines][:kept]], whole), expected)
+        with self.assertRaises(SystemExit):
+            count([whole[0][:-1]], whole)
 
     def test_the_last_hit_before_a_restart_keeps_its_own_duration(self):
         for end in (AGENT, "supervisor: agent exited with status 1 after 90 s; starting again in 2 s"):
@@ -146,6 +166,77 @@ class Hours(unittest.TestCase):
         self.assertEqual(count(log(*texts), most=1)[:2], (3_600_000, 1))
         self.assertEqual(count(log(*texts), most=2)[:2], (3_600_006, 2))
 
+    def test_nothing_after_the_planned_hour_enters_the_numbers(self):
+        refused = 'wake: heard "Okay Nabu", probability 249 of 255, refused, busy'
+        texts = [START, stop(1_800_000), refused, START, stop(1_800_000), refused]
+        after = [START, stop(5), refused, stop(9), refused]
+        _, _, found, totals = count(log(*texts) + log(*after, day="Dec 27"), most=1)
+        self.assertEqual((totals["refused"], found["day"]), (2, ["Dec 26, 1.00 hours, 0 light-ups"]))
+        self.assertEqual(found["refused outside a whole stretch"], ["Dec 27 21:00:04"])
+        _, _, _, totals = count(log(START, stop(3_600_001), refused), most=1)
+        self.assertEqual(totals["refused"], 0)
+
+    def test_only_what_lies_in_the_chosen_windows_counts(self):
+        texts = [
+            *hit(1, 100),
+            "test: begin one",
+            *hit(2, 20),
+            START,
+            stop(3),
+            "test: end one",
+            START,
+            "test: begin two",
+            stop(1000),
+            *hit(3, 5),
+            START,
+            "test: end two",
+            stop(2000),
+            "test: begin three",
+        ]
+        whole = log(*texts)
+        self.assertEqual(count(whole)[:2], (3128, 3))
+        self.assertEqual(count(whole, names=["one"])[:2], (23, 1))
+        self.assertEqual(count(whole, names=["two"])[:2], (5, 1))
+        self.assertEqual(count(whole, names=["one", "two"])[:2], (28, 2))
+        self.assertEqual(count(whole[:12], whole[9:], names=["one", "two"])[:2], (28, 2))
+        for name in ("three", "four"):
+            with self.assertRaises(SystemExit):
+                count(whole, names=[name])
+        for more in (["test: begin one"], ["test: end one"], ["test: begin one", "test: end one"]):
+            with self.assertRaises(SystemExit):
+                count(whole + log(*more, first=50), names=["one"])
+
+    def test_the_other_device_is_counted_in_the_same_time(self):
+        whole = log(START) + log(stop(60_000), day="Jan  1", first=30) + log(START, stop(200_000), first=600)
+        text = [
+            "Dec 31 20:59:29",
+            "Dec 31 20:59:30, film",
+            "Jan 1 20:59:31",
+            "Jan  1 21:00:30",
+            "Jan  1 21:00:31",
+            "Jan  1 21:00",
+            "Jan  1 20:59",
+            "",
+        ]
+        found = count(whole, other=text)[2]
+        self.assertEqual(found["other device, counted"], ["Jan 1 20:59:31", "Jan  1 21:00:30"])
+        self.assertEqual(found["other device, unclear"], ["Jan  1 21:00", "Jan  1 20:59"])
+        self.assertEqual(found["other device"], ["2 counted, 2 unclear, 3 outside"])
+        self.assertEqual(count(whole, other=["Dec 26 21:08"])[2]["other device"], ["1 counted, 0 unclear, 0 outside"])
+        short = log(START, stop(2000), first=30)
+        self.assertEqual(count(short, other=["Dec 26 21:00"])[2]["other device"], ["0 counted, 1 unclear, 0 outside"])
+        night = log(START) + log(stop(3_600_000), day="Jan  1")
+        night = [line.replace(" 21:", " 00:") for line in night]
+        self.assertEqual(count(night, other=["Dec 31 23:30:00"])[2]["other device"][0][:9], "1 counted")
+        with self.assertRaises(SystemExit):
+            count(whole, other=["yesterday"])
+
+    def test_the_time_after_the_planned_hour_is_cut_off_for_the_other_device_too(self):
+        whole = [line.replace(" 21:", " 23:") for line in log(START, stop(7_200_000))]
+        found = count(whole, most=1, other=["Dec 26 21:30:00", "Dec 26 22:30:00"])[2]
+        self.assertEqual(found["other device"], ["1 counted, 0 unclear, 1 outside"])
+        self.assertEqual(found["other device, outside"], ["Dec 26 22:30:00"])
+
     def test_days_are_listed_and_other_lines_are_left_out(self):
         other = ["Dec 26 21:00:00 opendot daemon.info sshd: wake: listening\n", "text\n"]
         lines = log(*hit(1, 1_800_000)) + other + log(START, stop(3_600_000), "voice: run 1 idle", day="Dec 27")
@@ -164,19 +255,25 @@ class Hours(unittest.TestCase):
             done = subprocess.run(
                 [sys.executable, "-I", path, "hours", "--stop", "2", name], capture_output=True, text=True, check=True
             )
-        self.assertIn("total: 7200000 ms = 2.00 hours, 1 light-ups", done.stdout)
+            self.assertIn("total: 7200000 ms = 2.00 hours, 1 light-ups", done.stdout)
+            name.write_text("".join(log("test: begin main", *hit(1, 7_200_000), "test: end main", START, stop(1))))
+            seen = pathlib.Path(folder) / "seen"
+            seen.write_text("Dec 26 20:30\n")
+            words = [sys.executable, "-I", path, "hours", "--window", "main", "--other", seen, name]
+            done = subprocess.run(words, capture_output=True, text=True, check=True)
+            self.assertIn("total: 7200000 ms = 2.00 hours, 1 light-ups", done.stdout)
+            self.assertIn("other device: 1 counted", done.stdout)
 
 
 class Plan(unittest.TestCase):
     def test_every_person_gets_each_condition_equally_on_both_devices_and_places(self):
-        for repeats in (2, 5, 6):
+        for repeats in (2, 4, 6):
             rows = run.plan(20, repeats, 7)
             self.assertEqual(len(rows), 20 * repeats * 4 * 2)
             cells = collections.Counter((r["person"], r["condition"], r["device"]) for r in rows)
             self.assertEqual(set(cells.values()), {repeats})
-            if repeats % 2 == 0:
-                sides = collections.Counter((r["person"], r["device"], r["left"]) for r in rows)
-                self.assertEqual(len(set(sides.values())), 1)
+            sides = collections.Counter((r["person"], r["condition"], r["device"], r["left"]) for r in rows)
+            self.assertEqual(set(sides.values()), {repeats // 2})
         first = collections.Counter(r["left"] for r in rows if int(r["number"]) % (6 * 8) == 1)
         self.assertEqual(set(first.values()), {10})
 
@@ -222,7 +319,7 @@ class Score(unittest.TestCase):
         self.assertIn("withheld", self.verdict(filled(better), short))
         for hours in (336, 999, 1001):
             self.assertIn("1000 hours of listening instead", self.verdict(filled(better), long, hours=hours))
-        self.assertIn("5 of at least 6 repeats", self.verdict(filled(better, repeats=5), long, repeats=5))
+        self.assertIn("4 of at least 6 repeats", self.verdict(filled(better, repeats=4), long, repeats=4))
         uneven = {"opendot": (0, 336, 0), "alexa": (0, 1, 0)}
         self.assertIn("same time", self.verdict(filled(better), uneven))
         for noisy in ((60, 1000, 0), (4, 1000, 56)):
@@ -262,6 +359,19 @@ class Score(unittest.TestCase):
         alone = [row for row in rows if row["device"] == "opendot"]
         self.assertIn("nobody has results with both", self.verdict(alone, quiet, missing=480))
 
+    def test_an_exact_tie_is_not_shown(self):
+        rows = run.plan(20, 6, 20261226)
+        misses = {("alexa", person): 1 for person in range(1, 6)} | {("opendot", 6): 4, ("alexa", 6): 3}
+        for row in rows:
+            key = row["device"], int(row["person"][1:])
+            misses[key] = misses.get(key, 0) - 1
+            row["missed"] = row["failed"] = int(misses[key] >= 0)
+            row["language"] = "Czech"
+        quiet = {device: (0, 336, 0) for device in run.DEVICES}
+        lines = run.score(rows, 0, quiet, 6, 336, 20261226)
+        self.assertIn("missed +0.0%", lines[-2])
+        self.assertTrue(lines[-1].startswith("verdict: not shown"), lines[-1])
+
     def test_people_count_and_not_trials(self):
         rows = filled({"opendot": 0, "alexa": 0})
         for row in rows:
@@ -290,7 +400,7 @@ class Sheet(unittest.TestCase):
 
     def tool(self, *words, seed="20261226"):
         words = [sys.executable, "-IB", str(path), *words, "--seed", seed]
-        return subprocess.run(words, capture_output=True, text=True)
+        return subprocess.run(words, capture_output=True, text=True, check=False)
 
     def judged(self, sheet, soaked, *options, frozen=None, seed="20261226"):
         with tempfile.TemporaryDirectory() as name:
@@ -365,6 +475,7 @@ class Sheet(unittest.TestCase):
             ("--hours", "1000"),
         ):
             self.assertIn("plan that was frozen", self.judged(text, soaked, *options))
+        self.assertIn("even number of repeats", self.tool("plan", "--repeats", "7").stderr)
         self.assertIn("plan that was frozen", self.judged(text, soaked, seed="1"))
         self.assertIn("plan that was frozen", self.judged(text, soaked, frozen="0" * 64))
         other = self.tool("plan", "--hours", "400").stderr.split()[-1]

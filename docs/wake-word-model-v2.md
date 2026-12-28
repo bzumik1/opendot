@@ -450,7 +450,7 @@ By Claude Opus 5.6 on 28 December 2026. GPT-6.3 Astra trained and scored the mod
 | Check | Result |
 |---|---|
 | All 508 settings recounted from the stored events of each file, with separate code | seven rates and the failed limits equal at every setting; no setting is eligible |
-| T 30k at 254 through OpenDot's own detector, the code that would run on the Echo, over 7,578 files in eight development panels | every file has the same hits at the same samples: 440 of 1,500 timed words missed, 41 of 998 similar phrases, 3 hits in speech, 1 in noise |
+| T 30k at 254 through OpenDot's own detector, the code that would run on the Echo, over 7,578 files in eight development panels | the number of hits is the same in every file, and on the timed words so is the sample of the first matching hit. The samples of the other hits were not compared. 440 of 1,500 timed words missed, 41 of 998 similar phrases, 3 hits in speech, 1 in noise |
 | The four exports through the [accelerator's compiler](wake-word-v2.md#the-detector) for the profiles `m64`, `m256` and `m1024` | all twelve plans compile. In its simulator 54 runs over 18 windows gave the reference result. No accelerator hardware was used |
 | Checksums of the frozen inputs, the selection, the table and the exports | equal |
 
@@ -458,9 +458,9 @@ The compiled plans have 146,824, 101,512 and 96,712 bytes for T and 290,760, 270
 
 ### Where the missed words are
 
-The target calls the 15 % limit "missed, clear recordings". The timed panel on which it is checked is mostly not clear: by an estimate from the sound before each word, half of its clips have the voice less than 8 dB above the background. Missed words by that distance, in per cent:
+The target calls the 15 % limit "missed, clear recordings". The timed panel on which it is checked mixes easy and hard clips, so that name does not say what it holds. The table sorts the clips by their **contrast before the word**: the 90th percentile of the power during the word against the mean power of the sound before it. That is not a signal-to-noise ratio. The sound before the word is often earlier speech, which ends 50–500 ms before it, and the power during the word contains the background too. Missed words, in per cent:
 
-| Voice above the background | Clips | Stock at 247 | Round 2 at 179 | T 30k at 254 | T 60k at 254 | T-L 60k at 254 |
+| Contrast before the word | Clips | Stock at 247 | Round 2 at 179 | T 30k at 254 | T 60k at 254 | T-L 60k at 254 |
 |---|---:|---:|---:|---:|---:|---:|
 | below 5 dB | 420 | 79.3 | 17.4 | 38.3 | 33.1 | 22.6 |
 | 5–10 dB | 498 | 72.1 | 18.1 | 34.1 | 29.5 | 20.7 |
@@ -469,39 +469,63 @@ The target calls the 15 % limit "missed, clear recordings". The timed panel on w
 
 Round 2 and the new models are not at equal false accepts here: Round 2 had 0.58 an hour on its own test.
 
-- **The gate is stricter than its name, and it was not changed.** The panel was locked before the training, and a limit that is read differently after the result is known is no limit. The name should have said what the panel holds.
-- **On the clear clips alone T 30k at 254 lies at the limit, not safely below it.** It misses 14.7, 11.4 or 14.0 % if "clear" starts at 15, 20 or 25 dB, with upper 95 % bounds of 20.1, 16.5 and 20.2 %. T 60k and T-L 60k are clearly below 15 % there, but fail the limits for speech and for similar phrases on the panels where the noise question does not arise.
-- **A few voices carry most of the misses.** Of 146 combinations of voice and reader, 15 hold 68 % of the misses of T 30k. One with 107 clips is missed 70 % of the time, and 45 are never missed. All these voices are synthetic.
-- Short words are missed more often: 38.6 % at 0.5–0.7 s against 22.5 % above 1.14 s for T 30k. The loudness of the clip makes no visible difference.
+- **Low contrast is mostly earlier speech, not mostly noise.** 757 of the 1,500 clips lie below 8 dB, and 620 of those have speech before the word. Of the clips without added noise or babble, 98 of 132 with earlier speech lie below 8 dB, and 0 of 135 without it.
+- **Earlier speech goes with more misses:** T 30k misses 281 of 752 words with it (37.4 %) and 159 of 748 without it (21.3 %). The clips differ in other ways too, so this shows no cause.
+- **No clear panel exists, so nothing here says whether a model meets 15 % on clear recordings.** The limit applies to the mixed panel as it was locked, and it was not changed.
+- **The misses are unevenly spread, partly because the clips are.** Of 146 combinations of voice and reader, 15 hold 298 of the 440 misses of T 30k (68 %), but also about 58 % of the clips. One with 107 clips is missed 70 % of the time, and 45 are never missed. All these voices are synthetic.
+- Short words are missed more often: 117 of 303 (38.6 %) at 0.5–0.7 s and 69 of 307 (22.5 %) from 1.14 s up, for T 30k. The loudness of the clip shows no steady trend: 26.3, 31.3, 29.0, 29.7 and 30.3 % from the quietest fifth to the loudest.
 
 ### Next to the stock model
 
-The stock model is what an OpenDot image would use today. On the same files, at the cutoff that its publisher set, in per cent with the 95 % interval of the difference from resampling whole groups:
+The stock model is what an OpenDot image would use today. The same files, at the cutoff that its publisher set, in per cent. The interval of the difference comes from 10,000 draws of whole groups:
 
-| Measure | Stock at 247 | T 30k at 254 | Difference, points |
+| Measure | Stock at 247 | T 30k at 254 | Difference, points, 95 % |
 |---|---:|---:|---:|
-| Timed words missed | 62.93 | 29.33 | −39.5 to −26.9 |
-| Files of real people without a hit, original | 14.51 | 11.31 | −5.4 to −1.1 |
-| The same with moderate noise | 24.58 | 13.98 | −13.1 to −8.3 |
-| Similar phrases accepted | 6.91 | 4.11 | −5.9 to −0.7 |
+| Timed words missed | 62.93 | 29.33 | −39.6 to −26.8 |
+| Files of real people without a hit, original | 14.51 | 11.31 | −5.3 to −1.1 |
+| The same with moderate noise | 24.58 | 13.98 | −13.1 to −8.2 |
+| Similar phrases accepted | 6.91 | 4.11 | −6.0 to −0.6 |
 | Hits in 54.7 h of speech / 2.6 h of noise | 0 / 0 | 3 / 1 | |
 
-The new model hears more, and it also had more false hits. So the next table gives the stock model the cutoff at which it has about as many of them. Each file was scored in one pass without resets, and "missed" means no hit anywhere in the file, so the numbers differ slightly from those above.
+The new model hears more, and it also had more false hits. The next table therefore shows the stock model at lower cutoffs too. Every row went through the same detector with its own rule and its resets after a hit. "No hit" means none anywhere in the file, and a timed word needs a hit at the right place, as on the bench.
 
-| False hits, files of speech | Model and cutoff | Timed words | Real people, original | Moderate noise | Similar phrases |
-|---:|---|---:|---:|---:|---:|
-| 4 | stock 235 | 54.9 | 9.9 | 18.9 | 10.3 |
-| 4 | T 30k 252 | 25.3 | 9.8 | 12.2 | 6.0 |
-| 12 | stock 210 | 46.4 | 7.7 | 14.0 | 14.1 |
-| 12 | T 60k 254 | 23.6 | 9.3 | 11.4 | 6.5 |
-| 18 | stock 190 | 41.7 | 6.9 | 12.1 | 16.1 |
-| 20 | T-L 60k 254 | 15.8 | 5.3 | 6.7 | 11.5 |
+| Model and cutoff | Timed words missed | Real people, original, no hit | Moderate noise, no hit | Similar phrases accepted | Speech: files with a hit / hits | Noise: files with a hit / hits |
+|---|---:|---:|---:|---:|---:|---:|
+| stock 247 | 62.9 | 14.5 | 24.6 | 6.9 | 0 / 0 | 0 / 0 |
+| stock 235 | 55.0 | 10.0 | 19.0 | 10.3 | 4 / 4 | 0 / 0 |
+| stock 210 | 46.7 | 7.9 | 14.2 | 14.1 | 12 / 12 | 1 / 1 |
+| stock 190 | 41.9 | 7.0 | 12.2 | 16.1 | 18 / 18 | 1 / 1 |
+| T 30k 254 | 29.3 | 11.3 | 14.0 | 4.1 | 3 / 3 | 1 / 1 |
+| T 30k 252 | 25.5 | 9.8 | 12.2 | 6.0 | 4 / 4 | 4 / 5 |
+| T 60k 254 | 23.7 | 9.3 | 11.4 | 6.5 | 12 / 12 | 1 / 1 |
+| T-L 60k 254 | 16.1 | 5.3 | 6.7 | 11.5 | 20 / 21 | 15 / 15 |
 
-- At equal false hits the new models miss far fewer synthetic words and fewer real people in noise, and accept fewer similar phrases.
-- **On clean recordings of real people they are about as good as the stock model, not better.** T 60k is worse there. The stock model may have been trained on some of these recordings, which would flatter it. Nobody outside its project can check that.
-- The stock model fails the 15 % limit for timed words at every cutoff from 128 up. Failing our limits therefore does not mean that a model is worse than the present one.
-- Four or five false hits are few. A difference between 0 and 3 in 55 hours proves nothing.
+- No two rows have the same false hits in both columns, so the table compares points and not models at an equal rate. The hits are few, and a difference of 0 and 3 in 55 hours proves nothing.
+- In the rows with 4 and with 12 files of speech, the new model misses fewer synthetic words and fewer real people in noise, and takes fewer similar phrases. T 30k at 252 also has hits in 4 files of noise where stock at 235 has none.
+- **On the original recordings of real people the picture is mixed:** 10.0 against 9.8 % in the first of these pairs, 7.9 against 9.3 % in the second. No test was made of either difference.
+- T-L 60k misses the fewest, and has by far the most hits in noise.
+- The stock model may have been trained on some of these recordings, which would flatter it. Nobody outside its project can check that.
+- Lowering its cutoff does not bring the stock model to the 15 % limit for timed words: at 128 it still misses at least 32.7 %, counted in its favour from the highest score in each clip.
 
 ### Machine and lock
 
 From 27 December, 17:05 to 20:41 UTC, the training used a lock of its own beside the shared one, with Jakub's consent. Another job on the same machine then lost a process because the memory ran out, and the training went back to the shared lock. That job failed again later while it ran alone, so the cause is not certain. The training itself was not interrupted, and its results do not depend on it.
+
+## A third round
+
+Joint view of both models on 28 December 2026. Nothing below has been started, and Jakub decides.
+
+**No full training run now.** The likely causes, from the most to the least probable:
+
+1. The context and rendering of the training sound, and too few kinds of voices: earlier speech, short words and a few voices stand out among the misses.
+2. Too little rejection of ordinary speech. The best point that meets both miss limits has 26 hits in speech where 5 are allowed.
+3. Padding and quantization, with little weight: the float models fail as well.
+
+The order would be:
+
+1. **A cheap diagnosis first, without training.** The same dry development utterances are rendered four times: with and without earlier speech, with and without noise at the same time. T and T-L stay frozen at 254, and similar phrases go through the same four conditions. Only this pairing can separate the two effects that are mixed in the table above.
+2. **Data, if the diagnosis supports it:** independent real voices with timed words and with near phrases, above all Czech and Slovak, French, Slavic and Spanish; conversation and television without the phrase in each language; household noise.
+3. **Limits before training.** The 15 % limits on the mixed panel stay and get a name that says what it holds. A separate clear panel is frozen beside it: the word alone, with a known ratio of at least 20 dB between active speech and noise.
+4. **Then one run of T.** T-L serves for diagnosis only.
+
+If the development part fails again, the run stops again. Our joint guess, which is a judgment and not a calculation, is a chance of about 10 % that one more run of this kind meets all limits. The diagnosis is cheap and worth doing; the long run is worth it only if the diagnosis points to something that can be fixed.

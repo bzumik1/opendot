@@ -72,3 +72,29 @@ fn probabilities_equal_the_reference() {
     }
     assert_eq!(KNOWN.len(), PROBABILITIES.len());
 }
+
+#[test]
+#[ignore = "needs OPENDOT_WAKE_WORD_MODELS"]
+fn armed_sound_of_a_stock_model_is_counted_to_the_sample() {
+    const WARM: usize = 480 + 99 * 160;
+    let directory = env::var_os("OPENDOT_WAKE_WORD_MODELS").expect("OPENDOT_WAKE_WORD_MODELS");
+    let samples = signal();
+    for (name, _) in PROBABILITIES {
+        let data = fs::read(Path::new(&directory).join(name).with_extension("tflite")).unwrap();
+        for block in [1, 159, 160, 161, 1500, samples.len()] {
+            let mut detector = Detector::load(&data).unwrap();
+            for part in samples.chunks(block) {
+                assert!(detector.push(part).is_none(), "{name}");
+            }
+            assert!(detector.peak() < detector.known().cutoff, "{name}");
+            let armed = (samples.len() - WARM) as u64;
+            assert_eq!(detector.take_armed(), armed, "{name} {block}");
+            assert_eq!(detector.take_armed(), 0);
+            detector.reset();
+            detector.push(&samples[..WARM]);
+            assert_eq!(detector.take_armed(), 0, "{name} {block}");
+            detector.push(&samples[..1]);
+            assert_eq!(detector.take_armed(), 1, "{name} {block}");
+        }
+    }
+}

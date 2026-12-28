@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 import argparse
 import csv
+import datetime
+import fractions
 import hashlib
 import io
 import math
@@ -38,6 +40,8 @@ PEOPLE = 20
 REPEATS = 6
 HOURS = 336
 HOUR = 3_600_000
+YEAR = datetime.timedelta(days=366)
+SEEN = re.compile(r"(\S+ +\d+ \d\d:\d\d)(:\d\d)?(?:,.*)?")
 BROKEN = (None, "the log is broken here")
 LINE = re.compile(r"(\S+ +\d+ [\d:]{8}) (?:\S+ ){0,2}opendot-agent(?:\[\d+\])?: (.*)")
 EVENTS = [
@@ -47,7 +51,10 @@ EVENTS = [
         ("stop", r"wake: not listening, armed for (\d+) ms"),
         ("run", r"wake: run (\d+)"),
         ("blue", r"voice: run (\d+) blue written after .*"),
+        ("started", r"wake: heard .*, started"),
         ("refused", r"wake: heard .*, refused, .*"),
+        ("begin", r"test: begin (\S+)"),
+        ("end", r"test: end (\S+)"),
         ("hole", re.escape(BROKEN[1])),
         ("life", r"supervisor: (?:starting|agent exited|stopped)\b.*|wake: (?:on, .*|off)"),
     )
@@ -61,12 +68,11 @@ def plan(people, repeats, seed):
     draw.shuffle(lefts)
     for person in range(people):
         halves = [lefts[person], *(d for d in DEVICES if d != lefts[person])]
-        for half, left in enumerate(halves):
+        for left in halves:
             conditions = list(CONDITIONS)
             draw.shuffle(conditions)
             for condition in conditions:
-                count = repeats // 2 + (repeats % 2 if half == 0 else 0)
-                block = [device for device in DEVICES for _ in range(count)]
+                block = [device for device in DEVICES for _ in range(repeats // 2)]
                 draw.shuffle(block)
                 for device in block:
                     a, b = draw.randint(11, 89), draw.randint(11, 89)
@@ -170,7 +176,7 @@ def trials(planned, rows):
 
 
 def mean(values):
-    return sum(values) / len(values)
+    return fractions.Fraction(sum(values), len(values))
 
 
 def paired(rows):
@@ -188,13 +194,11 @@ def people(rows, measure):
 def bootstrap(pairs, seed):
     draw = random.Random(seed)
     differences = [own - other for own, other in pairs]
-    drawn = sorted(mean(draw.choices(differences, k=len(pairs))) for _ in range(DRAWS))
-    return (
-        mean(differences),
-        drawn[int(DRAWS * 0.025)],
-        drawn[int(DRAWS * 0.95)],
-        drawn[int(DRAWS * 0.975)],
-    )
+    unit = math.lcm(*(difference.denominator for difference in differences))
+    counts = [int(difference * unit) for difference in differences]
+    drawn = sorted(sum(draw.choices(counts, k=len(counts))) for _ in range(DRAWS))
+    chosen = sum(counts), *(drawn[int(DRAWS * part)] for part in (0.025, 0.95, 0.975))
+    return tuple(count / (unit * len(counts)) for count in chosen)
 
 
 def soak(path):
@@ -242,7 +246,7 @@ def score(rows, missing, soaked, repeats, hours, seed):
             if not (part := paired(chosen)):
                 continue
             pairs = people(part, measure)
-            own, other = (mean(values) for values in zip(*pairs))
+            own, other = (float(mean(values)) for values in zip(*pairs))
             middle, low, _, high = bootstrap(pairs, seed)
             lines.append(
                 f"{name}, {part_name}: OpenDot {own:.1%}, Alexa {other:.1%}, "
@@ -265,7 +269,7 @@ def score(rows, missing, soaked, repeats, hours, seed):
     if found := gaps(rows, missing, soaked, repeats, hours):
         return [*lines, "verdict: withheld, the plan is not complete: " + "; ".join(found)]
     failures = zip(*people(complete, "failed"))
-    wrong = " and ".join(f"{mean(values):.1%}" for values in failures)
+    wrong = " and ".join(f"{float(mean(values)):.1%}" for values in failures)
     shown = "" if misses < 0 and excess < MARGIN else "not shown: "
     claim = f"fewer missed light-ups than this Echo, with false light-ups within +{MARGIN} an hour"
     return [
@@ -277,7 +281,8 @@ def score(rows, missing, soaked, repeats, hours, seed):
 def joined(pieces):
     whole = []
     for name, lines in pieces:
-        piece = [found.groups() for line in lines if (found := LINE.fullmatch(line.rstrip()))]
+        whole_lines = lines[:-1] if lines and not lines[-1].endswith("\n") else lines
+        piece = [found.groups() for line in whole_lines if (found := LINE.fullmatch(line.rstrip()))]
         if not piece:
             raise SystemExit(f"{name}: no line of the agent, so nothing shows that it follows the one before")
         shared = next((n for n in range(min(len(whole), len(piece)), 0, -1) if whole[-n:] == piece[:n]), 0)
@@ -291,12 +296,12 @@ def events(lines):
     for time, text in lines:
         for name, pattern in EVENTS:
             if match := pattern.fullmatch(text):
-                yield time, name, int(match[1]) if match.groups() else None
+                yield time, name, match[1] if match.groups() else None
 
 
 def stretches(lines):
-    found, dropped, refused, breaks = [], [], [], {"hole": -1, "life": 0}
-    begun, runs = None, {}
+    found, dropped, refused, windows, breaks = [], [], [], {}, {"hole": -1, "life": 0}
+    begun, ended, window, runs = None, None, None, {}
     for time, name, value in events(lines):
         if name in breaks:
             breaks[name] += 1
@@ -309,42 +314,97 @@ def stretches(lines):
                     found.pop()
                     why = f"the log ends before it is known whether run {last['run']} lit the ring"
                     dropped.append(f"{last['from']}: {why}")
-            begun, runs = None, {}
+            begun, ended, runs = None, None, {}
         elif name == "start":
             if begun:
                 dropped.append(f"{begun['from']}: no end")
             if found:
                 found[-1]["open"] = False
-            begun = {"from": time, "run": None, "lit": False, "open": False}
+            begun = {"from": time, "run": None, "lit": False, "open": False, "refused": None, "window": window}
+            ended = None
         elif name == "run" and begun:
             begun["run"], runs[value] = value, begun
         elif name == "stop":
+            ended = None
             if begun:
-                found.append(begun | {"to": time, "ms": value, "open": begun["run"] is not None})
+                ended = begun | {
+                    "to": time,
+                    "ms": int(value),
+                    "open": begun["run"] is not None and not begun["lit"],
+                    "window": window if begun["window"] == window else None,
+                }
+                found.append(ended)
                 if begun["run"] is not None:
-                    runs[begun["run"]] = found[-1]
+                    runs[begun["run"]] = ended
             else:
                 dropped.append(f"{time}: no beginning")
             begun = None
         elif name == "blue" and value in runs:
             runs[value].update(lit=True, open=False)
+        elif name == "started" and ended and ended["run"] is None:
+            found.pop()
+            dropped.append(f"{ended['from']}: a hit started a run without a number")
+            ended = None
+        elif name == "refused" and ended:
+            ended["refused"] = time
         elif name == "refused":
             refused.append(time)
-    return found, dropped, refused, breaks
+        elif name == "begin":
+            window = None if value in windows else value
+            windows[value] = None if value in windows else (time, None)
+        elif name == "end":
+            windows[value] = (windows[value][0], time) if window == value else None
+            window = None if window == value else window
+    return found, dropped, refused, windows, breaks
+
+
+def within(found, windows, names):
+    for name in names:
+        if not windows.get(name) or not windows[name][1]:
+            raise SystemExit(f"window {name}: the log must show its beginning and its end, once each")
+    return [one for one in found if one["window"] in names]
+
+
+def clock(text):
+    return datetime.datetime.strptime(f"2028 {text}", "%Y %b %d %H:%M:%S")
 
 
 def cut(found, most):
     kept, left = [], most
     for one in found:
+        if left == 0:
+            break
         if one["ms"] > left:
-            return [*kept, one | {"ms": left, "run": None, "lit": False}]
+            end = clock(one["to"]) - datetime.timedelta(milliseconds=one["ms"] - left)
+            to = f"{end:%b} {end.day} {end:%H:%M:%S}"
+            one = one | {"to": to, "ms": left, "run": None, "lit": False, "refused": None}
         kept.append(one)
         left -= one["ms"]
     return kept
 
 
-def hours(pieces, most=None):
-    found, dropped, refused, breaks = stretches(joined(pieces))
+def others(found, lines):
+    spans = [(clock(one["to"]), datetime.timedelta(milliseconds=one["ms"])) for one in found]
+    listed = {"counted": [], "unclear": [], "outside": []}
+    for line in filter(None, map(str.strip, lines)):
+        if not (match := SEEN.fullmatch(line)):
+            raise SystemExit(f"{line!r}: a light-up is a line like Dec 26 21:00:03 or Dec 26 21:00")
+        first = clock(match[1] + (match[2] or ":00"))
+        last = first if match[2] else first + datetime.timedelta(seconds=59)
+        ends = [[(end - moment) % YEAR <= length for moment in (first, last)] for end, length in spans]
+        inner = any((last - end) % YEAR <= last - first for end, _ in spans)
+        name = "counted" if any(map(all, ends)) else "unclear" if inner or any(map(any, ends)) else "outside"
+        listed[name].append(line)
+    return [
+        *(f"other device, {name}: {line}" for name, held in listed.items() for line in held),
+        "other device: " + ", ".join(f"{len(held)} {name}" for name, held in listed.items()),
+    ]
+
+
+def hours(pieces, most=None, names=(), other=None):
+    found, dropped, refused, windows, breaks = stretches(joined(pieces))
+    if names:
+        found = within(found, windows, names)
     if most is not None:
         found = cut(found, most * HOUR)
     days = {}
@@ -355,14 +415,22 @@ def hours(pieces, most=None):
     total = sum(one["ms"] for one in found)
     lit = [one for one in found if one["lit"]]
     dark = [one for one in found if one["run"] is not None and not one["lit"]]
+    turned = [one["refused"] for one in found if one["refused"]]
+    spans = {name: span or ("?", "?") for name, span in windows.items()}
     return [
+        *(f"window: {name}, {begin} to {end or '?'}" for name, (begin, end) in spans.items()),
         *(f"light-up: {one['to']}, run {one['run']}" for one in lit),
         *(f"run without a light: {one['to']}, run {one['run']}" for one in dark),
-        *(f"refused: {time}" for time in refused),
+        *(f"refused: {time}" for time in turned),
+        *(f"refused outside a whole stretch: {time}" for time in refused),
         *(f"not counted: {why}" for why in dropped),
         *(f"day: {day}, {ms / HOUR:.2f} hours, {count} light-ups" for day, (ms, count) in days.items()),
-        f"total: {total} ms = {total / HOUR:.2f} hours, {len(lit)} light-ups, {len(dark)} runs without a light, "
-        f"{len(refused)} refused, {breaks['hole']} holes, {breaks['life']} starts or ends of the agent",
+        *([] if other is None else others(found, other)),
+        (
+            f"total: {total} ms = {total / HOUR:.2f} hours, {len(lit)} light-ups, {len(dark)} runs without a light, "
+            f"{len(turned)} refused; in the whole log {breaks['hole']} holes, "
+            f"{breaks['life']} starts or ends of the agent"
+        ),
     ]
 
 
@@ -382,15 +450,18 @@ def main():
     count = commands.add_parser("hours")
     count.add_argument("pieces", nargs="+", help="saved pieces of the log, the oldest first")
     count.add_argument("--stop", type=int, help="stop counting at exactly this many hours")
+    count.add_argument("--window", action="append", default=[], help="count only this window; may be repeated")
+    count.add_argument("--other", help="times at which the other device lit up for nothing, one a line")
     options = parser.parse_args()
     if options.command == "hours":
         if options.stop is not None and options.stop < 1:
             parser.error("at least one hour")
         pieces = [(path, open(path, errors="replace").readlines()) for path in options.pieces]
-        print("\n".join(hours(pieces, options.stop)))
+        other = open(options.other).readlines() if options.other else None
+        print("\n".join(hours(pieces, options.stop, options.window, other)))
         return
-    if options.people < 1 or options.repeats < 2 or options.hours < HOURS:
-        parser.error(f"at least one person, two repeats and {HOURS} hours")
+    if options.people < 1 or options.repeats < 2 or options.repeats % 2 or options.hours < HOURS:
+        parser.error(f"at least one person, two repeats and {HOURS} hours, and an even number of repeats")
     planned = plan(options.people, options.repeats, options.seed)
     text = written(planned)
     made = digest(options.people, options.repeats, options.hours, options.seed, text)
