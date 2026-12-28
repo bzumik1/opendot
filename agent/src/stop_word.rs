@@ -386,12 +386,16 @@ mod tests {
 
     impl Bench {
         fn new() -> Self {
-            let rig = Rig::new();
             let model = Model::default();
+            Self::with(model.clone(), Box::new(model), Box::new(Model::default()))
+        }
+
+        fn with(model: Model, word: Box<dyn Word>, heard: Box<dyn Word>) -> Self {
+            let rig = Rig::new();
             let (writer, reader): (Writer, _) = reference();
             let parts = Parts {
-                word: Box::new(model.clone()),
-                output: Some(Output::new(Box::new(Model::default()), reader)),
+                word,
+                output: Some(Output::new(heard, reader)),
             };
             let listener = Listener::new(Arc::clone(&rig.voice), parts);
             let mut output = Tapped::new(Null, writer);
@@ -579,6 +583,97 @@ mod tests {
         bench.play(0, WARM);
         bench.say();
         assert_eq!(bench.rig.speaker.calls(), ["media 1"]);
+    }
+
+    #[test]
+    fn a_played_word_is_refused_at_every_offset_around_the_end_of_the_warm_up() {
+        for offset in WARM - 100..=WARM + 100 {
+            for lag in [0, 1, 20, VETO / CHUNK - 2] {
+                for target in ["ring", "speech", "media"] {
+                    let mut bench = Bench::new();
+                    match target {
+                        "ring" => bench.rig.ring("a"),
+                        "speech" => bench.rig.speaker.sound(Some(Sounding::Speech(1))),
+                        _ => bench.rig.speaker.sound(Some(Sounding::Media(1))),
+                    }
+                    bench.play(0, offset);
+                    bench.play(MARK, 1);
+                    bench.play(0, lag);
+                    bench.say();
+                    let case = format!("{target}, {offset} + {lag}");
+                    assert!(bench.rig.speaker.calls().is_empty(), "{case}");
+                    assert_eq!(bench.rig.rings(), target == "ring", "{case}");
+                    let [acted, outdated, dropped, echo, unknown, behind] = bench.counts();
+                    assert_eq!([acted, outdated, dropped], [0; 3], "{case}");
+                    assert_eq!(echo + unknown + behind, 1, "{case}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_word_forgets_what_it_heard_when_nothing_sounds_and_on_a_clear() {
+        let mut bench = Bench::new();
+        let resets = |bench: &Bench| bench.model.0.lock().unwrap().resets;
+        bench.rig.speaker.sound(Some(Sounding::Media(1)));
+        bench.hear(3);
+        assert_eq!(resets(&bench), 0);
+        bench.listener.clear();
+        assert_eq!(resets(&bench), 1);
+        bench.hear(3);
+        bench.rig.speaker.sound(None);
+        bench.hear(3);
+        assert_eq!(resets(&bench), 2);
+    }
+
+    fn recording(name: &str) -> Vec<i16> {
+        let path = std::env::var_os(name).unwrap_or_else(|| panic!("{name} is not set"));
+        let bytes = std::fs::read(path).unwrap();
+        bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|sample| i16::from_le_bytes(*sample))
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "needs OPENDOT_STOP_WORD_MODEL, OPENDOT_STOP_WORD_MIX and OPENDOT_STOP_WORD_REFERENCE"]
+    fn the_real_model_hears_the_word_over_the_melody_and_not_in_the_output() {
+        let path = std::env::var_os("OPENDOT_STOP_WORD_MODEL").unwrap();
+        let model = std::fs::read(path).unwrap();
+        let mix = recording("OPENDOT_STOP_WORD_MIX");
+        let melody = recording("OPENDOT_STOP_WORD_REFERENCE");
+        assert!(melody.len() >= mix.len());
+        for (target, label, played, stopped) in [
+            ("ring", Label::Chime, &melody, true),
+            ("media", Label::Media, &melody, true),
+            ("media", Label::Media, &mix, false),
+        ] {
+            let word = || Box::new(Detector::load_stop(&model).unwrap());
+            let mut bench = Bench::with(Model::default(), word(), word());
+            bench.output.label(label);
+            if target == "ring" {
+                bench.ring("a");
+            } else {
+                bench.rig.speaker.sound(Some(Sounding::Media(1)));
+            }
+            let input = Input(Arc::clone(&bench.fresh));
+            for (heard, out) in mix.chunks(CHUNK).zip(played.chunks(CHUNK)) {
+                let pcm: Vec<u8> = out.iter().flat_map(|s| s.to_le_bytes()).collect();
+                bench.output.write(&pcm, &AtomicBool::new(false));
+                let samples: Vec<f32> = heard.iter().map(|&s| f32::from(s) / 32_768.0).collect();
+                bench.listener.hear(&input, &samples, 1, || 1);
+                bench.listener.after(State::Open);
+            }
+            let case = format!("{target}, {stopped}, {:?}", bench.counts());
+            if target == "ring" {
+                assert_eq!(!bench.rig.rings(), stopped, "{case}");
+            } else {
+                assert_eq!(!bench.rig.speaker.calls().is_empty(), stopped, "{case}");
+            }
+            assert_eq!(bench.counts()[3] > 0, !stopped, "{case}");
+        }
     }
 
     #[test]

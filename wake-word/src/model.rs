@@ -871,3 +871,23 @@ fn logistic(scale: f32, zero: i32) -> [i8; 256] {
         ((probability * 256.0).round() as i32 - 128).clamp(-128, 127) as i8
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_reset_overwrites_the_working_memory() {
+        let mut model = Model {
+            steps: Vec::new(),
+            arena: vec![5; 8],
+            scratch: vec![5; 4],
+            initial: vec![(2, vec![7, 7])],
+            input: 0..2,
+            output: 0,
+        };
+        model.reset();
+        assert_eq!(model.arena, [0, 0, 7, 7, 0, 0, 0, 0]);
+        assert_eq!(model.scratch, [0; 4]);
+    }
+}
