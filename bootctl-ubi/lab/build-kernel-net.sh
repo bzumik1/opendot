@@ -6,8 +6,10 @@ image=${LAB_KERNEL_IMAGE:-sha256:9eaaac8a5335bf784369ac11e5737a00240462e10c50393
 [ -f "$tree/Makefile" ] || { echo "no kernel source at $tree: set LAB_KERNEL_TREE" >&2; exit 1; }
 [ ! -e "$work/kernel/out/arch/arm64/boot/Image" ] || { echo "$work/kernel already holds an Image; it is not overwritten" >&2; exit 1; }
 mkdir -p "$work/kernel/out"
+user=$(id -u):$(id -g)
+if docker info --format '{{json .SecurityOptions}}' | grep -q rootless; then user=0:0; fi
 docker run --rm --name "${LAB_NAME:-ubilab-net-kernel}" --pull=never --network=none --cpus 1 --memory 1500m \
-	--cap-drop ALL --security-opt no-new-privileges --user 0 \
+	--cap-drop ALL --security-opt no-new-privileges --user "$user" \
 	-v "$tree:/tree:ro" -v "$work/kernel:/w" -v "$repo/bootctl-ubi/lab:/lab:ro" \
 	-e CONFIG_ONLY="${LAB_NET_CONFIG_ONLY:-}" --entrypoint nice "$image" -n 19 sh -euc '
 	tree=/tree out=/w/out

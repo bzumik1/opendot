@@ -36,7 +36,7 @@ fetch() {
         return
     fi
     rm -f "$3" "$3.part"
-    curl -fsSL --proto =https --max-time 60 --max-filesize 1048576 -o "$3.part" "$from/$1"
+    curl -fsSL --retry 3 --proto =https --max-time 60 --max-filesize 1048576 -o "$3.part" "$from/$1"
     if ! echo "$2  $3.part" | sha256sum -c > /dev/null; then
         rm -f "$3.part"
         echo "$0: $1 does not have the pinned SHA-256 $2" >&2
