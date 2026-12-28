@@ -129,6 +129,7 @@ Outside the crates, `custom_components/`, the scripts in `tools/`, the init scri
 | echo64 `c5a3c40e`: kernel patches, drivers, device trees, kernel config | GPL-2.0-only; some files GPL-2.0-or-later, `GPL-2.0 OR MIT` or ISC | Copied to `buildroot/board/cannoli/echo64/`; hardware data rewritten for U-Boot; the Stage 1 `init` and image checks adapted from its scripts | `LICENSE`, `NOTICE` and `LICENSES/MIT` there; complete |
 | echo64 `f42fe4ed`: `mic/` | GPL-2.0-only | Copied to `buildroot/board/cannoli/echo64/mic/` without its daemon, ALSA plugin and control program; built only as the separate program `echo-micd`, off by default | `LICENSE` and `SOURCE` there, installed with the program, and the same `NOTICE` |
 | Linux 6.12.120 | GPL-2.0-only | Patches in `buildroot/patches/linux/`; source fetched | In each file |
+| Dropbear 2026.91 | MIT | Patch in `buildroot/patches/dropbear/`; source fetched | `REUSE.toml` and the package's `LICENSE` |
 | U-Boot v2026.10 | GPL-2.0-or-later as a whole. Nine OpenDot files and parts of `mtk-snand` are GPL-2.0-only, so the built loader is too | Patches and new files in `bootloader/u-boot/`; source fetched | SPDX lines |
 | mtk-openwrt/u-boot `99042fe2`, `mtk-snand` | `GPL-2.0 OR BSD-3-Clause` for five files, GPL-2.0 for the others | Patches; source fetched at build time | In the fetched files |
 | TensorFlow v2.19.0 microfrontend | Apache-2.0 | Rewritten in `wake-word/src/frontend.rs` | `wake-word/NOTICE` with the changes named, and the text; complete |

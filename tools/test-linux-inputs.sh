@@ -215,4 +215,16 @@ reject sh "$data_guard" on full
 export OPENDOT_WRITABLE_DATA=2
 : >"$BR2_CONFIG"
 reject sh "$data_guard" on full
+
+dropbear_guard=$src/$board/check-dropbear.sh
+printf '\000x\n(built with MAX_CHANNELS 32)\n\000' >dropbear
+sh "$dropbear_guard" dropbear
+printf '\000x\n(built with MAX_CHANNELS 1000)\n\000' >dropbear-unlimited
+printf '\000x\n(built with MAX_CHANNELS 320)\n\000' >dropbear-longer
+: >dropbear-empty
+ln -s dropbear dropbear-link
+for program in none dropbear-unlimited dropbear-longer dropbear-empty dropbear-link missing-program; do
+	reject sh "$dropbear_guard" "$program"
+	grep -q 'Run tools/build-image.sh dropbear-dirclean all' log
+done
 echo 'Linux input checks passed'
