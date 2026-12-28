@@ -8,6 +8,7 @@ if [ "${IMPROV_BTVIRT+x}" = x ]; then
 fi
 work=$PWD/target/aloop-ci
 root=$(mktemp -d "$work/improv.XXXXXX")
+chmod 755 "$root"
 trap 'rm -rf "$root"' EXIT
 target=aarch64-unknown-linux-musl
 CC_aarch64_unknown_linux_musl=aarch64-linux-gnu-gcc AR_aarch64_unknown_linux_musl=aarch64-linux-gnu-ar \

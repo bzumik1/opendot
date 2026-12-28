@@ -294,7 +294,7 @@ class DatastoreFixture(ObserverFixture):
 
 class Ul9RingFixture(ObserverFixture):
     lock_name = "Cargo.lock"
-    features = ["ul9-button", "ul9-improv", "ul9-input", "ul9-ring"]
+    features = ["panel-ring", "ul9-button", "ul9-improv", "ul9-input", "ul9-ring"]
     local_names = ("opendot-agent", "opendot-peripherals", "opendot-ultrasound-presence", "micprobe", "voice-input", "wake-word")
 
     def __init__(self, base, profile):
