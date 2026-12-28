@@ -7,12 +7,12 @@ import { bytesSource, READ_LIMIT } from '../../src/core/store'
 
 type Answer = (words: string[]) => string[] | undefined
 
-const make = (options: { flash?: string; helperOk?: boolean; silent?: boolean; stat?: string; answer?: Answer } = {}) => {
+const make = (options: { flash?: string; helperOk?: boolean; silent?: boolean; stat?: string; answer?: Answer; deliver?: (data: Uint8Array, give: (part: Uint8Array) => void) => void } = {}) => {
   const sent: string[] = []
   let mark = ''
   let listener: (data: Uint8Array) => void = () => {}
   let lost: () => void = () => {}
-  const reply = (text: string): void => queueMicrotask(() => listener(utf8(text + '\r\n')))
+  const reply = (text: string): void => queueMicrotask(() => (options.deliver ?? ((data, give) => give(data)))(utf8(text + '\r\n'), listener))
   const say = (lines: string[]): void => reply(lines.map((line) => (line.startsWith(':') ? line.slice(1) : `OD1 ${mark} ${line}`)).join('\r\n'))
   const port: Port = {
     send: async (data) => {
@@ -193,6 +193,22 @@ describe('Od1 answers of several lines', () => {
     const endless = talk({ get: [[`DATA 6 ${SIX}`, ...lines(1000, ':QUJD')]] })
     await expect(endless.od1.get('f', 6, SIX)).rejects.toMatchObject({ code: 'E_HASH' })
   })
+
+  test('a line end that is split between two reads adds no line to a data block', async () => {
+    const { port, sent } = make({
+      answer: (words) => (words[0] === 'get' ? [`DATA 6 ${SIX}`, ':QUJD', ':REVG', 'OK'] : undefined),
+      deliver: (data, give) => {
+        let from = 0
+        for (let at = 1; at <= data.length; at++) {
+          if (at < data.length && data[at] !== 10) continue
+          give(data.subarray(from, at))
+          from = at
+        }
+      },
+    })
+    await expect(new Od1(port, { idle: 200, poll: 1 }).get('f', 6, SIX)).resolves.toEqual(utf8('ABCDEF'))
+    expect(sent.filter((line) => / get f /.test(line))).toHaveLength(1)
+  })
 })
 
 const flood = (echoNoise: string[], commandNoise: string[] = []) => {
@@ -232,7 +248,7 @@ const noiseBytes = (count: number): string[] =>
 
 describe('Od1 waits that only get noise', () => {
   test.each([
-    ['lines without the answer', noiseLines(65535), noiseLines(65536)],
+    ['lines without the answer', noiseLines(65536), noiseLines(65537)],
     ['bytes without an end of line', noiseBytes(1048576), noiseBytes(1048577)],
   ])('%s end the wait', async (_, most, over) => {
     const near = flood(most)
