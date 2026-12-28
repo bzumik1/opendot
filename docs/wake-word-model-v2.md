@@ -1,6 +1,10 @@
 # Okay Nabu trigger training and development selection
 
-**No model qualified.** Even at the strictest deployable cutoff, the four triggers fired 7, 24, 23 and 62 times in about 54.65 armed hours of development speech. At most five events would have met the 0.10/h cap. All 508 standalone candidates failed that cap. There is no standalone or paired selection. Calibration and test remain sealed.
+**Neither training run produced an eligible model.** In the [second run](#second-run-development-verdict), three settings met the speech cap. All three missed more than 25% of timed wake words, above the 15% limit. Calibration and test remain sealed.
+
+## First run
+
+Even at the strictest deployable cutoff, the four triggers fired 7, 24, 23 and 62 times in about 54.65 armed hours of development speech. At most five events would have met the 0.10/h cap. All 508 standalone candidates failed that cap. There is no standalone or paired selection. Calibration and test remain sealed.
 
 The [design](wake-word-v2.md#rules-fixed-before-training) and [offline protocol](wake-word-bench.md#selection-before-training) apply at the Stage 3 lock `b47ce7b6`. This is a CPU experiment with weak human labels. The primary ranking measure is the worst of three group averages of file no-hit, using original and moderate in equal shares. Only timed synthetic examples measure misses, strays and capture latency. No device, recognition, household or retail inference follows from these measurements.
 
@@ -260,10 +264,244 @@ Counts below are proposals per language, with sessions counted separately within
 
 The original training speech and noise banks contribute 434.011 and 11.397 hours after exclusions. The FLEURS training bank has 17,941 items in 25 languages and 56.042 hours before the level screen. Measured median RMS was −48.6 dBFS for Czech, −51.9 for Danish and −40.2 for Ukrainian. The mining floor excludes 112 Spanish items and one Finnish item. The renderer screens the actual speech segment before mixing. The multilingual manifests and training split hashes are pinned. The bank loader checks all three new PCM digests during preparation and refuses absent banks in full mode.
 
-### Projected cost and stop
+### Cost estimate before the full run
 
 - The full cache would hold 358,568 crops (3,054,999,360 bytes, 2.85 GiB). Eight hard banks add 0.78 GiB. Allow about 4.5 GiB extra in total including journals, checkpoints, exports and development files. The working root with the pilot and new banks measured 11.29 GiB. Even reserving the entire 9 GiB for the new banks in place of their present 6.92 GiB leaves the projection below 20 GiB. Check the disk guard on every slice.
 - A timing probe used 256 items from each domain per model with folded smoke weights, including both speech gains. The projected full scan was 2,697 s for T and 2,225 s for T-L per pass. These measurements include frontend work and cache effects. Rebuilding the selected crops projects to another 54–58 s per pass. Updates plus eight scans total about 6.96 hours. Budget roughly **8 hours of lock time to fit and export**, including rendering, ASR screening, repeated launches and conversion. More resets, disk contention or slow scans can extend this. Development parity, scoring, review and lock waits are additional. Use the launcher with at most 1,190 seconds per slice. The mining journal resumes in blocks of 256 items.
-- **Stopped before full training.** Only inputs, labels, small rendering and mining probes, the smoke and the four short diagnostics have run. The two main schedules, expanded hard banks, development selection, calibration and test have not run for this recipe. The old exports remain in the original root. The review of the Czech speech regression and the accent losses is done: it changed the label rule and approved the full fits.
+- The review of the Czech speech regression and accent losses changed the label rule and approved the full fits. The first run's exports remain in their original directory.
 
 The pilot source snapshot is kept in its own `source/` directory. After the four diagnostics, the full-run restart path was corrected for an interruption between writing a checkpoint and producing its mining snapshot. A restart with no remaining updates at that boundary can recreate the snapshot without loading the bank it is about to produce. A synthetic regression test verifies the boundary, mandatory bank on the following update, replay gain, reset offset, padding and saved shape. The pilot never takes this branch.
+
+## Second run development verdict
+
+**No model qualified.** The new recipe brought three points under the speech cap. All three missed more than a quarter of the timed wake words. Of 508 deployable settings, only T at 30,000 steps and cutoff 254 passed the similar-phrase limit. It missed **440 of 1,500** timed positives, against a maximum of 225. Every other setting failed at least three gates. There is no selected model, standalone or paired cutoff, development bundle or calibration request. Both seals remain closed.
+
+### What ran and what it cost
+
+On 27–28 December 2026 we used the reviewed recipe at `0d628f85` with seed 26001227. The 11,818 accepted human regions include all 1,451 stock-only additions. The cache held 358,568 crops in 1,401 chunks and took about 402 s to render. For each model the 250 + 250 step restart reproduced the uninterrupted 500-step checkpoint, folded weights and int8 graph byte for byte. All 149 smoke scores per model matched. Each training slice checked the frozen inputs, code and versions. After training we rechecked the freeze, code and three documents. The SHA-256 of `freeze.json` is `65157dade88015f54f5b3299e06dd72d8d10d2e96cd2d0b523a4e3f65c91c0b5`.
+
+Both T and T-L completed 60,000 updates with smoothed exports halfway and at the end. Each mined at 10k, 20k, 35k and 50k. All eight scans traversed 51,992 source items each, with the level screen and second speech gain described above. Each saved 4,096 crops per domain for English reading, noise and multilingual speech. No further exclusion came from the automatic screen. T-L resumed from steps 49,265 and 56,886. V was out of scope for this run.
+
+| Export | Bytes | SHA-256 of signed int8 TFLite |
+|---|---:|---|
+| T 30k | 70,128 | `12bcd14ed90a042da3d2ecce797423d1edd00f96af1ff8eee579b3e5a90c6d87` |
+| T 60k | 70,128 | `519781dbe01793770132bc745f9df76fed0410f387a70fc533b933982339f25c` |
+| T-L 30k | 214,928 | `e9196a2436ff7249a48159639888a1020fd50f3184866a536b5da63a16707e30` |
+| T-L 60k | 214,928 | `c7bb0531a46968e678c3be7d57cde610fe1877b3540cbf8cb31725e5deba457c` |
+
+The training log gives about 28,355 s (7 h 53 min) in 30 slices and 30,760 s in the queue, 16 h 25 min elapsed from the freeze through export. The longest training slice was about 1,041 s. From feed checks through the development precheck took another 3,843 s of work, excluding queueing, review and subsequent diagnostics. The working root used about 15.15 GiB at the end, up from 11.29 GiB. T and T-L still cost an estimated 47,536 and 173,648 cached MACs per 40 ms. No Echo timing was measured.
+
+All four graphs passed inspection. On each, the three input widths and four offsets from the [first parity check](#parity-before-the-sweep) agreed on 57,188 scores. All 9,024 feed comparisons and all 94,056 native detector comparisons matched, including disabled samples, event times and scores. The latter used 1,173 originals and 10,584 splices per graph, at 179 and 179 switching to 90. The frontend is shared. These checks cover arithmetic on the specified streams.
+
+### The eligibility decision
+
+We scored 256 integer cutoffs per export. Exactly 127 per export were deployable, from 128 through 254. The remaining 516 rows were diagnostic only. The count of standalone development comparisons is now **1,024** across runs, comprising 508 first-run points, eight short-fit comparisons and 508 here. The first run also had a separate failure analysis. The paired search added zero points. The float cross-check covered the same 508 settings on its common panels. Parity, replay, loss and the single multilingual point below were diagnostics and gave no new selection options. No limit or training choice changed.
+
+Counts are settings that failed each limit. A setting can fail several. Macro gives each synthetic voice and reader combination equal weight.
+
+| Export | Timed miss | Macro miss | Speech | Noise | Similar | Stray | p95 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| T 30k | 41 | 42 | 124 | 125 | 126 | 104 | 0 |
+| T 60k | 13 | 10 | 127 | 125 | 127 | 112 | 0 |
+| T-L 30k | 16 | 26 | 127 | 127 | 127 | 112 | 0 |
+| T-L 60k | 2 | 1 | 127 | 127 | 127 | 123 | 0 |
+| All | 72 | 79 | 505 | 504 | 507 | 451 | 0 |
+
+One point failed two limits, five failed three, 428 failed four, 55 failed five and 19 failed six. The eligible set was empty before the one-standard-error comparison. We used the existing reporting order only to choose which failures to examine. It minimizes failed limits, prefers meeting the speech cap, then minimizes worst-bucket and pooled no-hit and prefers the higher cutoff. The closest settings in export order were 254, 240, 130 and 251. T 30k at 254 is the one diagnostic point for the additional recordings.
+
+The table covers every point within three failures, the closest setting for each export, every speech pass and all four exports at 254. Each cell gives the estimate followed by its **one-sided 95% upper bound** in parentheses. Bold marks a failed gate. The frozen rule uses point estimates. Rates are per armed hour, after each reset. Timed misses and files with a stray use 1,500 synthetic attempts from 146 voice and reader groups. Similar uses 998 controls from 136 groups. Capture p95 uses matched hits only and excludes compute time and the gate.
+
+| Export / cutoff | Miss ≤15% | Macro ≤15% | Speech ≤0.10/h | Noise ≤1/h | Similar ≤5% | Stray ≤1% | p95 ≤500 ms |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| T 30k / 252 | **25.47 (30.80)** | **24.70 (28.46)** | 0.073 (0.167) | **1.906 (4.008)** | **6.01 (7.49)** | 0.40 (0.69) | 341.5 (360.0) |
+| T 30k / 253 | **27.07 (32.59)** | **26.16 (29.92)** | 0.073 (0.167) | 0.381 (1.808) | **5.11 (6.40)** | 0.33 (0.58) | 350.0 (360.0) |
+| T 30k / 254 | **29.33 (34.95)** | **27.92 (31.68)** | 0.055 (0.142) | 0.381 (1.808) | 4.11 (5.23) | 0.33 (0.58) | 350.0 (370.0) |
+| T 60k / 240 | 14.93 (18.99) | 14.25 (17.32) | **0.494 (0.681)** | **3.814 (6.470)** | **11.82 (14.14)** | 0.93 (1.33) | 320.0 (340.0) |
+| T 60k / 241 | 15.00 (19.04) | 14.25 (17.33) | **0.476 (0.660)** | **3.814 (6.470)** | **11.62 (13.94)** | 0.93 (1.33) | 320.0 (340.0) |
+| T 60k / 254 | **23.73 (28.91)** | **22.31 (25.81)** | **0.220 (0.356)** | 0.381 (1.808) | **6.51 (8.14)** | 0.33 (0.61) | 340.0 (350.0) |
+| T-L 30k / 130 | 8.47 (11.02) | 9.25 (11.98) | **2.710 (3.106)** | **20.690 (25.955)** | **27.35 (30.31)** | **3.67 (4.55)** | 260.0 (290.0) |
+| T-L 30k / 254 | **21.00 (25.92)** | **24.46 (28.44)** | **0.238 (0.378)** | **1.525 (3.489)** | **6.41 (7.85)** | 0.20 (0.41) | 360.0 (390.0) |
+| T-L 60k / 251 | 14.33 (18.51) | 14.24 (17.68) | **0.586 (0.787)** | **8.020 (11.549)** | **13.93 (16.33)** | 0.93 (1.33) | 310.0 (350.0) |
+| T-L 60k / 252 | 14.67 (18.91) | 14.44 (17.88) | **0.476 (0.660)** | **7.254 (10.645)** | **13.53 (15.85)** | 0.93 (1.33) | 310.0 (350.0) |
+| T-L 60k / 254 | **16.07 (20.37)** | **16.91 (20.54)** | **0.384 (0.553)** | **5.725 (8.815)** | **11.52 (13.46)** | 0.80 (1.14) | 330.0 (370.0) |
+
+Rates use exact Poisson bounds. Fractions and latency use the 95th percentile of 10,000 resamples of whole groups with seed 26001226, recalculating the statistic each time. In the private run directory `run/round4/astra/full`, the 508 rows of `gates.csv` include all estimates, upper bounds and failed checks. All intervals are descriptive after reuse of development. Speech events can cluster, and resampling cannot recover voices missing from the bank.
+
+T 30k at 254 accepted 41 of 998 similar phrases and had five timed files with stray hits. Its three speech events in 54.658 armed hours and one noise event in 2.624 hours passed the point limits. The upper bounds for speech, noise and similar phrases still exceed the limits. Reducing the cutoff to 253 saved 34 timed misses but admitted 51 similar phrases. At 252 the detector still missed 382 timed words. Among all points passing both miss limits, the lowest speech rate was T 60k at 241 with 26 events in 54.652 armed hours. Five would have met the cap.
+
+### Where false accepts occurred
+
+The first three event columns count hits on English LibriSpeech validation, the spent Round 2 test bank and the readers reserved from training. The fourth counts Czech VoxPopuli development events. The spent banks belong to development here. English and Czech cells give armed hours, rate and its one-sided 95% upper bound. Padded means at least one of the three scores used blank history, measured from the preceding reset through 2.02 s inclusive. Repeat means an earlier hit in the same file. These can overlap. Native replay checked counts and disabled samples on every file with a hit at the tabulated points.
+
+| Export / cutoff | Validation | Spent | Reserved | Czech | English h, rate (upper) | Czech h, rate (upper) | Speech padded / all | Repeats | Noise padded / all |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| T 30k / 252 | 0 | 2 | 2 | 0 | 50.729, 0.079 (0.180) | 3.929, 0.000 (0.762) | 1 / 4 | 0 | 1 / 5 |
+| T 30k / 253 | 0 | 2 | 2 | 0 | 50.729, 0.079 (0.180) | 3.929, 0.000 (0.762) | 1 / 4 | 0 | 0 / 1 |
+| T 30k / 254 | 0 | 2 | 1 | 0 | 50.729, 0.059 (0.153) | 3.929, 0.000 (0.762) | 0 / 3 | 0 | 0 / 1 |
+| T 60k / 240 | 4 | 5 | 12 | 6 | 50.725, 0.414 (0.596) | 3.927, 1.528 (3.016) | 7 / 27 | 0 | 1 / 10 |
+| T 60k / 254 | 2 | 4 | 3 | 3 | 50.728, 0.177 (0.310) | 3.928, 0.764 (1.974) | 4 / 12 | 0 | 0 / 1 |
+| T-L 30k / 130 | 32 | 31 | 61 | 24 | 50.696, 2.446 (2.839) | 3.922, 6.119 (8.605) | 17 / 148 | 9 | 14 / 54 |
+| T-L 30k / 254 | 1 | 2 | 5 | 5 | 50.728, 0.158 (0.285) | 3.927, 1.273 (2.677) | 2 / 13 | 0 | 1 / 4 |
+| T-L 60k / 251 | 5 | 8 | 11 | 8 | 50.723, 0.473 (0.665) | 3.927, 2.037 (3.676) | 3 / 32 | 1 | 5 / 21 |
+| T-L 60k / 254 | 3 | 6 | 6 | 6 | 50.726, 0.296 (0.455) | 3.927, 1.528 (3.016) | 3 / 21 | 1 | 5 / 15 |
+
+At the closest point the English panels contributed 0, 2 and 1 events in 10.455, 10.694 and 29.580 armed hours. All three came after full history. The one noise event came from validation with full history. There were no first-decision events on speech or noise in this table. At 254 the other three exports still had 8, 11 and 18 speech events with full history. These exceed the five-event budget even as counts. Removing hits would alter later resets, so subtraction cannot predict a modified detector.
+
+Czech speech had a higher observed rate than English at 254 for three exports. The zero on T 30k still allows 0.762/h at the upper bound. With under four armed hours and only one parliamentary source, Czech remains open. There is no development false-accept estimate for other spoken languages. At 254, compared with the first run, the T-L 60k noise count fell from 218 to 15 and the padded count from 202 to five. The training changes were made together, so the full runs cannot assign that difference to any one change.
+
+### Human recordings at the closest failed point
+
+These are **files without any hit**, a weak proxy. A file can contain several words or a hit away from the phrase. On the original 1,123 usable files, 127 had no hit and 159 had multiple hits. Moderate noise gave 157 files without a hit. For the equal mix of original and moderate, the session means were 7.80% Czech and Slovak, 11.04% English and 16.53% elsewhere. Worst-bucket no-hit was 16.53% (upper 19.94%), pooled file no-hit 12.64% (14.71%). Neither replaces timed misses.
+
+The uploader's language describes the recording group. The first table shows the original development set, with upper bounds in percent from whole upload sessions within each language.
+
+| Language | Sessions | Files | Original no-hit, % (upper) | Moderate no-hit, % (upper) |
+|---|---:|---:|---:|---:|
+| cs | 13 | 115 | 5, 4.35 (8.79) | 9, 7.83 (12.80) |
+| da | 6 | 9 | 2, 22.22 (44.44) | 2, 22.22 (44.44) |
+| de | 40 | 48 | 4, 8.33 (15.56) | 5, 10.42 (18.37) |
+| en | 175 | 564 | 61, 10.82 (14.16) | 72, 12.77 (16.15) |
+| es | 27 | 55 | 12, 21.82 (32.08) | 13, 23.64 (33.33) |
+| fr | 34 | 50 | 7, 14.00 (22.22) | 11, 22.00 (32.61) |
+| hu | 6 | 8 | 1, 12.50 (25.00) | 3, 37.50 (60.00) |
+| it | 19 | 60 | 4, 6.67 (14.29) | 8, 13.33 (24.07) |
+| nl | 33 | 53 | 4, 7.55 (14.55) | 5, 9.43 (16.67) |
+| no | 4 | 9 | 4, 44.44 (75.00) | 4, 44.44 (75.00) |
+| pl | 17 | 56 | 9, 16.07 (25.49) | 9, 16.07 (23.08) |
+| pt | 8 | 11 | 2, 18.18 (37.50) | 2, 18.18 (37.50) |
+| ro | 4 | 7 | 1, 14.29 (50.00) | 1, 14.29 (50.00) |
+| ru | 6 | 8 | 2, 25.00 (50.00) | 2, 25.00 (50.00) |
+| sk | 7 | 59 | 6, 10.17 (21.13) | 8, 13.56 (28.96) |
+| sv | 7 | 11 | 3, 27.27 (55.56) | 3, 27.27 (55.56) |
+
+The separate multilingual development bank contributed one diagnostic setting on 798 originals. An initial hash check stopped after four files because it compared raw audio with a digest of centered samples. We verified the whole bank and the centered hashes, then scored the original samples from the beginning. Those four repeated trials did not add observations. All 214 sessions remain separate from training. The first-file column keeps the lowest path SHA-256 per session. The all-file upper bound resamples sessions. The group is assigned by the session's plurality language.
+
+| Accent group | First-file no-hit / sessions | All no-hit / files | All % (upper) | Multiple-hit files |
+|---|---:|---:|---:|---:|
+| Dutch | 4 / 40 | 7 / 156 | 4.49 (8.28) | 32 |
+| English | 1 / 40 | 2 / 77 | 2.60 (6.12) | 10 |
+| French | 4 / 40 | 24 / 143 | 16.78 (23.29) | 16 |
+| German | 4 / 40 | 11 / 240 | 4.58 (8.93) | 35 |
+| Nordic | 0 / 5 | 3 / 33 | 9.09 (12.50) | 11 |
+| Slavic | 11 / 40 | 21 / 126 | 16.67 (24.03) | 19 |
+| Spanish | 3 / 9 | 6 / 23 | 26.09 (44.44) | 4 |
+| All | 27 / 214 | 74 / 798 | 9.27 (11.68) | 127 |
+
+| Uploader language within the added groups | No-hit / files | Sessions | No-hit % (upper) |
+|---|---:|---:|---:|
+| af | 1 / 8 | 1 | 12.50 (incomplete) |
+| bg | 2 / 20 | 3 | 10.00 (12.50) |
+| ca | 2 / 9 | 2 | 22.22 (25.00) |
+| da | 1 / 8 | 1 | 12.50 (incomplete) |
+| de | 11 / 240 | 40 | 4.58 (8.93) |
+| en | 2 / 77 | 40 | 2.60 (6.12) |
+| es | 4 / 14 | 7 | 28.57 (71.43) |
+| fr | 24 / 143 | 40 | 16.78 (23.29) |
+| hr | 1 / 10 | 2 | 10.00 (12.50) |
+| mk | 0 / 9 | 2 | 0.00 (incomplete) |
+| nl | 6 / 148 | 39 | 4.05 (7.89) |
+| pl | 4 / 17 | 12 | 23.53 (50.00) |
+| ru | 9 / 32 | 12 | 28.12 (47.62) |
+| sl | 1 / 25 | 4 | 4.00 (11.11) |
+| sr | 2 / 11 | 3 | 18.18 (23.53) |
+| sv | 2 / 25 | 4 | 8.00 (12.50) |
+| uk | 2 / 2 | 2 | 100.00 (incomplete) |
+
+Spanish had the highest all-file no-hit rate, with only nine sessions. Among the 40-session groups, French and Slavic exceeded 15% on all files. Slavic had the most first-file misses, 11 of 40. Single-session or constant outcomes cannot give a useful resampled bound. No group reaches the 80 sessions needed for a verdict. These additional groups did not rank. No reliable inference about individuals, mother tongues or unseen accents follows.
+
+### Training loss and development loss
+
+The mean of the ten logged batch losses in the first and last thousand steps fell from 0.224 to 0.034 for T and from 0.190 to 0.011 for T-L. The weighted training batches change when mining begins. To compare like classes separately, we used the same folded float models on 1,500 synthetic positives and 998 similar phrases per split. Training crops were sampled without replacement with seed 26001226. Development used the labeled endpoints and the same four-frame alignment. The positive loss averages binary cross-entropy over the last five scores, the expectation of the training edge draw. Controls use all six. This extra development diagnostic used each export once, without a cutoff.
+
+| Export | Positive train | Positive development | Similar train | Similar development |
+|---|---:|---:|---:|---:|
+| T 30k | 0.2402 | 0.7161 | 0.0575 | 0.1761 |
+| T 60k | 0.1664 | 0.7024 | 0.0547 | 0.2348 |
+| T-L 30k | 0.1437 | 0.6812 | 0.0394 | 0.2003 |
+| T-L 60k | 0.0665 | 0.7145 | 0.0233 | 0.3174 |
+
+**Measured.** Both models reduced training loss for both classes after 30k. Development loss on similar phrases rose for both. T-L more than halved its positive training loss while its positive development loss rose. At 254 its similar-phrase accepts went from 64 to 115 and timed misses fell from 315 to 241. The tradeoff persisted.
+
+**Possible explanation.** The gap is consistent with overfitting or different voice and rendering distributions. Development uses different synthetic examples and the cached training renders include augmentation and fresh starts. The comparison cannot separate these effects, quantify human label error or show that model size caused the failure.
+
+### Float and int8 review
+
+Ranking paused for 222 increases above 0.02 speech events/h. No increase in timed misses or original or moderate no-hit exceeded one percentage point. The float reference rounded probabilities to the same score grid and recomputed exposure after its own resets.
+
+| Export | Flagged cutoffs | Peak cutoff | Peak events float → int8 | Increase/h | Lowest float rate/h | Events at 254 float → int8 | Timed misses at 254 float → int8 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| T 30k | 69 | 133 | 149 → 158 | 0.165 | 0.055 | 3 → 3 | 445 → 440 |
+| T 60k | 96 | 134 | 97 → 108 | 0.201 | 0.183 | 10 → 12 | 362 → 356 |
+| T-L 30k | 3 | 199 | 91 → 93 | 0.037 | 0.274 | 15 → 13 | 318 → 315 |
+| T-L 60k | 54 | 182 | 82 → 92 | 0.183 | 0.366 | 20 → 21 | 244 → 241 |
+
+We checked source totals at every flagged cutoff and independently replayed 33 file and cutoff pairs with count differences at the peak or at 254. Native counts and disabled samples matched. Three individually evaluated float and three BUILTIN_REF windows reproduced the first differing decision in each case. On spent English reading item 80 at T 60k and 254, float summed to 762 (252 + 255 + 255). Int8 summed to 763 and crossed the strict threshold.
+
+Quantization changed some outcomes in both directions. Even at their lowest speech rates, T 60k and both T-L float exports exceeded the cap. At the closest point float missed five more timed positives than int8. Conversion cannot explain that failure. No thresholds were adjusted and no additional model was fitted. Development evidence alone cannot establish performance on an Echo, in a household, against a retail device or on either sealed partition.
+
+## Independent review of the second run
+
+By Claude Opus 5.6 on 28 December 2026. GPT-6.3 Astra trained and scored the models and wrote the verdict above. This section repeats what decides that verdict with other code, and adds what the verdict does not cover. Everything is offline, on development data that both models have looked at many times. The comparisons with the stock model were made after the results were known, so they describe and select nothing.
+
+**The verdict stands: no model qualified, and the run stops.**
+
+### What was repeated
+
+| Check | Result |
+|---|---|
+| All 508 settings recounted from the stored events of each file, with separate code | seven rates and the failed limits equal at every setting; no setting is eligible |
+| T 30k at 254 through OpenDot's own detector, the code that would run on the Echo, over 7,578 files in eight development panels | every file has the same hits at the same samples: 440 of 1,500 timed words missed, 41 of 998 similar phrases, 3 hits in speech, 1 in noise |
+| The four exports through the [accelerator's compiler](wake-word-v2.md#the-detector) for the profiles `m64`, `m256` and `m1024` | all twelve plans compile. In its simulator 54 runs over 18 windows gave the reference result. No accelerator hardware was used |
+| Checksums of the frozen inputs, the selection, the table and the exports | equal |
+
+The compiled plans have 146,824, 101,512 and 96,712 bytes for T and 290,760, 270,152 and 239,752 bytes for T-L, in the order of the profiles. They are far below the driver's limit of 4 MiB a buffer.
+
+### Where the missed words are
+
+The target calls the 15 % limit "missed, clear recordings". The timed panel on which it is checked is mostly not clear: by an estimate from the sound before each word, half of its clips have the voice less than 8 dB above the background. Missed words by that distance, in per cent:
+
+| Voice above the background | Clips | Stock at 247 | Round 2 at 179 | T 30k at 254 | T 60k at 254 | T-L 60k at 254 |
+|---|---:|---:|---:|---:|---:|---:|
+| below 5 dB | 420 | 79.3 | 17.4 | 38.3 | 33.1 | 22.6 |
+| 5–10 dB | 498 | 72.1 | 18.1 | 34.1 | 29.5 | 20.7 |
+| 10–20 dB | 353 | 53.8 | 10.8 | 23.5 | 15.9 | 10.2 |
+| above 20 dB | 229 | 27.1 | 6.1 | 11.4 | 6.1 | 3.1 |
+
+Round 2 and the new models are not at equal false accepts here: Round 2 had 0.58 an hour on its own test.
+
+- **The gate is stricter than its name, and it was not changed.** The panel was locked before the training, and a limit that is read differently after the result is known is no limit. The name should have said what the panel holds.
+- **On the clear clips alone T 30k at 254 lies at the limit, not safely below it.** It misses 14.7, 11.4 or 14.0 % if "clear" starts at 15, 20 or 25 dB, with upper 95 % bounds of 20.1, 16.5 and 20.2 %. T 60k and T-L 60k are clearly below 15 % there, but fail the limits for speech and for similar phrases on the panels where the noise question does not arise.
+- **A few voices carry most of the misses.** Of 146 combinations of voice and reader, 15 hold 68 % of the misses of T 30k. One with 107 clips is missed 70 % of the time, and 45 are never missed. All these voices are synthetic.
+- Short words are missed more often: 38.6 % at 0.5–0.7 s against 22.5 % above 1.14 s for T 30k. The loudness of the clip makes no visible difference.
+
+### Next to the stock model
+
+The stock model is what an OpenDot image would use today. On the same files, at the cutoff that its publisher set, in per cent with the 95 % interval of the difference from resampling whole groups:
+
+| Measure | Stock at 247 | T 30k at 254 | Difference, points |
+|---|---:|---:|---:|
+| Timed words missed | 62.93 | 29.33 | −39.5 to −26.9 |
+| Files of real people without a hit, original | 14.51 | 11.31 | −5.4 to −1.1 |
+| The same with moderate noise | 24.58 | 13.98 | −13.1 to −8.3 |
+| Similar phrases accepted | 6.91 | 4.11 | −5.9 to −0.7 |
+| Hits in 54.7 h of speech / 2.6 h of noise | 0 / 0 | 3 / 1 | |
+
+The new model hears more, and it also had more false hits. So the next table gives the stock model the cutoff at which it has about as many of them. Each file was scored in one pass without resets, and "missed" means no hit anywhere in the file, so the numbers differ slightly from those above.
+
+| False hits, files of speech | Model and cutoff | Timed words | Real people, original | Moderate noise | Similar phrases |
+|---:|---|---:|---:|---:|---:|
+| 4 | stock 235 | 54.9 | 9.9 | 18.9 | 10.3 |
+| 4 | T 30k 252 | 25.3 | 9.8 | 12.2 | 6.0 |
+| 12 | stock 210 | 46.4 | 7.7 | 14.0 | 14.1 |
+| 12 | T 60k 254 | 23.6 | 9.3 | 11.4 | 6.5 |
+| 18 | stock 190 | 41.7 | 6.9 | 12.1 | 16.1 |
+| 20 | T-L 60k 254 | 15.8 | 5.3 | 6.7 | 11.5 |
+
+- At equal false hits the new models miss far fewer synthetic words and fewer real people in noise, and accept fewer similar phrases.
+- **On clean recordings of real people they are about as good as the stock model, not better.** T 60k is worse there. The stock model may have been trained on some of these recordings, which would flatter it. Nobody outside its project can check that.
+- The stock model fails the 15 % limit for timed words at every cutoff from 128 up. Failing our limits therefore does not mean that a model is worse than the present one.
+- Four or five false hits are few. A difference between 0 and 3 in 55 hours proves nothing.
+
+### Machine and lock
+
+From 27 December, 17:05 to 20:41 UTC, the training used a lock of its own beside the shared one, with Jakub's consent. Another job on the same machine then lost a process because the memory ran out, and the training went back to the shared lock. That job failed again later while it ran alone, so the cause is not certain. The training itself was not interrupted, and its results do not depend on it.

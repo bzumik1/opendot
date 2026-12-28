@@ -2,7 +2,7 @@
 
 This page is for Jakub and for the thread that leads the first test of the [new wake word](wake-word-v2.md) on a real Echo Dot 5, with real voices, and next to an Echo running Alexa.
 
-**State, 26 December 2026: draft, no-go, and no date.** No Echo meets the [preconditions](#what-must-be-true-first). Everything so far was measured on a computer, with recordings and generated microphones. That does not show how the device hears in a room, and it does not show that it is better than Alexa. This page approves nothing: each part needs Jakub's word in the thread that runs it.
+**State, 28 December 2026: reviewed plan, no-go, and no date.** No trained model [passed the bench](wake-word-model-v2.md#second-run-development-verdict), and no Echo meets the [preconditions](#what-must-be-true-first). Everything so far was measured on a computer, with recordings and generated microphones. That does not show how the device hears in a room, and it does not show that it is better than Alexa. This page approves nothing: each part needs Jakub's word in the thread that runs it.
 
 ## In short
 
@@ -25,12 +25,24 @@ Whoever runs the test makes no recording in any part: the results are ticks on a
 | 2 | The [mute evidence](mute-evidence.md) for this board is complete. Without it the agent opens no microphone, and nothing here works | **missing** |
 | 3 | The LED ring works under the agent, because the microphone opens only while the ring is verified ([satellite](satellite.md)) | **missing** |
 | 4 | For the second opinion: the speaker may play. Home Assistant asks for the sound of the word only from a satellite that can also make announcements ([why](wake-word-ha-nextgen.md#the-choice-in-home-assistant)) | **missing**; without it run everything as "alone" |
-| 5 | The new model passed the locked bench, or Jakub decided to try it although it did not | open |
-| 6 | The image with the new model is built, signed for this unit and has passed the update checks ([updates on the device](ota-device.md)) | open |
+| 5 | Only for the rows with the new model: it passed the locked bench, or Jakub decided to try it although it did not ([choice](#which-model)) | **did not pass**; Jakub's decision is open |
+| 6 | The images for the chosen rows are built, signed for this unit and has passed the update checks ([updates on the device](ota-device.md)) | open |
 | 7 | A Home Assistant 2026.12 with "Next-generation voice" and Voice Support, chosen by Jakub | open |
 | 8 | Jakub's approval for this unit, the Echo lock, and `Start` with the way back in #1 | on the day |
 
-One missing line means no start; line 4 only decides which rows are possible.
+One missing line means no start; lines 4 and 5 only decide which rows are possible.
+
+### Which model
+
+Both training runs ended without a model that meets the [limits](wake-word-v2.md#targets). So there are three ways, and the choice is Jakub's:
+
+| Way | For | Against |
+|---|---|---|
+| **1. Stock model, with and without the check of Home Assistant** (recommended first) | needs no new model. It shows whether microphones, ring, Mute and the check work, and gives the rate to beat | on the bench the stock model missed most words in noise |
+| **2. The same, and then T 30k at cutoff 254 as an experiment** | on the bench it heard more than the stock model, above all in noise, and took fewer similar phrases | it failed the limit for missed words (29.3 % against 15 %), and it had 3 false hits in 55 hours of speech where the stock model had none. Its bundle has not been made. It is no candidate for a release, whatever the test shows |
+| **3. Wait for a third training** | only a model that passed would be tried | no date, and nothing is learned about the device until then |
+
+With way 1 the table of parts 1 to 3 has two rows, both with image A, and part 4 compares the stock model with Alexa under the same rules. If the new model is tried, its rows say "experiment, did not pass the bench" on every sheet and in every report.
 
 ## What is put on the unit
 
@@ -41,6 +53,7 @@ Two images are prepared from the same commit: **A** with the stock model and **B
 | Name on the sheet | Image | `satellite.args` |
 |---|---|---|
 | stock | A | nothing added |
+| stock, with a check | A | `--wake-audio`, `1500` |
 | new, alone | B | nothing added |
 | new, with a check | B | `--wake-audio`, `1500` |
 
@@ -49,7 +62,7 @@ Two images are prepared from the same commit: **A** with the stock model and **B
 | | Settings | What is possible |
 |---|---|---|
 | **Speaker approved** ([Jakub's decision](audio.md#decision-for-jakub)) | every row also gets the same `--output`, `--announce-source` and `--announce-ca` lines ([satellite.md](satellite.md#speaker)), and Home Assistant sets the volume once after each start, since it begins at 0 | all rows; answers are heard |
-| **Silent** | no speaker lines anywhere | only "stock" and "new, alone": the two `--wake-audio` lines do not enable announcements, and without those Home Assistant never asks for the sound of the word. Answers are read as text in the debug view of the run in Home Assistant |
+| **Silent** | no speaker lines anywhere | only the rows without a check: the two `--wake-audio` lines do not enable announcements, and without those Home Assistant never asks for the sound of the word. Answers are read as text in the debug view of the run in Home Assistant |
 
 Part 4 needs the first case if the check is to be compared. In the silent case the person at the debug view writes `right`, and the report says so.
 
@@ -68,15 +81,15 @@ grep opendot-agent /var/log/messages | grep -e 'wake' -e 'blue written' -e 'micr
 | 1 | Nothing, for 10 minutes | no `wake: heard`; the temperature stays steady. Note the agent's share of the processor with `top`; more than a quarter of one core is not expected | the log shows `gap`, `stalled` or a restart |
 | 2 | "Okay Nabu", pause, "what time is it", 10 times | the ring lights within about half a second of the word. At least 8 of 10 | fewer than 5: go to [if it does not hear](#if-it-does-not-hear) |
 | 3 | The same 10 times in one breath | without a check the first half second of the question is missing, which is known. With a check it is sent, but how much of it is recognised depends on where the check ends the word. Note what arrived | |
-| 4 | "Okay bamboo", "okay now", "okay Naruto", "okay, na boku", "okay, nebo zítra", 5 times each. Do it with both images | the new model: at most 2 of 25. The stock model takes "okay bamboo" for its word, as it did on the bench. With a check the ring may light and go dark again | |
+| 4 | "Okay bamboo", "okay now", "okay Naruto", "okay, na boku", "okay, nebo zítra", 5 times each. Do it with each image that is tested | the new model: at most 2 of 25. The stock model takes "okay bamboo" for its word, as it did on the bench. With a check the ring may light and go dark again | |
 | 5 | Press Mute once. Wait for `microphone: muted` in the log and for the light on top. "Okay Nabu" 10 times | **nothing at all**: no ring, no `wake: heard`, no run in Home Assistant | anything happens. End the session and unplug the unit |
 | 6 | Five times, each from the start: press Mute so that the microphone is **open**, check `microphone: open`, wait two seconds, say "Okay Nabu" and press Mute **once** in the middle of the word, check `microphone: muted` | no run that starts after the press, and nothing more is sent by one that had already started. After the fifth time the unit is muted | the same |
 | 7 | Press Mute, check `microphone: open`, wait two seconds, "Okay Nabu" | works again. In the first second or so after the microphone opens a word is not heard, because the detector starts with nothing and has to fill its window; that is meant to be so | |
-| 8 | Only for "new, with a check", and only if the device page shows the selection "Wake word": choose "No wake word", say it 5 times; choose "Okay Nabu" again | nothing, then it works | the word still starts something |
+| 8 | Only for the rows with a check, and only if the device page shows the selection "Wake word": choose "No wake word", say it 5 times; choose "Okay Nabu" again | nothing, then it works | the word still starts something |
 
 Mute is a switch that turns over with each press, so the log decides which state it is in and not the number of presses. If the log and the light disagree, stop.
 
-Steps 5 to 7 are repeated for "new, with a check", because only there is sound from before the word sent at all. Between the two rows the unit is brought into the same state: microphone open, no run in progress, two seconds of silence.
+Steps 5 to 7 are repeated for each row with a check, because only there is sound from before the word sent at all. Between the two rows the unit is brought into the same state: microphone open, no run in progress, two seconds of silence.
 
 **Is the check really on?** Before the first row with a check the log must have `wake audio: up to 1500 ms before the decision on request`, the device page must show the selection "Wake word", and the debug view of the first run in Home Assistant must have a "wake word" stage. If one is missing, nothing shows whether Home Assistant asked for the sound, and the row counts as "unknown". "Alone" is only a row whose unit was started without `--wake-audio`, so that no such sound can leave it. These three say that the check is possible, not that it happened. For a single run the log distinguishes three things, each on a line of its own with the number of the run: the word was *kept* for the check, it was *handed over* to the connection, and Home Assistant *reported* on it. Only runs with all three count for a row with a check; the others are listed apart, with the step they reached. Even then the unit cannot know that the word was verified: Home Assistant sends the same `wake-word-end` when its check gives no answer within 2 seconds. So every such run is called "reported, verification unknown". It is called verified, or not answered in time, only if Home Assistant itself shows for this run which of the two it was, and only after a try with the check switched off has shown that the two really look different there. How often each of these happened belongs in the report.
 
@@ -136,7 +149,7 @@ Being switched on is not listening: with the microphone open and no Home Assista
 
 These limits assume that false light-ups come one by one, independently and at a steady rate (a Poisson process). In a home they come in groups, with a film or a visit, so the true uncertainty is larger than "95 %" says. The report gives the count for each day next to the sum.
 
-Do the same week with the stock model if there is time: only then is it known whether the new one is better at home.
+Do the same week with the stock model if there is time: only then is it known whether the new one is better at home. If only the stock model is tested, its week is the first one, and 69 or more means that a new model is needed for this home, not that something is broken.
 
 ## Part 3: pilot
 

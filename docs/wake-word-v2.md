@@ -9,8 +9,9 @@ This is the plan for a better wake word on the Echo Dot 5: a stronger detector o
 | Design, targets, licences | this page | fixed on 26 December 2026 |
 | Second opinion from Home Assistant | [wake-word-ha-nextgen.md](wake-word-ha-nextgen.md) | in the agent, off by default |
 | Offline bench | [wake-word-bench.md](wake-word-bench.md) | locked on 26 December 2026; calibration and test are sealed |
+| Training and results | [wake-word-model-v2.md](wake-word-model-v2.md) | two runs, **no model met the limits**; stopped on 28 December 2026, a third run needs Jakub's decision |
 | The agent's side of the new detector | [wake-word.md](wake-word.md#models-that-see-a-whole-window) | in the agent and the image build, off: no image contains such a model |
-| First run on an Echo and the comparison with Alexa | [wake-word-first-run.md](wake-word-first-run.md) | draft; waits for the model and for Jakub |
+| First run on an Echo and the comparison with Alexa | [wake-word-first-run.md](wake-word-first-run.md) | planned; waits for a unit and for Jakub |
 
 Two models designed this together and criticised each other's drafts: Claude Opus 5.6 (protocol, Rust, accelerator limits) and GPT-6.3 Astra (speech model, data, statistics).
 
@@ -277,6 +278,39 @@ It is a new set beside the present one, chosen from lists, checksums and duratio
 ### If a group turns out weak
 
 The present stage ends as it was planned, with its one reading of the sealed test. The multilingual development part is then scored. If a group with a verdict fails a limit there, another training round follows. It adds speech without the phrase in many languages (VoxPopuli, FLEURS and Multilingual LibriSpeech, never the speakers or days of the tests), the free sessions above, and similar phrases per language. Synthetic voices may help to train, but show nothing about a language. The ranking then uses the worst of all groups instead of the present three.
+
+## Other wake words
+
+Prepared on 28 December 2026, after the second training. Nothing was trained or downloaded for it.
+
+| Phrase | [Stock model](https://github.com/esphome/micro-wake-word-models/tree/40ff33f57f8fc6ad71a75ef085abbf742495b225/models/v2), Apache-2.0, trained for English | Checked by [Voice Support 0.4.0](https://github.com/OHF-Voice/app-voice-support/blob/0.4.0/voice_support/wake.yaml) | In the agent |
+|---|---|---|---|
+| Okay Nabu | yes, cutoff 0.97 | yes | yes, in the image |
+| Hey Jarvis | yes, 0.97 | yes, tuned on 120 recordings from one household | known to the detector; no image contains it |
+| Hey Mycroft | yes, 0.95 | yes | the same |
+
+- The same directory has a model for "Alexa" and four [experiments](https://github.com/esphome/micro-wake-word-models/tree/40ff33f57f8fc6ad71a75ef085abbf742495b225/models/v2/experiments): Choo Choo Homie, Hey Home Assistant, Hey Peppa Pig, Okay Computer. Voice Support checks none of them, so they would work without a second opinion. OpenDot ships no "Alexa" model, in the repository or in a release.
+- The models of [openWakeWord](https://github.com/dscripka/openWakeWord#license) are under a non-commercial licence and are not used.
+
+**What is tied to "Okay Nabu" today.** The detector, the agent and the pin of a local model take the name and the phrase from the model, so they work with another phrase as they are. These do not:
+
+| Where | What has to change |
+|---|---|
+| `buildroot/board/cannoli/post-build.sh`, the agent's supervisor script, `tools/check-wake-word-image.sh` | the stock file is always `okay_nabu.tflite`; choosing another stock word needs a build option |
+| `tools/wake-word-bench`, `tools/wake-word-train-v2` | recordings, spellings, the similar phrases and the check of the transcripts are written for this phrase |
+| `tools/wake-word-first-run.py`, `tools/ha-core-*.py` | the phrase that is said or expected |
+
+**What one more word costs.**
+
+| | "Okay Nabu", second run | Another word |
+|---|---|---|
+| Recordings of real people | more than 47,640 files, CC0 | none found under a free licence for the other two. The search covered Hugging Face and the Mycroft community's repositories; [OpenVoiceOS](https://huggingface.co/datasets/OpenVoiceOS/synthetic-wakeword-hey_mycroft) has synthetic ones for "Hey Mycroft", CC BY 4.0 |
+| Speech and noise without the phrase | 490 h and 11 h | the same can be used again |
+| Training T and T-L | 8 h of work, 16 h with the queue | about the same |
+| Scoring | 1 h | about the same |
+| Disk | 4 GB more | about the same, and the recordings |
+
+So the machine is not the obstacle; the recordings are. Without real people a word can only be shown to work on synthetic voices, and by the [rule above](#targets-per-group) that never counts as met. The order would be: first offer the two stock models as a choice in the build, which needs no training, and train an own model for a word only when "Okay Nabu" has passed and there are recordings for the new one.
 
 ## Disk
 
