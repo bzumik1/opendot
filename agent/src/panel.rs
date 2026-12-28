@@ -1993,6 +1993,11 @@ mod tests {
             let request = Payload::default().into_bytes();
             link.receive(SUBSCRIBE_REQUEST, &request).unwrap();
             panel.step(clock());
+            assert!(!dark(panel));
+            assert_eq!(panel.voice.status().phase, "streaming");
+            std::thread::sleep(Timing::default().hold);
+            link.voice.step(link.id, &mut Open).unwrap();
+            panel.step(clock());
             assert!(dark(panel));
             assert_eq!(panel.voice.status().phase, "idle");
         });

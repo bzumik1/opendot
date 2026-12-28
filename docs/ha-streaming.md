@@ -8,7 +8,7 @@ How OpenDot speaks an answer while the language model still writes it, sends the
 |---|---|---|
 | 0 | this plan | done |
 | 1 | speaking while the answer is still written | built and [simulated](#stage-1-1); not yet on an Echo |
-| 2 | wake word audio for the second opinion | built in [wake word v2](wake-word-ha-nextgen.md); the test against the real Voice Support app is open |
+| 2 | wake word audio for the second opinion | built in [wake word v2](wake-word-ha-nextgen.md), off by default; [simulated](#stage-2-1) with the real Voice Support app; not yet on an Echo |
 | 3 | follow-up without a wake word | built, off by default, and [simulated](#stage-3-1); not yet on an Echo |
 | 4 | answers without HTTPS | [compared](answers-without-https.md) and [decided](#stage-4): the device picks HTTPS or the encrypted connection; planned |
 | 5 | interrupting an answer with the wake word | built in `t3-hp/aec-engine`; here only [what it must respect](#stage-5) |
@@ -55,7 +55,9 @@ With `SPEAKER` (2) Home Assistant sends the answer itself in `VoiceAssistantAudi
 
 ### Stage 2
 
-Nothing new on the device is planned. The real Voice Support app runs in a container beside an unchanged Home Assistant, on a network of its own without a way out: a confirmed word, a rejected one, the app missing, switched off in Labs, killed, and stopped so that it does not answer.
+The sending itself was already built. The test showed one fault that the device has to mend: when Home Assistant cannot reach the app, it unsubscribes the device and subscribes it again in the middle of the run, and the agent ended the run, so the command was lost. Now the agent [keeps the run for 500 ms](wake-word-ha-nextgen.md#a-subscription-that-comes-back), sends nothing captured in that time and goes on when the subscription is back.
+
+The real Voice Support app runs in a container beside an unchanged Home Assistant, on a network of its own without a way out: a confirmed word, a rejected one, the app missing, switched off in Labs, killed, and stopped so that it does not answer.
 
 ### Stage 3
 
@@ -182,6 +184,18 @@ Known and left as it is:
 - An early answer needs a speech engine that takes text as a stream. With any other the answer starts at `TTS_END`, as before.
 
 Open until there is an Echo to measure: whether the clock of the output runs so much faster than real time that a very long answer uses up its small reserve (20 ms, about 3 minutes at 100 ppm), what the amplifier does in a pause, and the comparison with a stock Echo.
+
+### Stage 2
+
+27 December 2026. **Simulated**: the unmodified Voice Support app 0.4.0 beside an unchanged Home Assistant 2026.12.2, synthetic words, simulated microphones and ring. [Versions, cases and all numbers](wake-word-ha-nextgen.md#against-the-real-app).
+
+| Number | Result | Target |
+|---|---|---|
+| W1 | accepted words: first audio at speech recognition after 365 ms (364–374, 5 runs), which is when the app answers; rejected: verdict after 336 ms (333–337, 3 runs) | reported |
+| W2 | **Met when the app is missing, switched off, or gone or hung before the word**, and when it goes away before its verdict: the whole end of the command, first audio after at most 1.0 s, at most 52 ms lost at the start. **Not met in three cases that only Home Assistant can change:** if the app hangs during a run, the command arrives whole but ends only after 15 s; if the app goes away after its verdict, the rest of the command is lost | always, at most 3 s late |
+| W3 | microphone closed at once (0 ms), ring dark after 1 ms at most | at most 100 ms and 200 ms |
+
+The three cases need an app that fails within the few seconds of a command. The next word works again. A fourth weakness is the app's own: in 7 of 136 accepted words it put the end of the word 0.3 to 0.4 s late, and then 0.2 to 0.3 s of a command said in one breath are lost.
 
 ### Stage 3
 

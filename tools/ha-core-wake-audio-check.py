@@ -350,11 +350,11 @@ class Bench(wake.Bench):
                 f"{label}: the verifier gets live audio",
             )
             await off()
+            return await self.went_on(label, count, known, mark, started)
         await self.agent.wait_for(mark, "voice: client subscribed")
         [sent] = await wired.logged(self.agent, mark, rf"voice: run {own} idle, .*, (\d+) frames sent$")
         await until(lambda: self.satellite.state == "idle", f"{label}: the satellite is idle again")
-        closed = bool(self.agent.since(mark, ": closed ("))
-        check(closed != answered, f"{label}: the connection is {'kept' if answered else 'closed, the answer may still come'}")
+        check(bool(self.agent.since(mark, ": closed (")), f"{label}: the connection is closed, the answer may still come")
         for run in self.verifier.runs[known:]:
             await until(lambda: run.closed, f"{label}: the verifier's run ends")
             if answered:
@@ -385,6 +385,21 @@ class Bench(wake.Bench):
         )
         if not answered:
             silent("after it")
+        await support(self.hass, self.agent, True)
+
+    async def went_on(self, label, count, known, mark, started):
+        await wired.logged(self.agent, mark, r"voice: run (\d+) goes on, the client subscribed again")
+        await wired.logged(self.agent, mark, r"voice: run (\d+) idle, ")
+        await until(lambda: self.satellite.state == "idle", f"{label}: the satellite is idle again")
+        check(not self.agent.since(mark, ": closed ("), f"{label}: the connection is kept")
+        [run] = self.verifier.runs[known:]
+        await until(lambda: run.closed, f"{label}: the verifier's run ends")
+        await self.contiguous(run, started, label)
+        check(len(self.calls) == count + 1 and self.calls[-1].outcome == "finished", f"{label}: the STT is called once")
+        spoken = bytes(self.calls[-1].audio)
+        at = cut(run.start["wake_word_audio_ms"])
+        check(spoken and spoken == run.audio[at : at + len(spoken)], f"{label}: the STT gets what follows the decision")
+        await self.unasked(label)
         await support(self.hass, self.agent, True)
 
     async def choose(self, entity, option):

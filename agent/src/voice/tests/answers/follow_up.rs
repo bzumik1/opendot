@@ -467,6 +467,56 @@ fn a_lost_or_replaced_client_takes_it() {
 }
 
 #[test]
+fn a_new_subscription_during_the_question_keeps_it() {
+    let mut bench = bench();
+    bench.start();
+    bench.client.send(SUBSCRIBE_REQUEST as u16, &[]);
+    subscribe(&mut bench.client, 4);
+    bench.replied(b"1");
+    bench.finish();
+    bench.opened();
+    assert_eq!(bench.voice.status().run, 2);
+}
+
+#[test]
+fn an_unsubscription_for_good_takes_it() {
+    let mut bench = bench_with(Timing {
+        hold: Duration::from_millis(50),
+        ..timing()
+    });
+    bench.start();
+    bench.intent(b"1");
+    bench.client.send(SUBSCRIBE_REQUEST as u16, &[]);
+    assert_eq!(bench.expect(RUN_REQUEST), STOP_REQUEST);
+    subscribe(&mut bench.client, 4);
+    event(&mut bench.client, EVENT_RUN_END);
+    bench.nothing_follows();
+    assert_eq!(bench.voice.status().run, 1);
+}
+
+#[test]
+fn a_silent_follow_up_ends_over_a_new_subscription_too() {
+    let mut bench = bench_with(Timing {
+        speech: Duration::from_millis(400),
+        ..timing()
+    });
+    bench.start();
+    bench.spoken();
+    bench.replied(b"1");
+    bench.finish();
+    let asked = Instant::now();
+    bench.opened();
+    bench.client.send(SUBSCRIBE_REQUEST as u16, &[]);
+    subscribe(&mut bench.client, 4);
+    assert_eq!(bench.expect(RUN_REQUEST), STOP_REQUEST);
+    let waited = asked.elapsed();
+    assert!(waited >= Duration::from_millis(400), "{waited:?}");
+    assert!(waited < Duration::from_secs(3), "{waited:?}");
+    bench.end_of_run();
+    bench.nothing_follows();
+}
+
+#[test]
 fn a_waiting_client_holds_it_back_for_good() {
     let mut bench = bench();
     bench.question();
@@ -816,6 +866,10 @@ struct Seen {
     audio: u32,
     early: u32,
     held_over: u32,
+    kept: u32,
+    away: u32,
+    lapsed: u32,
+    crossed: u32,
 }
 
 struct World<'a> {
@@ -826,6 +880,8 @@ struct World<'a> {
     spoiled: bool,
     refused: bool,
     held: Option<ActionPress>,
+    away: bool,
+    crossed: bool,
     early: bool,
     open_run: bool,
     intent: bool,
@@ -875,8 +931,68 @@ impl<'a> World<'a> {
 
     fn lose_client(&mut self) {
         self.link = None;
+        self.away = false;
         self.spoiled = true;
         self.open_run = false;
+    }
+
+    fn resubscribe(&mut self) {
+        let inner = self.voice.lock();
+        let (run, phase) = (inner.run, inner.phase.name());
+        let running = !inner.unanswered
+            && matches!(
+                inner.phase,
+                Phase::Streaming { .. } | Phase::AwaitingEnd { .. }
+            );
+        drop(inner);
+        let Some(link) = self.link.as_ref().filter(|_| running) else {
+            return;
+        };
+        let request = Message::default().bool(1, true).uint(2, 4).into_bytes();
+        assert_eq!(link.receive(SUBSCRIBE_REQUEST, &[]).unwrap(), None);
+        self.away = true;
+        self.step();
+        self.away = false;
+        let link = self.link.as_ref().unwrap();
+        assert_eq!(link.receive(SUBSCRIBE_REQUEST, &request).unwrap(), None);
+        let status = self.voice.status();
+        assert_eq!((status.run, status.phase), (run, phase), "{status}");
+        self.seen.kept += 1;
+    }
+
+    fn go_away(&mut self) {
+        let inner = self.voice.lock();
+        let running = !inner.unanswered
+            && matches!(
+                inner.phase,
+                Phase::Streaming { .. } | Phase::AwaitingEnd { .. }
+            );
+        drop(inner);
+        self.away = self.link.is_some();
+        self.spoiled |= !running;
+        self.seen.away += u32::from(running && self.away);
+        self.receive(SUBSCRIBE_REQUEST, &[]);
+    }
+
+    fn come_back(&mut self, flags: u64) {
+        let held = self.voice.lock().held.is_some();
+        let request = Message::default().bool(1, true).uint(2, flags).into_bytes();
+        self.receive(SUBSCRIBE_REQUEST, &request);
+        self.away = flags & 4 == 0;
+        self.spoiled |= self.away || !held;
+        self.crossed = held && !self.away;
+    }
+
+    fn expire(&mut self) {
+        let held = self.voice.lock().held.as_mut().map(|until| {
+            *until = Instant::now();
+        });
+        if held.is_some() {
+            self.step();
+            assert!(self.voice.lock().owner.is_none());
+            self.spoiled = true;
+            self.seen.lapsed += 1;
+        }
     }
 
     fn confirm(&mut self) {
@@ -928,13 +1044,14 @@ impl<'a> World<'a> {
     }
 
     fn announce(&mut self, conversation: bool) {
-        self.spoiled = true;
+        let refused = self.voice.lock().held.is_some();
+        self.spoiled |= !refused;
         let request = Message::default()
             .string(1, URL)
             .bool(4, conversation)
             .into_bytes();
         self.receive(ANNOUNCE_REQUEST, &request);
-        if conversation && self.voice.lock().follow.armed.is_some() {
+        if !refused && conversation && self.voice.lock().follow.armed.is_some() {
             self.spoiled = false;
             self.refused = false;
             self.in_a_row = 0;
@@ -958,7 +1075,8 @@ impl<'a> World<'a> {
         };
         let may_hear = {
             let inner = self.voice.lock();
-            inner.mute() == Mute::Off
+            !self.away
+                && inner.mute() == Mute::Off
                 && inner
                     .ring
                     .as_ref()
@@ -975,7 +1093,10 @@ impl<'a> World<'a> {
                     assert!(may_hear, "audio without a confirmed ring and open Mute");
                     self.seen.audio += 1;
                 }
-                RESPONSE_FINISHED => self.report = Some(!payload.is_empty()),
+                RESPONSE_FINISHED => {
+                    assert!(!self.away, "a report without a subscription");
+                    self.report = Some(!payload.is_empty());
+                }
                 RUN_REQUEST if !payload.is_empty() => self.requested(&payload),
                 PING_REQUEST => self.receive(PING_RESPONSE, &[]),
                 _ => {}
@@ -988,6 +1109,7 @@ impl<'a> World<'a> {
             let inner = self.voice.lock();
             (inner.follow.chain, inner.mute(), inner.ring_ready())
         };
+        assert!(!self.away, "a run without a subscription");
         if chain == 0 {
             self.in_a_row = 0;
         } else {
@@ -1000,9 +1122,11 @@ impl<'a> World<'a> {
             self.in_a_row += 1;
             assert!(self.in_a_row <= LIMIT, "{} in a row", self.in_a_row);
             self.seen.follow_ups += 1;
+            self.seen.crossed += u32::from(self.crossed);
             self.seen.longest = self.seen.longest.max(self.in_a_row);
         }
         self.report = None;
+        self.crossed = false;
         self.spoiled = false;
         self.refused = false;
         self.early = !self.early;
@@ -1043,6 +1167,7 @@ impl<'a> World<'a> {
             Phase::Idle if self.fake.done.lock().unwrap().is_some() => {
                 self.sound_ends(End::Played);
             }
+            Phase::Idle if self.away => self.come_back(4),
             Phase::Idle if self.link.is_none() => self.join(),
             Phase::Idle => {
                 self.voice.set_ring(true);
@@ -1055,7 +1180,7 @@ impl<'a> World<'a> {
     }
 
     fn disturb(&mut self, dice: &mut Dice) {
-        match dice.roll(21) {
+        match dice.roll(23) {
             0 => self.button(),
             1 => self.wake_word(),
             2 => self.receive(RUN_RESPONSE, &[]),
@@ -1099,12 +1224,22 @@ impl<'a> World<'a> {
             17 => self.press(),
             18 => self.release(),
             19 => self.speak_early(),
+            20 if !self.away => self.resubscribe(),
+            21 if !self.away => self.go_away(),
+            20 | 21 => match dice.roll(5) {
+                0 => self.expire(),
+                1 => self.come_back(8),
+                _ => self.come_back(4),
+            },
             _ => self.silence(),
         }
     }
 
     fn settle(&mut self) {
         self.join();
+        if self.away {
+            self.come_back(4);
+        }
         self.voice.set_ring(true);
         self.voice.set_mute(Mute::Off);
         for _ in 0..40 {
@@ -1144,6 +1279,7 @@ fn any_order_of_events_keeps_the_promises() {
         run: hour,
         close: hour,
         verdict: hour,
+        hold: hour,
         speech: Duration::from_secs(1),
         unreported: Duration::from_secs(1),
         signal: hour,
@@ -1151,7 +1287,7 @@ fn any_order_of_events_keeps_the_promises() {
     };
     let mut dice = Dice(0x9e37_79b9_7f4a_7c15);
     let mut total = Seen::default();
-    for episode in 0..300 {
+    for episode in 0..3000 {
         let voice = Voice::with_timing(timing.clone());
         let fake = Arc::new(Fake::default());
         assert!(voice.set_speaker(Arc::clone(&fake) as Arc<dyn Speaker>));
@@ -1166,6 +1302,8 @@ fn any_order_of_events_keeps_the_promises() {
             spoiled: false,
             refused: false,
             held: None,
+            away: false,
+            crossed: false,
             early: false,
             open_run: false,
             intent: false,
@@ -1190,6 +1328,10 @@ fn any_order_of_events_keeps_the_promises() {
         total.audio += world.seen.audio;
         total.early += world.seen.early;
         total.held_over += world.seen.held_over;
+        total.kept += world.seen.kept;
+        total.away += world.seen.away;
+        total.lapsed += world.seen.lapsed;
+        total.crossed += world.seen.crossed;
     }
     assert!(total.follow_ups > 500, "{}", total.follow_ups);
     assert_eq!(total.longest, LIMIT);
@@ -1197,4 +1339,8 @@ fn any_order_of_events_keeps_the_promises() {
     assert!(total.audio > 1000, "{}", total.audio);
     assert!(total.early > 500, "{}", total.early);
     assert!(total.held_over > 5, "{}", total.held_over);
+    assert!(total.kept > 50, "{}", total.kept);
+    assert!(total.away > 100, "{}", total.away);
+    assert!(total.lapsed > 10, "{}", total.lapsed);
+    assert!(total.crossed > 20, "{}", total.crossed);
 }
