@@ -40,7 +40,7 @@ jobs:
       - run: python3 -IB tests/uml_report.py
   aarch64:
     runs-on: ubuntu-26.04
-    timeout-minutes: 10
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:

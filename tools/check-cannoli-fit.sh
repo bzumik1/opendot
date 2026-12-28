@@ -64,7 +64,7 @@ for f in "$fit" "$image" "$dtb" ${system:+"$system"}; do
 done
 
 hex() {
-	od -An -v -tx1 | tr -d ' \n'
+	od -An -v -tx1 "$@" | tr -d ' \n'
 }
 
 prop() {
@@ -113,10 +113,10 @@ payload() {
 bytes=$(wc -c <"$fit" | tr -d ' ')
 [ "$bytes" -le "$LIMIT" ] || fail "$fit is $bytes B, over the $LIMIT B the vendor loader reads from boot_a"
 [ "$(head -c 4 "$fit" | hex)" = d00dfeed ] || fail "$fit is not a FIT"
-total=$((0x$(tail -c +5 "$fit" | head -c 4 | hex)))
+total=$((0x$(hex -j4 -N4 "$fit")))
 [ "$total" -eq "$bytes" ] || fail "$fit is $bytes B, but its header says $total B"
 
-[ "$(tail -c +57 "$image" | head -c 4 | hex)" = 41524d64 ] || fail "$image is not an arm64 Image"
+[ "$(hex -j56 -N4 "$image")" = 41524d64 ] || fail "$image is not an arm64 Image"
 [ "$(head -c 4 "$dtb" | hex)" = d00dfeed ] || fail "$dtb is not a DTB"
 [ "$(fdtget -t r "$dtb" / compatible 2>/dev/null | head -c -1 | hex)" = "$(printf '%s\0' amazon,cannoli mediatek,mt8519 | hex)" ] ||
 	fail "$dtb is not compatible with amazon,cannoli, mediatek,mt8519"
