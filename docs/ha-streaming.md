@@ -10,7 +10,7 @@ How OpenDot speaks an answer while the language model still writes it, sends the
 | 1 | speaking while the answer is still written | built and [simulated](#stage-1-1); not yet on an Echo |
 | 2 | wake word audio for the second opinion | built in [wake word v2](wake-word-ha-nextgen.md), off by default; [simulated](#stage-2-1) with the real Voice Support app; not yet on an Echo |
 | 3 | follow-up without a wake word | built, off by default, and [simulated](#stage-3-1); not yet on an Echo |
-| 4 | answers without HTTPS | [compared](answers-without-https.md) and [decided](#stage-4): the device picks HTTPS or the encrypted connection; planned |
+| 4 | answers without HTTPS | [compared](answers-without-https.md) and [decided](#stage-4): the device picks HTTPS or the encrypted connection. The [connection way](announcements.md#answers-over-the-connection) is built and simulated as a fixed choice (`--answer-way connection`), not yet on an Echo; choosing by itself is in work |
 | 5 | interrupting an answer with the wake word | built in `t3-hp/aec-engine`; here only [what it must respect](#stage-5) |
 
 ## What the protocol gives
