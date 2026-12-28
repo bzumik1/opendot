@@ -5,6 +5,12 @@ User Mode Linux has no spare interrupt numbers for irq_sim and the CPLD, and
 no HAS_IOMEM, which OF_GPIO asks for although the driver needs no mapped
 registers.
 
+PTRACE_SETREGSET of the host takes only a whole XSAVE area, which is larger
+than the 2696 bytes of this kernel on hosts with AMX, so both transfers go
+through a buffer of the size that the host reports. Mainline sizes the area
+at run time (host_fp_size). Failures of the user process loop are written to
+the standard error of the simulator, since the guest console hides them.
+
 ---
 --- a/drivers/gpio/Kconfig
 +++ b/drivers/gpio/Kconfig
@@ -46,3 +52,177 @@ registers.
  #endif /* CONFIG_PCI_MSI */
  
  #include <asm-generic/irq.h>
+--- a/arch/x86/um/os-Linux/registers.c
++++ b/arch/x86/um/os-Linux/registers.c
+@@ -6,6 +6,7 @@
+ 
+ #include <errno.h>
+ #include <stdlib.h>
++#include <string.h>
+ #include <sys/ptrace.h>
+ #ifdef __i386__
+ #include <sys/user.h>
+@@ -18,7 +19,16 @@ static int have_xstate_support;
+ #include <registers.h>
+ 
+ static int have_xstate_support;
++static unsigned long host_xstate[64 * 1024 / sizeof(unsigned long)];
++static size_t host_xstate_size;
+ 
++static size_t common_xstate_size(void)
++{
++	size_t size = FP_SIZE * sizeof(unsigned long);
++
++	return host_xstate_size < size ? host_xstate_size : size;
++}
++
+ int save_i387_registers(int pid, unsigned long *fp_regs)
+ {
+ 	if (ptrace(PTRACE_GETFPREGS, pid, 0, fp_regs) < 0)
+@@ -32,10 +42,11 @@ int save_fp_registers(int pid, unsigned long *fp_regs)
+ 	struct iovec iov;
+ 
+ 	if (have_xstate_support) {
+-		iov.iov_base = fp_regs;
+-		iov.iov_len = FP_SIZE * sizeof(unsigned long);
++		iov.iov_base = host_xstate;
++		iov.iov_len = host_xstate_size;
+ 		if (ptrace(PTRACE_GETREGSET, pid, NT_X86_XSTATE, &iov) < 0)
+ 			return -errno;
++		memcpy(fp_regs, host_xstate, common_xstate_size());
+ 		return 0;
+ 	} else
+ #endif
+@@ -54,8 +65,10 @@ int restore_fp_registers(int pid, unsigned long *fp_re
+ #ifdef PTRACE_SETREGSET
+ 	struct iovec iov;
+ 	if (have_xstate_support) {
+-		iov.iov_base = fp_regs;
+-		iov.iov_len = FP_SIZE * sizeof(unsigned long);
++		memset(host_xstate, 0, host_xstate_size);
++		memcpy(host_xstate, fp_regs, common_xstate_size());
++		iov.iov_base = host_xstate;
++		iov.iov_len = host_xstate_size;
+ 		if (ptrace(PTRACE_SETREGSET, pid, NT_X86_XSTATE, &iov) < 0)
+ 			return -errno;
+ 		return 0;
+@@ -126,19 +139,15 @@ void arch_init_registers(int pid)
+ void arch_init_registers(int pid)
+ {
+ #ifdef PTRACE_GETREGSET
+-	void * fp_regs;
+-	struct iovec iov;
++	struct iovec iov = {
++		.iov_base = host_xstate,
++		.iov_len = sizeof(host_xstate),
++	};
+ 
+-	fp_regs = malloc(FP_SIZE * sizeof(unsigned long));
+-	if(fp_regs == NULL)
+-		return;
+-
+-	iov.iov_base = fp_regs;
+-	iov.iov_len = FP_SIZE * sizeof(unsigned long);
+-	if (ptrace(PTRACE_GETREGSET, pid, NT_X86_XSTATE, &iov) == 0)
++	if (ptrace(PTRACE_GETREGSET, pid, NT_X86_XSTATE, &iov) == 0) {
+ 		have_xstate_support = 1;
+-
+-	free(fp_regs);
++		host_xstate_size = iov.iov_len;
++	}
+ #endif
+ }
+ #endif
+--- a/arch/um/os-Linux/skas/process.c
++++ b/arch/um/os-Linux/skas/process.c
+@@ -147,13 +147,13 @@ static void get_skas_faultinfo(int pid, struct faultin
+ 
+ 	err = get_fp_registers(pid, aux_fp_regs);
+ 	if (err < 0) {
+-		printk(UM_KERN_ERR "save_fp_registers returned %d\n",
++		os_warn("save_fp_registers returned %d\n",
+ 		       err);
+ 		fatal_sigsegv();
+ 	}
+ 	err = ptrace(PTRACE_CONT, pid, 0, SIGSEGV);
+ 	if (err) {
+-		printk(UM_KERN_ERR "Failed to continue stub, pid = %d, "
++		os_warn("Failed to continue stub, pid = %d, "
+ 		       "errno = %d\n", pid, errno);
+ 		fatal_sigsegv();
+ 	}
+@@ -167,7 +167,7 @@ static void get_skas_faultinfo(int pid, struct faultin
+ 
+ 	err = put_fp_registers(pid, aux_fp_regs);
+ 	if (err < 0) {
+-		printk(UM_KERN_ERR "put_fp_registers returned %d\n",
++		os_warn("put_fp_registers returned %d\n",
+ 		       err);
+ 		fatal_sigsegv();
+ 	}
+@@ -358,7 +358,7 @@ void userspace(struct uml_pt_regs *regs, unsigned long
+ 			if (err == -ENOMEM)
+ 				report_enomem();
+ 
+-			printk(UM_KERN_ERR "%s - Error flushing stub syscalls: %d",
++			os_warn("%s - Error flushing stub syscalls: %d",
+ 				__func__, -err);
+ 			fatal_sigsegv();
+ 		}
+@@ -372,13 +372,13 @@ void userspace(struct uml_pt_regs *regs, unsigned long
+ 		 * just kill the process.
+ 		 */
+ 		if (ptrace(PTRACE_SETREGS, pid, 0, regs->gp)) {
+-			printk(UM_KERN_ERR "%s - ptrace set regs failed, errno = %d\n",
++			os_warn("%s - ptrace set regs failed, errno = %d\n",
+ 			       __func__, errno);
+ 			fatal_sigsegv();
+ 		}
+ 
+ 		if (put_fp_registers(pid, regs->fp)) {
+-			printk(UM_KERN_ERR "%s - ptrace set fp regs failed, errno = %d\n",
++			os_warn("%s - ptrace set fp regs failed, errno = %d\n",
+ 			       __func__, errno);
+ 			fatal_sigsegv();
+ 		}
+@@ -389,27 +389,27 @@ void userspace(struct uml_pt_regs *regs, unsigned long
+ 			op = PTRACE_SYSEMU;
+ 
+ 		if (ptrace(op, pid, 0, 0)) {
+-			printk(UM_KERN_ERR "%s - ptrace continue failed, op = %d, errno = %d\n",
++			os_warn("%s - ptrace continue failed, op = %d, errno = %d\n",
+ 			       __func__, op, errno);
+ 			fatal_sigsegv();
+ 		}
+ 
+ 		CATCH_EINTR(err = waitpid(pid, &status, WUNTRACED | __WALL));
+ 		if (err < 0) {
+-			printk(UM_KERN_ERR "%s - wait failed, errno = %d\n",
++			os_warn("%s - wait failed, errno = %d\n",
+ 			       __func__, errno);
+ 			fatal_sigsegv();
+ 		}
+ 
+ 		regs->is_user = 1;
+ 		if (ptrace(PTRACE_GETREGS, pid, 0, regs->gp)) {
+-			printk(UM_KERN_ERR "%s - PTRACE_GETREGS failed, errno = %d\n",
++			os_warn("%s - PTRACE_GETREGS failed, errno = %d\n",
+ 			       __func__, errno);
+ 			fatal_sigsegv();
+ 		}
+ 
+ 		if (get_fp_registers(pid, regs->fp)) {
+-			printk(UM_KERN_ERR "%s -  get_fp_registers failed, errno = %d\n",
++			os_warn("%s -  get_fp_registers failed, errno = %d\n",
+ 			       __func__, errno);
+ 			fatal_sigsegv();
+ 		}
+@@ -462,7 +462,7 @@ void userspace(struct uml_pt_regs *regs, unsigned long
+ 				unblock_signals_trace();
+ 				break;
+ 			default:
+-				printk(UM_KERN_ERR "%s - child stopped with signal %d\n",
++				os_warn("%s - child stopped with signal %d\n",
+ 				       __func__, sig);
+ 				fatal_sigsegv();
+ 			}
