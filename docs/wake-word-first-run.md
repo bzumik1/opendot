@@ -131,13 +131,16 @@ Nobody sees every light-up, at night for example. So the count comes from the lo
 
 ### Counted hours
 
-They are the sum of the numbers in `wake: not listening, armed for N ms`. The agent counts them from the sound itself, to the sample, so the time to fill the window is already left out. Each piece is saved whole, the older file first:
+They are the sum of the numbers in `wake: not listening, armed for N ms`. The agent counts them from the sound itself, to the sample, so the time to fill the window is already left out. Each piece is saved whole, the older file first. The thread does it under the Echo lock, because it writes a line into the log:
 
 ```sh
-ssh root@ECHO 'cd /var/log; a=$(ls -i messages); grep -hs opendot-agent messages.0 messages | grep -e wake -e supervisor -e "blue written" -e microphone -e gap -e stalled -e "test: "; [ "$a" = "$(ls -i messages)" ] || { echo "the log changed files, save again" >&2; exit 1; }' > pieces/new && mv -n pieces/new pieces/01
+ssh root@ECHO 'cd /var/log && logger -t opendot-agent "test: save" && sleep 1 && a=$(ls -i messages) && { [ ! -e messages.0 ] || cat messages.0; } && cat messages && [ "$a" = "$(ls -i messages)" ]' > raw.log &&
+  sed '$d' raw.log | grep opendot-agent | grep -e wake -e supervisor -e 'blue written' -e microphone -e gap -e stalled -e 'test: ' > new.log &&
+  mv -n new.log pieces/01 || echo 'not saved, do it again'
+rm -f raw.log
 ```
 
-Only a piece that was saved without an error gets its number; anything else stays `pieces/new` and is saved once more. The pieces are numbered in the order in which they were saved, and each has to begin before the previous one ends.
+The first command fails if a file cannot be read or the log changed files in the meantime, and then nothing is saved. `sed` drops the last line, because it can be cut off in the middle; `test: save` is written so that this costs nothing. The whole log can hold addresses, so `raw.log` is deleted at once. Only a piece that was saved without an error gets a number and a place in `pieces`. The pieces are numbered in the order in which they were saved, and each has to begin before the previous one ends.
 
 #### Windows
 
@@ -151,12 +154,12 @@ The log also holds part 1, the pilot and whatever ran before. So every measured 
 The first window begins and the last one ends in the same way, muted. Each row has its own names, its own list of ticks and its own folder of pieces. On the computer:
 
 ```sh
-python3 -I tools/wake-word-first-run.py hours --window stock-01 --window stock-02 pieces/*
+python3 -I tools/wake-word-first-run.py hours --near 2026-12-26 --window stock-01 --window stock-02 pieces/*
 ```
 
-Only stretches that begin and end inside a named window count, and a window without exactly one beginning and one end is refused. A window may be left out only for a reason that is written down before anybody looks at its light-ups, and the report names it.
+The log has no year, so `--near` names any day of the test, and every time is taken to be the one closest to it. Only stretches that begin and end inside a named window count, and a window without exactly one beginning and one end is refused. A window may be left out only for a reason that is written down before anybody looks at its light-ups, and the report names it.
 
-The program puts the pieces together where they overlap and counts what they share once. A stretch counts only if both its beginning and its end are in the log without a break between them. If two pieces do not overlap there is a hole, and what was running at either edge of it does not count, nor does a hit whose blue line may be in the hole. The same holds for a start of the agent. A hit ends its own stretch, so a light-up or a refused hit counts exactly when its stretch does. The program lists the windows, the light-ups with their times, the runs without a light, the refused hits, the hours of each day (a stretch belongs to the day on which it ended), and what it left out and why. A last line that was cut off in the middle is ignored. The numbers below are compared with its whole milliseconds, not with the rounded hours.
+The program puts the pieces together where they overlap and counts what they share once. A stretch counts only if both its beginning and its end are in the log without a break between them. If two pieces do not overlap there is a hole, and what was running at either edge of it does not count, nor does the last hit before it if its blue line may be in the hole. That is known only once the log shows the next run, a mark of a window (the microphone is closed then) or the end of the agent; the end of the saved log is a hole too. What is running when the agent starts or ends does not count either. A hit ends its own stretch, so a light-up or a refused hit counts exactly when its stretch does. The program lists the windows, the light-ups with their times, the runs without a light, the refused hits, the hours of each day (a stretch belongs to the day on which it ended), and what it left out and why. A last line that was cut off in the middle is ignored. A piece that begins inside the one before and does not continue it is refused, because one of the two is damaged. The numbers below are compared with its whole milliseconds, not with the rounded hours.
 
 With `--stop 168` it stops at exactly 168 hours: the stretch that crosses the line counts up to it, and the hit at the end of that stretch came later and is left out. Nothing after the line is in the numbers.
 
@@ -214,15 +217,17 @@ Three things are different and are not mixed: the **light-up** is the reaction o
 
 **False light-ups.** Both devices listen in the same room, to the same television and conversations, until **both have 336 counted hours**. An hour counts only if both were on, both microphones were open and the light-ups of both are known: from the log and the list of wanted uses for OpenDot, counted as in [part 2](#part-2-a-quiet-week), and for the Echo from the list in the Alexa app if the pilot showed that it is complete. Without such a list only hours count in which somebody sits with both devices and writes down each light-up, and 336 of those are hardly possible. Then the comparison ends without a verdict, and that is what the report says. Unknown time is never counted as quiet time.
 
-**The same time for both.** Two equal sums of hours can still be different hours. So the time is taken from OpenDot's log, in [windows](#windows) of this row only, and the Echo's light-ups count only if they fall into exactly those stretches. At each break somebody also checks that the Echo is on, not muted, online and answers, and that the clocks of the unit and of the phone with the Alexa app agree within a second or two. A window counts only if the Echo passed at both of its ends and nothing in the app or in the room says that it was away in between. If that cannot be established, the window is left out, before anybody looks at its light-ups. If too few windows are left, the test goes on longer or ends without a verdict.
+**The same time for both.** Two equal sums of hours can still be different hours. So the time is taken from OpenDot's log, in [windows](#windows) of this row only, and the Echo's light-ups count only if they fall into the same stretches. At each break somebody also checks that the Echo is on, not muted, online and answers, and that the clocks of the unit and of the phone with the Alexa app agree within a second or two. A window counts only if the Echo passed at both of its ends and nothing in the app or in the room says that it was away in between. If that cannot be established, the window is left out, before anybody looks at its light-ups. If too few windows are left, the test goes on longer or ends without a verdict.
 
 The Echo's light-ups for nothing go into a list, one a line, `Dec 26 21:00:03` or, if the app gives only the minute, `Dec 26 21:00`:
 
 ```sh
-python3 -I tools/wake-word-first-run.py hours --stop 336 --other alexa.txt --window main-01 --window main-02 … pieces/*
+python3 -I tools/wake-word-first-run.py hours --near 2026-12-26 --stop 336 --other alexa.txt --window main-01 --window main-02 … pieces/*
 ```
 
-The program counts those that fall into the counted stretches of OpenDot, calls those `unclear` whose minute lies only partly inside, and leaves out the rest. So both devices have the same hours by construction. The time in which the Echo itself was answering is not taken off, which can only help the Echo. Light-ups of the Echo of which nobody knows whether they were wanted go into a second list and through the same command; they are `unclear` too. Counting stops at 336 hours, not earlier and not later, for both devices at the same moment. Several reactions to one sound count once. The numbers go into a file:
+The times cannot be matched exactly. The log writes whole seconds, the two clocks may be two seconds apart, and the app may give only the minute. So the program counts a light-up of the Echo only if it lies in a counted stretch of OpenDot for certain, with two seconds to spare on both sides and with its whole minute if no second is given. It calls it `unclear` if it may lie in one, and leaves out the rest. If the clock of the unit moved by more than 30 seconds against the sound during a stretch, everything in that stretch is unclear. Unclear ones do not count for the Echo, so this can only make OpenDot look worse, above all when one sound wakes both, because a light-up of OpenDot ends its own stretch. The report gives their number.
+
+So both devices are measured over the same stretches, apart from these seconds at the edges. The time in which the Echo itself was answering is not taken off, which can only help the Echo. Light-ups of the Echo of which nobody knows whether they were wanted go into a second list and through the same command; they are `unclear` too. Counting stops at 336 hours, not earlier and not later, for both devices at the same moment. Several reactions to one sound count once. The numbers go into a file:
 
 ```csv
 device,hours,accepts,unclear

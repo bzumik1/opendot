@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import collections
+import datetime
 import importlib.util
 import pathlib
 import random
@@ -32,6 +33,7 @@ def log(*texts, day="Dec 26", first=0):
 
 
 START = "wake: listening"
+NEAR = datetime.datetime(2026, 12, 26)
 HEARD = 'wake: heard "Okay Nabu", probability 249 of 255, started'
 AGENT = "supervisor: starting with the key in /etc/opendot/api.key, encrypted and reachable on the network"
 
@@ -48,8 +50,8 @@ def hit(number, ms, *after):
     return [START, f"wake: run {number}", stop(ms), HEARD, blue(number), *after]
 
 
-def count(*pieces, **options):
-    lines = run.hours([(str(at), piece) for at, piece in enumerate(pieces)], **options)
+def count(*pieces, near=NEAR, **options):
+    lines = run.hours([(str(at), piece) for at, piece in enumerate(pieces)], near, **options)
     found = {}
     for line in lines:
         name, text = line.split(": ", 1)
@@ -95,6 +97,11 @@ class Hours(unittest.TestCase):
         with self.assertRaises(SystemExit):
             count([whole[0][:-1]], whole)
 
+    def test_a_torn_line_that_was_given_an_end_is_refused(self):
+        whole = log("test: begin a", *hit(1, 300), START, stop(5000), "test: end a")
+        with self.assertRaises(SystemExit):
+            count([*whole[:6], whole[6][:-6] + "\n"], whole[1:], names=["a"])
+
     def test_the_last_hit_before_a_restart_keeps_its_own_duration(self):
         for end in (AGENT, "supervisor: agent exited with status 1 after 90 s; starting again in 2 s"):
             ms, lit, _, totals = count(log(*hit(1, 400), end, *hit(1, 5000), START, stop(1)))
@@ -137,8 +144,19 @@ class Hours(unittest.TestCase):
 
     def test_a_run_counts_as_soon_as_the_log_shows_how_it_went_on(self):
         self.assertEqual(count(log(*hit(1, 9)))[:2], (9, 1))
-        ms, lit, _, totals = count(log(START, "wake: run 1", stop(9), HEARD, START))
-        self.assertEqual((ms, lit, totals["dark"]), (9, 0, 1))
+        dark = [START, "wake: run 1", stop(9), HEARD, START]
+        for later in (["wake: run 2"], [stop(0), "test: begin a"], [stop(0), "test: end a"], [AGENT]):
+            ms, lit, _, totals = count(log(*dark, *later))
+            self.assertEqual((ms, lit, totals["dark"]), (9, 0, 1), later)
+
+    def test_a_blue_line_that_may_lie_in_a_hole_takes_its_stretch_out(self):
+        first = log("test: begin a", START, "wake: run 1", stop(300), HEARD, START, stop(20), START)
+        ms, lit, found, totals = count(first, log(blue(1), stop(500), "test: end a", first=9), names=["a"])
+        self.assertEqual((ms, lit, totals["dark"]), (20, 0, 0))
+        self.assertIn("whether run 1 lit", found["not counted"][1])
+        twice = [START, "wake: run 1", stop(300), HEARD]
+        ms, lit, _, totals = count([line.replace(":0", ":1") for line in log(*twice, AGENT, *twice)])
+        self.assertEqual((ms, lit, totals["dark"]), (300, 0, 1))
 
     def test_a_run_without_a_light_and_a_refused_hit_are_listed_apart(self):
         refused = 'wake: heard "Okay Nabu", probability 249 of 255, refused, busy'
@@ -154,6 +172,7 @@ class Hours(unittest.TestCase):
                 "voice: run 5 blue written after 3 ms, x",
                 START,
                 stop(1),
+                AGENT,
             )
         )
         self.assertEqual((ms, lit, totals["dark"], totals["refused"]), (18, 0, 1, 1))
@@ -206,36 +225,70 @@ class Hours(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 count(whole + log(*more, first=50), names=["one"])
 
+    def placed(self, lines, *seen, **options):
+        return count(lines, other=seen, **options)[2]["other device"][0]
+
     def test_the_other_device_is_counted_in_the_same_time(self):
-        whole = log(START) + log(stop(60_000), day="Jan  1", first=30) + log(START, stop(200_000), first=600)
-        text = [
-            "Dec 31 20:59:29",
-            "Dec 31 20:59:30, film",
-            "Jan 1 20:59:31",
-            "Jan  1 21:00:30",
-            "Jan  1 21:00:31",
-            "Jan  1 21:00",
-            "Jan  1 20:59",
-            "",
-        ]
-        found = count(whole, other=text)[2]
-        self.assertEqual(found["other device, counted"], ["Jan 1 20:59:31", "Jan  1 21:00:30"])
-        self.assertEqual(found["other device, unclear"], ["Jan  1 21:00", "Jan  1 20:59"])
-        self.assertEqual(found["other device"], ["2 counted, 2 unclear, 3 outside"])
-        self.assertEqual(count(whole, other=["Dec 26 21:08"])[2]["other device"], ["1 counted, 0 unclear, 0 outside"])
-        short = log(START, stop(2000), first=30)
-        self.assertEqual(count(short, other=["Dec 26 21:00"])[2]["other device"], ["0 counted, 1 unclear, 0 outside"])
-        night = log(START) + log(stop(3_600_000), day="Jan  1")
-        night = [line.replace(" 21:", " 00:") for line in night]
-        self.assertEqual(count(night, other=["Dec 31 23:30:00"])[2]["other device"][0][:9], "1 counted")
+        whole = log(START, day="Dec 31", first=1770) + log(stop(120_000), day="Dec 31", first=1891)
+        whole += log(START, stop(200_000), first=2400, day="Dec 31")
+        for time, name in (
+            ("21:29:27", "outside"),
+            ("21:29:28", "unclear"),
+            ("21:29:33", "unclear"),
+            ("21:29:34, film", "counted"),
+            ("21:31:28", "counted"),
+            ("21:31:29", "unclear"),
+            ("21:31:33", "unclear"),
+            ("21:31:34", "outside"),
+            ("21:30", "counted"),
+            ("21:29", "unclear"),
+            ("21:31", "unclear"),
+            ("21:27", "outside"),
+        ):
+            self.assertIn(f"1 {name}", self.placed(whole, f"Dec 31 {time}"), time)
+        found = count(whole, other=["Dec 31 21:30:00", "", "Dec 31 21:30"])[2]
+        self.assertEqual(found["other device"], ["2 counted, 0 unclear, 0 outside"])
         with self.assertRaises(SystemExit):
             count(whole, other=["yesterday"])
 
+    def test_no_time_or_less_than_a_minute_never_holds_a_light_of_the_other_device(self):
+        nothing = log("test: begin a", START, stop(0), "test: end a")
+        self.assertIn("2 outside", self.placed(nothing, "Dec 26 21:00:02", "Dec 26 21:00", names=["a"]))
+        short = log(START) + log(stop(59_000), first=119)
+        self.assertIn("0 counted, 1 unclear", self.placed(short, "Dec 26 21:01"))
+        tiny = log(START, stop(900))
+        self.assertIn("0 counted, 1 unclear", self.placed(tiny, "Dec 26 21:00:01"))
+
+    def test_a_clock_that_moved_leaves_the_other_device_unclear(self):
+        ahead = log(START) + log(stop(60_000), first=600)
+        self.assertIn("0 counted, 2 unclear", self.placed(ahead, "Dec 26 21:01:30", "Dec 26 21:09:30"))
+        back = log(START, first=600) + log(stop(60_000), first=30)
+        self.assertIn("0 counted, 2 unclear", self.placed(back, "Dec 26 21:00:10", "Dec 26 21:09:30"))
+
+    def test_the_other_device_is_placed_by_the_real_calendar(self):
+        def night(first, last, ms):
+            return [
+                log(START, day=first)[0].replace("21:00:00", "23:00:00"),
+                log(stop(ms), day=last)[0].replace("21:00:00", "01:00:00"),
+            ]
+
+        year = night("Dec 31", "Jan  1", 7_199_000)
+        self.assertIn("2 counted", self.placed(year, "Dec 31 23:30:00", "Jan 1 00:30"))
+        spring = night("Feb 28", "Mar  1", 7_199_000)
+        near = datetime.datetime(2027, 2, 20)
+        self.assertIn("2 counted", self.placed(spring, "Feb 28 23:59:30", "Mar 1 00:30", near=near))
+        with self.assertRaises(SystemExit):
+            self.placed(spring, "Feb 29 12:00", near=near)
+        leap = night("Feb 29", "Mar  1", 7_199_000)
+        self.assertIn("1 counted", self.placed(leap, "Feb 29 23:59:30", near=datetime.datetime(2028, 3, 9)))
+
     def test_the_time_after_the_planned_hour_is_cut_off_for_the_other_device_too(self):
-        whole = [line.replace(" 21:", " 23:") for line in log(START, stop(7_200_000))]
+        whole = log(START) + [line.replace(" 21:", " 23:") for line in log(stop(7_200_000), first=1)]
         found = count(whole, most=1, other=["Dec 26 21:30:00", "Dec 26 22:30:00"])[2]
         self.assertEqual(found["other device"], ["1 counted, 0 unclear, 1 outside"])
         self.assertEqual(found["other device, outside"], ["Dec 26 22:30:00"])
+        cut = run.cut([{"from": "Dec 26 20:00:00", "to": "Dec 26 21:00:03", "ms": 3_600_999}], 3_600_000, NEAR)
+        self.assertEqual((cut[0]["to"], cut[0]["end"].microsecond), ("Dec 26 21:00:02", 1000))
 
     def test_days_are_listed_and_other_lines_are_left_out(self):
         other = ["Dec 26 21:00:00 opendot daemon.info sshd: wake: listening\n", "text\n"]
@@ -246,20 +299,37 @@ class Hours(unittest.TestCase):
         night = log(START) + log(stop(3_600_000), day="Dec 27")
         self.assertEqual(count(night)[2]["day"], ["Dec 27, 1.00 hours, 0 light-ups"])
         with self.assertRaises(SystemExit):
-            run.hours([("empty", other)])
+            run.hours([("empty", other)], NEAR)
 
     def test_the_program_reads_the_pieces(self):
         with tempfile.TemporaryDirectory() as folder:
             name = pathlib.Path(folder) / "piece"
             name.write_text("".join(log(*hit(1, 7_200_000), START, stop(1))))
             done = subprocess.run(
-                [sys.executable, "-I", path, "hours", "--stop", "2", name], capture_output=True, text=True, check=True
+                [sys.executable, "-I", path, "hours", "--near", "2026-12-26", "--stop", "2", name],
+                capture_output=True,
+                text=True,
+                check=True,
             )
             self.assertIn("total: 7200000 ms = 2.00 hours, 1 light-ups", done.stdout)
-            name.write_text("".join(log("test: begin main", *hit(1, 7_200_000), "test: end main", START, stop(1))))
+            last = log(stop(7_200_000), HEARD, blue(1), "test: end main", START, stop(1))
+            last = [line.replace(" 21:", " 23:") for line in last]
+            name.write_text("".join(log("test: begin main", START, "wake: run 1") + last))
             seen = pathlib.Path(folder) / "seen"
-            seen.write_text("Dec 26 20:30\n")
-            words = [sys.executable, "-I", path, "hours", "--window", "main", "--other", seen, name]
+            seen.write_text("Dec 26 21:30\n")
+            words = [
+                sys.executable,
+                "-I",
+                path,
+                "hours",
+                "--near",
+                "2026-12-26",
+                "--window",
+                "main",
+                "--other",
+                seen,
+                name,
+            ]
             done = subprocess.run(words, capture_output=True, text=True, check=True)
             self.assertIn("total: 7200000 ms = 2.00 hours, 1 light-ups", done.stdout)
             self.assertIn("other device: 1 counted", done.stdout)

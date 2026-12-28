@@ -500,7 +500,7 @@ The new model hears more, and it also had more false hits. The next table theref
 | T 60k 254 | 23.7 | 9.3 | 11.4 | 6.5 | 12 / 12 | 1 / 1 |
 | T-L 60k 254 | 16.1 | 5.3 | 6.7 | 11.5 | 20 / 21 | 15 / 15 |
 
-- No two rows have the same false hits in both columns, so the table compares points and not models at an equal rate. The hits are few, and a difference of 0 and 3 in 55 hours proves nothing.
+- Only stock at 210 and T 60k at 254 have the same counts of false hits in both columns. The hits are few, so equal counts do not show equal rates, and a difference of 0 and 3 in 55 hours proves nothing. The table compares points, not models at an equal rate.
 - In the rows with 4 and with 12 files of speech, the new model misses fewer synthetic words and fewer real people in noise, and takes fewer similar phrases. T 30k at 252 also has hits in 4 files of noise where stock at 235 has none.
 - **On the original recordings of real people the picture is mixed:** 10.0 against 9.8 % in the first of these pairs, 7.9 against 9.3 % in the second. No test was made of either difference.
 - T-L 60k misses the fewest, and has by far the most hits in noise.
@@ -523,9 +523,9 @@ Joint view of both models on 28 December 2026. Nothing below has been started, a
 
 The order would be:
 
-1. **A cheap diagnosis first, without training.** The same dry development utterances are rendered four times: with and without earlier speech, with and without noise at the same time. T and T-L stay frozen at 254, and similar phrases go through the same four conditions. Only this pairing can separate the two effects that are mixed in the table above.
+1. **A cheap diagnosis first, without training.** The same dry development utterances are rendered four times: with and without earlier speech, with and without noise at the same time. T and T-L stay frozen at 254, and similar phrases go through the same four conditions. With room, level and place of the word held fixed, this pairing separates the two effects that are mixed in the table above.
 2. **Data, if the diagnosis supports it:** independent real voices with timed words and with near phrases, above all Czech and Slovak, French, Slavic and Spanish; conversation and television without the phrase in each language; household noise.
 3. **Limits before training.** The 15 % limits on the mixed panel stay and get a name that says what it holds. A separate clear panel is frozen beside it: the word alone, with a known ratio of at least 20 dB between active speech and noise.
 4. **Then one run of T.** T-L serves for diagnosis only.
 
-If the development part fails again, the run stops again. Our joint guess, which is a judgment and not a calculation, is a chance of about 10 % that one more run of this kind meets all limits. The diagnosis is cheap and worth doing; the long run is worth it only if the diagnosis points to something that can be fixed.
+If the development part fails again, the run stops again. Our joint guess, which is a judgment and not a calculation, is a chance of about 10 % that one more run of this kind meets all limits of the development part. It says nothing about the sealed test or about single languages. The diagnosis is cheap and worth doing; the long run is worth it only if the diagnosis points to something that can be fixed.

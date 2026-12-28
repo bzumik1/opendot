@@ -40,7 +40,11 @@ PEOPLE = 20
 REPEATS = 6
 HOURS = 336
 HOUR = 3_600_000
-YEAR = datetime.timedelta(days=366)
+SECOND = datetime.timedelta(seconds=1)
+MOMENT = datetime.timedelta(milliseconds=1)
+APART = 2 * SECOND
+DRIFT = 30 * SECOND
+HALF_YEAR = datetime.timedelta(days=184)
 SEEN = re.compile(r"(\S+ +\d+ \d\d:\d\d)(:\d\d)?(?:,.*)?")
 BROKEN = (None, "the log is broken here")
 LINE = re.compile(r"(\S+ +\d+ [\d:]{8}) (?:\S+ ){0,2}opendot-agent(?:\[\d+\])?: (.*)")
@@ -287,6 +291,8 @@ def joined(pieces):
             raise SystemExit(f"{name}: no line of the agent, so nothing shows that it follows the one before")
         shared = next((n for n in range(min(len(whole), len(piece)), 0, -1) if whole[-n:] == piece[:n]), 0)
         if whole and not shared:
+            if piece[0] in whole:
+                raise SystemExit(f"{name}: begins within the piece before but does not continue it, so one is damaged")
             whole.append(BROKEN)
         whole += piece[shared:]
     return [*whole, BROKEN]
@@ -301,46 +307,40 @@ def events(lines):
 
 def stretches(lines):
     found, dropped, refused, windows, breaks = [], [], [], {}, {"hole": -1, "life": 0}
-    begun, ended, window, runs = None, None, None, {}
+    begun, ended, last, window, runs = None, None, None, None, {}
     for time, name, value in events(lines):
         if name in breaks:
             breaks[name] += 1
             if begun:
                 dropped.append(f"{begun['from']}: no end")
-            if found and found[-1]["open"]:
-                last = found[-1]
-                last["open"] = False
-                if name == "hole":
-                    found.pop()
-                    why = f"the log ends before it is known whether run {last['run']} lit the ring"
-                    dropped.append(f"{last['from']}: {why}")
-            begun, ended, runs = None, None, {}
+            if name == "hole" and last and not last["lit"]:
+                found = [one for one in found if one is not last]
+                why = f"the log ends before it is known whether run {last['run']} lit the ring"
+                dropped.append(f"{last['from']}: {why}")
+            begun, ended, last, runs = None, None, None, {}
         elif name == "start":
             if begun:
                 dropped.append(f"{begun['from']}: no end")
-            if found:
-                found[-1]["open"] = False
-            begun = {"from": time, "run": None, "lit": False, "open": False, "refused": None, "window": window}
+            begun = {"from": time, "run": None, "lit": False, "refused": None, "window": window}
             ended = None
         elif name == "run" and begun:
-            begun["run"], runs[value] = value, begun
+            begun["run"], runs[value], last = value, begun, None
         elif name == "stop":
             ended = None
             if begun:
                 ended = begun | {
                     "to": time,
                     "ms": int(value),
-                    "open": begun["run"] is not None and not begun["lit"],
                     "window": window if begun["window"] == window else None,
                 }
                 found.append(ended)
                 if begun["run"] is not None:
-                    runs[begun["run"]] = ended
+                    last = runs[begun["run"]] = ended
             else:
                 dropped.append(f"{time}: no beginning")
             begun = None
         elif name == "blue" and value in runs:
-            runs[value].update(lit=True, open=False)
+            runs[value]["lit"] = True
         elif name == "started" and ended and ended["run"] is None:
             found.pop()
             dropped.append(f"{ended['from']}: a hit started a run without a number")
@@ -350,9 +350,11 @@ def stretches(lines):
         elif name == "refused":
             refused.append(time)
         elif name == "begin":
+            last = None
             window = None if value in windows else value
             windows[value] = None if value in windows else (time, None)
         elif name == "end":
+            last = None
             windows[value] = (windows[value][0], time) if window == value else None
             window = None if window == value else window
     return found, dropped, refused, windows, breaks
@@ -365,35 +367,54 @@ def within(found, windows, names):
     return [one for one in found if one["window"] in names]
 
 
-def clock(text):
-    return datetime.datetime.strptime(f"2028 {text}", "%Y %b %d %H:%M:%S")
+def clock(text, near):
+    found = []
+    for year in (near.year - 1, near.year, near.year + 1):
+        try:
+            found.append(datetime.datetime.strptime(f"{year} {text}", "%Y %b %d %H:%M:%S"))
+        except ValueError:
+            continue
+    nearest = min(found, key=lambda moment: abs(moment - near), default=datetime.datetime.min)
+    if abs(nearest - near) > HALF_YEAR:
+        raise SystemExit(f"{text}: no such time around {near:%Y-%m-%d}")
+    return nearest
 
 
-def cut(found, most):
+def cut(found, most, near):
     kept, left = [], most
     for one in found:
         if left == 0:
             break
         if one["ms"] > left:
-            end = clock(one["to"]) - datetime.timedelta(milliseconds=one["ms"] - left)
+            end = clock(one["to"], near) - (one["ms"] - left) * MOMENT
             to = f"{end:%b} {end.day} {end:%H:%M:%S}"
-            one = one | {"to": to, "ms": left, "run": None, "lit": False, "refused": None}
+            one = one | {"to": to, "end": end, "ms": left, "run": None, "lit": False, "refused": None}
         kept.append(one)
         left -= one["ms"]
     return kept
 
 
-def others(found, lines):
-    spans = [(clock(one["to"]), datetime.timedelta(milliseconds=one["ms"])) for one in found]
+def heard(one, near):
+    begin = clock(one["from"], near)
+    end = one.get("end") or clock(one["to"], near)
+    length = one["ms"] * MOMENT
+    steady = -DRIFT <= end - begin - length <= DRIFT
+    surely = (max(begin, end - length) + SECOND, end) if steady else None
+    return surely, (min(begin, end - length), max(begin, end) + SECOND)
+
+
+def others(found, lines, near):
+    spans = [heard(one, near) for one in found if one["ms"]]
     listed = {"counted": [], "unclear": [], "outside": []}
     for line in filter(None, map(str.strip, lines)):
         if not (match := SEEN.fullmatch(line)):
             raise SystemExit(f"{line!r}: a light-up is a line like Dec 26 21:00:03 or Dec 26 21:00")
-        first = clock(match[1] + (match[2] or ":00"))
-        last = first if match[2] else first + datetime.timedelta(seconds=59)
-        ends = [[(end - moment) % YEAR <= length for moment in (first, last)] for end, length in spans]
-        inner = any((last - end) % YEAR <= last - first for end, _ in spans)
-        name = "counted" if any(map(all, ends)) else "unclear" if inner or any(map(any, ends)) else "outside"
+        moment = clock(match[1] + (match[2] or ":00"), near)
+        first, last = moment - APART, moment + (SECOND if match[2] else 60 * SECOND) + APART
+        if any(surely and surely[0] <= first and last <= surely[1] for surely, _ in spans):
+            name = "counted"
+        else:
+            name = "unclear" if any(first < end and begin < last for _, (begin, end) in spans) else "outside"
         listed[name].append(line)
     return [
         *(f"other device, {name}: {line}" for name, held in listed.items() for line in held),
@@ -401,12 +422,12 @@ def others(found, lines):
     ]
 
 
-def hours(pieces, most=None, names=(), other=None):
+def hours(pieces, near, most=None, names=(), other=None):
     found, dropped, refused, windows, breaks = stretches(joined(pieces))
     if names:
         found = within(found, windows, names)
     if most is not None:
-        found = cut(found, most * HOUR)
+        found = cut(found, most * HOUR, near)
     days = {}
     for one in found:
         day = days.setdefault(" ".join(one["to"].split()[:2]), [0, 0])
@@ -425,7 +446,7 @@ def hours(pieces, most=None, names=(), other=None):
         *(f"refused outside a whole stretch: {time}" for time in refused),
         *(f"not counted: {why}" for why in dropped),
         *(f"day: {day}, {ms / HOUR:.2f} hours, {count} light-ups" for day, (ms, count) in days.items()),
-        *([] if other is None else others(found, other)),
+        *([] if other is None else others(found, other, near)),
         (
             f"total: {total} ms = {total / HOUR:.2f} hours, {len(lit)} light-ups, {len(dark)} runs without a light, "
             f"{len(turned)} refused; in the whole log {breaks['hole']} holes, "
@@ -449,6 +470,9 @@ def main():
     read.add_argument("--frozen", required=True, help="the digest that was printed with the plan")
     count = commands.add_parser("hours")
     count.add_argument("pieces", nargs="+", help="saved pieces of the log, the oldest first")
+    count.add_argument(
+        "--near", type=datetime.datetime.fromisoformat, required=True, help="a day of the test, as 2026-12-26"
+    )
     count.add_argument("--stop", type=int, help="stop counting at exactly this many hours")
     count.add_argument("--window", action="append", default=[], help="count only this window; may be repeated")
     count.add_argument("--other", help="times at which the other device lit up for nothing, one a line")
@@ -458,7 +482,7 @@ def main():
             parser.error("at least one hour")
         pieces = [(path, open(path, errors="replace").readlines()) for path in options.pieces]
         other = open(options.other).readlines() if options.other else None
-        print("\n".join(hours(pieces, options.stop, options.window, other)))
+        print("\n".join(hours(pieces, options.near, options.stop, options.window, other)))
         return
     if options.people < 1 or options.repeats < 2 or options.repeats % 2 or options.hours < HOURS:
         parser.error(f"at least one person, two repeats and {HOURS} hours, and an even number of repeats")
