@@ -13,6 +13,8 @@ use std::{
 const PIDFD_OPEN: c_long = 434;
 const PIDFD_SEND_SIGNAL: c_long = 424;
 const SIGUSR1: c_int = 10;
+const SIGUSR2: c_int = 12;
+const PATIENCE_TICKS: u64 = 100;
 
 unsafe extern "C" {
     fn syscall(n: c_long, ...) -> c_long;
@@ -61,10 +63,29 @@ fn routed(routes: &str) -> bool {
     })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Dhcp {
+    Unasked { addressed: bool },
+    Renewing(u64),
+    Released,
+    Settled,
+}
+
+#[derive(Clone, Copy)]
 struct Watch {
     network: u32,
     after: u64,
-    sent: bool,
+    dhcp: Dhcp,
+}
+
+fn due(dhcp: Dhcp, now: u64) -> Option<(c_int, Dhcp)> {
+    match dhcp {
+        Dhcp::Unasked { addressed: true } => Some((SIGUSR1, Dhcp::Renewing(now))),
+        Dhcp::Unasked { addressed: false } => Some((SIGUSR2, Dhcp::Released)),
+        Dhcp::Renewing(at) if now >= at + PATIENCE_TICKS => Some((SIGUSR2, Dhcp::Released)),
+        Dhcp::Released => Some((SIGUSR1, Dhcp::Settled)),
+        _ => None,
+    }
 }
 
 pub struct Lease {
@@ -191,45 +212,70 @@ impl Lease {
         }
     }
 
+    fn ask(&mut self, now: u64) -> io::Result<()> {
+        let mut watch = self.watch.ok_or_else(invalid)?;
+        let Some((signal, next)) = due(watch.dhcp, now) else {
+            return Ok(());
+        };
+        self.signal(signal)?;
+        watch.dhcp = next;
+        if next == Dhcp::Released {
+            watch.after = now;
+        }
+        self.watch = Some(watch);
+        Ok(())
+    }
+
     pub fn renew(&mut self, network: u32, status: &str) -> io::Result<()> {
         self.watch = None;
         if !associated(status, network)? {
             return Err(io::ErrorKind::NotConnected.into());
         }
+        match fs::remove_file(self.run.join("improv-wait/lease")) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
+            _ => (),
+        }
         let after = ticks(&fs::read_to_string("/proc/uptime")?)?;
+        let addressed = field(status, "ip_address=")?.is_some();
         self.watch = Some(Watch {
             network,
             after,
-            sent: false,
+            dhcp: Dhcp::Unasked { addressed },
         });
         Ok(())
     }
 
     pub fn ready(&mut self, status: &str) -> io::Result<bool> {
-        let watch = self.watch.as_ref().ok_or_else(invalid)?;
+        let watch = *self.watch.as_ref().ok_or_else(invalid)?;
         if !associated(status, watch.network)? {
             self.watch = None;
             return Err(io::ErrorKind::NotConnected.into());
         }
-        if !watch.sent {
+        if matches!(watch.dhcp, Dhcp::Unasked { .. } | Dhcp::Released) {
             let now = ticks(&fs::read_to_string("/proc/uptime")?)?;
             if now < watch.after {
                 return Err(invalid());
             }
             if now > watch.after {
-                self.signal(SIGUSR1)?;
-                self.watch.as_mut().unwrap().sent = true;
+                self.ask(now)?;
             }
             return Ok(false);
         }
         self.signal(0)?;
         let data = match fs::read_to_string(self.run.join("improv-wait/lease")) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.ask(ticks(&fs::read_to_string("/proc/uptime")?)?)?;
+                return Ok(false);
+            }
             other => other?,
         };
         let routes = fs::read_to_string("/proc/net/route")?;
         let now = ticks(&fs::read_to_string("/proc/uptime")?)?;
-        evidence(&data, watch, self.pid, now, status, &routes)
+        let leased = evidence(&data, &watch, self.pid, now, status, &routes)?;
+        if leased {
+            self.watch.as_mut().ok_or_else(invalid)?.dhcp = Dhcp::Settled;
+        }
+        Ok(leased)
     }
 }
 
@@ -260,7 +306,7 @@ mod tests {
             &Watch {
                 network: 7,
                 after: 400,
-                sent: true,
+                dhcp: Dhcp::Settled,
             },
             131,
             500,
@@ -330,6 +376,64 @@ mod tests {
         ] {
             assert!(!valid(&receipt(450), &bad, ROUTE));
         }
+    }
+
+    fn asked(mut dhcp: Dhcp, ticks: &[u64]) -> Vec<Option<c_int>> {
+        ticks
+            .iter()
+            .map(|&now| {
+                let (signal, next) = due(dhcp, now)?;
+                dhcp = next;
+                Some(signal)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn without_an_address_the_search_starts_over_at_once() {
+        assert_eq!(
+            asked(Dhcp::Unasked { addressed: false }, &[400, 410, 420, 4000]),
+            [Some(SIGUSR2), Some(SIGUSR1), None, None]
+        );
+    }
+
+    #[test]
+    fn an_unanswered_renewal_starts_the_search_over_once() {
+        assert_eq!(
+            asked(
+                Dhcp::Unasked { addressed: true },
+                &[400, 499, 500, 510, 520, 4000]
+            ),
+            [
+                Some(SIGUSR1),
+                None,
+                Some(SIGUSR2),
+                Some(SIGUSR1),
+                None,
+                None
+            ]
+        );
+        assert_eq!(asked(Dhcp::Settled, &[4000]), [None]);
+    }
+
+    #[test]
+    fn a_receipt_from_before_the_association_is_dropped() {
+        let dir = std::env::temp_dir().join(format!("opendot-renew-test-{}", std::process::id()));
+        fs::create_dir_all(dir.join("improv-wait")).unwrap();
+        let receipt_path = dir.join("improv-wait/lease");
+        fs::write(&receipt_path, receipt(1)).unwrap();
+        let mut lease = Lease {
+            _lock: File::create(dir.join("lock")).unwrap(),
+            run: dir.clone(),
+            pid: 131,
+            daemon: File::open("/dev/null").unwrap().into(),
+            watch: None,
+        };
+        lease.renew(7, &status()).unwrap();
+        assert!(!receipt_path.exists());
+        drop(lease);
+        fs::remove_file(dir.join("lock")).unwrap();
+        fs::remove_dir(dir).unwrap();
     }
 
     #[test]
