@@ -15,6 +15,7 @@ import struct
 import subprocess
 import sys
 import termios
+import threading
 import time
 import tty
 import uuid
@@ -471,12 +472,12 @@ def raw_peb(ec, vid=b"", data=b""):
     return b"".join(whole[at:at + PAGE] + b"\xff" * OOB for at in range(0, PEB, PAGE))
 
 
-def volume_table(volumes):
+def volume_table(volumes, markers=()):
     out = b""
     for index in range(128):
         entry = next((item for item in volumes if item["id"] == index), None)
         name = entry["name"].encode() if entry else b""
-        body = struct.pack(">IIIBBH", entry["lebs"] if entry else 0, 1 if entry else 0, 0, 1 if entry else 0, 0, len(name))
+        body = struct.pack(">IIIBBH", entry["lebs"] if entry else 0, 1 if entry else 0, 0, 1 if entry else 0, int(bool(entry) and entry["name"] in markers), len(name))
         body += name.ljust(128, b"\0") + b"\0" * 24
         out += body + struct.pack(">I", ubi_crc(body))
     return out
@@ -574,6 +575,9 @@ class Sim:
         (self.vol / name).write_bytes(stored.ljust(self.lebs(name) * LEB, b"\xff"))
         self.set_torn(name, False)
 
+    def factory(self):
+        return (self.base / "factory").exists()
+
     def attach(self):
         ubi = self.root / "sys/class/ubi"
         mtd = self.root / "sys/class/mtd/mtd7"
@@ -601,6 +605,8 @@ class Sim:
         (self.root / "sys/class/ubi").mkdir()
         for node in (self.root / "dev").glob("ubi0_*"):
             node.unlink()
+        if self.factory():
+            write_ubi(self)
 
     def attached(self):
         return (self.root / "sys/class/ubi/ubi0").is_dir()
@@ -616,6 +622,8 @@ class Sim:
             pass
 
     def power(self):
+        if threading.current_thread() is threading.main_thread():
+            signal.signal(signal.SIGHUP, signal.SIG_IGN)
         down = self.base / "down"
         down.touch()
         count = self.base / "generation"
@@ -678,27 +686,12 @@ def init(base, script):
     builds = [bytes.fromhex(sha(old[f"system_{slot}"])[:16]) for slot in "ab"]
     old["cache"] = record(41, 0, 7, *builds)
     old = {name: data.ljust(SIZES[name] * LEB, b"\xff") for name, data in old.items()}
-    for path in ("sys/class/ubi", "proc/sys/kernel/random", "dev", "run", "bin"):
-        (root / path).mkdir(parents=True)
-    sim.vol.mkdir()
-    for name, data in old.items():
-        (sim.vol / name).write_bytes(data)
-        (sim.vol / name).chmod(0o600)
+    make_volumes(sim, old)
     parts = [("bl2", 1), ("bl2_backup", 1), ("fip", 2), ("dfu", 1), ("ptgpt", 1), ("info", 1), ("spare", 1)]
     flash = ubi_image(plan["volumes"], old)
     images = [b"".join(raw_peb(noise(name, 64), noise(name, 64), noise(f"{name}{i}", LEB)) for i in range(n)) for name, n in parts] + [flash]
-    for index, image in enumerate(images):
-        (root / f"dev/mtd{index}").write_bytes(image)
-        here = root / f"sys/class/mtd/mtd{index}"
-        here.mkdir(parents=True)
-        values = {
-            "size": len(image) // (PAGE + OOB) * PAGE, "erasesize": PEB, "writesize": PAGE, "oobsize": OOB,
-            "flags": "0x400" if index == 7 else "0x0", "name": "ubi0" if index == 7 else parts[index][0],
-        }
-        for key, value in values.items():
-            (here / key).write_text(f"{value}\n")
-    (root / "proc/meminfo").write_text("MemTotal: 400000 kB\nMemAvailable: 350000 kB\n")
-    (base / "generation").write_text("0")
+    make_mtds(root, images, [name for name, _ in parts] + ["ubi0"])
+    make_system(sim)
     user = base / "userdata"
     (user / "techo5-linux").mkdir(parents=True)
     (user / "opendot").mkdir(mode=0o700)
@@ -707,6 +700,38 @@ def init(base, script):
     (user / "techo5-linux/wlan-mac").write_text(f"{mac}\n")
     (user / "techo5-linux/authorized_keys").write_text("old key\n")
     (user / "opendot/satellite.args").write_text("--volume 5\n")
+    publish(sim, plan, script, old["uboot_a"])
+
+
+def make_volumes(sim, contents):
+    for path in ("sys/class/ubi", "proc/sys/kernel/random", "dev", "run", "bin"):
+        (sim.root / path).mkdir(parents=True)
+    sim.vol.mkdir()
+    for name, data in contents.items():
+        (sim.vol / name).write_bytes(data)
+        (sim.vol / name).chmod(0o600)
+
+
+def make_mtds(root, images, names):
+    for index, image in enumerate(images):
+        (root / f"dev/mtd{index}").write_bytes(image)
+        here = root / f"sys/class/mtd/mtd{index}"
+        here.mkdir(parents=True)
+        values = {
+            "size": len(image) // (PAGE + OOB) * PAGE, "erasesize": PEB, "writesize": PAGE, "oobsize": OOB,
+            "flags": "0x400" if index == 7 else "0x0", "name": names[index],
+        }
+        for key, value in values.items():
+            (here / key).write_text(f"{value}\n")
+
+
+def make_system(sim):
+    (sim.root / "proc/meminfo").write_text("MemTotal: 400000 kB\nMemAvailable: 350000 kB\n")
+    (sim.base / "generation").write_text("0")
+
+
+def publish(sim, plan, script, loader_before, extra=""):
+    base, root = sim.base, sim.root
     helper = noise("helper", 1200)
     (base / "helper").write_bytes(helper)
     if script:
@@ -728,7 +753,7 @@ def init(base, script):
     wrapper(
         root / "bin/busybox",
         f'''case $1 in
-timeout) echo "timeout: applet not found" >&2; exit 127 ;;
+{extra}timeout) echo "timeout: applet not found" >&2; exit 127 ;;
 sync) exit 0 ;;
 reboot) exec python3 "{Path(__file__).resolve()}" power "$OD1_ROOT/.." ;;
 mount)
@@ -771,7 +796,7 @@ esac
         (base / f"{name}.fit").write_bytes(half(seed, slot))
     flasher = fdt(noise("flasher", 300000))
     (base / "flasher.itb").write_bytes(flasher)
-    plan["knownUboot"] = [sha(old["uboot_a"])]
+    plan["knownUboot"] = [sha(loader_before)]
     plan["flasherFits"] = [sha(flasher)]
     plan["flashTools"] = [sha((root / "bin/opendot-flash").read_bytes())]
     plan["rebootTools"] = [sha(helper)]
@@ -1234,6 +1259,908 @@ def boot(sim, nonce, trial=None):
     print(f"OPENDOT-REPORT 1 {body} sum={sha(body.encode())[:8]}")
 
 
+FAULTS = ("other-bl2", "other-tee", "rollback-3", "misc-b", "misc-not-successful", "one-table", "upd-marker", "has-techo5", "has-record")
+FACTORY_PEBS = 48
+FACTORY_LOADERS = ("uboot_a", "uboot_b")
+FACTORY_SYSTEMS = ["system_b", "boot_b", "system_a", "boot_a", "cache"]
+ACCESS_FILES = ["wpa_supplicant.conf", "authorized_keys", "dropbear_ed25519_host_key"]
+USAGE = """usage: opendot-flash attach [UNIT_SHA256]
+       opendot-flash status
+       opendot-flash write VOLUME FILE SHA256
+       opendot-flash verify VOLUME BYTES SHA256
+       opendot-flash write-pair UBOOT_A_FIT SHA256 UBOOT_B_FIT SHA256
+       opendot-flash verify-pair UBOOT_A_FIT SHA256 UBOOT_B_FIT SHA256
+       opendot-flash rollback begin
+       opendot-flash rollback VOLUME FILE SHA256
+       opendot-flash rollback userdata BACKUP_TAR SHA256
+       opendot-flash rollback factory SUMS SHA256
+       opendot-flash access ACCESS_DIR
+       opendot-flash access undo ACCESS_DIR
+       opendot-flash provision STAGE_DIR BACKUP_TAR
+       opendot-flash baseline NEW_BACKUP_TAR
+       opendot-flash detach
+bench checks only:
+       opendot-flash bench save NEW_DIR
+       opendot-flash bench break uboot_a|uboot_b BROKEN_FIT SHA256 SAVED_DIR SUMS_SHA256
+       opendot-flash bench restore SAVED_DIR SUMS_SHA256
+       opendot-flash block status UNIT_SHA256
+       opendot-flash block save UNIT_SHA256 BLOCK NEW_FILE
+       opendot-flash block write UNIT_SHA256 BLOCK FILE SHA256 SAVED_DIR SUMS_SHA256
+       opendot-flash table status UNIT_SHA256
+       opendot-flash table add UNIT_SHA256 0|1 whole|torn front|behind
+       opendot-flash table drop UNIT_SHA256 0|1"""
+
+
+def pages(raw):
+    return b"".join(raw[at:at + PAGE] for at in range(0, len(raw), PAGE + OOB))
+
+
+def identity_volume():
+    data = b"beefdeed2.1".ljust(16, b"\0")
+    for name, value in ((b"serial", b"SIMULATED"), (b"mac_addr", b"020000000001")):
+        data += name.ljust(16, b"\0") + struct.pack("<I", len(value)) + bytes(8) + value
+    return data.ljust(LEB, b"\0")
+
+
+def factory_contents(plan, fault):
+    old = {entry["name"]: noise(f"factory {entry['name']}", LEB // 2 + entry["id"] * 1000) for entry in plan["volumes"]}
+    old["uboot_a"] = old["uboot_b"] = container("factory uboot", 2)
+    chosen = [("conf-1", [(VERSION, struct.pack(">I", 2))], [])]
+    old["tee1"] = old["tee2"] = fdt(noise("factory tee", 100000), [("configurations", [], chosen)])
+    for first in ("scp", "mcupm"):
+        old[f"{first}_a"] = old[f"{first}_b"] = noise(f"factory {first}", 100000)
+    old["misc"] = choice(0x8F, 0x8E)
+    old["idme_nand"] = identity_volume()
+    return {name: data.ljust(SIZES[name] * LEB, b"\xff") for name, data in old.items()}
+
+
+def factory_ubi(sim, contents, markers):
+    image = 0x51A7E001
+    volumes = sim.plan["volumes"]
+    table = volume_table(volumes, markers)
+    copies = (0,) if json.loads((sim.base / "factory").read_text())["oneTable"] else (0, 1)
+    blocks = [raw_peb(ec_header(3, image), vid_header(0x7FFFEFFF, lnum, 100 + lnum, layout=True), table) for lnum in copies]
+    sqnum = 102
+    for entry in volumes:
+        for lnum in range(entry["lebs"]):
+            leb = contents[entry["name"]][lnum * LEB:(lnum + 1) * LEB]
+            if leb.strip(b"\xff"):
+                blocks.append(raw_peb(ec_header(5, image), vid_header(entry["id"], lnum, sqnum), leb))
+                sqnum += 1
+    blank = b"\xff" * (PEB // PAGE * (PAGE + OOB))
+    return b"".join(blocks) + blank * (FACTORY_PEBS - len(blocks))
+
+
+def write_ubi(sim):
+    contents, markers = {}, set()
+    for entry in sim.plan["volumes"]:
+        name = entry["name"]
+        path = sim.vol / name
+        if sim.torn(name):
+            markers.add(name)
+            path.chmod(0o600)
+            contents[name] = path.read_bytes()
+            path.chmod(0)
+        else:
+            contents[name] = path.read_bytes()
+    (sim.root / "dev/mtd7").write_bytes(factory_ubi(sim, contents, markers))
+
+
+def factory(base, fault=None, script=None):
+    if fault not in (None, "-", *FAULTS):
+        sys.exit(f"unknown fault {fault}")
+    base = Path(base)
+    shutil.rmtree(base, ignore_errors=True)
+    base.mkdir(parents=True)
+    sim = Sim(base)
+    root = sim.root
+    plan = json.loads(PLAN.read_text())
+    plan["limits"].update(nandChunk=1048576, putChunk=65536, getChunk=262144)
+    for entry in plan["volumes"]:
+        entry["lebs"] = SIZES[entry["name"]]
+    sim.plan = plan
+    contents = factory_contents(plan, fault)
+    bl2 = raw_peb(noise("bl2 ec", 64), noise("bl2 vid", 64), noise("bl2", LEB))
+    names = [part["name"] for part in plan["known"]["partitions"]]
+    plan["known"]["bl2Prefix"] = sha(pages(bl2))[:16]
+    plan["known"]["firmware"] = {
+        "tee": sha(contents["tee1"]), "scp": sha(contents["scp_a"]), "mcupm": sha(contents["mcupm_a"]),
+    }
+    loader_before = contents["uboot_a"]
+    changes = {
+        "other-tee": {name: fdt(noise("other tee", 100000), [("configurations", [], [("conf-1", [(VERSION, struct.pack(">I", 2))], [])])])
+                      for name in ("tee1", "tee2")},
+        "rollback-3": {name: container("factory uboot", 3) for name in FACTORY_LOADERS},
+        "misc-b": {"misc": choice(0x8E, 0x8F)},
+        "misc-not-successful": {"misc": choice(0x3F, 0x3E)},
+        "has-record": {"cache": record(5, 0, 1, bytes(8), bytes(8))},
+    }.get(fault, {})
+    for name, data in changes.items():
+        contents[name] = data.ljust(SIZES[name] * LEB, b"\xff")
+    if fault == "other-bl2":
+        bl2 = raw_peb(noise("bl2 ec", 64), noise("bl2 vid", 64), noise("other bl2", LEB))
+    (base / "factory").write_text(json.dumps({"oneTable": fault == "one-table"}))
+    make_volumes(sim, contents)
+    if fault == "upd-marker":
+        sim.set_torn("system_a", True)
+    reserve = b"".join(raw_peb(noise("reserve", 64), noise("reserve", 64), noise(f"reserve{i}", LEB)) for i in range(3))
+    make_mtds(root, [bl2 if index % 2 == 0 else reserve for index in range(7)] + [bytes(FACTORY_PEBS * PEB // PAGE * (PAGE + OOB))], names)
+    write_ubi(sim)
+    for part, index in zip(plan["known"]["partitions"], range(8)):
+        part["bytes"] = int((root / f"sys/class/mtd/mtd{index}/size").read_text())
+    make_system(sim)
+    user = base / "userdata"
+    (user / "data").mkdir(parents=True)
+    (user / "data/factory.prop").write_text("factory\n")
+    (base / "mac").write_text("02:" + ":".join(f"{byte:02X}" for byte in noise("unit", 5)))
+    if fault == "has-techo5":
+        (user / "techo5-linux").mkdir()
+        (user / "techo5-linux/wlan-mac").write_text("02:00:00:00:00:01\n")
+    publish(sim, plan, script, loader_before, '''wc) "$@" | tr -d ' '; exit ;;
+chown) exit 0 ;;
+''')
+
+
+def wpa_fault(text):
+    lines = text.split("\n")[:-1]
+    inside, seen, found = 0, {}, False
+
+    def valid(name, line):
+        if name == "ssid":
+            return bool(re.fullmatch('ssid=".+"', line)) and len(line) <= 39 or bool(re.fullmatch("ssid=[0-9a-fA-F]+", line)) and len(line) % 2 and len(line) <= 69
+        if name == "psk":
+            return bool(re.fullmatch('psk=".+"', line)) and 14 <= len(line) <= 69 or bool(re.fullmatch("psk=[0-9a-fA-F]+", line)) and len(line) == 68
+        return bool(re.fullmatch(
+            "key_mgmt=(WPA-PSK|SAE|WPA-PSK SAE|SAE WPA-PSK|NONE)|proto=(RSN|WPA|RSN WPA|WPA RSN)|(pairwise|group)=(CCMP|TKIP|CCMP TKIP|TKIP CCMP)"
+            "|(scan_ssid|disabled)=[01]|mode=[0-5]|ieee80211w=[0-2]|priority=[0-9]+", line))
+
+    wrong = 0
+    for number, raw in enumerate(lines, 1):
+        line = raw.strip(" \t")
+        if re.match(r"network[ \t]*=", line):
+            if inside:
+                break
+            if line != "network={":
+                wrong = number
+                break
+            inside, seen = number, {}
+            continue
+        if not inside and line.startswith("country=") and not re.fullmatch("country=[A-Z][A-Z]", line):
+            wrong = number
+            break
+        if not inside or not line or line.startswith("#"):
+            continue
+        if line == "}":
+            open_network = seen.get("key_mgmt") == "key_mgmt=NONE"
+            if "ssid" not in seen or ("psk" not in seen) != open_network or seen.get("key_mgmt") == "key_mgmt=SAE" and '"' not in seen.get("psk", ""):
+                wrong = inside
+                break
+            if seen.get("disabled") != "disabled=1" and ("mode" not in seen or seen["mode"] == "mode=0"):
+                found = True
+            inside = 0
+            continue
+        name = line.split("=")[0]
+        if name in seen or not valid(name, line):
+            wrong = number
+            break
+        seen[name] = line
+    if wrong:
+        return f"line {wrong} is not of a kind that this tool knows: ssid and psk of WPA2 or WPA3, or an open network, each field once, no comment behind a value"
+    if inside:
+        return f"the network block of line {inside} does not end"
+    return None if found else "no network block that is not disabled"
+
+
+def present(path):
+    return os.path.lexists(path)
+
+
+def regular(path):
+    return Path(path).is_file() and not Path(path).is_symlink()
+
+
+def plain(path, low, high):
+    if not regular(path):
+        die(f"{path} is not a regular file")
+    size = Path(path).stat().st_size
+    if not low <= size <= high:
+        die(f"{path} has {size} bytes, expected {low} to {high}")
+    return Path(path).read_bytes()
+
+
+def no_nul_or_cr(path, data):
+    if b"\0" in data or b"\r" in data:
+        die(f"{path} holds a NUL or CR byte")
+
+
+def hex_key(path):
+    if not re.fullmatch(rb"[0-9a-f]{64}\n", plain(path, 65, 65)):
+        die(f"{path} is not 64 lowercase hex digits and a newline")
+
+
+def ssh_key(path):
+    if not re.fullmatch(rb"ssh-ed25519 [A-Za-z0-9+/]{68}\n?", plain(path, 81, 81)):
+        die(f"{path} is not one ssh-ed25519 line without comment")
+
+
+def globbed(folder):
+    names = sorted(os.listdir(folder))
+    return [f"{folder}/{name}" for name in names if not name.startswith(".")] + [f"{folder}/{name}" for name in names if name.startswith(".")]
+
+
+def check_stage(stage):
+    if not os.path.isdir(stage) or os.path.islink(stage):
+        die(f"{stage} is not a directory")
+    entries = globbed(stage)
+    for path in entries:
+        name = os.path.basename(path)
+        if name == "api.key":
+            plain(path, 1, 256)
+        elif name == "ha-ca.pem":
+            plain(path, 1, 65536)
+        elif name == "name":
+            data = plain(path, 2, 32)
+            if data.count(b"\n") != 1 or not re.search(rb"(?m)^[a-z0-9]([a-z0-9-]*[a-z0-9])?$", data):
+                die("name is not 1 to 31 lowercase letters, digits and hyphens on one line")
+        elif name == "satellite.args":
+            if re.search(rb"(?im)^[ \t\r\v\f]*--output|speaker", plain(path, 1, 4096)):
+                die("satellite.args sets an output, and playback is on hold")
+        elif name == "ota":
+            if not os.path.isdir(path) or os.path.islink(path):
+                die(f"{path} is not a directory")
+        else:
+            die(f"{path} does not belong into userdata/opendot")
+    if not entries:
+        die(f"{stage} is empty")
+    if not os.path.isdir(f"{stage}/ota"):
+        return
+    if sorted(os.listdir(f"{stage}/ota")) != OTA:
+        die(f"ota must hold exactly: {' '.join(OTA)}")
+    plain(f"{stage}/ota/device.seed", 32, 32)
+    hex_key(f"{stage}/ota/approver.pub")
+    hex_key(f"{stage}/ota/controller.pub")
+    ssh_key(f"{stage}/ota/install.pub")
+    ssh_key(f"{stage}/ota/control.pub")
+    if Path(f"{stage}/ota/install.pub").read_bytes() == Path(f"{stage}/ota/control.pub").read_bytes():
+        die("install.pub and control.pub are the same key")
+
+
+def check_access(folder):
+    if not os.path.isdir(folder) or os.path.islink(folder):
+        die(f"{folder} is not a directory")
+    for path in globbed(folder):
+        if os.path.basename(path) not in (*ACCESS_FILES, "wlan-mac"):
+            die(f"{path} does not belong into userdata/techo5-linux")
+        if not regular(path):
+            die(f"{path} is not a regular file")
+    for name in ACCESS_FILES:
+        if not os.path.isfile(f"{folder}/{name}"):
+            die(f"{folder} has no {name}")
+    wifi = f"{folder}/wpa_supplicant.conf"
+    data = plain(wifi, 1, 65536)
+    no_nul_or_cr(wifi, data)
+    if not data.endswith(b"\n"):
+        die(f"{wifi} does not end with a newline")
+    fault = wpa_fault(data.decode("latin-1"))
+    if fault:
+        die(f"{wifi}: {fault}")
+    keys = f"{folder}/authorized_keys"
+    data = plain(keys, 81, 324)
+    no_nul_or_cr(keys, data)
+    count = data.count(b"\n")
+    lines = data.split(b"\n")[:count]
+    good = [line for line in lines if re.fullmatch(rb"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI[A-P][A-Za-z0-9+/]{42}", line)]
+    if len(data) != count * 81 or len(good) != count:
+        die(f"{keys} is not 1 to 4 ssh-ed25519 keys without options or comments, one on a line")
+    if len(set(lines)) != count:
+        die(f"{keys} has a key twice")
+    host = f"{folder}/dropbear_ed25519_host_key"
+    if plain(host, 83, 83)[:19] != bytes.fromhex("0000000b7373682d6564323535313900000040"):
+        die(f"{host} is not an ed25519 host key of Dropbear")
+    names = list(ACCESS_FILES)
+    mac = f"{folder}/wlan-mac"
+    if os.path.isfile(mac):
+        data = plain(mac, 13, 18)
+        no_nul_or_cr(mac, data)
+        if data.count(b"\n") != 1 or not re.fullmatch(rb"(?:[0-9a-f]{12}|(?:[0-9a-f]{2}:){5}[0-9a-f]{2})\n", data):
+            die(f"{mac} is not one line with a MAC address in lowercase hex digits")
+        digits = data.replace(b":", b"").replace(b"\n", b"").decode()
+        if digits in ("0" * 12, "f" * 12) or digits[1] in "13579bdf":
+            die(f"{mac} is not the address of one station")
+        names.append("wlan-mac")
+    return names
+
+
+def access_path(name):
+    return f"dropbear/{name}" if name == "dropbear_ed25519_host_key" else name
+
+
+def snapshot(top, skip=()):
+    found = {}
+    for path in sorted(top.rglob("*")):
+        name = str(path.relative_to(top))
+        if name.split("/")[0] in skip:
+            continue
+        found[name] = (stat.S_IMODE(path.lstat().st_mode), path.read_bytes() if regular(path) else None)
+    return found
+
+
+class FactoryFlash(Flash):
+    def cut(self, name):
+        if self.sim.take_fault(name):
+            self.sim.power()
+            sys.exit(1)
+
+    def usage(self):
+        print(USAGE, file=sys.stderr, flush=True)
+        sys.exit(2)
+
+    def sha_ok(self, value):
+        if len(value) != 64:
+            die("a SHA-256 has 64 digits")
+        if not re.fullmatch("[0-9a-f]*", value):
+            die("a SHA-256 has only lowercase hex digits")
+
+    def ubi_gate(self):
+        if not self.sim.attached():
+            die("ubi0 is not attached, run: opendot-flash attach")
+
+    def capacity(self, name):
+        if name not in {entry["name"] for entry in self.sim.plan["volumes"]}:
+            die(f"there is no volume {name}")
+        return self.sim.lebs(name) * LEB
+
+    def main(self, command, *rest):
+        if command == "attach":
+            if len(rest) > 1:
+                self.usage()
+            if rest:
+                self.sha_ok(rest[0])
+            self.attach(*rest)
+        elif command == "status":
+            if rest:
+                self.usage()
+            self.ubi_gate()
+            self.status()
+        elif command == "detach":
+            if rest:
+                self.usage()
+            Flash.main(self, command)
+        elif command in ("write", "verify", "write-pair", "verify-pair", "rollback", "provision", "access", "baseline"):
+            getattr(self, command.replace("-", "_"))(*rest)
+        else:
+            self.usage()
+
+    def status(self):
+        def number(name):
+            return (self.sim.root / f"sys/class/ubi/ubi0/{name}").read_text().strip()
+
+        say("MTD flags 0x0 for mtd0 to mtd6 and 0x400 for mtd7, no write guard")
+        say(f"ubi0: {number('total_eraseblocks')} blocks, {number('bad_peb_count')} bad, ro_mode 0")
+        for entry in self.sim.plan["volumes"]:
+            say(f"volume {entry['id']} {entry['name']} upd_marker {int(self.sim.torn(entry['name']))} corrupted 0")
+        say(f"unit {self.unit_now()}")
+        self.describe("cache", self.cache()[1])
+
+    def holds(self, name, data):
+        have = self.sim.content(name)
+        return have is not None and have[: len(data)] == data
+
+    def blank_after(self, name, length):
+        have = self.sim.content(name)
+        return have is not None and not have[length:].strip(b"\xff")
+
+    def write_pair(self, *args):
+        if self.state.exists():
+            die("a rollback is in progress, use: opendot-flash rollback")
+        if len(args) != 4:
+            self.usage()
+        self.ubi_gate()
+        super().write_pair(*args)
+
+    def verify_pair(self, *args):
+        self.ubi_gate()
+        if len(args) != 4:
+            self.usage()
+        super().verify_pair(*args)
+
+    def bootable(self, found):
+        for slot in "ab":
+            if slot not in found["bootable"]:
+                continue
+            if not self.fit(f"boot_{slot}"):
+                die(f"the record makes slot {slot} bootable, but boot_{slot} holds no FIT")
+            have = self.build(slot)
+            if not have:
+                die(f"the record makes slot {slot} bootable, but system_{slot} holds no system")
+            if have != found[slot]:
+                die(f"the record names build {found[slot]} for slot {slot}, the volume holds {have}")
+
+    def check(self, name, path, digest, gated=True):
+        if not regular(path) or not os.path.getsize(path):
+            die(f"{path} is not a regular file with content")
+        self.sha_ok(digest)
+        capacity = self.capacity(name)
+        data = Path(path).read_bytes()
+        if len(data) > capacity:
+            die(f"{path} has {len(data)} bytes, {name} only {capacity}")
+        if sha(data) != digest:
+            die(f"{path} does not have the expected SHA-256")
+        if name in FACTORY_LOADERS:
+            if len(data) != capacity:
+                die(f"{path} is not a packed container of {capacity} bytes")
+            check_loader(path, data, name[-1])
+        elif name in ("boot_a", "boot_b"):
+            if len(data) == 4 * LEB:
+                die(f"{path} has the size of a U-Boot container, not of a kernel FIT")
+            fdt_header(path, data)
+        elif name in ("system_a", "system_b"):
+            if data[:4] != b"hsqs":
+                die(f"{path} is not a SquashFS")
+            if len(data) < 96 or struct.unpack("<Q", data[40:48])[0] > len(data):
+                die(f"{path} is cut")
+        elif name == "cache":
+            if len(data) not in (2 * LEB, capacity):
+                die(f"a cache image has {2 * LEB} or {capacity} bytes")
+        else:
+            die(f"{name} is never written by this tool")
+        return data
+
+    def store(self, name, data, digest):
+        if name != "cache" and self.holds(name, data) and self.blank_after(name, len(data)):
+            say(f"{name} already holds this file, not written again")
+        else:
+            blank = f"boot_{name[-1]}" if name.startswith("system_") else name if name == "cache" else None
+            if blank:
+                say(f"emptying {blank}")
+                self.sim.update(blank, b"")
+                say(f"{blank} is empty, upd_marker 0")
+            say(f"writing {name} ({len(data)} bytes)")
+            self.sim.update(name, data)
+        if not self.holds(name, data):
+            die(f"the readback of {name} differs, or its upd_marker is not 0", "FAILED")
+        if not self.blank_after(name, len(data)):
+            die(f"{name} is not blank behind the file", "FAILED")
+        say(f"VERIFIED {name} {len(data)} bytes {digest}, upd_marker 0, corrupted 0")
+
+    def write(self, *args):
+        if len(args) != 3:
+            self.usage()
+        if self.state.exists():
+            die("a rollback is in progress, use: opendot-flash rollback")
+        self.ubi_gate()
+        self.unit_gate()
+        super().write(*args)
+
+    def verify(self, *args):
+        if len(args) != 3:
+            self.usage()
+        name, length, digest = args
+        if not re.fullmatch("[1-9][0-9]{0,9}", length):
+            die(f"invalid length {length}")
+        self.sha_ok(digest)
+        self.ubi_gate()
+        capacity, length = self.capacity(name), int(length)
+        if length > capacity:
+            die(f"{name} has only {capacity} bytes")
+        data = self.sim.content(name)
+        if data is None or sha(data[:length]) != digest:
+            die(f"{name} does not hold this content, or its upd_marker is not 0", "FAILED")
+        if not self.blank_after(name, length):
+            die(f"{name} holds more than these {length} bytes", "FAILED")
+        say(f"VERIFIED {name} {length} bytes {digest}, upd_marker 0, corrupted 0")
+
+    def next_step(self):
+        return self.state.read_text().split("\n")[0]
+
+    def finish_step(self):
+        steps = self.state.read_text().splitlines()[1:]
+        if steps:
+            self.state.write_text("".join(f"{step}\n" for step in steps))
+            say(f"next rollback step: {steps[0]}")
+        else:
+            self.state.unlink()
+            say("rollback finished")
+
+    def listed(self, pattern):
+        found = re.findall(f"(?m)^([0-9a-f]{{64}})  {pattern}$", (self.run / "factory").read_text("latin-1"))
+        return "\n".join(found)
+
+    def unit_line(self):
+        return sha(f"{sha(f'opendot-save {self.unit_now()}'.encode())}\n".encode())
+
+    def factory_list(self, path, digest):
+        if not regular(path):
+            die(f"{path} is not a regular file")
+        self.sha_ok(digest)
+        self.run.mkdir(parents=True, exist_ok=True)
+        data = Path(path).read_bytes()[:4096]
+        (self.run / "factory").write_bytes(data)
+        if sha(data) != digest:
+            die(f"{path} does not have the expected SHA-256")
+        if data.count(b"\n") != 8:
+            die(f"{path} is not the list of a whole save, save again without naming volumes")
+        text = data.decode("latin-1")
+        for name in [*FACTORY_SYSTEMS, *FACTORY_LOADERS]:
+            if len(re.findall(f"(?m)^[0-9a-f]{{64}}  {name}[.]bin$", text)) != 1:
+                die(f"{path} has no single line for {name}.bin, save again without naming volumes")
+        if len(re.findall("(?m)^[0-9a-f]{64}  unit$", text)) != 1:
+            die(f"{path} does not say on which unit it was saved")
+
+    def factory_file(self, name, path, digest):
+        if not regular(path):
+            die(f"{path} is not a regular file")
+        self.sha_ok(digest)
+        if digest != self.listed(f"{name}[.]bin"):
+            die(f"the list has another SHA-256 for {name}")
+        capacity = self.capacity(name)
+        data = Path(path).read_bytes()
+        if len(data) != capacity:
+            die(f"{path} has {len(data)} bytes, not the {capacity} of {name}")
+        if sha(data) != digest:
+            die(f"{path} does not have the SHA-256 that the list has for {name}")
+        if name in FACTORY_LOADERS:
+            check_loader(path, data, name[-1])
+        return data
+
+    def factory_begin(self, path, digest):
+        if self.state.exists():
+            die(f"a rollback is already in progress, the next step is {self.next_step()}")
+        self.ubi_gate()
+        self.unit_gate()
+        self.factory_list(path, digest)
+        if self.listed("unit") != self.unit_line():
+            die(f"{path} was saved on another unit")
+        beside = path.rsplit("/", 1)[0] if "/" in path else "."
+        for name in FACTORY_LOADERS:
+            self.factory_file(name, f"{beside}/{name}.bin", self.listed(f"{name}[.]bin"))
+        order = ["uboot_b", "uboot_a"]
+        if not self.sound("uboot_a"):
+            if self.sound("uboot_b"):
+                order = ["uboot_a", "uboot_b"]
+            else:
+                say("neither uboot_a nor uboot_b is known to be sound, do not start from the NAND before the loader steps")
+        self.state.write_text("".join(f"{name} factory\n" for name in [*FACTORY_SYSTEMS, *order, "userdata"]))
+        say(f"factory rollback order: system_b, boot_b, system_a, boot_a, the saved cache, {order[0]}, {order[1]}, userdata")
+        say("every volume gets its saved content back as it is, no slot has to stay bootable")
+
+    def rollback(self, *args):
+        if not args:
+            self.usage()
+        if args[0] == "begin":
+            if len(args) != 1:
+                self.usage()
+            if self.state.exists():
+                die(f"a rollback is already in progress, the next step is {self.next_step()}")
+            self.ubi_gate()
+            self.unit_gate()
+            return super().rollback("begin")
+        if len(args) != 3:
+            self.usage()
+        if args[0] == "factory":
+            return self.factory_begin(args[1], args[2])
+        if not self.state.exists() or not self.state.stat().st_size:
+            die("run first: opendot-flash rollback begin")
+        name, path, digest = args
+        step = self.next_step()
+        if step.split(" ")[0] != name:
+            die(f"the next rollback step is {step}")
+        self.ubi_gate()
+        self.unit_gate()
+        if name == "userdata":
+            self.restore(path, digest)
+            self.finish_step()
+            if step == "userdata factory":
+                say("now remove the access files: opendot-flash access undo ACCESS_DIR")
+            return
+        if step.endswith(" factory"):
+            data = self.factory_file(name, path, digest)
+            if name in FACTORY_LOADERS:
+                self.last_loader_gate(name, data)
+            self.store(name, data, digest)
+            return self.finish_step()
+        data = self.check(name, path, digest)
+        self.slot_gate(name, False)
+        if name in FACTORY_LOADERS:
+            if self.state.read_text().splitlines()[1] == partner(name):
+                self.last_loader_gate(name, data)
+            else:
+                self.partner_gate(name, path, data)
+        if step.startswith("cache "):
+            copies, fresh = newest(data)
+            if step.startswith("cache only "):
+                if not fresh or copies[0] != copies[1]:
+                    die(f"{path} does not hold two identical valid records")
+                slot = step[-1]
+                if (fresh["active"], fresh["bootable"]) != (slot, slot):
+                    die(f"this record must name slot {slot} and make only it bootable")
+                self.describe("new record", fresh)
+            else:
+                self.describe("saved cache", fresh)
+        self.store(name, data, digest)
+        self.finish_step()
+
+    def first_backup(self):
+        if not present(self.baseline_file):
+            return False
+        if not regular(self.baseline_file) or not self.baseline_file.stat().st_size:
+            die("the first backup on userdata is not a regular file")
+        return True
+
+    def restore(self, path, digest):
+        if not regular(path) or not os.path.getsize(path):
+            die(f"{path} is not a regular file")
+        self.sha_ok(digest)
+        data = Path(path).read_bytes()
+        if sha(data) != digest:
+            die(f"{path} does not have the expected SHA-256")
+        saved = self.run / "saved"
+        shutil.rmtree(saved, ignore_errors=True)
+        saved.mkdir(parents=True)
+        if data.strip(b"\0"):
+            if subprocess.run(["tar", "-xpf", path, "-C", saved], capture_output=True).returncode:
+                die(f"{path} is not a tar archive")
+            if os.listdir(saved) != ["opendot"] or not (saved / "opendot").is_dir() or (saved / "opendot").is_symlink():
+                die(f"{path} does not hold exactly the directory opendot")
+        held = self.user / "opendot"
+
+        def restored():
+            if (saved / "opendot").is_dir():
+                return held.is_dir() and not held.is_symlink() and self.tree(saved / "opendot") == self.tree(held)
+            return not present(held)
+
+        if self.first_backup():
+            if self.baseline_file.read_bytes() != data:
+                die(f"{path} is not the first backup, fetch that one with: opendot-flash baseline NEW_BACKUP_TAR")
+            shutil.rmtree(held, ignore_errors=True)
+            if (saved / "opendot").is_dir():
+                subprocess.run(["tar", "-xpf", path, "-C", self.user], check=True)
+            if not restored():
+                die("userdata/opendot differs from the backup", "FAILED")
+            self.baseline_file.unlink()
+            Path(f"{self.baseline_file}.new").unlink(missing_ok=True)
+            self.cut("restored")
+        if not restored():
+            die(f"userdata holds no first backup, and userdata/opendot differs from {path}")
+        Path(f"{self.baseline_file}.new").unlink(missing_ok=True)
+        shutil.rmtree(saved)
+        say("VERIFIED userdata/opendot restored, techo5-linux unchanged")
+
+    def userdata_gate(self):
+        if self.sim.content("userdata") is None:
+            die("userdata has an upd_marker or is corrupted")
+
+    def access_gate(self, folder):
+        if self.state.exists():
+            die("a rollback is in progress")
+        self.ubi_gate()
+        self.unit_gate()
+        self.userdata_gate()
+        return check_access(folder)
+
+    def matches(self, folder, names):
+        held = self.user / "techo5-linux"
+        if not held.is_dir() or held.is_symlink() or not (held / "dropbear").is_dir() or (held / "dropbear").is_symlink():
+            return False
+        wanted = sorted(["dropbear", *(access_path(name) for name in names)])
+        if sorted(str(path.relative_to(held)) for path in held.rglob("*")) != wanted:
+            return False
+        return all(regular(held / access_path(name)) and (held / access_path(name)).read_bytes() == Path(f"{folder}/{name}").read_bytes()
+                   for name in names)
+
+    def modes(self, names):
+        held = self.user / "techo5-linux"
+        mode = lambda path: stat.S_IMODE(path.stat().st_mode)
+        return all(mode(path) == 0o700 for path in (held, held / "dropbear")) and all(mode(held / access_path(name)) == 0o600 for name in names)
+
+    def rest(self):
+        return snapshot(self.user, ("techo5-linux", "techo5-linux.new"))
+
+    def write_access(self, folder, names):
+        made = self.user / "techo5-linux.new"
+        for path in (made, made / "dropbear"):
+            path.mkdir()
+            path.chmod(0o700)
+        for name in names:
+            target = made / access_path(name)
+            target.write_bytes(Path(f"{folder}/{name}").read_bytes())
+            target.chmod(0o600)
+            self.cut("access")
+        made.rename(self.user / "techo5-linux")
+
+    def access_undo(self, folder, names):
+        for path in (self.user / "opendot", self.baseline_file, Path(f"{self.baseline_file}.new")):
+            if present(path):
+                die("userdata still holds opendot or its first backup, take them back first with: opendot-flash rollback")
+        before = self.rest()
+        held, made = self.user / "techo5-linux", self.user / "techo5-linux.new"
+        if present(held):
+            if not self.matches(folder, names):
+                die(f"userdata/techo5-linux does not hold exactly the files of {folder}, nothing is removed")
+            shutil.rmtree(made, ignore_errors=True)
+            held.rename(made)
+            self.cut("access-undo")
+        shutil.rmtree(made, ignore_errors=True)
+        if present(held) or present(made):
+            die("userdata/techo5-linux is still there", "FAILED")
+        if self.rest() != before:
+            die("userdata changed outside techo5-linux", "FAILED")
+        say("VERIFIED userdata has no techo5-linux, the rest of userdata unchanged")
+
+    def access(self, *args):
+        undo = bool(args) and args[0] == "undo"
+        if undo:
+            args = args[1:]
+        if len(args) != 1:
+            self.usage()
+        folder = args[0][:-1] if args[0].endswith("/") else args[0]
+        names = self.access_gate(folder)
+        if undo:
+            return self.access_undo(folder, names)
+        before = self.rest()
+        held, made = self.user / "techo5-linux", self.user / "techo5-linux.new"
+        there = present(held)
+        if there:
+            if not (self.matches(folder, names) and self.modes(names)):
+                die("userdata already has a techo5-linux, and it does not hold exactly these files with their modes and owner")
+            say("userdata/techo5-linux already holds these files, not written again")
+        shutil.rmtree(made, ignore_errors=True)
+        if not there:
+            self.write_access(folder, names)
+        if not (self.matches(folder, names) and self.modes(names)):
+            die(f"userdata/techo5-linux differs from {folder}", "FAILED")
+        for name in names:
+            say(f"VERIFIED userdata/techo5-linux/{access_path(name)}")
+        if self.rest() != before:
+            die("userdata changed outside techo5-linux", "FAILED")
+        say("VERIFIED the rest of userdata unchanged")
+
+    def not_authorized(self, stage):
+        if not os.path.isdir(f"{stage}/ota"):
+            return
+        for name in ("techo5-linux/authorized_keys", "techo5-linux/ssh/authorized_keys", "misc/echolocal/ssh/authorized_keys"):
+            listing = self.user / name
+            if not listing.is_file():
+                continue
+            for key in ("install", "control"):
+                if Path(f"{stage}/ota/{key}.pub").read_bytes().split()[1] in listing.read_bytes():
+                    die(f"{key}.pub is already in {name}")
+
+    def provision(self, *args):
+        if len(args) != 2:
+            self.usage()
+        stage = args[0][:-1] if args[0].endswith("/") else args[0]
+        backup = args[1]
+        if self.state.exists():
+            die("a rollback is in progress")
+        self.ubi_gate()
+        self.unit_gate()
+        self.userdata_gate()
+        check_stage(stage)
+        self.not_authorized(stage)
+        user = self.user
+        if (user / "opendot").is_symlink():
+            die("userdata/opendot is a symbolic link")
+        if present(user / "opendot") and not (user / "opendot").is_dir():
+            die("userdata/opendot is not a directory")
+        if not (user / "techo5-linux").is_dir():
+            die("userdata has no techo5-linux")
+        before = snapshot(user / "techo5-linux")
+        if self.first_backup():
+            if present(backup):
+                if Path(backup).read_bytes() != self.baseline_file.read_bytes():
+                    die(f"{backup} is not the first backup, fetch that one with: opendot-flash baseline NEW_BACKUP_TAR")
+            else:
+                self.copy_out(backup)
+            say("an earlier provision may have changed userdata/opendot, the first backup is kept and no other is made")
+        else:
+            if present(backup):
+                die(f"{backup} already exists")
+            if (user / "opendot").is_dir():
+                subprocess.run(["tar", "-cf", backup, "-C", user, "opendot"], check=True, env={**os.environ, "COPYFILE_DISABLE": "1"})
+            else:
+                Path(backup).write_bytes(bytes(1024))
+            shutil.copyfile(backup, self.baseline_file)
+            say(f"saved the first backup of userdata/opendot, also on userdata: SHA-256 {sha(Path(backup).read_bytes())} {backup}")
+        (user / "opendot").mkdir(exist_ok=True)
+        (user / "opendot").chmod(0o700)
+        names = [name for name in ("api.key", "ha-ca.pem", "name", "satellite.args") if os.path.isfile(f"{stage}/{name}")]
+        ota = os.path.isdir(f"{stage}/ota")
+        files = [(f"{stage}/{name}", user / "opendot" / name) for name in names]
+        if ota:
+            shutil.rmtree(user / "opendot/ota.new", ignore_errors=True)
+            (user / "opendot/ota.new").mkdir(mode=0o700)
+            files += [(f"{stage}/ota/{name}", user / "opendot/ota.new" / name) for name in OTA]
+        at = names.index("name") if "name" in names else 0
+        for index, (source, target) in enumerate(files):
+            new = Path(f"{target}.new")
+            if index == at and self.sim.take_fault("provision"):
+                new.write_bytes(b"")
+                self.sim.power()
+                sys.exit(1)
+            new.write_bytes(Path(source).read_bytes())
+            new.chmod(0o600)
+            new.rename(target)
+        if ota:
+            shutil.rmtree(user / "opendot/ota", ignore_errors=True)
+            (user / "opendot/ota.new").rename(user / "opendot/ota")
+        for name in names:
+            say(f"VERIFIED userdata/opendot/{name}")
+        if ota:
+            for name in OTA:
+                say(f"VERIFIED userdata/opendot/ota/{name}")
+        if snapshot(user / "techo5-linux") != before:
+            die("techo5-linux changed", "FAILED")
+        say("VERIFIED techo5-linux unchanged")
+
+    def baseline(self, *args):
+        if len(args) != 1:
+            self.usage()
+        path = args[0]
+        if present(path):
+            die(f"{path} already exists")
+        self.ubi_gate()
+        if not self.first_backup():
+            die("userdata holds no first backup, provision has changed nothing")
+        self.copy_out(path)
+
+
+def installed(sim):
+    path = sim.base / "running.json"
+    current = (sim.root / "proc/sys/kernel/random/boot_id").read_text().strip()
+    last = json.loads(path.read_text()) if path.exists() else {}
+    if last.get("trial") and last.get("boot") == current and last.get("seen") and not sim.take_fault("no-return"):
+        sim.power()
+        current = (sim.root / "proc/sys/kernel/random/boot_id").read_text().strip()
+    if last.get("boot") == current:
+        return last
+    asked = sim.base / "trial"
+    trial = asked.read_text() if asked.exists() else None
+    asked.unlink(missing_ok=True)
+    misc = sim.content("misc") or b""
+    first = sorted(FACTORY_LOADERS, key=lambda name: -(misc[0x365 + "ab".index(name[-1])] & 15))
+    flash = FactoryFlash(sim)
+    running = next((name for name in first if flash.sound(name)), None)
+    if not running:
+        sys.exit("DEAD no U-Boot")
+    with contextlib.redirect_stdout(io.StringIO()):
+        stamp = Container(running, sim.content(running)).stamp
+    if not stamp:
+        sys.exit("DEAD the factory system, not OpenDot")
+    found = flash.cache()[1]
+    slot = found["active"] if found else "a"
+    reason = "normal" if found else "no-record"
+    if trial and found and trial in found["bootable"]:
+        slot, reason = trial, "trial"
+    else:
+        trial = None
+    if not flash.fit(f"boot_{slot}") or not flash.build(slot) or (found and flash.build(slot) != found[slot]):
+        sys.exit(f"DEAD slot {slot}")
+    return {"boot": current, "slot": slot, "reason": reason, "trial": bool(trial), "uboot": stamp["id"], "seq": found["seq"] if found else 0}
+
+
+def report(sim, nonce):
+    state = installed(sim)
+    image = sim.content(f"boot_{state['slot']}")
+    fit = sha(image[: struct.unpack(">I", image[4:8])[0]])
+    stored = sim.base / "userdata/techo5-linux/wlan-mac"
+    mac = (stored if stored.exists() else sim.base / "mac").read_text().strip().lower()
+    word = lambda value: value.encode().hex() + "00"
+    body = (
+        f"{nonce} slot={word(state['slot'])} reason={word(state['reason'])} trial={int(state['trial']):08x} seq={state['seq']:08x} "
+        f"fit={fit} uboot={word(state['uboot'])} boot={state['boot']} up=61 mac={sha((nonce + mac).encode())}"
+    )
+    (sim.base / "running.json").write_text(json.dumps({**state, "seen": True}))
+    print(f"OPENDOT-REPORT 1 {body} sum={sha(body.encode())[:8]}")
+
+
+def try_a(sim):
+    installed(sim)
+    if not sim.take_fault("no-trial"):
+        (sim.base / "trial").write_text("a")
+        sim.power()
+
+
 PROMPT = "~ # "
 
 
@@ -1323,12 +2250,15 @@ def main():
     if command == "init":
         init(base, rest[0] if rest else None)
         return
+    if command == "factory":
+        factory(base, *rest)
+        return
     if command == "remake":
         remake(base, *rest)
         return
     sim = Sim(base)
     if command == "flash":
-        Flash(sim).main(*rest)
+        (FactoryFlash if sim.factory() else Flash)(sim).main(*rest)
     elif command == "ubiattach":
         sim.attach()
     elif command == "ubidetach":
@@ -1340,7 +2270,9 @@ def main():
             sim.power()
             sys.exit(1)
     elif command == "boot":
-        boot(sim, *rest)
+        report(sim, *rest) if sim.factory() else boot(sim, *rest)
+    elif command == "try-a":
+        try_a(sim)
     elif command == "serial":
         pump(sim, 0, 1)
     elif command == "pty":
