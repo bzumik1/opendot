@@ -165,6 +165,27 @@ describe('companion client', () => {
     await expect(openCompanionSession(environment({}, [], 403), CODE)).rejects.toMatchObject({ code: 'E_CODE' })
   })
 
+  test('a lost session frees the browser lock and says why', async () => {
+    for (const [code, reason] of [[4409, 'taken'], [1006, 'gone']] as const) {
+      let free = false
+      const locks: NonNullable<CompanionEnvironment['navigator']['locks']> = {
+        request: async (_name, _options, callback) => {
+          await callback({})
+          free = true
+        },
+      }
+      const { session, socket } = await connect(environment({ navigator: { locks } }))
+      const seen: string[] = []
+      session.lost?.((_, why) => seen.push(why))
+      expect(free).toBe(false)
+      socket.onclose?.({ code })
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      expect(free).toBe(true)
+      expect(seen).toEqual([reason])
+      await session.close()
+    }
+  })
+
   test('a takeover and a lost connection end the session and fail pending calls', async () => {
     const { session, socket } = await connect()
     const lost: string[] = []

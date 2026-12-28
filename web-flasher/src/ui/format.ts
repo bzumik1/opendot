@@ -38,9 +38,13 @@ export const copyText = async (value: string): Promise<boolean> => {
     area.setAttribute('readonly', '')
     area.className = 'offscreen'
     document.body.append(area)
-    area.select()
-    const ok = document.execCommand('copy')
-    area.remove()
-    return ok
+    try {
+      area.select()
+      return document.execCommand('copy')
+    } catch {
+      return false
+    } finally {
+      area.remove()
+    }
   }
 }

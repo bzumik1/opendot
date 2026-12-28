@@ -13,6 +13,8 @@ export interface Capabilities {
   missing: string[]
 }
 
+export type LostReason = 'taken' | 'gone'
+
 export interface Session {
   client: Client
   storage: 'folder' | 'downloads' | 'companion'
@@ -20,7 +22,7 @@ export interface Session {
   confirmFiles: ((files: Iterable<File>) => Promise<{ accepted: number; refused: string[] }>) | null
   saveJournal: (() => void) | null
   offerAgain: (() => void) | null
-  lost: ((listener: (text: string) => void) => void) | null
+  lost: ((listener: (text: string, reason: LostReason) => void) => void) | null
   close(): Promise<void>
 }
 

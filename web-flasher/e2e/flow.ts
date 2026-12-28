@@ -1,7 +1,7 @@
 import { errors, expect, type Page } from '@playwright/test'
 import { join } from 'node:path'
 import { MockFastboot } from '../testkit/device'
-import { approvedFile, keyFiles, nonceOf, snap, type Rig } from './harness'
+import { approvedFile, expert, keyFiles, nonceOf, snap, type Rig } from './harness'
 
 export interface Walk {
   until?: (heading: string) => boolean
@@ -27,6 +27,7 @@ const chooseFolder = async (page: Page, label: string, folder: string): Promise<
 
 export const enter = async (page: Page): Promise<void> => {
   await page.goto('/')
+  await expert(page)
   await page.getByRole('button', { name: 'Choose a folder for this session' }).click()
   await expect(page.getByRole('heading', { level: 2, name: 'Confirm that everything is ready' })).toBeVisible()
 }

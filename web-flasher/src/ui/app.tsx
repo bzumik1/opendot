@@ -2,7 +2,7 @@ import type { JSX } from 'preact'
 import { useCallback, useEffect, useRef, useState } from 'preact/hooks'
 import type { Action, Snapshot } from '../core/backend'
 import { stepAt, type Step } from '../core/plan'
-import type { Hosts, Session } from '../host/types'
+import type { Hosts, LostReason, Session } from '../host/types'
 import { Backup, Copy, CopyB, Extract, SecondLost, Unconfirmed } from './backup'
 import { CheckpointPanel, Preflight } from './checkpoint'
 import { Connect } from './connect'
@@ -13,11 +13,14 @@ import { AppContext, useApp, type App, type Problem } from './hooks'
 import { DeviceStep, Dryrun, StepList, Verified } from './install'
 import { Button, Heading } from './kit'
 import { Keys } from './keys'
+import { initialLanguage, langFor, LangContext, saveLanguage } from './lang'
 import { LogPanel } from './log'
 import { Recover } from './recover'
 import { Release } from './release'
 import { Rollback, RollbackStart } from './rollback'
-import { Start } from './start'
+import { Entry, type Before } from './simple/entry'
+import { SimpleSession } from './simple/session'
+import { Start, useOpening, type Opening } from './start'
 import { Danger, ErrorBox, Lost, Working } from './status'
 import { stages, t } from './text'
 
@@ -66,6 +69,7 @@ interface Frame {
   onBack: () => void
   onHelp: () => void
   snap?: Snapshot
+  onClose?: () => void
   children: JSX.Element | JSX.Element[]
 }
 
@@ -101,6 +105,7 @@ const Shell = (props: Frame): JSX.Element => (
     </div>
     <footer>
       <p>{t.app.footer}</p>
+      {props.onClose ? <Button onClick={props.onClose}>{t.app.closeExpert}</Button> : null}
     </footer>
   </>
 )
@@ -168,7 +173,7 @@ const Body = (props: { step: Step; stage: number; back: boolean; setBack: (value
   }
 }
 
-const Running = (props: { session: Session; hosts: Hosts }): JSX.Element => {
+const Running = (props: { session: Session; hosts: Hosts; home: boolean }): JSX.Element => {
   const { session, hosts } = props
   const client = session.client
   const [snap, setSnap] = useState<Snapshot>(client.snapshot())
@@ -246,7 +251,7 @@ const Running = (props: { session: Session; hosts: Hosts }): JSX.Element => {
   const stamped = problem?.code === 'E_STAMPED' && snap.stamped !== null
   return (
     <AppContext.Provider value={app}>
-      <Shell stage={where.stage} furthest={forward} canBack={snap.canRollback} onBack={goBack} onHelp={() => setHelp(true)} snap={snap}>
+      <Shell stage={where.stage} furthest={forward} canBack={snap.canRollback} onBack={goBack} onHelp={() => setHelp(true)} snap={snap} onClose={props.home && !app.busy ? () => void run({ type: 'simple', rev: 0, do: { go: 'home' } }) : undefined}>
         <div ref={(node) => void (main.current = node)} class="content" aria-busy={app.busy ? 'true' : 'false'}>
           <DemoBar key={snap.demo?.scenario ?? ''} />
           <Danger />
@@ -271,18 +276,87 @@ const Running = (props: { session: Session; hosts: Hosts }): JSX.Element => {
   )
 }
 
-export const Root = (props: { hosts: Hosts }): JSX.Element => {
-  const [session, setSession] = useState<Session | null>(null)
+const ExpertStart = (props: { hosts: Hosts; code: string | null; opening: Opening; close: () => void }): JSX.Element => {
   const [help, setHelp] = useState(false)
-  if (session) return <Running session={session} hosts={props.hosts} />
   return (
-    <Shell stage={1} furthest={1} canBack={false} onBack={() => {}} onHelp={() => setHelp(true)}>
+    <Shell stage={1} furthest={1} canBack={false} onBack={() => {}} onHelp={() => setHelp(true)} onClose={props.close}>
       <div class="content">
         {help ? <Recover snap={null} lost={false} leave={() => setHelp(false)} goBack={null} /> : null}
         <div hidden={help}>
-          <Start hosts={props.hosts} onSession={setSession} />
+          <Start hosts={props.hosts} code={props.code} opening={props.opening} />
         </div>
       </div>
     </Shell>
   )
+}
+
+const EXPERT = 'opendot.expert'
+
+const storedExpert = (): boolean => {
+  try {
+    return sessionStorage.getItem(EXPERT) === 'yes'
+  } catch {
+    return false
+  }
+}
+
+const storeExpert = (open: boolean): void => {
+  try {
+    if (open) sessionStorage.setItem(EXPERT, 'yes')
+    else sessionStorage.removeItem(EXPERT)
+  } catch {
+    return
+  }
+}
+
+export const Root = (props: { hosts: Hosts; language?: string | null }): JSX.Element => {
+  const { hosts } = props
+  const [session, setSession] = useState<Session | null>(null)
+  const [snap, setSnap] = useState<Snapshot | null>(null)
+  const [lost, setLost] = useState<LostReason | null>(null)
+  const [code] = useState(() => hosts.companionCode())
+  const [chosen, setChosen] = useState(storedExpert)
+  const [language, setLanguage] = useState(() => initialLanguage(props.language ?? null))
+  const opening = useOpening((opened) => {
+    opened.client.subscribe(() => setSnap(opened.client.snapshot()))
+    opened.lost?.((_, reason) => setLost(reason))
+    setSnap(opened.client.snapshot())
+    setSession(opened)
+  })
+  useEffect(() => {
+    if (code !== null) void opening.open(() => hosts.openCompanion(code))
+  }, [])
+
+  const simple = session ? (snap?.simple ?? null) : null
+  const switched = useRef(false)
+  if (simple) switched.current = true
+  const expert = simple === null && (session !== null || chosen)
+
+  useEffect(() => {
+    document.documentElement.lang = expert ? 'en' : language
+    document.title = expert ? t.app.title : langFor(language, () => {}).t('app.title')
+  }, [expert, language])
+
+  const choose = (open: boolean): void => {
+    storeExpert(open)
+    setChosen(open)
+  }
+  const lang = langFor(language, (next) => {
+    saveLanguage(next)
+    setLanguage(next)
+  })
+  const before: Before = opening.problem
+    ? { kind: 'failed', problem: opening.problem }
+    : code !== null
+      ? { kind: 'connecting' }
+      : hosts.served
+        ? { kind: 'gone' }
+        : { kind: 'none' }
+
+  let view: JSX.Element
+  if (session && simple && snap) view = <SimpleSession client={session.client} snap={snap} simple={simple} lost={lost} />
+  else if (session) view = <Running session={session} hosts={hosts} home={switched.current} />
+  else if (expert) view = <ExpertStart hosts={hosts} code={code} opening={opening} close={() => choose(false)} />
+  else view = <Entry state={before} onExpert={() => choose(true)} />
+  return <LangContext.Provider value={lang}>{view}</LangContext.Provider>
 }

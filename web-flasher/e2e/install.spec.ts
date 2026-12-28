@@ -1,7 +1,7 @@
 import { expect, test } from '@playwright/test'
 import { contrast, focusOnTitle, structure } from './checks'
 import { walk } from './flow'
-import { cspViolations, newRig, prepare, shoot, snap, watch } from './harness'
+import { cspViolations, expert, newRig, prepare, shoot, snap, watch } from './harness'
 
 test.setTimeout(420000)
 
@@ -10,6 +10,7 @@ test('a full install through the interface, with the stages, the checks and the 
   watch(page, rig)
   await prepare(page, rig)
   await page.goto('/')
+  await expert(page)
   await shoot(page, '01-start')
   await page.getByRole('button', { name: 'Choose a folder for this session' }).click()
   await expect(page.getByRole('heading', { level: 2, name: 'Confirm that everything is ready' })).toBeVisible()

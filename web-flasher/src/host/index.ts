@@ -1,7 +1,7 @@
 import { Stop } from '../core/stop'
 import { openDownloadSession, openFolderSession, type BrowserEnvironment } from './browser'
 import { detect, environment } from './capabilities'
-import { takeCode } from './fragment'
+import { givenLanguage, takeCode } from './fragment'
 import { refuseFrame } from './frame'
 import { idbKeep } from './mirror'
 import type { Hosts } from './types'
@@ -25,6 +25,8 @@ const code = (): string | null => {
   if (fragment === undefined) fragment = typeof window === 'undefined' ? null : takeCode(window)
   return fragment
 }
+
+export const startLanguage = typeof window === 'undefined' ? null : givenLanguage(window.location)
 
 if (typeof window !== 'undefined') {
   refuseFrame(window)

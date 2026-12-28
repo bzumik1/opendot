@@ -1,7 +1,7 @@
 import { expect, type Page } from '@playwright/test'
 
-export const structure = async (page: Page): Promise<string[]> =>
-  page.evaluate(() => {
+export const structure = async (page: Page, steps = true): Promise<string[]> =>
+  page.evaluate((steps) => {
     const problems: string[] = []
     const name = (node: Element): string => {
       const label = node.getAttribute('aria-label')
@@ -20,11 +20,11 @@ export const structure = async (page: Page): Promise<string[]> =>
       if (wrapping?.textContent?.trim()) return wrapping.textContent.trim()
       return (node.textContent ?? '').trim()
     }
-    if (document.documentElement.lang !== 'en') problems.push('html lang is not en')
+    if (!['en', 'cs'].includes(document.documentElement.lang)) problems.push('html lang is not en or cs')
     if (!document.title.trim()) problems.push('no title')
     if (document.querySelectorAll('h1').length !== 1) problems.push(`h1 count ${document.querySelectorAll('h1').length}`)
     if (document.querySelectorAll('header, [role=banner]').length < 1) problems.push('no banner')
-    if (document.querySelectorAll('nav').length < 1) problems.push('no nav')
+    if (steps !== document.querySelectorAll('nav').length > 0) problems.push(steps ? 'no nav' : 'nav shown')
     if (document.querySelectorAll('main').length !== 1) problems.push('main count')
     if (document.querySelectorAll('footer, [role=contentinfo]').length < 1) problems.push('no contentinfo')
     let level = 0
@@ -58,7 +58,7 @@ export const structure = async (page: Page): Promise<string[]> =>
     if (document.querySelectorAll('[style]:not([style=""])').length > 0) problems.push('inline style attribute')
     if (document.querySelectorAll('script:not([src])').length > 0) problems.push('inline script')
     return problems
-  })
+  }, steps)
 
 export const focusOnTitle = async (page: Page): Promise<void> => {
   await expect.poll(() => page.evaluate(() => document.activeElement?.id ?? ''), { timeout: 5000 }).toBe('stage-title')

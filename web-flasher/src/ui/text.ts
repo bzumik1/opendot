@@ -25,6 +25,7 @@ export const t = {
     backAvailable: 'Open the way back',
     backNotYet: 'The way back is available once the first write has begun.',
     recovery: 'Help and recovery',
+    closeExpert: 'Leave expert mode',
     link: {
       none: 'Echo not connected',
       fastboot: 'Connected to U-Boot over USB',
@@ -39,8 +40,8 @@ export const t = {
     hardwareTitle: 'What you must have done first',
     hardware: [
       'The one-time hardware work is finished: the service USB connection is wired to the Echo, which stays open.',
-      'The Echo is already unlocked and can start the U-Boot of OpenDot from RAM with your own method.',
-      'This tool contains no exploit and cannot unlock anything. If your Echo is not unlocked yet, stop here.',
+      'The U-Boot of OpenDot can already run from the memory of the Echo, and you can start it yourself.',
+      'This tool talks only to that U-Boot and cannot start it for you. If it does not run on your Echo, stop here.',
     ],
     powerTitle: 'What you need on the table',
     power: [
@@ -89,7 +90,7 @@ export const t = {
       unit: 'This is an Echo Dot 5th generation (cannoli), and I have no other unit connected.',
       cable: 'I use the power supply of the Echo and a USB cable that carries data.',
       power: 'The laptop is on mains power and sleep is switched off.',
-      unlocked: 'The Echo is unlocked and I can start the U-Boot of OpenDot from RAM with my own method.',
+      unlocked: 'The OpenDot U-Boot can already run from the memory of this Echo, and I can start it myself.',
       computer: 'I will stay at the Echo and will not unplug anything while the tool writes.',
     } as Record<string, string>,
     go: 'Continue',
@@ -231,7 +232,7 @@ export const t = {
     deadClosed: ['Be sure that no other session is writing to this Echo. Then wait three minutes, cut the power for 10 seconds and try once more.', 'If it still does not start, use the service USB: start U-Boot from RAM, load the flasher, and go back to the old software.'],
     deadOpen: ['Do not cut the power. While the flasher runs, the Echo does not start its own software, and a write may still run.', 'Connect to the running flasher and repeat the step. The tool tells when the power may be cut.'],
     limitTitle: 'What this tool cannot do',
-    limit: 'Without the service USB connection, or without a way to start U-Boot from RAM, this tool has no recovery. It contains no exploit and cannot unlock an Echo.',
+    limit: 'Without the service USB connection, or without a way to start U-Boot from RAM, this tool has no recovery. It cannot start that U-Boot for you.',
     back: 'Close the help',
     goBack: 'Go back to the old software',
     report: 'If you ask for help, save the session report below. It has no keys, passwords or addresses.',

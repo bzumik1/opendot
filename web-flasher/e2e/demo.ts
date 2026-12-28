@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import { contrast, structure } from './checks'
-import { cspViolations, shoot, watch, type Rig } from './harness'
+import { cspViolations, expert, shoot, watch, type Rig } from './harness'
 
 const program = process.env.OPENDOT_FLASHER ?? fileURLToPath(new URL('../../tools/opendot-flasher/target/debug/opendot-flasher', import.meta.url))
 
@@ -39,6 +39,7 @@ const test = base.extend<{ demo: Demo }>({
     const rig = { requests: [], consoleErrors: errors } as unknown as Rig
     watch(page, rig)
     await page.goto(link)
+    await expert(page)
     await expect(page.locator('#stage-title')).toHaveText('Confirm that everything is ready')
     const overflow: string[] = []
     const seen = new Set<string>()
@@ -274,6 +275,7 @@ test('a second Ctrl-C ends the program at once while the Echo works', async ({ d
 test('a page that is loaded again without its link says how to go on', async ({ demo }) => {
   const { page, look } = demo
   await page.reload()
+  await expert(page)
   await expect(page.locator('#stage-title')).toHaveText('This page has no connection to the program any more')
   await expect(page.getByText('press Enter and open the new link', { exact: false })).toBeVisible()
   await expect(page.locator('main').getByRole('button')).toHaveCount(0)
