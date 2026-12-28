@@ -105,6 +105,7 @@ if [ "$source" = loss ] || [ "$source" = wake-light-loss ]; then
 	    echo "0901223e5c6eba644ccc56e703c3cbe0aca2f0d6a4d27b9d59e0334653c51ff4  original.py" | sha256sum -c -
 	    patch -F0 --batch -o patched.py original.py <"$tools/ha-core-loss.patch"
 	    echo "241dc1d4a47cc1c457088dfcaedf39453ed7b61923b0ca8448d6ccc81e209f65  patched.py" | sha256sum -c -
+	    chmod 444 patched.py
 	)
 	overlay="type=bind,src=$scratch/patched.py,dst=$module,readonly"
 fi

@@ -205,6 +205,8 @@ for seed in etc/opendot/boot.seed etc/opendot/observe.key run/observe.key etc/op
 	fi
 done
 
+sh "$OPENDOT/buildroot/board/cannoli/check-dropbear.sh" "$TARGET/usr/sbin/dropbear"
+
 ul9_fail() {
 	echo "post-build: $1" >&2
 	exit 1

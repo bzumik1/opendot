@@ -179,7 +179,7 @@ jobs:
           persist-credentials: false
       - name: Select Rust
         run: |
-          rustup toolchain install 1.100.0 --profile minimal --target aarch64-unknown-linux-musl
+          rustup toolchain install 1.100.0 --profile minimal --component clippy --target aarch64-unknown-linux-musl
           rustup default 1.100.0
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:

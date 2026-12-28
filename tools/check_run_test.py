@@ -1,9 +1,11 @@
 import asyncio
+import contextlib
 import importlib.util
 import io
 import pathlib
 import re
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -21,6 +23,25 @@ AGENT = "import os, sys, time\n"
 READY = "open(sys.argv[1], 'w').close()\n"
 SECRET = "http://media.invalid/answer.wav?token=not-for-any-log"
 STAY = "time.sleep(60)\n"
+FAILING_PROXY = """
+import runpy
+import socket
+
+original, calls = socket.socket.{method}, []
+
+
+def failing(*arguments):
+    calls.append(arguments)
+    number = len(calls)
+    result = original(*arguments)
+    if number == {call}:
+        raise {error}
+    return result
+
+
+socket.socket.{method} = failing
+runpy.run_path({script!r}, run_name="__main__")
+"""
 
 
 class SlowSink(io.RawIOBase):
@@ -191,6 +212,84 @@ async def secret_in_an_error():
     raise ValueError(f"cannot open {SECRET}")
 
 
+def echo(server):
+    with contextlib.suppress(ConnectionError), server.accept()[0] as end:
+        while data := end.recv(64):
+            end.sendall(data)
+
+
+@contextlib.contextmanager
+def connection(script=check_run.PROXY):
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        threading.Thread(target=echo, args=(server,), daemon=True).start()
+        proxy = check_run.Proxy(server.getsockname()[1], script)
+        with socket.create_connection(("127.0.0.1", proxy.port), 10) as client:
+            client.sendall(b"one")
+            check_run.check(client.recv(64) == b"one", "the proxy carries data both ways")
+            yield proxy, client
+
+
+@contextlib.contextmanager
+def changed_proxy(code):
+    with tempfile.TemporaryDirectory(prefix="opendot-check-run-") as directory:
+        script = pathlib.Path(directory, "proxy.py")
+        script.write_text(code)
+        yield script
+
+
+def failing_proxy(**fault):
+    return changed_proxy(FAILING_PROXY.format(script=str(check_run.PROXY), **fault))
+
+
+async def wait_for_end(proxy):
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        await asyncio.to_thread(proxy.process.wait, 20)
+
+
+async def fail_at_the_next_connection(proxy):
+    socket.create_connection(("127.0.0.1", proxy.port), 10).close()
+    await wait_for_end(proxy)
+
+
+def refused_sleep(seconds):
+    raise RuntimeError("Home Assistant refuses to sleep in its main thread")
+
+
+async def proxy_ends():
+    with connection() as (proxy, _):
+        check_run.check(proxy.accepted == 1, "the proxy answers")
+    time.sleep = refused_sleep
+
+
+async def proxy_accept_fails():
+    with failing_proxy(method="accept", call=2, error='OSError("synthetic")') as script, connection(script) as (proxy, _):
+        await fail_at_the_next_connection(proxy)
+
+
+async def proxy_pump_fails():
+    with failing_proxy(method="sendall", call=3, error='ValueError("synthetic")') as script:
+        with connection(script) as (proxy, client):
+            client.sendall(b"two")
+            await wait_for_end(proxy)
+
+
+async def question_to_a_dead_proxy():
+    with failing_proxy(method="accept", call=2, error='OSError("synthetic")') as script, connection(script) as (proxy, _):
+        await fail_at_the_next_connection(proxy)
+        proxy.cut()
+
+
+async def proxy_leaves():
+    with changed_proxy("input()\nprint(1, flush=True)\n") as script:
+        await wait_for_end(check_run.Proxy(0, script))
+
+
+async def proxy_stays():
+    check_run.EOF_SECONDS = 0.5
+    with changed_proxy("import time\ninput()\nprint(1, flush=True)\ntime.sleep(60)\n") as script:
+        check_run.Proxy(0, script)
+
+
 async def failed_check():
     await agent(READY + STAY)
     check_run.check(False, "the first reason")
@@ -220,6 +319,12 @@ SCENARIOS = {
     secret_in_a_task: "FAIL: 1 late faults, the first: asyncio: Task exception was never retrieved",
     secret_in_a_check: "FAIL: nothing at <URL>",
     secret_in_an_error: "ValueError: cannot open <URL>",
+    proxy_ends: None,
+    proxy_accept_fails: "FAIL: 1 late faults, the first: the loopback proxy ended by itself with status 1",
+    proxy_pump_fails: "FAIL: 1 late faults, the first: the loopback proxy ended by itself with status 1",
+    question_to_a_dead_proxy: "FAIL: the loopback proxy ended at 'cut'",
+    proxy_leaves: "FAIL: 1 late faults, the first: the loopback proxy ended by itself with status 0",
+    proxy_stays: "FAIL: 1 late faults, the first: the loopback proxy did not end",
     failed_check: "FAIL: the first reason",
     failed_check_after_a_crash: "FAIL: the first reason",
 }

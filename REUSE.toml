@@ -46,6 +46,12 @@ SPDX-FileCopyrightText = "2026 The OpenDot authors and the authors of the patche
 SPDX-License-Identifier = "GPL-2.0-only"
 
 [[annotations]]
+path = "buildroot/patches/dropbear/**"
+precedence = "closest"
+SPDX-FileCopyrightText = "2026 The OpenDot authors and the authors of the patched or adapted files"
+SPDX-License-Identifier = "MIT"
+
+[[annotations]]
 path = "buildroot/board/cannoli/echo64/**"
 precedence = "closest"
 SPDX-FileCopyrightText = "The echo64 authors, see NOTICE in that directory"

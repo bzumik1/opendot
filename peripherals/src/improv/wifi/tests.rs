@@ -340,3 +340,124 @@ fn interrupted_publication_defers_selection_to_recovery() {
     assert!(run.0.join("improv-publish").is_file());
     assert!(!run.0.join("improv-renew").exists());
 }
+
+const HANDSHAKE: &str = "wpa_state=4WAY_HANDSHAKE\n";
+const DISCONNECTED: &str = "wpa_state=DISCONNECTED\n";
+
+fn listed(row: &[u8]) -> (&'static str, Option<Vec<u8>>) {
+    ("LIST_NETWORKS", Some([BEFORE, row].concat()))
+}
+
+fn observe(script: &mut Script, statuses: &[(u64, &str)]) -> io::Result<()> {
+    let mut handshake = Handshake::default();
+    let mut control = script;
+    for &(seconds, status) in statuses {
+        handshake.observe(&mut control, 3, status, Duration::from_secs(seconds))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn rejected_handshakes_are_tried_again_until_the_patience_ends() {
+    let rejected = b"3\tlab\tany\t[TEMP-DISABLED]\n";
+    let mut script = Script(VecDeque::from([
+        listed(rejected),
+        ("SELECT_NETWORK 3", Some(OK.to_vec())),
+        listed(rejected),
+        ("SELECT_NETWORK 3", Some(OK.to_vec())),
+        listed(rejected),
+    ]));
+    let error = observe(
+        &mut script,
+        &[
+            (2, HANDSHAKE),
+            (3, HANDSHAKE),
+            (6, DISCONNECTED),
+            (7, DISCONNECTED),
+            (8, HANDSHAKE),
+            (12, DISCONNECTED),
+            (14, HANDSHAKE),
+            (18, DISCONNECTED),
+        ],
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert!(script.0.is_empty());
+}
+
+#[test]
+fn patience_also_counts_from_a_late_first_rejection() {
+    let rejected = b"3\tlab\tany\t[TEMP-DISABLED]\n";
+    let mut script = Script(VecDeque::from([
+        listed(rejected),
+        ("SELECT_NETWORK 3", Some(OK.to_vec())),
+        listed(rejected),
+        ("SELECT_NETWORK 3", Some(OK.to_vec())),
+        listed(rejected),
+    ]));
+    let error = observe(
+        &mut script,
+        &[
+            (17, HANDSHAKE),
+            (21, DISCONNECTED),
+            (23, HANDSHAKE),
+            (27, DISCONNECTED),
+            (29, HANDSHAKE),
+            (33, DISCONNECTED),
+        ],
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+    assert!(script.0.is_empty());
+}
+
+#[test]
+fn one_rejected_handshake_selects_the_candidate_again() {
+    let mut script = Script(VecDeque::from([
+        listed(b"3\tlab\tany\t[CURRENT][TEMP-DISABLED]\n"),
+        ("SELECT_NETWORK 3", Some(OK.to_vec())),
+        listed(b"3\tlab\tany\t[CURRENT]\n"),
+    ]));
+    observe(
+        &mut script,
+        &[
+            (30, HANDSHAKE),
+            (34, DISCONNECTED),
+            (35, "wpa_state=SCANNING\n"),
+            (36, HANDSHAKE),
+            (40, DISCONNECTED),
+        ],
+    )
+    .unwrap();
+    assert!(script.0.is_empty());
+}
+
+#[test]
+fn networks_are_not_listed_without_an_observed_handshake() {
+    let mut script = Script(VecDeque::new());
+    observe(
+        &mut script,
+        &[
+            (20, DISCONNECTED),
+            (21, "wpa_state=ASSOCIATING\n"),
+            (22, DISCONNECTED),
+        ],
+    )
+    .unwrap();
+}
+
+#[test]
+fn only_a_disabled_candidate_counts_as_rejected() {
+    for (row, expected) in [
+        (b"3\tlab\tany\t[TEMP-DISABLED]\n".as_slice(), true),
+        (b"3\ta\\tb\tany\t[TEMP-DISABLED]\n", true),
+        (b"3\t\xff\tany\t[TEMP-DISABLED]\n", true),
+        (b"3\t[TEMP-DISABLED]\tany\t[CURRENT]\n", false),
+        (b"30\tlab\tany\t[TEMP-DISABLED]\n", false),
+        (b"0\tbefore\tany\t[TEMP-DISABLED]\n3\tlab\tany\t\n", false),
+        (b"", false),
+    ] {
+        let mut script = Script(VecDeque::from([listed(row)]));
+        assert_eq!(disabled(&mut &mut script, 3).unwrap(), expected, "{row:?}");
+    }
+}

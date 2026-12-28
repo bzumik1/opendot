@@ -14,6 +14,7 @@ const HIGH_PASS_HZ: f64 = 100.0;
 const SUBNORMAL_GUARD: f64 = 1e-20;
 const ATTACK_S: f64 = 0.014;
 const RELEASE_S: f64 = 0.06;
+const DECAY: f64 = 3.5;
 const TAIL_S: f64 = 0.06;
 const TAIL_FADE_S: f64 = 0.03;
 const PARTIALS: [(f64, f64, f64); 3] = [(1.0, 1.0, 1.0), (2.0, 0.28, 1.8), (3.0, 0.08, 2.9)];
@@ -63,24 +64,51 @@ fn score(sound: Sound) -> (&'static [Note], f64) {
 }
 
 fn raised_cosine(position: f64) -> f64 {
-    0.5 - 0.5 * (PI * position.clamp(0.0, 1.0)).cos()
+    if position >= 1.0 {
+        1.0
+    } else {
+        slope(position)
+    }
+}
+
+#[cold]
+fn slope(position: f64) -> f64 {
+    0.5 - 0.5 * (PI * position.max(0.0)).cos()
+}
+
+struct Partial {
+    step: (f64, f64),
+    value: (f64, f64),
+}
+
+impl Partial {
+    fn new(note: Note, (ratio, gain, speed): (f64, f64, f64)) -> Self {
+        let frequency = note.frequency * ratio;
+        let shrink = (-DECAY * speed / (note.length * RATE)).exp();
+        let (sin, cos) = (2.0 * PI * frequency / RATE).sin_cos();
+        Self {
+            step: (shrink * cos, shrink * sin),
+            value: (if frequency < RATE / 2.0 { gain } else { 0.0 }, 0.0),
+        }
+    }
+
+    fn next(&mut self) -> f64 {
+        let (real, imaginary) = self.value;
+        let (cos, sin) = self.step;
+        self.value = (real * cos - imaginary * sin, real * sin + imaginary * cos);
+        imaginary
+    }
 }
 
 fn add(out: &mut [f64], note: Note) {
     let first = (note.start * RATE) as usize;
     let count = (note.length * RATE) as usize;
+    let mut partials = PARTIALS.map(|partial| Partial::new(note, partial));
     for (index, sample) in out.iter_mut().skip(first).take(count).enumerate() {
         let t = index as f64 / RATE;
         let edge = raised_cosine(t / ATTACK_S) * raised_cosine((note.length - t) / RELEASE_S);
-        let decay = 3.5 * t / note.length;
-        let tone: f64 = PARTIALS
-            .iter()
-            .filter(|(ratio, _, _)| note.frequency * ratio < RATE / 2.0)
-            .map(|(ratio, gain, speed)| {
-                gain * (-decay * speed).exp() * (2.0 * PI * note.frequency * ratio * t).sin()
-            })
-            .sum();
-        *sample += note.gain * edge * tone;
+        let [first, second, third] = &mut partials;
+        *sample += note.gain * edge * (first.next() + second.next() + third.next());
     }
 }
 
@@ -181,6 +209,38 @@ mod tests {
         }
         let power = last * last + before * before - coefficient * last * before;
         power.max(0.0).sqrt() / samples.len() as f64
+    }
+
+    fn direct(sound: Sound) -> Vec<i16> {
+        let rise = |position: f64| 0.5 - 0.5 * (PI * position.clamp(0.0, 1.0)).cos();
+        let (notes, peak_db) = score(sound);
+        let mut out = vec![0.0; frames(notes)];
+        for note in notes {
+            let first = (note.start * RATE) as usize;
+            let count = (note.length * RATE) as usize;
+            for (index, sample) in out.iter_mut().skip(first).take(count).enumerate() {
+                let t = index as f64 / RATE;
+                let edge = rise(t / ATTACK_S) * rise((note.length - t) / RELEASE_S);
+                let decay = DECAY * t / note.length;
+                let tone: f64 = PARTIALS
+                    .iter()
+                    .filter(|(ratio, _, _)| note.frequency * ratio < RATE / 2.0)
+                    .map(|(ratio, gain, speed)| {
+                        gain * (-decay * speed).exp()
+                            * (2.0 * PI * note.frequency * ratio * t).sin()
+                    })
+                    .sum();
+                *sample += note.gain * edge * tone;
+            }
+        }
+        finish(out, peak_db)
+    }
+
+    #[test]
+    fn every_sound_has_the_samples_of_the_direct_formula() {
+        for sound in all().into_iter().take(9) {
+            assert_eq!(samples(sound), direct(sound), "{sound:?}");
+        }
     }
 
     #[test]

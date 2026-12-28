@@ -55,14 +55,14 @@ jobs:
           rustup toolchain install 1.100.0 --profile minimal --target aarch64-unknown-linux-musl
           rustup default 1.100.0
           sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends qemu-user-static
+          sudo apt-get install --yes --no-install-recommends qemu-user
       - run: cargo build --locked --release --example bench --target aarch64-unknown-linux-musl
       - run: |
           for rate in 48000 96000; do
             for channels in 1 2; do
-              qemu-aarch64-static ../target/aarch64-unknown-linux-musl/release/examples/bench full "$rate" "$channels" 100
+              qemu-aarch64 ../target/aarch64-unknown-linux-musl/release/examples/bench full "$rate" "$channels" 100
             done
           done
       - run: cargo test --locked --release --target aarch64-unknown-linux-musl
         env:
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUNNER: qemu-aarch64-static
+          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUNNER: qemu-aarch64
