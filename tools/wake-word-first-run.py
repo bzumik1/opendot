@@ -3,8 +3,10 @@ import argparse
 import csv
 import datetime
 import fractions
+import functools
 import hashlib
 import io
+import itertools
 import math
 import random
 import re
@@ -43,7 +45,8 @@ HOUR = 3_600_000
 SECOND = datetime.timedelta(seconds=1)
 MOMENT = datetime.timedelta(milliseconds=1)
 APART = 2 * SECOND
-DRIFT = 30 * SECOND
+WARM_UP = 4 * SECOND
+DRIFT = 2e-4
 HALF_YEAR = datetime.timedelta(days=184)
 SEEN = re.compile(r"(\S+ +\d+ \d\d:\d\d)(:\d\d)?(?:,.*)?")
 BROKEN = (None, "the log is broken here")
@@ -367,6 +370,7 @@ def within(found, windows, names):
     return [one for one in found if one["window"] in names]
 
 
+@functools.cache
 def clock(text, near):
     found = []
     for year in (near.year - 1, near.year, near.year + 1):
@@ -388,19 +392,46 @@ def cut(found, most, near):
         if one["ms"] > left:
             end = clock(one["to"], near) - (one["ms"] - left) * MOMENT
             to = f"{end:%b} {end.day} {end:%H:%M:%S}"
-            one = one | {"to": to, "end": end, "ms": left, "run": None, "lit": False, "refused": None}
+            one = one | {
+                "to": to,
+                "end": end,
+                "whole": one["ms"],
+                "ms": left,
+                "run": None,
+                "lit": False,
+                "refused": None,
+            }
         kept.append(one)
         left -= one["ms"]
     return kept
+
+
+def orderly(lines, names, near):
+    window, placed = None, []
+    for time, text in lines:
+        if time is None:
+            continue
+        name, value = next(((name, value) for _, name, value in events([(time, text)])), (None, None))
+        window = value if name == "begin" else window
+        placed.append((clock(time, near), window))
+        window = None if name == "end" else window
+    for name in names or (None,):
+        inside = [moment for moment, window in placed if name in (None, window)]
+        apart = [moment for moment, window in placed if name not in (None, window)]
+        back = any(after < before for before, after in itertools.pairwise(inside))
+        if back or any(inside[0] < moment < inside[-1] for moment in apart):
+            place = f"window {name}" if name else "the log"
+            raise SystemExit(f"{place}: the clock of the unit went back, so its times mean more than one moment")
 
 
 def heard(one, near):
     begin = clock(one["from"], near)
     end = one.get("end") or clock(one["to"], near)
     length = one["ms"] * MOMENT
-    steady = -DRIFT <= end - begin - length <= DRIFT
-    surely = (max(begin, end - length) + SECOND, end) if steady else None
-    return surely, (min(begin, end - length), max(begin, end) + SECOND)
+    drift = SECOND + DRIFT * one.get("whole", one["ms"]) * MOMENT
+    steady = -drift <= end - begin - length <= WARM_UP + drift
+    surely = (max(begin, end - length) + SECOND, min(begin + length, end)) if steady else None
+    return surely, (min(begin, end - length), max(begin + length, end) + SECOND)
 
 
 def others(found, lines, near):
@@ -423,9 +454,12 @@ def others(found, lines, near):
 
 
 def hours(pieces, near, most=None, names=(), other=None):
-    found, dropped, refused, windows, breaks = stretches(joined(pieces))
+    lines = joined(pieces)
+    found, dropped, refused, windows, breaks = stretches(lines)
     if names:
         found = within(found, windows, names)
+    if other is not None:
+        orderly(lines, names, near)
     if most is not None:
         found = cut(found, most * HOUR, near)
     days = {}

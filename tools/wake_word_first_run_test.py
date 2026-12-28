@@ -236,8 +236,8 @@ class Hours(unittest.TestCase):
             ("21:29:28", "unclear"),
             ("21:29:33", "unclear"),
             ("21:29:34, film", "counted"),
-            ("21:31:28", "counted"),
-            ("21:31:29", "unclear"),
+            ("21:31:27", "counted"),
+            ("21:31:28", "unclear"),
             ("21:31:33", "unclear"),
             ("21:31:34", "outside"),
             ("21:30", "counted"),
@@ -262,8 +262,39 @@ class Hours(unittest.TestCase):
     def test_a_clock_that_moved_leaves_the_other_device_unclear(self):
         ahead = log(START) + log(stop(60_000), first=600)
         self.assertIn("0 counted, 2 unclear", self.placed(ahead, "Dec 26 21:01:30", "Dec 26 21:09:30"))
-        back = log(START, first=600) + log(stop(60_000), first=30)
-        self.assertIn("0 counted, 2 unclear", self.placed(back, "Dec 26 21:00:10", "Dec 26 21:09:30"))
+        little = log(START) + log(stop(600_000), first=616)
+        self.assertIn("0 counted, 1 unclear", self.placed(little, "Dec 26 21:05"))
+        steady = log(START) + log(stop(600_000), first=602)
+        self.assertIn("1 counted, 0 unclear", self.placed(steady, "Dec 26 21:05"))
+
+    def test_a_clock_that_moved_around_the_planned_hour_leaves_the_other_device_unclear(self):
+        lines = log("test: begin a", START) + [
+            line.replace(" 21:00:0", " 23:00:1") for line in log(stop(7_200_000), "test: end a", first=7)
+        ]
+        self.assertIn("0 counted, 1 unclear", self.placed(lines, "Dec 26 22:00:09", most=1, names=["a"]))
+        cut = {"from": "Dec 26 21:00:00", "to": "Dec 26 23:00:05", "ms": 7_200_000}
+        (surely, possible) = run.heard(run.cut([cut], run.HOUR, NEAR)[0], NEAR)
+        hour = NEAR + datetime.timedelta(hours=22)
+        self.assertEqual(surely[1], hour)
+        self.assertEqual(possible[1], hour + datetime.timedelta(seconds=6))
+
+    def test_times_that_the_clock_of_the_unit_passed_twice_are_refused(self):
+        once = log("test: begin a", START) + log(stop(300_000), first=302)
+        twice = once + log(START, first=304) + log(stop(300_000), first=66) + log("test: end a", first=360)
+        self.assertEqual(count(twice, names=["a"])[0], 600_000)
+        with self.assertRaises(SystemExit):
+            self.placed(twice, "Dec 26 21:03", names=["a"])
+        with self.assertRaises(SystemExit):
+            self.placed(log(START, first=9) + log(stop(1)), "Dec 26 21:03")
+        other = [*once, *log("test: end a", first=303)]
+        later = log("test: begin b", START, first=600) + log(stop(60_000), "test: end b", first=662)
+        self.assertIn("1 counted", self.placed(other + later, "Dec 26 21:03", names=["a", "b"]))
+        self.assertIn("1 counted", self.placed(other + later, "Dec 26 21:03", names=["a"]))
+        for again in (log(AGENT, first=200), [line.replace(" 21:1", " 21:0") for line in later]):
+            with self.assertRaises(SystemExit):
+                self.placed(other + again, "Dec 26 21:03", names=["a"])
+        early = log(AGENT, day="Jan  1") + other
+        self.assertIn("1 counted", self.placed(early, "Dec 26 21:03", names=["a"]))
 
     def test_the_other_device_is_placed_by_the_real_calendar(self):
         def night(first, last, ms):

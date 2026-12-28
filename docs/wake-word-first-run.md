@@ -134,13 +134,17 @@ Nobody sees every light-up, at night for example. So the count comes from the lo
 They are the sum of the numbers in `wake: not listening, armed for N ms`. The agent counts them from the sound itself, to the sample, so the time to fill the window is already left out. Each piece is saved whole, the older file first. The thread does it under the Echo lock, because it writes a line into the log:
 
 ```sh
-ssh root@ECHO 'cd /var/log && logger -t opendot-agent "test: save" && sleep 1 && a=$(ls -i messages) && { [ ! -e messages.0 ] || cat messages.0; } && cat messages && [ "$a" = "$(ls -i messages)" ]' > raw.log &&
+(
+  set -o pipefail
+  [ ! -e pieces/01 ] &&
+  ssh root@ECHO 'cd /var/log && logger -t opendot-agent "test: save" && sleep 1 && a=$(ls -i messages) && { [ ! -e messages.0 ] || cat messages.0; } && cat messages && [ "$a" = "$(ls -i messages)" ]' > raw.log &&
   sed '$d' raw.log | grep opendot-agent | grep -e wake -e supervisor -e 'blue written' -e microphone -e gap -e stalled -e 'test: ' > new.log &&
-  mv -n new.log pieces/01 || echo 'not saved, do it again'
+  mv new.log pieces/01
+) || echo 'not saved, do it again'
 rm -f raw.log
 ```
 
-The first command fails if a file cannot be read or the log changed files in the meantime, and then nothing is saved. `sed` drops the last line, because it can be cut off in the middle; `test: save` is written so that this costs nothing. The whole log can hold addresses, so `raw.log` is deleted at once. Only a piece that was saved without an error gets a number and a place in `pieces`. The pieces are numbered in the order in which they were saved, and each has to begin before the previous one ends.
+It needs bash or zsh, which know `pipefail`. If a file cannot be read here or there, or the log changed files in the meantime, nothing is saved. `sed` drops the last line, because it can be cut off in the middle; `test: save` is written so that this costs nothing. The whole log can hold addresses, so `raw.log` is deleted at once. Only a piece that was saved without an error gets a number and a place in `pieces`. The pieces are numbered in the order in which they were saved, and each has to begin before the previous one ends.
 
 #### Windows
 
@@ -225,7 +229,7 @@ The Echo's light-ups for nothing go into a list, one a line, `Dec 26 21:00:03` o
 python3 -I tools/wake-word-first-run.py hours --near 2026-12-26 --stop 336 --other alexa.txt --window main-01 --window main-02 … pieces/*
 ```
 
-The times cannot be matched exactly. The log writes whole seconds, the two clocks may be two seconds apart, and the app may give only the minute. So the program counts a light-up of the Echo only if it lies in a counted stretch of OpenDot for certain, with two seconds to spare on both sides and with its whole minute if no second is given. It calls it `unclear` if it may lie in one, and leaves out the rest. If the clock of the unit moved by more than 30 seconds against the sound during a stretch, everything in that stretch is unclear. Unclear ones do not count for the Echo, so this can only make OpenDot look worse, above all when one sound wakes both, because a light-up of OpenDot ends its own stretch. The report gives their number.
+The times cannot be matched exactly. The log writes whole seconds, the two clocks may be two seconds apart, and the app may give only the minute. So the program counts a light-up of the Echo only if it lies in a counted stretch of OpenDot for certain, with two seconds to spare on both sides and with its whole minute if no second is given. It calls it `unclear` if it may lie in one, and leaves out the rest. If the time on the clock of the unit and the length of the sound differ by more than a start and a normal drift explain (about 5 seconds, and 0.7 more for each hour), the clock was moved, and everything in that stretch is unclear. If the clock went back within a window, or another part of the log has times that lie inside it, the program refuses the window, because one time then means two moments; it is left out like any other window with a fault. A clock that was moved and moved back with no line in the log between cannot be seen; that is what the check at each break is for. Unclear ones do not count for the Echo, so this can only make OpenDot look worse, above all when one sound wakes both, because a light-up of OpenDot ends its own stretch. The report gives their number.
 
 So both devices are measured over the same stretches, apart from these seconds at the edges. The time in which the Echo itself was answering is not taken off, which can only help the Echo. Light-ups of the Echo of which nobody knows whether they were wanted go into a second list and through the same command; they are `unclear` too. Counting stops at 336 hours, not earlier and not later, for both devices at the same moment. Several reactions to one sound count once. The numbers go into a file:
 
