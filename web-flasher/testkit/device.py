@@ -23,6 +23,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 PLAN = HERE.parent / "shared" / "plan.json"
+PROMPT = b"~ # "
 LEB = 258048
 PEB = 262144
 PAGE = 4096
@@ -1182,7 +1183,7 @@ def shell(sim):
         time.sleep(0.01)
     master, slave = pty.openpty()
     environment = {
-        "PATH": f"{sim.root}/bin:{os.environ['PATH']}", "OD1_ROOT": str(sim.root), "PS1": "~ # ", "TERM": "vt100", "HOME": "/", "LC_ALL": "C",
+        "PATH": f"{sim.root}/bin:{os.environ['PATH']}", "OD1_ROOT": str(sim.root), "PS1": PROMPT.decode(), "TERM": "vt100", "HOME": "/", "LC_ALL": "C",
     }
     real = os.environ.get("OPENDOT_BUSYBOX") or shutil.which("busybox")
     command = [real, "ash", "-i"] if real else ["sh", "-i"]
@@ -1202,16 +1203,19 @@ def pump(sim, source, sink):
     master, child = shell(sim)
     generation = current(sim)
     pending = b""
+    greeting = b""
     prompt = False
     try:
         while child.poll() is None and current(sim) == generation:
             ready, writable, _ = select.select([master, source], [master] if pending and prompt else [], [], 0.2)
             if master in ready:
-                prompt = True
                 try:
                     data = os.read(master, 65536)
                 except OSError:
                     break
+                if not prompt:
+                    greeting += data
+                    prompt = PROMPT in greeting
                 if current(sim) != generation:
                     break
                 while data:

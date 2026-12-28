@@ -191,7 +191,7 @@ UL9_RING_BUILD = {
     **AGENT_BUILD,
     "local": {**LOCAL, "voice-input": "voice-input", "micprobe": "tools/micprobe", "wake-word": "wake-word"},
     "local_version": "0.1.0",
-    "features": ["ul9-button", "ul9-improv", "ul9-input", "ul9-ring"],
+    "features": ["panel-ring", "ul9-button", "ul9-improv", "ul9-input", "ul9-ring"],
     "target": RUST_TARGET,
 }
 UL9_BUTTON_BUILD = {**UL9_RING_BUILD, "features": ["ul9-button", "ul9-input"]}
