@@ -27,7 +27,7 @@ use wake_word::{Detector, MAX_MODEL};
 mod satellite;
 pub use satellite::simulated_satellite;
 
-const COMMANDS: &str = "start FRAMES, stop, status, press LATENCY_MS, release, pulse MS, xrun, gap, clock, drift PPM, events, unplug, stall, say RECORDING";
+const COMMANDS: &str = "start FRAMES, stop, status, press LATENCY_MS, release, pulse MS, xrun, gap, clock, drift PPM, events, unplug, stall, say RECORDING, timers, dismiss";
 const MAX_LINE: u64 = 64;
 const SEED: u64 = 0x9E37_79B9;
 const FRAMES_PER_MS: u64 = 96;
@@ -492,6 +492,10 @@ fn console(
             _ => break,
         }
         let text = String::from_utf8_lossy(&line);
+        if matches!(text.trim(), "timers" | "dismiss") {
+            voice.run_line(&text);
+            continue;
+        }
         if extra(&text) {
             eprintln!("voice: {}", voice.status());
             continue;

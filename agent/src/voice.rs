@@ -2584,6 +2584,14 @@ fn command(voice: &Voice, line: &str) -> Result<(), String> {
     Ok(())
 }
 
+impl Voice {
+    pub(crate) fn run_line(&self, line: &str) {
+        if let Err(reason) = command(self, line) {
+            eprintln!("voice: refused, {reason}");
+        }
+    }
+}
+
 pub fn console(voice: &Voice, input: &mut dyn BufRead) {
     let reason = loop {
         let mut line = Vec::new();
@@ -2595,9 +2603,7 @@ pub fn console(voice: &Voice, input: &mut dyn BufRead) {
             Ok(_) => {}
             Err(_) => break "input error",
         }
-        if let Err(reason) = command(voice, &String::from_utf8_lossy(&line)) {
-            eprintln!("voice: refused, {reason}");
-        }
+        voice.run_line(&String::from_utf8_lossy(&line));
     };
     voice.set_mute(Mute::Unknown);
     eprintln!("voice: console closed, {reason}; the mute state is unknown");
