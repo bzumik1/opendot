@@ -36,7 +36,7 @@ SCRIPT = (HERE / "opendot-flash.sh").read_text()
 VOLUMES = {name: (int(index), int(blocks)) for name, index, blocks in
            (item.split(":") for item in re.search(r'VOLUMES="([^"]+)"', SCRIPT)[1].split())}
 SMALL_LEB = 1024
-USED_APPLETS = "awk base64 cat cut dd find grep head kill ln mkdir mv rm sed setsid sha256sum sort stty sync tail tr usleep wc".split()
+USED_APPLETS = "awk base64 cat cut dd find grep head kill ln ls mkdir mv rm sed setsid sha256sum sort stty sync tail tr usleep wc".split()
 BUSYBOX = """#!/bin/sh
 case $1 in
 %s) exec "%s" "$@" ;;
@@ -500,6 +500,91 @@ class TransferTest(Bench):
                 self.assertEqual("were repeated" in self.errors, bool(fault))
                 self.assertIn("was already there", self.run_tool("get", "/run/before.tar", target))
                 target.unlink()
+
+    @unittest.skipUnless(Path("/proc/filesystems").is_file(), "needs the /proc of Linux")
+    def test_download_of_a_file_without_a_stored_size(self):
+        source = Path("/proc/filesystems")
+        self.assertEqual(source.stat().st_size, 0)
+        (self.device.root / "run/filesystems").symlink_to(source)
+        target = self.base / "filesystems"
+        self.run_tool("check")
+        self.run_tool("get", "/run/filesystems", target)
+        self.assertEqual(target.read_bytes(), source.read_bytes())
+
+    def connected(self):
+        echo = transfer.Echo(str(self.device.port))
+        echo.connect()
+        self.addCleanup(echo.close)
+        files = self.device.root / "run/od1/files"
+        files.mkdir(parents=True, exist_ok=True)
+        return echo, files
+
+    @unittest.skipUnless(Path("/proc/self/io").is_file(), "needs the /proc of Linux")
+    def test_a_block_does_not_read_the_file_before_it(self):
+        echo, files = self.connected()
+        size = 32 * MIB
+        with open(files / "big", "wb") as file:
+            file.truncate(size)
+
+        def read():
+            return int(echo.must("busybox grep rchar /proc/$$/io").split()[1])
+
+        before = read()
+        echo.put("big", size, noise(1, 4096))
+        self.assertLess(read() - before, size // 4)
+        self.assertEqual((files / "big").stat().st_size, size + 4096)
+
+    def test_a_wrong_stored_size_is_not_believed(self):
+        echo, files = self.connected()
+        wrapper = self.device.root / "bin/busybox"
+        wrapper.write_text(wrapper.read_text().replace(
+            "case $1 in", 'if [ "$1" = ls ]; then read -r lie < "$OD1_ROOT/lie"; echo "- 1 0 0 $lie"; exit; fi\ncase $1 in', 1))
+        for turn, lie in enumerate((0, 50, 101, 5000)):
+            with self.subTest(lie):
+                (self.device.root / "lie").write_text(f"{lie}\n")
+                target = files / f"f{turn}"
+                target.write_bytes(bytes(100))
+                if lie != 100:
+                    with self.assertRaisesRegex(transfer.Refused, "E_OFFSET 100$"):
+                        echo.put(target.name, lie, b"next")
+                echo.put(target.name, 100, b"next")
+                self.assertEqual(target.read_bytes(), bytes(100) + b"next")
+
+    def test_a_wrong_size_at_the_end_is_refused(self):
+        helper = self.base / "od1.sh"
+        helper.write_text(transfer.HELPER.read_text().replace(
+            "stored_size() {\n", 'stored_size() {\n\techo $(($(size_of "$1") - $(busybox cat "$OD1_ROOT/hidden" 2> /dev/null || echo 0)))\n\treturn\n', 1))
+        patch = mock.patch.object(transfer, "HELPER", helper)
+        patch.start()
+        self.addCleanup(patch.stop)
+        echo, files = self.connected()
+        source = self.source(MIB)
+        original = echo.put
+
+        def put(name, offset, data):
+            original(name, offset, data)
+            if not offset:
+                with open(files / name, "ab") as file:
+                    file.write(b"x")
+                (self.device.root / "hidden").write_text("1\n")
+
+        echo.put = put
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaisesRegex(transfer.Refused, "differs.*nothing was kept"):
+            transfer.put(echo, source, None)
+        self.assertEqual(self.parts(), [])
+        self.assertFalse(self.remote(source.name).exists())
+
+    @unittest.skipUnless(Path("/proc/filesystems").is_file() and Path("/sys/devices/system/cpu/online").is_file(),
+                         "needs the /proc and /sys of Linux")
+    def test_upload_counts_a_file_without_a_stored_size(self):
+        echo, files = self.connected()
+        for name, source in (("proc", Path("/proc/filesystems")), ("sys", Path("/sys/devices/system/cpu/online"))):
+            with self.subTest(name):
+                length = len(source.read_bytes())
+                self.assertNotEqual(source.stat().st_size, length)
+                (files / name).symlink_to(source)
+                with self.assertRaisesRegex(transfer.Refused, f"E_OFFSET {length}$"):
+                    echo.put(name, 0, b"x")
 
     def test_download_continues_in_a_new_run(self):
         data = self.big_remote()
