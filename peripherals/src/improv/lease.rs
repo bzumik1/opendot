@@ -78,11 +78,13 @@ struct Watch {
     dhcp: Dhcp,
 }
 
-fn due(dhcp: Dhcp, now: u64) -> Option<(c_int, Dhcp)> {
+fn due(dhcp: Dhcp, detached: bool, now: u64) -> Option<(c_int, Dhcp)> {
     match dhcp {
-        Dhcp::Unasked { addressed: true } => Some((SIGUSR1, Dhcp::Renewing(now))),
-        Dhcp::Unasked { addressed: false } => Some((SIGUSR2, Dhcp::Released)),
-        Dhcp::Renewing(at) if now >= at + PATIENCE_TICKS => Some((SIGUSR2, Dhcp::Released)),
+        Dhcp::Unasked { addressed: false } if detached => Some((SIGUSR2, Dhcp::Released)),
+        Dhcp::Unasked { .. } => Some((SIGUSR1, Dhcp::Renewing(now))),
+        Dhcp::Renewing(at) if detached && now >= at + PATIENCE_TICKS => {
+            Some((SIGUSR2, Dhcp::Released))
+        }
         Dhcp::Released => Some((SIGUSR1, Dhcp::Settled)),
         _ => None,
     }
@@ -93,6 +95,8 @@ pub struct Lease {
     run: PathBuf,
     pid: u32,
     daemon: OwnedFd,
+    detached: bool,
+    released: bool,
     watch: Option<Watch>,
 }
 
@@ -124,6 +128,13 @@ fn client(run: &Path) -> io::Result<u32> {
         return Err(invalid());
     }
     Ok(pid)
+}
+
+fn detached(pid: u32) -> io::Result<bool> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat"))?;
+    let (_, fields) = stat.rsplit_once(") ").ok_or_else(invalid)?;
+    let session = fields.split(' ').nth(3).ok_or_else(invalid)?;
+    Ok(session == pid.to_string())
 }
 
 fn evidence(
@@ -170,6 +181,7 @@ impl Lease {
         if fs::read_to_string(format!("/proc/{pid}/comm"))? != "udhcpc\n" || client(&run)? != pid {
             return Err(invalid());
         }
+        let detached = detached(pid)?;
         let dir = run.join("improv-wait");
         if dir.is_symlink() {
             return Err(invalid());
@@ -188,6 +200,8 @@ impl Lease {
             run,
             pid,
             daemon,
+            detached,
+            released: false,
             watch: None,
         })
     }
@@ -214,14 +228,15 @@ impl Lease {
 
     fn ask(&mut self, now: u64) -> io::Result<()> {
         let mut watch = self.watch.ok_or_else(invalid)?;
-        let Some((signal, next)) = due(watch.dhcp, now) else {
+        let Some((signal, next)) = due(watch.dhcp, self.detached, now) else {
             return Ok(());
         };
         self.signal(signal)?;
-        watch.dhcp = next;
-        if next == Dhcp::Released {
-            watch.after = now;
+        self.released = signal == SIGUSR2;
+        if watch.dhcp == Dhcp::Released {
+            watch.after = now - 1;
         }
+        watch.dhcp = next;
         self.watch = Some(watch);
         Ok(())
     }
@@ -281,6 +296,9 @@ impl Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
+        if self.released {
+            let _ = self.signal(SIGUSR1);
+        }
         let dir = self.run.join("improv-wait");
         let _ = fs::remove_file(dir.join("lease"));
         let _ = fs::remove_dir(dir);
@@ -290,6 +308,12 @@ impl Drop for Lease {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        process::{Child, Command},
+        thread,
+        time::{Duration, Instant},
+    };
+
     const ROUTE: &str = "wlan0 00000000 010200C0 0003 0 0 0 00000000 0 0 0\n";
     fn status() -> String {
         format!(
@@ -378,11 +402,11 @@ mod tests {
         }
     }
 
-    fn asked(mut dhcp: Dhcp, ticks: &[u64]) -> Vec<Option<c_int>> {
+    fn asked(mut dhcp: Dhcp, detached: bool, ticks: &[u64]) -> Vec<Option<c_int>> {
         ticks
             .iter()
             .map(|&now| {
-                let (signal, next) = due(dhcp, now)?;
+                let (signal, next) = due(dhcp, detached, now)?;
                 dhcp = next;
                 Some(signal)
             })
@@ -391,19 +415,22 @@ mod tests {
 
     #[test]
     fn without_an_address_the_search_starts_over_at_once() {
+        let dhcp = Dhcp::Unasked { addressed: false };
         assert_eq!(
-            asked(Dhcp::Unasked { addressed: false }, &[400, 410, 420, 4000]),
+            asked(dhcp, true, &[400, 410, 420, 4000]),
             [Some(SIGUSR2), Some(SIGUSR1), None, None]
+        );
+        assert_eq!(
+            asked(dhcp, false, &[400, 410, 4000]),
+            [Some(SIGUSR1), None, None]
         );
     }
 
     #[test]
     fn an_unanswered_renewal_starts_the_search_over_once() {
+        let dhcp = Dhcp::Unasked { addressed: true };
         assert_eq!(
-            asked(
-                Dhcp::Unasked { addressed: true },
-                &[400, 499, 500, 510, 520, 4000]
-            ),
+            asked(dhcp, true, &[400, 499, 500, 510, 520, 4000]),
             [
                 Some(SIGUSR1),
                 None,
@@ -413,27 +440,121 @@ mod tests {
                 None
             ]
         );
-        assert_eq!(asked(Dhcp::Settled, &[4000]), [None]);
+        assert_eq!(
+            asked(dhcp, false, &[400, 500, 4000]),
+            [Some(SIGUSR1), None, None]
+        );
+        assert_eq!(asked(Dhcp::Settled, true, &[4000]), [None]);
+    }
+
+    const UNADDRESSED: &str = "id=7\nwpa_state=COMPLETED\n";
+    const RECORDER: &str = "
+        trap 'echo 1 >> \"$0/signals\"' USR1
+        trap 'echo 2 >> \"$0/signals\"' USR2
+        echo $$ > \"$0/udhcpc.pid\"
+        while :; do sleep 0.01; done";
+
+    struct Client {
+        dir: PathBuf,
+        process: Child,
+    }
+
+    impl Client {
+        fn start(name: &str, command: &[&str]) -> (Self, Lease) {
+            let dir =
+                std::env::temp_dir().join(format!("opendot-{name}-test-{}", std::process::id()));
+            fs::create_dir(&dir).unwrap();
+            fs::create_dir(dir.join("improv-wait")).unwrap();
+            let process = Command::new(command[0])
+                .args(&command[1..])
+                .args(["-c", RECORDER])
+                .arg(&dir)
+                .spawn()
+                .unwrap();
+            let own = Self { dir, process };
+            let pid = own.process.id();
+            own.wait_for("udhcpc.pid", &format!("{pid}\n"));
+            let fd = unsafe { syscall(PIDFD_OPEN, pid, 0u32) };
+            assert!(fd >= 0);
+            let lease = Lease {
+                _lock: File::create(own.dir.join("lock")).unwrap(),
+                run: own.dir.clone(),
+                pid,
+                daemon: unsafe { OwnedFd::from_raw_fd(fd as c_int) },
+                detached: detached(pid).unwrap(),
+                released: false,
+                watch: None,
+            };
+            (own, lease)
+        }
+
+        fn wait_for(&self, name: &str, expected: &str) {
+            let limit = Instant::now() + Duration::from_secs(20);
+            while fs::read_to_string(self.dir.join(name)).unwrap_or_default() != expected {
+                assert!(Instant::now() < limit, "{name} is not {expected:?}");
+                thread::sleep(Duration::from_millis(5));
+            }
+        }
+    }
+
+    impl Drop for Client {
+        fn drop(&mut self) {
+            let _ = self.process.kill();
+            let _ = self.process.wait();
+            let _ = fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    fn poll_until(lease: &mut Lease, reached: fn(Dhcp) -> bool) {
+        while !reached(lease.watch.unwrap().dhcp) {
+            assert!(!lease.ready(UNADDRESSED).unwrap());
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn a_trial_that_ends_after_the_release_starts_the_search() {
+        let (client, mut lease) = Client::start("released", &["setsid", "sh"]);
+        lease.renew(7, UNADDRESSED).unwrap();
+        poll_until(&mut lease, |dhcp| dhcp == Dhcp::Released);
+        client.wait_for("signals", "2\n");
+        assert!(lease.ready("id=7\nwpa_state=SCANNING\n").is_err());
+        drop(lease);
+        client.wait_for("signals", "2\n1\n");
+    }
+
+    #[test]
+    fn a_search_that_was_started_gets_no_further_signal() {
+        let (client, mut lease) = Client::start("settled", &["setsid", "sh"]);
+        lease.renew(7, UNADDRESSED).unwrap();
+        poll_until(&mut lease, |dhcp| dhcp == Dhcp::Released);
+        client.wait_for("signals", "2\n");
+        poll_until(&mut lease, |dhcp| dhcp == Dhcp::Settled);
+        client.wait_for("signals", "2\n1\n");
+        drop(lease);
+        thread::sleep(Duration::from_millis(100));
+        client.wait_for("signals", "2\n1\n");
+    }
+
+    #[test]
+    fn a_client_in_the_foreground_is_never_released() {
+        let (client, mut lease) = Client::start("foreground", &["sh"]);
+        lease.renew(7, UNADDRESSED).unwrap();
+        poll_until(&mut lease, |dhcp| matches!(dhcp, Dhcp::Renewing(_)));
+        client.wait_for("signals", "1\n");
+        lease.ask(u64::MAX).unwrap();
+        drop(lease);
+        thread::sleep(Duration::from_millis(100));
+        client.wait_for("signals", "1\n");
     }
 
     #[test]
     fn a_receipt_from_before_the_association_is_dropped() {
-        let dir = std::env::temp_dir().join(format!("opendot-renew-test-{}", std::process::id()));
-        fs::create_dir_all(dir.join("improv-wait")).unwrap();
-        let receipt_path = dir.join("improv-wait/lease");
-        fs::write(&receipt_path, receipt(1)).unwrap();
-        let mut lease = Lease {
-            _lock: File::create(dir.join("lock")).unwrap(),
-            run: dir.clone(),
-            pid: 131,
-            daemon: File::open("/dev/null").unwrap().into(),
-            watch: None,
-        };
+        let (client, mut lease) = Client::start("receipt", &["sh"]);
+        let path = client.dir.join("improv-wait/lease");
+        fs::write(&path, receipt(1)).unwrap();
         lease.renew(7, &status()).unwrap();
-        assert!(!receipt_path.exists());
-        drop(lease);
-        fs::remove_file(dir.join("lock")).unwrap();
-        fs::remove_dir(dir).unwrap();
+        assert!(!path.exists());
     }
 
     #[test]

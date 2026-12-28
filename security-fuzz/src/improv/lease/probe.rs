@@ -52,7 +52,7 @@ pub fn evidence(data: &[u8]) {
     let watch = Watch {
         network: 3,
         after: 1000 + u64::from(source.byte()) * 4,
-        sent: true,
+        dhcp: Dhcp::Settled,
     };
     let now = 1000 + u64::from(source.byte()) * 4;
     let own = source.pick(&ADDRESSES);

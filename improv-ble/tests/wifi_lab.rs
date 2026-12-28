@@ -41,7 +41,6 @@ const CLIENT: &str = "#!/bin/sh
 set -eu
 renew=0
 trap 'renew=1' USR1
-trap : USR2
 echo \"$$\" > /run/wifi/udhcpc.pid
 while :; do
 	if [ \"$renew\" = 1 ]; then
