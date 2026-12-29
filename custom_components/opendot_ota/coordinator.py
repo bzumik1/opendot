@@ -1,7 +1,8 @@
 from collections.abc import Callable
+from functools import partial
 import logging
 
-from homeassistant.config_entries import ConfigEntry
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers.device_registry import DeviceInfo
@@ -10,7 +11,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 
 from . import reports
 from .client import ControllerClient, DeviceStatus, Refused, Unavailable, Unreadable
-from .const import DOMAIN, IDLE_INTERVAL, JOB_INTERVAL
+from .const import DOMAIN, IDLE_INTERVAL, JOB_INTERVAL, SILENCE_NOTICE
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -46,6 +47,8 @@ class OtaCoordinator(DataUpdateCoordinator[dict[str, DeviceStatus]]):
         self.client = client
         self.data = {}
         self.messages: dict[str, str] = {}
+        self._silent_since: float | None = None
+        entry.async_on_unload(partial(reports.async_clear_silent, hass))
 
     @callback
     def async_add_for_each_device(
@@ -84,9 +87,21 @@ class OtaCoordinator(DataUpdateCoordinator[dict[str, DeviceStatus]]):
             if entry.identifiers.isdisjoint(listed):
                 registry.async_remove_device(entry.id)
 
-    async def _async_update_data(self) -> dict[str, DeviceStatus]:
+    @callback
+    def _async_note_silence(self) -> None:
+        now = self.hass.loop.time()
+        if self._silent_since is None:
+            self._silent_since = now
+        if (
+            now - self._silent_since >= SILENCE_NOTICE
+            and not self.config_entry.pref_disable_polling
+            and self.config_entry.state is ConfigEntryState.LOADED
+        ):
+            reports.async_report_silent(self.hass, self.config_entry.entry_id)
+
+    async def _async_ask(self) -> dict[str, DeviceStatus]:
         try:
-            devices = await self.client.devices()
+            return await self.client.devices()
         except Refused as err:
             raise UpdateFailed(
                 translation_domain=DOMAIN,
@@ -101,6 +116,15 @@ class OtaCoordinator(DataUpdateCoordinator[dict[str, DeviceStatus]]):
             raise UpdateFailed(
                 translation_domain=DOMAIN, translation_key="controller_unavailable"
             ) from err
+
+    async def _async_update_data(self) -> dict[str, DeviceStatus]:
+        try:
+            devices = await self._async_ask()
+        except UpdateFailed:
+            self._async_note_silence()
+            raise
+        self._silent_since = None
+        reports.async_clear_silent(self.hass)
         await reports.async_resolve(self.hass, self.client)
         await self._async_load_messages()
         self._async_remove_gone(devices)

@@ -6,6 +6,7 @@ EVIDENCE = ("simulated", "device")
 
 IDLE_INTERVAL = timedelta(seconds=10)
 JOB_INTERVAL = timedelta(seconds=1)
+SILENCE_NOTICE = 60
 
 ANSWER_TIMEOUT = 5
 ANSWER_LIMIT = 1024 * 1024

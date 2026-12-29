@@ -57,6 +57,10 @@
     }
   },
   "issues": {
+    "controller_silent": {
+      "title": "No usable answer from the OpenDot OTA controller",
+      "description": "Home Assistant has had no usable answer from the OpenDot OTA controller for about a minute, so updates are not available.\n\nCheck that the controller is running. The log of Home Assistant says what was wrong when the answers stopped.\n\nThis message goes away by itself with the next good answer."
+    },
     "request_not_sent": {
       "title": "{device}: a request was not confirmed by the OTA controller",
       "fix_flow": {

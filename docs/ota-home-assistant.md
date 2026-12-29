@@ -323,7 +323,7 @@ The price is that an automation cannot update a device, even one written by an a
 
 ## When the controller does not answer
 
-The update entity is then `unavailable`, as Home Assistant expects of an entity that cannot be reached. A request ends in one of two errors.
+The update entity is then `unavailable`, as Home Assistant expects of an entity that cannot be reached. After one to one and a half minutes without a usable answer Repairs shows one notice about the controller. It goes away by itself with the next good answer and when the entry is unloaded or removed. A shorter restart of the controller brings no notice, and there is none while polling is switched off for the entry. A request ends in one of two errors.
 
 | Error | Meaning | What the operator does |
 |---|---|---|
