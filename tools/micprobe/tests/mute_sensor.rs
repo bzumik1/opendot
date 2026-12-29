@@ -21,6 +21,7 @@ struct World {
     codes: Vec<u8>,
     state: Vec<u8>,
     query_errors: VecDeque<io::ErrorKind>,
+    capability_error: bool,
     queries: u32,
 }
 
@@ -57,6 +58,9 @@ impl SwitchDevice for FakeDevice {
         Ok("gpio-keys".to_string())
     }
     fn event_types(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.0.borrow().capability_error {
+            return Err(io::ErrorKind::Other.into());
+        }
         Ok(copy(&self.0.borrow().types, buf))
     }
     fn switch_codes(&mut self, buf: &mut [u8]) -> io::Result<usize> {
@@ -474,7 +478,7 @@ mod linux {
     }
 
     #[test]
-    fn character_device_without_evdev_ioctls_is_unknown() {
+    fn another_character_device_is_refused_before_any_ioctl() {
         let mut s = MuteSensor::new(
             EvdevOpener {
                 sys: Kernel,
@@ -484,6 +488,17 @@ mod linux {
         );
         let r = s.read();
         assert_eq!(r.reading, MuteReading::Unknown);
-        assert!(matches!(r.status, Status::CapabilityFailed(_)), "{r:?}");
+        assert_eq!(r.status, Status::OpenFailed(io::ErrorKind::InvalidInput));
+        assert_eq!(s.opens(), 0);
     }
+}
+
+#[test]
+fn failed_capability_query_is_unknown() {
+    let mut w = World::mute_capable();
+    w.capability_error = true;
+    let (_, mut s) = sensor(w, Polarity::SetMeansMuted);
+    let r = s.read();
+    assert_eq!(r.reading, MuteReading::Unknown);
+    assert!(matches!(r.status, Status::CapabilityFailed(_)), "{r:?}");
 }
