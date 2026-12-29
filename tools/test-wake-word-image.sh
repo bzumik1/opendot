@@ -30,7 +30,7 @@ image() {
     chmod 644 "$root/$MODELS/$1.tflite" "$root/$NOTICES"/*
 }
 run() {
-    sh "$CHECK" "$root" "$1" > "$WORK/out" 2>&1
+    sh "$CHECK" "$root" "$1" "${stop-0}" > "$WORK/out" 2>&1
 }
 refused() {
     ! run "$1" && grep -Fq "$2" "$WORK/out"
@@ -71,6 +71,46 @@ mkdir -p "$root/usr"
 check 'run none' "an image without a model passes as none"
 check 'refused stock "wrong type, size or mode"' "a missing stock model is refused"
 check 'refused other "must be none, stock or local"' "another kind is refused"
+STOP=usr/share/opendot/stop-word/stop.tflite
+stop_model() {
+    mkdir -p "$root/${STOP%/*}"
+    cp "$1" "$root/$STOP"
+    chmod 644 "$root/$STOP"
+}
+stop_provenance() {
+    sh "$ROOT/tools/wake-word-models.sh" --stop-provenance > "$root/$NOTICES/stop-PROVENANCE.json"
+    chmod 644 "$root/$NOTICES/stop-PROVENANCE.json"
+}
+echo synthetic > "$WORK/stop"
+image local local false
+stop_model "$WORK/stop"
+check 'refused local "unexpected ${STOP%/*}"' "an image built without the stop word holds no stop model"
+image local local false
+mkdir -p "$root/${STOP%/*}"
+check 'refused local "unexpected ${STOP%/*}"' "an empty stop word directory is refused"
+image local local false
+stop_provenance
+check 'refused local "unexpected $NOTICES/stop-PROVENANCE.json"' "a stop provenance without the stop word is refused"
+stop=2
+check 'refused local "the third argument must be 0 or 1"' "another stop setting is refused"
+stop=1
+check 'refused local "wrong type, size or mode for $STOP"' "an image built with the stop word must hold its model"
+stop_model "$WORK/stop"
+check 'refused local "wrong stop model"' "a stop model that is not the pinned one is refused"
+check 'refused none "needs the satellite"' "the stop word needs the satellite"
+chmod 600 "$root/$STOP"
+check 'refused local "wrong type, size or mode for $STOP"' "a stop model with another mode is refused"
+image local local false
+stop_model "$WORK/stop"
+check 'refused local "wrong type, size or mode for $NOTICES/stop-PROVENANCE.json"' "a stop model without its provenance is refused"
+if [ -s "${OPENDOT_TEST_STOP_MODEL:-}" ]; then
+    image local local false
+    stop_model "$OPENDOT_TEST_STOP_MODEL"
+    stop_provenance
+    check 'run local' "the pinned stop model passes beside the wake word model"
+    echo '{"note": "more"}' >> "$root/$NOTICES/stop-PROVENANCE.json"
+    check 'refused local "not the one of the pinned stop model"' "a stop provenance with anything else in it is refused"
+fi
 mkdir "$WORK/repo"
 git -C "$WORK/repo" init -q
 echo text > "$WORK/repo/readme"

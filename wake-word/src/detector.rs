@@ -37,6 +37,13 @@ pub const KNOWN: [Known; 3] = [
     },
 ];
 
+pub static STOP: Known = Known {
+    name: "stop",
+    phrase: "Stop",
+    sha256: "b5a18c4ad681a89950dfade31011e1631bdcb333e93c84519a1a63ff4f071146",
+    cutoff: 127,
+};
+
 const NAME_LIMIT: usize = 32;
 const PHRASE_LIMIT: usize = 40;
 
@@ -145,6 +152,7 @@ pub struct Detection {
 
 pub struct Detector {
     known: &'static Known,
+    cutoff: u8,
     frontend: Frontend,
     model: Model,
     slots: usize,
@@ -157,7 +165,12 @@ pub struct Detector {
 
 impl Detector {
     pub fn load(data: &[u8]) -> Result<Detector, String> {
-        Detector::load_from(data, KNOWN.iter().chain(&LOCAL))
+        let local = LOCAL.iter().filter(|local| local.sha256 != STOP.sha256);
+        Detector::load_from(data, KNOWN.iter().chain(local))
+    }
+
+    pub fn load_stop(data: &[u8]) -> Result<Detector, String> {
+        Detector::load_from(data, std::iter::once(&STOP))
     }
 
     #[cfg(feature = "evaluate")]
@@ -170,7 +183,7 @@ impl Detector {
         mut pinned: impl Iterator<Item = &'static Known>,
     ) -> Result<Detector, String> {
         if data.len() > MAX_MODEL {
-            return Err("the wake word model is too large".into());
+            return Err("the model is too large".into());
         }
         let digest: String = Sha256::digest(data)
             .iter()
@@ -178,11 +191,12 @@ impl Detector {
             .collect();
         let known = pinned
             .find(|known| known.sha256 == digest)
-            .ok_or("the wake word model is not one of the pinned ones")?;
+            .ok_or("the model is not one of the pinned ones")?;
         let mut model = Model::parse(data)?;
         let slots = model.input().len() / CHANNELS;
         Ok(Detector {
             known,
+            cutoff: known.cutoff,
             frontend: Frontend::new(),
             model,
             slots,
@@ -196,6 +210,10 @@ impl Detector {
 
     pub fn known(&self) -> &'static Known {
         self.known
+    }
+
+    pub fn set_cutoff(&mut self, cutoff: u8) {
+        self.cutoff = cutoff;
     }
 
     pub fn peak(&self) -> u8 {
@@ -219,32 +237,51 @@ impl Detector {
 
     pub fn push(&mut self, mut samples: &[i16]) -> Option<Detection> {
         while !samples.is_empty() {
-            let Some(features) = self.frontend.push(&mut samples) else {
+            let Some(complete) = self.step(&mut samples) else {
                 continue;
             };
-            let at = self.filled * CHANNELS;
-            self.model.input()[at..at + CHANNELS].copy_from_slice(&quantize(&features));
-            self.filled += 1;
-            let complete = self.filled == self.slots;
-            if complete {
-                self.filled = 0;
-                self.last = (self.last + 1) % WINDOW;
-                self.recent[self.last] = self.model.run();
-            }
-            if self.recent[self.last] < self.known.cutoff {
+            if self.recent[self.last] < self.cutoff {
                 self.warm = (self.warm + 1).min(WARM_UP);
             }
             if complete && self.warm == WARM_UP {
-                let sum: u32 = self.recent.iter().map(|&value| u32::from(value)).sum();
+                let sum = self.sum();
                 let probability = (sum / WINDOW as u32) as u8;
                 self.peak = self.peak.max(probability);
-                if sum > u32::from(self.known.cutoff) * WINDOW as u32 {
+                if sum > u32::from(self.cutoff) * WINDOW as u32 {
                     self.reset();
                     return Some(Detection { probability });
                 }
             }
         }
         None
+    }
+
+    pub fn reaches(&mut self, mut samples: &[i16], cutoff: u8) -> bool {
+        let mut reached = false;
+        while !samples.is_empty() {
+            if self.step(&mut samples) == Some(true) {
+                reached |= self.sum() >= u32::from(cutoff) * WINDOW as u32;
+            }
+        }
+        reached
+    }
+
+    fn step(&mut self, samples: &mut &[i16]) -> Option<bool> {
+        let features = self.frontend.push(samples)?;
+        let at = self.filled * CHANNELS;
+        self.model.input()[at..at + CHANNELS].copy_from_slice(&quantize(&features));
+        self.filled += 1;
+        let complete = self.filled == self.slots;
+        if complete {
+            self.filled = 0;
+            self.last = (self.last + 1) % WINDOW;
+            self.recent[self.last] = self.model.run();
+        }
+        Some(complete)
+    }
+
+    fn sum(&self) -> u32 {
+        self.recent.iter().map(|&value| u32::from(value)).sum()
     }
 }
 
@@ -260,6 +297,27 @@ mod tests {
         }
         let error = Detector::load(&vec![0; MAX_MODEL + 1]).err().unwrap();
         assert!(error.contains("too large"), "{error}");
+    }
+
+    #[test]
+    fn the_stop_model_is_no_wake_word() {
+        assert!(KNOWN.iter().all(|known| known.sha256 != STOP.sha256));
+        assert!(is_digest(STOP.sha256));
+        let error = Detector::load_stop(&[0; 4096]).err().unwrap();
+        assert!(error.contains("pinned"), "{error}");
+    }
+
+    #[test]
+    #[ignore = "needs OPENDOT_STOP_WORD_MODEL"]
+    fn each_pin_refuses_the_others_model() {
+        let path = std::env::var_os("OPENDOT_STOP_WORD_MODEL").unwrap();
+        let data = std::fs::read(path).unwrap();
+        assert!(Detector::load(&data).is_err());
+        assert_eq!(Detector::load_stop(&data).unwrap().known().name, "stop");
+        let wake = std::env::var_os("OPENDOT_WAKE_WORD_MODEL");
+        if let Some(path) = wake {
+            assert!(Detector::load_stop(&std::fs::read(path).unwrap()).is_err());
+        }
     }
 
     const DIGEST: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";

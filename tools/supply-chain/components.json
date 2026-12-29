@@ -183,6 +183,24 @@
         {"path": "tools/wake-word-models.sh", "line": "notice_sha=bf6c416d88749af557faecbaf874861c6a808c5d45f4c28a2e25f9f613ce91ad"},
         {"path": "docs/wake-word.md", "text": "includes WHAM!, which is **CC BY-NC 4.0** (non-commercial)"}
       ]
+    },
+    {
+      "id": "wake-word-stop",
+      "kind": "model",
+      "name": "stop",
+      "version": "stop",
+      "license": "Apache-2.0",
+      "archive": {
+        "url": "https://github.com/OHF-Voice/micro-wake-word/releases/download/stop/stop.tflite",
+        "sha256": "b5a18c4ad681a89950dfade31011e1631bdcb333e93c84519a1a63ff4f071146"
+      },
+      "purl": "pkg:github/OHF-Voice/micro-wake-word@stop#stop.tflite",
+      "comment": "Only in satellite images built with OPENDOT_LOCAL_STOP=1; fetched by hand into the local directory, never committed. The licence is that of the repository at the tag; the release carries no licence file. The training data is Google Speech Commands (CC BY 4.0) and synthetic speech, and the negative sets that microWakeWord documents include non-commercial ones. An image that ships the model ships a provenance file that says so.",
+      "evidence": [
+        {"path": "tools/wake-word-models.sh", "line": "release=https://github.com/OHF-Voice/micro-wake-word/releases/download/stop"},
+        {"path": "tools/wake-word-models.sh", "line": "stop_sha=b5a18c4ad681a89950dfade31011e1631bdcb333e93c84519a1a63ff4f071146"},
+        {"path": "tools/wake-word-models.sh", "line": "fetch_url \"$release/stop.tflite\" \"$stop_sha\" stop.tflite 65536"}
+      ]
     }
   ]
 }

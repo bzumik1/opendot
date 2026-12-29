@@ -3,7 +3,59 @@ set -eu
 usage() {
     echo "Usage: $0 [--okay-nabu] DIRECTORY" >&2
     echo "       $0 --local BUNDLE DIRECTORY" >&2
+    echo "       $0 --stop DIRECTORY" >&2
+    echo "       $0 --stop-provenance" >&2
     exit 2
+}
+scratch=
+private() {
+    scratch=$(mktemp -d ./.wake-word-models.XXXXXX)
+    trap 'rm -rf "$scratch"' EXIT
+    trap 'exit 1' HUP INT TERM
+}
+fetch_url() {
+    if [ ! -L "$3" ] && echo "$2  $3" | sha256sum -c --status 2>/dev/null; then
+        return
+    fi
+    rm -f "$3"
+    curl -fsSL --retry 3 --proto =https --proto-redir =https --max-time 60 --max-filesize "$4" -o "$scratch/$3" "$1"
+    if [ "$(wc -c < "$scratch/$3")" -gt "$4" ] || ! echo "$2  $scratch/$3" | sha256sum -c > /dev/null; then
+        echo "$0: $3 does not have the pinned SHA-256 $2" >&2
+        exit 1
+    fi
+    mv "$scratch/$3" "$3"
+}
+release=https://github.com/OHF-Voice/micro-wake-word/releases/download/stop
+stop_sha=b5a18c4ad681a89950dfade31011e1631bdcb333e93c84519a1a63ff4f071146
+stop_manifest_sha=bd13aeb1b83852649dc4fb6135cb160ff68716d14612b06f6a405342c57447aa
+stop_provenance() {
+    cat <<JSON
+{
+  "schema": 1,
+  "kind": "stop",
+  "source": "https://github.com/OHF-Voice/micro-wake-word/releases/tag/stop",
+  "author": "Kevin Ahrendt",
+  "file": "stop.tflite",
+  "url": "$release/stop.tflite",
+  "sha256": "$stop_sha",
+  "manifest": {"url": "$release/stop.json", "sha256": "$stop_manifest_sha"},
+  "license": "Apache-2.0",
+  "license_basis": "The licence of the repository at the tag. The release carries no licence file of its own.",
+  "modified": false,
+  "training_data": "Google Speech Commands (CC BY 4.0) and synthetic speech. The negative sets that microWakeWord documents include non-commercial ones."
+}
+JSON
+}
+stop_model() {
+    mkdir -p "$1"
+    cd "$1"
+    private
+    rm -f stop-PROVENANCE.json
+    fetch_url "$release/stop.tflite" "$stop_sha" stop.tflite 65536
+    fetch_url "$release/stop.json" "$stop_manifest_sha" stop.json 4096
+    stop_provenance > "$scratch/stop-PROVENANCE.json"
+    mv "$scratch/stop-PROVENANCE.json" stop-PROVENANCE.json
+    echo "wake-word-models: the stop model is Apache-2.0; the negative sets that its publisher documents include non-commercial ones. See stop-PROVENANCE.json." >&2
 }
 only=0
 case "${1:-}" in
@@ -11,6 +63,19 @@ case "${1:-}" in
     [ $# -eq 3 ] || usage
     here=$(cd "$(dirname "$0")" && pwd)
     exec python3 -I "$here/wake-word-train/run.py" install "$2" "$3"
+    ;;
+--stop)
+    [ $# -eq 2 ] || usage
+    case "$2" in
+    "" | -*) usage ;;
+    esac
+    stop_model "$2"
+    exit 0
+    ;;
+--stop-provenance)
+    [ $# -eq 1 ] || usage
+    stop_provenance
+    exit 0
     ;;
 --okay-nabu)
     only=1
@@ -30,19 +95,10 @@ hey_jarvis_sha=21a7976add39ee24ec96c63d96b7aaa18e24d1d9824b963e451da8feb4b78b77
 hey_mycroft_sha=c2a9b6ed51182db72e014781d5a4ece1929dc232a40b5b4be384f0295f0e1571
 mkdir -p "$1"
 cd "$1"
+private
 rm -f PROVENANCE.json
 fetch() {
-    if [ ! -L "$3" ] && echo "$2  $3" | sha256sum -c --status 2>/dev/null; then
-        return
-    fi
-    rm -f "$3" "$3.part"
-    curl -fsSL --retry 3 --proto =https --max-time 60 --max-filesize 1048576 -o "$3.part" "$from/$1"
-    if ! echo "$2  $3.part" | sha256sum -c > /dev/null; then
-        rm -f "$3.part"
-        echo "$0: $1 does not have the pinned SHA-256 $2" >&2
-        exit 1
-    fi
-    mv "$3.part" "$3"
+    fetch_url "$from/$1" "$2" "$3" 1048576
 }
 entry() {
     cat <<JSON
@@ -108,6 +164,6 @@ if [ "$only" = 0 ]; then
     fetch models/v2/hey_jarvis.tflite "$hey_jarvis_sha" hey_jarvis.tflite
     fetch models/v2/hey_mycroft.tflite "$hey_mycroft_sha" hey_mycroft.tflite
 fi
-provenance > PROVENANCE.json.part
-mv PROVENANCE.json.part PROVENANCE.json
+provenance > "$scratch/PROVENANCE.json"
+mv "$scratch/PROVENANCE.json" PROVENANCE.json
 echo "wake-word-models: the stock models are Apache-2.0; the training data their publisher documents includes WHAM! (CC BY-NC 4.0). See PROVENANCE.json. docs/wake-word-training.md is about training a model without it; the shipped recipe does not reach its limits yet." >&2

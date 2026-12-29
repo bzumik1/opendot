@@ -129,7 +129,10 @@ check 'refuses 0 0 0 0 1' "satellite 1 refuses the default image"
 check 'run 0 0 0 0 0 0' "default image, writable data 0 given, passes"
 check 'run 0 0 0 0 0 2; [ "$last" = 2 ]' "an invalid writable data argument is a usage error"
 check 'refuses 0 0 0 0 0 1' "writable data 1 refuses the default image"
-check 'run 0 0 0 0 0 0 0; [ "$last" = 2 ]' "an eighth argument is a usage error"
+check 'run 0 0 0 0 0 0 0' "default image, local stop 0 given, passes"
+check 'run 0 0 0 0 0 0 2; [ "$last" = 2 ]' "an invalid local stop argument is a usage error"
+check 'refuses 0 0 0 0 0 0 1 && grep -q "needs the satellite" "$WORK/log"' "local stop 1 refuses an image without the satellite"
+check 'run 0 0 0 0 0 0 0 0; [ "$last" = 2 ]' "a ninth argument is a usage error"
 
 for f in usr/bin/opendot-ota-control usr/sbin/opendot-ota-restart usr/bin/opendot-ubi-install etc/init.d/S45opendot-ota; do
 	fresh

@@ -10,6 +10,7 @@ compile_error!("the satellite build takes no simulated ultrasound");
 #[cfg(not(test))]
 #[macro_use]
 mod log;
+mod alarms;
 #[cfg(all(
     feature = "announce",
     any(test, opendot_aloop, feature = "speaker-output")
@@ -122,6 +123,11 @@ mod stage1_wifi;
 mod stop;
 #[cfg(any(
     feature = "simulated-voice-input",
+    all(feature = "satellite", opendot_ul9)
+))]
+mod stop_word;
+#[cfg(any(
+    feature = "simulated-voice-input",
     all(feature = "ul9-input", opendot_ul9)
 ))]
 mod tap_voice;
@@ -155,7 +161,7 @@ use std::{
     fs,
     io::{self, BufRead},
     net::SocketAddr,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::ExitCode,
     sync::Arc,
     thread,
@@ -305,9 +311,21 @@ const OPTIONS: &[(&str, &str)] = &[
         "--wake-word MODEL",
         "Detect this wake word model in the simulated input or the UL9 microphone. Needs --voice ul9. Without it only the Action button starts Assist.",
     ),
+    #[cfg(any(
+        feature = "simulated-voice-input",
+        all(feature = "satellite", opendot_ul9)
+    ))]
+    (
+        "--local-stop MODEL",
+        "Hear the word Stop on the device with this stop model and end the ring, the spoken answer or the music. Off without it. Needs --voice with a microphone.",
+    ),
     (
         "--timers memory|FILE",
         "Keep the voice timers of Home Assistant on the device: they count down, ring and light the ring without a connection. FILE holds them over a restart, memory does not. Sounds need --announce-source. Needs --voice.",
+    ),
+    (
+        "--alarms memory|FILE",
+        "Ring alarms that Home Assistant sets with the actions alarm_set, alarm_clear and alarm_time, also without a connection. FILE, which is not the timer file, holds them over a restart, memory does not. Off without it. Needs --timers.",
     ),
     (
         "--playback-disabled",
@@ -486,6 +504,12 @@ fn synthetic_voice() -> (Arc<voice::Voice>, Console) {
 struct Options {
     wake_word: Option<PathBuf>,
     speech: Vec<PathBuf>,
+    local_stop: Option<PathBuf>,
+    #[cfg(any(
+        feature = "simulated-voice-input",
+        all(feature = "satellite", opendot_ul9)
+    ))]
+    stop: std::cell::Cell<Option<stop_word::Parts>>,
 }
 
 #[cfg(any(
@@ -512,7 +536,7 @@ fn choose(
     #[cfg(feature = "simulated-voice-input")]
     if let Some(profile) = voice_input::satellite_profile(name) {
         let built = voice_input::simulated_satellite(profile, options)?;
-        *pending = Some(built.satellite);
+        *pending = Some(built.satellite.with_stop_word(options.stop.take()));
         return Ok((built.voice, built.console));
     }
     #[cfg(all(feature = "satellite", opendot_ul9))]
@@ -524,7 +548,7 @@ fn choose(
             return Err("--voice ul9 needs --encryption-key-file".into());
         }
         let built = satellite::ul9::build(options.wake_word.as_deref())?;
-        *pending = Some(built.satellite);
+        *pending = Some(built.satellite.with_stop_word(options.stop.take()));
         return Ok((built.voice, built.console));
     }
     let _ = key;
@@ -552,11 +576,17 @@ fn voice_source(name: &str, options: &Options) -> Result<(Arc<voice::Voice>, Con
     if options.wake_word.is_some() || !options.speech.is_empty() {
         return Err("--wake-word and --simulated-speech need --voice simulated-ul9".into());
     }
+    if options.local_stop.is_some() {
+        return Err("--local-stop needs --voice with a microphone".into());
+    }
     if name == "synthetic" {
         return Ok(synthetic_voice());
     }
     Err(format!("unknown voice source {name:?}: use synthetic"))
 }
+
+#[cfg(feature = "announce")]
+pub(crate) type OutputTap = Option<Box<dyn FnOnce(announce::Device) -> announce::Device>>;
 
 #[cfg(feature = "announce")]
 pub(crate) fn player_with_sink(
@@ -566,11 +596,16 @@ pub(crate) fn player_with_sink(
     output: Arc<output::Output>,
     voice: Option<Arc<voice::Voice>>,
     dl2: bool,
+    tap: OutputTap,
 ) -> Result<Arc<announce::Player>, String> {
     let sink: announce::Device = if dl2 {
         Box::new(dl2::Dl2::new(sink, Arc::clone(&output)))
     } else {
         sink
+    };
+    let sink = match tap {
+        Some(tap) => tap(sink),
+        None => sink,
     };
     let input = voice.clone();
     let assist = voice.clone();
@@ -598,13 +633,13 @@ pub(crate) fn player_with_sink(
 
 #[cfg(feature = "announce")]
 fn announcer(
-    sources: Vec<http_source::Origin>,
-    media: Vec<http_source::MediaOrigin>,
+    (sources, media): (Vec<http_source::Origin>, Vec<http_source::MediaOrigin>),
     capture: Option<&std::path::Path>,
     output: Arc<output::Output>,
     voice: Option<Arc<voice::Voice>>,
     route: OutputRoute,
     #[cfg(feature = "speaker-output")] ceiling: Option<speaker::Ceiling>,
+    tap: OutputTap,
 ) -> Result<Arc<announce::Player>, String> {
     match route {
         #[cfg(feature = "speaker-output")]
@@ -616,11 +651,12 @@ fn announcer(
                 Some(ceiling) => ceiling,
                 None => speaker::Ceiling::new(speaker::DEFAULT_CEILING)?,
             };
-            speaker_cli::build(sources, media, ceiling, speaker_cli::flat(), output, voice)
+            let tuning = speaker_cli::flat();
+            speaker_cli::build(sources, media, ceiling, tuning, output, voice, tap)
                 .map_err(speaker_cli::Failure::into_message)
         }
         #[cfg(any(feature = "simulated-output", not(feature = "speaker-output")))]
-        route => simulated_announcer(sources, media, capture, output, voice, route),
+        route => simulated_announcer(sources, media, capture, output, voice, route, tap),
     }
 }
 
@@ -635,6 +671,7 @@ fn simulated_announcer(
     output: Arc<output::Output>,
     voice: Option<Arc<voice::Voice>>,
     route: OutputRoute,
+    tap: OutputTap,
 ) -> Result<Arc<announce::Player>, String> {
     let secure = sources.iter().filter(|source| source.secured()).count();
     let plain = sources.len() - secure;
@@ -648,7 +685,7 @@ fn simulated_announcer(
         guest_guard::require_virtual(std::path::Path::new("/"))?;
         let device = loop_pcm::Device::open(Arc::default(), Arc::default())?;
         let sink = alsa::AlsaSink::new(device, dl2::FORMAT, loop_pcm::BUFFER as u32);
-        let player = player_with_sink(sources, media, Box::new(sink), output, voice, true)?;
+        let player = player_with_sink(sources, media, Box::new(sink), output, voice, true, tap)?;
         eprintln!("announce: ALSA Loopback DL2 in isolated guest");
         return Ok(player);
     }
@@ -663,7 +700,7 @@ fn simulated_announcer(
         sink
     };
     let private = media.len();
-    let player = player_with_sink(sources, media, sink, output, voice, dl2)?;
+    let player = player_with_sink(sources, media, sink, output, voice, dl2, tap)?;
     let extra = if secure == 0 {
         String::new()
     } else {
@@ -791,6 +828,17 @@ type Sounder = announce::Player;
 #[cfg(not(feature = "announce"))]
 enum Sounder {}
 
+fn keep_alarms(place: &str, timers: &timers::Timers) -> Result<(), String> {
+    let store = match place {
+        "memory" => None,
+        file => Some(alarms::Store::open(PathBuf::from(file))?),
+    };
+    let kept = if store.is_some() { "a file" } else { "memory" };
+    timers.enable_alarms(store, alarms::LIMIT);
+    eprintln!("alarms: kept in {kept}");
+    Ok(())
+}
+
 fn keep_timers(
     place: &str,
     voice: &Arc<voice::Voice>,
@@ -853,6 +901,7 @@ fn serve(args: &[OsString]) -> Result<(), String> {
     let mut playback_disabled = false;
     let mut options = Options::default();
     let mut timers = None;
+    let mut alarms = None;
     #[cfg(any(
         feature = "simulated-voice-input",
         all(feature = "satellite", opendot_ul9)
@@ -918,6 +967,7 @@ fn serve(args: &[OsString]) -> Result<(), String> {
             "--encryption-key-file" => key_file = Some(PathBuf::from(value)),
             "--voice" => voice = Some(value),
             "--timers" => timers = Some(value),
+            "--alarms" => alarms = Some(value),
             "--sensors" => sensors = Some(PathBuf::from(value)),
             "--room-temperature" => room_temperature = Some(PathBuf::from(value)),
             "--proc" => proc = Some(PathBuf::from(value)),
@@ -926,6 +976,11 @@ fn serve(args: &[OsString]) -> Result<(), String> {
             "--ultrasound-presence" => ultrasound = Some(presence::Mode::parse(&value)?),
             "--wake-word" => options.wake_word = Some(PathBuf::from(value)),
             "--simulated-speech" => options.speech.push(PathBuf::from(value)),
+            #[cfg(any(
+                feature = "simulated-voice-input",
+                all(feature = "satellite", opendot_ul9)
+            ))]
+            "--local-stop" => options.local_stop = Some(PathBuf::from(value)),
             #[cfg(feature = "simulated-peripherals")]
             "--peripherals" => {
                 peripherals = Some(panel::profile(&value).ok_or(format!(
@@ -990,7 +1045,40 @@ fn serve(args: &[OsString]) -> Result<(), String> {
     }
     #[cfg(feature = "announce-https")]
     announce_sources.extend(secure.sources()?);
+    #[cfg(any(
+        feature = "simulated-voice-input",
+        all(feature = "satellite", opendot_ul9)
+    ))]
+    #[cfg_attr(not(feature = "announce"), allow(unused_variables))]
+    let output_tap = match options.local_stop.as_deref().map(stop_word::prepare) {
+        Some(Ok((parts, tap))) => {
+            options.stop.set(Some(parts));
+            Some(tap)
+        }
+        Some(Err(e)) => {
+            eprintln!("stop word: off, {e}");
+            None
+        }
+        None => None,
+    };
+    #[cfg(all(
+        feature = "announce",
+        any(
+            feature = "simulated-voice-input",
+            all(feature = "satellite", opendot_ul9)
+        )
+    ))]
+    let output_tap: OutputTap = output_tap.flatten();
+    #[cfg(all(
+        feature = "announce",
+        not(any(
+            feature = "simulated-voice-input",
+            all(feature = "satellite", opendot_ul9)
+        ))
+    ))]
+    let output_tap: OutputTap = None;
     let voice = match voice.as_deref() {
+        None if options.local_stop.is_some() => return Err("--local-stop needs --voice".into()),
         None if options.wake_word.is_some() || !options.speech.is_empty() => {
             return Err("--wake-word and --simulated-speech need --voice".into());
         }
@@ -1074,6 +1162,16 @@ fn serve(args: &[OsString]) -> Result<(), String> {
     if timers.is_some() && config.voice.is_none() {
         return Err("--timers needs --voice".into());
     }
+    if alarms.is_some() && timers.is_none() {
+        return Err("--alarms needs --timers".into());
+    }
+    if let (Some(alarms), Some(timers)) = (&alarms, &timers)
+        && alarms != "memory"
+        && timers != "memory"
+        && timer_state::collide(Path::new(alarms), Path::new(timers))
+    {
+        return Err("--alarms needs a file of its own".into());
+    }
     if playback_disabled {
         eprintln!("playback is disabled, nothing is played");
     }
@@ -1115,14 +1213,14 @@ fn serve(args: &[OsString]) -> Result<(), String> {
         }
         if !playback_disabled {
             let player = announcer(
-                announce_sources,
-                media_sources,
+                (announce_sources, media_sources),
                 capture,
                 output,
                 config.voice.clone(),
                 route,
                 #[cfg(feature = "speaker-output")]
                 speaker_ceiling,
+                output_tap,
             )?;
             announcing = Some(Arc::clone(&player));
             config.player = Some(player);
@@ -1149,6 +1247,10 @@ fn serve(args: &[OsString]) -> Result<(), String> {
         }
         _ => None,
     };
+    if let (Some(place), Some(timers)) = (&alarms, &timers) {
+        keep_alarms(place, timers)?;
+        config.alarms = Some(Arc::clone(timers));
+    }
     if let Some(root) = sensors {
         if let Some(mode) = ultrasound {
             let sources = presence::Sources {
@@ -1493,7 +1595,9 @@ mod tests {
             ("--voice", true),
             ("--wake-word", wake),
             ("--simulated-speech", voice_input),
+            ("--local-stop", wake),
             ("--timers", true),
+            ("--alarms", true),
             ("--playback-disabled", true),
             ("--output", output),
             ("--speaker-ceiling-dbfs", speaker),
@@ -1535,6 +1639,22 @@ mod tests {
         for (option, meaning) in OPTIONS {
             assert!(text.contains(&format!("\n  {option}\n      {meaning}")));
         }
+    }
+
+    #[cfg(any(
+        feature = "simulated-voice-input",
+        all(feature = "satellite", opendot_ul9)
+    ))]
+    #[test]
+    fn the_local_stop_word_needs_a_voice_with_a_microphone() {
+        assert_eq!(
+            refusal(&["--local-stop", "model"]),
+            "--local-stop needs --voice"
+        );
+        assert_eq!(
+            refusal(&["--voice", "synthetic", "--local-stop", "model"]),
+            "--local-stop needs --voice with a microphone"
+        );
     }
 
     #[test]
@@ -1627,6 +1747,8 @@ mod tests {
             ("--ultrasound-presence", "needs --sensors"),
             ("--ultrasound-presence", "off without this option"),
             ("--timers", "needs --voice"),
+            ("--alarms", "needs --timers"),
+            ("--alarms", "off without it"),
             ("--playback-disabled", "takes no value"),
         ] {
             if let Some((_, text)) = meaning(flag) {
@@ -1649,6 +1771,73 @@ mod tests {
         let timers = keep_timers("memory", &voice, None).unwrap();
         assert_eq!(voice.features() & timers::FEATURE, timers::FEATURE);
         assert!(keep_timers("memory", &voice, None).is_err());
+        stop::Closing::close(&*timers);
+    }
+
+    #[test]
+    fn alarms_need_timers_and_a_file_of_their_own() {
+        let device = ["--mac", "02:00:00:00:00:01"];
+        let alone = [&device[..], &["--alarms", "memory"]].concat();
+        assert_eq!(refusal(&alone), "--alarms needs --timers");
+        let root = env::temp_dir().join(format!("opendot-same-{}", std::process::id()));
+        fs::create_dir_all(root.join("state/sub")).unwrap();
+        std::os::unix::fs::symlink(root.join("state"), root.join("link")).unwrap();
+        let at = |name: &str| root.join(name).to_str().unwrap().to_string();
+        let kept = at("state/kept.json");
+        for alarms in [
+            kept.clone(),
+            at("state/./kept.json"),
+            at("state/sub/../kept.json"),
+            at("link/kept.json"),
+            at("state/.kept.json.new"),
+            at("link/.kept.json.new"),
+        ] {
+            let options = [
+                "--timers",
+                &kept,
+                "--alarms",
+                &alarms,
+                "--voice",
+                "synthetic",
+            ];
+            let mut turned = options;
+            turned.swap(1, 3);
+            for options in [options, turned] {
+                let same = [&device[..], &options].concat();
+                assert_eq!(
+                    refusal(&same),
+                    "--alarms needs a file of its own",
+                    "{alarms}"
+                );
+            }
+        }
+        assert!(timer_state::collide(
+            Path::new("kept.json"),
+            Path::new("./kept.json")
+        ));
+        assert!(!timer_state::collide(
+            Path::new(&kept),
+            Path::new(&at("state/sub/kept.json"))
+        ));
+        assert!(timer_state::collide(
+            Path::new(&at("no/kept.json")),
+            Path::new(&at("no/.kept.json.new"))
+        ));
+        assert!(!timer_state::collide(
+            Path::new(&kept),
+            Path::new(&at("state/sub/.kept.json.new"))
+        ));
+        assert!(!timer_state::collide(
+            Path::new(&at("no/a.json")),
+            Path::new(&at("no/b.json"))
+        ));
+        fs::remove_dir_all(&root).unwrap();
+        let (voice, _) = synthetic_voice();
+        let timers = keep_timers("memory", &voice, None).unwrap();
+        assert!(!timers.has_alarms());
+        assert!(keep_alarms("/", &timers).is_err());
+        keep_alarms("memory", &timers).unwrap();
+        assert!(timers.has_alarms());
         stop::Closing::close(&*timers);
     }
 

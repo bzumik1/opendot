@@ -26,10 +26,29 @@ impl Format {
     }
 }
 
+#[cfg(all(
+    feature = "announce",
+    any(
+        feature = "simulated-voice-input",
+        all(feature = "satellite", opendot_ul9)
+    )
+))]
+pub mod reference;
+
+#[cfg(feature = "announce")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Label {
+    Speech,
+    Media,
+    Chime,
+}
+
 pub trait Sink {
     fn begin(&mut self, format: Format);
     fn write(&mut self, pcm: &[u8], cancel: &AtomicBool) -> bool;
     fn drain(&mut self, cancel: &AtomicBool) -> bool;
+    #[cfg(feature = "announce")]
+    fn label(&mut self, _: Label) {}
     #[cfg(feature = "announce")]
     fn discard(&mut self) {}
     #[cfg(feature = "announce")]
@@ -53,6 +72,10 @@ impl<S: Sink + ?Sized> Sink for Box<S> {
 
     fn drain(&mut self, cancel: &AtomicBool) -> bool {
         (**self).drain(cancel)
+    }
+
+    fn label(&mut self, label: Label) {
+        (**self).label(label);
     }
 
     fn discard(&mut self) {
@@ -186,6 +209,11 @@ impl<S: Sink> Sink for Attenuated<S> {
 
     fn drain(&mut self, cancel: &AtomicBool) -> bool {
         self.stream.take().is_some() && !cancel.load(Ordering::SeqCst) && self.sink.drain(cancel)
+    }
+
+    #[cfg(feature = "announce")]
+    fn label(&mut self, label: Label) {
+        self.sink.label(label);
     }
 
     #[cfg(feature = "announce")]

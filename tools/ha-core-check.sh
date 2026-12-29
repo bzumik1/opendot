@@ -23,6 +23,8 @@ satellite | satellite-soak) check=ha-core-satellite-check.py ;;
 media) check=ha-core-media-check.py ;;
 player) check=ha-core-player-check.py ;;
 timers | timers-unattended) check=ha-core-timers-check.py ;;
+alarms) check=ha-core-alarms-check.py ;;
+local-stop) check=ha-core-local-stop-check.py ;;
 https) check=ha-core-https-check.py ;;
 *) check= ;;
 esac
@@ -32,8 +34,9 @@ wake* | satellite*) most=4 ;;
 esac
 if [ $# -lt 1 ] || [ $# -gt $most ] || [ ! -f "$1" ] || [ -z "$check" ] ||
 	{ [ $most = 4 ] && { [ ! -f "${3:-}" ] || [ ! -d "${4:-}" ]; }; }; then
-	echo "usage: $0 STATIC_X86_64_AGENT [synthetic|announcements|output-failure|answers|flite|stall|loss|reconnect|stop|simulated-ul9|simulated-ul9:stepped|simulated-ul9:age50|simulated-ul9:age50:stepped|simulated-lp5036|simulated-is31fl3246|simulated-dl2|simulated-dl2:control|media|player|timers|timers-unattended|https]" >&2
+	echo "usage: $0 STATIC_X86_64_AGENT [synthetic|announcements|output-failure|answers|flite|stall|loss|reconnect|stop|simulated-ul9|simulated-ul9:stepped|simulated-ul9:age50|simulated-ul9:age50:stepped|simulated-lp5036|simulated-is31fl3246|simulated-dl2|simulated-dl2:control|media|player|timers|timers-unattended|alarms|local-stop|https]" >&2
 	echo "       $0 STATIC_X86_64_AGENT wake-light|wake-light:stepped|wake-light:age50|wake-light:age50:stepped|wake-light-gap|wake-light-gap:stepped|wake-light-answer|wake-light-answer:stepped|wake-light-feedback|wake-light-feedback:stepped|wake-light-reconnect|wake-light-loss|wake|wake:stepped|wake:age50|wake:age50:stepped|wake-media|wake-media:stepped|satellite|satellite-soak MODEL RECORDINGS" >&2
+	echo "       local-stop needs OPENDOT_STOP_MODEL, the stop model, and OPENDOT_STOP_RECORDINGS, a directory with clean/*.stop.pcm and libri/*.pcm" >&2
 	echo "       HA_SOAK_MINUTES=N sets the length of satellite-soak, default 30" >&2
 	exit 2
 fi
@@ -41,6 +44,7 @@ agent=$(realpath "$1")
 tools=$(dirname "$(realpath "$0")")
 model=/dev/null
 recordings=/dev/null
+home=/dev/null
 case $source in
 flite)
 	recordings=$(mktemp -d)
@@ -49,9 +53,18 @@ flite)
 	set -- "$1" --flite /recordings/reply.wav
 	;;
 simulated-dl2) set -- "$1" ;;
+alarms)
+	home=$tools/../home-assistant
+	set -- "$1"
+	;;
 timers-unattended) set -- "$1" --unattended ;;
 simulated-dl2:control) set -- "$1" --output simulated --expect-refusal ;;
 simulated-*) set -- "$1" --source "$source" ;;
+local-stop)
+	model=$(realpath "${OPENDOT_STOP_MODEL:?}")
+	recordings=$(realpath "${OPENDOT_STOP_RECORDINGS:?}")
+	set -- "$1" /model /recordings
+	;;
 wake-light*)
 	model=$(realpath "$3")
 	recordings=$(realpath "$4")
@@ -112,6 +125,7 @@ nice -n 10 docker run --rm --init --pull "${HA_PULL:-missing}" ${HA_CPUS:+--cpus
 	--mount "type=bind,src=$tools,dst=/tools,readonly" \
 	--mount "type=bind,src=$model,dst=/model,readonly" \
 	--mount "type=bind,src=$recordings,dst=/recordings,readonly" \
+	--mount "type=bind,src=$home,dst=/home-assistant,readonly" \
 	--env PYTHONDONTWRITEBYTECODE=1 --env HOME=/tmp \
 	--workdir /tmp --entrypoint nice \
 	"$image" -n "${HA_NICE:-0}" python3 "/tools/$check" /agent "$@"

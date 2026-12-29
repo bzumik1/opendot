@@ -30,7 +30,7 @@ OPENDOT_SATELLITE=1 tools/build-image.sh
 
 The model is never committed. The build fetches it with `tools/wake-word-models.sh --okay-nabu DIR`, which checks the SHA-256 of the model, the licence and the notice, and caches them in the build directory. A hash mismatch or a missing file stops the build. See [wake-word.md](wake-word.md) for the model, its licence and the training data.
 
-With `OPENDOT_WAKE_WORD=local` the four files are called `local.tflite`, `local-LICENSE`, `local-NOTICE` and `local-PROVENANCE.json`, and the stock ones are absent. The build runs `tools/wake-word-models.sh --local`, which refuses a bundle with a source that is not on the allow-list, and compiles the SHA-256, name, phrase and cutoff of that model into the satellite agent. The agent loads no other file under that path. `tools/check-wake-word-image.sh ROOT stock|local|none` checks the files of an unpacked image; `tools/check-observer-image.sh` runs it on the SquashFS.
+With `OPENDOT_WAKE_WORD=local` the four files are called `local.tflite`, `local-LICENSE`, `local-NOTICE` and `local-PROVENANCE.json`, and the stock ones are absent. The build runs `tools/wake-word-models.sh --local`, which refuses a bundle with a source that is not on the allow-list, and compiles the SHA-256, name, phrase and cutoff of that model into the satellite agent. The agent loads no other file under that path. `tools/check-wake-word-image.sh ROOT stock|local|none 0|1` checks the files of an unpacked image, the last argument for the [local stop word](timers-alarms.md#service); `tools/check-observer-image.sh` runs it on the SquashFS.
 
 An image without the option contains none of these files; the build removes stale ones.
 

@@ -14,9 +14,29 @@ use std::{
     mem,
     ops::{Deref, DerefMut},
     os::unix::net::UnixStream,
-    sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::{Duration, Instant},
 };
+
+#[cfg_attr(
+    not(any(
+        feature = "simulated-voice-input",
+        all(feature = "satellite", opendot_ul9)
+    )),
+    allow(dead_code)
+)]
+mod stop;
+
+#[cfg(all(test, feature = "announce", feature = "simulated-voice-input"))]
+pub(crate) use stop::tests as stop_rig;
+#[cfg(any(
+    feature = "simulated-voice-input",
+    all(feature = "satellite", opendot_ul9)
+))]
+pub use stop::{Counters, StopToken, Target};
 
 const PING_REQUEST: u32 = 7;
 const PING_RESPONSE: u32 = 8;
@@ -58,7 +78,8 @@ const DEFAULT_FRAMES: u32 = 94;
 const MAX_LINE: u64 = 64;
 const CLOSE_MARGIN: Duration = Duration::from_millis(250);
 
-pub const COMMANDS: &str = "start [FRAMES], stop, mute on|off|unknown, status, timers, dismiss";
+pub const COMMANDS: &str =
+    "start [FRAMES], stop, mute on|off|unknown, status, timers, dismiss, stop-word";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Supply {
@@ -853,6 +874,8 @@ pub struct Voice {
     #[cfg(feature = "announce")]
     speaker: OnceLock<Arc<dyn Speaker>>,
     timers: OnceLock<Arc<Timers>>,
+    muting: AtomicUsize,
+    stop_counters: OnceLock<Arc<stop::Counters>>,
     closing: OnceLock<Instant>,
     released: Condvar,
 }
@@ -920,6 +943,8 @@ impl Voice {
             #[cfg(feature = "announce")]
             speaker: OnceLock::new(),
             timers: OnceLock::new(),
+            muting: AtomicUsize::new(0),
+            stop_counters: OnceLock::new(),
             closing: OnceLock::new(),
             released: Condvar::new(),
         }
@@ -1252,7 +1277,16 @@ impl Voice {
 
     #[cfg_attr(not(feature = "simulated-voice-input"), allow(dead_code))]
     pub fn listening(&self) -> Option<u64> {
+        self.listens(&self.lock())
+    }
+
+    #[cfg_attr(not(feature = "simulated-voice-input"), allow(dead_code))]
+    pub fn listening_while(&self, epoch: u64, fresh: &dyn Fn() -> bool) -> bool {
         let inner = self.lock();
+        self.listens(&inner) == Some(epoch) && fresh() && self.unannounced()
+    }
+
+    fn listens(&self, inner: &Inner) -> Option<u64> {
         let generation = self.generation();
         let ready = inner.mute() == Mute::Off
             && inner.ring_ready()
@@ -1268,8 +1302,19 @@ impl Voice {
         ready.then_some(inner.epoch.wrapping_add(generation))
     }
 
-    #[cfg_attr(not(feature = "simulated-voice-input"), allow(dead_code))]
+    #[cfg(test)]
     pub fn wake(&self, epoch: u64, phrase: &'static str) -> Result<(), Refused> {
+        self.wake_while(epoch, phrase, &|| true)
+    }
+
+    #[cfg_attr(not(feature = "simulated-voice-input"), allow(dead_code))]
+    pub fn wake_while(
+        &self,
+        epoch: u64,
+        phrase: &'static str,
+        fresh: &dyn Fn() -> bool,
+    ) -> Result<(), Refused> {
+        let still = || fresh() && self.unannounced();
         let inner = self.lock();
         if inner.waiting.is_some()
             || inner.responding
@@ -1280,8 +1325,13 @@ impl Voice {
         {
             return Err(Refused::Outdated);
         }
-        if self.dismiss(Dismissal::WakeWord) {
+        if let Some(timers) = self.timers.get()
+            && timers.dismiss_while(Dismissal::WakeWord, &still)
+        {
             return Err(Refused::Dismissed);
+        }
+        if !still() {
+            return Err(Refused::Outdated);
         }
         self.begin(inner, MAX_FRAMES, Some(phrase))
     }
@@ -1472,7 +1522,7 @@ impl Voice {
     }
 
     pub fn set_mute(&self, mute: Mute) {
-        self.change_mute(|inner| inner.mute = mute);
+        self.change_mute(mute, |inner| inner.mute = mute);
     }
 
     #[cfg(any(
@@ -1481,7 +1531,7 @@ impl Voice {
         all(feature = "ul9-button", opendot_ul9)
     ))]
     pub fn set_switch(&self, mute: Mute) {
-        self.change_mute(|inner| inner.switch = Some(mute));
+        self.change_mute(mute, |inner| inner.switch = Some(mute));
     }
 
     #[cfg(any(
@@ -1650,7 +1700,8 @@ impl Voice {
         }
     }
 
-    fn change_mute(&self, change: impl FnOnce(&mut Inner)) {
+    fn change_mute(&self, to: Mute, change: impl FnOnce(&mut Inner)) {
+        let _announced = (to != Mute::Off).then(|| Announced::new(&self.muting));
         let mut inner = self.lock();
         let before = inner.mute();
         change(&mut inner);
@@ -2330,6 +2381,7 @@ impl Voice {
     }
 
     pub(crate) fn retire_input(&self) {
+        let _announced = Announced::new(&self.muting);
         let mut inner = self.lock();
         if inner.reserved() {
             inner.abort("capture stopped");
@@ -2341,6 +2393,21 @@ impl Voice {
         inner.mute = Mute::Unknown;
         self.gate_timers(&inner);
         inner.epoch += 1;
+    }
+}
+
+struct Announced<'a>(&'a AtomicUsize);
+
+impl<'a> Announced<'a> {
+    fn new(muting: &'a AtomicUsize) -> Self {
+        muting.fetch_add(1, Ordering::SeqCst);
+        Announced(muting)
+    }
+}
+
+impl Drop for Announced<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -2539,6 +2606,10 @@ fn command(voice: &Voice, line: &str) -> Result<(), String> {
                 return Err("no timer rings".into());
             }
         }
+        ["stop-word"] => {
+            eprintln!("stop word: {}", voice.stop_report()?);
+            return Ok(());
+        }
         ["timers"] => {
             let timers = voice.timers.get().ok_or("the timers are off")?;
             eprintln!("timers: {}", timers.describe());
@@ -2554,6 +2625,14 @@ fn command(voice: &Voice, line: &str) -> Result<(), String> {
     Ok(())
 }
 
+impl Voice {
+    pub(crate) fn run_line(&self, line: &str) {
+        if let Err(reason) = command(self, line) {
+            eprintln!("voice: refused, {reason}");
+        }
+    }
+}
+
 pub fn console(voice: &Voice, input: &mut dyn BufRead) {
     let reason = loop {
         let mut line = Vec::new();
@@ -2565,9 +2644,7 @@ pub fn console(voice: &Voice, input: &mut dyn BufRead) {
             Ok(_) => {}
             Err(_) => break "input error",
         }
-        if let Err(reason) = command(voice, &String::from_utf8_lossy(&line)) {
-            eprintln!("voice: refused, {reason}");
-        }
+        voice.run_line(&String::from_utf8_lossy(&line));
     };
     voice.set_mute(Mute::Unknown);
     eprintln!("voice: console closed, {reason}; the mute state is unknown");
@@ -5178,7 +5255,7 @@ pub(crate) mod tests {
                 },
             },
             http_source::tests::Script,
-            speech::Completion,
+            speech::{Completion, Sounding},
         };
         use std::sync::{
             atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
@@ -5196,6 +5273,7 @@ pub(crate) mod tests {
             done: Mutex<Option<Completion>>,
             refuse: Mutex<bool>,
             ids: AtomicU64,
+            sounding: AtomicBool,
         }
 
         impl Fake {
@@ -5216,6 +5294,20 @@ pub(crate) mod tests {
                 }
                 *self.done.lock().unwrap() = Some(done);
                 Ok(self.ids.fetch_add(1, Ordering::SeqCst))
+            }
+
+            fn sounding(&self) -> Option<Sounding> {
+                self.sounding
+                    .load(Ordering::SeqCst)
+                    .then_some(Sounding::Speech(0))
+            }
+
+            fn hush_speech(&self, job: u64, still: &dyn Fn() -> bool) -> bool {
+                if !still() {
+                    return false;
+                }
+                self.calls.lock().unwrap().push(format!("speech {job}"));
+                self.sounding.swap(false, Ordering::SeqCst)
             }
 
             fn hush(&self, id: u64) {
@@ -5328,6 +5420,25 @@ pub(crate) mod tests {
             voice.stop();
             assert!(fake.calls().is_empty());
             expect_silence(&mut client);
+        }
+
+        #[test]
+        fn a_late_end_of_speech_does_not_restart_what_the_stop_word_ended() {
+            let (voice, fake, _, mut client) = speaking();
+            asked(&voice, &mut client);
+            tts_end(&mut client, "url", URL.as_bytes());
+            expect_silence(&mut client);
+            assert_eq!(fake.calls(), ["interrupt", URL]);
+            fake.sounding.store(true, Ordering::SeqCst);
+            let token = voice.stop_target().unwrap();
+            assert!(voice.stop_word(token, Instant::now(), &|| true));
+            assert!(fake.calls().contains(&"speech 0".to_string()));
+            assert!(client.expect(RUN_REQUEST).is_empty());
+            tts_end(&mut client, "url", URL.as_bytes());
+            event(&mut client, EVENT_RUN_END);
+            wait_phase(&voice, "idle");
+            expect_silence(&mut client);
+            assert!(!fake.calls().contains(&URL.to_string()));
         }
 
         #[test]

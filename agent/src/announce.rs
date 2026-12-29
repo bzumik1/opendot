@@ -5,8 +5,8 @@ use crate::{
     chime,
     http_source::{self, Body, Limits, Origin, Refusal},
     output::{Activity, Order, Output, Playback, Transport},
-    pcm::{Attenuated, Format, Sink},
-    speech::{Completion, Speaker},
+    pcm::{Attenuated, Format, Label, Sink},
+    speech::{Completion, Sounding, Speaker},
     timers::{Chimer, Sound, Started},
     wav::{DecodeError, Decoder},
 };
@@ -278,6 +278,7 @@ struct State {
     next_id: u64,
     current: Option<Job>,
     speaking: bool,
+    spoke: Option<u64>,
     deck: deck::Deck,
     closed: bool,
     #[cfg(test)]
@@ -344,6 +345,7 @@ impl Shared {
         let mut state = self.lock();
         if state.current.as_ref().is_some_and(|job| job.id == id) {
             state.speaking = true;
+            state.spoke = Some(id);
             self.publish(&state);
         }
     }
@@ -690,6 +692,42 @@ impl Speaker for Player {
     fn healthy(&self) -> bool {
         self.shared.healthy()
     }
+
+    fn sounding(&self) -> Option<Sounding> {
+        let state = self.shared.lock();
+        match &state.current {
+            Some(job) => {
+                (job.part == Part::Speech && state.speaking && state.spoke == Some(job.id))
+                    .then_some(Sounding::Speech(job.id))
+            }
+            None => state.deck.audible().map(Sounding::Media),
+        }
+    }
+
+    fn hush_speech(&self, job: u64, still: &dyn Fn() -> bool) -> bool {
+        let mut state = self.shared.lock();
+        let speaks = state.speaking
+            && state.spoke == Some(job)
+            && state
+                .current
+                .as_ref()
+                .is_some_and(|current| current.id == job && current.part == Part::Speech)
+            && still();
+        if speaks {
+            self.shared
+                .take(&mut state, |current| current.id == job, Outcome::Stopped);
+        }
+        speaks
+    }
+
+    fn pause_session(&self, session: u64, still: &dyn Fn() -> bool) -> bool {
+        let mut state = self.shared.lock();
+        let paused = state.deck.audible() == Some(session) && still() && state.deck.pause(session);
+        if paused {
+            self.shared.publish(&state);
+        }
+        paused
+    }
 }
 
 #[derive(Clone)]
@@ -723,6 +761,10 @@ impl Task {
         let mut sink = shared.sink.lock().unwrap_or_else(|error| {
             shared.fail_output();
             error.into_inner()
+        });
+        sink.label(match self.job.part {
+            Part::Speech => Label::Speech,
+            Part::Chime => Label::Chime,
         });
         let report = self.run_locked(shared, &mut sink, report);
         if !sink.healthy() {
@@ -2608,6 +2650,103 @@ pub(crate) mod tests {
         let ended = tape.last_before_begin(3);
         assert!(tape.at_begin(3).duration_since(ended) >= Duration::from_millis(40));
         assert_eq!(tape.count(&Mark::Discard), 0);
+        h.player.stop();
+        wait_media_idle(&h.player);
+    }
+
+    fn sounds(player: &Player) -> Sounding {
+        let started = Instant::now();
+        loop {
+            if let Some(sounding) = player.sounding() {
+                return sounding;
+            }
+            assert!(started.elapsed() < Duration::from_secs(4), "silent");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn only_the_named_session_is_paused() {
+        let addr = serve_twice(live, spoken);
+        let (h, tape) = taped(addr);
+        h.player.play(&url(addr), Order::now()).unwrap();
+        tape.wait_for_begins(1);
+        let Sounding::Media(session) = sounds(&h.player) else {
+            panic!("not media");
+        };
+        assert!(!h.player.pause_session(session + 1, &|| true));
+        assert!(!h.player.hush_speech(session, &|| true));
+        let refused = || {
+            assert!(h.player.shared.state.try_lock().is_err());
+            false
+        };
+        assert!(!h.player.pause_session(session, &refused));
+        assert_eq!(h.player.sounding(), Some(Sounding::Media(session)));
+        assert!(h.player.pause_session(session, &|| true));
+        assert_eq!(h.player.sounding(), None);
+        assert!(!h.player.pause_session(session, &|| true));
+        h.player.stop();
+        wait_media_idle(&h.player);
+    }
+
+    #[test]
+    fn only_the_named_speech_is_hushed() {
+        let addr = serve_twice(live, live);
+        let (h, _) = taped(addr);
+        let reply = ticket();
+        let job = h
+            .player
+            .speak(&[&url(addr)], Order::now(), reply.completion())
+            .unwrap();
+        assert_eq!(sounds(&h.player), Sounding::Speech(job));
+        assert!(!h.player.hush_speech(job + 1, &|| true));
+        assert!(!h.player.pause_session(job, &|| true));
+        let refused = || {
+            assert!(h.player.shared.state.try_lock().is_err());
+            false
+        };
+        assert!(!h.player.hush_speech(job, &refused));
+        assert_eq!(h.player.sounding(), Some(Sounding::Speech(job)));
+        assert!(h.player.hush_speech(job, &|| true));
+        assert!(!played(&reply));
+        assert!(!h.player.hush_speech(job, &|| true));
+    }
+
+    #[test]
+    fn a_job_that_replaces_a_speech_is_not_audible_before_it_plays() {
+        let addr = serve_twice(live, live);
+        let (h, _) = taped(addr);
+        let first = ticket();
+        let job = h
+            .player
+            .speak(&[&url(addr)], Order::now(), first.completion())
+            .unwrap();
+        assert_eq!(sounds(&h.player), Sounding::Speech(job));
+        let next = h.player.replace(Part::Speech).unwrap().id;
+        assert!(h.player.shared.lock().speaking);
+        assert_eq!(h.player.sounding(), None);
+        assert!(!h.player.hush_speech(next, &|| true));
+        h.player.shared.started(next);
+        assert_eq!(h.player.sounding(), Some(Sounding::Speech(next)));
+        h.player.stop();
+    }
+
+    #[test]
+    fn a_session_that_replaces_another_is_not_audible_before_it_plays() {
+        let addr = serve_twice(live, live);
+        let (h, tape) = taped(addr);
+        h.player.play(&url(addr), Order::now()).unwrap();
+        tape.wait_for_begins(1);
+        let Sounding::Media(session) = sounds(&h.player) else {
+            panic!("not media");
+        };
+        {
+            let mut state = h.player.shared.lock();
+            state.deck.replaced();
+            assert!(state.deck.sounding);
+            assert_eq!(state.deck.audible(), None);
+        }
+        assert!(!h.player.pause_session(session + 1, &|| true));
         h.player.stop();
         wait_media_idle(&h.player);
     }

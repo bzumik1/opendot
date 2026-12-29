@@ -1,10 +1,11 @@
 use crate::{
+    alarms,
     proto::{Fields, FrameError, Message, Value},
-    timer_state::{Rang, Saved, Snapshot, Store},
+    timer_state::{Done, Rang, Saved, Snapshot, Stamp, Store},
 };
 use std::{
     collections::VecDeque,
-    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError},
     thread,
     time::{Duration, Instant},
 };
@@ -184,6 +185,11 @@ impl Light {
     }
 }
 
+fn ringing_light(since: Instant, now: Instant) -> Light {
+    let steps = now.saturating_duration_since(since).as_millis() / LIGHT_STEP.as_millis();
+    Light::Ringing((steps % u128::from(LIGHT_STEPS)) as u8)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Ticked {
     pub rang: usize,
@@ -346,6 +352,18 @@ impl Book {
 
     pub fn dismiss(&mut self) -> usize {
         let ringing = std::mem::take(&mut self.ringing);
+        self.dismissed(ringing)
+    }
+
+    pub fn dismiss_before(&mut self, instant: Instant) -> usize {
+        let (old, newer) = std::mem::take(&mut self.ringing)
+            .into_iter()
+            .partition(|ringing| ringing.since < instant);
+        self.ringing = newer;
+        self.dismissed(old)
+    }
+
+    fn dismissed(&mut self, ringing: Vec<Ringing>) -> usize {
         let count = ringing.len();
         for ringing in ringing {
             self.forget(ringing.id);
@@ -354,6 +372,10 @@ impl Book {
             self.revision += 1;
         }
         count
+    }
+
+    fn ringing_since(&self) -> Option<Instant> {
+        self.ringing.iter().map(|ringing| ringing.since).min()
     }
 
     pub fn next(&self) -> Option<Instant> {
@@ -367,9 +389,8 @@ impl Book {
     }
 
     pub fn light(&self, now: Instant) -> Light {
-        if let Some(since) = self.ringing.iter().map(|ringing| ringing.since).min() {
-            let steps = now.saturating_duration_since(since).as_millis() / LIGHT_STEP.as_millis();
-            return Light::Ringing((steps % u128::from(LIGHT_STEPS)) as u8);
+        if let Some(since) = self.ringing_since() {
+            return ringing_light(since, now);
         }
         let nearest = self
             .timers
@@ -475,6 +496,16 @@ pub enum Dismissal {
     #[cfg_attr(not(feature = "simulated-voice-input"), allow(dead_code))]
     WakeWord,
     Console,
+    #[cfg_attr(
+        not(any(
+            feature = "simulated-voice-input",
+            all(feature = "satellite", opendot_ul9)
+        )),
+        allow(dead_code)
+    )]
+    StopWord,
+    #[cfg_attr(not(test), allow(dead_code))]
+    TopTap,
     Button,
 }
 
@@ -484,12 +515,17 @@ impl Dismissal {
             Self::Action => "the Action button",
             Self::WakeWord => "the wake word",
             Self::Console => "a command",
+            Self::StopWord => "the Stop word",
+            Self::TopTap => "a tap on top",
             Self::Button => "the button in Home Assistant",
         }
     }
 
     fn needs_notice(self) -> bool {
-        matches!(self, Self::Action | Self::WakeWord)
+        matches!(
+            self,
+            Self::Action | Self::WakeWord | Self::StopWord | Self::TopTap
+        )
     }
 
     fn acknowledged(self) -> bool {
@@ -518,8 +554,21 @@ struct Call {
     turn: u64,
 }
 
+struct Alarms {
+    book: alarms::Book,
+    saved: u64,
+    refresh: Option<Instant>,
+    newest: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stale;
+
+pub type Answer = Box<dyn FnOnce(Result<(), &'static str>) + Send>;
+
 struct State {
     book: Book,
+    alarms: Option<Alarms>,
     saved: u64,
     open: bool,
     melody: Option<Melody>,
@@ -533,8 +582,20 @@ struct State {
 }
 
 impl State {
+    fn is_ringing(&self) -> bool {
+        self.book.is_ringing() || self.alarms.as_ref().is_some_and(|a| a.book.is_ringing())
+    }
+
+    fn light(&self, now: Instant) -> Light {
+        let alarm = self.alarms.as_ref().and_then(|a| a.book.ringing_since());
+        match alarm.into_iter().chain(self.book.ringing_since()).min() {
+            Some(since) => ringing_light(since, now),
+            None => self.book.light(now),
+        }
+    }
+
     fn cue(&mut self, sound: Sound, life: Duration, now: Instant) {
-        if self.open && !self.book.is_ringing() {
+        if self.open && !self.is_ringing() {
             self.cue = Some(Cue {
                 sound,
                 next: now,
@@ -551,9 +612,10 @@ impl State {
         self.chiming.take()
     }
 
-    fn advance(&mut self, now: Instant) -> Ticked {
+    fn advance(&mut self, now: Instant) -> (Ticked, alarms::Ticked) {
         let ticked = self.book.tick(now);
-        if !self.book.is_ringing() {
+        let alarms = self.alarms.as_mut().map(|a| a.book.tick(now));
+        if !self.is_ringing() {
             if self.melody.take().is_some() {
                 self.refused = false;
             }
@@ -570,7 +632,7 @@ impl State {
             self.cue = None;
             self.refused = false;
         }
-        ticked
+        (ticked, alarms.unwrap_or_default())
     }
 
     fn wanted(&self, now: Instant) -> Option<Call> {
@@ -627,7 +689,14 @@ impl State {
         let melody = self.melody.as_ref().map(|melody| melody.next);
         let cue = self.cue.as_ref().map(|cue| cue.next);
         let sound = melody.or(cue).filter(|_| sounds);
-        let times = [self.book.next(), sound, self.refresh];
+        let alarm = self.alarms.as_ref();
+        let times = [
+            self.book.next(),
+            sound,
+            self.refresh,
+            alarm.and_then(|a| a.book.next()),
+            alarm.and_then(|a| a.refresh),
+        ];
         times.into_iter().flatten().min()
     }
 }
@@ -645,21 +714,21 @@ pub struct Timers {
     chimer: Option<Arc<dyn Chimer>>,
     busy: Busy,
     store: Option<Store>,
+    alarm_store: OnceLock<alarms::Store>,
 }
 
 impl Timers {
     pub fn start(parts: Parts) -> Result<Arc<Self>, String> {
-        let now = Instant::now();
-        let book = parts.store.as_ref().and_then(Store::load).map(|(saved, elapsed)| {
+        let book = parts.store.as_ref().and_then(Store::load).map(|(saved, age)| {
             let before = saved.timers.len() + saved.ringing.len();
-            let known = elapsed.unwrap_or_default();
-            let book = Book::restore(parts.limit, saved, known, now);
+            let known = age.elapsed.unwrap_or_default();
+            let book = Book::restore(parts.limit, saved, known, age.at);
             let (running, paused, ringing) = book.counts();
             let missed = before.saturating_sub(running + paused + ringing);
             eprintln!(
                 "timers: restored {running} running, {paused} paused and {ringing} ringing timers, {missed} ended too long ago"
             );
-            if elapsed.is_none() && running + ringing > 0 {
+            if age.elapsed.is_none() && running + ringing > 0 {
                 eprintln!("timers: no clock tells how long the device was off, the timers may end late");
             }
             book
@@ -667,6 +736,7 @@ impl Timers {
         let timers = Arc::new(Self {
             state: Mutex::new(State {
                 book: book.unwrap_or_else(|| Book::new(parts.limit)),
+                alarms: None,
                 saved: 0,
                 open: false,
                 melody: None,
@@ -682,6 +752,7 @@ impl Timers {
             chimer: parts.chimer,
             busy: parts.busy,
             store: parts.store,
+            alarm_store: OnceLock::new(),
         });
         let worker = Arc::clone(&timers);
         thread::Builder::new()
@@ -695,18 +766,153 @@ impl Timers {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    pub fn enable_alarms(&self, store: Option<alarms::Store>, limit: Duration) {
+        let loaded = store.as_ref().and_then(alarms::Store::load);
+        let restored = loaded.is_some();
+        let book = match loaded {
+            Some((saved, age)) => {
+                let known = age.elapsed.unwrap_or_default();
+                let (book, ticked) = alarms::Book::restore(limit, saved, known, age.at);
+                let (armed, ringing) = book.counts();
+                eprintln!(
+                    "alarms: restored {armed} armed and {ringing} ringing alarms, {} ended too long ago",
+                    ticked.dropped
+                );
+                if age.elapsed.is_none() && armed > 0 {
+                    eprintln!(
+                        "alarms: no clock tells how long the device was off, the alarms may ring late until the next sync"
+                    );
+                }
+                book
+            }
+            None => alarms::Book::new(limit),
+        };
+        let mut state = self.lock();
+        if let Some(store) = store {
+            let _ = self.alarm_store.set(store);
+        }
+        state.alarms = Some(Alarms {
+            saved: if restored { 0 } else { book.revision() },
+            book,
+            refresh: None,
+            newest: 0,
+        });
+        drop(state);
+        self.changed.notify_all();
+    }
+
+    #[cfg(test)]
+    pub fn has_alarms(&self) -> bool {
+        self.lock().alarms.is_some()
+    }
+
+    pub fn alarm(
+        &self,
+        client: u64,
+        call: alarms::Call,
+        answer: Option<Answer>,
+    ) -> Result<(), Stale> {
+        let now = Instant::now();
+        let stamp = Stamp::now();
+        let refuse = |answer: Option<Answer>, reason| {
+            if let Some(answer) = answer {
+                answer(Err(reason));
+            }
+            Ok(())
+        };
+        let mut state = self.lock();
+        if state.closed {
+            drop(state);
+            return refuse(answer, "the device is stopping");
+        }
+        let Some(alarms) = state.alarms.as_mut() else {
+            drop(state);
+            return refuse(answer, "alarms are off");
+        };
+        if client < alarms.newest {
+            return Err(Stale);
+        }
+        let full = self
+            .alarm_store
+            .get()
+            .is_some_and(|store| store.keeper.full());
+        if answer.is_some() && full {
+            drop(state);
+            eprintln!(
+                "alarms: {} refused, too many calls wait for the disk",
+                call.verb()
+            );
+            return refuse(answer, "too many calls wait for the disk");
+        }
+        let ticked = match alarms.book.apply(&call, now) {
+            Ok(ticked) => ticked,
+            Err(reason) => {
+                drop(state);
+                eprintln!("alarms: {} refused, {reason}", call.verb());
+                return refuse(answer, reason);
+            }
+        };
+        alarms.newest = client;
+        let (armed, ringing) = alarms.book.counts();
+        let unsaved = if call.clears() {
+            "cleared, not saved"
+        } else {
+            "armed, not saved"
+        };
+        let done = answer.map(|answer| -> Done {
+            Box::new(move |saved| {
+                answer(if saved { Ok(()) } else { Err(unsaved) });
+            })
+        });
+        let ready = match self.alarm_store.get() {
+            Some(store) => {
+                let revision = alarms.book.revision();
+                let text = alarms.book.encode(&stamp, now);
+                alarms.saved = revision;
+                match store.keeper.put_then(text, revision, done) {
+                    Ok(()) => {
+                        alarms.refresh = (armed + ringing > 0).then(|| now + REFRESH);
+                        None
+                    }
+                    Err(done) => done,
+                }
+            }
+            None => done,
+        };
+        drop(state);
+        self.changed.notify_all();
+        if ticked.rang > 0 {
+            eprintln!("alarms: {} ring at a sync", ticked.rang);
+        }
+        if ticked.dropped > 0 {
+            eprintln!("alarms: {} dropped as too old", ticked.dropped);
+        }
+        eprintln!("alarms: {}; {armed} armed, {ringing} ringing", call.verb());
+        if let Some(done) = ready {
+            done(true);
+        }
+        Ok(())
+    }
+
     fn run(&self) {
         let mut state = self.lock();
         while !state.closed {
             let now = Instant::now();
-            let ticked = state.advance(now);
+            let (ticked, alarms) = state.advance(now);
             if ticked.rang > 0 {
                 eprintln!("timers: {} finished", ticked.rang);
             }
             if ticked.expired > 0 {
                 eprintln!("timers: {} rang unattended to the limit", ticked.expired);
             }
+            if alarms.rang > 0 {
+                eprintln!("alarms: {} ring", alarms.rang);
+            }
+            if alarms.expired > 0 {
+                eprintln!("alarms: {} rang unattended to the limit", alarms.expired);
+            }
             self.save(&mut state, now, false);
+            self.save_alarms(&mut state, now, false);
             let wanted = state.wanted(now).filter(|_| self.chimer.is_some());
             if let Some(call) = wanted {
                 drop(state);
@@ -742,6 +948,7 @@ impl Timers {
             };
         }
         self.save(&mut state, Instant::now(), true);
+        self.save_alarms(&mut state, Instant::now(), true);
         state.done = true;
         self.changed.notify_all();
     }
@@ -773,6 +980,25 @@ impl Timers {
         state.refresh = (state.book.counts().0 > 0).then(|| now + REFRESH);
     }
 
+    fn save_alarms(&self, state: &mut State, now: Instant, last: bool) {
+        let (Some(store), Some(alarms)) = (self.alarm_store.get(), state.alarms.as_mut()) else {
+            return;
+        };
+        let revision = alarms.book.revision();
+        let changed = alarms.saved != revision;
+        let due = alarms.refresh.is_some_and(|at| last || at <= now);
+        if !changed && !due {
+            return;
+        }
+        if changed || !store.keeper.failing() {
+            let text = alarms.book.encode(&Stamp::now(), now);
+            store.keeper.put(text, revision);
+        }
+        alarms.saved = revision;
+        let (armed, ringing) = alarms.book.counts();
+        alarms.refresh = (armed + ringing > 0).then(|| now + REFRESH);
+    }
+
     fn hush(&self, id: Option<u64>) {
         if let (Some(chimer), Some(id)) = (&self.chimer, id) {
             chimer.silence(id);
@@ -786,9 +1012,9 @@ impl Timers {
         if state.closed {
             return;
         }
-        let rang = state.book.is_ringing();
+        let rang = state.is_ringing();
         let outcome = state.book.apply(event, now);
-        let silent = rang && !state.book.is_ringing();
+        let silent = rang && !state.is_ringing();
         let hushed = if silent { state.mute() } else { None };
         if let Ok(Some(sound)) = outcome {
             state.cue(sound, CUE_LIFE, now);
@@ -824,29 +1050,63 @@ impl Timers {
     }
 
     pub fn dismiss(&self, by: Dismissal) -> bool {
+        self.dismiss_if(by, None, &|| true)
+    }
+
+    #[cfg_attr(not(feature = "simulated-voice-input"), allow(dead_code))]
+    pub fn dismiss_while(&self, by: Dismissal, still: &dyn Fn() -> bool) -> bool {
+        self.dismiss_if(by, None, still)
+    }
+
+    pub fn dismiss_before(
+        &self,
+        by: Dismissal,
+        instant: Instant,
+        still: &dyn Fn() -> bool,
+    ) -> bool {
+        self.dismiss_if(by, Some(instant), still)
+    }
+
+    fn dismiss_if(&self, by: Dismissal, before: Option<Instant>, still: &dyn Fn() -> bool) -> bool {
         let mut state = self.lock();
-        if state.closed || (by.needs_notice() && !state.open) {
+        if state.closed || (by.needs_notice() && !state.open) || !still() {
             return false;
         }
-        let count = state.book.dismiss();
-        if count == 0 {
+        let timers = match before {
+            Some(instant) => state.book.dismiss_before(instant),
+            None => state.book.dismiss(),
+        };
+        let alarms = state.alarms.as_mut().map_or(0, |a| a.book.dismiss(before));
+        if timers + alarms == 0 {
             return false;
         }
-        let hushed = state.mute();
-        if by.acknowledged() {
-            state.cue(Sound::Ack, ACK_LIFE, Instant::now());
+        let now = Instant::now();
+        if alarms > 0 {
+            self.save_alarms(&mut state, now, false);
+        }
+        let mut hushed = None;
+        if !state.is_ringing() {
+            hushed = state.mute();
+            if by.acknowledged() {
+                state.cue(Sound::Ack, ACK_LIFE, now);
+            }
         }
         drop(state);
         self.changed.notify_all();
         self.hush(hushed);
-        eprintln!("timers: {count} dismissed by {}", by.name());
+        if timers > 0 {
+            eprintln!("timers: {timers} dismissed by {}", by.name());
+        }
+        if alarms > 0 {
+            eprintln!("alarms: {alarms} dismissed by {}", by.name());
+        }
         true
     }
 
     pub fn light(&self, now: Instant) -> Light {
         let state = self.lock();
         if state.open && !state.closed {
-            state.book.light(now)
+            state.light(now)
         } else {
             Light::None
         }
@@ -854,13 +1114,19 @@ impl Timers {
 
     pub fn describe(&self) -> String {
         let light = self.light(Instant::now());
-        let (running, paused, ringing) = self.lock().book.counts();
+        let state = self.lock();
+        let (running, paused, ringing) = state.book.counts();
+        let alarms = state.alarms.as_ref().map(|a| a.book.counts());
+        drop(state);
         let light = match light {
             Light::None => "no light".to_string(),
             Light::Countdown(modules) => format!("countdown {modules} of {LIGHT_MODULES}"),
             Light::Ringing(_) => "ringing light".to_string(),
         };
-        format!("{running} running, {paused} paused, {ringing} ringing, {light}")
+        let alarms = alarms.map_or_else(String::new, |(armed, ringing)| {
+            format!("; alarms: {armed} armed, {ringing} ringing")
+        });
+        format!("{running} running, {paused} paused, {ringing} ringing, {light}{alarms}")
     }
 
     pub fn close(&self) {
@@ -880,10 +1146,15 @@ impl Timers {
             .unwrap_or_else(PoisonError::into_inner);
         let done = state.done;
         drop(state);
-        if let Some(store) = &self.store {
-            store.close(deadline);
-        }
-        done
+        let timers = self
+            .store
+            .as_ref()
+            .is_none_or(|store| store.close(deadline));
+        let alarms = self
+            .alarm_store
+            .get()
+            .is_none_or(|store| store.keeper.close(deadline));
+        done && timers && alarms
     }
 }
 
@@ -1320,6 +1591,42 @@ pub(crate) mod tests {
         (timers, chimer)
     }
 
+    #[test]
+    fn a_call_that_changes_nothing_neither_writes_nor_postpones_the_checkpoint() {
+        use std::os::unix::fs::MetadataExt;
+        let directory = crate::timer_state::tests::Directory::new();
+        let file = directory.0.join("alarms.json");
+        let (timers, _) = service(LIMIT);
+        timers.enable_alarms(
+            Some(alarms::Store::open(file.clone()).unwrap()),
+            alarms::LIMIT,
+        );
+        let now = 1_800_000_000;
+        let call = |call| {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let answer: Answer = Box::new(move |result| sender.send(result).unwrap());
+            timers.alarm(1, call, Some(answer)).unwrap();
+            receiver
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+        };
+        let checkpoint = || timers.lock().alarms.as_ref().unwrap().refresh.unwrap();
+        call(alarms::Call::Set {
+            id: "a".into(),
+            due: now + 1000,
+            now,
+            name: String::new(),
+        });
+        let (first, written) = (checkpoint(), std::fs::metadata(&file).unwrap().ino());
+        thread::sleep(Duration::from_millis(20));
+        call(alarms::Call::Time { now });
+        timers.alarm(1, alarms::Call::Time { now }, None).unwrap();
+        assert_eq!(checkpoint(), first);
+        assert_eq!(std::fs::metadata(&file).unwrap().ino(), written);
+        timers.close();
+    }
+
     fn ringing(timers: &Timers) -> usize {
         timers.lock().book.counts().2
     }
@@ -1408,6 +1715,51 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn only_what_rang_before_the_instant_is_dismissed() {
+        let (timers, chimer) = service(LIMIT);
+        timers.gate(true);
+        timers.receive(event(Kind::Finished, "a", 0));
+        wait("the melody", || chimer.sounds().len() == 1);
+        thread::sleep(Duration::from_millis(5));
+        let between = Instant::now();
+        thread::sleep(Duration::from_millis(5));
+        timers.receive(event(Kind::Finished, "b", 0));
+        assert_eq!(ringing(&timers), 2);
+        assert!(timers.dismiss_before(Dismissal::StopWord, between, &|| true));
+        assert_eq!(ringing(&timers), 1);
+        assert!(matches!(timers.light(Instant::now()), Light::Ringing(_)));
+        assert!(!timers.dismiss_before(Dismissal::TopTap, between, &|| true));
+        let refused = || {
+            assert!(timers.state.try_lock().is_err());
+            false
+        };
+        assert!(!timers.dismiss_before(Dismissal::StopWord, Instant::now(), &refused));
+        assert!(!chimer.sounds().contains(&Sound::Ack));
+        assert!(timers.dismiss_before(Dismissal::StopWord, Instant::now(), &|| true));
+        wait("the acknowledgement", || {
+            chimer.sounds().contains(&Sound::Ack)
+        });
+        assert_eq!(ringing(&timers), 0);
+        end(&timers);
+    }
+
+    #[test]
+    fn nothing_that_started_ringing_later_is_dismissed() {
+        let (timers, _chimer) = service(LIMIT);
+        timers.gate(true);
+        timers.receive(event(Kind::Started, "c", 500));
+        let spoken = Instant::now();
+        thread::sleep(Duration::from_millis(5));
+        timers.receive(event(Kind::Finished, "a", 0));
+        assert!(!timers.dismiss_before(Dismissal::StopWord, spoken, &|| true));
+        assert_eq!(ringing(&timers), 1);
+        assert_eq!(timers.lock().book.counts().0, 1);
+        timers.gate(false);
+        assert!(!timers.dismiss_before(Dismissal::StopWord, Instant::now(), &|| true));
+        end(&timers);
+    }
+
+    #[test]
     fn a_refused_melody_is_retried() {
         let (timers, chimer) = service(LIMIT);
         chimer.refuse.store(true, Ordering::SeqCst);
@@ -1422,6 +1774,7 @@ pub(crate) mod tests {
     fn state(now: Instant) -> State {
         let mut state = State {
             book: Book::new(LIMIT),
+            alarms: None,
             saved: 0,
             open: true,
             melody: None,

@@ -429,7 +429,25 @@ mod tests {
     }
 
     fn options(wake_word: Option<PathBuf>, speech: Vec<PathBuf>) -> Options {
-        Options { wake_word, speech }
+        Options {
+            wake_word,
+            speech,
+            ..Options::default()
+        }
+    }
+
+    #[test]
+    fn the_console_passes_on_the_timer_commands() {
+        let profile = super::super::satellite_profile("simulated-satellite").unwrap();
+        let built = simulated_satellite(profile, &options(None, Vec::new())).unwrap();
+        let (timers, _) = crate::timers::tests::service(crate::timers::RING_LIMIT);
+        assert!(built.voice.set_timers(Arc::clone(&timers)));
+        let finished = crate::timers::tests::message(3, "a", "", 0, 0, false);
+        timers.receive(crate::timers::decode(&finished).unwrap().unwrap());
+        assert!(timers.describe().contains("1 ringing"));
+        (built.console)(&mut "timers\ndismiss\n".as_bytes());
+        assert!(timers.describe().contains("0 ringing"));
+        timers.close();
     }
 
     struct Rig {

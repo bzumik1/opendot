@@ -168,6 +168,7 @@ pub fn build(
     tuning: Tuning,
     output: Arc<Output>,
     voice: Option<Arc<Voice>>,
+    tap: crate::OutputTap,
 ) -> Result<Arc<Player>, Failure> {
     use crate::{
         speaker::Speaker,
@@ -178,7 +179,7 @@ pub fn build(
     let speaker = Tone::new(tuning, ceiling, Arc::clone(&output), processor())
         .and_then(|tone| Speaker::new(Hardware::production()?, tone))
         .map_err(Failure::Unavailable)?;
-    crate::player_with_sink(sources, media, Box::new(speaker), output, voice, true)
+    crate::player_with_sink(sources, media, Box::new(speaker), output, voice, true, tap)
         .map_err(Failure::Unbuildable)
 }
 
@@ -190,6 +191,7 @@ pub fn build(
     _tuning: Tuning,
     _output: Arc<Output>,
     _voice: Option<Arc<Voice>>,
+    _tap: crate::OutputTap,
 ) -> Result<Arc<Player>, Failure> {
     Err(Failure::Unbuildable(
         "this build has no ALSA backend for --output speaker".into(),
@@ -206,6 +208,7 @@ pub fn install(setup: Setup, voice: &Arc<Voice>) -> Result<Installed, String> {
         tuning,
         Arc::clone(&output),
         Some(Arc::clone(voice)),
+        None,
     );
     installed(built, output, in_use)
 }

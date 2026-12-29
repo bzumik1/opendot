@@ -1,0 +1,116 @@
+blueprint:
+  name: OpenDot next alarm
+  description: >-
+    Keeps one alarm on an OpenDot speaker at the next time of an entity. The
+    speaker rings it on its own, also without a connection.
+  domain: automation
+  input:
+    alarm_time:
+      name: Time of the alarm
+      description: A date and time helper, or a sensor with a timestamp such as the next alarm of a phone.
+      selector:
+        entity:
+          filter:
+            - domain: input_datetime
+            - domain: sensor
+              device_class: timestamp
+    device_name:
+      name: ESPHome name of the speaker
+      description: The first part of its actions, for example opendot_kitchen for esphome.opendot_kitchen_alarm_set.
+      selector:
+        text:
+    device_entity:
+      name: Any entity of the speaker
+      description: Used to send the alarm again when the speaker returns.
+      selector:
+        entity:
+          filter:
+            - integration: esphome
+    enabled:
+      name: Switch
+      description: Optional. The alarm is cleared while it is off.
+      default: []
+      selector:
+        entity:
+          filter:
+            - domain: input_boolean
+            - domain: switch
+    alarm_name:
+      name: Name of the alarm
+      default: Alarm
+      selector:
+        text:
+
+mode: queued
+max: 10
+
+triggers:
+  - trigger: state
+    entity_id: !input alarm_time
+  - trigger: state
+    entity_id: !input alarm_time
+    to:
+      - unknown
+      - unavailable
+    for:
+      minutes: 10
+  - trigger: state
+    entity_id: !input enabled
+  - trigger: state
+    entity_id: !input device_entity
+    from: unavailable
+  - trigger: homeassistant
+    event: start
+  - trigger: time_pattern
+    minutes: "/10"
+
+actions:
+  - variables:
+      source: !input alarm_time
+      switch: !input enabled
+      device: !input device_name
+      title: !input alarm_name
+      alarm: "{{ this.entity_id if this.entity_id | length <= 64 else this.entity_id | md5 }}"
+      current: "{{ now().timestamp() | int }}"
+  - variables:
+      upcoming: >-
+        {% set found = states[source] %}
+        {% if found is none or found.state in ['unknown', 'unavailable', ''] %}
+          0
+        {% elif found.domain != 'input_datetime' %}
+          {{ as_timestamp(found.state, 0) | int }}
+        {% elif not found.attributes.has_time %}
+          0
+        {% elif found.attributes.has_date %}
+          {{ found.attributes.timestamp | int }}
+        {% else %}
+          {% set at = today_at(found.state) %}
+          {% if at.timestamp() <= current %}
+            {% set at = at + timedelta(days=1) %}
+          {% endif %}
+          {{ at.timestamp() | int }}
+        {% endif %}
+  - variables:
+      due: "{{ upcoming - current >= 1 and upcoming - current <= 604800 }}"
+      known: "{{ upcoming > 0 }}"
+      switched_off: "{{ switch is string and is_state(switch, 'off') }}"
+      gone: "{{ states[source] is none or now().timestamp() - states[source].last_changed.timestamp() >= 600 }}"
+  - choose:
+      - conditions: "{{ switched_off or (known and not due) or (not known and gone) }}"
+        sequence:
+          - action: "esphome.{{ device }}_alarm_clear"
+            data:
+              alarm_id: "{{ alarm }}"
+              now: "{{ current }}"
+      - conditions: "{{ due }}"
+        sequence:
+          - action: "esphome.{{ device }}_alarm_set"
+            data:
+              alarm_id: "{{ alarm }}"
+              due: "{{ upcoming }}"
+              now: "{{ current }}"
+              name: "{{ title }}"
+    default:
+      - action: "esphome.{{ device }}_alarm_time"
+        data:
+          now: "{{ current }}"

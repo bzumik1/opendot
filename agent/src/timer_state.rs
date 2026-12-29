@@ -1,10 +1,11 @@
 use crate::timers::{MAX_RINGING, MAX_TIMERS, clean_name, valid_id};
 use std::{
+    ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions},
     io::{self, ErrorKind, Read, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -17,6 +18,7 @@ const BOOT_ID: &str = "/proc/sys/kernel/random/boot_id";
 const PLAUSIBLE_MS: u64 = 1_767_225_600_000;
 const PAUSE: Duration = Duration::from_secs(1);
 const FLUSH: Duration = Duration::from_secs(1);
+pub const MAX_WAITING: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Saved {
@@ -48,9 +50,20 @@ pub struct Stamp {
 }
 
 impl Stamp {
+    fn boot() -> &'static str {
+        static BOOT: OnceLock<String> = OnceLock::new();
+        BOOT.get_or_init(|| {
+            let boot = fs::read_to_string(BOOT_ID).unwrap_or_default();
+            let boot = boot.trim();
+            if valid_boot(boot) {
+                boot.to_string()
+            } else {
+                String::new()
+            }
+        })
+    }
+
     pub fn now() -> Self {
-        let boot = fs::read_to_string(BOOT_ID).unwrap_or_default();
-        let boot = boot.trim();
         let mut time = libc::timespec {
             tv_sec: 0,
             tv_nsec: 0,
@@ -68,11 +81,7 @@ impl Stamp {
             .and_then(|wall| u64::try_from(wall.as_millis()).ok())
             .filter(|wall| *wall >= PLAUSIBLE_MS);
         Self {
-            boot: if valid_boot(boot) {
-                boot.to_string()
-            } else {
-                String::new()
-            },
+            boot: Self::boot().to_string(),
             clock_ms,
             wall_ms,
         }
@@ -91,11 +100,26 @@ impl Stamp {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct Age {
+    pub elapsed: Option<Duration>,
+    pub at: Instant,
+}
+
+impl Age {
+    pub(crate) fn of(saved: &Stamp) -> Self {
+        Self {
+            elapsed: Stamp::now().since(saved),
+            at: Instant::now(),
+        }
+    }
+}
+
 fn valid_boot(boot: &str) -> bool {
     boot.len() <= MAX_BOOT && boot.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-')
 }
 
-fn quote(out: &mut String, text: &str) {
+pub(crate) fn quote(out: &mut String, text: &str) {
     out.push('"');
     for c in text.chars() {
         match c {
@@ -108,16 +132,22 @@ fn quote(out: &mut String, text: &str) {
     out.push('"');
 }
 
-pub fn encode(stamp: &Stamp, snapshot: &Snapshot) -> String {
+pub(crate) fn header(version: u64, stamp: &Stamp) -> String {
     let wall = stamp
         .wall_ms
         .map_or_else(|| "null".into(), |wall| wall.to_string());
-    let mut out = format!("{{\"version\":{VERSION},\"boot\":");
+    let mut out = format!("{{\"version\":{version},\"boot\":");
     quote(&mut out, &stamp.boot);
     out.push_str(&format!(
-        ",\"clock_ms\":{},\"wall_ms\":{wall},\"timers\":[",
+        ",\"clock_ms\":{},\"wall_ms\":{wall}",
         stamp.clock_ms
     ));
+    out
+}
+
+pub fn encode(stamp: &Stamp, snapshot: &Snapshot) -> String {
+    let mut out = header(VERSION, stamp);
+    out.push_str(",\"timers\":[");
     for (index, timer) in snapshot.timers.iter().enumerate() {
         out.push_str(if index == 0 { "{\"id\":" } else { ",{\"id\":" });
         quote(&mut out, &timer.id);
@@ -141,7 +171,7 @@ pub fn encode(stamp: &Stamp, snapshot: &Snapshot) -> String {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum Json {
+pub(crate) enum Json {
     Null,
     Bool(bool),
     Number(u64),
@@ -304,7 +334,10 @@ impl Parser<'_> {
     }
 }
 
-fn fields<const N: usize>(json: Json, names: [&str; N]) -> Result<[Json; N], &'static str> {
+pub(crate) fn fields<const N: usize>(
+    json: Json,
+    names: [&str; N],
+) -> Result<[Json; N], &'static str> {
     let Json::Object(fields) = json else {
         return Err("an object is missing");
     };
@@ -322,21 +355,21 @@ fn fields<const N: usize>(json: Json, names: [&str; N]) -> Result<[Json; N], &'s
     Ok(found)
 }
 
-fn number(json: &Json) -> Result<u64, &'static str> {
+pub(crate) fn number(json: &Json) -> Result<u64, &'static str> {
     match json {
         Json::Number(number) => Ok(*number),
         _ => Err("a number is missing"),
     }
 }
 
-fn text(json: Json) -> Result<String, &'static str> {
+pub(crate) fn text(json: Json) -> Result<String, &'static str> {
     match json {
         Json::Text(text) => Ok(text),
         _ => Err("a text is missing"),
     }
 }
 
-fn list(json: Json, limit: usize) -> Result<Vec<Json>, &'static str> {
+pub(crate) fn list(json: Json, limit: usize) -> Result<Vec<Json>, &'static str> {
     match json {
         Json::List(list) if list.len() <= limit => Ok(list),
         Json::List(_) => Err("a list is too long"),
@@ -344,7 +377,7 @@ fn list(json: Json, limit: usize) -> Result<Vec<Json>, &'static str> {
     }
 }
 
-fn identifier(json: Json, seen: &mut Vec<String>) -> Result<String, &'static str> {
+pub(crate) fn identifier(json: Json, seen: &mut Vec<String>) -> Result<String, &'static str> {
     let id = text(json)?;
     if !valid_id(&id) {
         return Err("an identifier is not valid");
@@ -356,7 +389,7 @@ fn identifier(json: Json, seen: &mut Vec<String>) -> Result<String, &'static str
     Ok(id)
 }
 
-fn label(json: Json) -> Result<String, &'static str> {
+pub(crate) fn label(json: Json) -> Result<String, &'static str> {
     let name = text(json)?;
     if clean_name(&name) != name {
         return Err("a name is not valid");
@@ -364,8 +397,8 @@ fn label(json: Json) -> Result<String, &'static str> {
     Ok(name)
 }
 
-pub fn decode(bytes: &[u8]) -> Result<(Stamp, Snapshot), &'static str> {
-    if bytes.len() > MAX_BYTES {
+pub(crate) fn parse(bytes: &[u8], max: usize, version: u64) -> Result<Json, &'static str> {
+    if bytes.len() > max {
         return Err("it is too large");
     }
     let text_of = std::str::from_utf8(bytes).map_err(|_| "it is not UTF-8")?;
@@ -379,29 +412,38 @@ pub fn decode(bytes: &[u8]) -> Result<(Stamp, Snapshot), &'static str> {
         return Err(SYNTAX);
     }
     if let Json::Object(fields) = &json
-        && let Some((_, version)) = fields.iter().find(|(name, _)| name == "version")
-        && *version != Json::Number(VERSION)
+        && let Some((_, found)) = fields.iter().find(|(name, _)| name == "version")
+        && *found != Json::Number(version)
     {
         return Err("its version is not known");
     }
+    Ok(json)
+}
+
+pub(crate) fn stamp_of(boot: Json, clock_ms: &Json, wall_ms: Json) -> Result<Stamp, &'static str> {
+    let boot = text(boot)?;
+    if !valid_boot(&boot) {
+        return Err("the boot identifier is not valid");
+    }
+    Ok(Stamp {
+        boot,
+        clock_ms: number(clock_ms)?,
+        wall_ms: match wall_ms {
+            Json::Null => None,
+            wall => Some(number(&wall)?).filter(|wall| *wall >= PLAUSIBLE_MS),
+        },
+    })
+}
+
+pub fn decode(bytes: &[u8]) -> Result<(Stamp, Snapshot), &'static str> {
+    let json = parse(bytes, MAX_BYTES, VERSION)?;
     let [_, boot, clock_ms, wall_ms, timers, ringing] = fields(
         json,
         [
             "version", "boot", "clock_ms", "wall_ms", "timers", "ringing",
         ],
     )?;
-    let boot = text(boot)?;
-    if !valid_boot(&boot) {
-        return Err("the boot identifier is not valid");
-    }
-    let stamp = Stamp {
-        boot,
-        clock_ms: number(&clock_ms)?,
-        wall_ms: match wall_ms {
-            Json::Null => None,
-            wall => Some(number(&wall)?).filter(|wall| *wall >= PLAUSIBLE_MS),
-        },
-    };
+    let stamp = stamp_of(boot, &clock_ms, wall_ms)?;
     let mut seen = Vec::new();
     let mut snapshot = Snapshot::default();
     for timer in list(timers, MAX_TIMERS)? {
@@ -437,7 +479,7 @@ pub fn decode(bytes: &[u8]) -> Result<(Stamp, Snapshot), &'static str> {
     Ok((stamp, snapshot))
 }
 
-fn read(path: &Path) -> Result<Option<Vec<u8>>, String> {
+fn read(path: &Path, max: usize) -> Result<Option<Vec<u8>>, String> {
     let file = match OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
@@ -451,25 +493,49 @@ fn read(path: &Path) -> Result<Option<Vec<u8>>, String> {
         return Err("it is not a regular file".into());
     }
     let mut bytes = Vec::new();
-    file.take(MAX_BYTES as u64 + 1)
+    file.take(max as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| e.to_string())?;
     Ok(Some(bytes))
 }
 
-fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let (Some(directory), Some(name)) = (path.parent(), path.file_name()) else {
-        return Err(io::Error::from(ErrorKind::InvalidInput));
-    };
-    let directory = if directory.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        directory
-    };
-    let mut fresh = std::ffi::OsString::from(".");
+fn directory(path: &Path) -> Option<&Path> {
+    path.parent().map(|parent| {
+        if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        }
+    })
+}
+
+fn scratch(directory: &Path, name: &OsStr) -> PathBuf {
+    let mut fresh = OsString::from(".");
     fresh.push(name);
     fresh.push(".new");
-    let fresh = directory.join(fresh);
+    directory.join(fresh)
+}
+
+fn places(path: &Path) -> Option<[PathBuf; 2]> {
+    let (parent, name) = (directory(path)?, path.file_name()?);
+    let parent = parent
+        .canonicalize()
+        .unwrap_or_else(|_| parent.to_path_buf());
+    Some([parent.join(name), scratch(&parent, name)])
+}
+
+pub fn collide(one: &Path, other: &Path) -> bool {
+    let (Some(one), Some(other)) = (places(one), places(other)) else {
+        return one == other;
+    };
+    one.iter().any(|place| other.contains(place))
+}
+
+fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let (Some(directory), Some(name)) = (directory(path), path.file_name()) else {
+        return Err(io::Error::from(ErrorKind::InvalidInput));
+    };
+    let fresh = scratch(directory, name);
     match fs::remove_file(&fresh) {
         Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
         _ => {}
@@ -487,9 +553,24 @@ fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     File::open(directory)?.sync_all()
 }
 
+pub type Done = Box<dyn FnOnce(bool) + Send>;
+
+#[derive(Debug, Clone, Copy)]
+pub struct Words {
+    pub thread: &'static str,
+    pub saved_again: &'static str,
+    pub cannot_save: &'static str,
+    pub kept_only: &'static str,
+    pub late: &'static str,
+}
+
 #[derive(Default)]
 struct Slot {
     next: Option<String>,
+    tag: u64,
+    waiting: Vec<Done>,
+    unanswered: usize,
+    durable: u64,
     writing: bool,
     failing: bool,
     closed: bool,
@@ -506,28 +587,38 @@ impl Desk {
         self.slot.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn run(&self, path: &Path) {
+    fn run(&self, path: &Path, words: Words, pause: Duration) {
         let mut slot = self.lock();
         loop {
             if let Some(text) = slot.next.take() {
+                let tag = slot.tag;
+                let waiting = std::mem::take(&mut slot.waiting);
                 slot.writing = true;
                 drop(slot);
                 let written = write(path, text.as_bytes());
                 slot = self.lock();
-                slot.writing = false;
                 let failed = std::mem::replace(&mut slot.failing, written.is_err());
-                self.changed.notify_all();
+                if written.is_ok() {
+                    slot.durable = slot.durable.max(tag);
+                }
+                slot.unanswered -= waiting.len();
                 drop(slot);
+                let saved = written.is_ok();
                 match written {
-                    Ok(()) if failed => eprintln!("timers: the state is saved again"),
-                    Err(e) if !failed => eprintln!(
-                        "timers: cannot save the state, {e}; the timers stay in memory and do not survive a restart"
-                    ),
+                    Ok(()) if failed => eprintln!("{}", words.saved_again),
+                    Err(e) if !failed => {
+                        eprintln!("{}, {e}; {}", words.cannot_save, words.kept_only);
+                    }
                     _ => {}
                 }
+                for done in waiting {
+                    done(saved);
+                }
+                self.lock().writing = false;
+                self.changed.notify_all();
                 slot = self
                     .changed
-                    .wait_timeout_while(self.lock(), PAUSE, |slot| !slot.closed)
+                    .wait_timeout_while(self.lock(), pause, |slot| !slot.closed)
                     .unwrap_or_else(PoisonError::into_inner)
                     .0;
             } else if slot.closed {
@@ -542,53 +633,66 @@ impl Desk {
     }
 }
 
-pub struct Store {
+pub struct Keeper {
     path: PathBuf,
+    words: Words,
     desk: Arc<Desk>,
 }
 
-impl Store {
-    pub fn open(path: PathBuf) -> Result<Self, String> {
+impl Keeper {
+    pub fn open(path: PathBuf, words: Words, pause: Duration) -> Result<Self, String> {
         if path.file_name().is_none() {
-            return Err("--timers needs memory or a file".into());
+            return Err("the state needs a file name".into());
         }
+        Stamp::boot();
         let desk = Arc::new(Desk::default());
         let (writer, target) = (Arc::clone(&desk), path.clone());
         thread::Builder::new()
-            .name("timer-state".into())
-            .spawn(move || writer.run(&target))
-            .map_err(|e| format!("cannot start the timer state thread: {e}"))?;
-        Ok(Self { path, desk })
+            .name(words.thread.into())
+            .spawn(move || writer.run(&target, words, pause))
+            .map_err(|e| format!("cannot start the state thread: {e}"))?;
+        Ok(Self { path, words, desk })
     }
 
-    pub fn load(&self) -> Option<(Snapshot, Option<Duration>)> {
-        let decoded = match read(&self.path) {
-            Ok(None) => return None,
-            Ok(Some(bytes)) => decode(&bytes).map_err(str::to_string),
-            Err(reason) => Err(reason),
-        };
-        match decoded {
-            Ok((stamp, snapshot)) => Some((snapshot, Stamp::now().since(&stamp))),
-            Err(reason) => {
-                eprintln!("timers: the saved state is ignored, {reason}");
-                None
-            }
-        }
+    pub fn read(&self, max: usize) -> Result<Option<Vec<u8>>, String> {
+        #[cfg(test)]
+        thread::sleep(tests::READ_TAKES.get());
+        read(&self.path, max)
     }
 
-    pub fn put(&self, snapshot: &Snapshot) {
-        let text = encode(&Stamp::now(), snapshot);
-        self.desk.lock().next = Some(text);
+    pub fn put(&self, text: String, tag: u64) {
+        let mut slot = self.desk.lock();
+        slot.next = Some(text);
+        slot.tag = tag;
+        drop(slot);
         self.desk.changed.notify_all();
     }
 
-    pub fn refresh(&self, snapshot: &Snapshot) {
-        if !self.desk.lock().failing {
-            self.put(snapshot);
+    pub fn put_then(&self, text: String, tag: u64, done: Option<Done>) -> Result<(), Option<Done>> {
+        let mut slot = self.desk.lock();
+        if slot.durable >= tag {
+            return Err(done);
         }
+        slot.next = Some(text);
+        slot.tag = tag;
+        if let Some(done) = done {
+            slot.waiting.push(done);
+            slot.unanswered += 1;
+        }
+        drop(slot);
+        self.desk.changed.notify_all();
+        Ok(())
     }
 
-    pub fn close(&self, deadline: Instant) {
+    pub fn full(&self) -> bool {
+        self.desk.lock().unanswered >= MAX_WAITING
+    }
+
+    pub fn failing(&self) -> bool {
+        self.desk.lock().failing
+    }
+
+    pub fn close(&self, deadline: Instant) -> bool {
         let mut slot = self.desk.lock();
         slot.closed = true;
         self.desk.changed.notify_all();
@@ -600,25 +704,84 @@ impl Store {
             .changed
             .wait_timeout_while(slot, limit, |slot| slot.next.is_some() || slot.writing)
             .unwrap_or_else(PoisonError::into_inner);
-        if slot.next.is_some() || slot.writing {
-            eprintln!("timers: the last state could not be saved in time");
+        let late = slot.next.is_some() || slot.writing;
+        let written = !late && !slot.failing;
+        drop(slot);
+        if late {
+            eprintln!("{}", self.words.late);
         }
+        written
+    }
+}
+
+const WORDS: Words = Words {
+    thread: "timer-state",
+    saved_again: "timers: the state is saved again",
+    cannot_save: "timers: cannot save the state",
+    kept_only: "the timers stay in memory and do not survive a restart",
+    late: "timers: the last state could not be saved in time",
+};
+
+pub struct Store {
+    keeper: Keeper,
+}
+
+impl Store {
+    pub fn open(path: PathBuf) -> Result<Self, String> {
+        if path.file_name().is_none() {
+            return Err("--timers needs memory or a file".into());
+        }
+        Keeper::open(path, WORDS, PAUSE).map(|keeper| Self { keeper })
+    }
+
+    pub fn load(&self) -> Option<(Snapshot, Age)> {
+        let decoded = match self.keeper.read(MAX_BYTES) {
+            Ok(None) => return None,
+            Ok(Some(bytes)) => decode(&bytes).map_err(str::to_string),
+            Err(reason) => Err(reason),
+        };
+        match decoded {
+            Ok((stamp, snapshot)) => Some((snapshot, Age::of(&stamp))),
+            Err(reason) => {
+                eprintln!("timers: the saved state is ignored, {reason}");
+                None
+            }
+        }
+    }
+
+    pub fn put(&self, snapshot: &Snapshot) {
+        self.keeper.put(encode(&Stamp::now(), snapshot), 0);
+    }
+
+    pub fn refresh(&self, snapshot: &Snapshot) {
+        if !self.keeper.failing() {
+            self.put(snapshot);
+        }
+    }
+
+    pub fn close(&self, deadline: Instant) -> bool {
+        self.keeper.close(deadline)
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::timers::{Book, Parts, RING_LIMIT, Timers, tests as timers_tests};
     use std::{
+        cell::Cell,
         os::unix::fs::{PermissionsExt, symlink},
         sync::atomic::{AtomicU32, Ordering},
     };
 
-    struct Directory(PathBuf);
+    thread_local! {
+        pub(crate) static READ_TAKES: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+    }
+
+    pub(crate) struct Directory(pub(crate) PathBuf);
 
     impl Directory {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             static NEXT: AtomicU32 = AtomicU32::new(0);
             let path = std::env::temp_dir().join(format!(
                 "opendot-timers-{}-{}",
@@ -830,9 +993,9 @@ mod tests {
         let mode = fs::metadata(directory.file()).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
         assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 1);
-        let (snapshot, elapsed) = Store::open(directory.file()).unwrap().load().unwrap();
+        let (snapshot, age) = Store::open(directory.file()).unwrap().load().unwrap();
         assert_eq!(snapshot, sample());
-        assert!(elapsed.unwrap() < Duration::from_secs(5));
+        assert!(age.elapsed.unwrap() < Duration::from_secs(5));
     }
 
     #[test]
@@ -889,6 +1052,26 @@ mod tests {
     }
 
     #[test]
+    fn a_slow_read_does_not_bring_the_end_forward() {
+        let directory = Directory::new();
+        let ends = || {
+            let (stamp, kept) = decode(&fs::read(directory.file()).unwrap()).unwrap();
+            stamp.clock_ms + kept.timers[0].remaining_ms
+        };
+        let first = timers(directory.file());
+        started(&first, "a", 600);
+        first.close();
+        assert!(first.wait_closed(soon()));
+        let before = ends();
+        READ_TAKES.set(Duration::from_secs(1));
+        let second = timers(directory.file());
+        READ_TAKES.set(Duration::ZERO);
+        second.close();
+        assert!(second.wait_closed(soon()));
+        assert!(ends().abs_diff(before) < 100, "{} {before}", ends());
+    }
+
+    #[test]
     fn writes_keep_a_distance_and_the_last_state_is_written_at_the_close() {
         let directory = Directory::new();
         let store = Store::open(directory.file()).unwrap();
@@ -907,10 +1090,10 @@ mod tests {
         let place = directory.0.join("later");
         let store = Store::open(place.join("timers.json")).unwrap();
         store.put(&sample());
-        timers_tests::wait("the failure", || store.desk.lock().failing);
+        timers_tests::wait("the failure", || store.keeper.desk.lock().failing);
         fs::create_dir(&place).unwrap();
         store.refresh(&sample());
-        assert!(store.desk.lock().next.is_none());
+        assert!(store.keeper.desk.lock().next.is_none());
         store.put(&sample());
         store.close(soon());
         assert_eq!(store.load().unwrap().0, sample());
@@ -925,7 +1108,7 @@ mod tests {
         started(&timers, "b", 0);
         timers_tests::wait("the end", || timers.describe().contains("1 ringing"));
         timers.close();
-        assert!(timers.wait_closed(soon()));
+        assert!(!timers.wait_closed(soon()));
         assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 0);
     }
 }

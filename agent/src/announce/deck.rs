@@ -2,7 +2,7 @@ use super::{Attenuated, Device, Player, STOPPING, Shared, State, Target, failed,
 use crate::{
     http_source::{self, Limits, MediaOrigin, Refusal},
     output::{Activity, Order, Transport},
-    pcm::{Format, SAMPLE_BYTES, Sink},
+    pcm::{Format, Label, SAMPLE_BYTES, Sink},
     wav::{BLOCK_BYTES, DecodeError, Decoder},
 };
 use std::{
@@ -69,6 +69,7 @@ struct Entry {
 }
 
 struct Session {
+    id: u64,
     cancel: Arc<AtomicBool>,
     queue: VecDeque<Entry>,
     paused: bool,
@@ -78,7 +79,9 @@ struct Session {
 #[derive(Default)]
 pub(super) struct Deck {
     session: Option<Session>,
+    sessions: u64,
     pub(super) sounding: bool,
+    sounds: Option<u64>,
     yields: bool,
     repeats: bool,
     running: bool,
@@ -102,6 +105,29 @@ impl Deck {
     pub(super) fn end(&mut self) {
         if let Some(session) = self.session.take() {
             session.cancel.store(true, Ordering::SeqCst);
+        }
+    }
+
+    pub(super) fn audible(&self) -> Option<u64> {
+        let session = self.session.as_ref().filter(|session| !session.paused)?;
+        (self.sounding && self.sounds == Some(session.id) && !self.yields).then_some(session.id)
+    }
+
+    pub(super) fn pause(&mut self, id: u64) -> bool {
+        if self.audible() != Some(id) {
+            return false;
+        }
+        if let Some(session) = &mut self.session {
+            session.paused = true;
+        }
+        true
+    }
+
+    #[cfg(test)]
+    pub(super) fn replaced(&mut self) {
+        self.sessions += 1;
+        if let Some(session) = &mut self.session {
+            session.id = self.sessions;
         }
     }
 
@@ -132,7 +158,9 @@ impl Player {
             }
             _ => {
                 state.deck.end();
+                state.deck.sessions += 1;
                 state.deck.session = Some(Session {
+                    id: state.deck.sessions,
                     cancel: Arc::default(),
                     queue: VecDeque::from([entry]),
                     paused: false,
@@ -616,6 +644,7 @@ impl Runner {
                 }
                 state.next_id += 1;
                 state.deck.sounding = true;
+                state.deck.sounds = state.deck.session.as_ref().map(|session| session.id);
                 state.deck.yields = false;
                 drop(state);
                 if !(self.desk.engaged)() {
@@ -709,6 +738,7 @@ impl Runner {
             self.shared.fail_output();
             return Pass::Done(Ending::Broken);
         }
+        sink.label(Label::Media);
         let pass = self.sound(item, &mut sink, cancel);
         if !sink.healthy() {
             self.shared.fail_output();

@@ -1,5 +1,5 @@
 use crate::{
-    Console, Options,
+    Console, Options, stop_word,
     tap_voice::{read, voice},
     voice::{Mute, SAMPLE_RATE, Voice},
     wake::Listener,
@@ -27,7 +27,7 @@ use wake_word::{Detector, MAX_MODEL};
 mod satellite;
 pub use satellite::simulated_satellite;
 
-const COMMANDS: &str = "start FRAMES, stop, status, press LATENCY_MS, release, pulse MS, xrun, gap, clock, drift PPM, events, unplug, stall, say RECORDING";
+const COMMANDS: &str = "start FRAMES, stop, status, press LATENCY_MS, release, pulse MS, xrun, gap, clock, drift PPM, events, unplug, stall, say RECORDING, timers, dismiss, stop-word";
 const MAX_LINE: u64 = 64;
 const SEED: u64 = 0x9E37_79B9;
 const FRAMES_PER_MS: u64 = 96;
@@ -59,7 +59,6 @@ enum Action {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Command {
     Start(u32),
-    Stop,
     Simulate(Action),
 }
 
@@ -158,6 +157,10 @@ fn build(profile: Profile, options: &Options) -> Result<Built, String> {
     let voice = Arc::new(voice(tap.clone()));
     let listener =
         detector.map(|detector| Listener::new(Arc::clone(&voice), detector, tap.clone()));
+    let stop = options
+        .stop
+        .take()
+        .map(|parts| stop_word::Listener::new(Arc::clone(&voice), parts));
     let listens = match &listener {
         Some(listener) => format!("on, {:?}", listener.phrase()),
         None => "off".into(),
@@ -173,6 +176,7 @@ fn build(profile: Profile, options: &Options) -> Result<Built, String> {
         seen,
         tap,
         listener,
+        stop,
         speech,
         blocks: Blocks::default(),
     };
@@ -268,6 +272,7 @@ struct Capture {
     seen: State,
     tap: Tap,
     listener: Option<Listener>,
+    stop: Option<stop_word::Listener>,
     speech: Vec<Arc<[i16]>>,
     blocks: Blocks,
 }
@@ -362,6 +367,9 @@ impl Capture {
             if let Some(listener) = &mut self.listener {
                 started = listener.hear(samples, end_ns, || clock());
             }
+            if let Some(stop) = &mut self.stop {
+                stop.hear(&self.tap, samples, end_ns, || clock());
+            }
         });
         if started {
             eprintln!("input: started at frame {}", self.microphones.frame());
@@ -372,6 +380,9 @@ impl Capture {
 
     fn follow(&mut self, state: State) {
         crate::tap_voice::update(&self.voice, self.listener.as_mut(), self.seen, state);
+        if let Some(stop) = &mut self.stop {
+            stop.after(state, &self.tap);
+        }
         if state != self.seen {
             let frame = self.microphones.frame();
             match state {
@@ -443,7 +454,6 @@ fn parse(line: &str) -> Option<Command> {
     let words: Vec<_> = line.split_whitespace().collect();
     let action = match words[..] {
         ["start", frames] => return frames.parse().ok().map(Command::Start),
-        ["stop"] => return Some(Command::Stop),
         ["press", latency] => Action::Press(ms(latency)?),
         ["release"] => Action::Release,
         ["pulse", length] => Action::Pulse(ms(length)?),
@@ -480,6 +490,10 @@ fn console(
             _ => break,
         }
         let text = String::from_utf8_lossy(&line);
+        if matches!(text.trim(), "stop" | "timers" | "dismiss" | "stop-word") {
+            voice.run_line(&text);
+            continue;
+        }
         if extra(&text) {
             eprintln!("voice: {}", voice.status());
             continue;
@@ -495,7 +509,6 @@ fn console(
                     }
                 }
             }
-            Some(Command::Stop) => voice.stop(),
             Some(Command::Simulate(action)) => {
                 if actions.send(action).is_err() {
                     break;
@@ -546,6 +559,7 @@ mod tests {
         Options {
             wake_word,
             speech: Vec::new(),
+            ..Options::default()
         }
     }
 
@@ -658,6 +672,56 @@ mod tests {
             }
         }
         merged
+    }
+
+    #[test]
+    fn the_console_keeps_the_voice_commands_from_the_simulation() {
+        let Built {
+            voice,
+            timebase,
+            clock,
+            ..
+        } = build(stepped(), &options(None)).unwrap();
+        let (actions, _queue) = channel();
+        let mut passed = Vec::new();
+        let mut input = "stop\ntimers\ndismiss\nstop-word\nother\n".as_bytes();
+        console(
+            &voice,
+            &clock,
+            &timebase,
+            &actions,
+            &mut input,
+            &mut |line| {
+                passed.push(line.trim().to_string());
+                true
+            },
+        );
+        assert_eq!(passed, ["other"]);
+    }
+
+    #[cfg(feature = "announce")]
+    #[test]
+    fn stop_and_dismiss_on_the_console_both_silence_a_timer() {
+        let Built {
+            voice,
+            timebase,
+            clock,
+            ..
+        } = build(stepped(), &options(None)).unwrap();
+        let (timers, _) = crate::timers::tests::service(crate::timers::RING_LIMIT);
+        assert!(voice.set_timers(Arc::clone(&timers)));
+        let (actions, _queue) = channel();
+        for line in ["stop\n", "dismiss\n"] {
+            let payload = crate::timers::tests::message(3, line.trim(), "", 0, 0, false);
+            timers.receive(crate::timers::decode(&payload).unwrap().unwrap());
+            assert!(timers.describe().contains("1 ringing"));
+            let mut input = line.as_bytes();
+            console(&voice, &clock, &timebase, &actions, &mut input, &mut |_| {
+                false
+            });
+            assert!(timers.describe().contains("0 ringing"), "{line}");
+        }
+        timers.close();
     }
 
     #[test]
@@ -850,6 +914,7 @@ mod tests {
             input,
             tap,
             listener: None,
+            stop: None,
             speech: Vec::new(),
             blocks: Blocks::default(),
         };

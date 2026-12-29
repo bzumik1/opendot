@@ -107,7 +107,7 @@ export FAKE_DIR=$WORK
 
 run_build_image() {
 	rm -f "$WORK/docker.log"
-	env -u OPENDOT_AGENT_HTTPS -u OPENDOT_BOOT_OBSERVER -u OPENDOT_IMPROV -u OPENDOT_UL9_RING -u OPENDOT_UL9_BUTTON -u OPENDOT_MUTE_DIAG -u OPENDOT_SATELLITE -u OPENDOT_UBOOT_UPDATES -u OPENDOT_WRITABLE_DATA -u OPENDOT_WAKE_WORD -u OPENDOT_OTA PATH="$WORK/bin:$PATH" OPENDOT_OUT="$WORK/out" OPENDOT_LOCAL_DIR="$WORK/none" \
+	env -u OPENDOT_AGENT_HTTPS -u OPENDOT_BOOT_OBSERVER -u OPENDOT_IMPROV -u OPENDOT_UL9_RING -u OPENDOT_UL9_BUTTON -u OPENDOT_MUTE_DIAG -u OPENDOT_SATELLITE -u OPENDOT_UBOOT_UPDATES -u OPENDOT_WRITABLE_DATA -u OPENDOT_WAKE_WORD -u OPENDOT_LOCAL_STOP -u OPENDOT_OTA PATH="$WORK/bin:$PATH" OPENDOT_OUT="$WORK/out" OPENDOT_LOCAL_DIR="$WORK/none" \
 		OPENDOT_JOBS=3 OPENDOT_STOCK_LOADER=0 "$@" > "$WORK/image.out" 2>&1
 }
 
@@ -160,6 +160,8 @@ OPENDOT_UBOOT_UPDATES=${10:-0}
 OPENDOT_WRITABLE_DATA=${11:-0}
 -e
 OPENDOT_WAKE_WORD=${12:-stock}
+-e
+OPENDOT_LOCAL_STOP=${13:-0}
 -e
 OPENDOT_REVISION=$REVISION
 opendot-buildroot
@@ -2050,6 +2052,75 @@ for value in "" 1 okay_nabu "local "; do
 	expect_missing="OPENDOT_WAKE_WORD must be stock or local"
 	check 'ul9_refused' "satellite: post-build refuses OPENDOT_WAKE_WORD='$value' before cargo"
 done
+
+STOP_PIN=b5a18c4ad681a89950dfade31011e1631bdcb333e93c84519a1a63ff4f071146
+STOP_MODEL=usr/share/opendot/stop-word/stop.tflite
+STOP_PROVENANCE=$NOTICE_DIR/stop-PROVENANCE.json
+mkdir -p "$WORK/with-stop/stop-word" "$WORK/stop-bin"
+echo "stop model bytes" > "$WORK/with-stop/stop-word/stop.tflite"
+echo "stop provenance bytes" > "$WORK/with-stop/stop-word/stop-PROVENANCE.json"
+cat > "$WORK/stop-bin/sha256sum" <<'STUB'
+#!/bin/sh
+[ $# -eq 0 ] || exec @REAL@ "$@"
+cat > "@WORK@/sha.in"
+if [ "$(head -c 64 "@WORK@/sha.in")" = "stop model bytes" ]; then
+	echo "@PIN@  -"
+else
+	exec @REAL@ < "@WORK@/sha.in"
+fi
+STUB
+sed -i "s#@REAL@#$(command -v sha256sum)#g; s#@WORK@#$WORK#g; s#@PIN@#$STOP_PIN#g" "$WORK/stop-bin/sha256sum"
+chmod 755 "$WORK/stop-bin/sha256sum"
+
+post_stop() {
+	stop=$1
+	shift
+	post_satellite_toolchain 1 OPENDOT_LOCAL_STOP="$stop" OPENDOT_LOCAL_DIR="$WORK/with-stop" PATH="$WORK/stop-bin:$WORK/bin:$PATH" "$@"
+}
+
+stop_absent() {
+	[ ! -e "$WORK/target/$STOP_MODEL" ] && [ ! -e "$WORK/target/$STOP_PROVENANCE" ]
+}
+
+post_satellite_toolchain 1 OPENDOT_LOCAL_DIR="$WORK/with-stop"
+status=$?
+check 'status_zero && stop_absent' "local stop: the default installs no stop model"
+post_stop 0
+status=$?
+check 'status_zero && stop_absent' "local stop: explicit 0 installs no stop model"
+post_stop 1
+status=$?
+check 'status_zero && [ "$(cat "$WORK/target/$STOP_MODEL")" = "stop model bytes" ] && [ "$(stat -c %a "$WORK/target/$STOP_MODEL")" = 644 ] && [ "$(stat -c %a "$WORK/target/$STOP_PROVENANCE")" = 644 ] && [ -f "$WORK/target/$SAT_MODEL" ]' "local stop: 1 installs the model and its provenance beside the wake word model"
+check '[ ! -e "$WORK/target/etc/opendot/satellite.args" ]' "local stop: the image adds no satellite option"
+KEEP_TARGET=1
+post_stop 0
+status=$?
+KEEP_TARGET=
+check 'status_zero && stop_absent && [ ! -d "$WORK/target/usr/share/opendot/stop-word" ]' "local stop: going back to 0 removes the model"
+post_satellite_toolchain 1 OPENDOT_LOCAL_STOP=1 OPENDOT_LOCAL_DIR="$WORK/with-stop"
+status=$?
+expect_missing="does not have the pinned SHA-256"
+check 'ul9_refused' "local stop: a model with another hash stops the build before cargo"
+post_stop 1 OPENDOT_LOCAL_DIR="$WORK/emptylocal"
+status=$?
+expect_missing="is missing, empty or a symlink"
+check 'ul9_refused' "local stop: a missing model stops the build before cargo"
+mv "$WORK/with-stop/stop-word/stop.tflite" "$WORK/with-stop/stop-word/real"
+ln -s real "$WORK/with-stop/stop-word/stop.tflite"
+post_stop 1
+status=$?
+check 'ul9_refused' "local stop: a model that is a link stops the build"
+mv "$WORK/with-stop/stop-word/real" "$WORK/with-stop/stop-word/stop.tflite"
+post_satellite_toolchain 0 OPENDOT_LOCAL_STOP=1 OPENDOT_LOCAL_DIR="$WORK/with-stop"
+status=$?
+expect_missing="OPENDOT_LOCAL_STOP=1 needs OPENDOT_SATELLITE=1"
+check 'ul9_refused' "local stop: it is refused without the satellite"
+for value in "" 2 yes "1 "; do
+	post_stop "$value"
+	status=$?
+	expect_missing="OPENDOT_LOCAL_STOP must be 0 or 1"
+	check 'ul9_refused' "local stop: post-build refuses OPENDOT_LOCAL_STOP='$value' before cargo"
+done
 satellite_config_restore
 
 for value in "" 1 okay_nabu "local "; do
@@ -2068,6 +2139,21 @@ echo '{}' > "$WORK/with-local/wake-word-local/provenance.json"
 run_build_image env OPENDOT_SATELLITE=1 OPENDOT_WAKE_WORD=local OPENDOT_LOCAL_DIR="$WORK/with-local" "$SHELL_UNDER_TEST" "$BUILD_IMAGE" all
 status=$?
 check 'status_zero && run_logged | grep -qx OPENDOT_WAKE_WORD=local && run_logged | grep -qx "$WORK/with-local:/local:ro"' "build-image passes OPENDOT_WAKE_WORD=local with the read-only local directory"
+
+for value in "" 2 yes; do
+	run_build_image env OPENDOT_SATELLITE=1 OPENDOT_LOCAL_STOP="$value" "$SHELL_UNDER_TEST" "$BUILD_IMAGE" all
+	status=$?
+	check 'status_nonzero && [ ! -e "$WORK/docker.log" ] && grep -q "OPENDOT_LOCAL_STOP must be 0 or 1" "$WORK/image.out"' "build-image refuses OPENDOT_LOCAL_STOP='$value' before any docker call"
+done
+run_build_image env OPENDOT_LOCAL_STOP=1 OPENDOT_LOCAL_DIR="$WORK/with-stop" "$SHELL_UNDER_TEST" "$BUILD_IMAGE" all
+status=$?
+check 'status_nonzero && [ ! -e "$WORK/docker.log" ] && grep -q "OPENDOT_LOCAL_STOP=1 needs OPENDOT_SATELLITE=1" "$WORK/image.out"' "build-image refuses the local stop without the satellite"
+run_build_image env OPENDOT_SATELLITE=1 OPENDOT_LOCAL_STOP=1 "$SHELL_UNDER_TEST" "$BUILD_IMAGE" all
+status=$?
+check 'status_nonzero && [ ! -e "$WORK/docker.log" ] && grep -q "tools/wake-word-models.sh --stop $WORK/none/stop-word" "$WORK/image.out"' "build-image refuses a stop model that is not there"
+run_build_image env OPENDOT_SATELLITE=1 OPENDOT_LOCAL_STOP=1 OPENDOT_LOCAL_DIR="$WORK/with-stop" "$SHELL_UNDER_TEST" "$BUILD_IMAGE" all
+status=$?
+check 'status_zero && run_logged | grep -qx OPENDOT_LOCAL_STOP=1 && run_logged | grep -qx "$WORK/with-stop:/local:ro"' "build-image passes OPENDOT_LOCAL_STOP=1 with the read-only local directory"
 
 mkdir "$WORK/wake-stub"
 cat > "$WORK/wake-stub/curl" <<'STUB'
@@ -2138,6 +2224,28 @@ PATH=$WORK/wake-stub:$PATH "$SHELL_UNDER_TEST" "$REAL_WAKE" --okay-nabu "$WORK/w
 status=$?
 check 'status_zero && [ ! -L "$WORK/wake-out3/NOTICE" ] && [ "$(cat "$WORK/wake-target")" = target ]' "wake-word-models: a planted link is replaced and never written through"
 for arguments in "--local" "--local x" "--other x" "--okay-nabu" "a b"; do
+	# shellcheck disable=SC2086
+	"$SHELL_UNDER_TEST" "$REAL_WAKE" $arguments > "$WORK/wake.log" 2>&1
+	status=$?
+	check '[ "$status" -eq 2 ] && grep -q Usage "$WORK/wake.log"' "wake-word-models: it refuses the arguments '$arguments'"
+done
+
+rm -f "$WORK/curl.urls"
+mkdir "$WORK/stop-out"
+for file in stop.tflite.part stop.json.part stop-PROVENANCE.json.part; do
+	ln -s "$WORK/wake-target" "$WORK/stop-out/$file"
+done
+PATH=$WORK/wake-stub:$PATH "$SHELL_UNDER_TEST" "$REAL_WAKE" --stop "$WORK/stop-out" > "$WORK/wake.log" 2>&1
+status=$?
+check 'status_zero && [ "$(cat "$WORK/curl.urls" | tr "\n" " ")" = "https://github.com/OHF-Voice/micro-wake-word/releases/download/stop/stop.tflite https://github.com/OHF-Voice/micro-wake-word/releases/download/stop/stop.json " ]' "wake-word-models: --stop fetches only the stop model and its manifest from the release"
+check 'python3 -I -c "import json, sys; d = json.load(open(sys.argv[1])); assert d[\"kind\"] == \"stop\" and d[\"license\"] == \"Apache-2.0\" and d[\"sha256\"] == sys.argv[2]" "$WORK/stop-out/stop-PROVENANCE.json" "$STOP_PIN"' "wake-word-models: --stop writes the provenance with the pinned hash"
+check '[ "$(cat "$WORK/wake-target")" = target ] && [ -z "$(find "$WORK/stop-out" -name ".wake-word-models.*")" ]' "wake-word-models: --stop writes through no planted partial file and leaves no scratch directory"
+check 'grep -Fq "\"sha256\": \"$STOP_PIN\"" "$WORK/stop-out/stop-PROVENANCE.json" && grep -Fq "stop.json\", \"sha256\": \"bd13aeb1b83852649dc4fb6135cb160ff68716d14612b06f6a405342c57447aa\"" "$WORK/stop-out/stop-PROVENANCE.json"' "wake-word-models: the provenance has the two lines that the image check reads"
+check '[ ! -e "$WORK/stop-out/PROVENANCE.json" ] && grep -q "non-commercial" "$WORK/wake.log"' "wake-word-models: --stop leaves the wake word provenance alone and names the training data terms"
+PATH=$WORK/wake-bad:$PATH "$SHELL_UNDER_TEST" "$REAL_WAKE" --stop "$WORK/stop-bad" > /dev/null 2>&1
+status=$?
+check 'status_nonzero && [ -z "$(ls -A "$WORK/stop-bad")" ]' "wake-word-models: a stop model with another hash is refused and leaves nothing"
+for arguments in "--stop" "--stop -x" "--stop a b"; do
 	# shellcheck disable=SC2086
 	"$SHELL_UNDER_TEST" "$REAL_WAKE" $arguments > "$WORK/wake.log" 2>&1
 	status=$?

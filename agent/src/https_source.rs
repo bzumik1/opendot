@@ -1194,6 +1194,7 @@ pub mod tests {
                 Arc::clone(&output),
                 Some(Arc::clone(&voice)),
                 crate::OutputRoute::Software,
+                None,
             );
             config.player = Some(player.unwrap());
             Self {
@@ -1387,6 +1388,7 @@ pub mod tests {
             Arc::clone(&output),
             None,
             crate::OutputRoute::Software,
+            None,
         )
         .unwrap();
         config.output = Some(output);

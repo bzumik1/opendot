@@ -4,13 +4,14 @@ use crate::output::{self, Output};
 #[cfg(feature = "announce-https")]
 use crate::session_time::{self, Clock};
 use crate::{
+    alarms::actions,
     ambient::{self, Ambient},
     noise::{NoiseKey, Session, Step},
     presence::{self, Presence},
     proto::{Frame, MAX_PAYLOAD, Message, encode_frame, parse_frame},
     sensors::{self, Sensors},
     telemetry::{self, Telemetry},
-    timers,
+    timers::{self, Timers},
     voice::{self, Outlet, Voice, Wait},
     wiped::Wiped,
 };
@@ -150,6 +151,7 @@ pub struct Config {
     pub weekly: Option<Arc<crate::weekly::Worker>>,
     pub encryption: Option<Arc<NoiseKey>>,
     pub voice: Option<Arc<Voice>>,
+    pub alarms: Option<Arc<Timers>>,
     pub sensors: Option<Arc<Sensors>>,
     pub ambient: Option<Arc<Ambient>>,
     pub telemetry: Option<Arc<Telemetry>>,
@@ -178,6 +180,7 @@ impl Config {
             weekly: None,
             encryption: None,
             voice: None,
+            alarms: None,
             sensors: None,
             ambient: None,
             telemetry: None,
@@ -350,6 +353,7 @@ impl Outbox {
 
 struct Connection<'a> {
     voice: Option<voice::Link<'a>>,
+    alarms: Option<actions::Link>,
     #[cfg(feature = "media-output")]
     output: Option<output::Link<'a>>,
     diagnostics: Option<diagnostics::Link<'a>>,
@@ -376,6 +380,7 @@ impl<'a> Connection<'a> {
     fn new(stream: TcpStream, config: &'a Config, accepted: Instant) -> Self {
         Self {
             voice: None,
+            alarms: None,
             #[cfg(feature = "media-output")]
             output: None,
             diagnostics: None,
@@ -421,6 +426,9 @@ impl<'a> Connection<'a> {
         if let Some(voice) = self.config.voice.as_deref() {
             limit_send_buffer(&self.stream)?;
             self.voice = Some(voice.attach()?);
+        }
+        if let (Some(timers), Some(link)) = (&self.config.alarms, &self.voice) {
+            self.alarms = Some(actions::Link::attach(Arc::clone(timers), link.id)?);
         }
         #[cfg(feature = "media-output")]
         if let Some(output) = self.config.output.as_deref() {
@@ -506,6 +514,7 @@ impl<'a> Connection<'a> {
                 Some((voice, id)) => voice.step(id, self)?,
                 None => Wait::default(),
             };
+            self.report_alarms()?;
             self.flush()?;
             step.writable |= self.report_problem()?;
             step.writable |= self.report_output()?;
@@ -569,9 +578,17 @@ impl<'a> Connection<'a> {
         #[cfg(feature = "announce-https")]
         let voice = voice.chain(self.time.iter().map(|time| &time.wake));
         voice
+            .chain(self.alarms.iter().map(|link| &link.wake))
             .chain(self.diagnostics.iter().map(|link| &link.wake))
             .chain(self.ambient.iter().map(|link| &link.wake))
             .chain(self.presence.iter().map(|link| &link.wake))
+    }
+
+    fn report_alarms(&mut self) -> io::Result<()> {
+        while let Some(reply) = self.alarms.as_ref().and_then(actions::Link::next) {
+            self.send(actions::RESPONSE, &reply)?;
+        }
+        Ok(())
     }
 
     fn report_sensors(&mut self, now: Instant) -> io::Result<Option<Instant>> {
@@ -861,6 +878,11 @@ impl<'a> Connection<'a> {
                         self.send(kind, &entity)?;
                     }
                 }
+                if self.alarms.is_some() {
+                    for entity in actions::entities(fnv1_hash) {
+                        self.send(actions::LIST_RESPONSE, &entity)?;
+                    }
+                }
                 self.send(LIST_ENTITIES_DONE_RESPONSE, &[])?;
             }
             SUBSCRIBE_STATES_REQUEST => {
@@ -914,6 +936,13 @@ impl<'a> Connection<'a> {
             session_time::RESPONSE => {
                 if let Some(time) = &self.time {
                     time.clock.receive(&frame.payload);
+                }
+            }
+            actions::REQUEST if self.alarms.is_some() => {
+                if let Some(link) = &self.alarms
+                    && link.receive(fnv1_hash, &frame.payload)?.is_err()
+                {
+                    return Ok(Flow::Close("an older connection sent an alarm call"));
                 }
             }
             kind => {

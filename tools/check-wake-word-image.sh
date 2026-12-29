@@ -5,8 +5,8 @@ fail() {
     echo "check-wake-word-image: $*" >&2
     exit 1
 }
-if [ $# -ne 2 ]; then
-    echo "Usage: $0 ROOT none|stock|local" >&2
+if [ $# -ne 3 ]; then
+    echo "Usage: $0 ROOT none|stock|local LOCAL_STOP, 0 or 1" >&2
     exit 2
 fi
 root=$1
@@ -24,6 +24,21 @@ absent() {
 digest() {
     sha256sum < "$root/$1" | cut -d' ' -f1
 }
+stop=usr/share/opendot/stop-word/stop.tflite
+stop_provenance=$notices/stop-PROVENANCE.json
+case "$3" in
+0) absent "${stop%/*}" "$stop_provenance" ;;
+1)
+    [ "$2" != none ] || fail "the stop model needs the satellite"
+    for f in "$stop" "$stop_provenance"; do
+        [ ! -L "$root/$f" ] && [ -f "$root/$f" ] && [ -s "$root/$f" ] &&
+            [ "$(stat -c %a "$root/$f")" = 644 ] || fail "wrong type, size or mode for $f"
+    done
+    [ "$(digest "$stop")" = b5a18c4ad681a89950dfade31011e1631bdcb333e93c84519a1a63ff4f071146 ] || fail "wrong stop model"
+    sh "$(dirname "$0")/wake-word-models.sh" --stop-provenance | cmp -s - "$root/$stop_provenance" || fail "the provenance is not the one of the pinned stop model"
+    ;;
+*) fail "the third argument must be 0 or 1" ;;
+esac
 case "$2" in
 none)
     # shellcheck disable=SC2046
@@ -46,7 +61,7 @@ for f in $(files "$name"); do
     [ ! -L "$root/$f" ] && [ -f "$root/$f" ] && [ -s "$root/$f" ] &&
         [ "$(stat -c %a "$root/$f")" = 644 ] || fail "wrong type, size or mode for $f"
 done
-[ "$(find "$root/usr/share/opendot" ! -type d | wc -l | tr -d ' ')" = 1 ] || fail "unexpected files under usr/share/opendot"
+[ "$(find "$root/usr/share/opendot" ! -type d ! -path "$root/$stop" | wc -l | tr -d ' ')" = 1 ] || fail "unexpected files under usr/share/opendot"
 model=$(digest "$models/$name.tflite")
 provenance=$root/$notices/$name-PROVENANCE.json
 grep -Fq "\"sha256\": \"$model\"" "$provenance" || fail "the provenance does not name the installed model"
