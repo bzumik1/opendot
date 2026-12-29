@@ -140,11 +140,9 @@ export const capture = async ({ rules, od, boot, vault, signed, open, progress }
   const total = fixed.entries.reduce((sum, entry) => sum + entry.size, 0)
   let done = 0
   const report = (more = 0): void => {
-    if (current()) progress?.(done + more, total)
-  }
-  const arriving = (received: number): void => {
     sound()
-    report(received)
+    progress?.(done + more, total)
+    sound()
   }
 
   const releaseSum = sha(taken.json)
@@ -171,7 +169,7 @@ export const capture = async ({ rules, od, boot, vault, signed, open, progress }
   const readTwice = async (want: Wanted, size: number, errors: number[]): Promise<{ data: Bytes; sha256: string }> => {
     for (let round = 1; round <= ROUNDS; round++) {
       const first = await scanned(want, errors)
-      const data = await late(od.get(CHUNK, size, first.sha256, arriving))
+      const data = await late(od.get(CHUNK, size, first.sha256, report))
       const second = await scanned(want, errors)
       if (second.sha256 === first.sha256) return { data, sha256: first.sha256 }
     }
@@ -181,25 +179,28 @@ export const capture = async ({ rules, od, boot, vault, signed, open, progress }
   const note = (want: Wanted, held: Held): Promise<void> =>
     late(vault.append(journalLine({ mtd: want.mtd, index: want.index, ...held })))
 
+  const joined = (sources: Held[], sha256: string, errors: number[]): Held => {
+    const matching = sources.filter((source) => source.sha256 === sha256)
+    return { sha256, ecc: places([...matching.flatMap((source) => source.ecc), ...errors]), boot: matching[0]?.boot ?? boot }
+  }
+
   const kept = async (entry: Entry, want: Wanted, sources: Held[], line: Note | undefined, errors: number[]): Promise<Held | null> => {
     const sha256 = sha(await late(vault.read(entry.data, entry.size)))
-    const matching = sources.filter((source) => source.sha256 === sha256)
-    const [first] = matching
-    if (!first) return null
+    if (!sources.some((source) => source.sha256 === sha256)) return null
     if ((await scanned(want, errors)).sha256 !== sha256) return null
     await late(vault.write(entry.header, frame(entry.name, entry.size).header))
     await late(vault.flush())
-    const held = { sha256, ecc: places([...matching.flatMap((source) => source.ecc), ...errors]), boot: first.boot }
+    const held = joined(sources, sha256, errors)
     if (!says(line, held)) await note(want, held)
     return held
   }
 
-  const fresh = async (entry: Entry, want: Wanted, errors: number[]): Promise<Held> => {
+  const fresh = async (entry: Entry, want: Wanted, sources: Held[], errors: number[]): Promise<Held> => {
     const { data, sha256 } = await readTwice(want, entry.size, errors)
     const around = frame(entry.name, entry.size)
     await late(vault.write(entry.header, concat(around.header, data, around.padding)))
     await late(vault.flush())
-    const held = { sha256, ecc: places(errors), boot }
+    const held = joined(sources, sha256, errors)
     await note(want, held)
     return held
   }
@@ -211,7 +212,7 @@ export const capture = async ({ rules, od, boot, vault, signed, open, progress }
     const line = notes.get(`${want.mtd}/${want.index}`)
     const sources = [former?.manifest.parts[i], line].filter((source) => usable(rules, want, source))
     const errors: number[] = []
-    const held = (sources.length > 0 ? await kept(entry, want, sources, line, errors) : null) ?? (await fresh(entry, want, errors))
+    const held = (sources.length > 0 ? await kept(entry, want, sources, line, errors) : null) ?? (await fresh(entry, want, sources, errors))
     parts.push({ ...want, bytes: entry.size, ...held })
     done += entry.size
     report()

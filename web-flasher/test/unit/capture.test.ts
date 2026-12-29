@@ -16,6 +16,7 @@ const PIECES = 9
 const FIRST = 'backup/mtd0/0000'
 const THIRD = 'backup/mtd2/0000'
 const UBI = 'backup/mtd7/0000'
+const LAST = 'backup/mtd7/0001'
 
 let signature: Signature
 let unit: AccessFiles
@@ -487,7 +488,7 @@ describe('a finished file', () => {
     same(shelf, fileOf(backup, signature, files))
   })
 
-  test.each<[string, string]>([['first', FIRST], ['one in the middle', THIRD], ['last', UBI]])(
+  test.each<[string, string]>([['first', FIRST], ['one in the middle', THIRD], ['last', LAST]])(
     'gives nothing back when the %s piece is not on the Echo any more',
     async (_, name) => {
       const shelf = await finished()
@@ -687,6 +688,20 @@ describe('the memory of the Echo', () => {
     const sealed = await run(shelf, { echo })
     expect(echo.count('nand', THIRD)).toBe(3)
     expect(sealed.expected.manifest).toEqual(changed(backup, THIRD, { ecc: [page] }).manifest)
+  })
+
+  test('answers with another hash once for a piece of a finished file: what that file says about it is kept', async () => {
+    const known = changed(backup, THIRD, { ecc: [page] })
+    const shelf = await complete(known)
+    const before = file(shelf).slice()
+    const echo = softEcho(backup)
+    let seen = 0
+    echo.reading = (command, data, ecc) => ({ data: command.path === THIRD && ++seen === 1 ? altered(data) : data, ecc })
+    const { former, sealed } = await resume(shelf, { boot: OTHER_BOOT, echo })
+    expect(echo.count('nand', THIRD)).toBe(3)
+    expect(former).toEqual(unit)
+    expect(sealed.expected.manifest).toEqual(known.manifest)
+    same(shelf, before)
   })
 
   test.each<[string, number]>([
@@ -940,6 +955,29 @@ describe('late answers', () => {
       expect(slow.asked.length).toBe(asked)
       await run(shelf)
       same(shelf)
+    }
+  })
+
+  test('are not asked for when the storage is closed while the progress is shown', async () => {
+    const large = backupOf(table(16), 7000, wideRules)
+    const signed = signedRelease('0.0-test', 100, undefined, wideRules)
+    const moments: ((echo: SoftEcho) => boolean)[] = [
+      () => true,
+      (echo) => echo.asked.at(-1)?.words[3] === String(plan.limits.getChunk),
+    ]
+    for (const moment of moments) {
+      const vault = newVault(fakeShelf(), wideRules)
+      const echo = softEcho(large)
+      let asked = -1
+      const progress = (): void => {
+        if (asked >= 0 || !moment(echo)) return
+        vault.drop()
+        asked = echo.asked.length
+      }
+      const reading = capture({ rules: wideRules, od: echo.od, boot: BOOT, vault, signed: signed.signed, open: releaseFiles(signed), progress })
+      await expect(reading).rejects.toMatchObject({ code: 'E_DISK' })
+      expect(asked).toBeGreaterThan(0)
+      expect(echo.asked.length).toBe(asked)
     }
   })
 

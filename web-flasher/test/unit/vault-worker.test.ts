@@ -237,6 +237,16 @@ describe('closing', () => {
     expect(shelf.files.size).toBe(0)
   })
 
+  test('that fails in the delete deletes nothing, and a second delete does', async () => {
+    const { ask, shelf } = await opened()
+    once(shelf, 'close', 'journal')
+    await expect(ask({ op: 'delete' })).rejects.toMatchObject(disk(/InvalidStateError/))
+    expect([...shelf.files.keys()].sort()).toEqual(['backup.tar', 'journal'])
+    await ask({ op: 'delete' })
+    expect(shelf.locked.size).toBe(0)
+    expect(shelf.files.size).toBe(0)
+  })
+
   test('after a failed opening is tried again for the file that stayed open', async () => {
     const shelf = fakeShelf()
     let closes = 0
@@ -358,7 +368,7 @@ describe('the worker refuses', () => {
     shelf.fail = failing('close', 'backup.tar', 'InvalidStateError')
     await expect(ask({ op: 'close' })).rejects.toMatchObject(disk(/InvalidStateError/))
     expect(shelf.locked.has('journal')).toBe(false)
-    await expect(ask({ op: 'delete' })).rejects.toMatchObject(disk(/another window or tab/))
+    await expect(ask({ op: 'delete' })).rejects.toMatchObject(disk(/InvalidStateError/))
     shelf.fail = () => null
     await ask({ op: 'delete' })
     expect(shelf.files.size).toBe(0)

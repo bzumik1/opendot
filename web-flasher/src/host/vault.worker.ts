@@ -218,7 +218,9 @@ export const keeper = (shelf: Shelf, rules: Plan): Keeper => {
         return { size: bytes, sha256 }
       }
       case 'delete':
-        await close().catch(() => {})
+        await close().catch((error: Error) => {
+          if (error.name !== 'NotFoundError') throw error
+        })
         await shelf.remove(FILES.backup)
         return shelf.remove(FILES.journal)
     }
