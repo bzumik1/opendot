@@ -49,6 +49,35 @@ const trialOf = async (page: Page): Promise<string | undefined> => {
   return undefined
 }
 
+const checkInstructions = (text: string, trial?: string): void => {
+  const inOrder = (...parts: string[]): void => {
+    const places = parts.map((part) => text.indexOf(part))
+    expect(places, parts.join(' | ')).not.toContain(-1)
+    expect(places).toEqual([...places].sort((a, b) => a - b))
+  }
+  expect(text).not.toContain('/run/opendot/reachable')
+  if (trial) {
+    inOrder(
+      'Open an SSH session to the Echo.',
+      'Start the trial.',
+      'Wait for the restart and open a new SSH session.',
+      'Get the answer from the Echo within four minutes after the restart.',
+      'About five and a half minutes after the restart',
+      'An answer that you already have stays valid, even if you paste it later.',
+      'No answer in time? Nothing is broken.',
+      'start this trial again from the first step.',
+      'Paste this one line in the SSH session:',
+    )
+    expect(text).not.toContain('two minutes')
+  } else if (text.includes('The report must show the normal start again after the trial.')) {
+    inOrder('Wait until the Echo has restarted by itself. This takes about five and a half minutes', 'Open an SSH session to the Echo.', 'Paste this one line in the SSH session:')
+    expect(text).not.toContain('two minutes')
+  } else {
+    inOrder('Open an SSH session to the Echo.', 'Paste this one line in the SSH session:')
+    expect(text).not.toContain('restarted by itself')
+  }
+}
+
 export const walk = async (page: Page, rig: Rig, options: Walk = {}): Promise<string> => {
   const { bench } = rig
   let last = ''
@@ -73,7 +102,9 @@ export const walk = async (page: Page, rig: Rig, options: Walk = {}): Promise<st
     await options.onHeading?.(heading)
     if (options.shots) await snap(page, `${options.shots}-${options.trace?.length ?? 0}`)
     if ((await page.getByLabel('Answer from the Echo').count()) > 0) {
-      await report(page, rig, await trialOf(page))
+      const trial = await trialOf(page)
+      checkInstructions(await page.locator('main').innerText(), trial)
+      await report(page, rig, trial)
     } else if (heading === 'Confirm that everything is ready') {
       for (const box of await page.getByRole('checkbox').all()) await box.check()
       await page.getByRole('button', { name: 'Continue' }).click()

@@ -213,18 +213,22 @@ fn overall(phase: Phase, part: Part, done: u64, total: u64, restored: u32) -> u3
     }
 }
 
-fn holds_a_session(root: &std::path::Path) -> bool {
-    std::fs::read_dir(root).is_ok_and(|entries| {
-        entries.flatten().any(|entry| {
-            let name = entry.file_name();
-            let name = name.to_string_lossy();
-            ["dump-", "later-", "release"]
-                .iter()
-                .any(|start| name.starts_with(start))
-                || name == "factory"
-                || name == "unit"
-        })
-    })
+#[doc(hidden)]
+pub fn holds_a_session(root: &std::path::Path) -> Outcome<bool> {
+    let unread = |_| Stop::new("E_FILE", "The session folder could not be read.");
+    for entry in std::fs::read_dir(root).map_err(unread)? {
+        let name = entry.map_err(unread)?.file_name();
+        let name = name.to_string_lossy();
+        let left = ["dump-", "later-", "release"]
+            .iter()
+            .any(|start| name.starts_with(start))
+            || name == "factory"
+            || name == "unit";
+        if left {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 impl SimpleEngine {
@@ -237,7 +241,7 @@ impl SimpleEngine {
             ));
         }
         let found = journal::read(&store)?;
-        if found.is_none() && holds_a_session(store.root()) {
+        if found.is_none() && holds_a_session(store.root())? {
             return Err(Stop::new(
                 "E_SESSION",
                 "The record of the installation is missing from this folder.",

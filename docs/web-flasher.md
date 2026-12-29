@@ -21,9 +21,18 @@ There are two ways to use it, with one page and one plan:
 | Where | companion only | companion and direct mode |
 | State | `simple.json` in the session folder | `session.json` in the session folder |
 
-The program opens in the simple installation. "Expert mode" in the header leads to the other one, as long as the simple installation has written nothing. Each of the two refuses a session folder of the other.
+The program opens in the simple installation. "Expert mode" in the header leads to the other one, as long as the simple installation has written nothing. Outside the demo, a dialog says first that this mode can write to a real Echo. Each of the two refuses a session folder of the other.
 
 **The simple installation is switched off for real Echos.** It installs only a release that is signed by a key in `releaseKeys` of `web-flasher/shared/plan.json`, and that list is empty. The page then says that there is no official release yet, and no action touches USB, serial or the network. [What must be shown first](#before-a-release-key-is-added) comes before any key. The [demo](#demo) shows the whole way.
+
+**This switches off only the four steps.** Expert mode, in the companion and in direct mode, `--cli` and `rollback` do not use `releaseKeys`. They can write to a real Echo that is prepared for them ([what they need](#before-you-start)).
+
+Expert mode opens without the dialog when
+
+- the folder of `--session` holds a `session.json` and no `simple.json`,
+- the command names `--copy-to`, `--keys` or a file or folder of the release, unless the folder of `--session` holds a `simple.json`,
+- the command has no `--session`, an expert session has begun and the simple installation has written nothing,
+- the page is loaded again in a tab where expert mode was opened without the program and not left.
 
 ## Before you start
 
@@ -78,7 +87,7 @@ For a real installation prefer the companion over the direct mode: it goes on wh
 
 ### Direct mode (a page in the browser)
 
-Expert mode needs Chrome or Edge. The simple installation is being moved here; so far only its [first step](#the-first-step-in-the-browser) exists.
+Expert mode needs Chrome or Edge. It can write to a real Echo, also while `releaseKeys` is empty. The simple installation is being moved here; so far only its [first step](#the-first-step-in-the-browser) exists.
 
 ```sh
 cd web-flasher
@@ -106,6 +115,8 @@ If the page waits for a known Echo twice in vain, it forgets the permission and 
 Safari and phones cannot do it, and the page says what to open instead. Whether BL2 of this Echo reports a serial number has not been checked `[U]`. All of this was tried with software Echos only. The tests use a mock. A real Chromium and a real Firefox under Linux sent this first program to a USB device made in software; that is a trial of this one step in the browser, not of a whole installation. How fast a person is, and macOS and Windows, are not tried.
 
 ### Terminal only
+
+This is the expert mode in the terminal. It can write to a real Echo, also while `releaseKeys` is empty.
 
 ```sh
 tools/opendot-flasher/install.sh --cli --session DIR --copy-to OTHER_DISK_DIR \
@@ -174,6 +185,8 @@ If the backup differs, the page offers a report for the issues of this project. 
 The demo has a key of its own, which the real program does not know.
 
 #### Before a release key is added
+
+These conditions are for the four steps. An empty list does not stop expert mode, `--cli` or `rollback`.
 
 An independent review of the hardware risk, with these results from a bench unit:
 
@@ -322,6 +335,8 @@ Steps that need nothing from you follow each other after one click. They always 
 ### Reports
 
 A checkpoint is passed with evidence, not with a click. The page shows one read-only command for the SSH session of the running Echo. It prints one line `OPENDOT-REPORT 1 …` with the slot, trial, record sequence, boot reason, FIT hash, build of U-Boot, boot id, uptime and a hash of the MAC address with a nonce of the session, plus a check sum. The engine compares every field with what the plan expects. A boot id counts only once, so an old report cannot pass a new checkpoint. The MAC address itself is not in the line, but treat the report as private anyway.
+
+A trial start is asked for its report within four minutes. Nothing confirms the trial on the Echo, so its supervisor stops feeding the watchdog at 300 s of uptime and the Echo returns to the other slot at about 320 s ([section 3.16](mainline-uboot.md#316-trial-reachability-gate-and-genuine-watchdog-fallback-2026-12-18-p)). With a confirmation in `/run/opendot/reachable` it would run to 900 s and end in the same state: `trial-failed`, with the start record and the failure count unchanged. A missed report therefore costs only a repeat of that trial. The 900 s limit is not tested by an installation.
 
 What a report cannot prove:
 
@@ -530,7 +545,7 @@ OPENDOT_TS_SESSION=DIR/session OPENDOT_TS_PLAN=DIR/plan.json cargo test --locked
 OPENDOT_TS_SESSION=DIR/pair/session OPENDOT_TS_PLAN=DIR/pair/plan.json cargo test --locked --test core_interop -- --ignored
 ```
 
-`testkit/device.py` simulates the Echo: NAND with a real UBI layout, the serial line, reports of a start, and faults such as flipped bits, a lost link and a power cut in the middle of a write. It runs the real `od1.sh` with BusyBox. `OPENDOT_BUSYBOX` names the binary, and on Linux `unshare -rm` must work for the browser tests. macOS has no BusyBox: there `od1.sh` runs with `/bin/sh` and the tools of the system, and the few that differ get a stand-in, so a run on Linux stays the reference. Its shell runs there without job control (`+m`), because `dash` on macOS now and then drops a command under load with "Cannot set tty process group". The test of a large backup measures the peak memory of the process on Linux; elsewhere it counts the allocations and allows more time. In place of `unshare`, the test build of the page there names a folder of the simulator as the root of the Echo. If Firefox ends with "Could not find profile folder" on macOS, set `CFFIXED_USER_HOME` to an empty folder that holds `Library/Application Support`. Run only one of the simulator suites at a time in one checkout. The page tests use the ports 4173 and 4174; `OPENDOT_TEST_PORT` names another first port.
+`testkit/device.py` simulates the Echo: NAND with a real UBI layout, the serial line, reports of a start, and faults such as flipped bits, a lost link and a power cut in the middle of a write. It runs the real `od1.sh` with BusyBox. Input for the shell waits until its prompt has appeared: BusyBox ash prints its banner first, and a Ctrl-C between the two ends it. The simulator reports a shell that ends as a lost link, while the flasher on the Echo starts a new one on the same USB connection. `OPENDOT_BUSYBOX` names the binary, and on Linux `unshare -rm` must work for the browser tests. macOS has no BusyBox: there `od1.sh` runs with `/bin/sh` and the tools of the system, and the few that differ get a stand-in, so a run on Linux stays the reference. Its shell runs there without job control (`+m`), because `dash` on macOS now and then drops a command under load with "Cannot set tty process group". The test of a large backup measures the peak memory of the process on Linux; elsewhere it counts the allocations and allows more time. In place of `unshare`, the test build of the page there names a folder of the simulator as the root of the Echo. If Firefox ends with "Could not find profile folder" on macOS, set `CFFIXED_USER_HOME` to an empty folder that holds `Library/Application Support`. Run only one of the simulator suites at a time in one checkout. The page tests use the ports 4173 and 4174; `OPENDOT_TEST_PORT` names another first port.
 
 `python3 testkit/device.py fixtures DIR` writes the U-Boot files that both suites judge: good ones, true and false pairs, and one file for each reason to refuse. With the kit's directory as a second argument it adds the fixtures of the kit itself, so that both engines are held to the same files as `check_uboot.py`.
 

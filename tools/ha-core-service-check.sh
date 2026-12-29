@@ -65,7 +65,7 @@ set -- --pull "${HA_PULL:-missing}" --cpus 1 --network none --read-only \
 	--mount "type=volume,src=$volume,dst=/shared" --mount "type=bind,src=$tools,dst=/tools,readonly" \
 	--env PYTHONDONTWRITEBYTECODE=1 --env HOME=/tmp --workdir /tmp --entrypoint nice
 
-docker run --detach --init --cidfile "$state/detached.cid" \
+docker run --detach --init --cidfile "$state/detached.cid" --cap-add SYS_PTRACE \
 	--tmpfs /run:mode=755,exec --tmpfs /var/log:mode=755 --tmpfs /etc/opendot:mode=700 \
 	--mount "type=bind,src=$agent,dst=/usr/bin/opendot-agent,readonly" \
 	--mount "type=bind,src=$overlay/usr/sbin/opendot-agent-supervise,dst=/usr/sbin/opendot-agent-supervise,readonly" \

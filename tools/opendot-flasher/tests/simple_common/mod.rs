@@ -891,6 +891,7 @@ impl Bench {
                 root: self.base.join("root").to_string_lossy().into_owned(),
                 idle: Duration::from_secs(15),
                 poll: Duration::from_millis(50),
+                ..Tuning::default()
             },
             outside: Outside {
                 hardware: self.echo.clone(),
@@ -1007,6 +1008,8 @@ impl Bench {
     }
 }
 
+const SAME_IN_A_RUN: [&str; 4] = ["factory_list", "release", "unit", "volumes"];
+
 pub fn signature(record: &Path) -> String {
     let data = fs::read(record).unwrap();
     let mut state: Value = serde_json::from_slice(&data).unwrap();
@@ -1030,7 +1033,10 @@ pub fn signature(record: &Path) -> String {
 fn renamed(value: &mut Value, seen: &mut Vec<String>) {
     match value {
         Value::Array(list) => list.iter_mut().for_each(|item| renamed(item, seen)),
-        Value::Object(map) => map.values_mut().for_each(|item| renamed(item, seen)),
+        Value::Object(map) => map
+            .iter_mut()
+            .filter(|(key, _)| !SAME_IN_A_RUN.contains(&key.as_str()))
+            .for_each(|(_, item)| renamed(item, seen)),
         Value::String(text) if differs_in_every_run(text) => {
             let at = seen.iter().position(|old| old == text).unwrap_or_else(|| {
                 seen.push(text.clone());

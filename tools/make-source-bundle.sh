@@ -38,7 +38,7 @@ set -- "$legal"/sources/linux-[0-9]*
 [ "$#" -eq 1 ] && [ -d "$1" ] || fail "legal-info has no Linux source"
 linux=$1
 ls "$linux"/linux-*.tar.* > /dev/null || fail "legal-info has no Linux archive"
-diff -r "$repo/buildroot/board/cannoli/echo64/patches/mt8519-612" "$linux/echo64-mt8519-612" > "$legal/echo64.diff" || true
+diff -r "$repo/buildroot/board/cannoli/echo64/patches/mt8519-612" "$linux/echo64-mt8519-612" > "$legal/echo64.diff" || [ $? -eq 1 ] || fail "cannot compare the echo64 kernel sources"
 if grep -vxF -e "Only in $linux/echo64-mt8519-612: LICENSE" -e "Only in $linux/echo64-mt8519-612: NOTICE" "$legal/echo64.diff"; then
 	fail "the echo64 kernel sources differ from the repository"
 fi

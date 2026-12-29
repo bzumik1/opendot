@@ -44,6 +44,7 @@ struct Fake {
     log: Mutex<Vec<String>>,
     inputs: Mutex<Vec<String>>,
     files: Mutex<Vec<String>>,
+    approved: Mutex<Vec<Vec<u8>>>,
     list: Vec<(String, String, bool)>,
 }
 
@@ -59,6 +60,7 @@ impl Fake {
             log: Mutex::new(Vec::new()),
             inputs: Mutex::new(Vec::new()),
             files: Mutex::new(Vec::new()),
+            approved: Mutex::new(Vec::new()),
             list,
         }
     }
@@ -168,12 +170,20 @@ impl Backend for Fake {
                         snap.at = "rollback/write".into();
                     }
                     (_, Some(Back::Write)) => {
-                        snap.rollback = Some(Back::Leave);
-                        snap.at = "rollback/leave".into();
+                        if snap.link != LinkKind::Serial {
+                            return Err(Stop::new("E_LINK", "Connect first."));
+                        }
+                        snap.link = LinkKind::None;
+                        snap.rollback = Some(Back::Check);
+                        snap.at = "rollback/check".into();
                     }
                     (_, Some(Back::Leave)) => {
                         snap.rollback = Some(Back::Check);
                         snap.at = "rollback/check".into();
+                    }
+                    (_, Some(Back::Check)) if input.phrase.as_deref() == Some("GO BACK") => {
+                        snap.rollback = Some(Back::Write);
+                        snap.at = "rollback/write".into();
                     }
                     (_, Some(Back::Check)) => {
                         if input.report.is_none() || !input.cut {
@@ -197,6 +207,9 @@ impl Backend for Fake {
         let mut data = Vec::new();
         body.read_to_end(&mut data).unwrap();
         self.files.lock().unwrap().push(role.to_owned());
+        if role == "approved" {
+            self.approved.lock().unwrap().push(data);
+        }
         Ok(())
     }
 }
@@ -619,7 +632,7 @@ fn the_way_back() {
             .iter()
             .filter(|line| line.starts_with("rollback"))
             .count(),
-        4
+        3
     );
     assert!(actions.iter().any(|line| line == "link Serial"));
 }
@@ -642,6 +655,33 @@ fn guided_continues_into_the_way_back_when_a_rollback_is_running() {
 }
 
 #[test]
+fn the_way_back_can_write_again_when_the_old_software_does_not_start() {
+    let kit = kit();
+    let fake = Fake::new();
+    fake.at(20);
+    let done = run(
+        "GO BACK\nGO BACK\nyes\nOPENDOT-REPORT 1 stub\n",
+        false,
+        |io| cli::rollback(&fake, &kit.options, io),
+    );
+    done.result.unwrap();
+    assert!(done.out.contains("type GO BACK to write it again"));
+    let steps: Vec<String> = fake.actions().into_iter().collect();
+    assert_eq!(
+        steps,
+        [
+            "rollback None",
+            "link Serial",
+            "rollback Some(Write)",
+            "rollback Some(Check)",
+            "link Serial",
+            "rollback Some(Write)",
+            "rollback Some(Check)",
+        ]
+    );
+}
+
+#[test]
 fn keys_modes() {
     let kit = kit();
     let fake = Fake::new();
@@ -651,10 +691,30 @@ fn keys_modes() {
         .position(|(_, kind, _)| kind == "keys")
         .unwrap();
     fake.at(index);
-    let result = run("generate\nNO CONTROLLER\nAABBCCDDEEFF\n\n", false, |io| {
-        cli::guided(&fake, None, &kit.options, io)
-    });
+    kit._temp.write("signed-1", b"signed once");
+    kit._temp.write("signed-2", b"signed again");
+    let (first, second) = (kit._temp.path("signed-1"), kit._temp.path("signed-2"));
+    let backend = Failing {
+        fake: &fake,
+        steps: Mutex::new(vec![Stop::new("E_APPROVED", "Not signed by this key.")]),
+        serial: Mutex::new(Vec::new()),
+    };
+    let result = run(
+        &format!(
+            "generate\nNO CONTROLLER\n{}\nAABBCCDDEEFF\n\n\n{}\nAABBCCDDEEFF\n\n",
+            first.display(),
+            second.display()
+        ),
+        false,
+        |io| cli::guided(&backend, None, &kit.options, io),
+    );
     assert!(result.result.is_err());
+    assert_eq!(
+        *fake.approved.lock().unwrap(),
+        [b"signed once".to_vec(), b"signed again".to_vec()]
+    );
+    assert_eq!(fake.actions()[1], "step keys");
+    assert!(result.out.contains("keys/private/approver.pem"));
     assert!(fake.actions()[0].starts_with("keys Generate Some(\"NO CONTROLLER\")"));
     assert!(result.out.contains(&"d".repeat(64)));
     let fake = Fake::new();
@@ -852,6 +912,77 @@ fn a_port_that_cannot_be_opened_is_named_and_can_be_tried_again() {
     assert!(done.out.contains("The port is not yours."));
     assert_eq!(fake.actions()[0], "link Serial");
     assert!(fake.actions()[1].starts_with("step "));
+}
+
+fn asked_for_a_report(id: &str) -> String {
+    let kit = kit();
+    let fake = Fake::new();
+    fake.at(fake.list.iter().position(|step| step.0 == id).unwrap());
+    let result = run("q\n", false, |io| {
+        cli::guided(&fake, None, &kit.options, io)
+    });
+    let (step, _) = result.out.split_once("Paste the answer here").unwrap();
+    assert!(!step.contains("/run/opendot/reachable"), "{id}");
+    step.to_owned()
+}
+
+fn assert_in_order(text: &str, parts: &[&str], id: &str) {
+    let mut from = 0;
+    for part in parts {
+        let at = text[from..].find(part);
+        from += at.unwrap_or_else(|| panic!("{id}: {part}\n{text}")) + part.len();
+    }
+}
+
+#[test]
+fn a_trial_needs_no_confirmation_and_says_what_a_miss_means() {
+    for (id, start) in [
+        ("trial-b", "Start the trial. Paste all of these lines"),
+        ("trial-a", "/usr/sbin/opendot-ota-restart try-a"),
+        ("fit-trial-a", "/usr/sbin/opendot-ota-restart try-a"),
+    ] {
+        let text = asked_for_a_report(id);
+        assert_in_order(
+            &text,
+            &[
+                "Open an SSH session to the Echo.",
+                start,
+                "Get the answer from the Echo within four minutes after the restart.",
+                "About five and a half minutes after the restart",
+                "An answer that you already have stays valid, even if you paste it later.",
+                "No answer in time? Nothing is broken.",
+                "start this trial again from the first step.",
+                "Paste this one line in the SSH session:",
+            ],
+            id,
+        );
+        assert!(text.contains("wait for the restart and open a new SSH session"));
+        assert!(!text.contains("two minutes"), "{id}");
+    }
+}
+
+#[test]
+fn the_wait_after_a_trial_fits_a_trial_that_nobody_confirmed() {
+    for id in ["back-a", "back-b", "fit-back-b"] {
+        let text = asked_for_a_report(id);
+        assert_in_order(
+            &text,
+            &[
+                "This takes about five and a half minutes",
+                "Open an SSH session to the Echo.",
+                "Paste this one line in the SSH session:",
+            ],
+            id,
+        );
+        assert!(!text.contains("two minutes"), "{id}");
+    }
+}
+
+#[test]
+fn the_first_report_does_not_wait_for_a_restart() {
+    let text = asked_for_a_report("baseline");
+    assert!(text.contains("Open an SSH session to the Echo."));
+    assert!(!text.contains("restarted by itself"));
 }
 
 #[test]

@@ -537,6 +537,7 @@ IMPROV_INIT_SRC=$WORK/opendot/buildroot/board/cannoli/S43opendot-improv
 mkdir -p "$WORK/opendot/buildroot/board/cannoli"
 printf '#!/bin/sh\necho improv init stub\n' > "$IMPROV_INIT_SRC"
 chmod 755 "$IMPROV_INIT_SRC"
+cp "$ROOT/buildroot/board/cannoli/check-dropbear.sh" "$WORK/opendot/buildroot/board/cannoli/"
 mkdir -p "$WORK/sysroot/share/doc/rust/licenses"
 echo "rust stub copyright" > "$WORK/sysroot/share/doc/rust/COPYRIGHT-library.html"
 for name in $LICENSE_NAMES; do
@@ -570,6 +571,7 @@ prepare_target() {
 		printf '#!/bin/sh\n' > "$WORK/target/$f"
 		chmod 755 "$WORK/target/$f"
 	done
+	echo "(built with MAX_CHANNELS 32)" > "$WORK/target/usr/sbin/dropbear"
 	echo "stub loader" > "$WORK/target/lib/ld-musl-aarch64.so.1"
 	echo "stub libgcc_s" > "$WORK/target/lib/libgcc_s.so.1"
 	echo "stub libasound" > "$WORK/target/usr/lib/libasound.so.2"
@@ -673,6 +675,14 @@ check 'status_nonzero && [ ! -e "$WORK/cargo.args" ] && grep -q "STAGING_DIR is 
 post_with 1 HOST_DIR="$WORK/host" STAGING_DIR=
 status=$?
 check 'status_nonzero && [ ! -e "$WORK/cargo.args" ]' "opt-in with an empty STAGING_DIR stops before cargo"
+
+prepare_target
+KEEP_TARGET=1
+echo "an older Dropbear" > "$WORK/target/usr/sbin/dropbear"
+post_default
+status=$?
+check 'status_nonzero && [ ! -e "$WORK/cargo.args" ] && grep -q "Run tools/build-image.sh dropbear-dirclean all" "$WORK/post.out"' "a Dropbear without the limit of channels stops before cargo"
+KEEP_TARGET=
 
 prepare_target
 KEEP_TARGET=1
@@ -1968,6 +1978,24 @@ printf 'BR2_LINUX_KERNEL_CONFIG_FRAGMENT_FILES="%s.old"\n' "$FRAGMENT" >> "$WORK
 post_satellite_toolchain 1
 status=$?
 check 'ul9_refused' "satellite: a fragment path that only starts like the right one is refused"
+mv "$WORK/br2-config.keep" "$WORK/br2-config"
+cp "$WORK/br2-config" "$WORK/br2-config.keep"
+for list in "/other/a.fragment $FRAGMENT /other/b.fragment /other/c.fragment" "$FRAGMENT /other/b.fragment" "$FRAGMENT"; do
+	cp "$WORK/br2-config.keep" "$WORK/br2-config"
+	printf 'BR2_LINUX_KERNEL_CONFIG_FRAGMENT_FILES="%s"\n' "$list" >> "$WORK/br2-config"
+	post_satellite_toolchain 1
+	status=$?
+	check 'status_zero' "satellite: the fragment is accepted as a whole entry of '$list'"
+done
+for wrong in "${FRAGMENT%/*}/xmute-diag.fragment" "$FRAGMENT.bak" "x$FRAGMENT"; do
+	for list in "$wrong /other/b.fragment" "/other/a.fragment $wrong /other/b.fragment" "/other/a.fragment $wrong"; do
+		cp "$WORK/br2-config.keep" "$WORK/br2-config"
+		printf 'BR2_LINUX_KERNEL_CONFIG_FRAGMENT_FILES="%s"\n' "$list" >> "$WORK/br2-config"
+		post_satellite_toolchain 1
+		status=$?
+		check 'ul9_refused' "satellite: a similar fragment name is refused in '$list'"
+	done
+done
 mv "$WORK/br2-config.keep" "$WORK/br2-config"
 satellite_config
 echo "BR2_PACKAGE_OPENDOT_STAGE1_STOCK_LOADER=y" >> "$WORK/br2-config"

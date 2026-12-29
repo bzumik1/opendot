@@ -383,6 +383,8 @@ test.describe('narrow window, keyboard only, reduced motion', () => {
     await open(page, { browser: 'firefox' })
     await look(page, en.web.check.title)
     await press(page, en.app.expert)
+    await expect(page.getByRole('dialog')).toContainText(en.expert.text)
+    await press(page, en.expert.confirm)
     await expect(page.locator('#stage-title')).toHaveText('Check hardware and safety')
   })
 })

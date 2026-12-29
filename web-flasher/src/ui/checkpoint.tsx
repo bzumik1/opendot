@@ -85,6 +85,7 @@ export const CheckpointPanel = (props: Checkpoint): JSX.Element => {
   )
   if (props.command) {
     items.push(<li key="stop">{t.report.stop}</li>)
+    items.push(ssh)
     if (props.command === 'try-b-helper') {
       items.push(
         <li key="run">
@@ -100,9 +101,10 @@ export const CheckpointPanel = (props: Checkpoint): JSX.Element => {
     }
     items.push(<li key="wait">{t.report.trialWait}</li>)
     items.push(
-      <li key="reach">
-        <Command label={t.report.reachable} text={t.report.reachCommand} />
+      <li key="time">
+        <p>{t.report.inTime}</p>
         <p class="help">{t.report.limit}</p>
+        <p class="help">{t.report.missed}</p>
       </li>,
     )
   } else if (props.cold) {

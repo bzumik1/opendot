@@ -252,7 +252,7 @@ static inline int ul9_kmsg_record(struct ul9_kmsg *k, char *rec, size_t len, enu
 	    ul9_kmsg_header(&p, &pri, &seq, &flag) || pri > UL9_KMSG_PRI_MAX)
 		return UL9_KMSG_MALFORMED;
 	text = p;
-	end = strchr(p, '\n');
+	end = strchr(rec + (p - rec), '\n');
 	*end = '\0';
 	dict = end + 1;
 	for (line = dict; *line; line = strchr(line, '\n') + 1)

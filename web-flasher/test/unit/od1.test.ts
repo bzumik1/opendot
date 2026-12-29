@@ -209,6 +209,24 @@ describe('Od1 answers of several lines', () => {
     await expect(new Od1(port, { idle: 200, poll: 1 }).get('f', 6, SIX)).resolves.toEqual(utf8('ABCDEF'))
     expect(sent.filter((line) => / get f /.test(line))).toHaveLength(1)
   })
+
+  test.each([
+    ['before', 1],
+    ['inside', 2],
+    ['at the end of', 3],
+  ])('a line end that is split between two reads %s a data block does no harm', async (_, ends) => {
+    const { port, sent } = make({
+      answer: (words) => (words[0] === 'get' ? [`DATA 6 ${SIX}`, ':QUJD', ':REVG', 'OK'] : undefined),
+      deliver: (data, give) => {
+        const found = Array.from(data.keys()).filter((at) => data[at] === 10)
+        const at = found.length > ends ? (found[ends - 1] as number) : data.length
+        give(data.subarray(0, at))
+        if (at < data.length) give(data.subarray(at))
+      },
+    })
+    await expect(new Od1(port, { idle: 200, poll: 1 }).get('f', 6, SIX)).resolves.toEqual(utf8('ABCDEF'))
+    expect(sent.filter((line) => / get f /.test(line))).toHaveLength(1)
+  })
 })
 
 const flood = (echoNoise: string[], commandNoise: string[] = []) => {

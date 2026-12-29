@@ -180,6 +180,7 @@ fn od(dev: &Arc<Mutex<Dev>>, plan: &Arc<Plan>) -> Od1 {
             root: "/none".into(),
             idle: Duration::from_secs(5),
             poll: Duration::from_millis(50),
+            ..Tuning::default()
         },
     )
 }

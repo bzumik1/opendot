@@ -646,6 +646,16 @@ fn confirm_input(def: &StepDef, io: &mut Io) -> Result<StepInput, Stop> {
     })
 }
 
+fn trial_time(io: &mut Io) {
+    for line in [
+        "Get the answer from the Echo within four minutes after the restart. Nothing has to be confirmed on the Echo.",
+        "About five and a half minutes after the restart, the Echo goes back to the other slot by itself. This is part of the test.",
+        "An answer that you already have stays valid, even if you paste it later. No answer in time? Nothing is broken. Wait until the Echo has restarted by itself, then start this trial again from the first step.",
+    ] {
+        say(io, line);
+    }
+}
+
 fn report_input(def: &StepDef, snap: &Snapshot, io: &mut Io) -> Result<StepInput, Stop> {
     if let Some(expect) = &def.expect {
         let trial = if expect.trial > 0 { " in a trial" } else { "" };
@@ -662,10 +672,10 @@ fn report_input(def: &StepDef, snap: &Snapshot, io: &mut Io) -> Result<StepInput
             io,
             "Cut the power of the Echo for 10 seconds. Then connect it again and wait about two minutes for it to start.",
         );
-    } else {
+    } else if def.after_trial {
         say(
             io,
-            "Wait until the Echo has restarted by itself, about two minutes.",
+            "Wait until the Echo has restarted by itself. This takes about five and a half minutes from the restart into the trial.",
         );
     }
     if def.command.as_deref() == Some("try-b-helper") && snap.helper.is_empty() {
@@ -686,15 +696,7 @@ fn report_input(def: &StepDef, snap: &Snapshot, io: &mut Io) -> Result<StepInput
                 "Start the trial with this command, then wait for the restart and open a new SSH session:",
             );
             say(io, "  /usr/sbin/opendot-ota-restart try-a");
-            say(
-                io,
-                "Within 300 seconds, run this command, or the trial ends at once:",
-            );
-            say(io, "  touch /run/opendot/reachable");
-            say(
-                io,
-                "A trial never lasts longer than 900 seconds. Then the Echo goes back to the other slot by itself.",
-            );
+            trial_time(io);
         }
         Some("try-b-helper") => {
             say(
@@ -708,15 +710,8 @@ fn report_input(def: &StepDef, snap: &Snapshot, io: &mut Io) -> Result<StepInput
             for line in &snap.helper {
                 say(io, &format!("  {line}"));
             }
-            say(
-                io,
-                "Then wait for the restart and open a new SSH session. Within 300 seconds, run:",
-            );
-            say(io, "  touch /run/opendot/reachable");
-            say(
-                io,
-                "A trial never lasts longer than 900 seconds. Then the Echo goes back to the other slot by itself.",
-            );
+            say(io, "Then wait for the restart and open a new SSH session.");
+            trial_time(io);
         }
         _ => {}
     }
@@ -902,6 +897,18 @@ fn keys_input(
             "Public key of this Echo (device.pub). Copy it into the enrol command of the update controller:",
         );
         say(io, &format!("  {device}"));
+    }
+    if snap
+        .keys
+        .as_ref()
+        .is_some_and(|keys| keys.mode == KeyMode::Generate)
+    {
+        say(
+            io,
+            "Sign the list of builds with tools/approve-package.sh and the new key keys/private/approver.pem in the session folder. The list you gave with the package is signed by another key.",
+        );
+        let list = ask(io, "Newly signed list of approved builds:")?;
+        upload(backend, "approved", Path::new(&list))?;
     }
     say(
         io,
@@ -1224,8 +1231,27 @@ pub fn rollback(backend: &dyn Backend, opts: &Options, io: &mut Io) -> Result<()
                         "Open an SSH session to the Echo and paste this one line:",
                     );
                     say(io, &format!("  {}", report_command(&snap.nonce)));
-                    let answer = ask(io, "Type yes if you cut the power for 10 seconds:")?;
-                    if !answer.eq_ignore_ascii_case("yes") {
+                    say(
+                        io,
+                        "If the old software does not start, type GO BACK to write it again.",
+                    );
+                    let answer = ask(
+                        io,
+                        "Type yes if you cut the power for 10 seconds, or GO BACK:",
+                    )?;
+                    if answer == "GO BACK" {
+                        act(
+                            backend,
+                            io,
+                            Action::Rollback {
+                                at,
+                                input: StepInput {
+                                    phrase: Some(answer),
+                                    ..StepInput::default()
+                                },
+                            },
+                        )
+                    } else if !answer.eq_ignore_ascii_case("yes") {
                         Err(Stop::new("E_CONFIRM", "This step needs a real power cut."))
                     } else {
                         let report = ask(io, "Paste the answer here:")?;

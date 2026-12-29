@@ -2,8 +2,8 @@ use crate::frame::VOICE_RATE;
 use crate::hardware::HardwareReading;
 use crate::mute_sensor::Polarity;
 use crate::timeline::{Anchor, AudioClock, FrameSpan, TimedReading};
-use std::collections::VecDeque;
 use std::num::{NonZeroU32, NonZeroUsize};
+use std::sync::atomic::{Ordering::SeqCst, compiler_fence};
 
 pub const SW_MUTE_DEVICE: usize = 0x0e;
 
@@ -224,7 +224,8 @@ pub struct Gate {
     unmuted_since: Option<u64>,
     open: bool,
     state: Result<(), Closed>,
-    delay: Vec<VecDeque<i32>>,
+    delay: Vec<Box<[i32]>>,
+    oldest: usize,
     zero_runs: Vec<usize>,
     live_run: usize,
     cut_reported: Option<Closed>,
@@ -241,7 +242,7 @@ impl Gate {
     pub fn new(policy: Policy, mics: Vec<usize>) -> Gate {
         let delay = mics
             .iter()
-            .map(|_| VecDeque::from(vec![0; policy.retention()]))
+            .map(|_| vec![0; policy.retention()].into_boxed_slice())
             .collect();
         Gate {
             policy,
@@ -259,6 +260,7 @@ impl Gate {
             open: false,
             state: Err(Closed::NoReading),
             delay,
+            oldest: 0,
             zero_runs: vec![0; mics.len()],
             mics,
             live_run: 0,
@@ -498,9 +500,7 @@ impl Gate {
     }
 
     fn close(&mut self, reason: Closed) {
-        for d in &mut self.delay {
-            d.iter_mut().for_each(|v| *v = 0);
-        }
+        self.wipe();
         self.closures += 1;
         if self.open {
             let retracted =
@@ -512,6 +512,15 @@ impl Gate {
             });
         }
         self.open = false;
+    }
+
+    fn wipe(&mut self) {
+        for line in &mut self.delay {
+            for sample in line {
+                unsafe { std::ptr::write_volatile(sample, 0) };
+            }
+        }
+        compiler_fence(SeqCst);
     }
 
     fn cut(&mut self) -> Option<Closed> {
@@ -630,6 +639,7 @@ impl Gate {
             self.clock.lose();
             self.interrupt(Closed::Unsynced);
         }
+        let retention = self.delay.first().map_or(0, |line| line.len());
         for i in 0..n {
             self.track_levels(block, i);
             let state = self.decide();
@@ -644,10 +654,17 @@ impl Gate {
             }
             self.open = open;
             self.state = state;
-            for (k, &m) in self.mics.iter().enumerate() {
+            let oldest = self.oldest;
+            self.oldest = if oldest + 1 < retention {
+                oldest + 1
+            } else {
+                0
+            };
+            for (line, &m) in self.delay.iter_mut().zip(&self.mics) {
                 let input = if open { block[m][i] } else { 0 };
-                self.delay[k].push_back(input);
-                let delayed = self.delay[k].pop_front().unwrap_or(0);
+                let delayed = line
+                    .get_mut(oldest)
+                    .map_or(input, |slot| std::mem::replace(slot, input));
                 block[m][i] = if open { delayed } else { 0 };
             }
             if open {
@@ -655,6 +672,12 @@ impl Gate {
             }
             self.frame += 1;
         }
+    }
+}
+
+impl Drop for Gate {
+    fn drop(&mut self) {
+        self.wipe();
     }
 }
 

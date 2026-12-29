@@ -32,7 +32,7 @@ def default_signals():
 def find_shell():
     busybox = shutil.which("busybox")
     if busybox:
-        return [busybox, "ash"]
+        return [busybox, "ash", "-c", 'cat() { "$FAKE_BIN/cat" "$@"; }; . "$0"']
     for name in ("dash", "sh"):
         path = shutil.which(name)
         if path:
@@ -248,6 +248,7 @@ class Fixture(unittest.TestCase):
         env = dict(os.environ)
         env["ROOT"] = self.root
         env["PATH"] = self.bin + os.pathsep + env["PATH"]
+        env["FAKE_BIN"] = self.bin
         env["FAKE_STATE"] = self.state
         env["FAKE_AMP"] = self.amp
         env.update(extra)

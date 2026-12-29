@@ -8,7 +8,7 @@ use base64::engine::general_purpose::STANDARD;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const HELPER: &str = include_str!("../../../../web-flasher/shared/od1.sh");
 const DATA_CHARS: usize = 508;
@@ -49,6 +49,7 @@ pub struct Tuning {
     pub root: String,
     pub idle: Duration,
     pub poll: Duration,
+    pub stall: Duration,
 }
 
 impl Default for Tuning {
@@ -57,6 +58,7 @@ impl Default for Tuning {
             root: String::new(),
             idle: Duration::from_secs(30),
             poll: Duration::from_millis(500),
+            stall: Duration::from_secs(900),
         }
     }
 }
@@ -96,6 +98,13 @@ fn damaged() -> Stop {
 
 fn silent() -> Stop {
     Stop::new("E_TIMEOUT", "The Echo did not answer in time.")
+}
+
+fn stalled() -> Stop {
+    Stop::new(
+        "E_TIMEOUT",
+        "The Echo has reported no progress for a long time.",
+    )
 }
 
 fn number(word: Option<&String>) -> Outcome<u64> {
@@ -682,8 +691,10 @@ impl Od1 {
 
     pub fn drain(&mut self, on_line: &mut dyn FnMut(&str)) -> Outcome<Option<JobResult>> {
         let code;
+        let mut seen = (String::new(), String::new());
+        let mut since = Instant::now();
         loop {
-            let (state, finished, last) = self.retry(|od| {
+            let (state, finished, size, last) = self.retry(|od| {
                 let pending = od.request(&["poll".to_owned()], None)?;
                 let mut last = String::new();
                 let mut logged = 0;
@@ -703,6 +714,7 @@ impl Od1 {
                         return Ok((
                             state,
                             reply.get(2).cloned().unwrap_or_else(|| "-".to_owned()),
+                            reply.get(3).cloned().unwrap_or_default(),
                             last,
                         ));
                     }
@@ -721,6 +733,12 @@ impl Od1 {
                     None
                 };
                 break;
+            }
+            if seen != (size.clone(), last.clone()) {
+                seen = (size, last);
+                since = Instant::now();
+            } else if since.elapsed() >= self.tuning.stall {
+                return Err(stalled());
             }
             sleep(self.tuning.poll);
         }

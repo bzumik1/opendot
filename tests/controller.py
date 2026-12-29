@@ -42,7 +42,9 @@ class SocketController:
     async def _serve(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         self.open += 1
         try:
-            request = (await reader.readline()).decode().strip()
+            if not (received := await reader.readline()):
+                return
+            request = received.decode().strip()
             self.asked.append(request)
             if (reply := await self.answer(request)) is not None:
                 writer.write(reply)

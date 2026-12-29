@@ -319,3 +319,15 @@ fn the_first_bad_observation_retracts_without_waiting_for_audio() {
         assert_eq!(g.closures(), before + 1);
     }
 }
+
+#[test]
+fn a_gate_without_microphones_never_works_out_its_delay() {
+    let policy = Policy {
+        max_reading_age: usize::MAX,
+        ..policy()
+    };
+    let mut gate = Gate::new(policy, Vec::new());
+    let mut block = vec![vec![7; 3]];
+    gate.process(&mut block);
+    assert_eq!(block, [[7; 3]]);
+}

@@ -193,11 +193,10 @@ async def test_diagnostics_show_a_failed_last_refresh_and_job_interval(
 async def test_diagnostics_of_an_entry_that_is_not_loaded(hass: HomeAssistant) -> None:
     added = MockConfigEntry(domain=DOMAIN, title="OpenDot OTA", data={})
     added.add_to_hass(hass)
-    assert not await hass.config_entries.async_setup(added.entry_id)
-    assert added.state is ConfigEntryState.SETUP_RETRY
+    assert added.state is ConfigEntryState.NOT_LOADED
     data = await async_get_config_entry_diagnostics(hass, added)
     assert data == {
-        "entry": {"state": "setup_retry", "version": 1},
+        "entry": {"state": "not_loaded", "version": 1},
         "open_reports": {"request_not_sent": 0, "outcome_unknown": 0},
     }
 

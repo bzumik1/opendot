@@ -113,6 +113,7 @@ impl Core {
         self.fresh_flasher()?;
         let store = self.folder(&self.dump_folder())?;
         self.dump(&store)?;
+        self.journal.nand_start = false;
         self.advance(Phase::Identify)
     }
 

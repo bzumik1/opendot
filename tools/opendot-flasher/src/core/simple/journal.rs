@@ -242,7 +242,7 @@ impl Journal {
         }
     }
 
-    fn sound(&self) -> bool {
+    pub(super) fn sound(&self) -> bool {
         let restoring = matches!(
             self.phase,
             Phase::Restore | Phase::Cleanup | Phase::Restored

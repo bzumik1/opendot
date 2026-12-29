@@ -24,6 +24,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 PLAN = HERE.parent / "shared" / "plan.json"
+PROMPT = b"~ # "
 LEB = 258048
 PEB = 262144
 PAGE = 4096
@@ -2161,15 +2162,12 @@ def try_a(sim):
         sim.power()
 
 
-PROMPT = "~ # "
-
-
 def shell(sim):
     while (sim.base / "down").exists():
         time.sleep(0.01)
     master, slave = pty.openpty()
     environment = {
-        "PATH": f"{sim.root}/bin:{os.environ['PATH']}", "OD1_ROOT": str(sim.root), "PS1": PROMPT, "TERM": "vt100", "HOME": "/", "LC_ALL": "C",
+        "PATH": f"{sim.root}/bin:{os.environ['PATH']}", "OD1_ROOT": str(sim.root), "PS1": PROMPT.decode(), "TERM": "vt100", "HOME": "/", "LC_ALL": "C",
     }
     real = os.environ.get("OPENDOT_BUSYBOX") or shutil.which("busybox")
     command = [real, "ash", "-i"] if real else [shutil.which("dash") or "sh", "-i", "+m"]
@@ -2205,12 +2203,12 @@ def pump(sim, source, sink):
                     data = b""
                 except OSError:
                     break
+                if not prompt:
+                    greeting += data
+                    prompt = PROMPT in greeting
                 if current(sim) != generation:
                     break
                 answer += data
-                if not prompt:
-                    greeting += data
-                    prompt = PROMPT.encode() in greeting
             if source in ready and len(pending) < 65536:
                 try:
                     data = os.read(source, 65536)

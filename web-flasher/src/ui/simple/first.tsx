@@ -12,6 +12,7 @@ import { webSerial } from '../../host/web-serial'
 import { percent } from '../format'
 import { useLang, type Key } from '../lang'
 import { Countdown, Echo, type Light } from './art'
+import { ExpertConfirm } from './dialog'
 import { Card, Details, Frame, useHelp } from './frame'
 import { WEB_QUESTIONS } from './keys'
 
@@ -309,7 +310,7 @@ const Live = (props: { way: Way; ready: Extract<Offer, { kind: 'ready' }>; onExp
   )
 }
 
-export const FirstContact = (props: { machine: Capabilities; onExpert: () => void }): JSX.Element | null => {
+const Offered = (props: { machine: Capabilities; onExpert: () => void }): JSX.Element | null => {
   const { t } = useLang()
   const [help, setHelp] = useHelp()
   const offered = useMemo(() => offer(plan, bundledRelease()), [])
@@ -335,5 +336,15 @@ export const FirstContact = (props: { machine: Capabilities; onExpert: () => voi
         </Card>
       )}
     </Frame>
+  )
+}
+
+export const FirstContact = (props: { machine: Capabilities; onExpert: () => void }): JSX.Element => {
+  const [asking, setAsking] = useState(false)
+  return (
+    <>
+      <Offered machine={props.machine} onExpert={() => setAsking(true)} />
+      {asking ? <ExpertConfirm demo={false} onConfirm={props.onExpert} onCancel={() => setAsking(false)} /> : null}
+    </>
   )
 }

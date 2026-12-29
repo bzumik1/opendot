@@ -2,6 +2,7 @@
 set -eu
 work=$PWD/target/aloop-ci
 root=$(mktemp -d "$work/mixer.XXXXXX")
+chmod 755 "$root"
 dir=$(dirname "$0")
 trap 'rm -rf "$root"' EXIT
 for dest in "$root" "$root/lab"; do

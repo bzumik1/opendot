@@ -634,6 +634,7 @@ pub fn od1(data: &[u8]) {
         root: String::new(),
         idle: Duration::from_secs(1),
         poll: Duration::ZERO,
+        ..Tuning::default()
     };
     let mut od = Od1::new(Box::new(Wire(desk.clone())), Arc::new(plan), tuning);
     for _ in 0..=source.below(6) {

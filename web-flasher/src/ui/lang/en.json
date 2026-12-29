@@ -99,12 +99,12 @@
       "other": "Tick {n} more points to go on."
     },
     "release": {
-      "none": "There is no official release yet, so nothing can be installed.",
+      "none": "There is no official release yet, so these four steps cannot install anything.",
       "loading": "Downloading OpenDot {name}",
       "loadingPlain": "Downloading OpenDot",
       "ready": "OpenDot {name} is ready to install.",
       "readyPlain": "OpenDot is ready to install.",
-      "refused": "OpenDot could not be downloaded or verified, so nothing can be installed. Check the Internet connection of this computer."
+      "refused": "OpenDot could not be downloaded or verified, so these four steps cannot install it. Check the Internet connection of this computer."
     }
   },
   "plug": {
@@ -374,7 +374,8 @@
   },
   "expert": {
     "title": "Open expert mode?",
-    "text": "It shows every single step, is in English and is meant for people who know the details.",
+    "text": "This mode can write to a real Echo, and a mistake can leave the Echo unable to start. It shows every single step, is in English and is meant for people who know the details.",
+    "demo": "In this demo the Echo stays simulated. Outside the demo this mode can write to a real Echo. It shows every single step, is in English and is meant for people who know the details.",
     "confirm": "Open expert mode",
     "cancel": "Stay here"
   },
