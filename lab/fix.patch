@@ -784,10 +784,10 @@ index 83c66323..405296be 100644
          Player::new(
 diff --git a/agent/src/announce/alarm_tests.rs b/agent/src/announce/alarm_tests.rs
 new file mode 100644
-index 00000000..c183b1ab
+index 00000000..34443586
 --- /dev/null
 +++ b/agent/src/announce/alarm_tests.rs
-@@ -0,0 +1,1462 @@
+@@ -0,0 +1,1461 @@
 +use super::{tests::ticket, *};
 +use crate::{
 +    chime,
@@ -1837,7 +1837,6 @@ index 00000000..c183b1ab
 +fn collisions_on_both_sides_of_the_deadline(cued: bool) {
 +    let source = hanging(false);
 +    let alarm = silent_alarm(&source);
-+    alarm.command(true);
 +    alarm.door(false);
 +    ring(&alarm.timers);
 +    let due = due_pass(&alarm.timers, None);
