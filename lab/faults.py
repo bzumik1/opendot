@@ -28,11 +28,11 @@ wide = command[:-1] + ["--", "--include-ignored", "alarm", "answers::waiting", "
 rules = {
     "rule of 5255dcc0": [
         (T, "now >= self.held + ALARM_WAIT || now >= self.due + INSIST || quiet >= SILENCE_LIMIT", "let _ = quiet;\n        now >= self.due + ALARM_WAIT"),
-        (T, "let ends = [Some(melody.held + ALARM_WAIT)", "let ends = [Some(melody.since + ALARM_WAIT)"),
+        (T, "Some(melody.held + ALARM_WAIT),", "Some(melody.since + ALARM_WAIT),"),
     ],
     "silent messages move H": [(T, "Speech::Silent(_) => false,", "Speech::Silent(_) => true,")],
     "responding moves H": [(V, "inner.reserved() || matches!(inner.phase, Phase::AwaitingEnd { .. })\n", "inner.reserved() || inner.responding || matches!(inner.phase, Phase::AwaitingEnd { .. })\n")],
-    "1 no try at the end of the 5 s": [(T, "silent.map(|left| now + left)]", "silent.map(|_| now)]")],
+    "1 no try at the end of the 5 s": [(T, "silent.map(|left| now + left),", "silent.map(|_| now),")],
     "1 speech may sound after the deadline": [(A, "if state.overdue(Instant::now()) {", "if false {")],
     "1 a late deadline is taken": [(A, "if revision > state.armed.0 {", "if revision > 0 {")],
     "1 close keeps the deadline": [(T, "self.arm(armed);\n        self.hush(hushed);\n    }\n\n    pub fn wait_closed", "let _ = armed;\n        self.hush(hushed);\n    }\n\n    pub fn wait_closed")],
@@ -52,8 +52,9 @@ for number, (name, changes, command) in enumerate(runs):
         pathlib.Path(path).write_text(text.replace(old, new))
     done = subprocess.run(command, capture_output=True, text=True, timeout=900)
     failed = sorted({line.split()[1] for line in done.stdout.splitlines() if line.startswith("test ") and line.endswith("FAILED")})
+    cases = sorted({line.split("'")[1] for line in done.stdout.splitlines() + done.stderr.splitlines() if line.startswith("thread '") and "panicked" in line})
     summary = [line for line in done.stdout.splitlines() if line.startswith("test result")][:1]
-    print(f"FAULT {number} {name}: exit {done.returncode} {summary} caught by {failed}", flush=True)
+    print(f"FAULT {number} {name}: exit {done.returncode} {summary} caught by {failed} panicked in {cases}", flush=True)
     if not summary:
         print(done.stderr[-3000:])
     if name != "claim does not cancel the job" and (name.startswith("none") != (done.returncode == 0) or (not name.startswith("none") and not failed)):

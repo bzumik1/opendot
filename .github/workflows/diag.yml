@@ -5,6 +5,38 @@ on:
 permissions:
   contents: read
 jobs:
+  time:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [base, head]
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq libasound2-dev espeak-ng flite sox >/dev/null
+          if [ ${{ matrix.side }} = head ]; then git apply lab/fix.patch; fi
+          rustup toolchain install 1.100.0 --profile minimal
+          rustup default 1.100.0
+          tools/wake-word-models.sh local/wake-word
+          flite -voice slt -t "okay nabu" -o /tmp/word.wav
+          sox -R /tmp/word.wav -r 16000 -c 1 -b 16 -t raw /tmp/word.pcm gain -n -6 silence 1 0.01 0.5% reverse silence 1 0.01 0.5% reverse
+          export OPENDOT_WAKE_WORD_MODEL=$PWD/local/wake-word/okay_nabu.tflite OPENDOT_WAKE_WORD_SPEECH=/tmp/word.pcm RUSTC_BOOTSTRAP=1
+          nproc
+          t() { name=$1; shift; features=$1; shift
+            cargo test --locked -p opendot-agent --features "$features" --no-run > build.txt 2>&1 || { grep -E "^(error|warning)" -A12 build.txt | head -60; return 1; }
+            cargo test --locked -p opendot-agent --features "$features" -- "$@" --test-threads=4 -Z unstable-options --report-time > out.txt 2>&1 || grep -E "panicked|^failures" -A4 out.txt | head -40
+            echo "SET ${{ matrix.side }} $name $(grep '^test result' out.txt | grep -v ' 0 passed; 0 failed' | head -3)"
+            grep -E "^test .* <[0-9.]+s>" out.txt | sed -E "s/^test (.*) \.\.\. ok <([0-9.]+)s>.*/\2 \1/" | sort -rn | head -80 | sed "s/^/SLOW ${{ matrix.side }} $name /"
+          }
+          t speaker speaker-output
+          t https announce-https,speaker-output
+          cargo test --locked -p opendot-agent --all-features --no-run > /dev/null 2>&1
+          cargo test --locked -p opendot-agent --all-features -- --include-ignored voice wake panel:: http_source:: announce:: --test-threads=4 -Z unstable-options --report-time > out.txt 2>&1 || grep -E "panicked|^failures" -A4 out.txt | head -40
+          echo "SET ${{ matrix.side }} all $(grep '^test result' out.txt | grep -v ' 0 passed; 0 failed' | head -3)"
+          grep -E "^test .* <[0-9.]+s>" out.txt | sed -E "s/^test (.*) \.\.\. ok <([0-9.]+)s>.*/\2 \1/" | sort -rn | head -80 | sed "s/^/SLOW ${{ matrix.side }} all /"
   tests:
     runs-on: ubuntu-26.04
     timeout-minutes: 90
@@ -27,13 +59,18 @@ jobs:
           cargo test --locked -p opendot-agent --all-features --no-run > build.txt 2>&1 || { grep -E "^(error|warning)" -A12 build.txt | head -80; exit 1; }
           export OPENDOT_WAKE_WORD_MODEL=$PWD/local/wake-word/okay_nabu.tflite OPENDOT_WAKE_WORD_SPEECH=/tmp/word.pcm
           bad=0
-          if [ ${{ matrix.load }} = loaded ]; then for n in $(seq $(($(nproc) * 2))); do yes > /dev/null & done; fi
+          if [ ${{ matrix.load }} = loaded ]; then for n in $(seq $(nproc)); do yes > /dev/null & done; fi
+          nproc
+          run() { name=$1; shift
+            case "$*" in *" -- "*) "$@" --test-threads=4 > out.txt 2>&1 || true;; *) "$@" -- --test-threads=4 > out.txt 2>&1 || true;; esac
+            [ $name = all ] && grep -E "ALARM |TABLE " out.txt | sed "s/^/$turn /"
+            echo "REPEAT $turn $name $(grep '^test result' out.txt | grep -v ' 0 passed; 0 failed' | head -3)"
+            grep -q '^test result: ok' out.txt && ! grep -q '^test result: FAILED' out.txt || { bad=1; grep -E "FAILED|panicked at|failed: \[|^error" -A3 out.txt | head -80; }
+          }
           for turn in 1 2 3 4 5 6 7 8; do
-            cargo test --locked -p opendot-agent --features announce-https,speaker-output answers::waiting > out.txt 2>&1 || { bad=1; grep -E "FAILED|panicked" -A3 out.txt | head -30; }
-            echo "REPEAT $turn narrow $(grep -m1 '^test result' out.txt)"
-            cargo test --locked -p opendot-agent --all-features -- --include-ignored --nocapture voice wake announce timers > out.txt 2>&1 || { bad=1; grep -E "FAILED|panicked|^failures" -A4 out.txt | head -60; }
-            grep -E "ALARM |TABLE " out.txt | sed "s/^/$turn /"
-            echo "REPEAT $turn all $(grep '^test result' out.txt | grep -v ' 0 passed; 0 failed' | head -3)"
+            run narrow cargo test --locked -p opendot-agent --features announce-https,speaker-output answers::waiting
+            run whole cargo test --locked -p opendot-agent --features announce-https,speaker-output
+            run all cargo test --locked -p opendot-agent --all-features -- --include-ignored --nocapture voice wake announce timers
           done
           exit $bad
   old:

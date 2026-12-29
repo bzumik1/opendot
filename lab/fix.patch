@@ -1,5 +1,5 @@
 diff --git a/agent/src/announce.rs b/agent/src/announce.rs
-index 83c66323..efd484f6 100644
+index 83c6632..efd484f 100644
 --- a/agent/src/announce.rs
 +++ b/agent/src/announce.rs
 @@ -7,7 +7,7 @@ use crate::{
@@ -516,10 +516,10 @@ index 83c66323..efd484f6 100644
          Player::new(
 diff --git a/agent/src/announce/alarm_tests.rs b/agent/src/announce/alarm_tests.rs
 new file mode 100644
-index 00000000..da14d907
+index 0000000..2e7f20d
 --- /dev/null
 +++ b/agent/src/announce/alarm_tests.rs
-@@ -0,0 +1,856 @@
+@@ -0,0 +1,958 @@
 +use super::{tests::ticket, *};
 +use crate::{
 +    chime,
@@ -780,7 +780,6 @@ index 00000000..da14d907
 +    ticket
 +}
 +
-+#[test]
 +fn an_alarm_replaces_speech_without_sound_in_time() {
 +    for head in [false, true] {
 +        let source = hanging(head);
@@ -795,7 +794,6 @@ index 00000000..da14d907
 +    }
 +}
 +
-+#[test]
 +fn a_ringing_alarm_comes_back_in_time_over_speech_without_sound() {
 +    for head in [false, true] {
 +        let source = hanging(head);
@@ -859,22 +857,18 @@ index 00000000..da14d907
 +    });
 +}
 +
-+#[test]
 +fn messages_every_half_second_do_not_add_up_before_the_alarm() {
 +    row(500, false);
 +}
 +
-+#[test]
 +fn messages_every_second_and_a_half_do_not_add_up_before_the_alarm() {
 +    row(1500, false);
 +}
 +
-+#[test]
 +fn messages_every_half_second_do_not_add_up_while_the_alarm_rings() {
 +    row(500, true);
 +}
 +
-+#[test]
 +fn messages_every_second_and_a_half_do_not_add_up_while_the_alarm_rings() {
 +    row(1500, true);
 +}
@@ -887,7 +881,6 @@ index 00000000..da14d907
 +    })
 +}
 +
-+#[test]
 +fn speech_that_sounds_is_left_alone_and_the_silence_after_it_is_not() {
 +    let audible = sound(48_000 * 4);
 +    let source = hanging(true);
@@ -917,7 +910,6 @@ index 00000000..da14d907
 +    assert_eq!(speech.played(), Some(false));
 +}
 +
-+#[test]
 +fn a_media_stop_ends_silent_speech_and_not_the_due_alarm() {
 +    let source = hanging(true);
 +    let alarm = silent_alarm(&source);
@@ -1045,27 +1037,22 @@ index 00000000..da14d907
 +    }
 +}
 +
-+#[test]
 +fn an_answer_3_s_after_the_timer_is_heard_up_to_1_5_s_to_its_first_sound() {
 +    table("answer, timer ended 3 s before it", Case::After(3000));
 +}
 +
-+#[test]
 +fn an_answer_1_s_after_the_timer_is_heard_up_to_1_5_s_to_its_first_sound() {
 +    table("answer, timer ended 1 s before it", Case::After(1000));
 +}
 +
-+#[test]
 +fn an_announcement_after_its_chime_is_heard_up_to_1_5_s_to_its_first_sound() {
 +    table("announcement, 2.5 s chime", Case::Chimed);
 +}
 +
-+#[test]
 +fn an_answer_3_s_after_the_timer_with_300_ms_to_its_first_sound_is_heard() {
 +    assert!(trial(Case::After(3000), 300, 0).0);
 +}
 +
-+#[test]
 +fn rows_with_cues_and_with_messages_that_fail_do_not_add_up() {
 +    let source = hanging(false);
 +    let closed = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1092,16 +1079,17 @@ index 00000000..da14d907
 +                    }
 +                });
 +                pause(100);
++                let rang = Instant::now();
 +                ring(&alarm.timers);
 +                let due = due_pass(&alarm.timers, None);
 +                let what = format!("row every {every} ms, cues {cued}");
-+                alarm.pass_between(0, due, &what, least, PASS_LIMIT);
++                let from = if cued { due } else { rang };
++                alarm.pass_between(0, from, &what, least, PASS_LIMIT);
 +            });
 +        }
 +    }
 +}
 +
-+#[test]
 +fn sounding_and_silent_messages_in_turn_hold_the_alarm_for_30_s_and_no_longer() {
 +    let audible = engine(Duration::ZERO, 2000);
 +    let source = hanging(false);
@@ -1134,7 +1122,6 @@ index 00000000..da14d907
 +    });
 +}
 +
-+#[test]
 +fn only_an_open_microphone_holds_the_alarm_after_30_s() {
 +    let source = hanging(false);
 +    let alarm = silent_alarm(&source);
@@ -1154,7 +1141,6 @@ index 00000000..da14d907
 +    );
 +}
 +
-+#[test]
 +fn an_open_microphone_moves_the_start_of_the_2_s() {
 +    let source = hanging(false);
 +    let alarm = silent_alarm(&source);
@@ -1174,7 +1160,6 @@ index 00000000..da14d907
 +    );
 +}
 +
-+#[test]
 +fn mute_and_unmute_start_the_pass_again_and_a_second_timer_does_not() {
 +    let source = hanging(false);
 +    let alarm = silent_alarm(&source);
@@ -1202,7 +1187,6 @@ index 00000000..da14d907
 +    alarm.pass_after_due(0, due, "a second timer");
 +}
 +
-+#[test]
 +fn speech_silent_for_4_9_s_at_the_due_time_loses_at_5_s() {
 +    let source = hanging(false);
 +    let alarm = silent_alarm(&source);
@@ -1220,7 +1204,6 @@ index 00000000..da14d907
 +    );
 +}
 +
-+#[test]
 +fn a_cut_melody_comes_back_at_most_one_retry_after_its_time() {
 +    let source = hanging(false);
 +    let alarm = silent_alarm(&source);
@@ -1242,15 +1225,14 @@ index 00000000..da14d907
 +    assert!(back <= length + Duration::from_millis(3850), "{back:?}");
 +}
 +
-+#[test]
 +fn an_alarm_older_than_30_s_rings_again_after_each_cut() {
 +    let source = hanging(false);
 +    let alarm = silent_alarm(&source);
 +    ring(&alarm.timers);
 +    alarm.ear.melody(0);
 +    pause(31_000);
++    let mut heard = alarm.ear.melody(alarm.ear.melodies());
 +    for cut in 0..3 {
-+        let heard = alarm.ear.melody(alarm.ear.melodies());
 +        pause(300);
 +        let before = alarm.ear.melodies();
 +        say(&alarm, source.addr);
@@ -1262,10 +1244,10 @@ index 00000000..da14d907
 +            Duration::ZERO,
 +            PASS_LIMIT,
 +        );
++        heard = alarm.ear.melody(before);
 +    }
 +}
 +
-+#[test]
 +fn late_speech_that_sounds_when_the_timer_ends_holds_the_alarm_for_30_s() {
 +    let late = engine(Duration::from_millis(5500), 40_000);
 +    let alarm = Alarm::new(vec![origin(late.addr)], patient());
@@ -1284,7 +1266,6 @@ index 00000000..da14d907
 +    );
 +}
 +
-+#[test]
 +fn speech_that_would_sound_after_8_s_loses_to_a_timer_due_before_it() {
 +    for (ends, least, most) in [
 +        (3000, Duration::from_millis(1700), PASS_LIMIT),
@@ -1299,15 +1280,14 @@ index 00000000..da14d907
 +        let alarm = Alarm::new(vec![origin(late.addr)], patient());
 +        let speech = say(&alarm, late.addr);
 +        pause(ends);
++        let rang = Instant::now();
 +        ring(&alarm.timers);
-+        let due = due_pass(&alarm.timers, None);
-+        alarm.pass_between(0, due, &format!("timer due after {ends} ms"), least, most);
++        alarm.pass_between(0, rang, &format!("timer due after {ends} ms"), least, most);
 +        assert_eq!(speech.played(), Some(false));
 +        assert!(alarm.ear.speech.lock().unwrap().is_none());
 +    }
 +}
 +
-+#[test]
 +fn speech_that_starts_just_after_5_s_of_silence_does_not_hold_the_alarm() {
 +    let late = engine(Duration::from_millis(5120), 10_000);
 +    let alarm = Alarm::new(vec![origin(late.addr)], patient());
@@ -1321,7 +1301,6 @@ index 00000000..da14d907
 +    assert!(alarm.ear.speech.lock().unwrap().is_none());
 +}
 +
-+#[test]
 +fn speech_does_not_begin_to_sound_after_the_deadline_of_the_pass() {
 +    let speech = engine(Duration::ZERO, 100);
 +    let alarm = Alarm::new(vec![origin(speech.addr)], patient());
@@ -1348,7 +1327,6 @@ index 00000000..da14d907
 +    assert!(heard(&alarm), "a late deadline was taken");
 +}
 +
-+#[test]
 +fn the_alarm_gets_a_third_worker_when_two_are_still_ending() {
 +    let audible = engine(Duration::ZERO, 2000);
 +    let source = hanging(false);
@@ -1376,8 +1354,132 @@ index 00000000..da14d907
 +    assert!(admitted, "the alarm got no worker");
 +    assert!(third.is_err(), "speech took the alarm's worker");
 +}
++
++pub(crate) fn side_by_side(cases: &[(&str, fn())]) {
++    thread::scope(|scope| {
++        let running: Vec<_> = cases
++            .iter()
++            .map(|&(name, case)| {
++                let thread = thread::Builder::new().name(name.into());
++                (name, thread.spawn_scoped(scope, case).unwrap())
++            })
++            .collect();
++        let failed: Vec<_> = running
++            .into_iter()
++            .filter_map(|(name, running)| running.join().err().map(|_| name))
++            .collect();
++        assert!(failed.is_empty(), "failed: {failed:?}");
++    });
++}
++
++#[test]
++fn alarm_cases_that_wait_in_real_time() {
++    let cases: [(&str, fn()); 25] = [
++        (
++            "an_alarm_replaces_speech_without_sound_in_time",
++            an_alarm_replaces_speech_without_sound_in_time,
++        ),
++        (
++            "a_ringing_alarm_comes_back_in_time_over_speech_without_sound",
++            a_ringing_alarm_comes_back_in_time_over_speech_without_sound,
++        ),
++        (
++            "messages_every_half_second_do_not_add_up_before_the_alarm",
++            messages_every_half_second_do_not_add_up_before_the_alarm,
++        ),
++        (
++            "messages_every_second_and_a_half_do_not_add_up_before_the_alarm",
++            messages_every_second_and_a_half_do_not_add_up_before_the_alarm,
++        ),
++        (
++            "messages_every_half_second_do_not_add_up_while_the_alarm_rings",
++            messages_every_half_second_do_not_add_up_while_the_alarm_rings,
++        ),
++        (
++            "messages_every_second_and_a_half_do_not_add_up_while_the_alarm_rings",
++            messages_every_second_and_a_half_do_not_add_up_while_the_alarm_rings,
++        ),
++        (
++            "speech_that_sounds_is_left_alone_and_the_silence_after_it_is_not",
++            speech_that_sounds_is_left_alone_and_the_silence_after_it_is_not,
++        ),
++        (
++            "a_media_stop_ends_silent_speech_and_not_the_due_alarm",
++            a_media_stop_ends_silent_speech_and_not_the_due_alarm,
++        ),
++        (
++            "an_answer_3_s_after_the_timer_is_heard_up_to_1_5_s_to_its_first_sound",
++            an_answer_3_s_after_the_timer_is_heard_up_to_1_5_s_to_its_first_sound,
++        ),
++        (
++            "an_answer_1_s_after_the_timer_is_heard_up_to_1_5_s_to_its_first_sound",
++            an_answer_1_s_after_the_timer_is_heard_up_to_1_5_s_to_its_first_sound,
++        ),
++        (
++            "an_announcement_after_its_chime_is_heard_up_to_1_5_s_to_its_first_sound",
++            an_announcement_after_its_chime_is_heard_up_to_1_5_s_to_its_first_sound,
++        ),
++        (
++            "an_answer_3_s_after_the_timer_with_300_ms_to_its_first_sound_is_heard",
++            an_answer_3_s_after_the_timer_with_300_ms_to_its_first_sound_is_heard,
++        ),
++        (
++            "rows_with_cues_and_with_messages_that_fail_do_not_add_up",
++            rows_with_cues_and_with_messages_that_fail_do_not_add_up,
++        ),
++        (
++            "sounding_and_silent_messages_in_turn_hold_the_alarm_for_30_s_and_no_longer",
++            sounding_and_silent_messages_in_turn_hold_the_alarm_for_30_s_and_no_longer,
++        ),
++        (
++            "only_an_open_microphone_holds_the_alarm_after_30_s",
++            only_an_open_microphone_holds_the_alarm_after_30_s,
++        ),
++        (
++            "an_open_microphone_moves_the_start_of_the_2_s",
++            an_open_microphone_moves_the_start_of_the_2_s,
++        ),
++        (
++            "mute_and_unmute_start_the_pass_again_and_a_second_timer_does_not",
++            mute_and_unmute_start_the_pass_again_and_a_second_timer_does_not,
++        ),
++        (
++            "speech_silent_for_4_9_s_at_the_due_time_loses_at_5_s",
++            speech_silent_for_4_9_s_at_the_due_time_loses_at_5_s,
++        ),
++        (
++            "a_cut_melody_comes_back_at_most_one_retry_after_its_time",
++            a_cut_melody_comes_back_at_most_one_retry_after_its_time,
++        ),
++        (
++            "an_alarm_older_than_30_s_rings_again_after_each_cut",
++            an_alarm_older_than_30_s_rings_again_after_each_cut,
++        ),
++        (
++            "late_speech_that_sounds_when_the_timer_ends_holds_the_alarm_for_30_s",
++            late_speech_that_sounds_when_the_timer_ends_holds_the_alarm_for_30_s,
++        ),
++        (
++            "speech_that_would_sound_after_8_s_loses_to_a_timer_due_before_it",
++            speech_that_would_sound_after_8_s_loses_to_a_timer_due_before_it,
++        ),
++        (
++            "speech_that_starts_just_after_5_s_of_silence_does_not_hold_the_alarm",
++            speech_that_starts_just_after_5_s_of_silence_does_not_hold_the_alarm,
++        ),
++        (
++            "speech_does_not_begin_to_sound_after_the_deadline_of_the_pass",
++            speech_does_not_begin_to_sound_after_the_deadline_of_the_pass,
++        ),
++        (
++            "the_alarm_gets_a_third_worker_when_two_are_still_ending",
++            the_alarm_gets_a_third_worker_when_two_are_still_ending,
++        ),
++    ];
++    side_by_side(&cases);
++}
 diff --git a/agent/src/announce/deck.rs b/agent/src/announce/deck.rs
-index cd86b9e0..49ee319d 100644
+index cd86b9e..49ee319 100644
 --- a/agent/src/announce/deck.rs
 +++ b/agent/src/announce/deck.rs
 @@ -281,6 +281,7 @@ impl Reader {
@@ -1389,7 +1491,7 @@ index cd86b9e0..49ee319d 100644
              &self.entry.order,
          )
 diff --git a/agent/src/announce/deck_tests.rs b/agent/src/announce/deck_tests.rs
-index 244ec47f..55323ccb 100644
+index 244ec47..55323cc 100644
 --- a/agent/src/announce/deck_tests.rs
 +++ b/agent/src/announce/deck_tests.rs
 @@ -637,14 +637,18 @@ fn only_a_finished_timer_interrupts_media_and_the_media_goes_on_after_it() {
@@ -1441,7 +1543,7 @@ index 244ec47f..55323ccb 100644
              limit: RING_LIMIT,
          })
 diff --git a/agent/src/http_source.rs b/agent/src/http_source.rs
-index 64fb335c..a619f34b 100644
+index 64fb335..a619f34 100644
 --- a/agent/src/http_source.rs
 +++ b/agent/src/http_source.rs
 @@ -273,6 +273,13 @@ impl Limits {
@@ -1580,7 +1682,7 @@ index 64fb335c..a619f34b 100644
              &Order::now(),
          )
 diff --git a/agent/src/https_source.rs b/agent/src/https_source.rs
-index 35950535..b8cff088 100644
+index 3595053..b8cff08 100644
 --- a/agent/src/https_source.rs
 +++ b/agent/src/https_source.rs
 @@ -522,6 +522,11 @@ fn passing(error: &io::Error) -> bool {
@@ -1802,7 +1904,7 @@ index 35950535..b8cff088 100644
      fn a_ca_file_holds_readable_certificates_only() {
          let ca = authority(CA, AROUND_NOW);
 diff --git a/agent/src/main.rs b/agent/src/main.rs
-index 0cc571e4..18b25f80 100644
+index 0cc571e..18b25f8 100644
 --- a/agent/src/main.rs
 +++ b/agent/src/main.rs
 @@ -576,7 +576,7 @@ pub(crate) fn player_with_sink(
@@ -1849,7 +1951,7 @@ index 0cc571e4..18b25f80 100644
      fn linux_snapshot() {
          let mem = "MemFree:  12 kB\nMemTotal:  512000 kB\nMemAvailable:  123456 kB\n";
 diff --git a/agent/src/speech.rs b/agent/src/speech.rs
-index 5c72ffb6..9607a3e3 100644
+index 5c72ffb..9607a3e 100644
 --- a/agent/src/speech.rs
 +++ b/agent/src/speech.rs
 @@ -15,6 +15,13 @@ pub trait Speaker: Send + Sync {
@@ -1867,7 +1969,7 @@ index 5c72ffb6..9607a3e3 100644
  
  pub struct Ticket {
 diff --git a/agent/src/timer_state.rs b/agent/src/timer_state.rs
-index 719c0ee3..277505c2 100644
+index 719c0ee..277505c 100644
 --- a/agent/src/timer_state.rs
 +++ b/agent/src/timer_state.rs
 @@ -859,6 +859,7 @@ mod tests {
@@ -1879,7 +1981,7 @@ index 719c0ee3..277505c2 100644
              limit: RING_LIMIT,
          })
 diff --git a/agent/src/timers.rs b/agent/src/timers.rs
-index 8dbca44f..f153e8e6 100644
+index 8dbca44..f153e8e 100644
 --- a/agent/src/timers.rs
 +++ b/agent/src/timers.rs
 @@ -28,6 +28,8 @@ const MAX_GONE: usize = 64;
@@ -2411,7 +2513,7 @@ index 8dbca44f..f153e8e6 100644
              limit: LIMIT,
          })
 diff --git a/agent/src/voice.rs b/agent/src/voice.rs
-index 83f8c79d..6d1b9131 100644
+index 83f8c79..6d1b913 100644
 --- a/agent/src/voice.rs
 +++ b/agent/src/voice.rs
 @@ -945,6 +945,11 @@ impl Voice {
@@ -2578,14 +2680,14 @@ index 83f8c79d..6d1b9131 100644
          #[derive(Default)]
 diff --git a/agent/src/voice/tests/answers/waiting.rs b/agent/src/voice/tests/answers/waiting.rs
 new file mode 100644
-index 00000000..1f2b0cda
+index 0000000..526c48f
 --- /dev/null
 +++ b/agent/src/voice/tests/answers/waiting.rs
-@@ -0,0 +1,771 @@
+@@ -0,0 +1,810 @@
 +use super::*;
 +use crate::{
 +    announce::{
-+        alarm_tests::{Ear, Earpiece, due_pass, ring},
++        alarm_tests::{Ear, Earpiece, due_pass, ring, side_by_side},
 +        tests::patient_player,
 +    },
 +    http_source::{
@@ -2974,7 +3076,6 @@ index 00000000..1f2b0cda
 +    assert!(at.elapsed() < Duration::from_secs(2));
 +}
 +
-+#[test]
 +fn a_ringing_timer_is_dismissed_first_and_the_speech_stays() {
 +    let source = silent();
 +    let rig = rig(&[&source]);
@@ -3143,7 +3244,6 @@ index 00000000..1f2b0cda
 +    }
 +}
 +
-+#[test]
 +fn the_wired_alarm_waits_for_a_command_and_not_for_what_is_left_of_one() {
 +    let deadline = Instant::now() + Duration::from_secs(60);
 +    for (phase, responding, waits) in [
@@ -3189,7 +3289,6 @@ index 00000000..1f2b0cda
 +    }
 +}
 +
-+#[test]
 +fn an_alarm_waits_for_a_command_and_then_at_most_2_s_for_its_answer() {
 +    for delay in [Some(300), Some(3000), None] {
 +        let source = silent();
@@ -3225,7 +3324,6 @@ index 00000000..1f2b0cda
 +    }
 +}
 +
-+#[test]
 +fn a_command_dismisses_the_alarm_while_it_waits_for_the_answer() {
 +    let source = silent();
 +    let mut ringing = idle(&source);
@@ -3242,7 +3340,6 @@ index 00000000..1f2b0cda
 +    assert_eq!(ringing.rig.client.expect(RESPONSE_FINISHED), [8, 1]);
 +}
 +
-+#[test]
 +fn a_first_wake_word_dismisses_the_alarm_and_a_second_one_cancels_the_speech() {
 +    let source = silent();
 +    let mut ringing = ringing(&source, true);
@@ -3258,7 +3355,6 @@ index 00000000..1f2b0cda
 +    assert_eq!(ringing.speech.played(), Some(false));
 +}
 +
-+#[test]
 +fn the_dismiss_button_of_home_assistant_stops_the_alarm_and_not_the_speech() {
 +    for (cut, muted) in [(false, false), (true, false), (false, true), (true, true)] {
 +        let source = silent();
@@ -3274,6 +3370,53 @@ index 00000000..1f2b0cda
 +    }
 +}
 +
++#[test]
++fn alarm_cases_with_the_voice_that_wait_in_real_time() {
++    #[allow(unused_mut)]
++    let mut cases: Vec<(&str, fn())> = vec![
++        (
++            "a_first_wake_word_dismisses_the_alarm_and_a_second_one_cancels_the_speech",
++            a_first_wake_word_dismisses_the_alarm_and_a_second_one_cancels_the_speech,
++        ),
++        (
++            "the_dismiss_button_of_home_assistant_stops_the_alarm_and_not_the_speech",
++            the_dismiss_button_of_home_assistant_stops_the_alarm_and_not_the_speech,
++        ),
++        (
++            "an_alarm_waits_for_a_command_and_then_at_most_2_s_for_its_answer",
++            an_alarm_waits_for_a_command_and_then_at_most_2_s_for_its_answer,
++        ),
++        (
++            "a_command_dismisses_the_alarm_while_it_waits_for_the_answer",
++            a_command_dismisses_the_alarm_while_it_waits_for_the_answer,
++        ),
++        (
++            "the_wired_alarm_waits_for_a_command_and_not_for_what_is_left_of_one",
++            the_wired_alarm_waits_for_a_command_and_not_for_what_is_left_of_one,
++        ),
++        (
++            "a_ringing_timer_is_dismissed_first_and_the_speech_stays",
++            a_ringing_timer_is_dismissed_first_and_the_speech_stays,
++        ),
++    ];
++    #[cfg(any(
++        feature = "simulated-peripherals",
++        feature = "simulated-voice-input",
++        all(feature = "ul9-button", opendot_ul9)
++    ))]
++    cases.extend([
++        (
++            "the_button_stops_the_alarm_and_not_the_speech",
++            action::the_button_stops_the_alarm_and_not_the_speech as fn(),
++        ),
++        (
++            "a_muted_press_is_refused_and_the_alarm_is_silent_until_the_mute_ends",
++            action::a_muted_press_is_refused_and_the_alarm_is_silent_until_the_mute_ends as fn(),
++        ),
++    ]);
++    side_by_side(&cases);
++}
++
 +#[cfg(any(
 +    feature = "simulated-peripherals",
 +    feature = "simulated-voice-input",
@@ -3282,8 +3425,7 @@ index 00000000..1f2b0cda
 +mod action {
 +    use super::*;
 +
-+    #[test]
-+    fn the_button_stops_the_alarm_and_not_the_speech() {
++    pub(super) fn the_button_stops_the_alarm_and_not_the_speech() {
 +        for cut in [false, true] {
 +            let source = silent();
 +            let ringing = ringing(&source, cut);
@@ -3305,8 +3447,7 @@ index 00000000..1f2b0cda
 +        Sounding,
 +    }
 +
-+    #[test]
-+    fn a_muted_press_is_refused_and_the_alarm_is_silent_until_the_mute_ends() {
++    pub(super) fn a_muted_press_is_refused_and_the_alarm_is_silent_until_the_mute_ends() {
 +        for case in [Muted::Before, Muted::Waiting, Muted::Cut, Muted::Sounding] {
 +            let source = silent();
 +            let ringing = match case {
@@ -3354,7 +3495,7 @@ index 00000000..1f2b0cda
 +    }
 +}
 diff --git a/docs/announcements.md b/docs/announcements.md
-index f3e42040..a53beb3f 100644
+index f3e4204..a53beb3 100644
 --- a/docs/announcements.md
 +++ b/docs/announcements.md
 @@ -79,7 +79,7 @@ The voice input has priority, so that the agent never plays into a listening mic
@@ -3401,7 +3542,7 @@ index f3e42040..a53beb3f 100644
  - Ducking and a second stream at the same time. Plain media [pauses and continues](media-player.md) instead.
  - The `core` job in `voice-input.yml` runs `synthetic`, `announcements` and a separate `output-failure` build. The Core checks for spoken answers, DL2 conversion, media and HTTPS remain manual.
 diff --git a/docs/home-assistant.md b/docs/home-assistant.md
-index 9eabd672..aebb70a6 100644
+index 9eabd67..aebb70a 100644
 --- a/docs/home-assistant.md
 +++ b/docs/home-assistant.md
 @@ -25,7 +25,7 @@ These are the default build's service options.
@@ -3414,7 +3555,7 @@ index 9eabd672..aebb70a6 100644
  | `--room-temperature` | none | calibration of the room temperature for this unit ([sensors-ha-entities.md](sensors-ha-entities.md#options)); needs `--sensors` |
  | `--proc` | `/proc` | where the room temperature gets the uptime and the playback state from, and `--diagnostics` the memory and the Wi-Fi signal (tests); needs `--sensors` or `--diagnostics` |
 diff --git a/docs/satellite.md b/docs/satellite.md
-index 5e9d7628..f33261d4 100644
+index 5e9d762..f33261d 100644
 --- a/docs/satellite.md
 +++ b/docs/satellite.md
 @@ -59,7 +59,7 @@ The feature `satellite-ring` (it implies `satellite` and the ring writer, not `u
@@ -3427,7 +3568,7 @@ index 5e9d7628..f33261d4 100644
  Nothing waits for the ring: audio and the mute path never depend on a transfer.
  
 diff --git a/docs/timers-alarms.md b/docs/timers-alarms.md
-index cb53a05a..e790be6d 100644
+index cb53a05..e790be6 100644
 --- a/docs/timers-alarms.md
 +++ b/docs/timers-alarms.md
 @@ -15,7 +15,9 @@ opendot-agent serve --encryption-key-file KEY --voice ul9 --timers /data/opendot
