@@ -313,7 +313,7 @@ A **timer** after a power cut needs no correction of its own: Home Assistant kee
 Alarms must not be called reliable before these are settled. The first three are for Jakub to decide:
 
 1. **Volume.** The speaker output starts at volume 0, so after a restart a timer or an alarm is silent until someone sets a volume, and with Home Assistant away nobody can except at the buttons. An audible alarm needs an approved stored volume, or a minimum volume for alarms, on this speaker.
-2. **Mute.** Timers and alarms make no sound while the microphones are muted; the light still shows them. Ordinary music is not affected by the mute switch ([media-player.md](media-player.md)). A stock Echo rings `[A]`. Someone who mutes at night is not woken.
+2. **Mute.** Timers and alarms give neither sound nor light while the microphones are muted ([above](#mute)). Ordinary music is not affected by the mute switch ([media-player.md](media-player.md)). A stock Echo rings `[A]`. Someone who mutes at night is not woken.
 3. **Snooze.** Stock has nine minutes `[A]`. Here every dismissal ends the alarm.
 4. **Setting an alarm by voice** needs an intent in Home Assistant.
 

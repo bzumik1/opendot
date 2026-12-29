@@ -1277,7 +1277,16 @@ impl Voice {
 
     #[cfg_attr(not(feature = "simulated-voice-input"), allow(dead_code))]
     pub fn listening(&self) -> Option<u64> {
+        self.listens(&self.lock())
+    }
+
+    #[cfg_attr(not(feature = "simulated-voice-input"), allow(dead_code))]
+    pub fn listening_while(&self, epoch: u64, fresh: &dyn Fn() -> bool) -> bool {
         let inner = self.lock();
+        self.listens(&inner) == Some(epoch) && fresh() && self.unannounced()
+    }
+
+    fn listens(&self, inner: &Inner) -> Option<u64> {
         let generation = self.generation();
         let ready = inner.mute() == Mute::Off
             && inner.ring_ready()

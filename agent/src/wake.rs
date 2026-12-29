@@ -44,7 +44,7 @@ impl Heard {
 }
 
 fn permits(voice: &Voice, tap: &Tap, epoch: u64) -> bool {
-    voice.listening() == Some(epoch) && tap.fresh() && voice.unannounced()
+    voice.listening_while(epoch, &|| tap.fresh())
 }
 
 impl Listener {

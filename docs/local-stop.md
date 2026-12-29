@@ -10,7 +10,7 @@ opendot-agent serve --encryption-key-file KEY --voice ul9 --timers memory --loca
 
 The command alone does not give an audible device or, on an Echo, a listening one:
 
-- the speaker starts at volume 0, and there is no sound while the mute is on;
+- the speaker starts at volume 0, and while the microphones are muted a timer or an alarm gives neither sound nor light; music and media go on;
 - sounds and media need a player, so a build with an output and `--announce-source`;
 - the evidence that the mute switch of the hardware is read correctly is absent, so on an Echo the production path refuses to open the microphone and nothing listens `[S]`;
 - `serve-ul9` has no `--local-stop`.
@@ -77,7 +77,7 @@ All of this is read under the lock of `Voice`. If one item fails there is no per
 
 **The mute wins over a running step.** The model runs on steps of 10 ms, and each step runs while the lock of `Voice` is held, after the permission was read under the same hold. A mute change that is not `Off` first sets an atomic flag and then takes the same lock. The permission reads that flag last, after it has asked the timers and the player, which have locks of their own and can make it wait. Before each step the listener asks for the freshness of the switch reading, which can wait for the lock of the input, and only then reads the flag once more; if either fails it stops and clears. So once a mute is announced no further step starts, and the change waits for one step at most. No other lock is held during a step. A step is 10 ms of audio, not 10 ms of work. How long it takes on the A55, and how long mute, API and playback wait for it, is not known `[U]`; measuring it on the Echo is part of target 12.
 
-The wake word's listener asks for the same three things, its token, the freshness and the flag, before each step of 10 ms, and the run it starts asks for them once more under the lock of `Voice`. Its step does not hold that lock: a mute can be announced while one step of audio from before the mute is computed, and what comes out of it is refused.
+The wake word's listener asks for the same three things, its token, the freshness and the flag, before each step of 10 ms and under one hold of the lock of `Voice`, so no mute completes between the three answers. The run it starts asks for them once more under that lock. The step itself does not hold it: a mute can be announced, and even complete, after the permission and before that one step has ended. The step works on audio from before the mute, and what comes out of it is refused.
 
 **A hit is not acted on inside the capture callback.** The input checks once more after the callback that the reading of the switch is still fresh (`finish_release`). Only when it says `Open` does the listener act on the hit; otherwise the hit is dropped with everything else.
 

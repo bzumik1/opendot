@@ -513,6 +513,28 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn no_mute_completes_between_the_token_and_the_end_of_the_permission() {
+        let rig = Rig::new();
+        let _link = subscribed(&rig.voice);
+        let epoch = rig.voice.listening().unwrap();
+        assert!(rig.voice.listening_while(epoch, &|| true));
+        assert!(!rig.voice.listening_while(epoch, &|| false));
+        thread::scope(|scope| {
+            let muting = || {
+                let mute = scope.spawn(|| rig.voice.set_mute(Mute::On));
+                let started = Instant::now();
+                while !mute.is_finished() && started.elapsed() < Duration::from_millis(200) {
+                    thread::yield_now();
+                }
+                assert!(!mute.is_finished());
+                true
+            };
+            assert!(!rig.voice.listening_while(epoch, &muting));
+        });
+        assert_eq!(rig.voice.listening(), None);
+    }
+
+    #[test]
     fn a_mute_announced_while_the_owner_waits_beats_the_action() {
         for sounding in [Sounding::Speech(1), Sounding::Media(1)] {
             let rig = Rig::new();
