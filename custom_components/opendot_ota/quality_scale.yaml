@@ -27,7 +27,7 @@ rules:
   test-before-configure: done
   test-before-setup:
     status: todo
-    comment: The entry loads while the controller does not answer and the poll every 10 seconds finds it, which the rule allows for a temporary failure. A refusal that would be permanent, such as an unknown operation of an incompatible controller, is not told apart from it yet and is not reported at setup.
+    comment: The entry loads while the controller does not answer and the poll every 10 seconds finds it, which the rule allows for a temporary failure. No controller in the history of the repository answers the status request with a permanent refusal, so none is told apart and reported at setup, and a refusal is polled past like an outage.
   unique-config-entry: done
   action-exceptions: done
   config-entry-unloading: done

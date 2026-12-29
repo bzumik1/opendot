@@ -2,7 +2,7 @@ from typing import Any
 
 from homeassistant.config_entries import ConfigFlow, ConfigFlowResult
 
-from .client import ControllerClient, Refused, Unavailable
+from .client import ControllerClient, Refused, Unavailable, Unreadable
 from .const import DOMAIN, SOCKET
 
 
@@ -10,7 +10,11 @@ class OtaConfigFlow(ConfigFlow, domain=DOMAIN):
     async def _async_check(self) -> dict[str, str]:
         try:
             await ControllerClient(self.hass.config.path(*SOCKET)).devices()
-        except (Unavailable, Refused):
+        except Refused:
+            return {"base": "refused"}
+        except Unreadable:
+            return {"base": "invalid_answer"}
+        except Unavailable:
             return {"base": "cannot_connect"}
         return {}
 

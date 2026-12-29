@@ -481,6 +481,7 @@ class Home:
             (issue.translation_key, issue.translation_placeholders["request"])
             for issue in registry.issues.values()
             if issue.domain == "opendot_ota"
+            and issue.translation_key in ("request_not_sent", "outcome_unknown")
         )
 
     def reports(self, state, *issues):
