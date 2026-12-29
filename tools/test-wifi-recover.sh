@@ -2786,7 +2786,8 @@ common_checks
 names_case names-no-checksum 3 "0 1 2"
 supervise
 printf 'sum=\nown=3\nids=0 1 2\n' > "$T/run/names"
-stub sha256sum "exit 1"
+printf '#!/bin/sh\nexit 1\n' > "$T/bin/sha256sum"
+chmod +x "$T/bin/sha256sum"
 run_until 600 660 15
 check "without a checksum no record is used" "$(sent)" ""
 common_checks
