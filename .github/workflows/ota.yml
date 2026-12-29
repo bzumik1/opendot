@@ -42,7 +42,7 @@ concurrency:
 jobs:
   simulation:
     runs-on: ubuntu-26.04
-    timeout-minutes: ${{ matrix.mode == 'real-rounds' && 66 || 50 }}
+    timeout-minutes: ${{ (matrix.mode == 'real-rounds' || matrix.mode == 'real-lab') && 66 || 50 }}
     strategy:
       fail-fast: false
       matrix:
@@ -104,7 +104,9 @@ jobs:
           cargo fetch --locked
           cargo fetch --locked --manifest-path bootctl-ubi/pair/Cargo.toml
           cargo fetch --locked --manifest-path bootctl-ubi/Cargo.toml
-          docker build --iidfile target/ci-ota-tools.id - <bootctl-ubi/lab/ci.Dockerfile
+          build() { docker build --iidfile target/ci-ota-tools.id "$@" - <bootctl-ubi/lab/ci.Dockerfile; }
+          export -f build
+          timeout 240 bash -c 'build --build-arg UBUNTU_MIRROR=http://azure.archive.ubuntu.com/ubuntu' || build
           curl --fail --location --retry 3 --proto '=https' -o target/linux.tar.xz https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.120.tar.xz
           sh bootctl-ubi/lab/prepare-kernel-net.sh target/linux.tar.xz
           LAB_KERNEL_JOBS=$(nproc) LAB_KERNEL_TREE=$PWD/out/ubi-lab-net/linux LAB_KERNEL_IMAGE=$(cat target/ci-ota-tools.id) sh bootctl-ubi/lab/build-kernel-net.sh
