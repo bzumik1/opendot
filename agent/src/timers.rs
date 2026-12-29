@@ -854,7 +854,7 @@ impl Timers {
         true
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "announce"))]
     pub(crate) fn pass_due(&self) -> Option<Instant> {
         self.lock().melody.map(|melody| melody.since)
     }
