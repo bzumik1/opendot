@@ -188,7 +188,10 @@ connect() {
 	if [ "$ASSOC_SECONDS" -gt 0 ]; then
 		kept=${CONF%/*}/fallback.conf
 		[ -f "$kept" ] && [ ! -L "$kept" ] || kept=
-		build_conf "$kept" || { log "no network block in $CONF"; return 1; }
+		build_conf "$kept" || {
+			kept=
+			build_conf "" || { log "no network block in $CONF"; return 1; }
+		}
 	fi
 	own=$(grep -c '^[[:space:]]*network[[:space:]]*=[[:space:]]*{' "$CONF" 2> /dev/null) || own=0
 	mkdir -p -m 0700 "$CTRL"
