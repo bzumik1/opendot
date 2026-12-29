@@ -84,20 +84,23 @@ What happens when the output is in use:
 
 Two rules hold for a due alarm:
 
-1. A due alarm waits at most 2 s for speech without sound, counted from the later of the time it is due and the last moment a live command without speech, an open microphone or sounding speech held it back. It then starts within 2.5 s of that moment. Silent messages and the agent's own cue never move that moment. After 30 s from the time due, only an open microphone holds the alarm.
+1. A due alarm waits at most 2 s for speech without sound, counted from the later of the time it is due and the last moment a live command without speech, an open microphone or speech that the output was playing held it back. It then starts within 2.5 s of that moment. Silent messages and the agent's own cue never move that moment. After 30 s from the time due, only an open microphone holds the alarm.
 2. New speech cuts a melody that can be heard. The next pass follows rule 1.
 
 In detail:
 
 - The alarm replaces silent speech at the first of: 2 s after that moment, 30 s after the time due, or the first try from the time due on at which this speech has been silent for 5 s without a break. A try is made at the end of the 2 s and at the end of the 5 s. Silence counts from when the speech was accepted or from the end of its last sound.
 - From that same moment silent speech cannot begin to sound any more, even before the alarm has taken the output. It is then reported as not played.
+- Speech counts as sounding only once the output plays it, which takes about 80 ms of sound. Until then the alarm treats it as silent, so speech whose start crosses the deadline loses. A clip shorter than that is played at its end.
+- The first pass is due when the timer ends, or at the unmute if that is later. Speech that began to sound when that pass was already overdue is cut, even if the alarm learned of the end a moment later. It may be heard for that moment and is reported once as not played.
+- Each following pass is known to the player ahead of its time, so speech cannot slip in front of it.
 - The melody waits for a live command: one that the agent is starting, streaming or waiting for the end of. It can start while a command is being aborted or cleared away, when the microphone source is gone and a late answer is dropped, and while a failed announcement still waits to be reported. The short cues wait for those too.
 - The melody has one player worker of its own beside the two that speech, cues and media share, so speech that is still ending cannot keep it out.
 - A chime that Home Assistant sends ahead of a message is real speech and holds the alarm while it sounds. The message behind it is silent again once the chime has ended, and gets about 2 s.
 - The 30 s belong to each pass, not to the timer. New speech cuts the melody of an alarm that has rung for more than 30 s, and the next pass has its own time due and its own 30 s.
 - Muting and unmuting starts a new pass with a new time due. A second timer that ends changes nothing.
 - A pass counts only once the output plays it. The hardware output starts after about 80 ms of sound, and everything written before that is dropped unheard when something else takes the output.
-- A message that replaces a melody nobody has heard does not move the pass: the same melody is tried again, with the same time due.
+- A message that replaces a melody nobody has heard does not move the pass: the same melody is tried again, with the same time due. The same holds for a melody that an open microphone takes away, and the 2 s then start again.
 - From the deadline of the pass until the melody plays, a new message is refused and cuts nothing. A melody that starts because of 5 s of silence or because 30 s have passed refuses messages from its acceptance.
 
 Known limits:
@@ -108,6 +111,7 @@ Known limits:
 - A melody that is cut right after its start counts as rung.
 - The 2.5 s assume an output that works.
 - Speech whose first sound comes after more than 5 s sounds. An alarm that becomes due while it sounds waits for it as for any other speech, up to 30 s from the time due.
+- Speech that runs dry, whose sound has started and whose data then stops, still counts as sounding. A full stall holds the alarm a little over 5 s after the sound ran out (the stall limit plus up to one retry of 250 ms), and data that drips in holds it up to 30 s from the time due. Speech whose headers come at once and whose first sound comes after more than 5 s was given up before, and can now hold an alarm when it runs dry. `/etc/opendot/satellite.args` can switch timers on by hand, so this is reachable.
 - While speech waits for its first sound, the wake word can also dismiss a timer that has ended and not sounded yet. Then no command starts and the speech goes on waiting.
 
 ## Mute
