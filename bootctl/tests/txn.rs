@@ -1,7 +1,7 @@
 mod common;
 
 use bootctl::chosen::{BootInfo, BootReason};
-use bootctl::mem::{MemStore, OpKind};
+use bootctl::mem::{Fault, MemStore, OpKind};
 use bootctl::record::{self, BuildId, FLAG_FALLBACK_ALLOWED};
 use bootctl::slot::Slot;
 use bootctl::snapshot::Snapshot;
@@ -614,6 +614,8 @@ fn repair_rewrites_an_unreadable_copy_from_the_readable_one() {
     }
 }
 
+const BAD_CRC: Fault = Fault::ReadCorrupt { offset: 20, xor: 1 };
+
 struct Passes {
     auto: txn::AutoRepair,
     store: MemStore,
@@ -632,9 +634,18 @@ impl Passes {
     }
 
     fn at(&mut self, seconds: u64, unreadable: &[usize]) -> Result<RepairReport, TxnError> {
-        for &lnum in unreadable {
+        self.with(seconds, Fault::ReadFails, unreadable)
+    }
+
+    fn with(
+        &mut self,
+        seconds: u64,
+        fault: Fault,
+        copies: &[usize],
+    ) -> Result<RepairReport, TxnError> {
+        for &lnum in copies {
             let next = self.store.ops() + lnum as u64;
-            self.store.inject(next, bootctl::mem::Fault::ReadFails);
+            self.store.inject(next, fault);
         }
         let now = self.start + std::time::Duration::from_secs(seconds);
         self.auto.repair(&mut self.store, &self.boot, now)
@@ -682,36 +693,133 @@ fn automatic_repair_starts_counting_again_after_any_other_result() {
 #[test]
 fn automatic_repair_keeps_a_copy_it_has_once_refused_to_overwrite() {
     let copy = |seq| record(seq, Slot::A, [build(1), build(2)]).encode().unwrap();
+    let flags = Refusal::Record(record::RecordError::UnknownFlags);
     for lnum in 0..2 {
-        let mut lebs = [copy(4), copy(4)];
-        lebs[lnum] = common::with_unknown_flag(copy(3));
-        let [copy0, copy1] = lebs.clone();
-        let mut p = Passes::new(MemStore::with_copies(copy0, copy1), 4);
-        p.unreadable_at(0, &[lnum]);
-        assert_eq!(
-            refused(p.at(10, &[])),
-            Refusal::Record(record::RecordError::UnknownFlags)
-        );
-        for seconds in [20, 30, 40, 50] {
-            p.unreadable_at(seconds, &[lnum]);
+        for fault in [Fault::ReadFails, BAD_CRC] {
+            let mut lebs = [copy(4), copy(4)];
+            lebs[lnum] = common::with_unknown_flag(copy(3));
+            let [copy0, copy1] = lebs.clone();
+            let mut p = Passes::new(MemStore::with_copies(copy0, copy1), 4);
+            p.unreadable_at(0, &[lnum]);
+            assert_eq!(refused(p.at(10, &[])), flags);
+            for seconds in [20, 30, 40, 50] {
+                assert_eq!(refused(p.with(seconds, fault, &[lnum])), flags);
+            }
+            assert_eq!(p.store.lebs, lebs);
         }
-        assert_eq!(p.store.lebs, lebs);
     }
 }
 
 #[test]
-fn automatic_repair_treats_readable_copies_and_sequence_zero_as_repair_does() {
-    let mut torn = store(4, Slot::A);
-    torn.lebs[1][3] ^= 1;
-    let mut p = Passes::new(torn.clone(), 4);
+fn automatic_repair_remembers_a_copy_read_while_the_other_one_failed() {
+    let copy = record(5, Slot::A, [build(1), build(2)]).encode().unwrap();
+    for fault in [Fault::ReadFails, BAD_CRC] {
+        let flagged = common::with_unknown_flag(copy.clone());
+        let mut p = Passes::new(MemStore::with_copies(flagged.clone(), copy.clone()), 5);
+        p.unreadable_at(0, &[1]);
+        for seconds in [5, 15, 35, 75, 135] {
+            assert_eq!(
+                refused(p.with(seconds, fault, &[0])),
+                Refusal::RecordsDiverge
+            );
+        }
+        assert_eq!(p.store.lebs, [flagged, copy.clone()]);
+    }
+}
+
+#[test]
+fn automatic_repair_does_not_put_an_older_record_over_a_newer_one_it_has_read() {
+    let copy = |seq| record(seq, Slot::A, [build(1), build(2)]).encode().unwrap();
+    let mut p = Passes::new(MemStore::with_copies(copy(6), copy(5)), 5);
+    p.unreadable_at(0, &[1]);
+    for seconds in [10, 20, 30, 40] {
+        assert_eq!(refused(p.at(seconds, &[0])), Refusal::RecordsDiverge);
+    }
     assert_eq!(
-        p.at(0, &[]).unwrap(),
-        RepairReport::Repaired { lnum: 1, seq: 4 }
+        p.at(50, &[]).unwrap(),
+        RepairReport::Repaired { lnum: 1, seq: 6 }
     );
-    let mut p = Passes::new(torn, 0);
+}
+
+#[test]
+fn automatic_repair_replaces_a_damaged_copy_in_the_third_pass() {
+    for (lnum, seq) in [(0, 4), (1, 4), (0, 0), (1, 0)] {
+        let mut torn = store(4, Slot::A);
+        torn.lebs[lnum][30..].fill(0xff);
+        let mut p = Passes::new(torn, seq);
+        for seconds in [0, 5, 9] {
+            assert_eq!(refused(p.at(seconds, &[])), Refusal::RecordsDiverge);
+            assert!(changes(&p.store).is_empty());
+        }
+        assert_eq!(
+            p.at(15, &[]).unwrap(),
+            RepairReport::Repaired { lnum, seq: 4 }
+        );
+        assert_eq!(p.store.lebs[0], p.store.lebs[1]);
+    }
+}
+
+#[test]
+fn automatic_repair_never_writes_over_an_unreadable_copy_after_a_boot_without_a_sequence() {
+    let mut p = Passes::new(store(4, Slot::A), 0);
     for seconds in [0, 10, 20, 30] {
         p.unreadable_at(seconds, &[1]);
     }
+}
+
+#[test]
+fn automatic_repair_loses_unknown_flags_only_after_three_lost_reads_and_no_good_one() {
+    const PASSES: usize = 4;
+    let reads = [None, Some(Fault::ReadFails), Some(BAD_CRC)];
+    let copy = |seq| record(seq, Slot::A, [build(1), build(2)]).encode().unwrap();
+    let mut written = 0;
+    for (flagged, plain_seq, boot_seq) in [0, 1].into_iter().flat_map(|flagged| {
+        [(4, 4), (4, 5), (5, 5), (6, 5), (6, 6)].map(|(plain, boot)| (flagged, plain, boot))
+    }) {
+        let kept = common::with_unknown_flag(copy(5));
+        let mut lebs = [kept.clone(), kept.clone()];
+        lebs[1 - flagged] = copy(plain_seq);
+        for (order, restart) in (0..9usize.pow(PASSES as u32))
+            .flat_map(|order| (0..PASSES).map(move |restart| (order, restart)))
+        {
+            let [copy0, copy1] = lebs.clone();
+            let mut p = Passes::new(MemStore::with_copies(copy0, copy1), boot_seq);
+            let (mut lost, mut known) = (0, false);
+            for pass in 0..PASSES {
+                if restart > 0 && pass == restart {
+                    p.auto = txn::AutoRepair::default();
+                    (lost, known) = (0, false);
+                }
+                let step = order / 9usize.pow(pass as u32) % 9;
+                let faults = [reads[step % 3], reads[step / 3]];
+                let next = p.store.ops();
+                for (lnum, fault) in faults.into_iter().enumerate() {
+                    if let Some(fault) = fault {
+                        p.store.inject(next + lnum as u64, fault);
+                    }
+                }
+                known |= faults[flagged].is_none();
+                lost = match faults[1 - flagged] {
+                    None if faults[flagged].is_some() => lost + 1,
+                    _ => 0,
+                };
+                let same = p.store.lebs[1 - flagged] == kept;
+                let named_risk = lost >= 3 && !known && !same && plain_seq >= boot_seq;
+                let _ = p.at(10 * pass as u64, &[]);
+                let overwritten = p.store.lebs[flagged] != kept;
+                assert_eq!(
+                    overwritten, named_risk,
+                    "copy {flagged}, sequence {plain_seq}, boot {boot_seq}, order {order}, \
+                     restart {restart}, pass {pass}"
+                );
+                if overwritten {
+                    written += 1;
+                    break;
+                }
+            }
+        }
+    }
+    assert!(written > 0);
 }
 
 #[test]

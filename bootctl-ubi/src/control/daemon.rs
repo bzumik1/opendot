@@ -542,7 +542,7 @@ mod tests {
     use bootctl::Record;
     use bootctl::approved::{Builds, body, signed_message, with_signature};
     use bootctl::identity::SystemId;
-    use bootctl::mem::MemStore;
+    use bootctl::mem::{Fault, MemStore};
     use bootctl::record::{FLAG_SLOT_A_BOOTABLE, FLAG_SLOT_B_BOOTABLE};
     use bootctl::supervisor::{Moment, SupervisorCheck, SupervisorLink};
     use ed25519_dalek::Signer;
@@ -1087,11 +1087,15 @@ mod tests {
 
     impl Bench {
         fn tick_at(&mut self, seconds: u64, unreadable: Option<u64>) {
+            self.tick_with(seconds, unreadable.map(|lnum| (lnum, Fault::ReadFails)));
+        }
+
+        fn tick_with(&mut self, seconds: u64, fault: Option<(u64, Fault)>) {
             self.log.ahead.set(Duration::from_secs(seconds));
-            if let Some(lnum) = unreadable {
+            if let Some((read, fault)) = fault {
                 let mut store = self.store.borrow_mut();
-                let next = store.ops() + lnum;
-                store.inject(next, bootctl::mem::Fault::ReadFails);
+                let next = store.ops() + read;
+                store.inject(next, fault);
             }
             let before = self.log.opens.get();
             self.daemon.tick();
@@ -1125,6 +1129,40 @@ mod tests {
             b.tick_at(seconds, Some(1));
         }
         assert!(b.daemon.pending());
+        assert_eq!(b.changes(), 0);
+        assert_eq!(b.store.borrow().lebs, lebs);
+    }
+
+    #[test]
+    fn flags_read_while_the_other_copy_failed_are_not_overwritten() {
+        let mut flagged = record();
+        flagged[13] |= 8;
+        let crc = bootctl::crc::crc32(&flagged[..60]);
+        flagged[60..64].copy_from_slice(&crc.to_le_bytes());
+        let mut b = bench("flags-seen", "normal", Some(list(5, &[1, 2])));
+        let lebs = [flagged, record()];
+        b.store.borrow_mut().lebs = lebs.clone();
+        b.tick_at(0, Some(1));
+        for seconds in [5, 15, 35, 75, 135] {
+            b.tick_at(seconds, Some(0));
+            assert!(b.daemon.pending());
+        }
+        assert_eq!(b.changes(), 0);
+        assert_eq!(b.store.borrow().lebs, lebs);
+    }
+
+    #[test]
+    fn a_passing_bad_checksum_does_not_undo_a_refused_repair() {
+        let mut b = bench("bad-checksum", "normal", Some(list(5, &[1, 2])));
+        let lebs = [record(), older_copy_with_unknown_flags()];
+        b.store.borrow_mut().lebs = lebs.clone();
+        let bad = Fault::ReadCorrupt { offset: 20, xor: 1 };
+        b.tick_with(0, Some((1, bad)));
+        b.tick_at(5, None);
+        for seconds in [15, 35, 75, 135] {
+            b.tick_with(seconds, Some((1, bad)));
+            assert!(b.daemon.pending());
+        }
         assert_eq!(b.changes(), 0);
         assert_eq!(b.store.borrow().lebs, lebs);
     }

@@ -10,7 +10,7 @@
 |---|---|
 | `record` | The 64-byte record of section 5.3, padded with `0xFF` to the 4096-byte LEB. `parse` applies U-Boot's checks in U-Boot's order; `encode` refuses any record U-Boot would reject, and also unknown flag bits |
 | `seq` | `is_newer` (`(int32)(a − b) > 0`), `next` (1 after `0xFFFFFFFE`, never 0 or `0xFFFFFFFF`), `select` (U-Boot's choice of copy: newest valid, LEB 0 on a tie) |
-| `snapshot` | Both copies as read: valid (record and raw LEB), invalid (why) or unreadable. A read error counts as invalid for U-Boot's choice, as `od_read_record()` does; it blocks every Linux write except `repair` outside an update trial, which the control daemon uses only as described under *A copy that cannot be read* |
+| `snapshot` | Both copies as read: valid (record and raw LEB), invalid (why) or unreadable. A read error counts as invalid for U-Boot's choice, as `od_read_record()` does; it blocks every Linux write except `repair` outside an update trial, which the control daemon uses only as described under *A copy that cannot be read, or reads with a bad CRC* |
 | `chosen` | `/chosen` from OpenDot U-Boot (section 5.6) parsed from property bytes: slot, boot reason, trial, fail count, record `seq`. Absent `opendot,slot` means the stock loader; malformed or inconsistent properties are errors, never defaults |
 | `uboot` | A Rust model of `od_decide()` and `od_load_failed()`, used by the simulator. It is checked against the real C on every run of the tests, and again at every simulated restart (below) |
 | `txn` | The record transactions, with their preconditions |
@@ -29,13 +29,21 @@ All writing transactions except the two repair paths refuse (`Refusal`, nothing 
 
 Neither repair path writes over a valid copy with unknown flag bits, whichever copy is newer: another system wrote it, and its bits would be lost. The copies then stay different and every other write stays refused until a system that knows the bits repairs them; U-Boot still boots the newest valid copy. During an update trial a repair also refuses to copy a chosen record with unknown bits. Outside update trials `repair` copies such a record over a copy without unknown bits, all bytes unchanged. Two matching copies need no repair, so both paths report them as consistent, and `settle_trial` accepts them: it writes no record, and a refusal would only let the time limit reset a committed trial. This also holds for a control daemon that starts again after the commit, because it runs `repair_trial` before `settle_trial`. The daemon reads both copies again after a repair. If one cannot be read then, it repeats the repair instead of taking a committed trial for an open one.
 
-**A copy that cannot be read.** `repair` itself writes over an unreadable copy at once, and it cannot know what that copy held. The control daemon retries a refused repair, so one failed read in a retry was enough to write over a copy with unknown flags that an earlier pass had refused to touch. The daemon therefore repairs through `AutoRepair`, which decides from the same reading that it then writes from:
-- When both copies can be read, it does what `repair` does.
-- An unreadable copy is written only after three passes in which that same copy could not be read, each at least 5 s after the one before. A pass that reads both copies, or fails on the other one, starts the count again. With the daemon's retries after 5, 10, 20, 40 and then every 60 s, a copy that is really unreadable is repaired about 15 s after the daemon starts. Until then every update is refused.
-- Once a pass has read both copies and refused, this daemon no longer writes over an unreadable copy at all. If the refused copy really becomes unreadable later, a daemon that starts again, normally in the next boot, repairs it after three passes.
-- With a boot sequence of 0 and in an update trial an unreadable copy is never written.
+**A copy that cannot be read, or reads with a bad CRC.** `repair` itself writes over such a copy at once, and it cannot know what the copy held. The control daemon retries a refused repair, so a single bad read in a retry was enough to write over a copy with unknown flags that an earlier pass had refused to touch. Outside update trials the daemon therefore repairs through `AutoRepair`, which decides from the same reading that it then writes from. It treats a copy that cannot be read and one that is not a valid record alike, as *lost*:
+- When both copies are valid, it does what `repair` does.
+- It remembers the last valid content it has read from each copy, also when the other copy was lost in that pass. If a lost copy is one it remembers, that content decides: a copy that `repair` would not write over, because it has unknown flags or is the newer one, is left alone by this daemon for good.
+- Otherwise a lost copy is written only after three passes in which that same copy was lost and the other one was valid, each at least 5 s after the one before. Any other pass starts the count again. With the daemon's retries after 5, 10, 20, 40 and then every 60 s, a copy that is really damaged is repaired about 15 s after the daemon starts. Until then every update is refused.
+- With a boot sequence of 0 a copy that cannot be read is never written.
 
-What remains: a copy with unknown flags that cannot be read in three such passes, and was not read before them by the same daemon, counts as lost and is overwritten. The host tests inject the read errors; the same rule has not been run against NAND read errors in the guest.
+Why a bad CRC counts as lost: from one reading, a copy torn by an interrupted write cannot be told apart from a good copy with a passing read error. Only the second one reads well again, so the daemon waits for that. An interrupted write is still repaired, 15 s later than before.
+
+Why the daemon does not leave a lost copy alone altogether: U-Boot would still boot the other copy and fall back, but `begin_update`, `begin_verified_update`, `mark_installed`, `authorize_trial` and `commit_trial` all refuse while a copy is lost. A device with one damaged copy could then take no update again, and there is no command that repairs the record on a device.
+
+What remains:
+- A copy with unknown flags that is lost in three such passes, and was never valid in a pass of the same daemon, is overwritten.
+- The memory and the count live in the daemon. After a restart of the daemon or the device, what the earlier one had read or refused is forgotten, and three passes that lose the copy are enough again. `automatic_repair_loses_unknown_flags_only_after_three_lost_reads_and_no_good_one` runs all orders of good, failed and corrupt reads of both copies over four passes, with a restart before any of them, and checks that a copy with unknown flags is overwritten in exactly these two cases.
+- In an update trial `repair_trial` refuses a copy that cannot be read, but replaces one with a bad CRC at once. A trial starts only from two equal copies without unknown flags, so the lost copy is one that OpenDot wrote.
+- The host tests inject the read errors; the same rule has not been run against NAND read errors in the guest.
 
 | Transaction | When | Writes |
 |---|---|---|

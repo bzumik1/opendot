@@ -10,14 +10,14 @@ use crate::record::{
 use crate::seq;
 use crate::slot::Slot;
 use crate::snapshot::{Copy, Snapshot};
-use crate::store::{IoError, RecordStore};
+use crate::store::{COPIES, IoError, RecordStore};
 use crate::supervisor::{
     LIVE_TIMEOUT, Moment, SupervisorCheck, SupervisorLink, SupervisorReport, live_report, settle,
 };
 
 const NO_BUILD_ID: BuildId = [0; 8];
-const UNREADABLE_PASSES: u32 = 3;
-const UNREADABLE_SPACING: Duration = Duration::from_secs(5);
+const LOST_PASSES: u32 = 3;
+const LOST_SPACING: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImageCheck {
@@ -540,8 +540,8 @@ pub fn repair(store: &mut dyn RecordStore, boot: &BootInfo) -> Result<RepairRepo
 
 #[derive(Debug, Default)]
 pub struct AutoRepair {
-    refused: bool,
-    unreadable: Option<(usize, u32, Instant)>,
+    seen: [Option<Copy>; COPIES],
+    lost: Option<(usize, u32, Instant)>,
 }
 
 impl AutoRepair {
@@ -551,43 +551,70 @@ impl AutoRepair {
         boot: &BootInfo,
         now: Instant,
     ) -> Result<RepairReport, TxnError> {
-        if boot.reason == BootReason::Trial || boot.record_seq == 0 {
+        if boot.reason == BootReason::Trial {
             return repair(store, boot);
         }
         let snap = loaded(store)?;
-        if !self.may_write(&snap, now) {
-            return Err(Refusal::Unreadable.into());
-        }
-        let readable = snap.fully_readable();
-        let result = repair_snapshot(store, boot, snap);
-        self.refused |= readable && matches!(result, Err(TxnError::Refused(_)));
-        result
-    }
-
-    fn may_write(&mut self, snap: &Snapshot, now: Instant) -> bool {
-        let lnum = match &snap.copies {
-            [Copy::Unreadable(_), Copy::Unreadable(_)] => {
-                self.unreadable = None;
-                return false;
+        for (seen, copy) in self.seen.iter_mut().zip(&snap.copies) {
+            if copy.record().is_some() {
+                *seen = Some(copy.clone());
             }
-            [Copy::Unreadable(_), _] => 0,
-            [_, Copy::Unreadable(_)] => 1,
+        }
+        let refusal = if snap.fully_readable() {
+            Refusal::RecordsDiverge
+        } else {
+            Refusal::Unreadable
+        };
+        let lnum = match (snap.copies[0].record(), snap.copies[1].record()) {
+            (None, Some(_)) => 0,
+            (Some(_), None) => 1,
             _ => {
-                self.unreadable = None;
-                return true;
+                self.lost = None;
+                return if snap.fully_readable() {
+                    repair_snapshot(store, boot, snap)
+                } else {
+                    Err(refusal.into())
+                };
             }
         };
-        let passes = match self.unreadable {
+        let lost_for_good = self.lost_for_good(lnum, now);
+        self.may_replace(&snap, lnum)?;
+        if !lost_for_good || (boot.record_seq == 0 && !snap.fully_readable()) {
+            return Err(refusal.into());
+        }
+        repair_snapshot(store, boot, snap)
+    }
+
+    fn may_replace(&self, snap: &Snapshot, lnum: usize) -> Result<(), Refusal> {
+        let Some(seen) = &self.seen[lnum] else {
+            return Ok(());
+        };
+        let mut known = snap.clone();
+        known.copies[lnum] = seen.clone();
+        if known.consistent() {
+            return Ok(());
+        }
+        if known.stale() != Some(lnum) {
+            return Err(Refusal::RecordsDiverge);
+        }
+        if let Some(record) = seen.record() {
+            record.validate().map_err(Refusal::Record)?;
+        }
+        Ok(())
+    }
+
+    fn lost_for_good(&mut self, lnum: usize, now: Instant) -> bool {
+        let passes = match self.lost {
             Some((same, passes, last)) if same == lnum => {
-                if now.saturating_duration_since(last) < UNREADABLE_SPACING {
+                if now.saturating_duration_since(last) < LOST_SPACING {
                     return false;
                 }
                 passes + 1
             }
             _ => 1,
         };
-        self.unreadable = Some((lnum, passes, now));
-        !self.refused && passes >= UNREADABLE_PASSES
+        self.lost = Some((lnum, passes, now));
+        passes >= LOST_PASSES
     }
 }
 
