@@ -597,6 +597,16 @@ set_network 0 scan_ssid 0"
 	ssid=\"stored\"
 }"
 
+	printf 'network={\n\tssid="a"\n}\nnetwork={\n\tssid="b"\n}\n' > "$main"
+	rm -f "$kept" "$WORK/conf/later"
+	echo wpa_state=SCANNING > "$WORK/conf/status"
+	printf 'TIMEOUT\nTIMEOUT\nTIMEOUT\nTIMEOUT\nTIMEOUT\nTIMEOUT\nTIMEOUT\nTIMEOUT\nTIMEOUT\nTIMEOUT\nTIMEOUT\nTIMEOUT\nTIMEOUT\nTIMEOUT\n' > "$WORK/conf/silence"
+	: > "$WORK/conf/run/wifi.log"
+	check "$awk_name: when the status stays silent until DHCP, one name is asked for" "$(asked "$awk_dir")" "set_network 0 scan_ssid 1"
+	check "$awk_name: the name left over then is logged once" \
+		"$(grep -c 'did not answer OK for' "$WORK/conf/run/wifi.log") $(grep -c 'did not answer OK for 1$' "$WORK/conf/run/wifi.log")" "1 1"
+	rm -f "$WORK/conf/silence"
+
 	mkdir -p "$WORK/conf/fail"
 	cat > "$WORK/conf/fail/mv" << EOF
 #!/bin/sh

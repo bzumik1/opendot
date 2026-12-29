@@ -343,6 +343,7 @@ connect() {
 		log "associated after $(((now - since) / 100)) s"
 	else
 		log "not associated after $ASSOC_SECONDS s; starting DHCP anyway"
+		give_up
 	fi
 	udhcpc -b -A 3 -i "$IFACE" -p "$DHCP_PID" -x "hostname:$(hostname)" >> "$RUN/udhcpc.log" 2>&1
 	[ -z "$kept" ] || [ -n "$probed" ] || [ "$own" -eq 0 ] || wait_for "$PROBE_SECONDS" own_joined || {
