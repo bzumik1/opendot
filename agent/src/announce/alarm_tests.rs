@@ -110,7 +110,8 @@ impl Sink for Earpiece {
         }
         let until =
             Instant::now() + Duration::from_micros(pcm.len() as u64 * 1_000_000 / BYTES_PER_SECOND);
-        while Instant::now() < until && !cancel.load(Ordering::SeqCst) {
+        let buffered = self.melody.is_some_and(|taken| taken <= PLAYING_BYTES);
+        while !buffered && Instant::now() < until && !cancel.load(Ordering::SeqCst) {
             thread::sleep(Duration::from_millis(1));
         }
         !cancel.load(Ordering::SeqCst)

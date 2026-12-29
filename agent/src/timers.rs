@@ -1612,6 +1612,18 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_interrupted_melody_moves_the_time_the_pass_was_held() {
+        let (timers, chimer) = deferred(None);
+        thread::sleep(RETRY);
+        let interrupted = Instant::now();
+        chimer.tell(1, Heard::Interrupted);
+        wait("the retry", || chimer.passes().len() == 2);
+        assert_eq!(chimer.passes(), [0, 0]);
+        assert!(timers.lock().melody.unwrap().held >= interrupted);
+        end(&timers);
+    }
+
+    #[test]
     fn only_the_first_result_of_the_pending_melody_is_taken() {
         let (timers, chimer) = deferred(None);
         thread::sleep(GAP + RETRY);
