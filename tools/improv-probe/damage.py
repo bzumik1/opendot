@@ -28,24 +28,43 @@ network={
 \tscan_ssid=1
 \tieee80211w=1
 \tmode=0
+\tmax_oper_chwidth=1
 }
 """
-WITH_A_CREDENTIAL = b"""ctrl_interface=@CTRL@
+WITH_COMMENTS = b"""ctrl_interface=DIR=@CTRL@
 network={
+# first
 ssid="home"
 key_mgmt=NONE
-}
-cred={
-username="u"
 }
 network={
 ssid="off"
 disabled=1
 key_mgmt=NONE
 }
+# opendot-sha256=00
 """
 ORIGINAL = [("home", False), ("off", True)]
-NAMES = {b'ssid="home"': "home", b"ssid=6f6666": "off", b'ssid="off"': "off"}
+NUMBERS = b"0|1|2|00|01|08|-0|-1|-01|+1|0x1| 1|1 |1.0|4294967297".split(b"|")
+VALUES = {
+    b"ssid": [b'"home"', b'"off"', b'"other"', b"6f6666", b'P"off"', b"NULL"],
+    b"disabled": NUMBERS,
+    b"priority": NUMBERS,
+    b"scan_ssid": NUMBERS,
+    b"max_oper_chwidth": NUMBERS,
+    b"psk": [b'"another one"', b"00" * 32],
+    b"key_mgmt": [b"NONE", b"SAE"],
+    b"proto": [b"RSN"],
+    b"pairwise": [b"CCMP"],
+    b"group": [b"CCMP"],
+    b"mode": [b"0"],
+    b"ieee80211w": [b"0"],
+    b"id_str": [b'"main"'],
+    b"bssid": [b"02:00:00:00:00:01"],
+    b"wep_key0": [b'"abcde"'],
+    b"sae_password": [b'"p"'],
+}
+COMMENTS = [b" # note", b" # note\0", b"\n#\0" + b" " * 1997, b"\n#" + b" " * 510]
 
 
 def damaged(text):
@@ -56,11 +75,20 @@ def damaged(text):
         yield before + after
         yield before + line + line + after
         yield before + b"cred={\n" + line + after
+        for field, values in VALUES.items():
+            for value in values:
+                yield before + field + b"=" + value + b"\n" + line + after
+                if line.strip().startswith(field + b"="):
+                    yield before + field + b"=" + value + b"\n" + after
+        for comment in COMMENTS:
+            yield before + line[:-1] + comment + b"\n" + after
+            yield before + line[:-1] + comment + after
         for j in range(len(line) - 1):
             yield before + line[:j] + b"\n" + after
     for i in range(len(text)):
         yield text[:i]
         yield text[:i] + text[i + 1 :]
+        yield text[:i] + b"\0" + text[i:]
         for byte in b'\0"#\n}':
             yield text[:i] + bytes([byte]) + text[i + 1 :]
 
@@ -131,13 +159,14 @@ def work(number, texts):
 
 
 def fault(text, real, networks, answer):
-    named = {NAMES[line.strip()] for line in text.split(b"\n") if line.strip() in NAMES}
     if answer == 0 and real != networks:
         return "a match, but the supplicant refuses the file or loads other networks"
-    if named - {name for name, _ in networks}:
-        return None if answer == 1 else "no difference, but a readable name is missing in memory"
-    if answer == 1 and real == networks and b"\0" not in text:
+    if answer != 3 and b"\0" in text:
+        return "an answer about a file with a NUL"
+    if answer == 1 and real == networks:
         return "a difference, but the supplicant loads the same networks"
+    if answer not in (0, 1, 3):
+        return "an answer that says nothing about the file"
     return None
 
 
@@ -149,7 +178,7 @@ commands = SCRIPT.index('\ncase "$1" in\n')
 )
 results = []
 with concurrent.futures.ThreadPoolExecutor(WORKERS) as pool:
-    texts = list(dict.fromkeys([*damaged(WITH_KNOWN_LINES), *damaged(WITH_A_CREDENTIAL)]))
+    texts = list(dict.fromkeys([*damaged(WITH_KNOWN_LINES), *damaged(WITH_COMMENTS)]))
     parts = [texts[i :: WORKERS * 8] for i in range(WORKERS * 8)]
     for part in pool.map(work, range(len(parts)), parts):
         results += part
@@ -158,5 +187,5 @@ faults = [(problem, result) for result in results if (problem := fault(*result))
 for problem, (text, real, networks, answer) in faults[:20]:
     print(f"{problem}: {text!r}, loaded {real}, in memory {networks}, answer {answer}")
 accepted = len({text for text, real, *_ in results if real is not None})
-print(f"{len(texts)} damaged files, {accepted} accepted, {len(results)} comparisons {dict(count)}, {len(faults)} wrong")
+print(f"{len(texts) - 2} damaged variants and 2 originals, {accepted} accepted, {len(results)} comparisons {dict(count)}, {len(faults)} wrong")
 sys.exit(bool(faults) or count[0] < 20 or accepted < 20)

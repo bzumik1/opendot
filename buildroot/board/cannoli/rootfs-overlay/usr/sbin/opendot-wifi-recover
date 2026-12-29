@@ -190,98 +190,32 @@ runtime_matches_file() {
 		tr '\000' '\001' < "$RUN_CONF"
 		printf '\n%s\n' "$listed"
 	} | CTRL="$CTRL" LC_ALL=C awk -F '\t' '
-		function content(s,   start,quote,hash) {
-			sub(/^[ \t\r]+/,"",s)
-			if (s ~ /^#/) return ""
-			start = 1
-			hash = index(s,"#")
-			while (hash) {
-				quote = index(substr(s,start),"\"")
-				if (!quote || start + quote - 1 > hash) break
-				start += quote
-				quote = index(substr(s,start),"\"")
-				if (!quote) break
-				start += quote
-				if (start > hash) {
-					hash = index(substr(s,start),"#")
-					if (hash) hash += start - 1
-				}
-			}
-			if (hash) s = substr(s,1,hash-1)
-			sub(/[ \t\r]+$/,"",s)
-			return s
+		function quoted(s) {
+			return s ~ /^"[^"]*"$/ || (s ~ /^".*"$/ && s !~ /#/)
+		}
+		function hexadecimal(s) {
+			return s ~ /^[0-9A-Fa-f]+$/ && length(s) % 2 == 0
 		}
 		function digit(c) {
-			return c == "" ? -1 : index("0123456789abcdef",tolower(c)) - 1
+			return index("0123456789abcdef",tolower(c)) - 1
 		}
 		function add(n) {
-			size++
 			if (n in escape) return escape[n]
 			return n < 32 || n > 126 ? sprintf("\\x%02x",n) : sprintf("%c",n)
 		}
-		function printable(s,   i,n,c,out) {
-			size = 0
-			if (s == "NULL") return ""
-			if (s ~ /^P?"/) {
-				if (s !~ /".*"$/) wrong = 1
-				c = substr(s,1,1)
-				s = substr(s,index(s,"\"")+1)
-				s = substr(s,1,length(s)-1)
-				if (c == "P") return unescaped(s)
-				for (i = 1; i <= length(s); i++) out = out add(code[substr(s,i,1)])
-			} else {
-				if (length(s) % 2 || s ~ /[^0-9A-Fa-f]/) wrong = 1
-				else for (i = 1; i < length(s); i += 2) out = out add(digit(substr(s,i,1))*16 + digit(substr(s,i+1,1)))
-			}
+		function printable(s,   i,out) {
+			if (s ~ /^"/) for (i = 2; i < length(s); i++) out = out add(code[substr(s,i,1)])
+			else for (i = 1; i < length(s); i += 2) out = out add(digit(substr(s,i,1))*16 + digit(substr(s,i+1,1)))
 			return out
 		}
-		function unescaped(s,   i,k,n,c,out) {
-			i = 1
-			while (i <= length(s)) {
-				c = substr(s,i++,1)
-				if (c != "\\") { out = out add(code[c]); continue }
-				c = substr(s,i,1)
-				if (c == "x") {
-					i++
-					n = digit(substr(s,i,1))
-					if (n < 0) continue
-					i++
-					k = digit(substr(s,i,1))
-					if (k >= 0) { n = n*16 + k; i++ }
-					out = out add(n)
-				} else if (c ~ /^[0-7]$/) {
-					n = 0
-					for (k = 0; k < 3 && substr(s,i,1) ~ /^[0-7]$/; k++) n = n*8 + substr(s,i++,1)
-					out = out add(n % 256)
-				} else if (c != "" && index("nrte",c)) {
-					i++
-					out = out "\\" c
-					size++
-				} else if (c == "\\") {
-					i++
-					out = out add(92)
-				}
-			}
-			return out
-		}
-		function disabled(s) {
-			if (s == "") return "s"
-			sub(/^[[:space:]]+/,"",s)
-			if (s !~ /^[-+]?(0[xX])?0*[0-2]$/ || s ~ /^-.*[12]$/) wrong = 1
-			return s ~ /0$/ ? "s" : "d"
-		}
-		function known(field,value) {
-			if (field == "psk" && value !~ /^"/) return length(value) == 64 && value !~ /[^0-9A-Fa-f]/
-			if (field == "psk") return value ~ /^"[^[:cntrl:]]*"$/ && length(value) >= 10 && length(value) <= 65
-			if (field == "sae_password") return value ~ /^"[^[:cntrl:]]+"$/
-			if (field == "key_mgmt") return value ~ /^((NONE|SAE|WPA-PSK|WPA-PSK-SHA256) )*(NONE|SAE|WPA-PSK|WPA-PSK-SHA256)$/
-			if (field == "proto") return value ~ /^((WPA|WPA2|RSN) )*(WPA|WPA2|RSN)$/
-			if (field ~ /^(pairwise|group)$/) return value ~ /^((CCMP|TKIP) )*(CCMP|TKIP)$/
-			if (field == "priority") return value ~ /^-?[0-9]+$/ && length(value) < 10
-			if (field ~ /^(scan_ssid|mode|ieee80211w)$/) return field value ~ /^(scan_ssid[01]|mode0|ieee80211w[0-2])$/
-			return field ~ /^(ssid|disabled|wep_key[0-3]|wep_tx_keyidx)$/
+		function valid(field,value) {
+			if (field == "ssid") return quoted(value) ? length(value) >= 3 && length(value) <= 34 : hexadecimal(value) && length(value) <= 64
+			if (field == "psk") return quoted(value) ? value !~ /\t/ && length(value) >= 10 && length(value) <= 65 : hexadecimal(value) && length(value) == 64
+			if (field == "priority") return value ~ /^(0|-?[1-9][0-9]*)$/ && length(value) <= 11 && value + 0 >= -2147483647 && value + 0 <= 2147483647
+			return field "=" value ~ /^(key_mgmt=(WPA-PSK|SAE|WPA-PSK SAE|SAE WPA-PSK|NONE)|proto=(RSN|WPA|RSN WPA|WPA RSN)|(pairwise|group)=(CCMP|TKIP|CCMP TKIP|TKIP CCMP)|(scan_ssid|disabled)=[01]|mode=0|ieee80211w=[0-2]|max_oper_chwidth=[0-3])$/
 		}
 		BEGIN {
+			block = 0
 			for (i = 1; i < 256; i++) code[sprintf("%c",i)] = i
 			escape[34] = "\\\""; escape[92] = "\\\\"; escape[27] = "\\e"
 			escape[10] = "\\n"; escape[13] = "\\r"; escape[9] = "\\t"
@@ -292,63 +226,39 @@ runtime_matches_file() {
 			next
 		}
 		!listing {
-			line = content(substr($0,1,block ? 1999 : 511))
-			if (line == "") next
-			if (line ~ /^network[[:space:]]*=/ || (!block && line ~ /^ssid[[:space:]]*=/)) {
-				damaged = block || line != "network={"
-				if (damaged) bad = 1
-				block = 1
-				last = total++
-				if (line ~ /^network/) next
-			}
-			if (!block) {
-				if (line == "ctrl_interface=" ENVIRON["CTRL"] || line == "ctrl_interface=DIR=" ENVIRON["CTRL"]) reachable = 1
-				else if (line !~ /^(update_config=[01]|country=[A-Za-z0-9][A-Za-z0-9])$/) bad = 1
-				next
-			}
-			if (line == "}") {
-				if (!damaged) {
-					if (!(last in names)) names[last] = ""
-					if (!(last in flags)) flags[last] = "s"
-				}
+			line = $0
+			gsub(/\t/,"",line)
+			if (length($0) > 510 || line ~ /[[:cntrl:]]/) bad = 1
+			line = $0
+			sub(/^[ \t]+/,"",line)
+			if (line == "" || line ~ /^#/) next
+			if (!block && line == "network={") { block = ++total; next }
+			if (block && line == "}") {
+				if (!((block,"ssid") in given)) bad = 1
 				block = 0
 				next
 			}
-			wrong = 0
 			equals = index(line,"=")
 			field = substr(line,1,equals-1)
 			value = substr(line,equals+1)
-			if (!equals || !known(field,value) || value ~ /^"[^"]*$|\001/) wrong = 1
-			if (field == "ssid") {
-				name = printable(value)
-				if (size > 32) wrong = 1
-				if (last in names) damaged = bad = 1
-				if (!wrong && last in names && names[last] != name) last = total++
-				if (!wrong) names[last] = name
-			}
-			if (field == "disabled") {
-				flag = disabled(value)
-				if (!wrong) flags[last] = flag
-			}
-			if (field ~ /^wep_(key[0-3]|tx_keyidx)$/) flags[last] = "d"
-			if (wrong) damaged = bad = 1
+			if (!equals || (block,field) in given) bad = 1
+			if (block && !valid(field,value)) bad = 1
+			if (!block && line != "ctrl_interface=DIR=" ENVIRON["CTRL"] && line !~ /^(update_config=0|country=[A-Z][A-Z])$/) bad = 1
+			given[block,field] = value
 			next
 		}
 		{
 			bytes += length($0) + 1
-			key = "s"
-			if ($4 ~ /\[DISABLED\]/) key = "d"
-			row = seen++
-			if (NF != 4 || row >= total) differ = 1
-			if (row in names && names[row] != $2) differ = 1
-			if (row in flags && flags[row] != key) differ = 1
+			row = ++rows
+			if (NF != 4 || row > total || printable(given[row,"ssid"]) != $2) differ = 1
+			if ((given[row,"disabled"] == "1") != ($4 ~ /\[DISABLED\]/)) differ = 1
 		}
 		END {
 			if (!listing) exit 2
+			if (bad || block || !total || !((0,"ctrl_interface") in given)) exit 3
 			cut = bytes >= 3886
-			if (differ || (seen < total && !cut)) exit 1
+			if (differ || (rows < total && !cut)) exit 1
 			if (cut) exit 4
-			if (bad || block || !total || !reachable) exit 3
 		}
 	'
 }
@@ -628,25 +538,19 @@ restart_blocker() {
 		runtime_matches_file
 		matched=$?
 		[ "$matched" = 2 ] || silent_since=-1
-		waited=0
 		case $matched in
 		0) ;;
 		1) blocker="networks in memory differ from the runtime file (changed at run time)"; return 0 ;;
-		4) blocker="the list of networks in memory may be cut"; return 0 ;;
 		2)
-			unread="networks in memory cannot be read"
+			waited=0
 			[ "$1" != no-answer ] || waited=$((now - silent_since))
-			;;
-		*)
-			unread="networks in the runtime file cannot be read"
-			waited=$t
-			;;
-		esac
-		if [ "$matched" != 0 ]; then
-			[ "$waited" -ge "$SILENT_RESTART_AFTER" ] || { blocker="$unread, put off until they can be compared"; return 0; }
-			[ "$silent_restart" = 0 ] || { blocker="$unread and the one restart without the comparison is used"; return 0; }
+			[ "$waited" -ge "$SILENT_RESTART_AFTER" ] || { blocker="networks in memory cannot be read, put off until they can be compared"; return 0; }
+			[ "$silent_restart" = 0 ] || { blocker="networks in memory cannot be read and the one restart without the comparison is used"; return 0; }
 			unverified=1
-		fi
+			;;
+		4) blocker="the list of networks in memory may be cut"; return 0 ;;
+		*) blocker="the runtime file is not fully understood"; return 0 ;;
+		esac
 	fi
 	pid_of "$WPA_PID" wpa_supplicant > /dev/null || { blocker="wpa_supplicant is not running"; return 0; }
 	return 1
@@ -995,7 +899,7 @@ diag() {
 	1) echo "networks in memory differ from the runtime file" ;;
 	2) echo "networks in memory cannot be read" ;;
 	4) echo "the list of networks in memory may be cut" ;;
-	*) echo "networks in the runtime file cannot be read" ;;
+	*) echo "the runtime file is not fully understood" ;;
 	esac
 	echo "scan results: $(scan_count)"
 	if configured_visible; then echo "configured network visible"; else echo "configured network not visible"; fi

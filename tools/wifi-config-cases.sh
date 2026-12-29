@@ -15,7 +15,7 @@ expect() {
 	refused=0
 	[ "$1" != refused ] || { refused=1; shift; }
 	case "${1:-}" in
-	differ | unreadable) compared=$1; shift ;;
+	unreadable) compared=$1; shift ;;
 	*) if [ "$refused" = 1 ]; then compared=unreadable; else compared=match; fi ;;
 	esac
 	echo "$compared" > "$dir/$name.compared"
@@ -38,7 +38,7 @@ block() {
 	printf 'network={\n%s\nkey_mgmt=NONE\n}\n' "$(cat)" | expect "$name" "$@"
 }
 
-expect closing-lines +a +b +c -d << 'EOF'
+expect closing-lines unreadable +a +b +c -d << 'EOF'
 network={
 ssid="a"
 key_mgmt=NONE
@@ -73,16 +73,16 @@ EOF
 block hash-in-name '+a#b' << 'EOF'
 ssid="a#b"
 EOF
-block hash-in-and-after-name '+a#b' << 'EOF'
+block hash-in-and-after-name unreadable '+a#b' << 'EOF'
 ssid="a#b" # "c#d"
 EOF
-block hash-after-a-pair-of-quotes +a << 'EOF'
+block hash-after-a-pair-of-quotes unreadable +a << 'EOF'
 ssid="a"#b"
 EOF
-block comment-after-value +a << 'EOF'
+block comment-after-value unreadable +a << 'EOF'
 ssid="a"#name
 EOF
-block comment-after-flag -a << 'EOF'
+block comment-after-flag unreadable -a << 'EOF'
 ssid="a"
 disabled=1 # off
 EOF
@@ -93,7 +93,13 @@ block backslash-in-name '+a\\b\\n' << 'EOF'
 ssid="a\b\n"
 EOF
 block spaces-in-name '+  a  ' << 'EOF'
-  ssid="  a  "  
+  ssid="  a  "
+EOF
+block spaces-after-a-value unreadable +a << EOF
+ssid="a"$(printf '  ')
+EOF
+block quote-and-hash-in-name unreadable +a << 'EOF'
+ssid="a"#b"
 EOF
 block tab-in-name '+a\tb' << EOF
 ssid="a${tab}b"
@@ -107,48 +113,117 @@ EOF
 block hex-name '+lab\"\\\xc3\xa9\x00\e\n\r\t\x01\x7f~ ' << 'EOF'
 ssid=6C6162225cC3a9001B0a0D09017f7e20
 EOF
-block printf-name '+a\"\\\n\r\t\e\xc3\xa9\x07A8\x00q\x0fg' << 'EOF'
+block printf-name unreadable '+a\"\\\n\r\t\e\xc3\xa9\x07A8\x00q\x0fg' << 'EOF'
 ssid=P"a\"\\\n\r\t\e\xc3\xA9\7\1018\0\q\x\x\xfg"
 EOF
 block longest-name '+\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff\xff' << 'EOF'
 ssid=ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff
 EOF
-block no-name + << 'EOF'
+block no-name unreadable + << 'EOF'
 scan_ssid=0
 EOF
-block empty-name + << 'EOF'
+block empty-name unreadable + << 'EOF'
 ssid=""
 EOF
-block empty-value + << 'EOF'
+block empty-value unreadable + << 'EOF'
 ssid=
 EOF
-block unset-name differ + << 'EOF'
+block unset-name unreadable + << 'EOF'
 ssid="a"
 ssid=NULL
 EOF
-block last-value-counts differ +b << 'EOF'
+block last-value-counts unreadable +b << 'EOF'
 ssid="a"
 disabled=1
 ssid="b"
 disabled=0
 EOF
-for value in 1 01 001 0x1 0X01 +1 ' 1' "${tab}1"; do
-	number=$((${number:-0} + 1))
-	printf 'ssid="a"\ndisabled=%s\n' "$value" | block "disabled-$number" -a
-done
-for value in 0 00 0x0 -0 '' ' 0'; do
+printf 'ssid="a"\ndisabled=1\n' | block disabled -a
+printf 'ssid="a"\ndisabled=0\n' | block enabled +a
+number=0
+for value in 01 001 0x1 0X01 +1 ' 1' "${tab}1"; do
 	number=$((number + 1))
-	printf 'ssid="a"\ndisabled=%s\n' "$value" | block "enabled-$number" +a
+	printf 'ssid="a"\ndisabled=%s\n' "$value" | block "disabled-$number" unreadable -a
 done
-block persistent-group -2 << 'EOF'
+for value in 00 0x0 -0 '' ' 0'; do
+	number=$((number + 1))
+	printf 'ssid="a"\ndisabled=%s\n' "$value" | block "enabled-$number" unreadable +a
+done
+for value in 0 1 -1 10 -99999999 -100000000 2147483647 -2147483647; do
+	number=$((number + 1))
+	printf 'ssid="a"\npriority=%s\n' "$value" | block "priority-$number" +a
+done
+for value in 010 00 -01 -0 +1 0x1 ' 1'; do
+	number=$((number + 1))
+	printf 'ssid="a"\npriority=%s\n' "$value" | block "other-priority-$number" unreadable +a
+done
+for value in 08 1.0 1x; do
+	number=$((number + 1))
+	printf 'ssid="a"\npriority=%s\n' "$value" | block "wrong-priority-$number" refused
+done
+printf 'ssid="a" # note\npriority=08\n' | block comment-and-wrong-number refused
+for line in 'ssid="a"' 'psk="12345678"' key_mgmt=NONE proto=RSN pairwise=CCMP group=CCMP scan_ssid=1 \
+	disabled=0 mode=0 ieee80211w=1 priority=1 max_oper_chwidth=1; do
+	number=$((number + 1))
+	fields='ssid="a"\n'
+	[ "$line" != 'ssid="a"' ] || fields=
+	printf 'network={\n%b%s\n%s\n}\n' "$fields" "$line" "$line" | expect "repeated-$number" unreadable +a
+done
+printf 'network={\nssid="a"\n\000}\n}\n' | expect nul-before-a-brace refused
+printf 'network={\nssid="a"\000\n}\n' | expect nul-after-a-name unreadable +a
+printf 'network={\n#\000\nssid="a"\n}\n' | expect nul-in-a-comment unreadable +a
+printf 'network={\nssid="a" # note\n#\000%1997sssid="b"\n}\n' '' | expect nul-in-a-cut-line unreadable +b
+printf 'network={\n#%600s\nssid="a"\n}\n' '' | expect long-comment unreadable +a
+expect fire-os-style +a +b << 'EOF'
+network={
+	ssid="a"
+	psk="example-passphrase"
+	key_mgmt=WPA-PSK
+	priority=1
+	max_oper_chwidth=1
+}
+network={
+	ssid="b"
+	key_mgmt=NONE
+	priority=-1
+}
+EOF
+for value in 0 1 2 3; do
+	printf 'ssid="a"\nmax_oper_chwidth=%s\n' "$value" | block "width-$value" +a
+done
+for value in 01 ' 1' +1; do
+	number=$((number + 1))
+	printf 'ssid="a"\nmax_oper_chwidth=%s\n' "$value" | block "other-width-$number" unreadable +a
+done
+for value in 4 -1 1x; do
+	number=$((number + 1))
+	printf 'ssid="a"\nmax_oper_chwidth=%s\n' "$value" | block "wrong-width-$number" refused
+done
+expect unlisted-field-beside-a-flag unreadable +a -b << 'EOF'
+network={
+ssid="a"
+id_str="main"
+key_mgmt=NONE
+}
+network={
+ssid="b"
+disabled=1
+key_mgmt=NONE
+}
+EOF
+for line in update_config=0 country=CZ ctrl_interface=DIR=/run/ctrl; do
+	number=$((number + 1))
+	printf '%s\n%s\nnetwork={\nssid="a"\n}\n' "$line" "$line" | expect "repeated-outside-$number" unreadable +a
+done
+block persistent-group unreadable -2 << 'EOF'
 mode=0
 disabled=2
 EOF
-block wep-key -a << 'EOF'
+block wep-key unreadable -a << 'EOF'
 ssid="a"
 wep_key0="abcde"
 EOF
-block flag-after-wep-key +a << 'EOF'
+block flag-after-wep-key unreadable +a << 'EOF'
 ssid="a"
 wep_tx_keyidx=0
 disabled=0
@@ -166,14 +241,14 @@ ssid="a"
 key_mgmt=NONE
 }
 EOF
-expect carriage-returns +a -b << EOF
+expect carriage-returns unreadable +a -b << EOF
 $(printf 'network={\r\n\tssid="a"\r\n\tkey_mgmt=NONE\r\n}\r\nnetwork={\r\n\tssid="b"\r\n\tdisabled=1 \r\n\tkey_mgmt=NONE\r\n} \r\n#')
 EOF
 filler=$(printf '%2100s' '')
-block cut-line +a << EOF
+block cut-line unreadable +a << EOF
 ssid="a"${filler}b
 EOF
-block cut-comment +a << EOF
+block cut-comment unreadable +a << EOF
 ssid="a" #${filler}"
 EOF
 printf 'network={\nssid="a"\nkey_mgmt=NONE\n}' | expect no-last-newline +a
@@ -202,7 +277,7 @@ key_mgmt=NONE
 }
 }
 EOF
-expect name-outside refused differ << 'EOF'
+expect name-outside refused << 'EOF'
 network={
 ssid="a"
 key_mgmt=NONE
@@ -217,7 +292,7 @@ key_mgmt=NONE
 cred={
 realm="b"
 EOF
-expect cred-around-a-network refused differ << 'EOF'
+expect cred-around-a-network refused << 'EOF'
 network={
 ssid="a"
 key_mgmt=NONE
@@ -273,18 +348,22 @@ scan_ssid=1
 ssid="a"
 psk="a "quoted" passphrase"
 key_mgmt=WPA-PSK SAE
-sae_password="p"
 proto=RSN WPA
 pairwise=CCMP TKIP
 group=TKIP
 ieee80211w=1
 priority=-1
 mode=0
+max_oper_chwidth=1
 }
 network={
 ssid="b"
 psk=000102030405060708090a0b0c0d0e0f101112131415161718191A1B1C1D1E1F
 disabled=1
+EOF
+block sae-password unreadable +a << 'EOF'
+ssid="a"
+sae_password="p"
 EOF
 block odd-hex refused << 'EOF'
 ssid=616

@@ -45,7 +45,7 @@ for file in /cases/*.conf; do
     /wpa -B -i lo -D none -c "$file" >/run/log 2>&1 || accepted=0
     if [ "$accepted" = 0 ]; then
         echo ctrl_interface=/run/ctrl >/run/other.conf
-        grep "^network" "$file" | sed "s/.*/network={\nssid=\"a\"\n}/" >>/run/other.conf
+        grep -a "^network" "$file" | sed "s/.*/network={\nssid=\"a\"\n}/" >>/run/other.conf
         /wpa -B -i lo -D none -c /run/other.conf >/run/log 2>&1
     fi
     wpa_cli -p /run/ctrl -i lo list_networks | tail -n +2 | sed "s/\[CURRENT\]//" >/run/rows

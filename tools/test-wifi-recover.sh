@@ -2049,7 +2049,7 @@ compared() {
 		OPENDOT_SYSNET="$T/sys" OPENDOT_KMSG="$T/kmsg" $SHELL_UNDER_TEST "$SCRIPT" diag |
 		sed -n -e 's/^networks in memory match the runtime file$/match/p' \
 			-e 's/^networks in memory differ from the runtime file$/differ/p' \
-			-e 's/^networks in the runtime file cannot be read$/unreadable/p' \
+			-e 's/^the runtime file is not fully understood$/unreadable/p' \
 			-e 's/^the list of networks in memory may be cut$/cut/p'
 }
 
@@ -2061,52 +2061,77 @@ for config in "$WORK/configs/"*.conf; do
 	name=${config##*/}
 	name=${name%.conf}
 	expected=$(cat "$WORK/configs/$name.compared")
+	[ "$expected" = match ] && after_adding=differ || after_adding=unreadable
 	sed "s|^ctrl_interface=.*|$CTRL_LINE|" "$config" > "$T/run/wpa_supplicant.conf"
 	if [ -e "$WORK/configs/$name.list" ]; then
 		cp "$WORK/configs/$name.list" "$T/wpa/networks"
 		check "$name" "$(compared)" "$expected"
 		printf '9\tadded\tany\t\n' >> "$T/wpa/networks"
-		check "$name with a network added at run time" "$(compared)" differ
+		check "$name with a network added at run time" "$(compared)" "$after_adding"
 	else
 		grep '^network' "$config" | sed 's/.*/0\ta\tany\t/' > "$T/wpa/networks"
 		check "$name" "$(compared)" "$expected"
 		printf '9\tadded\tany\t\n' >> "$T/wpa/networks"
-		check "$name with a network added at run time" "$(compared)" differ
+		check "$name with a network added at run time" "$(compared)" "$after_adding"
 	fi
 done
 rm "$T/run/wpa_supplicant.conf"
 check "no file" "$(compared)" unreadable
-check "all files compared" "$(find "$WORK/configs" -name '*.conf' | wc -l | tr -d ' ')" 74
+check "all files compared" "$(find "$WORK/configs" -name '*.conf' | wc -l | tr -d ' ')" 128
 
-CASE=closing-line-with-a-comment
-setup
-at 600
-scans_stuck
-sed -i 's/^}$/} # end of network/' "$T/run/wpa_supplicant.conf"
-cfg_sum=$(cksum < "$T/run/wpa_supplicant.conf")
-run_until 615 1215
-check "restart" "$(count '^wpa_supplicant ')" 1
-common_checks
-
-for reading in file list; do
-	CASE=comparison-cannot-read-the-$reading
+from_file() {
 	setup
 	supervise
 	at 600
-	if [ "$reading" = file ]; then
-		scans_stuck
-		sed -i 's/^}$/} end/' "$T/run/wpa_supplicant.conf"
-		cfg_sum=$(cksum < "$T/run/wpa_supplicant.conf")
-	else
-		touch "$T/wpa/status_silent" "$T/wpa/list_fails"
-	fi
-	run_until 615 4485 30
-	check "put off" "$(count '^kill ') $(logged 'cannot be read, put off')" "0 4"
-	run_until 4515 10500 60
-	check "one restart in the episode" "$(count '^wpa_supplicant ') $(count '^kill ')" "1 1"
-	check "later attempts refused" "$(($(logged 'the one restart without the comparison is used') > 0))" 1
+	scans_stuck
+	printf "$CTRL_LINE\nupdate_config=0\n$1" > "$T/run/wpa_supplicant.conf"
+	printf "$2" > "$T/wpa/networks"
+	cfg_sum=$(cksum < "$T/run/wpa_supplicant.conf")
+	run_until 615 4875 60
+}
+
+not_understood() {
+	CASE=no-restart-$1
+	from_file "$2" "$3"
+	check "nothing stopped or started" "$(count '^kill ') $(count '^wpa_supplicant ')" "0 0"
+	check "reason logged" "$(($(logged 'the runtime file is not fully understood') >= 4))" 1
+	check "link cycles go on" "$(cycle_downs) $(logged '(12 of 12)')" "12 1"
+	check "scan requests go on" "$(($(count '^wpa_cli scan$') >= 10))" 1
+	check "reassociations go on" "$(($(count '^wpa_cli reassociate$') >= 10))" 1
 	common_checks
-done
+}
+
+mine="ssid=\"$SSID\""
+other="ssid=\"$OTHER\""
+only="0\t$SSID\tany\t\n"
+fire_os="network={\n\t$mine\n\tscan_ssid=1\n\tpsk=\"example-passphrase\"\n\tkey_mgmt=WPA-PSK\n\tpriority=1\n\tmax_oper_chwidth=1\n"
+
+CASE=fire-os-style-file
+from_file "$fire_os}\n" "$only"
+check "restarts" "$(count '^wpa_supplicant ')" 3
+check_le "the first after 600 s" 1200 "$(logged_at 'restarted wpa_supplicant')"
+check_le "and not much later" "$(logged_at 'restarted wpa_supplicant')" 1275
+common_checks
+
+not_understood fire-os-style-file-with-an-unlisted-field "$fire_os\tbssid=02:00:00:00:00:01\n}\n" "$only"
+not_understood comment-after-a-brace "network={\n$mine\n} # end\n" "$only"
+not_understood repeated-name "network={\n$mine\n$other\nkey_mgmt=NONE\n}\n" "${only}1\t$OTHER\tany\t\n"
+not_understood comment-and-wrong-number "network={\n$mine # note\npriority=08\n}\n" "$only"
+not_understood nul-after-a-name "network={\n$mine\000\n}\n" "0\t$OTHER\tany\t\n"
+not_understood name-after-a-long-comment "network={\n$mine # note\n#\000$(printf '%1997s' '')$other\nkey_mgmt=NONE\n}\n" "$only"
+not_understood unlisted-field-beside-a-disabled-network "network={\n$mine\nid_str=\"main\"\n}\nnetwork={\n$other\n}\n" "0\t$SSID\tany\t[DISABLED]\n1\t$OTHER\tany\t\n"
+
+CASE=comparison-cannot-read-the-list
+setup
+supervise
+at 600
+touch "$T/wpa/status_silent" "$T/wpa/list_fails"
+run_until 615 4485 30
+check "put off" "$(count '^kill ') $(logged 'cannot be read, put off')" "0 4"
+run_until 4515 10500 60
+check "one restart in the episode" "$(count '^wpa_supplicant ') $(count '^kill ')" "1 1"
+check "later attempts refused" "$(($(logged 'the one restart without the comparison is used') > 0))" 1
+common_checks
 
 damaged() {
 	printf "$CTRL_LINE\n$2" > "$T/run/wpa_supplicant.conf"
@@ -2121,24 +2146,24 @@ pair='network={\nssid="a"\n}\nnetwork={\nssid="b"\n}\n'
 a='0\ta\tany\t\n'
 b='1\tb\tany\t\n'
 damaged "extra brace" "$pair}\n" "$a$b" unreadable
-damaged "extra brace, one network removed" "$pair}\n" "$a" differ
-damaged "extra brace, one network added" "$pair}\n" "$a${b}2\tc\tany\t\n" differ
-damaged "extra brace, one network disabled" "$pair}\n" "$a"'1\tb\tany\t[DISABLED]\n' differ
-damaged "extra brace, another order" "$pair}\n" "$b$a" differ
+damaged "extra brace, one network removed" "$pair}\n" "$a" unreadable
+damaged "extra brace, one network added" "$pair}\n" "$a${b}2\tc\tany\t\n" unreadable
+damaged "extra brace, one network disabled" "$pair}\n" "$a"'1\tb\tany\t[DISABLED]\n' unreadable
+damaged "extra brace, another order" "$pair}\n" "$b$a" unreadable
 damaged "wrong flag, same name" 'network={\nssid="a"\ndisabled=3\n}\n' "$a" unreadable
-damaged "wrong flag, another name" 'network={\nssid="a"\ndisabled=3\n}\n' "$b" differ
+damaged "wrong flag, another name" 'network={\nssid="a"\ndisabled=3\n}\n' "$b" unreadable
 damaged "wrong name, same flag" 'network={\nssid=616\ndisabled=1\n}\n' '0\ta\tany\t[DISABLED]\n' unreadable
-damaged "wrong name, another flag" 'network={\nssid=616\ndisabled=1\n}\n' "$a" differ
-damaged "wrong line, another name" 'network={\nssid="a"\npsk\n}\n' "$b" differ
+damaged "wrong name, another flag" 'network={\nssid=616\ndisabled=1\n}\n' "$a" unreadable
+damaged "wrong line, another name" 'network={\nssid="a"\npsk\n}\n' "$b" unreadable
 damaged "first block not closed" 'network={\nssid="a"\nnetwork={\nssid="b"\n}\n' "$a$b" unreadable
-damaged "first block not closed, another second" 'network={\nssid="a"\nnetwork={\nssid="b"\n}\n' "$a$a" differ
-damaged "last block not closed, another name" 'network={\nssid="a"\n' "$b" differ
-damaged "wrong opening line, another name" 'network = {\nssid="a"\n}\n' "$b" differ
+damaged "first block not closed, another second" 'network={\nssid="a"\nnetwork={\nssid="b"\n}\n' "$a$a" unreadable
+damaged "last block not closed, another name" 'network={\nssid="a"\n' "$b" unreadable
+damaged "wrong opening line, another name" 'network = {\nssid="a"\n}\n' "$b" unreadable
 swallowed='cred={\nnetwork={\nssid="b"\n}\n'
 damaged "open cred, its network in memory" 'network={\nssid="a"\n}\n'"$swallowed" "$a$b" unreadable
-damaged "open cred, its network missing" 'network={\nssid="a"\n}\n'"$swallowed" "$a" differ
+damaged "open cred, its network missing" 'network={\nssid="a"\n}\n'"$swallowed" "$a" unreadable
 damaged "wrong second name, the first in memory" 'network={\nssid="a"\nssid=1\n}\n' "$a" unreadable
-damaged "wrong second name, the first missing" 'network={\nssid="a"\nssid=1\n}\n' "$b" differ
+damaged "wrong second name, the first missing" 'network={\nssid="a"\nssid=1\n}\n' "$b" unreadable
 damaged "the same name twice" 'network={\nssid="a"\nssid="a"\n}\n' "$a" unreadable
 damaged "wrong second flag" 'network={\nssid="a"\ndisabled=1\ndisabled=2x\n}\n' '0\ta\tany\t[DISABLED]\n' unreadable
 damaged "another control socket" 'ctrl_interface=/run/other\nnetwork={\nssid="a"\n}\n' "$a" unreadable
@@ -2244,11 +2269,10 @@ CASE=two-supervisors-and-a-short-disconnect
 setup
 supervise
 second supervise
-echo '}' >> "$T/run/wpa_supplicant.conf"
-cfg_sum=$(cksum < "$T/run/wpa_supplicant.conf")
 at 100
 second_waits 100
 scans_stuck
+touch "$T/wpa/status_silent" "$T/wpa/list_fails"
 fail_saves all
 for now in $(seq 115 60 4255); do
 	at "$now"
@@ -2256,9 +2280,11 @@ for now in $(seq 115 60 4255); do
 done
 state=$(cat "$T/wpa/state")
 echo DISCONNECTED > "$T/wpa/state"
+rm "$T/wpa/status_silent" "$T/wpa/list_fails"
 second_waits 4300
 at 4300
 echo "$state" > "$T/wpa/state"
+touch "$T/wpa/status_silent" "$T/wpa/list_fails"
 rm "$T/failing_saves"
 for now in $(seq 4315 60 8155); do
 	second_waits "$now"
@@ -2290,31 +2316,24 @@ done
 check "the sixth is the last" "$(count '^wpa_supplicant ') $(count '^kill [0-9]')" "6 6"
 common_checks
 
-for why in silent damaged; do
-	CASE=takeover-keeps-the-exception-$why
-	setup
-	supervise
-	second supervise
-	at 600
-	scans_stuck
-	if [ "$why" = silent ]; then
-		touch "$T/wpa/hung"
-	else
-		echo '}' >> "$T/run/wpa_supplicant.conf"
-		cfg_sum=$(cksum < "$T/run/wpa_supplicant.conf")
-	fi
-	for now in $(seq 660 120 5340); do
-		at "$now"
-		second_waits "$now"
-	done
-	check "one restart" "$(count '^kill [0-9]') $(state_value silent_restart)" "1 1"
-	kill_supervisor
-	for now in $(seq 5355 120 10155); do
-		second at "$now"
-	done
-	check "no other restart without the comparison" "$(count '^kill [0-9]')" 1
-	common_checks
+CASE=takeover-keeps-the-exception
+setup
+supervise
+second supervise
+at 600
+scans_stuck
+touch "$T/wpa/hung"
+for now in $(seq 660 120 5340); do
+	at "$now"
+	second_waits "$now"
 done
+check "one restart" "$(count '^kill [0-9]') $(state_value silent_restart)" "1 1"
+kill_supervisor
+for now in $(seq 5355 120 10155); do
+	second at "$now"
+done
+check "no other restart without the comparison" "$(count '^kill [0-9]')" 1
+common_checks
 
 CASE=killed-while-a-command-hangs
 setup
@@ -2370,11 +2389,10 @@ limits_case() {
 			times="0 60 120 180 600 720 840 1560 1680 4440 4560"
 			[ "$outage" = stuck ] || touch "$T/wpa/status_silent"
 			;;
-		same-silent)
+		same-silent | damaged-silent)
 			touch "$T/wpa/hung"
 			times=$(seq 0 120 5400)
 			;;
-		damaged-*) times="0 60 120 180 600 720 1560 2520 3480 4440 4560 4680 5400 5520" ;;
 		esac
 		for offset in $times; do
 			now=$((start + offset))
@@ -2391,7 +2409,8 @@ limits_case() {
 	*-for-good-*) expected="0 0 0 " ;;
 	restarted-*-same) expected="3 0 3 " ;;
 	*-same) expected="3 1 2 " ;;
-	*) expected="1 1 1 " ;;
+	restarted-*) expected="0 0 0 " ;;
+	*) expected="0 1 0 " ;;
 	esac
 	check "restarts in each episode" "$by_episode" "$expected"
 	common_checks
