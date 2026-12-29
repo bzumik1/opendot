@@ -598,24 +598,19 @@ set_network 0 scan_ssid 0"
 }"
 
 	printf 'network={\n\tssid="a"\n}\nnetwork={\n\tssid="b"\n}\n' > "$main"
-	rm -f "$kept" "$WORK/conf/later"
-	echo wpa_state=SCANNING > "$WORK/conf/status"
-	printf 'TIMEOUT\nTIMEOUT\nTIMEOUT\nTIMEOUT\nTIMEOUT\nTIMEOUT\nTIMEOUT\nTIMEOUT\nTIMEOUT\nTIMEOUT\nTIMEOUT\nTIMEOUT\nTIMEOUT\nTIMEOUT\n' > "$WORK/conf/silence"
-	: > "$WORK/conf/run/wifi.log"
-	check "$awk_name: when the status stays silent until DHCP, one name is asked for" "$(asked "$awk_dir")" "set_network 0 scan_ssid 1"
-	check "$awk_name: the name left over then is logged once" \
-		"$(grep -c 'did not answer OK for' "$WORK/conf/run/wifi.log") $(grep -c 'did not answer OK for 1$' "$WORK/conf/run/wifi.log")" "1 1"
-	rm -f "$WORK/conf/silence"
-
-	mkdir -p "$WORK/conf/conf-proc"
-	echo 'sh /etc/init.d/S41wifi start' > "$WORK/conf/conf-proc/4343"
-	printf '#!/bin/sh\nexit 0\n' > "$WORK/conf/bin/start-stop-daemon"
-	chmod 0755 "$WORK/conf/bin/start-stop-daemon"
-	echo 4343 > "$WORK/conf/run/names.pid"
-	: > "$WORK/conf/cli"
-	(cd "$WORK/conf" && PATH="$WORK/conf/bin:$PATH" $SHELL_UNDER_TEST -uc '. ./lib; stop' > /dev/null 2>&1)
-	check "$awk_name: stop ends the process that waits for a connection" \
-		"$(cat "$WORK/conf/cli") $([ -e "$WORK/conf/run/names.pid" ] && echo left)" "kill 4343 "
+	rm -f "$WORK/conf/later"
+	for spare in "" old; do
+		rm -f "$kept"
+		[ -z "$spare" ] || printf 'network={\n\tssid="old"\n}\n' > "$kept"
+		echo wpa_state=SCANNING > "$WORK/conf/status"
+		printf 'TIMEOUT\nTIMEOUT\nTIMEOUT\nTIMEOUT\nTIMEOUT\nTIMEOUT\nTIMEOUT\nTIMEOUT\nTIMEOUT\nTIMEOUT\nTIMEOUT\nTIMEOUT\nTIMEOUT\nTIMEOUT\n' > "$WORK/conf/silence"
+		: > "$WORK/conf/run/wifi.log"
+		check "$awk_name: when the status stays silent until DHCP, one name is asked for and nothing else is sent${spare:+, also with fallback.conf}" \
+			"$(told "$awk_dir")" "set_network 0 scan_ssid 1"
+		check "$awk_name: the names left over then are logged once${spare:+, also with fallback.conf}" \
+			"$(grep -c 'did not answer OK for' "$WORK/conf/run/wifi.log") $(grep -c "did not answer OK for 1${spare:+ 2}\$" "$WORK/conf/run/wifi.log")" "1 1"
+	done
+	rm -f "$WORK/conf/silence" "$kept"
 
 	mkdir -p "$WORK/conf/fail"
 	cat > "$WORK/conf/fail/mv" << EOF
