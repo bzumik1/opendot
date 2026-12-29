@@ -507,3 +507,19 @@ fn only_a_disabled_candidate_counts_as_rejected() {
         assert_eq!(disabled(&mut &mut script, 3).unwrap(), expected, "{row:?}");
     }
 }
+
+#[test]
+fn a_rejected_request_for_the_name_search_ends_the_trial() {
+    for replies in [
+        vec![("SET_NETWORK 3 scan_ssid 1", Some(b"FAIL\n".to_vec()))],
+        vec![
+            ("SET_NETWORK 3 scan_ssid 1", Some(OK.to_vec())),
+            ("SELECT_NETWORK 3", Some(b"FAIL\n".to_vec())),
+        ],
+    ] {
+        let mut script = Script(VecDeque::from(replies));
+        let error = search(&mut script, &[(8, DISCONNECTED)]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(script.0.is_empty());
+    }
+}
