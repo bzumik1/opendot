@@ -5,9 +5,284 @@ on:
 permissions:
   contents: read
 jobs:
-  third:
+  voice-check:
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [base, head]
     runs-on: ubuntu-26.04
     timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Take the base
+        if: matrix.side == 'base'
+        run: git fetch -q origin t3-jakub-macbook-pro/10wh-slow-speech && git checkout -q bb1b4686 -- . ':(exclude).github' ':(exclude)lab'
+      - name: Select Rust
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal --component clippy
+          rustup default 1.100.0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: "3.13"
+      - name: Test the Improv GATT probe helpers
+        shell: bash
+        run: |
+          cargo build --locked -p opendot-peripherals --features improv-store --lib
+          mapfile -t deps < <(find target/debug -name '*.rlib' -printf '-Ldependency=%h\n' | sort -u)
+          rustc --edition 2024 --test -D warnings "${deps[@]}" --extern opendot_peripherals=target/debug/libopendot_peripherals.rlib tools/improv-probe/listen.rs -o "$RUNNER_TEMP/improv-probe-test"
+          "$RUNNER_TEMP/improv-probe-test" btvirt::pair::gatt::tests:: | tee "$RUNNER_TEMP/improv-probe-test.log"
+          grep -Fx 'test btvirt::pair::gatt::tests::exact_pair_passes ... ok' "$RUNNER_TEMP/improv-probe-test.log"
+          grep -Fx 'test btvirt::pair::gatt::tests::mismatches_report_only_counts ... ok' "$RUNNER_TEMP/improv-probe-test.log"
+          grep -Fx 'test btvirt::pair::gatt::tests::report_does_not_depend_on_payload ... ok' "$RUNNER_TEMP/improv-probe-test.log"
+          grep -E '^test result: ok\. 3 passed; 0 failed; 0 ignored; 0 measured; [0-9]+ filtered out;' "$RUNNER_TEMP/improv-probe-test.log"
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends espeak-ng flite sox
+          tools/wake-word-models.sh local/wake-word
+          cargo clippy --locked --all-targets --all-features -- -D warnings
+          cargo clippy --locked -p opendot-agent --features announce --all-targets -- -D warnings
+          cargo clippy --locked -p opendot-agent --features speaker-output --all-targets -- -D warnings
+          cargo clippy --locked -p opendot-agent --features announce-https,speaker-output --all-targets -- -D warnings
+          cargo test --locked -p opendot-agent --features speaker-output
+          cargo test --locked -p opendot-agent --features announce-https,speaker-output
+          cargo test --locked -p voice-input --all-features
+          OPENDOT_WAKE_WORD_MODELS=$PWD/local/wake-word cargo test --locked -p wake-word -- --include-ignored
+          flite -voice slt -t "okay nabu" -o word.wav
+          sox -R word.wav -r 16000 -c 1 -b 16 -t raw word.pcm gain -n -6 silence 1 0.01 0.5% reverse silence 1 0.01 0.5% reverse
+          export OPENDOT_WAKE_WORD_MODEL=$PWD/local/wake-word/okay_nabu.tflite OPENDOT_WAKE_WORD_SPEECH=$PWD/word.pcm
+          cargo test --locked -p opendot-agent --all-features -- --include-ignored voice wake panel:: http_source:: announce::
+          cargo build --locked -p opendot-agent --all-features
+          pip install aioesphomeapi==46.35.1
+      - name: Output and end of the checks
+        run: |
+          python -I tools/check_run_test.py
+          python -I tools/abort_line_test.py
+          python -I tools/ring_release_test.py
+      - name: Test the image build options with stubbed Docker and Cargo
+        run: sh tools/test-agent-image-https.sh
+      - name: Whole chain, simulated time
+        run: python -I tools/ha-voice-input-check.py target/debug/opendot-agent --part simulated-time
+      - name: Whole chain, real time
+        run: python -I tools/ha-voice-input-check.py target/debug/opendot-agent --part real-time
+      - name: Every function at once and the stop of the service
+        run: |
+          cargo build --locked -p opendot-agent --target-dir target/default
+          cargo build --locked -p opendot-agent --target-dir target/all --all-features
+          sudo "$(command -v python)" -I tools/ha-combined-check.py target/all/debug/opendot-agent --default-build target/default/debug/opendot-agent
+      - name: Wake word against the reference implementation
+        run: |
+          pip install ai-edge-litert==2.5.0 pymicro-features==2.0.2 numpy
+          cargo build --locked --release -p wake-word --examples
+          python -I tools/wake-word-reference.py target/release/examples/trace local/wake-word
+      - name: Wake word on synthesized speech
+        run: python -I tools/wake-word-speech.py target/release/examples/score local/wake-word --model okay_nabu --require 0.8
+      - name: Wake word, whole chain
+        run: python -I tools/ha-wake-word-check.py target/debug/opendot-agent local/wake-word/okay_nabu.tflite
+      - name: From the wake word to the first audio, and everything that can come between
+        run: python -I tools/ha-wake-latency-check.py target/debug/opendot-agent local/wake-word/okay_nabu.tflite
+      - name: Whole chain, simulated time, the aioesphomeapi of Home Assistant
+        run: |
+          pip install aioesphomeapi==46.30.0
+          python -I tools/ha-voice-input-check.py target/debug/opendot-agent --part simulated-time
+  time:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [base, head]
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq libasound2-dev espeak-ng flite sox >/dev/null
+          if [ ${{ matrix.side }} = base ]; then git fetch -q origin t3-jakub-macbook-pro/10wh-slow-speech && git checkout -q bb1b4686 -- . ':(exclude).github' ':(exclude)lab'; fi
+          rustup toolchain install 1.100.0 --profile minimal
+          rustup default 1.100.0
+          tools/wake-word-models.sh local/wake-word
+          flite -voice slt -t "okay nabu" -o /tmp/word.wav
+          sox -R /tmp/word.wav -r 16000 -c 1 -b 16 -t raw /tmp/word.pcm gain -n -6 silence 1 0.01 0.5% reverse silence 1 0.01 0.5% reverse
+          export OPENDOT_WAKE_WORD_MODEL=$PWD/local/wake-word/okay_nabu.tflite OPENDOT_WAKE_WORD_SPEECH=/tmp/word.pcm RUSTC_BOOTSTRAP=1
+          nproc
+          t() { name=$1; shift; features=$1; shift
+            cargo test --locked -p opendot-agent --features "$features" --no-run > build.txt 2>&1 || { grep -E "^(error|warning)" -A12 build.txt | head -60; return 1; }
+            cargo test --locked -p opendot-agent --features "$features" -- "$@" --test-threads=4 -Z unstable-options --report-time > out.txt 2>&1 || grep -E "panicked|^failures" -A4 out.txt | head -40
+            echo "SET ${{ matrix.side }} $name $(grep '^test result' out.txt | grep -v ' 0 passed; 0 failed' | head -3)"
+            grep -E "^test .* <[0-9.]+s>" out.txt | sed -E "s/^test (.*) \.\.\. ok <([0-9.]+)s>.*/\2 \1/" | sort -rn | head -80 | sed "s/^/SLOW ${{ matrix.side }} $name /"
+          }
+          t speaker speaker-output
+          t https announce-https,speaker-output
+          cargo test --locked -p opendot-agent --all-features --no-run > /dev/null 2>&1
+          cargo test --locked -p opendot-agent --all-features -- --include-ignored voice wake panel:: http_source:: announce:: --test-threads=4 -Z unstable-options --report-time > out.txt 2>&1 || grep -E "panicked|^failures" -A4 out.txt | head -40
+          echo "SET ${{ matrix.side }} all $(grep '^test result' out.txt | grep -v ' 0 passed; 0 failed' | head -3)"
+          grep -E "^test .* <[0-9.]+s>" out.txt | sed -E "s/^test (.*) \.\.\. ok <([0-9.]+)s>.*/\2 \1/" | sort -rn | head -80 | sed "s/^/SLOW ${{ matrix.side }} all /"
+  tests:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        load: [idle, loaded]
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq libasound2-dev flite sox >/dev/null
+          rustup toolchain install 1.100.0 --profile minimal
+          rustup default 1.100.0
+          tools/wake-word-models.sh local/wake-word
+          flite -voice slt -t "okay nabu" -o /tmp/word.wav
+          sox -R /tmp/word.wav -r 16000 -c 1 -b 16 -t raw /tmp/word.pcm gain -n -6 silence 1 0.01 0.5% reverse silence 1 0.01 0.5% reverse
+          cargo test --locked -p opendot-agent --features announce-https,speaker-output --no-run > build.txt 2>&1 || { grep -E "^(error|warning)" -A12 build.txt | head -80; exit 1; }
+          cargo test --locked -p opendot-agent --all-features --no-run > build.txt 2>&1 || { grep -E "^(error|warning)" -A12 build.txt | head -80; exit 1; }
+          export OPENDOT_WAKE_WORD_MODEL=$PWD/local/wake-word/okay_nabu.tflite OPENDOT_WAKE_WORD_SPEECH=/tmp/word.pcm
+          bad=0
+          if [ ${{ matrix.load }} = loaded ]; then for n in $(seq $(nproc)); do yes > /dev/null 2>&1 & done; fi
+          nproc
+          run() { name=$1; shift
+            case "$*" in *" -- "*) "$@" --test-threads=4 > out.txt 2> err.txt || true;; *) "$@" -- --test-threads=4 > out.txt 2> err.txt || true;; esac
+            [ $name = all ] && grep -a -o -E "(ALARM |TABLE ).*" err.txt | sed "s/^/$turn /"
+            grep -a -h -B6 -A2 "did not get there" out.txt err.txt | head -40 | sed "s/^/STUCK $turn $name /"
+            echo "REPEAT $turn $name $(grep -a '^test result' out.txt | grep -v ' 0 passed; 0 failed' | head -3)"
+            grep -a -q '^test result: ok' out.txt && ! grep -a -q '^test result: FAILED' out.txt || { bad=1; grep -a -h -E "panicked at|failed: \[|^error" -A3 out.txt err.txt | head -80; grep -a -E "FAILED" out.txt | head; }
+          }
+          for turn in 1 2 3 4 5 6 7 8; do
+            run narrow cargo test --locked -p opendot-agent --features announce-https,speaker-output answers::waiting
+            run whole cargo test --locked -p opendot-agent --features announce-https,speaker-output
+            run all cargo test --locked -p opendot-agent --all-features -- --include-ignored --nocapture voice wake announce timers
+          done
+          exit $bad
+  faults:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq libasound2-dev >/dev/null
+          git branch -f stage
+          rustup toolchain install 1.100.0 --profile minimal
+          rustup default 1.100.0
+          python3 -I lab/faults.py
+  musl:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - run: |
+          rustup toolchain install 1.100.0 --profile minimal --target aarch64-unknown-linux-musl --target x86_64-unknown-linux-musl
+          rustup default 1.100.0
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends qemu-user gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+      - name: Find no sent audio in freed memory or on the stack with musl
+        run: |
+          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUNNER=qemu-aarch64
+          mkdir -p target
+          for target in aarch64-unknown-linux-musl x86_64-unknown-linux-musl; do
+            cargo test --locked --release --target "$target" -p opendot-agent --bin opendot-agent --features simulated-voice-input -- api::wipe:: test_memory:: a_read_leaves_no_samples | tee target/wipe.log
+            grep -F 'test result: ok. 8 passed;' target/wipe.log
+            cargo test --locked --release --target "$target" -p voice-input --lib -- tap::tests:: | tee target/tap.log
+            grep -Fx 'test tap::tests::clearing_the_queue_alone_keeps_the_samples ... ok' target/tap.log
+            grep -Fx 'test tap::tests::discarded_samples_are_wiped_in_the_queue ... ok' target/tap.log
+            grep -Fx 'test tap::tests::read_samples_are_wiped_in_the_queue ... ok' target/tap.log
+          done
+        shell: bash
+      - name: Write no core dumps with musl
+        run: |
+          cargo test --locked --release --target x86_64-unknown-linux-musl -p opendot-agent --test dumps | tee target/dumps.log
+          grep -Fx 'test a_running_agent_can_leave_no_core_dump ... ok' target/dumps.log
+          grep -Fx 'test an_agent_that_cannot_refuse_core_dumps_does_not_start ... ok' target/dumps.log
+        shell: bash
+      - name: capture buffer probe
+        run: |
+          mkdir -p target
+          curl --fail --location --retry 3 --proto '=https' -o target/linux.tar.xz https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.120.tar.xz
+          tools/afe-buffer-probe/run.sh target/linux.tar.xz
+  checks:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@v5
+        with: {python-version: "3.13"}
+      - run: |
+          rm -rf lab .github/workflows/diag.yml tools/journeys
+          git add -A
+          git status --short
+          rustup toolchain install 1.100.0 --profile minimal --component clippy,rustfmt
+          rustup default 1.100.0
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends espeak-ng flite sox libasound2-dev
+          tools/wake-word-models.sh local/wake-word
+      - name: repo, format, clippy
+        run: |
+          failed=0
+          python3 -IB tools/check-repo.py || failed=1
+          cargo fmt --all --check || failed=1
+          lint() { echo "clippy $*"; cargo clippy --locked "$@" --all-targets -- -D warnings > /tmp/lint.log 2>&1 || { failed=1; grep -E "^(error|warning)" -A14 /tmp/lint.log | head -60; }; }
+          lint
+          lint --all-features
+          lint -p opendot-agent --features announce
+          lint -p opendot-agent --features speaker-output
+          lint -p opendot-agent --features announce-https,speaker-output
+          export CARGO_TARGET_DIR=target/ul9 RUSTFLAGS="--cfg opendot_ul9"
+          for features in ul9-input ul9-button ul9-improv ul9-ring ul9-ring,announce-https,speaker-output satellite; do
+            lint -p opendot-agent --features "$features"
+          done
+          exit $failed
+      - name: tests
+        if: always()
+        run: |
+          cargo test --locked
+          cargo test --locked -p opendot-agent --features speaker-output
+          cargo test --locked -p opendot-agent --features announce-https,speaker-output
+          RUSTFLAGS="--cfg opendot_ul9" CARGO_TARGET_DIR=target/ul9 cargo test --locked -p opendot-agent --features satellite --bin opendot-agent
+          flite -voice slt -t "okay nabu" -o /tmp/word.wav
+          sox -R /tmp/word.wav -r 16000 -c 1 -b 16 -t raw /tmp/word.pcm gain -n -6 silence 1 0.01 0.5% reverse silence 1 0.01 0.5% reverse
+          OPENDOT_WAKE_WORD_MODEL=$PWD/local/wake-word/okay_nabu.tflite OPENDOT_WAKE_WORD_SPEECH=/tmp/word.pcm cargo test --locked -p opendot-agent --all-features -- --include-ignored voice wake panel:: http_source:: announce::
+      - name: security fuzz
+        if: always()
+        run: sh tools/test-security-fuzz.sh
+      - name: check scripts
+        if: always()
+        run: |
+          cargo build --locked
+          cp target/debug/opendot-agent /tmp/default-agent
+          python -I tools/check_run_test.py
+          python -I tools/announce_audio_test.py
+          python -I tools/dl2_audio_test.py
+          pip install -q aioesphomeapi==46.35.1 aiohttp
+          python -I tools/ha-api-check.py target/debug/opendot-agent --expect-uptime
+          python -I tools/ha-voice-check.py target/debug/opendot-agent
+          python -I tools/ha-stop-check.py target/debug/opendot-agent
+          cargo build --locked -p opendot-agent --target-dir target/all --all-features
+          failed=0
+          run() { echo "::group::$*"; "$@" > /tmp/check.log 2>&1 && echo PASS || { echo "FAIL $?"; failed=1; grep -iE "fail|error|Traceback" /tmp/check.log | head -20; }; tail -3 /tmp/check.log; echo "::endgroup::"; }
+          run sudo "$(command -v python)" -I tools/ha-combined-check.py target/all/debug/opendot-agent --default-build /tmp/default-agent
+          run python -I tools/ha-voice-input-check.py target/all/debug/opendot-agent --part simulated-time
+          run sudo "$(command -v python)" -I tools/ha-peripherals-check.py target/all/debug/opendot-agent --default-build /tmp/default-agent
+          run python -I tools/ha-voice-input-check.py target/all/debug/opendot-agent --part real-time
+          run python -I tools/announce-check.py target/all/debug/opendot-agent --default-build /tmp/default-agent
+          run python -I tools/announce-https-check.py target/all/debug/opendot-agent
+          run python -B tools/ha-player-check.py target/all/debug/opendot-agent --port 16274
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C target-feature=+crt-static"
+          cargo build --locked --target x86_64-unknown-linux-gnu --release -p opendot-agent --all-features
+          static=target/x86_64-unknown-linux-gnu/release/opendot-agent
+          for mode in announcements synthetic media player answers simulated-ul9:stepped timers; do
+            run env HA_PULL=missing sh tools/ha-core-check.sh "$static" "$mode"
+          done
+          exit $failed
+  cost:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [before, after]
     steps:
       - uses: actions/checkout@v4
         with: {persist-credentials: false}
@@ -15,6 +290,13 @@ jobs:
           sudo apt-get update -qq && sudo apt-get install -y -qq libasound2-dev >/dev/null
           rustup toolchain install 1.100.0 --profile minimal
           rustup default 1.100.0
-          cargo test --locked -p opendot-agent --all-features --no-run > build.txt 2>&1 || { grep -E "^(error|warning)" -A15 build.txt | head -90; exit 1; }
-          cargo test --locked -p opendot-agent --all-features -- --nocapture > out.txt 2>&1 || true
-          grep -a "^THIRD\|^test result\|^failed\|FAILED\|panicked" -A2 out.txt | grep -a -v "^--\|^announce:\|^timers:\|^media:\|^ALARM\|^TABLE\|^voice:\|^input:" | head -200
+          tree=.
+          if [ ${{ matrix.side }} = before ]; then
+            git fetch -q origin t3-jakub-macbook-pro/10wh-slow-speech
+            git worktree add -q ../tree bfa7ca75
+            tree=../tree
+          fi
+          python3 -I lab/cost.py $tree
+          cd $tree
+          cargo test --release --locked -p opendot-agent --features announce --no-run > build.txt 2>&1 || { grep -E "^(error|warning)" -A12 build.txt | head -60; exit 1; }
+          cargo test --release --locked -p opendot-agent --features announce -- lab_cost --nocapture 2>&1 | grep -a "^COST\|^test result: .* 1 passed\|FAILED\|panicked" -A2 | grep -v "^--"

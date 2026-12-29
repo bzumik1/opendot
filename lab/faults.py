@@ -31,7 +31,7 @@ faults = {
     "2 only the 2 s": [(A, "(pass.held + ALARM_WAIT).min(pass.due + INSIST)", "pass.held + ALARM_WAIT")],
     "2 only the 30 s": [(A, "(pass.held + ALARM_WAIT).min(pass.due + INSIST)", "pass.due + INSIST")],
     "3 the replaced melody counts": [(A, "Outcome::Replaced => Heard::Replaced,", "Outcome::Replaced => Heard::Ended,")],
-    "4 the deadline stays": [(A, "            state.armed.1 = None;\n", "")],
+    "4 the deadline stays": [(A, "                state.armed.1 = None;\n", "")],
     "5 an early result is lost": [(T, "let early = self.early.take_if(|early| early.0 == started.id);", "let early = None::<(u64, Heard)>;")],
     "5 an old result is taken": [(T, "Some(((awaited, length), melody)) if awaited == id =>", "Some(((_, length), melody)) =>")],
     "5 a failed melody spins": [(A, "_ => Heard::Ended,", "_ => Heard::Replaced,")],
@@ -50,6 +50,27 @@ faults = {
             return Err("busy with earlier announcements".into());
         }
 """)],
+    "T1 replacing tells nothing": [(A, "lost = Shared::lose(state, previous.id, &Outcome::Replaced);", "")],
+    "T1 taking tells nothing": [(A, "let lost = Self::lose(state, job.id, &why);", "let lost = None;")],
+    "T1 an interruption is not told": [(A, "let lost = self.shared.take(&mut state, |_| true, Outcome::Interrupted);\n        drop(state);\n        self.shared.tell(lost);", "let _ = self.shared.take(&mut state, |_| true, Outcome::Interrupted);\n        drop(state);")],
+    "T1 a message does not tell": [(A, "        self.shared.tell(lost);\n        Ok((worker, job))", "        let _ = lost;\n        Ok((worker, job))")],
+    "T2 audible at the first block": [(A, "        state.drained = None;\n        state.next_id += 1;", "        state.drained = None;\n        state.audible = Some((id, Instant::now()));\n        state.next_id += 1;")],
+    "T2 no deadline at the start of the output": [(A, "        if state.overdue(Instant::now()) {\n            let lost = self.take(&mut state, |_| true, Outcome::Replaced);\n            drop(state);\n            self.tell(lost);\n            return;\n        }\n        state.audible", "        state.audible")],
+    "T2 a short clip never counts": [(A, "        let written = rest();\n        if silent {\n            shared.playing(self.job.id);\n        }\n", "        let written = rest();\n")],
+    "T2 the output is not asked": [(A, "if silent && sink.started() {\n                    silent = false;\n                    shared.playing", "if silent {\n                    silent = false;\n                    shared.playing")],
+    "T2 whole blocks before the start": [(A, "let size = if silent { piece } else { block.len() };", "let size = block.len();")],
+    "T3 only due passes are published": [(T, "let pass = self.melody.map(|melody| Pass {", "let pass = self.melody.filter(|melody| melody.since <= Instant::now()).map(|melody| Pass {")],
+    "T3 silence counts before the due time": [(T, "(quiet >= SILENCE_LIMIT && now >= self.due)", "quiet >= SILENCE_LIMIT")],
+    "T4 any pass is cleared": [(A, "if state.armed.0 == revision {", "if revision < u64::MAX {")],
+    "T6 later speech is never outranked": [(A, "id == job.id && !self.outranked(began)", "id == job.id")],
+    "T6 decided at the current time": [(A, "pass.due <= began && pass.overdue(quiet, began)", "began <= Instant::now() && pass.due <= Instant::now() && pass.overdue(quiet, Instant::now())")],
+    "T6 due is enough": [(A, "pass.due <= began && pass.overdue(quiet, began)", "pass.due <= began && quiet <= Duration::MAX")],
+    "T6 silence measured until now": [(A, ".map_or(Duration::ZERO, |since| began.duration_since(since));", ".map_or(Duration::ZERO, |since| since.elapsed());")],
+    "T6 due when the thread woke": [(T, "since: ended.max(self.opened),", "since: now,")],
+    "T6 due before the unmute": [(T, "since: ended.max(self.opened),", "since: ended,")],
+    "T6 a late tick": [(T, "Clock::Running(deadline) => deadline,\n                Clock::Paused(_) => now,", "Clock::Running(_) | Clock::Paused(_) => now,")],
+    "T6 a passed local end is ignored": [(T, "Some(Clock::Running(deadline)) => deadline.min(now),", "Some(Clock::Running(_)) => now,")],
+    "T6 a local end that is still ahead": [(T, "Some(Clock::Running(deadline)) => deadline.min(now),", "Some(Clock::Running(deadline)) => deadline,")],
 }
 command = ["cargo", "test", "--locked", "-p", "opendot-agent", "--features", "announce-https,speaker-output"]
 dry = "--dry" in sys.argv
