@@ -328,12 +328,10 @@ fn row(every: u64, ringing: bool) {
         if !ringing {
             ring(&alarm.timers);
         }
-        let mut before = usize::from(ringing);
-        for pass in 0..2 {
+        for (before, pass) in (usize::from(ringing)..).zip(0..2) {
             let due = due_pass(&alarm.timers, passed);
             let what = format!("a message every {every} ms, ringing {ringing}, pass {pass}");
             alarm.pass_after_due(before, due, &what);
-            before += 1;
             passed = Some(due);
         }
     });
