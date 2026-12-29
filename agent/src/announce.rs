@@ -32,6 +32,7 @@ const REAP_STEP: Duration = Duration::from_millis(2);
 const STOPPING: &str = "the agent is stopping";
 const CHIME_BLOCK: usize = 1920;
 const CHIME_PIECE: usize = CHIME_BLOCK / 4;
+const PIECES_PER_SECOND: usize = 200;
 const ALARM_FIRST: &str = "the alarm that is due goes first";
 const CUE_FORMAT: Format = Format {
     rate: 48_000,
@@ -285,10 +286,10 @@ struct State {
     current: Option<Job>,
     speaking: bool,
     drained: Option<u64>,
-    audible: Option<u64>,
+    audible: Option<(u64, Instant)>,
     hushed: Option<Instant>,
     armed: (u64, Option<Pass>),
-    pending: Option<(u64, Option<Instant>)>,
+    pending: Option<(u64, Option<Instant>, u64)>,
     deck: deck::Deck,
     closed: bool,
     #[cfg(test)]
@@ -314,15 +315,29 @@ impl State {
     }
 
     fn guarded(&self, now: Instant) -> bool {
-        self.pending.is_some_and(|(id, from)| {
+        self.pending.is_some_and(|(id, from, _)| {
             from.is_some_and(|from| now >= from)
                 && self.current.as_ref().is_some_and(|job| job.id == id)
         })
     }
 
+    fn outranked(&self, began: Instant) -> bool {
+        self.armed.1.is_some_and(|pass| {
+            let quiet = self
+                .hushed
+                .map_or(Duration::ZERO, |since| began.duration_since(since));
+            pass.due <= began && pass.overdue(quiet, began)
+        })
+    }
+
     fn speech(&self) -> Speech {
         match &self.current {
-            Some(job) if job.part == Part::Speech && self.audible == Some(job.id) => {
+            Some(job)
+                if job.part == Part::Speech
+                    && self
+                        .audible
+                        .is_some_and(|(id, began)| id == job.id && !self.outranked(began)) =>
+            {
                 Speech::Sounding
             }
             Some(job) if job.part == Part::Speech => {
@@ -332,6 +347,8 @@ impl State {
         }
     }
 }
+
+type Lost = Option<(u64, Heard)>;
 
 struct Shared {
     output: Arc<Output>,
@@ -400,7 +417,7 @@ impl Shared {
         let mut state = self.lock();
         if state.current.as_ref().is_some_and(|job| job.id == id) {
             state.drained = Some(id);
-            if state.audible.take() == Some(id) {
+            if state.audible.take().is_some_and(|(heard, _)| heard == id) {
                 state.hushed = Some(Instant::now());
             }
             self.changed.notify_all();
@@ -413,48 +430,62 @@ impl Shared {
             return false;
         }
         if state.overdue(Instant::now()) {
-            self.take(&mut state, |_| true, Outcome::Replaced);
+            let lost = self.take(&mut state, |_| true, Outcome::Replaced);
+            drop(state);
+            self.tell(lost);
             return false;
         }
         state.drained = None;
-        state.audible = Some(id);
         state.next_id += 1;
         state.speaking = true;
         self.publish(&state);
         true
     }
 
+    fn playing(&self, id: u64) {
+        let mut state = self.lock();
+        if state.current.as_ref().is_none_or(|job| job.id != id) {
+            return;
+        }
+        if state.overdue(Instant::now()) {
+            let lost = self.take(&mut state, |_| true, Outcome::Replaced);
+            drop(state);
+            self.tell(lost);
+            return;
+        }
+        state.audible = Some((id, Instant::now()));
+    }
+
     fn begun(&self, id: u64) {
         let mut state = self.lock();
         if state.current.as_ref().is_some_and(|job| job.id == id)
-            && state.pending.take_if(|pending| pending.0 == id).is_some()
+            && let Some((_, _, revision)) = state.pending.take_if(|pending| pending.0 == id)
         {
-            state.armed.1 = None;
+            if state.armed.0 == revision {
+                state.armed.1 = None;
+            }
             drop(state);
-            self.tell(id, Heard::Begun);
+            self.tell(Some((id, Heard::Begun)));
         }
     }
 
     fn ended(&self, id: u64, outcome: &Outcome) {
-        if self
-            .lock()
-            .pending
-            .take_if(|pending| pending.0 == id)
-            .is_some()
-        {
-            self.tell(
-                id,
-                match outcome {
-                    Outcome::Replaced => Heard::Replaced,
-                    Outcome::Interrupted => Heard::Interrupted,
-                    _ => Heard::Ended,
-                },
-            );
-        }
+        let lost = Self::lose(&mut self.lock(), id, outcome);
+        self.tell(lost);
     }
 
-    fn tell(&self, id: u64, heard: Heard) {
-        if let Some(listener) = self.listener.get() {
+    fn lose(state: &mut State, id: u64, why: &Outcome) -> Lost {
+        state.pending.take_if(|pending| pending.0 == id)?;
+        let heard = match why {
+            Outcome::Replaced => Heard::Replaced,
+            Outcome::Interrupted => Heard::Interrupted,
+            _ => Heard::Ended,
+        };
+        Some((id, heard))
+    }
+
+    fn tell(&self, lost: Lost) {
+        if let (Some((id, heard)), Some(listener)) = (lost, self.listener.get()) {
             listener(id, heard);
         }
     }
@@ -468,16 +499,19 @@ impl Shared {
         }
     }
 
-    fn end_job(&self, id: u64, why: Outcome) {
-        self.take(&mut self.lock(), |job| job.id == id, why);
+    #[must_use]
+    fn end_job(&self, id: u64, why: Outcome) -> Lost {
+        self.take(&mut self.lock(), |job| job.id == id, why)
     }
 
-    fn take(&self, state: &mut State, wanted: impl FnOnce(&Job) -> bool, why: Outcome) {
-        if let Some(job) = state.current.take_if(|job| wanted(job)) {
-            job.end(why);
-            state.speaking = false;
-            self.publish(state);
-        }
+    #[must_use]
+    fn take(&self, state: &mut State, wanted: impl FnOnce(&Job) -> bool, why: Outcome) -> Lost {
+        let job = state.current.take_if(|job| wanted(job))?;
+        let lost = Self::lose(state, job.id, &why);
+        job.end(why);
+        state.speaking = false;
+        self.publish(state);
+        lost
     }
 }
 
@@ -601,7 +635,7 @@ impl Player {
             });
         let Ok(handle) = spawned else {
             drop(handles);
-            self.shared.end_job(job.id, Outcome::Stopped);
+            let _ = self.shared.end_job(job.id, Outcome::Stopped);
             return Err("cannot start a thread".into());
         };
         reap(&mut handles, &self.shared);
@@ -633,8 +667,10 @@ impl Player {
         let mut state = self.shared.lock();
         state.closed = true;
         state.deck.end();
-        self.shared.take(&mut state, |_| true, Outcome::Stopped);
+        let lost = self.shared.take(&mut state, |_| true, Outcome::Stopped);
         self.shared.publish(&state);
+        drop(state);
+        self.shared.tell(lost);
     }
 
     fn take_over(&self) -> Result<(Worker, Job), String> {
@@ -643,13 +679,15 @@ impl Player {
             return Err(ALARM_FIRST.into());
         }
         let worker = self.worker(MAX_WORKERS)?;
-        let job = self
+        let (job, lost) = self
             .replace_locked(&mut state, Part::Speech)
             .ok_or(STOPPING)?;
+        drop(state);
+        self.shared.tell(lost);
         Ok((worker, job))
     }
 
-    fn replace_locked(&self, state: &mut State, part: Part) -> Option<Job> {
+    fn replace_locked(&self, state: &mut State, part: Part) -> Option<(Job, Lost)> {
         if state.closed {
             return None;
         }
@@ -662,11 +700,13 @@ impl Player {
             why: Arc::default(),
         };
         state.hushed = Some(Instant::now());
+        let mut lost = None;
         if let Some(previous) = state.current.replace(job.clone()) {
+            lost = Shared::lose(state, previous.id, &Outcome::Replaced);
             previous.end(Outcome::Replaced);
         }
         self.shared.changed.notify_all();
-        Some(job)
+        Some((job, lost))
     }
 }
 
@@ -716,9 +756,12 @@ impl Playback for Player {
     fn stop(&self) {
         let mut state = self.shared.lock();
         state.deck.end();
-        self.shared
+        let lost = self
+            .shared
             .take(&mut state, |job| job.part != Part::Chime, Outcome::Stopped);
         self.shared.publish(&state);
+        drop(state);
+        self.shared.tell(lost);
     }
 }
 
@@ -735,7 +778,7 @@ impl Chimer for Player {
         if (self.listening)() {
             return Err(input());
         }
-        let (worker, job) = {
+        let (worker, job, lost) = {
             let mut state = self.shared.lock();
             let speech = state.speech();
             let refused = |reason: &str| refused(speech, reason);
@@ -752,7 +795,7 @@ impl Chimer for Player {
             }
             let slots = MAX_WORKERS + usize::from(alarm);
             let worker = self.worker(slots).map_err(|reason| refused(&reason))?;
-            let job = self
+            let (job, lost) = self
                 .replace_locked(&mut state, Part::Chime)
                 .ok_or_else(|| refused(STOPPING))?;
             state.speaking = false;
@@ -763,14 +806,15 @@ impl Chimer for Player {
                     let deadline = |pass: Pass| (pass.held + ALARM_WAIT).min(pass.due + INSIST);
                     state.armed.1.map(deadline)
                 };
-                (job.id, from)
+                (job.id, from, state.armed.0)
             });
             self.shared.publish(&state);
-            (worker, job)
+            (worker, job, lost)
         };
+        self.shared.tell(lost);
         let id = job.id;
         if (self.listening)() {
-            self.shared.end_job(id, Outcome::Interrupted);
+            let _ = self.shared.end_job(id, Outcome::Interrupted);
             return Err(input());
         }
         let task = Task {
@@ -791,7 +835,8 @@ impl Chimer for Player {
     }
 
     fn silence(&self, id: u64) {
-        self.shared.end_job(id, Outcome::Stopped);
+        let lost = self.shared.end_job(id, Outcome::Stopped);
+        self.shared.tell(lost);
     }
 
     fn listen(&self, listener: Listener) {
@@ -828,13 +873,16 @@ impl Speaker for Player {
     }
 
     fn hush(&self, id: u64) {
-        self.shared.end_job(id, Outcome::Stopped);
+        let lost = self.shared.end_job(id, Outcome::Stopped);
+        self.shared.tell(lost);
     }
 
     fn interrupt(&self) {
         let mut state = self.shared.lock();
         state.deck.interrupt();
-        self.shared.take(&mut state, |_| true, Outcome::Interrupted);
+        let lost = self.shared.take(&mut state, |_| true, Outcome::Interrupted);
+        drop(state);
+        self.shared.tell(lost);
     }
 
     fn generation(&self) -> u64 {
@@ -867,9 +915,11 @@ impl Speaker for Player {
     fn claim(&self, generation: u64) -> bool {
         let mut state = self.shared.lock();
         let claimed = state.next_id == generation && state.waiting();
-        if claimed {
-            self.shared.take(&mut state, |_| true, Outcome::Interrupted);
-        }
+        let lost = claimed
+            .then(|| self.shared.take(&mut state, |_| true, Outcome::Interrupted))
+            .flatten();
+        drop(state);
+        self.shared.tell(lost);
         claimed
     }
 }
@@ -1115,22 +1165,41 @@ impl Task {
             return Ok(());
         }
         sink.begin(format);
-        let mut write = |block: &[u8]| {
+        let piece = format.rate as usize / PIECES_PER_SECOND * format.frame_bytes();
+        let mut silent = true;
+        let mut write = |mut block: &[u8]| -> Result<(), String> {
             let frames = block.len() / format.frame_bytes();
             report.frames += frames as u64;
             report.seconds += frames as f64 / f64::from(format.rate);
-            sink.write(block, cancel)
-                .then_some(())
-                .ok_or_else(output_failed)
+            while !block.is_empty() {
+                let size = if silent { piece } else { block.len() };
+                let (now, later) = block.split_at(block.len().min(size));
+                block = later;
+                if !sink.write(now, cancel) {
+                    return Err(output_failed());
+                }
+                if silent && sink.started() {
+                    silent = false;
+                    shared.playing(self.job.id);
+                }
+            }
+            Ok(())
         };
-        write(&first)?;
-        while let Some(block) = decoder
-            .next_block()
-            .map_err(|e| failed(DecodeError::Io(e)))?
-        {
-            write(block)?;
+        let mut rest = || -> Result<(), String> {
+            write(&first)?;
+            while let Some(block) = decoder
+                .next_block()
+                .map_err(|e| failed(DecodeError::Io(e)))?
+            {
+                write(block)?;
+            }
+            Ok(())
+        };
+        let written = rest();
+        if silent {
+            shared.playing(self.job.id);
         }
-        Ok(())
+        written
     }
 
     fn open(&self, report: &mut Report, target: &Target) -> Result<Opened, String> {
