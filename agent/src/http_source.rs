@@ -816,6 +816,13 @@ pub mod tests {
     }
 
     pub fn serve(respond: impl FnOnce(TcpStream) + Send + 'static) -> Script {
+        serve_within(Duration::from_secs(3), respond)
+    }
+
+    pub fn serve_within(
+        wait: Duration,
+        respond: impl FnOnce(TcpStream) + Send + 'static,
+    ) -> Script {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = thread::spawn(move || {
@@ -824,7 +831,7 @@ pub mod tests {
             let mut stream = loop {
                 match listener.accept() {
                     Ok((stream, _)) => break stream,
-                    Err(_) if started.elapsed() < Duration::from_secs(3) => {
+                    Err(_) if started.elapsed() < wait => {
                         thread::sleep(Duration::from_millis(5));
                     }
                     Err(_) => return None,

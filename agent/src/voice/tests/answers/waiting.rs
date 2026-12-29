@@ -6,7 +6,7 @@ use crate::{
     },
     http_source::{
         Limits,
-        tests::{Script, serve},
+        tests::{Script, serve_within},
     },
     output::{Order, Playback},
     pcm::{Format, Sink},
@@ -90,7 +90,7 @@ struct Source {
 fn silent() -> Source {
     let (sound, held) = mpsc::channel::<()>();
     let (ask, asked) = mpsc::channel();
-    let script = serve(move |mut stream| {
+    let script = serve_within(WAIT, move |mut stream| {
         let _ = ask.send(());
         if held.recv_timeout(WAIT).is_ok() {
             let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n");

@@ -723,7 +723,8 @@ fn late_speech_that_sounds_when_the_timer_ends_holds_the_alarm_for_30_s() {
 #[test]
 fn speech_that_would_sound_after_8_s_loses_to_a_timer_due_before_it() {
     for (ends, least, most) in [
-        (4000, Duration::from_millis(1900), PASS_LIMIT),
+        (3000, Duration::from_millis(1700), PASS_LIMIT),
+        (4000, Duration::from_millis(750), Duration::from_millis(1400)),
         (7000, Duration::ZERO, SOON),
     ] {
         let late = engine(Duration::from_secs(8), 300);
