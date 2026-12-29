@@ -71,6 +71,7 @@ EOF
 	cat > "$WORK/bin/wpa_supplicant" << 'EOF'
 #!/bin/sh
 echo "wpa_supplicant $*" >> "$T/calls"
+[ -e "$T/hook_start" ] && . "$T/hook_start"
 [ -e "$T/wpa_start_fails" ] && exit 1
 if [ -e "$T/wpa/recovers_on_start" ]; then
 	rm -f "$T/wpa/hung"
@@ -228,6 +229,38 @@ supervised_check() {
 		echo $! > "$T/supervisor"
 	fi
 	timeout 60 cat "$T/checked" > /dev/null || check "the supervisor finishes its check" no yes
+}
+
+supervisor_pid() {
+	cut -d' ' -f1 "$T/run/recover.beat"
+}
+
+kill_supervisor() {
+	kill -9 "$(supervisor_pid)"
+	wait "$(cat "$T/supervisor")" 2> /dev/null
+	rm "$T/supervisor"
+}
+
+release_orphaned_sleep() {
+	tell_supervisor check
+}
+
+step_beside() {
+	echo "$1.42 9999.00" > "$T/proc/uptime"
+	run_step "$WORK/bin" 2> "$T/said"
+	step_rc=$?
+}
+
+seen_by_step() {
+	cat "$T/calls" "$T/run/recover.state" "$T/run/recover.log" | cksum
+}
+
+lock_state() {
+	if flock -n "$T/run/recover.run" true; then echo free; else echo held; fi
+}
+
+lock_files_of() {
+	find "/proc/$1/fd" -type l -exec readlink {} + 2> /dev/null | grep -cE '/run/recover\.(lock|run)$'
 }
 
 stop_supervisor() {
@@ -1266,7 +1299,7 @@ run_until 8215 9145
 check "one restart after 3900 s with the new supervisor" "$(count '^wpa_supplicant ') $(count '^kill ')" "1 1"
 common_checks
 
-CASE=silence-ended-by-a-separate-single-step
+CASE=single-step-beside-the-supervisor
 setup
 supervise
 at 100
@@ -1275,35 +1308,108 @@ run_until 115 4270
 check "nothing stopped yet" "$(count '^wpa_supplicant ') $(count '^kill ')" "0 0"
 rm "$T/wpa/hung"
 echo SCANNING > "$T/wpa/state"
-echo "4285.42 9999.00" > "$T/proc/uptime"
-run_step "$WORK/bin"
-check "the single step gets the answer" "$(logged 'state no-association')" 1
-touch "$T/wpa/hung"
+before=$(seen_by_step)
+step_beside 4285
+check "the step is refused" "$step_rc" 1
+check "the step says why" "$(grep -c '^The supervisor .* is running; nothing was checked or changed$' "$T/said")" 1
+check "the step asks nothing and changes nothing" "$(seen_by_step)" "$before"
 at 4300
-check "one missed check stops nothing" "$(count '^wpa_supplicant ') $(count '^kill ')" "0 0"
-run_until 4330 8170
+check "the supervisor gets the answer itself" "$(logged 'state no-association')" 1
+touch "$T/wpa/hung"
+run_until 4315 8185
 check "nothing before 3900 s of new silence" "$(count '^wpa_supplicant ') $(count '^kill ')" "0 0"
-run_until 8200 9130
+run_until 8215 9145
 check "one restart after them" "$(count '^wpa_supplicant ') $(count '^kill ')" "1 1"
 common_checks
 
-CASE=single-step-that-cannot-be-recorded
+CASE=single-steps-during-a-silence
 setup
+supervise
 at 100
-mkdir "$T/run/recover.single.d"
-rm "$T/run/recover.single"
-mv "$T/run/recover.single.d" "$T/run/recover.single"
-asked=$(wc -l < "$T/calls")
-state_sum=$(cksum < "$T/run/recover.state")
-echo "115.42 9999.00" > "$T/proc/uptime"
-run_step "$WORK/bin"
-check "the step reports it" "$?" 1
-check "nothing asked or done" "$(wc -l < "$T/calls")" "$asked"
-check "the state stays" "$(cksum < "$T/run/recover.state")" "$state_sum"
-check "reason logged" "$(logged 'a single check cannot be recorded')" 1
-rmdir "$T/run/recover.single"
-at 130
-check "the next one runs again" "$([ "$(wc -l < "$T/calls")" -gt "$asked" ] && echo yes)" yes
+touch "$T/wpa/hung"
+for part in 0 1 2; do
+	run_until $((115 + part * 3000)) $((3055 + part * 3000)) 60
+	step_beside $((3085 + part * 3000))
+	check "step $part is refused" "$step_rc" 1
+	[ "$part" = 0 ] && check "nothing stopped before 3900 s" "$(count '^wpa_supplicant ') $(count '^kill ')" "0 0"
+done
+check "one restart in spite of the steps" "$(count '^wpa_supplicant ') $(count '^kill ')" "1 1"
+check_le "at the first due time after 3900 s" "$(logged_at 'restarted wpa_supplicant')" 4915
+common_checks
+
+for unusable in recover.run recover.single; do
+	CASE=supervisor-with-unusable-$unusable
+	setup
+	supervise
+	: > "$T/run/$unusable"
+	chmod 000 "$T/run/$unusable"
+	at 100 2> /dev/null
+	check "the supervisor checks" "$(cut -d' ' -f2 "$T/run/recover.beat")" 100
+	touch "$T/wpa/hung"
+	run_until 115 9115 60
+	check "one restart" "$(count '^wpa_supplicant ') $(count '^kill ')" "1 1"
+	before=$(seen_by_step)
+	step_beside 9130
+	check "a step does not run beside it" "$((step_rc != 0)) $(seen_by_step)" "1 $before"
+	check "the step says why" "$(($(wc -c < "$T/said") > 0))" 1
+	chmod 600 "$T/run/$unusable"
+	at 9145
+	check "the supervisor holds the lock once it can" "$(lock_state)" held
+	common_checks
+done
+
+CASE=children-hold-no-lock
+setup
+supervise
+for program in start down; do
+	hook $program "'$REAL_SLEEP' 300 > /dev/null 2>&1 & echo \$! >> '$T/children'"
+done
+echo '. "$T/../link_down"' >> "$T/hook_down"
+at 600
+scans_stuck
+run_until 615 1500
+leftovers=$(cat "$T/children")
+check "wpa_supplicant and ip left processes behind" "$(count '^wpa_supplicant ') $(($(count '^ip link set wlan0 down') > 0))" "1 1"
+check "the supervisor holds the lock" "$(lock_state) $(lock_files_of "$(supervisor_pid)")" "held 1"
+for child in $leftovers; do
+	check "a process left behind runs without the locks" "$(kill -0 "$child" && lock_files_of "$child")" 0
+done
+first_pid=$(supervisor_pid)
+kill_supervisor
+check "the lock is free at once" "$(lock_state)" free
+release_orphaned_sleep
+at 1515
+check "a new supervisor checks at once" "$(cut -d' ' -f2 "$T/run/recover.beat") $([ "$(supervisor_pid)" != "$first_pid" ] && echo new)" "1515 new"
+check "it holds the lock" "$(lock_state) $(lock_files_of "$(supervisor_pid)")" "held 1"
+for child in $leftovers; do kill "$child"; done
+common_checks
+
+CASE=supervisor-started-while-the-lock-is-held
+setup
+supervise
+exec 8>> "$T/run/recover.run"
+flock -n 8
+at 100
+touch "$T/wpa/hung"
+run_until 115 6115 60
+check "it checks and restarts without the lock" "$(cut -d' ' -f2 "$T/run/recover.beat") $(count '^wpa_supplicant ')" "6115 1"
+check "it does not hold the lock" "$(flock -u 8; lock_state)" free
+at 6130
+check "it takes the lock once that is free" "$(lock_state)" held
+exec 8>&-
+common_checks
+
+CASE=single-step-without-the-supervisor
+setup
+exec 8>> "$T/run/recover.run"
+flock -n 8
+step_beside 100
+check "refused beside another single step" "$step_rc $(cat "$T/calls" | wc -l | tr -d ' ')" "1 0"
+flock -u 8
+exec 8>&-
+step_beside 115
+check "it runs alone" "$step_rc $(($(count '^wpa_cli') > 0)) $(wc -c < "$T/said" | tr -d ' ')" "0 1 0"
+check "it leaves the lock free" "$(lock_state)" free
 common_checks
 
 CASE=single-steps-know-no-silence
