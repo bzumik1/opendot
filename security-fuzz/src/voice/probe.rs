@@ -136,6 +136,7 @@ fn timing(source: &mut Source) -> Timing {
         frame: Duration::ZERO,
         response: choose(0),
         end: choose(1),
+        retire: choose(1),
         drain: choose(2),
         lag: NEVER,
         probe: choose(3),
