@@ -26,6 +26,8 @@ These are the default build's service options.
 | `--mdns-listen` | `0.0.0.0:5353` | UDP address of the mDNS responder (tests put it on loopback) |
 | `--voice` | off | `synthetic` turns on the voice satellite with generated test audio; needs `--encryption-key-file` ([voice-satellite.md](voice-satellite.md)) |
 | `--timers` | off | `memory` or a state file: keeps the timers of Assist; needs `--voice` ([timers-alarms.md](timers-alarms.md)) |
+| `--alarms` | off | `memory` or a state file: offers the actions `alarm_set`, `alarm_clear` and `alarm_time` and rings at the set time, also without a connection; needs `--timers` ([timers-alarms.md](timers-alarms.md#alarms)) |
+| `--local-stop` | off | file with the stop model: the word "stop" silences a ring and stops what plays, on the device; needs `--voice` with a microphone ([local-stop.md](local-stop.md)) |
 | `--sensors` | off | sysfs root to read the CPU temperature, the light channels, the thermistors and the accelerometer from, `/sys` on an Echo ([Sensors](#sensors)); sets the accelerometer to 100 Hz |
 | `--room-temperature` | none | calibration of the room temperature for this unit ([sensors-ha-entities.md](sensors-ha-entities.md#options)); needs `--sensors` |
 | `--proc` | `/proc` | where the room temperature gets the uptime and the playback state from, and `--diagnostics` the memory and the Wi-Fi signal (tests); needs `--sensors` or `--diagnostics` |
