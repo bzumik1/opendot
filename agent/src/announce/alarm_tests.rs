@@ -1047,7 +1047,6 @@ fn message_to(alarm: &Alarm, addr: SocketAddr, cued: bool) -> Result<(), String>
 fn collisions_on_both_sides_of_the_deadline(cued: bool) {
     let source = hanging(false);
     let alarm = silent_alarm(&source);
-    alarm.command(true);
     alarm.door(false);
     ring(&alarm.timers);
     let due = due_pass(&alarm.timers, None);
