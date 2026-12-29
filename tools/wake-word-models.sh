@@ -4,6 +4,7 @@ usage() {
     echo "Usage: $0 [--okay-nabu] DIRECTORY" >&2
     echo "       $0 --local BUNDLE DIRECTORY" >&2
     echo "       $0 --stop DIRECTORY" >&2
+    echo "       $0 --stop-provenance" >&2
     exit 2
 }
 scratch=
@@ -24,17 +25,11 @@ fetch_url() {
     fi
     mv "$scratch/$3" "$3"
 }
-stop_model() {
-    release=https://github.com/OHF-Voice/micro-wake-word/releases/download/stop
-    stop_sha=b5a18c4ad681a89950dfade31011e1631bdcb333e93c84519a1a63ff4f071146
-    stop_manifest_sha=bd13aeb1b83852649dc4fb6135cb160ff68716d14612b06f6a405342c57447aa
-    mkdir -p "$1"
-    cd "$1"
-    private
-    rm -f stop-PROVENANCE.json
-    fetch_url "$release/stop.tflite" "$stop_sha" stop.tflite 65536
-    fetch_url "$release/stop.json" "$stop_manifest_sha" stop.json 4096
-    cat > "$scratch/stop-PROVENANCE.json" <<JSON
+release=https://github.com/OHF-Voice/micro-wake-word/releases/download/stop
+stop_sha=b5a18c4ad681a89950dfade31011e1631bdcb333e93c84519a1a63ff4f071146
+stop_manifest_sha=bd13aeb1b83852649dc4fb6135cb160ff68716d14612b06f6a405342c57447aa
+stop_provenance() {
+    cat <<JSON
 {
   "schema": 1,
   "kind": "stop",
@@ -50,6 +45,15 @@ stop_model() {
   "training_data": "Google Speech Commands (CC BY 4.0) and synthetic speech. The negative sets that microWakeWord documents include non-commercial ones."
 }
 JSON
+}
+stop_model() {
+    mkdir -p "$1"
+    cd "$1"
+    private
+    rm -f stop-PROVENANCE.json
+    fetch_url "$release/stop.tflite" "$stop_sha" stop.tflite 65536
+    fetch_url "$release/stop.json" "$stop_manifest_sha" stop.json 4096
+    stop_provenance > "$scratch/stop-PROVENANCE.json"
     mv "$scratch/stop-PROVENANCE.json" stop-PROVENANCE.json
     echo "wake-word-models: the stop model is Apache-2.0; the negative sets that its publisher documents include non-commercial ones. See stop-PROVENANCE.json." >&2
 }
@@ -66,6 +70,11 @@ case "${1:-}" in
     "" | -*) usage ;;
     esac
     stop_model "$2"
+    exit 0
+    ;;
+--stop-provenance)
+    [ $# -eq 1 ] || usage
+    stop_provenance
     exit 0
     ;;
 --okay-nabu)

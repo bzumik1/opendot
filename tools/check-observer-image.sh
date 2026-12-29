@@ -18,8 +18,9 @@ else
 	ota=${5-0}
 	satellite=${6-0}
 	writable_data=${7-0}
-	if [ "$#" -lt 2 ] || [ "$#" -gt 7 ] || { [ "$writable_data" != 0 ] && [ "$writable_data" != 1 ]; } || { [ "$satellite" != 0 ] && [ "$satellite" != 1 ] && [ "$satellite" != local ]; } || { [ "$ota" != 0 ] && [ "$ota" != 1 ]; } || { [ "$ul9_ring" != 0 ] && [ "$ul9_ring" != 1 ]; } || { [ "$improv" != 0 ] && [ "$improv" != 1 ]; } || { [ "$2" != 0 ] && [ "$2" != 1 ]; }; then
-		echo "usage: $0 BUILDROOT_OUTPUT_DIR OBSERVER [IMPROV] [UL9_RING] [OTA] [SATELLITE] [WRITABLE_DATA], each 0 or 1 (SATELLITE also local), or $0 --ul9-startup-only BUILDROOT_OUTPUT_DIR" >&2
+	local_stop=${8-0}
+	if [ "$#" -lt 2 ] || [ "$#" -gt 8 ] || { [ "$local_stop" != 0 ] && [ "$local_stop" != 1 ]; } || { [ "$writable_data" != 0 ] && [ "$writable_data" != 1 ]; } || { [ "$satellite" != 0 ] && [ "$satellite" != 1 ] && [ "$satellite" != local ]; } || { [ "$ota" != 0 ] && [ "$ota" != 1 ]; } || { [ "$ul9_ring" != 0 ] && [ "$ul9_ring" != 1 ]; } || { [ "$improv" != 0 ] && [ "$improv" != 1 ]; } || { [ "$2" != 0 ] && [ "$2" != 1 ]; }; then
+		echo "usage: $0 BUILDROOT_OUTPUT_DIR OBSERVER [IMPROV] [UL9_RING] [OTA] [SATELLITE] [WRITABLE_DATA] [LOCAL_STOP], each 0 or 1 (SATELLITE also local), or $0 --ul9-startup-only BUILDROOT_OUTPUT_DIR" >&2
 		exit 2
 	fi
 	build=$1
@@ -197,7 +198,7 @@ else
 fi
 sat_bin=usr/bin/opendot-agent-satellite
 sat_notice=usr/share/licenses/opendot-agent/satellite-crates.txt
-sh "$(dirname "$0")/check-wake-word-image.sh" "$root" "$wake_word"
+sh "$(dirname "$0")/check-wake-word-image.sh" "$root" "$wake_word" "$local_stop"
 if [ "$satellite" = 0 ]; then
 	for f in "$sat_bin" "$sat_notice"; do
 		[ ! -e "$root/$f" ] && [ ! -L "$root/$f" ] || fail "unexpected $f"

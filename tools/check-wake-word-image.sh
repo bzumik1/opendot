@@ -5,8 +5,8 @@ fail() {
     echo "check-wake-word-image: $*" >&2
     exit 1
 }
-if [ $# -ne 2 ]; then
-    echo "Usage: $0 ROOT none|stock|local" >&2
+if [ $# -ne 3 ]; then
+    echo "Usage: $0 ROOT none|stock|local LOCAL_STOP, 0 or 1" >&2
     exit 2
 fi
 root=$1
@@ -26,21 +26,19 @@ digest() {
 }
 stop=usr/share/opendot/stop-word/stop.tflite
 stop_provenance=$notices/stop-PROVENANCE.json
-if [ -e "$root/$stop" ] || [ -L "$root/$stop" ]; then
-    [ "$2" != none ] || fail "unexpected $stop"
+case "$3" in
+0) absent "${stop%/*}" "$stop_provenance" ;;
+1)
+    [ "$2" != none ] || fail "the stop model needs the satellite"
     for f in "$stop" "$stop_provenance"; do
         [ ! -L "$root/$f" ] && [ -f "$root/$f" ] && [ -s "$root/$f" ] &&
             [ "$(stat -c %a "$root/$f")" = 644 ] || fail "wrong type, size or mode for $f"
     done
-    stop_sha=b5a18c4ad681a89950dfade31011e1631bdcb333e93c84519a1a63ff4f071146
-    stop_manifest_sha=bd13aeb1b83852649dc4fb6135cb160ff68716d14612b06f6a405342c57447aa
-    for line in "\"sha256\": \"$stop_sha\"" "stop.json\", \"sha256\": \"$stop_manifest_sha\""; do
-        grep -Fq "$line" "$root/$stop_provenance" || fail "the provenance does not name the pinned stop model and manifest"
-    done
-    [ "$(digest "$stop")" = "$stop_sha" ] || fail "wrong stop model"
-else
-    absent "$stop_provenance"
-fi
+    [ "$(digest "$stop")" = b5a18c4ad681a89950dfade31011e1631bdcb333e93c84519a1a63ff4f071146 ] || fail "wrong stop model"
+    sh "$(dirname "$0")/wake-word-models.sh" --stop-provenance | cmp -s - "$root/$stop_provenance" || fail "the provenance is not the one of the pinned stop model"
+    ;;
+*) fail "the third argument must be 0 or 1" ;;
+esac
 case "$2" in
 none)
     # shellcheck disable=SC2046
