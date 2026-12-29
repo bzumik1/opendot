@@ -289,7 +289,7 @@ struct State {
     audible: Option<(u64, Instant)>,
     hushed: Option<Instant>,
     armed: (u64, Option<Pass>),
-    pending: Option<(u64, Option<Instant>)>,
+    pending: Option<(u64, Option<Instant>, u64)>,
     deck: deck::Deck,
     closed: bool,
     #[cfg(test)]
@@ -315,7 +315,7 @@ impl State {
     }
 
     fn guarded(&self, now: Instant) -> bool {
-        self.pending.is_some_and(|(id, from)| {
+        self.pending.is_some_and(|(id, from, _)| {
             from.is_some_and(|from| now >= from)
                 && self.current.as_ref().is_some_and(|job| job.id == id)
         })
@@ -448,9 +448,11 @@ impl Shared {
     fn begun(&self, id: u64) {
         let mut state = self.lock();
         if state.current.as_ref().is_some_and(|job| job.id == id)
-            && state.pending.take_if(|pending| pending.0 == id).is_some()
+            && let Some((_, _, revision)) = state.pending.take_if(|pending| pending.0 == id)
         {
-            state.armed.1 = None;
+            if state.armed.0 == revision {
+                state.armed.1 = None;
+            }
             drop(state);
             self.tell(Some((id, Heard::Begun)));
         }
@@ -793,7 +795,7 @@ impl Chimer for Player {
                     let deadline = |pass: Pass| (pass.held + ALARM_WAIT).min(pass.due + INSIST);
                     state.armed.1.map(deadline)
                 };
-                (job.id, from)
+                (job.id, from, state.armed.0)
             });
             self.shared.publish(&state);
             (worker, job, lost)
