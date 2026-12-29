@@ -461,6 +461,15 @@ scan"
 set_network 1 scan_ssid 1"
 	rm -f "$WORK/conf/silence"
 
+	printf 'network={\n\tssid="a"\n}\nnetwork={\n\tssid="b"\n}\nnetwork={\n\tssid="c"\n}\n' > "$main"
+	rm -f "$kept"
+	echo wpa_state=SCANNING > "$WORK/conf/status"
+	printf 'TIMEOUT\nTIMEOUT\nTIMEOUT\nTIMEOUT\n' > "$WORK/conf/silence"
+	check "$awk_name: with nothing connected, time without answers does not use up the 30 s" "$(asked "$awk_dir")" "set_network 0 scan_ssid 1
+set_network 1 scan_ssid 1
+set_network 2 scan_ssid 1"
+	rm -f "$WORK/conf/silence"
+
 	printf 'network={\n\tssid="new"\n}\n' > "$main"
 	printf 'network={\n\tssid="old"\n}\n' > "$kept"
 	printf 'id=0\nwpa_state=COMPLETED\n' > "$WORK/conf/status"
