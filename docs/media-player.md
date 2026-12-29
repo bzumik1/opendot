@@ -36,7 +36,7 @@ Music Assistant plays through Home Assistant's entity (its provider for Home Ass
 1. Add the Echo to Home Assistant and check that `play_media` works on it.
 2. In Music Assistant, add the Home Assistant connection and its media player provider, and select the entity.
 3. Set the *publish IP address* in Music Assistant's stream settings to one fixed address, and give exactly that address and port to the agent. A URL with another address is refused as `source not approved`.
-4. A paused queue goes on for as long as its pause timeout in Music Assistant allows: 30 s by default and at most 240 s in version 2.11.1. The agent itself holds a pause for 1 h.
+4. Music Assistant stops a paused queue after its pause timeout, 30 s by default and at most 240 s in version 2.11.1, so the 1 h for which the agent holds a pause is not reached. The queue keeps its place: play in Music Assistant goes on from there (a radio station or live source starts live again), while play on the Home Assistant entity does nothing.
 
 `/flow/` carries queues, `/single/` radio stations and queues without flow mode, `/source/` live inputs. These paths were read in Music Assistant 2.11.1 and may change in another version. Leave out `/announcement/`: announcements of Music Assistant arrive as Home Assistant announcements and must not come through this option.
 
@@ -105,7 +105,7 @@ The agent has no echo cancellation, so it never plays into an open microphone. I
 - The fade takes the full 20 ms: when less audio is at hand, the media thread waits up to 20 ms for the next block. When the source stalls there is nothing to fade and the output is released after that wait, so a dead stream cannot delay the microphone further. The start of a run waits for the release as [described for announcements](announcements.md#together-with-assist).
 - **A pause by the user may last 1 h, a hold by the agent 240 s.** A hold is the time that a voice command, an announcement or a ringing timer keeps the media quiet. After the limit the item ends, the queue is dropped and the state is `IDLE`; during an announcement this follows its end.
   - The pause counts from the moment the user pauses, or from the moment the sound stops for it. A hold that begins or ends during the pause neither shortens it nor starts it again.
-  - The hold counts from the moment the media stopped. If the user pauses during a hold, the hour of the pause starts there. If the user presses play while the hold is still on, 240 s start there.
+  - The hold counts from the moment the media stopped. If the user pauses during a hold, the hour of the pause starts there. If the user then presses play while the hold is still on, 240 s start there. Play on media that is only held changes nothing.
   - For a voice command the 240 s include the wait for Home Assistant's answer, up to 180 s, and the spoken answer itself. A very slow and long answer is played to its end, and then the music ends instead of going on.
   - A timer that nobody dismisses rings for 5 minutes. Music that was playing has ended by then and does not come back; music that the user had paused before can still go on.
   - Items added to the queue of a paused player wait with it and do not end the pause.
