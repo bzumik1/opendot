@@ -2373,7 +2373,7 @@ index 10ca6450..9383fc48 100644
          self.sink.healthy()
      }
 diff --git a/agent/src/http_source.rs b/agent/src/http_source.rs
-index 64fb335c..3d35b97c 100644
+index 64fb335c..d147c675 100644
 --- a/agent/src/http_source.rs
 +++ b/agent/src/http_source.rs
 @@ -273,6 +273,13 @@ impl Limits {
@@ -2517,7 +2517,7 @@ index 64fb335c..3d35b97c 100644
                          thread::sleep(Duration::from_millis(5));
                      }
                      Err(_) => return None,
-@@ -837,6 +896,52 @@ pub mod tests {
+@@ -837,6 +896,53 @@ pub mod tests {
          String::from_utf8(head).unwrap()
      }
  
@@ -2533,6 +2533,7 @@ index 64fb335c..3d35b97c 100644
 +        )
 +        .unwrap();
 +        let _held = listener.accept().unwrap();
++        #[allow(irrefutable_let_patterns)]
 +        let Transport::Plain(socket) = &mut stream else {
 +            panic!("not plain");
 +        };
@@ -2570,7 +2571,7 @@ index 64fb335c..3d35b97c 100644
      pub fn origin(addr: SocketAddr) -> Origin {
          Origin::parse(&format!("http://{addr}/announce/")).unwrap()
      }
-@@ -857,6 +962,7 @@ pub mod tests {
+@@ -857,6 +963,7 @@ pub mod tests {
              &origin(addr),
              "/announce/a.wav",
              limits,
@@ -2578,7 +2579,7 @@ index 64fb335c..3d35b97c 100644
              Arc::new(AtomicBool::new(false)),
              &Order::now(),
          )?;
-@@ -1068,6 +1174,7 @@ pub mod tests {
+@@ -1068,6 +1175,7 @@ pub mod tests {
              &origin(script.addr),
              "/announce/a.wav",
              limits,
@@ -2586,7 +2587,7 @@ index 64fb335c..3d35b97c 100644
              Arc::clone(&cancel),
              &Order::now(),
          )
-@@ -1118,6 +1225,7 @@ pub mod tests {
+@@ -1118,6 +1226,7 @@ pub mod tests {
                  &origin(addr),
                  "/announce/a.wav",
                  patient,
@@ -2594,7 +2595,7 @@ index 64fb335c..3d35b97c 100644
                  stop,
                  &Order::now(),
              )
-@@ -1285,12 +1393,20 @@ pub mod tests {
+@@ -1285,12 +1394,20 @@ pub mod tests {
              &origin(addr),
              "/announce/a.wav",
              limits,
@@ -2615,7 +2616,7 @@ index 64fb335c..3d35b97c 100644
      #[test]
      fn the_receive_buffer_is_bounded_for_speech_and_for_media() {
          assert_eq!(Limits::default().receive, 64 * 1024);
-@@ -1500,6 +1616,7 @@ pub mod tests {
+@@ -1500,6 +1617,7 @@ pub mod tests {
              &foreign,
              "/announce/a.wav",
              quick(),
@@ -2623,7 +2624,7 @@ index 64fb335c..3d35b97c 100644
              Arc::new(AtomicBool::new(false)),
              &Order::now(),
          )
-@@ -1528,6 +1645,7 @@ pub mod tests {
+@@ -1528,6 +1646,7 @@ pub mod tests {
              &foreign,
              "/announce/a.wav",
              quick(),
@@ -2631,7 +2632,7 @@ index 64fb335c..3d35b97c 100644
              Arc::new(AtomicBool::new(false)),
              &Order::now(),
          )
-@@ -1551,6 +1669,7 @@ pub mod tests {
+@@ -1551,6 +1670,7 @@ pub mod tests {
              &origin(listener.local_addr().unwrap()),
              "/announce/a.wav",
              quick(),
@@ -3074,13 +3075,15 @@ index 719c0ee3..277505c2 100644
              limit: RING_LIMIT,
          })
 diff --git a/agent/src/timers.rs b/agent/src/timers.rs
-index 8dbca44f..ad617e73 100644
+index 8dbca44f..4a0ebc5d 100644
 --- a/agent/src/timers.rs
 +++ b/agent/src/timers.rs
-@@ -28,6 +28,8 @@ const MAX_GONE: usize = 64;
+@@ -27,7 +27,9 @@ const COUNTDOWN: Duration = Duration::from_secs(900);
+ const MAX_GONE: usize = 64;
  const GAP: Duration = Duration::from_millis(3500);
  const RETRY: Duration = Duration::from_millis(250);
- const INSIST: Duration = Duration::from_secs(30);
+-const INSIST: Duration = Duration::from_secs(30);
++pub(crate) const INSIST: Duration = Duration::from_secs(30);
 +pub(crate) const ALARM_WAIT: Duration = Duration::from_secs(2);
 +pub(crate) const SILENCE_LIMIT: Duration = Duration::from_secs(5);
  const REFRESH: Duration = Duration::from_secs(60);
@@ -3641,8 +3644,11 @@ index 8dbca44f..ad617e73 100644
      #[test]
      fn a_timer_chirps_rings_and_is_dismissed_with_one_acknowledgement() {
          let (timers, chimer) = service(LIMIT);
-@@ -1429,6 +1729,8 @@ pub(crate) mod tests {
+@@ -1427,8 +1727,11 @@ pub(crate) mod tests {
+             melody: None,
+             cue: None,
              chiming: None,
++            early: None,
              turn: 0,
              refused: false,
 +            armed: None,
@@ -3650,7 +3656,7 @@ index 8dbca44f..ad617e73 100644
              refresh: None,
              closed: false,
              done: false,
-@@ -1450,8 +1752,12 @@ pub(crate) mod tests {
+@@ -1450,8 +1753,12 @@ pub(crate) mod tests {
          let started = Started {
              id: 1,
              length: secs(3),
@@ -3664,7 +3670,7 @@ index 8dbca44f..ad617e73 100644
          assert_eq!(calm.wanted(now + secs(6)), None);
          let second = calm.wanted(now + secs(3) + GAP).unwrap();
          assert_eq!(second.sound, Sound::Finished(1));
-@@ -1461,7 +1767,7 @@ pub(crate) mod tests {
+@@ -1461,7 +1768,7 @@ pub(crate) mod tests {
          while at < now + INSIST {
              if let Some(call) = blocked.wanted(at) {
                  assert!(!call.insist);
@@ -3673,7 +3679,7 @@ index 8dbca44f..ad617e73 100644
                  calls += 1;
              }
              at += Duration::from_millis(50);
-@@ -1497,13 +1803,23 @@ pub(crate) mod tests {
+@@ -1497,13 +1804,23 @@ pub(crate) mod tests {
          for id in 0..9 {
              let call = state.wanted(at).unwrap();
              assert!(!call.insist);
@@ -3699,7 +3705,7 @@ index 8dbca44f..ad617e73 100644
          assert!(!state.wanted(at + INSIST - RETRY).unwrap().insist);
          assert!(state.wanted(at + INSIST).unwrap().insist);
      }
-@@ -1529,8 +1845,12 @@ pub(crate) mod tests {
+@@ -1529,8 +1846,12 @@ pub(crate) mod tests {
          let started = Started {
              id: 9,
              length: secs(3),
@@ -3713,7 +3719,7 @@ index 8dbca44f..ad617e73 100644
          assert_eq!(state.chiming, None);
          state.advance(now);
          assert_eq!(state.wanted(now + secs(60)), None);
-@@ -1544,7 +1864,7 @@ pub(crate) mod tests {
+@@ -1544,7 +1865,7 @@ pub(crate) mod tests {
          state.mute();
          state.cue(Sound::Started, CUE_LIFE, now);
          let call = state.wanted(now).unwrap();
@@ -3722,7 +3728,7 @@ index 8dbca44f..ad617e73 100644
          assert_eq!(state.next(true), Some(now + RETRY));
          assert_eq!(state.next(false), None);
          state.advance(now + CUE_LIFE);
-@@ -1555,6 +1875,87 @@ pub(crate) mod tests {
+@@ -1555,6 +1876,87 @@ pub(crate) mod tests {
          assert_eq!(state.cue, None);
      }
  
@@ -3810,7 +3816,7 @@ index 8dbca44f..ad617e73 100644
      #[test]
      fn assist_holds_the_melody_back() {
          let chimer = Arc::new(FakeChimer::default());
-@@ -1562,7 +1963,8 @@ pub(crate) mod tests {
+@@ -1562,7 +1964,8 @@ pub(crate) mod tests {
          let assist = Arc::clone(&busy);
          let timers = Timers::start(Parts {
              chimer: Some(Arc::clone(&chimer) as Arc<dyn Chimer>),
@@ -3820,7 +3826,7 @@ index 8dbca44f..ad617e73 100644
              store: None,
              limit: LIMIT,
          })
-@@ -1592,6 +1994,7 @@ pub(crate) mod tests {
+@@ -1592,6 +1995,7 @@ pub(crate) mod tests {
          let timers = Timers::start(Parts {
              chimer: None,
              busy: Box::new(|| false),
@@ -3996,7 +4002,7 @@ index 83f8c79d..6d1b9131 100644
          #[derive(Default)]
 diff --git a/agent/src/voice/tests/answers/waiting.rs b/agent/src/voice/tests/answers/waiting.rs
 new file mode 100644
-index 00000000..2179a813
+index 00000000..7bd8800c
 --- /dev/null
 +++ b/agent/src/voice/tests/answers/waiting.rs
 @@ -0,0 +1,850 @@
@@ -4687,7 +4693,7 @@ index 00000000..2179a813
 +}
 +
 +fn with_a_protected_melody(source: &Source) -> Rig {
-+    let mut rig = rig(&[source]);
++    let rig = rig(&[source]);
 +    rig.speakers.change(|heard| heard.hold_write = Some(1));
 +    Chimer::chime(&*rig.player, timers::Sound::Finished(0), true, false).unwrap();
 +    rig.speakers.wait(|heard| heard.writes == 1);
@@ -4924,7 +4930,7 @@ index 5e9d7628..f33261d4 100644
  Nothing waits for the ring: audio and the mute path never depend on a transfer.
  
 diff --git a/docs/timers-alarms.md b/docs/timers-alarms.md
-index cb53a05a..e790be6d 100644
+index cb53a05a..d21c39d5 100644
 --- a/docs/timers-alarms.md
 +++ b/docs/timers-alarms.md
 @@ -15,7 +15,9 @@ opendot-agent serve --encryption-key-file KEY --voice ul9 --timers /data/opendot
@@ -4938,7 +4944,7 @@ index cb53a05a..e790be6d 100644
  
  There are no wall-clock alarms ("wake me at seven"). Home Assistant 2026.12.2 has no such message for a satellite. In this document an alarm is the ringing of a finished timer.
  
-@@ -75,9 +77,33 @@ What happens when the output is in use:
+@@ -75,9 +77,39 @@ What happens when the output is in use:
  | Playing or active | Cue | Finished melody |
  |---|---|---|
  | media that sounds | dropped after 8 s (acknowledge: 2 s) | fades the media out and plays. The media goes on where it stopped when the timer is dismissed within four minutes. After that it ends and its queue is dropped, so nothing starts by itself when a timer that nobody dismisses stops after 5 minutes. Media that the user had paused stays paused and can still go on ([media-player.md](media-player.md)) |
@@ -4951,7 +4957,7 @@ index cb53a05a..e790be6d 100644
 +Two rules hold for a due alarm:
 +
 +1. A due alarm waits at most 2 s for speech without sound, counted from the later of the time it is due and the last moment a live command without speech, an open microphone or sounding speech held it back. It then starts within 2.5 s of that moment. Silent messages and the agent's own cue never move that moment. After 30 s from the time due, only an open microphone holds the alarm.
-+2. New speech cuts a ringing melody. The next pass follows rule 1.
++2. New speech cuts a melody that can be heard. The next pass follows rule 1.
 +
 +In detail:
 +
@@ -4962,18 +4968,24 @@ index cb53a05a..e790be6d 100644
 +- A chime that Home Assistant sends ahead of a message is real speech and holds the alarm while it sounds. The message behind it is silent again once the chime has ended, and gets about 2 s.
 +- The 30 s belong to each pass, not to the timer. New speech cuts the melody of an alarm that has rung for more than 30 s, and the next pass has its own time due and its own 30 s.
 +- Muting and unmuting starts a new pass with a new time due. A second timer that ends changes nothing.
++- A pass counts only once the output plays it. The hardware output starts after about 80 ms of sound, and everything written before that is dropped unheard when something else takes the output.
++- A message that replaces a melody nobody has heard does not move the pass: the same melody is tried again, with the same time due.
++- From the deadline of the pass until the melody plays, a new message is refused and cuts nothing. A melody that starts because of 5 s of silence or because 30 s have passed refuses messages from its acceptance.
 +
 +Known limits:
 +
 +- Speech that needs more than about 2 s for its first sound loses to a due alarm: it is not heard, and an announcement or answer is reported as not played.
 +- After a command the alarm can start up to 2.5 s after the command's last step.
++- A message, also a very short one, that is still silent when an overdue alarm starts, or that arrives before that alarm is heard, is not played. Home Assistant gets "not played" for an announcement or an answer.
++- A melody that is cut right after its start counts as rung.
++- The 2.5 s assume an output that works.
 +- Speech whose first sound comes after more than 5 s sounds. An alarm that becomes due while it sounds waits for it as for any other speech, up to 30 s from the time due.
 +- While speech waits for its first sound, the wake word can also dismiss a timer that has ended and not sounded yet. Then no command starts and the speech goes on waiting.
 +
  ## Mute
  
  The microphone mute switch is the privacy state of the device, and OpenDot treats it as "no lights, no sounds of its own". While it is on, or its state is unknown, a timer makes no sound and no light, and one that already sounds stops at once. The timers go on counting. A timer that ends meanwhile stays pending and rings after the unmute if its five minutes are not over.
-@@ -91,7 +117,7 @@ One dismissal silences every timer that rings and leaves the running ones alone.
+@@ -91,7 +123,7 @@ One dismissal silences every timer that rings and leaves the running ones alone.
  | Way | Works |
  |---|---|
  | Action button | with the mute off. The press only silences and starts no Assist run. If a run is active, the first press ends that run |
@@ -4982,7 +4994,7 @@ index cb53a05a..e790be6d 100644
  | console `dismiss` or `stop` | always |
  | the button **Dismiss ringing timers and alarms** in Home Assistant | always, also while the microphones are muted, without a sound. It does nothing if nothing rings. This version has no wall-clock alarms, so what it silences are finished timers |
  | cancelling the timer in Home Assistant | for this one timer |
-@@ -176,6 +202,6 @@ With the wake word model and a speech sample, one of the ignored tests, `the_wak
+@@ -176,6 +208,6 @@ With the wake word model and a speech sample, one of the ignored tests, `the_wak
  
  Each of these needs its own review.
  
