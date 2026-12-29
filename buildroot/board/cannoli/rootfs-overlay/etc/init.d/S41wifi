@@ -79,7 +79,7 @@ build_conf() {
 				block && /^[[:space:]]*\}/ {
 					if (FILENAME != kept || !drop) {
 						if (FILENAME == kept) printf "%s\tpriority=%d\n", held, lowest - 1
-						if (probe != "" && !named) {
+						if (probe != "" && !named && (probe != "own" || FILENAME != kept)) {
 							print "\tscan_ssid=1"
 							print count + 0 > ids
 						}
@@ -145,17 +145,14 @@ own_joined() {
 search_own() {
 	own_joined && return 0
 	[ "$link" = unknown ] || name_next
-	[ -n "$scanned" ] || [ -n "$todo" ] || [ "$link" != fallback ] || {
-		wpa scan > /dev/null
-		scanned=1
-	}
+	[ -n "$scanned" ] || [ -n "$todo" ] || [ "$link" != fallback ] || [ "$(wpa scan)" != OK ] || scanned=1
 	return 1
 }
 
 probe() {
 	probed=1
 	rm -f "$PROBE_IDS"
-	build_conf "$kept" probe && [ -f "$PROBE_IDS" ] || return 1
+	build_conf "$kept" "$1" && [ -f "$PROBE_IDS" ] || return 1
 	log "no configured network after $PROBE_SECONDS s; searching for hidden ones by name"
 	todo=$(cat "$PROBE_IDS")
 	failed=
@@ -197,7 +194,7 @@ associated_or_probe() {
 	case $link in
 	own | fallback) return 0 ;;
 	none)
-		[ -n "$probed" ] || [ $((now - since)) -lt $((PROBE_SECONDS * 100)) ] || probe
+		[ -n "$probed" ] || [ $((now - since)) -lt $((PROBE_SECONDS * 100)) ] || probe all
 		name_next
 		;;
 	esac
@@ -258,8 +255,8 @@ connect() {
 	udhcpc -b -A 3 -i "$IFACE" -p "$DHCP_PID" -x "hostname:$(hostname)" >> "$RUN/udhcpc.log" 2>&1
 	[ -z "$kept" ] || [ -n "$probed" ] || [ "$own" -eq 0 ] || wait_for "$PROBE_SECONDS" own_joined || {
 		case $link in
-		fallback) probe && wait_for "$MOVE_SECONDS" search_own && new_lease ;;
-		none) probe && wait_for "$MOVE_SECONDS" search_own ;;
+		fallback) probe own && wait_for "$MOVE_SECONDS" search_own && new_lease ;;
+		none) probe all && wait_for "$MOVE_SECONDS" search_own ;;
 		esac
 	}
 }
