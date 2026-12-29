@@ -503,7 +503,7 @@ fn idle(source: &Source) -> Ringing {
     let ear = Arc::new(Ear::default());
     let rig = rig_with(
         &[source],
-        Box::new(Earpiece(Arc::clone(&ear))),
+        Box::new(Earpiece::new(Arc::clone(&ear))),
         Arc::new(Speakers::default()),
     );
     let assist = Arc::clone(&rig.voice);
@@ -577,7 +577,7 @@ fn the_wired_alarm_waits_for_a_command_and_not_for_what_is_left_of_one() {
         let ear = Arc::new(Ear::default());
         let rig = rig_with(
             &[&source],
-            Box::new(Earpiece(Arc::clone(&ear))),
+            Box::new(Earpiece::new(Arc::clone(&ear))),
             Arc::new(Speakers::default()),
         );
         let timers =
@@ -684,10 +684,50 @@ fn the_dismiss_button_of_home_assistant_stops_the_alarm_and_not_the_speech() {
     }
 }
 
+fn with_a_protected_melody(source: &Source) -> Rig {
+    let mut rig = rig(&[source]);
+    rig.speakers.change(|heard| heard.hold_write = Some(1));
+    Chimer::chime(&*rig.player, timers::Sound::Finished(0), true, false).unwrap();
+    rig.speakers.wait(|heard| heard.writes == 1);
+    rig
+}
+
+fn a_refused_message_is_reported_once_as_not_played() {
+    let source = silent();
+    let mut rig = with_a_protected_melody(&source);
+    let generation = rig.player.generation();
+    announce(&mut rig.client, &source.url(), "", false);
+    assert!(
+        rig.client.expect(RESPONSE_FINISHED).is_empty(),
+        "announcement"
+    );
+    assert!(Playback::announce(&*rig.player, &source.url(), Order::now()).is_err());
+    asked(&rig.voice, &mut rig.client);
+    event(&mut rig.client, EVENT_TTS_START);
+    tts_end(&mut rig.client, "url", source.url().as_bytes());
+    event(&mut rig.client, EVENT_RUN_END);
+    assert!(rig.client.expect(RESPONSE_FINISHED).is_empty(), "answer");
+    assert_eq!(rig.player.generation(), generation);
+    rig.speakers.change(|heard| heard.hold_write = None);
+    wait_quiet(&rig.player);
+    assert!(
+        rig.client.is_quiet(Duration::from_millis(500)),
+        "a second report"
+    );
+    announce(&mut rig.client, &source.url(), "", false);
+    source.asked();
+    source.sound();
+    assert_eq!(rig.client.expect(RESPONSE_FINISHED), [8, 1]);
+}
+
 #[test]
 fn alarm_cases_with_the_voice_that_wait_in_real_time() {
     #[allow(unused_mut)]
     let mut cases: Vec<(&str, fn())> = vec![
+        (
+            "a_refused_message_is_reported_once_as_not_played",
+            a_refused_message_is_reported_once_as_not_played,
+        ),
         (
             "a_first_wake_word_dismisses_the_alarm_and_a_second_one_cancels_the_speech",
             a_first_wake_word_dismisses_the_alarm_and_a_second_one_cancels_the_speech,
