@@ -258,7 +258,6 @@ fn say(alarm: &Alarm, addr: SocketAddr) -> Arc<Ticket> {
     ticket
 }
 
-#[test]
 fn an_alarm_replaces_speech_without_sound_in_time() {
     for head in [false, true] {
         let source = hanging(head);
@@ -273,7 +272,6 @@ fn an_alarm_replaces_speech_without_sound_in_time() {
     }
 }
 
-#[test]
 fn a_ringing_alarm_comes_back_in_time_over_speech_without_sound() {
     for head in [false, true] {
         let source = hanging(head);
@@ -337,22 +335,18 @@ fn row(every: u64, ringing: bool) {
     });
 }
 
-#[test]
 fn messages_every_half_second_do_not_add_up_before_the_alarm() {
     row(500, false);
 }
 
-#[test]
 fn messages_every_second_and_a_half_do_not_add_up_before_the_alarm() {
     row(1500, false);
 }
 
-#[test]
 fn messages_every_half_second_do_not_add_up_while_the_alarm_rings() {
     row(500, true);
 }
 
-#[test]
 fn messages_every_second_and_a_half_do_not_add_up_while_the_alarm_rings() {
     row(1500, true);
 }
@@ -365,7 +359,6 @@ fn sound(frames: usize) -> crate::http_source::tests::Script {
     })
 }
 
-#[test]
 fn speech_that_sounds_is_left_alone_and_the_silence_after_it_is_not() {
     let audible = sound(48_000 * 4);
     let source = hanging(true);
@@ -395,7 +388,6 @@ fn speech_that_sounds_is_left_alone_and_the_silence_after_it_is_not() {
     assert_eq!(speech.played(), Some(false));
 }
 
-#[test]
 fn a_media_stop_ends_silent_speech_and_not_the_due_alarm() {
     let source = hanging(true);
     let alarm = silent_alarm(&source);
@@ -523,27 +515,22 @@ fn table(name: &str, case: Case) {
     }
 }
 
-#[test]
 fn an_answer_3_s_after_the_timer_is_heard_up_to_1_5_s_to_its_first_sound() {
     table("answer, timer ended 3 s before it", Case::After(3000));
 }
 
-#[test]
 fn an_answer_1_s_after_the_timer_is_heard_up_to_1_5_s_to_its_first_sound() {
     table("answer, timer ended 1 s before it", Case::After(1000));
 }
 
-#[test]
 fn an_announcement_after_its_chime_is_heard_up_to_1_5_s_to_its_first_sound() {
     table("announcement, 2.5 s chime", Case::Chimed);
 }
 
-#[test]
 fn an_answer_3_s_after_the_timer_with_300_ms_to_its_first_sound_is_heard() {
     assert!(trial(Case::After(3000), 300, 0).0);
 }
 
-#[test]
 fn rows_with_cues_and_with_messages_that_fail_do_not_add_up() {
     let source = hanging(false);
     let closed = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -570,16 +557,17 @@ fn rows_with_cues_and_with_messages_that_fail_do_not_add_up() {
                     }
                 });
                 pause(100);
+                let rang = Instant::now();
                 ring(&alarm.timers);
                 let due = due_pass(&alarm.timers, None);
                 let what = format!("row every {every} ms, cues {cued}");
-                alarm.pass_between(0, due, &what, least, PASS_LIMIT);
+                let from = if cued { due } else { rang };
+                alarm.pass_between(0, from, &what, least, PASS_LIMIT);
             });
         }
     }
 }
 
-#[test]
 fn sounding_and_silent_messages_in_turn_hold_the_alarm_for_30_s_and_no_longer() {
     let audible = engine(Duration::ZERO, 2000);
     let source = hanging(false);
@@ -612,7 +600,6 @@ fn sounding_and_silent_messages_in_turn_hold_the_alarm_for_30_s_and_no_longer() 
     });
 }
 
-#[test]
 fn only_an_open_microphone_holds_the_alarm_after_30_s() {
     let source = hanging(false);
     let alarm = silent_alarm(&source);
@@ -632,7 +619,6 @@ fn only_an_open_microphone_holds_the_alarm_after_30_s() {
     );
 }
 
-#[test]
 fn an_open_microphone_moves_the_start_of_the_2_s() {
     let source = hanging(false);
     let alarm = silent_alarm(&source);
@@ -652,7 +638,6 @@ fn an_open_microphone_moves_the_start_of_the_2_s() {
     );
 }
 
-#[test]
 fn mute_and_unmute_start_the_pass_again_and_a_second_timer_does_not() {
     let source = hanging(false);
     let alarm = silent_alarm(&source);
@@ -680,7 +665,6 @@ fn mute_and_unmute_start_the_pass_again_and_a_second_timer_does_not() {
     alarm.pass_after_due(0, due, "a second timer");
 }
 
-#[test]
 fn speech_silent_for_4_9_s_at_the_due_time_loses_at_5_s() {
     let source = hanging(false);
     let alarm = silent_alarm(&source);
@@ -698,7 +682,6 @@ fn speech_silent_for_4_9_s_at_the_due_time_loses_at_5_s() {
     );
 }
 
-#[test]
 fn a_cut_melody_comes_back_at_most_one_retry_after_its_time() {
     let source = hanging(false);
     let alarm = silent_alarm(&source);
@@ -720,15 +703,14 @@ fn a_cut_melody_comes_back_at_most_one_retry_after_its_time() {
     assert!(back <= length + Duration::from_millis(3850), "{back:?}");
 }
 
-#[test]
 fn an_alarm_older_than_30_s_rings_again_after_each_cut() {
     let source = hanging(false);
     let alarm = silent_alarm(&source);
     ring(&alarm.timers);
     alarm.ear.melody(0);
     pause(31_000);
+    let mut heard = alarm.ear.melody(alarm.ear.melodies());
     for cut in 0..3 {
-        let heard = alarm.ear.melody(alarm.ear.melodies());
         pause(300);
         let before = alarm.ear.melodies();
         say(&alarm, source.addr);
@@ -740,10 +722,10 @@ fn an_alarm_older_than_30_s_rings_again_after_each_cut() {
             Duration::ZERO,
             PASS_LIMIT,
         );
+        heard = alarm.ear.melody(before);
     }
 }
 
-#[test]
 fn late_speech_that_sounds_when_the_timer_ends_holds_the_alarm_for_30_s() {
     let late = engine(Duration::from_millis(5500), 40_000);
     let alarm = Alarm::new(vec![origin(late.addr)], patient());
@@ -762,7 +744,6 @@ fn late_speech_that_sounds_when_the_timer_ends_holds_the_alarm_for_30_s() {
     );
 }
 
-#[test]
 fn speech_that_would_sound_after_8_s_loses_to_a_timer_due_before_it() {
     for (ends, least, most) in [
         (3000, Duration::from_millis(1700), PASS_LIMIT),
@@ -777,15 +758,14 @@ fn speech_that_would_sound_after_8_s_loses_to_a_timer_due_before_it() {
         let alarm = Alarm::new(vec![origin(late.addr)], patient());
         let speech = say(&alarm, late.addr);
         pause(ends);
+        let rang = Instant::now();
         ring(&alarm.timers);
-        let due = due_pass(&alarm.timers, None);
-        alarm.pass_between(0, due, &format!("timer due after {ends} ms"), least, most);
+        alarm.pass_between(0, rang, &format!("timer due after {ends} ms"), least, most);
         assert_eq!(speech.played(), Some(false));
         assert!(alarm.ear.speech.lock().unwrap().is_none());
     }
 }
 
-#[test]
 fn speech_that_starts_just_after_5_s_of_silence_does_not_hold_the_alarm() {
     let late = engine(Duration::from_millis(5120), 10_000);
     let alarm = Alarm::new(vec![origin(late.addr)], patient());
@@ -799,7 +779,6 @@ fn speech_that_starts_just_after_5_s_of_silence_does_not_hold_the_alarm() {
     assert!(alarm.ear.speech.lock().unwrap().is_none());
 }
 
-#[test]
 fn speech_does_not_begin_to_sound_after_the_deadline_of_the_pass() {
     let speech = engine(Duration::ZERO, 100);
     let alarm = Alarm::new(vec![origin(speech.addr)], patient());
@@ -826,7 +805,6 @@ fn speech_does_not_begin_to_sound_after_the_deadline_of_the_pass() {
     assert!(heard(&alarm), "a late deadline was taken");
 }
 
-#[test]
 fn the_alarm_gets_a_third_worker_when_two_are_still_ending() {
     let audible = engine(Duration::ZERO, 2000);
     let source = hanging(false);
@@ -853,4 +831,128 @@ fn the_alarm_gets_a_third_worker_when_two_are_still_ending() {
     alarm.ear.stalled.store(false, Ordering::SeqCst);
     assert!(admitted, "the alarm got no worker");
     assert!(third.is_err(), "speech took the alarm's worker");
+}
+
+pub(crate) fn side_by_side(cases: &[(&str, fn())]) {
+    thread::scope(|scope| {
+        let running: Vec<_> = cases
+            .iter()
+            .map(|&(name, case)| {
+                let thread = thread::Builder::new().name(name.into());
+                (name, thread.spawn_scoped(scope, case).unwrap())
+            })
+            .collect();
+        let failed: Vec<_> = running
+            .into_iter()
+            .filter_map(|(name, running)| running.join().err().map(|_| name))
+            .collect();
+        assert!(failed.is_empty(), "failed: {failed:?}");
+    });
+}
+
+#[test]
+fn alarm_cases_that_wait_in_real_time() {
+    let cases: [(&str, fn()); 25] = [
+        (
+            "an_alarm_replaces_speech_without_sound_in_time",
+            an_alarm_replaces_speech_without_sound_in_time,
+        ),
+        (
+            "a_ringing_alarm_comes_back_in_time_over_speech_without_sound",
+            a_ringing_alarm_comes_back_in_time_over_speech_without_sound,
+        ),
+        (
+            "messages_every_half_second_do_not_add_up_before_the_alarm",
+            messages_every_half_second_do_not_add_up_before_the_alarm,
+        ),
+        (
+            "messages_every_second_and_a_half_do_not_add_up_before_the_alarm",
+            messages_every_second_and_a_half_do_not_add_up_before_the_alarm,
+        ),
+        (
+            "messages_every_half_second_do_not_add_up_while_the_alarm_rings",
+            messages_every_half_second_do_not_add_up_while_the_alarm_rings,
+        ),
+        (
+            "messages_every_second_and_a_half_do_not_add_up_while_the_alarm_rings",
+            messages_every_second_and_a_half_do_not_add_up_while_the_alarm_rings,
+        ),
+        (
+            "speech_that_sounds_is_left_alone_and_the_silence_after_it_is_not",
+            speech_that_sounds_is_left_alone_and_the_silence_after_it_is_not,
+        ),
+        (
+            "a_media_stop_ends_silent_speech_and_not_the_due_alarm",
+            a_media_stop_ends_silent_speech_and_not_the_due_alarm,
+        ),
+        (
+            "an_answer_3_s_after_the_timer_is_heard_up_to_1_5_s_to_its_first_sound",
+            an_answer_3_s_after_the_timer_is_heard_up_to_1_5_s_to_its_first_sound,
+        ),
+        (
+            "an_answer_1_s_after_the_timer_is_heard_up_to_1_5_s_to_its_first_sound",
+            an_answer_1_s_after_the_timer_is_heard_up_to_1_5_s_to_its_first_sound,
+        ),
+        (
+            "an_announcement_after_its_chime_is_heard_up_to_1_5_s_to_its_first_sound",
+            an_announcement_after_its_chime_is_heard_up_to_1_5_s_to_its_first_sound,
+        ),
+        (
+            "an_answer_3_s_after_the_timer_with_300_ms_to_its_first_sound_is_heard",
+            an_answer_3_s_after_the_timer_with_300_ms_to_its_first_sound_is_heard,
+        ),
+        (
+            "rows_with_cues_and_with_messages_that_fail_do_not_add_up",
+            rows_with_cues_and_with_messages_that_fail_do_not_add_up,
+        ),
+        (
+            "sounding_and_silent_messages_in_turn_hold_the_alarm_for_30_s_and_no_longer",
+            sounding_and_silent_messages_in_turn_hold_the_alarm_for_30_s_and_no_longer,
+        ),
+        (
+            "only_an_open_microphone_holds_the_alarm_after_30_s",
+            only_an_open_microphone_holds_the_alarm_after_30_s,
+        ),
+        (
+            "an_open_microphone_moves_the_start_of_the_2_s",
+            an_open_microphone_moves_the_start_of_the_2_s,
+        ),
+        (
+            "mute_and_unmute_start_the_pass_again_and_a_second_timer_does_not",
+            mute_and_unmute_start_the_pass_again_and_a_second_timer_does_not,
+        ),
+        (
+            "speech_silent_for_4_9_s_at_the_due_time_loses_at_5_s",
+            speech_silent_for_4_9_s_at_the_due_time_loses_at_5_s,
+        ),
+        (
+            "a_cut_melody_comes_back_at_most_one_retry_after_its_time",
+            a_cut_melody_comes_back_at_most_one_retry_after_its_time,
+        ),
+        (
+            "an_alarm_older_than_30_s_rings_again_after_each_cut",
+            an_alarm_older_than_30_s_rings_again_after_each_cut,
+        ),
+        (
+            "late_speech_that_sounds_when_the_timer_ends_holds_the_alarm_for_30_s",
+            late_speech_that_sounds_when_the_timer_ends_holds_the_alarm_for_30_s,
+        ),
+        (
+            "speech_that_would_sound_after_8_s_loses_to_a_timer_due_before_it",
+            speech_that_would_sound_after_8_s_loses_to_a_timer_due_before_it,
+        ),
+        (
+            "speech_that_starts_just_after_5_s_of_silence_does_not_hold_the_alarm",
+            speech_that_starts_just_after_5_s_of_silence_does_not_hold_the_alarm,
+        ),
+        (
+            "speech_does_not_begin_to_sound_after_the_deadline_of_the_pass",
+            speech_does_not_begin_to_sound_after_the_deadline_of_the_pass,
+        ),
+        (
+            "the_alarm_gets_a_third_worker_when_two_are_still_ending",
+            the_alarm_gets_a_third_worker_when_two_are_still_ending,
+        ),
+    ];
+    side_by_side(&cases);
 }

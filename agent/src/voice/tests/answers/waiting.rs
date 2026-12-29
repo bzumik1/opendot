@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     announce::{
-        alarm_tests::{Ear, Earpiece, due_pass, ring},
+        alarm_tests::{Ear, Earpiece, due_pass, ring, side_by_side},
         tests::patient_player,
     },
     http_source::{
@@ -390,7 +390,6 @@ fn the_run_starts_while_the_server_stays_silent() {
     assert!(at.elapsed() < Duration::from_secs(2));
 }
 
-#[test]
 fn a_ringing_timer_is_dismissed_first_and_the_speech_stays() {
     let source = silent();
     let rig = rig(&[&source]);
@@ -559,7 +558,6 @@ impl Ringing {
     }
 }
 
-#[test]
 fn the_wired_alarm_waits_for_a_command_and_not_for_what_is_left_of_one() {
     let deadline = Instant::now() + Duration::from_secs(60);
     for (phase, responding, waits) in [
@@ -605,7 +603,6 @@ fn the_wired_alarm_waits_for_a_command_and_not_for_what_is_left_of_one() {
     }
 }
 
-#[test]
 fn an_alarm_waits_for_a_command_and_then_at_most_2_s_for_its_answer() {
     for delay in [Some(300), Some(3000), None] {
         let source = silent();
@@ -641,7 +638,6 @@ fn an_alarm_waits_for_a_command_and_then_at_most_2_s_for_its_answer() {
     }
 }
 
-#[test]
 fn a_command_dismisses_the_alarm_while_it_waits_for_the_answer() {
     let source = silent();
     let mut ringing = idle(&source);
@@ -658,7 +654,6 @@ fn a_command_dismisses_the_alarm_while_it_waits_for_the_answer() {
     assert_eq!(ringing.rig.client.expect(RESPONSE_FINISHED), [8, 1]);
 }
 
-#[test]
 fn a_first_wake_word_dismisses_the_alarm_and_a_second_one_cancels_the_speech() {
     let source = silent();
     let mut ringing = ringing(&source, true);
@@ -674,7 +669,6 @@ fn a_first_wake_word_dismisses_the_alarm_and_a_second_one_cancels_the_speech() {
     assert_eq!(ringing.speech.played(), Some(false));
 }
 
-#[test]
 fn the_dismiss_button_of_home_assistant_stops_the_alarm_and_not_the_speech() {
     for (cut, muted) in [(false, false), (true, false), (false, true), (true, true)] {
         let source = silent();
@@ -690,6 +684,53 @@ fn the_dismiss_button_of_home_assistant_stops_the_alarm_and_not_the_speech() {
     }
 }
 
+#[test]
+fn alarm_cases_with_the_voice_that_wait_in_real_time() {
+    #[allow(unused_mut)]
+    let mut cases: Vec<(&str, fn())> = vec![
+        (
+            "a_first_wake_word_dismisses_the_alarm_and_a_second_one_cancels_the_speech",
+            a_first_wake_word_dismisses_the_alarm_and_a_second_one_cancels_the_speech,
+        ),
+        (
+            "the_dismiss_button_of_home_assistant_stops_the_alarm_and_not_the_speech",
+            the_dismiss_button_of_home_assistant_stops_the_alarm_and_not_the_speech,
+        ),
+        (
+            "an_alarm_waits_for_a_command_and_then_at_most_2_s_for_its_answer",
+            an_alarm_waits_for_a_command_and_then_at_most_2_s_for_its_answer,
+        ),
+        (
+            "a_command_dismisses_the_alarm_while_it_waits_for_the_answer",
+            a_command_dismisses_the_alarm_while_it_waits_for_the_answer,
+        ),
+        (
+            "the_wired_alarm_waits_for_a_command_and_not_for_what_is_left_of_one",
+            the_wired_alarm_waits_for_a_command_and_not_for_what_is_left_of_one,
+        ),
+        (
+            "a_ringing_timer_is_dismissed_first_and_the_speech_stays",
+            a_ringing_timer_is_dismissed_first_and_the_speech_stays,
+        ),
+    ];
+    #[cfg(any(
+        feature = "simulated-peripherals",
+        feature = "simulated-voice-input",
+        all(feature = "ul9-button", opendot_ul9)
+    ))]
+    cases.extend([
+        (
+            "the_button_stops_the_alarm_and_not_the_speech",
+            action::the_button_stops_the_alarm_and_not_the_speech as fn(),
+        ),
+        (
+            "a_muted_press_is_refused_and_the_alarm_is_silent_until_the_mute_ends",
+            action::a_muted_press_is_refused_and_the_alarm_is_silent_until_the_mute_ends as fn(),
+        ),
+    ]);
+    side_by_side(&cases);
+}
+
 #[cfg(any(
     feature = "simulated-peripherals",
     feature = "simulated-voice-input",
@@ -698,8 +739,7 @@ fn the_dismiss_button_of_home_assistant_stops_the_alarm_and_not_the_speech() {
 mod action {
     use super::*;
 
-    #[test]
-    fn the_button_stops_the_alarm_and_not_the_speech() {
+    pub(super) fn the_button_stops_the_alarm_and_not_the_speech() {
         for cut in [false, true] {
             let source = silent();
             let ringing = ringing(&source, cut);
@@ -721,8 +761,7 @@ mod action {
         Sounding,
     }
 
-    #[test]
-    fn a_muted_press_is_refused_and_the_alarm_is_silent_until_the_mute_ends() {
+    pub(super) fn a_muted_press_is_refused_and_the_alarm_is_silent_until_the_mute_ends() {
         for case in [Muted::Before, Muted::Waiting, Muted::Cut, Muted::Sounding] {
             let source = silent();
             let ringing = match case {
