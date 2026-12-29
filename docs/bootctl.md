@@ -10,7 +10,7 @@
 |---|---|
 | `record` | The 64-byte record of section 5.3, padded with `0xFF` to the 4096-byte LEB. `parse` applies U-Boot's checks in U-Boot's order; `encode` refuses any record U-Boot would reject, and also unknown flag bits |
 | `seq` | `is_newer` (`(int32)(a − b) > 0`), `next` (1 after `0xFFFFFFFE`, never 0 or `0xFFFFFFFF`), `select` (U-Boot's choice of copy: newest valid, LEB 0 on a tie) |
-| `snapshot` | Both copies as read: valid (record and raw LEB), invalid (why) or unreadable. A read error counts as invalid for U-Boot's choice, as `od_read_record()` does; it blocks every Linux write except `repair` outside an update trial |
+| `snapshot` | Both copies as read: valid (record and raw LEB), invalid (why) or unreadable. A read error counts as invalid for U-Boot's choice, as `od_read_record()` does; it blocks every Linux write except `repair` outside an update trial, which the control daemon uses only as described under *A copy that cannot be read* |
 | `chosen` | `/chosen` from OpenDot U-Boot (section 5.6) parsed from property bytes: slot, boot reason, trial, fail count, record `seq`. Absent `opendot,slot` means the stock loader; malformed or inconsistent properties are errors, never defaults |
 | `uboot` | A Rust model of `od_decide()` and `od_load_failed()`, used by the simulator. It is checked against the real C on every run of the tests, and again at every simulated restart (below) |
 | `txn` | The record transactions, with their preconditions |
@@ -28,6 +28,14 @@ Every write goes through one routine: the new record is written to the older or 
 All writing transactions except the two repair paths refuse (`Refusal`, nothing written) when a copy cannot be read, when no copy is valid, or when the two copies differ. `begin_update`, `begin_verified_update`, the lease's `recheck`, `mark_installed`, `authorize_trial`, `commit_trial` and `adopt_running` also refuse a record with unknown flag bits (`Refusal::Record(UnknownFlags)`, nothing written). `recreate` refuses it as a valid record that is present.
 
 Neither repair path writes over a valid copy with unknown flag bits, whichever copy is newer: another system wrote it, and its bits would be lost. The copies then stay different and every other write stays refused until a system that knows the bits repairs them; U-Boot still boots the newest valid copy. During an update trial a repair also refuses to copy a chosen record with unknown bits. Outside update trials `repair` copies such a record over a copy without unknown bits, all bytes unchanged. Two matching copies need no repair, so both paths report them as consistent, and `settle_trial` accepts them: it writes no record, and a refusal would only let the time limit reset a committed trial. This also holds for a control daemon that starts again after the commit, because it runs `repair_trial` before `settle_trial`.
+
+**A copy that cannot be read.** `repair` itself writes over an unreadable copy at once, and it cannot know what that copy held. The control daemon retries a refused repair, so one failed read in a retry was enough to write over a copy with unknown flags that an earlier pass had refused to touch. The daemon therefore repairs through `AutoRepair`, which decides from the same reading that it then writes from:
+- When both copies can be read, it does what `repair` does.
+- An unreadable copy is written only after three passes in which that same copy could not be read, each at least 5 s after the one before. A pass that reads both copies, or fails on the other one, starts the count again. With the daemon's retries after 5, 10, 20, 40 and then every 60 s, a copy that is really unreadable is repaired about 15 s after the daemon starts. Until then every update is refused.
+- Once a pass has read both copies and refused, this daemon no longer writes over an unreadable copy at all. If the refused copy really becomes unreadable later, a daemon that starts again, normally in the next boot, repairs it after three passes.
+- With a boot sequence of 0 and in an update trial an unreadable copy is never written.
+
+What remains: a copy with unknown flags that cannot be read in three such passes, and was not read before them by the same daemon, counts as lost and is overwritten. The host tests inject the read errors; the same rule has not been run against NAND read errors in the guest.
 
 | Transaction | When | Writes |
 |---|---|---|

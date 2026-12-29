@@ -13,7 +13,7 @@ use bootctl::record::{self, FLAG_FALLBACK_ALLOWED, Record};
 use bootctl::slot::Slot;
 use bootctl::snapshot::Snapshot;
 use bootctl::store::RecordStore;
-use bootctl::txn::{self, ImageEvidence, LocalHealth, Proof, TxnError};
+use bootctl::txn::{self, AutoRepair, ImageEvidence, LocalHealth, Proof, TxnError};
 use bootctl::uboot::{self, Inputs, Key, RawRecord};
 use bootctl::{Order, TrialRequest};
 use otactl::approved::{Approved, Package, carried};
@@ -163,6 +163,7 @@ pub struct Device {
     build: BuildIdentity,
     settled: bool,
     repair_failed: bool,
+    auto_repair: AutoRepair,
     commit_tried: bool,
     committed: bool,
     supervision: Option<Supervision>,
@@ -356,6 +357,7 @@ impl Device {
             build,
             settled: false,
             repair_failed: false,
+            auto_repair: AutoRepair::default(),
             commit_tried: false,
             committed: false,
             supervision: None,
@@ -375,6 +377,7 @@ impl Device {
         self.confirmer = Confirmer::new(self.key.clone(), self.controller);
         self.settled = false;
         self.repair_failed = false;
+        self.auto_repair = AutoRepair::default();
         self.commit_tried = false;
         self.committed = false;
         if boot.trial && behaviour(&self.dir, &self.build)? == Behaviour::Crashing {
@@ -490,10 +493,14 @@ impl Device {
         let running = (self.boot.reason == bootctl::BootReason::Trial)
             .then(|| self.running())
             .transpose()?;
-        match self.on_record(Stage::Repair, |store, boot| match &running {
+        let now = self.now();
+        let mut auto_repair = std::mem::take(&mut self.auto_repair);
+        let result = self.on_record(Stage::Repair, |store, boot| match &running {
             Some(system) => txn::repair_trial(store, system),
-            None => txn::repair(store, boot),
-        })? {
+            None => auto_repair.repair(store, boot, now),
+        })?;
+        self.auto_repair = auto_repair;
+        match result {
             Ok(_) => {
                 self.settled = true;
                 let snap = Snapshot::load(&mut self.store);

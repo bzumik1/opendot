@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::chosen::{BootInfo, BootReason};
 use crate::confirm::RemoteConfirmation;
@@ -16,6 +16,8 @@ use crate::supervisor::{
 };
 
 const NO_BUILD_ID: BuildId = [0; 8];
+const UNREADABLE_PASSES: u32 = 3;
+const UNREADABLE_SPACING: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImageCheck {
@@ -534,6 +536,59 @@ pub fn repair(store: &mut dyn RecordStore, boot: &BootInfo) -> Result<RepairRepo
         loaded(store)?
     };
     repair_snapshot(store, boot, snap)
+}
+
+#[derive(Debug, Default)]
+pub struct AutoRepair {
+    refused: bool,
+    unreadable: Option<(usize, u32, Instant)>,
+}
+
+impl AutoRepair {
+    pub fn repair(
+        &mut self,
+        store: &mut dyn RecordStore,
+        boot: &BootInfo,
+        now: Instant,
+    ) -> Result<RepairReport, TxnError> {
+        if boot.reason == BootReason::Trial || boot.record_seq == 0 {
+            return repair(store, boot);
+        }
+        let snap = loaded(store)?;
+        if !self.may_write(&snap, now) {
+            return Err(Refusal::Unreadable.into());
+        }
+        let readable = snap.fully_readable();
+        let result = repair_snapshot(store, boot, snap);
+        self.refused |= readable && matches!(result, Err(TxnError::Refused(_)));
+        result
+    }
+
+    fn may_write(&mut self, snap: &Snapshot, now: Instant) -> bool {
+        let lnum = match &snap.copies {
+            [Copy::Unreadable(_), Copy::Unreadable(_)] => {
+                self.unreadable = None;
+                return false;
+            }
+            [Copy::Unreadable(_), _] => 0,
+            [_, Copy::Unreadable(_)] => 1,
+            _ => {
+                self.unreadable = None;
+                return true;
+            }
+        };
+        let passes = match self.unreadable {
+            Some((same, passes, last)) if same == lnum => {
+                if now.saturating_duration_since(last) < UNREADABLE_SPACING {
+                    return false;
+                }
+                passes + 1
+            }
+            _ => 1,
+        };
+        self.unreadable = Some((lnum, passes, now));
+        !self.refused && passes >= UNREADABLE_PASSES
+    }
 }
 
 pub fn repair_trial(

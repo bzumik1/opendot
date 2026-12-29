@@ -5,7 +5,9 @@ use std::time::{Duration, Instant};
 use bootctl::approved::{Approved, Package};
 use bootctl::confirm::{Confirmer, DeviceKey, SigningKey, VerifyingKey};
 use bootctl::identity::{BootId, BuildIdentity, hex};
-use bootctl::txn::{self, CommitLink, HealthCheck, LocalHealth, Proof, Refusal, TxnError};
+use bootctl::txn::{
+    self, AutoRepair, CommitLink, HealthCheck, LocalHealth, Proof, Refusal, TxnError,
+};
 use bootctl::uboot_ota::{Flash, Witness};
 use bootctl::{BootReason, Order, RecordStore, RunningSystem, Slot, Snapshot, TrialRequest};
 
@@ -92,6 +94,7 @@ pub struct Daemon<W: World> {
     list: PathBuf,
     settled: bool,
     repair_failed: bool,
+    auto_repair: AutoRepair,
     committed: bool,
     commit_tried: bool,
     trial_settled: bool,
@@ -118,6 +121,7 @@ impl<W: World> Daemon<W> {
             list,
             settled: false,
             repair_failed: false,
+            auto_repair: AutoRepair::default(),
             committed: false,
             commit_tried: false,
             trial_settled: false,
@@ -168,10 +172,11 @@ impl<W: World> Daemon<W> {
             return;
         }
         let boot = *self.running.boot();
+        let now = self.world.now();
         let result = if self.trial_boot() {
             txn::repair_trial(store, &self.running)
         } else {
-            txn::repair(store, &boot)
+            self.auto_repair.repair(store, &boot, now)
         };
         match result {
             Ok(_) => {
@@ -1069,6 +1074,76 @@ mod tests {
         assert!(!b.daemon.pending());
         assert_eq!(b.changes(), 0);
         assert_eq!(b.store.borrow().lebs, [raw.clone(), raw]);
+    }
+
+    fn older_copy_with_unknown_flags() -> Vec<u8> {
+        let mut raw = record();
+        raw[8..12].copy_from_slice(&4u32.to_le_bytes());
+        raw[13] |= 8;
+        let crc = bootctl::crc::crc32(&raw[..60]);
+        raw[60..64].copy_from_slice(&crc.to_le_bytes());
+        raw
+    }
+
+    impl Bench {
+        fn tick_at(&mut self, seconds: u64, unreadable: Option<u64>) {
+            self.log.ahead.set(Duration::from_secs(seconds));
+            if let Some(lnum) = unreadable {
+                let mut store = self.store.borrow_mut();
+                let next = store.ops() + lnum;
+                store.inject(next, bootctl::mem::Fault::ReadFails);
+            }
+            let before = self.log.opens.get();
+            self.daemon.tick();
+            assert_eq!(self.log.opens.get(), before + 1);
+        }
+    }
+
+    #[test]
+    fn a_failed_read_in_a_retry_does_not_undo_a_refused_repair() {
+        let mut b = bench("refused-stays", "normal", Some(list(5, &[1, 2])));
+        let lebs = [record(), older_copy_with_unknown_flags()];
+        b.store.borrow_mut().lebs = lebs.clone();
+        b.tick_at(0, None);
+        for seconds in [100, 200, 300, 400, 500, 600] {
+            b.tick_at(seconds, Some(1));
+            assert!(b.daemon.pending());
+        }
+        assert_eq!(b.changes(), 0);
+        assert_eq!(b.store.borrow().lebs, lebs);
+    }
+
+    #[test]
+    fn one_failed_read_in_the_first_pass_does_not_start_a_repair() {
+        let mut b = bench("one-read", "normal", Some(list(5, &[1, 2])));
+        let lebs = [record(), older_copy_with_unknown_flags()];
+        b.store.borrow_mut().lebs = lebs.clone();
+        b.tick_at(0, Some(1));
+        b.tick_at(100, Some(1));
+        b.tick_at(200, None);
+        for seconds in [300, 400, 500, 600] {
+            b.tick_at(seconds, Some(1));
+        }
+        assert!(b.daemon.pending());
+        assert_eq!(b.changes(), 0);
+        assert_eq!(b.store.borrow().lebs, lebs);
+    }
+
+    #[test]
+    fn a_copy_that_stays_unreadable_is_repaired_in_the_third_pass() {
+        for lnum in 0..2 {
+            let name = format!("unreadable-{lnum}");
+            let mut b = bench(&name, "normal", Some(list(5, &[1, 2])));
+            b.store.borrow_mut().lebs[lnum] = vec![0; bootctl::record::LEB_SIZE];
+            for seconds in [0, 5] {
+                b.tick_at(seconds, Some(lnum as u64));
+                assert!(b.daemon.pending());
+                assert_eq!(b.changes(), 0);
+            }
+            b.tick_at(15, Some(lnum as u64));
+            assert!(!b.daemon.pending());
+            assert_eq!(b.store.borrow().lebs, [record(), record()]);
+        }
     }
 
     #[test]

@@ -614,6 +614,106 @@ fn repair_rewrites_an_unreadable_copy_from_the_readable_one() {
     }
 }
 
+struct Passes {
+    auto: txn::AutoRepair,
+    store: MemStore,
+    boot: BootInfo,
+    start: std::time::Instant,
+}
+
+impl Passes {
+    fn new(store: MemStore, seq: u32) -> Self {
+        Passes {
+            auto: txn::AutoRepair::default(),
+            store,
+            boot: info(Slot::A, BootReason::Normal, seq),
+            start: std::time::Instant::now(),
+        }
+    }
+
+    fn at(&mut self, seconds: u64, unreadable: &[usize]) -> Result<RepairReport, TxnError> {
+        for &lnum in unreadable {
+            let next = self.store.ops() + lnum as u64;
+            self.store.inject(next, bootctl::mem::Fault::ReadFails);
+        }
+        let now = self.start + std::time::Duration::from_secs(seconds);
+        self.auto.repair(&mut self.store, &self.boot, now)
+    }
+
+    fn unreadable_at(&mut self, seconds: u64, unreadable: &[usize]) {
+        assert_eq!(refused(self.at(seconds, unreadable)), Refusal::Unreadable);
+        assert!(changes(&self.store).is_empty());
+    }
+}
+
+#[test]
+fn automatic_repair_counts_only_spaced_reads_of_one_unreadable_copy() {
+    for lnum in 0..2 {
+        let mut torn = store(4, Slot::A);
+        let good = torn.lebs[1 - lnum].clone();
+        torn.lebs[lnum] = vec![0u8; record::LEB_SIZE];
+        let mut p = Passes::new(torn, 4);
+        for seconds in [0, 1, 2, 3, 4, 5, 6, 9] {
+            p.unreadable_at(seconds, &[lnum]);
+        }
+        assert_eq!(
+            p.at(10, &[lnum]).unwrap(),
+            RepairReport::Repaired { lnum, seq: 4 }
+        );
+        assert_eq!(p.store.lebs, [good.clone(), good]);
+    }
+}
+
+#[test]
+fn automatic_repair_starts_counting_again_after_any_other_result() {
+    let mut p = Passes::new(store(4, Slot::A), 4);
+    p.unreadable_at(0, &[1]);
+    p.unreadable_at(10, &[1]);
+    p.unreadable_at(20, &[0]);
+    p.unreadable_at(30, &[0]);
+    p.unreadable_at(40, &[0, 1]);
+    p.unreadable_at(50, &[0]);
+    p.unreadable_at(60, &[0]);
+    assert_eq!(p.at(70, &[]).unwrap(), RepairReport::Consistent { seq: 4 });
+    p.unreadable_at(80, &[0]);
+    p.unreadable_at(90, &[0]);
+}
+
+#[test]
+fn automatic_repair_keeps_a_copy_it_has_once_refused_to_overwrite() {
+    let copy = |seq| record(seq, Slot::A, [build(1), build(2)]).encode().unwrap();
+    for lnum in 0..2 {
+        let mut lebs = [copy(4), copy(4)];
+        lebs[lnum] = common::with_unknown_flag(copy(3));
+        let [copy0, copy1] = lebs.clone();
+        let mut p = Passes::new(MemStore::with_copies(copy0, copy1), 4);
+        p.unreadable_at(0, &[lnum]);
+        assert_eq!(
+            refused(p.at(10, &[])),
+            Refusal::Record(record::RecordError::UnknownFlags)
+        );
+        for seconds in [20, 30, 40, 50] {
+            p.unreadable_at(seconds, &[lnum]);
+        }
+        assert_eq!(p.store.lebs, lebs);
+    }
+}
+
+#[test]
+fn automatic_repair_treats_readable_copies_and_sequence_zero_as_repair_does() {
+    let mut torn = store(4, Slot::A);
+    torn.lebs[1][3] ^= 1;
+    let mut p = Passes::new(torn.clone(), 4);
+    assert_eq!(
+        p.at(0, &[]).unwrap(),
+        RepairReport::Repaired { lnum: 1, seq: 4 }
+    );
+    let mut p = Passes::new(torn, 0);
+    for seconds in [0, 10, 20, 30] {
+        p.unreadable_at(seconds, &[1]);
+    }
+}
+
 #[test]
 fn repair_does_not_write_over_a_copy_with_unknown_flags() {
     let copy = |seq| record(seq, Slot::A, [build(1), build(2)]).encode().unwrap();
