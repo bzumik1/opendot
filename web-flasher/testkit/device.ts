@@ -18,6 +18,9 @@ export interface Strike {
   place?: 'first' | 'last'
 }
 
+export const garbled = (byte: number): number =>
+  [1, 2, 4, 8, 16, 32, 64].map((bit) => byte ^ bit).find((out) => /[0-9A-Za-z]/.test(String.fromCharCode(out))) ?? byte
+
 const kindOf = (line: string): string => {
   if (line.startsWith(':')) return 'data'
   const words = /^sh \S+\/od1\.sh \S+ \S+ (\S+)(?: (\S+))?/.exec(line)
@@ -135,7 +138,8 @@ export class Device {
       const index = this.strikes.findIndex((strike) => strike.kind === kind && strike.nth === nth)
       if (index >= 0) {
         const at = this.strikes[index]?.place === 'first' ? start : end - 1
-        all[at] = (all[at] as number) ^ 1
+        const byte = all[at] as number
+        all[at] = kind === 'data' ? byte ^ 1 : garbled(byte)
         this.strikes.splice(index, 1)
         this.flipped++
       }

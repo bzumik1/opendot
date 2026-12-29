@@ -8,7 +8,7 @@ use crate::core::backup::{
 use crate::core::bytes::{nonce, sha};
 use crate::core::identify::{Check, Identity, contested, identify};
 use crate::core::store::{Store, copy_file, plain_digest};
-use crate::core::ubi::{peb_of, read_volume, scan_ubi};
+use crate::core::ubi::{check_ubi, choose_ubi, peb_of, read_volume};
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -186,7 +186,9 @@ impl Core {
             return Err(self.differs(failed));
         }
         self.journal.unit = Some(self.same_unit(&identity)?);
-        self.advance(Phase::Save)
+        self.advance(Phase::Save)?;
+        self.judged = true;
+        Ok(())
     }
 
     pub(super) fn later_dump(&mut self) -> Outcome<()> {
@@ -209,6 +211,9 @@ impl Core {
     }
 
     pub(super) fn save(&mut self) -> Outcome<()> {
+        if !std::mem::take(&mut self.judged) {
+            return self.advance(Phase::Identify);
+        }
         let plan = self.setup.plan.clone();
         let store = self.store();
         let dump = self.folder(&self.dump_folder())?;
@@ -217,11 +222,12 @@ impl Core {
             .ok_or_else(|| Stop::new("E_BACKUP", "The backup is not complete."))?;
         let source = ubi_source(&plan, &dump, &manifest)?;
         let ecc = ecc_offsets(&plan, &manifest);
-        let map = scan_ubi(&plan, &source, &ecc)?;
+        let map = choose_ubi(&plan, &source)?;
         let volumes = contested(&plan, &source, &ecc, &map, &SAVED)?;
         if !volumes.is_empty() {
             return Err(self.uncertain(volumes));
         }
+        check_ubi(&plan, &source, &map, &ecc)?;
         let mut list = String::new();
         for (index, name) in SAVED.into_iter().enumerate() {
             self.work(Part::Copying, index as u64, SAVED.len() as u64);

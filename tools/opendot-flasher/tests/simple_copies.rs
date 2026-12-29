@@ -7,6 +7,7 @@ use opendot_flasher::core::store::Store;
 use opendot_flasher::core::ubi::scan_ubi;
 use simple_common::*;
 use std::fs;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -15,6 +16,7 @@ const RAW_PAGE: usize = PAGE + 256;
 const RAW_PEB: usize = 64 * RAW_PAGE;
 const LEB: usize = 63 * PAGE;
 const TABLE: u32 = 0x7fff_efff;
+const RECORD: usize = 172;
 const NEWER: u64 = 1_000_000;
 const OLDER: u64 = 1;
 
@@ -37,6 +39,8 @@ enum Change {
 enum Plant {
     Copy(&'static str, Kind, Change),
     DamagedOnly(&'static str),
+    Unreadable(&'static str),
+    StaleTable,
 }
 
 fn data_of(block: &[u8]) -> Vec<u8> {
@@ -104,6 +108,19 @@ fn copy(flash: &mut [u8], id: u32, kind: Kind, change: Change) {
     }
 }
 
+fn stale_table(flash: &mut [u8]) {
+    let at = position(flash, TABLE);
+    copy(flash, TABLE, Kind::DamagedHeader, Change::Nothing);
+    let data = &mut flash[at * RAW_PEB + RAW_PAGE..at * RAW_PEB + RAW_PAGE + PAGE];
+    let record = data
+        .chunks_mut(RECORD)
+        .find(|record| be32(record, 0) != 0)
+        .unwrap();
+    record[13] = 1;
+    let sum = crc_raw(&record[..RECORD - 4]);
+    record[RECORD - 4..].copy_from_slice(&sum.to_be_bytes());
+}
+
 fn read_with(plants: &'static [Plant]) -> (Bench, Arc<SimpleEngine>, Outcome<Option<String>>) {
     let bench = Bench::new();
     let plan = bench.plan.clone();
@@ -114,6 +131,8 @@ fn read_with(plants: &'static [Plant]) -> (Bench, Arc<SimpleEngine>, Outcome<Opt
             .map_or(TABLE, |volume| volume.id)
     };
     let path = bench.base.join("root/dev/mtd7");
+    let faults = bench.base.join("faults.json");
+    let peb = plan_peb(&bench);
     let done = AtomicBool::new(false);
     let mut setup = bench.setup();
     let inner = setup.observer.take().unwrap();
@@ -127,6 +146,11 @@ fn read_with(plants: &'static [Plant]) -> (Bench, Arc<SimpleEngine>, Outcome<Opt
                         let at = position(&flash, id(name));
                         flash[at * RAW_PEB + 60] ^= 1;
                     }
+                    Plant::Unreadable(name) => {
+                        let at = position(&flash, id(name)) * peb;
+                        fs::write(&faults, format!("{{\"ecc\":[[7,{at}]]}}")).unwrap();
+                    }
+                    Plant::StaleTable => stale_table(&mut flash),
                 }
             }
             fs::write(&path, flash).unwrap();
@@ -138,6 +162,10 @@ fn read_with(plants: &'static [Plant]) -> (Bench, Arc<SimpleEngine>, Outcome<Opt
     to_backup(&engine);
     let result = go(&engine, Go::Backup);
     (bench, engine, result)
+}
+
+fn plan_peb(bench: &Bench) -> usize {
+    bench.plan.limits.peb
 }
 
 fn refused(plants: &'static [Plant], volume: &str) -> Bench {
@@ -239,6 +267,98 @@ fn a_single_copy_with_a_damaged_header_is_not_saved_as_empty() {
 #[test]
 fn a_single_identity_with_a_damaged_header_stops_before_the_save() {
     refused(&[Plant::DamagedOnly("idme_nand")], "idme_nand");
+}
+
+#[test]
+fn an_unreadable_older_copy_ends_in_the_same_stop() {
+    refused(
+        &[
+            Plant::Unreadable("boot_a"),
+            Plant::Copy("boot_a", Kind::DamagedHeader, Change::LastByte),
+        ],
+        "boot_a",
+    );
+}
+
+#[test]
+fn a_stale_volume_table_that_differs_ends_in_the_same_stop() {
+    refused(&[Plant::StaleTable], "volume-table");
+}
+
+fn damage_dump(bench: &Bench) -> (PathBuf, Vec<u8>) {
+    let id = bench
+        .plan
+        .volumes
+        .iter()
+        .find(|volume| volume.name == "boot_a")
+        .unwrap()
+        .id;
+    fs::read_dir(bench.session.join("dump-1/backup/mtd7"))
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find_map(|path| {
+            let mut part = fs::read(&path).unwrap();
+            let block = part.chunks(RAW_PEB).position(|block| {
+                block[2048..2052] == *b"UBI!" && be32(block, 2056) == id && be32(block, 2060) == 0
+            })?;
+            part[block * RAW_PEB + 60] ^= 1;
+            fs::write(&path, &part).unwrap();
+            Some((path, part))
+        })
+        .unwrap()
+}
+
+fn read_again(bench: &Bench, engine: &SimpleEngine, damaged: (PathBuf, Vec<u8>)) {
+    assert_eq!(code(go(engine, Go::Retry)), "E_BACKUP");
+    assert_eq!(stopped(engine), ("E_BACKUP".to_owned(), ProblemKind::Retry));
+    assert!(view(engine).problem.unwrap().checks.is_empty());
+    go(engine, Go::Retry).unwrap();
+    assert_eq!(view(engine).screen, Screen::Second);
+    assert!(fs::read(&damaged.0).unwrap() != damaged.1);
+    for name in VOLUMES {
+        let saved = fs::read(bench.session.join(format!("factory/{name}.bin"))).unwrap();
+        assert!(saved == bench.factory(name), "{name} differs");
+    }
+}
+
+#[test]
+fn a_backup_damaged_before_the_save_is_read_again() {
+    let bench = Bench::new();
+    let engine = bench.engine();
+    to_backup(&engine);
+    bench.kill(Phase::Save);
+    let _ = go(&engine, Go::Backup);
+    drop(engine);
+    assert_eq!(bench.journal().phase, Phase::Save);
+    let damaged = damage_dump(&bench);
+    read_again(&bench, &bench.engine(), damaged);
+}
+
+#[test]
+fn a_save_that_is_tried_again_verifies_the_backup_again() {
+    let bench = Bench::new();
+    let engine = bench.engine();
+    to_backup(&engine);
+    let blocked = bench.session.join("factory");
+    fs::write(&blocked, "").unwrap();
+    go(&engine, Go::Backup).unwrap_err();
+    assert_eq!(bench.journal().phase, Phase::Save);
+    fs::remove_file(&blocked).unwrap();
+    let damaged = damage_dump(&bench);
+    read_again(&bench, &engine, damaged);
+}
+
+#[test]
+fn an_unreadable_block_that_both_scans_choose_is_still_refused() {
+    let (bench, _engine, result) = read_with(&[Plant::Unreadable("boot_a")]);
+    assert_eq!(code(result), "E_UNEXPECTED");
+    assert_eq!(bench.journal().phase, Phase::Save);
+    assert!(!bench.session.join("factory").exists());
+    let store = Store::open_session(&bench.session.join("dump-1")).unwrap();
+    let manifest = read_manifest(&store).unwrap().unwrap();
+    let source = ubi_source(&bench.plan, &store, &manifest).unwrap();
+    let ecc = ecc_offsets(&bench.plan, &manifest);
+    assert_eq!(code(scan_ubi(&bench.plan, &source, &ecc)), "E_UNEXPECTED");
 }
 
 #[test]
