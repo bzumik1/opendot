@@ -55,6 +55,7 @@ wait_for_connect() {
 		state=Z
 		read -r _ _ state _ < "/proc/$connect/stat" 2> /dev/null || :
 		[ "$state" != Z ] || break
+		# shellcheck disable=SC3045
 		read -r -t 0.1 _ <&8 || :
 	done
 }
