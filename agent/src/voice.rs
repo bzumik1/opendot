@@ -3659,7 +3659,7 @@ pub(crate) mod tests {
 
     #[cfg(feature = "announce")]
     #[test]
-    fn music_held_for_a_full_command_and_its_answer_is_not_dropped() {
+    fn the_run_response_and_end_limits_fit_into_the_music_hold() {
         let timing = Timing::default();
         let held = timing.run + timing.response + timing.end;
         assert!(held < crate::announce::Pace::default().hold, "{held:?}");

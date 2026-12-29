@@ -737,6 +737,48 @@ fn an_answer_and_the_run_around_it_are_one_hold() {
 }
 
 #[test]
+fn a_late_answer_plays_to_its_end_and_music_held_too_long_ends_after_it() {
+    let shop = Shop::new(|path, mut stream| {
+        if path.ends_with("speech.wav") {
+            file(&mut stream, &[3_000; RATE]);
+        } else {
+            endless(stream);
+        }
+    });
+    let pace = Pace {
+        hold: Duration::from_secs(1),
+        ..short_pace()
+    };
+    let rig = Rig::paced(&shop, pace);
+    rig.play(&shop.url("a.wav"));
+    rig.enqueue(&shop.url("b.wav"));
+    rig.sounds(2_400);
+    let held = Instant::now();
+    rig.listen();
+    thread::sleep(pace.hold / 4);
+    let ticket = ticket();
+    rig.player
+        .speak(
+            &[&shop.url("speech.wav")],
+            Order::now(),
+            ticket.completion(),
+        )
+        .unwrap();
+    rig.wait("the answer", |_| ticket.played() == Some(true));
+    assert!(held.elapsed() > pace.hold);
+    rig.idle();
+    assert!(rig.engaged.load(Ordering::SeqCst));
+    rig.wait("close", |_| shop.open() == 0);
+    rig.release();
+    rig.silent(Duration::from_millis(150));
+    assert_eq!(rig.activity(), Activity::Idle);
+    let takes = rig.booth.takes();
+    assert_eq!(takes.len(), 2);
+    assert_eq!(takes[1].samples, vec![3_000; RATE]);
+    assert_eq!(shop.paths(), ["a.wav", "speech.wav"]);
+}
+
+#[test]
 fn speech_during_a_stalled_stream_starts_at_once_and_the_stream_goes_on() {
     let source = ramp(RATE / 2);
     let sent = source.clone();
