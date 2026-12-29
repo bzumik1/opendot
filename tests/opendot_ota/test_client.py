@@ -356,6 +356,15 @@ async def test_immediate_disconnect_is_unavailable(
         await client.ask("status")
 
 
+async def test_the_test_controller_ignores_a_connection_without_a_request(lab: Controller) -> None:
+    _, writer = await asyncio.open_unix_connection(str(lab.path))
+    writer.close()
+    await writer.wait_closed()
+    await asyncio.sleep(0.05)
+    assert await settled(lab) == 0
+    assert lab.asked == []
+
+
 async def test_stopped_controller_is_unavailable(lab: Controller, client: ControllerClient) -> None:
     lab.raw["status"] = line({"ok": False, "error": "stopped"})
     with pytest.raises(Unavailable, match="stopping"):
