@@ -1,9 +1,48 @@
 #!/bin/sh
 set -u
 
+SHELL_UNDER_TEST=${SHELL_UNDER_TEST:-sh}
+
+all_parts() {
+	OUT=$(mktemp -d "${TMPDIR:-/tmp}/wifi-recover-parts.XXXXXX") || exit 1
+	trap 'rm -rf "$OUT"' EXIT
+	trap 'kill $pids 2> /dev/null; wait; exit 1' HUP INT TERM
+	pids=
+	PARTS=$(sed -n 's/^if part \([1-9][0-9]*\); then$/\1/p' "$0" | sort -nu | tr '\n' ' ')
+	export PARTS SHELL_UNDER_TEST
+	for part in $PARTS; do
+		mkdir "$OUT/$part" || exit 1
+		PART=$part SUM=$OUT/$part.sum TMPDIR=$OUT/$part sh "$0" > "$OUT/$part.log" 2>&1 &
+		pids="$pids $!"
+	done
+	cases=0 tests=0 fails=0 broken=
+	set -- $pids
+	for part in $PARTS; do
+		wait "$1"
+		rc=$?
+		shift
+		echo "== part $part =="
+		cat "$OUT/$part.log"
+		part_cases=0 part_tests=0 part_fails=0 end=
+		read -r part_cases part_tests part_fails end 2> /dev/null < "$OUT/$part.sum"
+		[ "$end" = end ] && [ "$part_cases" -gt 0 ] && [ "$rc" = "$((part_fails > 0))" ] || {
+			echo "FAIL part $part did not finish: exit $rc, sum '$(cat "$OUT/$part.sum" 2> /dev/null)'"
+			broken="$broken $part"
+			continue
+		}
+		cases=$((cases + part_cases))
+		tests=$((tests + part_tests))
+		fails=$((fails + part_fails))
+	done
+	echo "$tests checks in $cases cases, $fails failed${broken:+, unfinished parts:$broken} ($SHELL_UNDER_TEST)"
+	[ -n "$PARTS" ] && [ "$fails" = 0 ] && [ -z "$broken" ]
+	exit
+}
+
+[ -n "${PART:-}" ] || all_parts
+
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 SCRIPT=$ROOT/buildroot/board/cannoli/rootfs-overlay/usr/sbin/opendot-wifi-recover
-SHELL_UNDER_TEST=${SHELL_UNDER_TEST:-sh}
 SSID=TestNet-Example
 OTHER=Neighbour-Example
 ABSENT=opendot-absent-ap
@@ -15,6 +54,7 @@ REAL_GREP=$(command -v grep)
 FAILS=0
 TESTS=0
 CASES=0
+IN_PART=
 
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/wifi-recover-test.XXXXXX")
 trap 'for f in "$WORK"/case-*/runner; do [ -e "$f" ] && kill -CONT "$(cat "$f")" 2> /dev/null; done; rm -rf "$WORK"' EXIT
@@ -159,8 +199,23 @@ EOF
 	done
 }
 
+part() {
+	IN_PART=$1
+	case " ${PARTS:-$1} " in
+	*" $1 "*) ;;
+	*) no_part "part $1 is not started" ;;
+	esac
+	[ "$PART" = "$1" ]
+}
+
+no_part() {
+	echo "FAIL $1"
+	FAILS=$((FAILS + 1))
+}
+
 setup() {
 	CASES=$((CASES + 1))
+	[ "$IN_PART" = "$PART" ] || no_part "[$CASE] is outside the parts"
 	T=$WORK/case-$CASES
 	rm -rf "$T"
 	mkdir -p "$T/run" "$T/proc/net" "$T/proc/1" "$T/proc/100" "$T/proc/200" "$T/wpa" "$T/sys/wlan0"
@@ -435,6 +490,8 @@ stubs
 SINGLE=$WORK/opendot-wifi-recover
 sed 's/^run) run ;;$/*) step ;;/' "$SCRIPT" > "$SINGLE"
 grep -qxF '*) step ;;' "$SINGLE" || exit 1
+
+if part 1; then
 
 CASE=healthy
 setup
@@ -1219,6 +1276,10 @@ for fixed in recover.silence recover.s; do
 	common_checks
 done
 
+fi
+
+if part 2; then
+
 CASE=supervisor-restarted-during-a-silence
 setup
 supervise
@@ -1989,9 +2050,13 @@ run_until 1230 3600 30
 check "never again in this boot" "$(count '^kill 900$')" 0
 common_checks
 
+fi
+
 cycle_downs() {
 	count '^ip link set wlan0 down'
 }
+
+if part 3; then
 
 for failing in 1 2 '1 2' all; do
 	CASE=link-cycle-with-failed-saves-$failing
@@ -2359,6 +2424,10 @@ check "scan requests go on" "$(($(count '^wpa_cli scan$') >= 5))" 1
 check "reassociations go on" "$(($(count '^wpa_cli reassociate$') >= 3))" 1
 common_checks
 
+fi
+
+if part 4; then
+
 asked_and_written() {
 	echo "$(grep -vc '^sleep ' "$T/calls") $(cat "$T/run/recover.state" "$T/run/recover.beat" "$T/run/recover.log" 2> /dev/null | cksum)"
 }
@@ -2555,5 +2624,8 @@ for failing in never once for-a-while for-good; do
 	for config in same damaged differing damaged-and-differing; do limits_case restarted "$failing" "$config"; done
 done
 
-echo "$TESTS checks, $FAILS failed ($SHELL_UNDER_TEST)"
-[ "$FAILS" = 0 ]
+fi
+
+echo "$TESTS checks in $CASES cases, $FAILS failed ($SHELL_UNDER_TEST, part $PART)"
+[ -z "${SUM:-}" ] || echo "$CASES $TESTS $FAILS end" > "$SUM"
+[ "$FAILS" = 0 ] && [ "$CASES" -gt 0 ]
