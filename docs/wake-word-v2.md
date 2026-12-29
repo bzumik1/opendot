@@ -9,7 +9,7 @@ This is the plan for a better wake word on the Echo Dot 5: a stronger detector o
 | Design, targets, licences | this page | fixed on 26 December 2026 |
 | Second opinion from Home Assistant | [wake-word-ha-nextgen.md](wake-word-ha-nextgen.md) | in the agent, off by default |
 | Offline bench | [wake-word-bench.md](wake-word-bench.md) | locked on 26 December 2026; calibration and test are sealed |
-| Training and results | [wake-word-model-v2.md](wake-word-model-v2.md) | two runs, **no model met the limits**; stopped on 28 December 2026; [earlier speech and noise both cost words](wake-word-model-v2.md#earlier-speech-and-noise-apart), and a third run needs Jakub's decision |
+| Training and results | [wake-word-model-v2.md](wake-word-model-v2.md) | two runs, **no model met the limits**; stopped on 28 December 2026; [earlier speech and noise both cost words](wake-word-model-v2.md#earlier-speech-and-noise-apart). [Two short fits](wake-word-model-v2.md#two-short-fits-old-and-new-training-sound) of 29 December: louder training sound helps after earlier speech, but not enough for a full run. The verifier of Home Assistant [is no better teacher](wake-word-model-v2.md#the-verifier-of-home-assistant-as-a-teacher-no) |
 | The agent's side of the new detector | [wake-word.md](wake-word.md#models-that-see-a-whole-window) | in the agent and the image build, off: no image contains such a model |
 | First run on an Echo and the comparison with Alexa | [wake-word-first-run.md](wake-word-first-run.md) | planned; waits for a unit and for Jakub |
 
@@ -161,6 +161,8 @@ What the recordings cannot show:
 4. Set cutoffs once on calibration with the same ranking and a pooled cap over English ICSI and Czech VoxPopuli. Show both language rates beside the pooled rate. Count every local paired ring start against its own 2 per armed hour cap, including downstream rejections. Use the lower cutoff only with at least 22,400 samples of history before a 10 ms block since start or reset. If no standalone point meets the limits, the test stays sealed.
 5. The test is read once. The stock model at 247 and Round 2's at 179 are scored on the same audio, at their own cutoffs and at cutoffs that the calibration part gives them under the same limit of false accepts. The rates they then really reach on the test are printed next to the misses, because they will differ.
 6. Misses get intervals from resampling whole sessions, false accepts exact Poisson bounds. Any part that is missing or too small is called incomplete. Recordings whose word nobody confirmed only give a rate of files with a hit, and it is not mixed with the misses of those where the place of the word is known.
+
+Added on 29 December 2026 at Jakub's request, relayed by the coordinating agent: **a model qualifies only if it meets every limit alone, at its standalone cutoff.** A result with the check of Home Assistant never makes up for a failure there. [Which cutoff applies when the check is missing](wake-word-ha-nextgen.md#a-lower-cutoff-while-the-word-is-checked) is listed separately.
 
 ### Added for the second training run
 

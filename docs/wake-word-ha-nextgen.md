@@ -138,6 +138,18 @@ Whether a word is unsure is decided by its score and not by the cutoff in use. A
 
 Home Assistant starts speech recognition when the check gives no answer within two seconds. An unsure word then goes through without a second opinion. So the lower cutoff costs more false starts whenever the verifier is broken but still announced.
 
+**The normal cutoff is the default, and a model has to meet every limit with it alone.** Home Assistant 2026.12 calls its check a beta, so a good result with the check never makes up for a failure without it. Which cutoff applies when the check is missing:
+
+| Case | Cutoff | What is shown |
+|---|---|---|
+| Home Assistant older than 2026.12 | normal, because it never asks for the audio | unit tests with the subscription flags of older versions; not run against a real older Home Assistant |
+| Voice Support is not installed, or its switch is off | normal, because Home Assistant does not ask | unit tests, and Home Assistant 2026.12.2 with the stock model and a stand-in for the app; not with the app itself |
+| Voice Support is switched off during a connection | normal from the new subscription on | unit tests |
+| Voice Support has stopped or is too slow, but Home Assistant still announces it | **lower**: Home Assistant accepts the word after 2 s, and unsure words go through unchecked | the exchange of messages only |
+| Voice Support still downloads its larger model | **lower**: the app checks with its smaller model alone, and by its own numbers accepts fewer real words, 69 instead of 91 % | read in the code of the app, not tried |
+
+**This is a gap for the last two rows.** A possible remedy, neither built nor decided: each connection starts with the normal cutoff, the lower one is allowed only after an answer that came clearly before the 2 s, and one late or missing answer ends that. The message itself does not tell a real approval from one by timeout, only its time does. Until the gap is closed, no build should carry a lower cutoff. None of the published ones does.
+
 ## Limits
 
 - The check in Home Assistant is not perfect. Its authors [report](https://github.com/OHF-Voice/app-voice-support/blob/0.4.0/voice_support/wake.yaml#L65-L71) 151 to 176 of 3,997 similar phrases accepted. Of 3,426 real wake words, each tried with two settings, 88.2 to 88.5 % were accepted with a television in the background; the two settings differed in ten of them. A word it rejects by mistake is a missed word.

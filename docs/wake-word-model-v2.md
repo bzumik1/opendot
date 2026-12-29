@@ -557,6 +557,81 @@ Point 1, run once on 28 December 2026 with [`crossed.py`](../tools/wake-word-tra
 
 **What it does not touch.** The second cause above, hits in ordinary speech, was not measured here. Words that are easier to find after speech could also bring more such hits. The judgment of about 10 % is therefore not raised.
 
-**The smallest next step, if Jakub wants one:** two short fits of T from the same seed, with the old rendering and with loud speech before half of the words and more loud noise. It would count as support only if both effects fall and the hits in development speech do not rise at the same share of missed words. Short fits cannot show that a full run would pass.
+**The smallest next step** was two short fits of T from the same seed, with the old rendering and with loud speech before half of the words and more loud noise. Jakub agreed to them, as the coordinating agent relayed, and [they are done](#two-short-fits-old-and-new-training-sound).
 
 This was one more look at the development part: six models at one cutoff each. No limit was changed, no model qualifies by it, and calibration and test stay closed. The words are synthetic, every clip starts a fresh detector, and nothing ran on an Echo.
+
+### Two short fits, old and new training sound
+
+Run on 29 December 2026 with [`contrast.py`](../tools/wake-word-train-v2/contrast.py). The question, the meaning of every outcome and the rule for a recommendation were written down first. The second model checked that plan once, and its corrections were made before the fits; it has not read the result.
+
+**The short answer: the new sound helps, but not enough, and neither short fit comes near the limit for false accepts.** Synthetic voices only, nothing ran on an Echo, and no model qualifies.
+
+Both fits are network T with the same initial weights, batches, masks and negatives, for 15,000 steps on one complete schedule, without mined negatives. Only the sound of the words and similar phrases differs:
+
+- **Old:** the feature bank of the second run.
+- **New:** the same draws, and in addition loud speech (−6 to +3 dB against the word, ending 50 to 500 ms before it) before half of the words and similar phrases. The 70 % of renders with noise at 5 to 25 dB get −3 to 20 dB.
+
+**At the standalone limit there is nothing to compare.** It allows 5 hits in the 54.7 h of development speech (0.10/h). At the strictest usable cutoff, 254, the old fit still has 48 hits (0.88/h) and the new one 17 (0.31/h). The fixed rule therefore reads the effects at the first level that both reach, at most 55 hits, which is ten times the limit. Missed words there, in per cent:
+
+| Condition | Old, cutoff 254 | New, cutoff 252 | Change, points (95 %) |
+|---|---:|---:|---:|
+| Neither | 23.1 | 16.8 | −6.3 (−9.0 to −4.0) |
+| Earlier speech | 31.9 | 19.9 | −12.0 (−14.7 to −9.1) |
+| Noise | 38.3 | 30.9 | −7.4 (−9.6 to −5.2) |
+| Both | 47.4 | 34.9 | −12.5 (−15.5 to −9.2) |
+| Weighed as the timed panel mixes them | 39.8 | 30.0 | **−9.8 (−11.7 to −7.7)** |
+| Effect of earlier speech | 9.0 | 3.5 | **−5.4 (−7.8 to −2.4)** |
+| Effect of noise | 15.4 | 14.5 | −0.8 (−3.5 to 2.1) |
+
+False accepts there and at the other matched point:
+
+| Point | Fit | Cutoff | Missed, weighed | Hits in speech | Per hour | Hits in 2.6 h of noise | Similar phrases, four conditions |
+|---|---|---:|---:|---:|---:|---:|---:|
+| At most 55 hits | old | 254 | 39.8 % | 48 | 0.88 | 0 | 2.2 to 3.0 % |
+| At most 55 hits | new | 252 | 30.0 % | 50 | 0.91 | 0 | 3.1 to 3.9 % |
+| At most 30 % missed | old | 250 | 28.6 % | 113 | 2.07 | 0 | |
+| At most 30 % missed | new | 252 | 30.0 % | 50 | 0.91 | 0 | |
+
+- **Outcome B: partial evidence, for earlier speech only.** Its cost falls from 9.0 to 3.5 points.
+- **The cost of noise is not shown to fall.** Noisy words are found more often, but by about as much as clear ones.
+- The new sound does not pay for this with false accepts in speech: at a similar share of missed words it has fewer than half the hits. It does answer more similar phrases, still under the 5 % limit.
+- The hypothesis, that the gap in the rendering explains both costs, needed outcome A. It is **not supported as a whole**.
+
+**What follows.** A full run was to be recommended only if both costs fell and the weighed misses were at least halved. They fell by a quarter. A full run with this change alone is therefore not recommended. The louder earlier speech belongs in the training sound of any later run; for noise something else is needed.
+
+**What it cannot say.** Speech and noise changed together. The new ranges are those of the panel, which favours the new fit. A quarter of the words are human recordings used as recorded, so words meet strong noise less often than similar phrases do. The export of each fit takes its number ranges from its own sound. There is one seed for each, so the intervals cover the words and not the chance of a fit. Short fits without mined negatives have more false accepts than the exports of the second run, and nothing here predicts a full run.
+
+**Checks before the fits:** the new renderer with its additions off gives the old bank byte for byte, the loop repeats the recorded smoke model byte for byte, and the scorer repeats every answer of T 30k in the diagnosis above. The fits took about 8 and 12 minutes.
+
+| Fit | Bytes | SHA-256 |
+|---|---:|---|
+| old | 70,128 | `695ff192561d2efd77ccf90c1b6d17ef4c720bbbf17a8212b2e1cf26c62cf3a1` |
+| new | 70,128 | `5a1f092c9b451fd4f9574df53b5c7511ffa0d68d5c2399202a66163f84796a13` |
+
+This was one more look at the development part: two models over all cutoffs. No limit was changed, and calibration and test stay closed. The models are not in Git.
+
+### The verifier of Home Assistant as a teacher: no
+
+Checked on 29 December 2026 with [`teacher.py`](../tools/wake-word-train-v2/teacher.py). The question was whether Parakeet TDT-CTC 110M, the larger model with which Voice Support checks the wake word, could teach ours during training. It would never run on an Echo. The rule was fixed before any score: go on only if it is clearly better than T 30k exactly where T 30k fails. The second model checked the plan and the script once and found four faults, which were corrected first; it has not read the result.
+
+**It is not, so no training with it was started.** With its threshold set so that it accepts no more similar phrases than T 30k at 254, it misses more words in every condition. Missed words, in per cent, on the same 1,500 synthetic words and 998 similar phrases as [above](#earlier-speech-and-noise-apart):
+
+| Condition | T 30k at 254 | Teacher, same number of similar phrases | Gain with the teacher, points (95 %) | Teacher at the app's own threshold |
+|---|---:|---:|---:|---:|
+| Neither | 11.9 | 20.1 | −8.1 (−14.6 to −2.0) | 6.9 |
+| Earlier speech | 22.7 | 45.1 | −22.4 (−30.9 to −13.1) | 23.7 |
+| Noise | 23.7 | 35.1 | −11.5 (−19.0 to −4.3) | 14.9 |
+| Both | 36.7 | 52.2 | −15.5 (−22.8 to −8.6) | 28.7 |
+| Similar phrases accepted, of 3,992 | 203 | 203 | | 1,008 |
+
+To go on, it needed at least 5 points fewer misses in each of the last three conditions, with the whole interval above zero, and at most 5 points more in the first.
+
+- **It is good at refusing ordinary speech.** At the matched threshold it refuses all 101 light-ups that T 30k has in development speech at the low cutoff of 173, and all three at 254. At the app's threshold it refuses 98 of the 101. That is what it does in Home Assistant, and it stays useful there.
+- **It does not tell the phrase from similar ones better than our model.** At the app's threshold it finds more words, except after earlier speech, but accepts five times as many similar phrases. Its vocabulary has no "Nabu"; it judges by sound.
+- The choice of the window and of the rule does not change the answer. A window cut close to the phrase and a score without the comparison with rival phrases fail as well.
+- Repairing the labels of the training sound with it was part of the same proposal and ends with it.
+
+Licences would not have stopped it. The [model card](https://huggingface.co/nvidia/parakeet-tdt_ctc-110m) says CC BY 4.0, which allows such use with credit to NVIDIA and Suno. Whether a model trained on its scores counts as adapted material is not settled. The Kaldi model of the app was left out, because its licence was not established as permissive. The whole check took about 13 minutes on four to six processes.
+
+**What it cannot say.** The words are synthetic, the teacher is the int8 copy that the app uses, and it scored single clips and not a stream. Its threshold and the comparison use development data only. Another teacher, or this one used only to refuse ordinary speech, was not tested. Calibration and test stay closed, and neither the teacher nor its scores are in Git.
