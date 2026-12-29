@@ -73,7 +73,7 @@ impl Mac {
             }
             *byte = u8::from_str_radix(part, 16).ok()?;
         }
-        if parts.next().is_some() || bytes == [0; 6] || bytes == [0xff; 6] {
+        if parts.next().is_some() || bytes == [0; 6] || bytes[0] & 1 != 0 {
             return None;
         }
         Some(Self(bytes))
@@ -1154,6 +1154,7 @@ pub(crate) mod tests {
             "",
             "00:00:00:00:00:00",
             "ff:ff:ff:ff:ff:ff",
+            &format!("03:{}", "00:00:ab:cd:ef"),
             "02:00:00:ab:cd",
             "02-00-00-ab-cd-ef",
             "02:00:00:ab:cd:ef:01",
