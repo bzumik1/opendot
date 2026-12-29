@@ -33,7 +33,6 @@ export OPENDOT_WIFI_RUN=/run/client OPENDOT_WIFI_CTRL=/run/ctrl OPENDOT_WIFI_IFA
 export OPENDOT_PROC=/run/proc OPENDOT_KMSG=/dev/null
 mkdir -p /run/client /run/proc
 echo 100.00 >/run/proc/uptime
-printf "%s\n" ctrl_interface=/run/ctrl "network={" "ssid=\"other\"" "}" >/run/other.conf
 differences=0
 different() {
     differences=$((differences + 1))
@@ -44,7 +43,11 @@ for file in /cases/*.conf; do
     name=${name%.conf}
     accepted=1
     /wpa -B -i lo -D none -c "$file" >/run/log 2>&1 || accepted=0
-    if [ "$accepted" = 0 ]; then /wpa -B -i lo -D none -c /run/other.conf >/run/log 2>&1; fi
+    if [ "$accepted" = 0 ]; then
+        echo ctrl_interface=/run/ctrl >/run/other.conf
+        grep "^network" "$file" | sed "s/.*/network={\nssid=\"a\"\n}/" >>/run/other.conf
+        /wpa -B -i lo -D none -c /run/other.conf >/run/log 2>&1
+    fi
     wpa_cli -p /run/ctrl -i lo list_networks | tail -n +2 | sed "s/\[CURRENT\]//" >/run/rows
     cp "$file" /run/client/wpa_supplicant.conf
     compared=0
