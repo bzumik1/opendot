@@ -838,6 +838,7 @@ mod tests {
     fn a_word_that_is_old_or_without_a_time_stops_nothing() {
         let mut bench = Bench::new();
         bench.ring("a");
+        std::thread::sleep(STALE + SPOKEN_BEFORE + Duration::from_millis(100));
         bench.late = STALE + Duration::from_millis(1);
         bench.say();
         assert!(bench.rig.rings());
