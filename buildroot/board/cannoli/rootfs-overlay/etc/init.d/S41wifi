@@ -27,16 +27,19 @@ read_mac() {
 	tr -d '\000 :\n\r' < "$1" 2> /dev/null | tr 'A-F' 'a-f' | grep -E '^[0-9a-f]{12}$'
 }
 
+usable_mac() {
+	case "$1" in "" | 000000000000 | ffffffffffff | ?[13579bdf]*) return 1 ;; esac
+}
+
 stable_mac() {
 	for field in mac_addr wifi_mac_addr wifi_mac; do
 		for src in "/proc/idme/$field" "/sys/firmware/devicetree/base/idme/$field/value"; do
 			mac=$(read_mac "$src")
-			case "$mac" in 000000000000 | ffffffffffff | ?[13579bdf]*) mac= ;; esac
-			[ -n "$mac" ] && { echo "$mac $src"; return 0; }
+			usable_mac "$mac" && { echo "$mac $src"; return 0; }
 		done
 	done
 	mac=$(read_mac "$KEPT_MAC")
-	[ -n "$mac" ] && echo "$mac $KEPT_MAC"
+	usable_mac "$mac" && echo "$mac $KEPT_MAC"
 }
 
 set_mac() {

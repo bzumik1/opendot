@@ -156,7 +156,7 @@ fn mute_events_diagnostic_reports_unknown_for_inputs_it_cannot_use() {
     assert!(err.contains("explicit --input"));
     for (input, status) in [
         ("/nonexistent/event9", "open-failed:NotFound"),
-        ("/dev/null", "capability-failed"),
+        ("/dev/null", "open-failed:InvalidInput"),
     ] {
         let (ok, out, _) = mute(&["--source", "events", "--input", input]);
         assert!(ok);
@@ -195,7 +195,7 @@ fn mute_diagnostic_reports_unknown_for_inputs_it_cannot_use() {
     assert!(ok);
     assert!(out.contains("polarity=unverified"), "{out}");
     assert!(
-        out.contains("reading=Unknown raw=none status=capability-failed"),
+        out.contains("reading=Unknown raw=none status=open-failed:InvalidInput"),
         "{out}"
     );
 }
@@ -260,7 +260,7 @@ fn the_direct_source_reports_faults_and_exits_4() {
 ))]
 #[test]
 fn events_once_stops_on_the_first_failed_poll() {
-    for (input, opens) in [("/nonexistent/event9", 0), ("/dev/null", 1)] {
+    for input in ["/nonexistent/event9", "/dev/null"] {
         let out = micprobe()
             .args([
                 "mute",
@@ -280,7 +280,7 @@ fn events_once_stops_on_the_first_failed_poll() {
         assert!(text.contains("polarity=unverified source=events-once state=kernel-cache"));
         assert!(text.contains("sample=0 readings=[Unknown] raw=none"));
         assert!(!text.contains("sample=1"));
-        assert!(text.ends_with(&format!("opens={opens} failures=1\n")));
+        assert!(text.ends_with("opens=0 failures=1\n"));
     }
 }
 
@@ -329,7 +329,7 @@ fn events_presses_needs_an_explicit_input() {
 ))]
 #[test]
 fn events_presses_stops_on_the_first_failed_poll() {
-    for (input, opens) in [("/nonexistent/event9", 0), ("/dev/null", 1)] {
+    for input in ["/nonexistent/event9", "/dev/null"] {
         let out = micprobe()
             .args(["mute", "--source", "events-presses", "--input", input])
             .output()
@@ -341,7 +341,7 @@ fn events_presses_stops_on_the_first_failed_poll() {
         ));
         assert!(text.contains("sample=0 readings=[Unknown] raw=none"));
         assert!(!text.contains("sample=1"));
-        assert!(text.ends_with(&format!("opens={opens} failures=1\n")));
+        assert!(text.ends_with("opens=0 failures=1\n"));
     }
 }
 
