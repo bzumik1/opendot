@@ -18,6 +18,7 @@ ASSOC_SECONDS=120
 PROBE_SECONDS=8
 MOVE_SECONDS=30
 NAME_SECONDS=30
+HOLD_CS=500
 
 log() {
 	echo "wifi: $*" > /dev/kmsg
@@ -143,6 +144,7 @@ EOF
 		;;
 	*) link=none ;;
 	esac
+	[ "$link" != fallback ] || strayed=1
 	if [ "$link" != unknown ]; then
 		heard=$link
 	elif [ "$heard" = none ]; then
@@ -157,15 +159,36 @@ own_joined() {
 	[ "$link" = own ]
 }
 
+found_own() {
+	[ -z "$strayed" ] || new_lease
+}
+
+search_pending() {
+	[ "$link" != unknown ] && { [ -n "$todo$failed" ] || { [ -z "$scanned" ] && [ "$link" = fallback ] && in_time; }; }
+}
+
 search_step() {
 	flock -n 9 && ! improv_busy || return 1
-	own_joined && return 0
+	file_ours || return 0
+	uptime_cs
+	began=$now
+	if own_joined; then
+		found_own
+		return 0
+	fi
 	[ "$link" = unknown ] || name_next
-	[ -n "$scanned" ] || [ -n "$todo" ] || [ "$link" != fallback ] || ! in_time || [ "$(exec 9>&-; wpa scan)" != OK ] || scanned=1
+	uptime_cs
+	[ $((now - began)) -ge "$HOLD_CS" ] || [ -n "$scanned" ] || [ -n "$todo" ] || [ "$link" != fallback ] || ! in_time ||
+		[ "$(exec 9>&-; wpa scan)" != OK ] || scanned=1
 	return 1
 }
 
 search_own() {
+	if own_joined; then
+		[ -n "$strayed" ] || return 0
+	else
+		search_pending || return 1
+	fi
 	search_step 9>> "$RUN/recover.lock"
 }
 
@@ -177,36 +200,40 @@ improv_busy() {
 }
 
 checksum() {
-	sha256sum < "$RUN_CONF"
+	sha256sum < "$RUN_CONF" 2> /dev/null
 }
 
 file_ours() {
-	[ "$(checksum)" = "$written" ]
+	[ -n "$written" ] && [ "$(checksum)" = "$written" ]
 }
 
 probe_step() {
 	flock -n 9 && ! improv_busy || return 1
 	file_ours || return 0
 	look
-	case "$1:$link" in
-	own:fallback | all:none) probe "$1" && sought=1 ;;
+	case $link in
+	own) found_own ;;
+	fallback) probe own && sought=1 ;;
+	none) probe all && sought=1 ;;
+	*) return 1 ;;
 	esac
 	return 0
 }
 
 probe_try() {
-	probe_step "$1" 9>> "$RUN/recover.lock"
+	probe_step 9>> "$RUN/recover.lock"
 }
 
 probe_after() {
 	sought=
-	wait_for "$MOVE_SECONDS" probe_try "$1"
+	wait_for "$MOVE_SECONDS" probe_try
 	[ -n "$sought" ]
 }
 
 write_names() {
 	{
-		echo "sum=$(sha256sum < "$RUN_CONF")" &&
+		[ -n "$written" ] &&
+		echo "sum=$written" &&
 		echo "own=$own" &&
 		echo "ids=$added"
 	} > "$NAMES.new" && mv "$NAMES.new" "$NAMES" || rm -f "$NAMES.new"
@@ -317,6 +344,7 @@ connect() {
 	scanned=
 	added=
 	written=
+	strayed=
 	link=
 	heard=
 	silent=0
@@ -351,10 +379,7 @@ connect() {
 	fi
 	udhcpc -b -A 3 -i "$IFACE" -p "$DHCP_PID" -x "hostname:$(hostname)" >> "$RUN/udhcpc.log" 2>&1
 	[ -z "$kept" ] || [ -n "$probed" ] || [ "$own" -eq 0 ] || wait_for "$PROBE_SECONDS" own_joined || {
-		case $link in
-		fallback) probe_after own && if wait_for "$MOVE_SECONDS" search_own; then new_lease; else give_up; fi ;;
-		none) probe_after all && { wait_for "$MOVE_SECONDS" search_own || give_up; } ;;
-		esac
+		probe_after && { wait_for "$MOVE_SECONDS" search_own || give_up; }
 	}
 	[ -z "$added" ] || ! file_ours || write_names
 }

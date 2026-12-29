@@ -109,6 +109,7 @@ else
 	fi
 	[ "\$1" = set_network ] || [ ! -e "$WORK/conf/next" ] || mv "$WORK/conf/next" "$WORK/conf/status"
 	[ "\$reply" != TIMEOUT ] || exec timeout-of "\$1"
+	[ "\$reply" != SLOW ] || { timeout-of "\$1" > /dev/null; reply=OK; }
 	echo "\$reply"
 fi
 EOF
@@ -618,6 +619,13 @@ later_asked() {
 		echo "later $sent"
 }
 
+lasted() {
+	read -r first _ < "$WORK/conf/uptime"
+	asked "$1" > /dev/null
+	read -r last _ < "$WORK/conf/uptime"
+	echo $((${last%.*} - ${first%.*}))
+}
+
 search_tests() {
 	wifi_case
 	printf 'network={\n\tssid="new"\n}\n' > "$main"
@@ -673,6 +681,20 @@ EOF
 	asked "$WORK/conf/count:$1" > /dev/null
 	check "$2: waiting for the own network takes no lock" "$(grep -cx -- '-n 9' "$WORK/conf/flocks")" 2
 
+	quick=$(lasted "$1")
+	: > "$WORK/conf/held"
+	ending 3700 "flock -u 8"
+	busy=$(lasted "$1")
+	rm -f "$WORK/conf/held" "$WORK/conf/ends"
+	echo "     $2: the start lasts $quick s, with a busy lock $busy s"
+	check "$2: a busy lock adds at most the probe window to the start" "$((busy - quick > 20 && busy - quick <= 30))" 1
+
+	echo SLOW > "$WORK/conf/reply.set_network"
+	rm -f "$WORK/conf/flocks"
+	check "$2: after a slow request the search waits for the next hold" "$(asked "$WORK/conf/count:$1") $(grep -cx -- '-n 9' "$WORK/conf/flocks")" "set_network 0 scan_ssid 1
+scan 3"
+	rm -f "$WORK/conf/reply.set_network"
+
 	mkdir -p "$WORK/conf/conf-proc"
 	echo udhcpc > "$WORK/conf/conf-proc/4242"
 	echo 4242 > "$WORK/conf/run/udhcpc.pid"
@@ -682,6 +704,7 @@ EOF
 	check "$2: the new address is asked for under the lock" "$(grep '^killed' "$WORK/conf/holding")" "killed held"
 	rm "$WORK/conf/holding"
 
+	printf 'id=1\nwpa_state=COMPLETED\n' > "$WORK/conf/status"
 	printf 'id=0\nwpa_state=COMPLETED\n' > "$WORK/conf/locked"
 	check "$2: a move to the configured network first seen under the lock asks for a new address" "$(asked "$1")" "kill -USR1 4242"
 	rm -f "$WORK/conf/locked"

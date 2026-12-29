@@ -53,9 +53,10 @@ SETTLE_SECONDS=2
 RESTORE_SECONDS=120
 NAMES_AFTER=120
 NAMES_GAP=60
+NAMES_BUDGET=5
 PENDING_SECONDS=600
 
-STATE_KEYS="cls act_since next_scan next_reassociate next_cycle cycles next_restart episode_restarts boot_restarts busy_replies scan_reply assoc lease_since renew_done rebind_done next_dhcp daemons_missing watchdog calls silent_restart names_for names_pid lost_for lost_last"
+STATE_KEYS="cls act_since next_scan next_reassociate next_cycle cycles next_restart episode_restarts boot_restarts busy_replies scan_reply assoc lease_since renew_done rebind_done next_dhcp daemons_missing watchdog calls silent_restart names_for names_pid names_want names_done lost_for lost_last"
 
 terminated=0
 pending=
@@ -293,6 +294,8 @@ load_state() {
 	silent_restart=0
 	names_for=unsure
 	names_pid=
+	names_want=
+	names_done=
 	lost_for=0
 	lost_last=-1
 	[ -r "$STATE" ] || return 0
@@ -599,8 +602,8 @@ signal_dhcp() {
 
 classify() {
 	reply=$(wpa status)
-	state=$(echo "$reply" | sed -n 's/^wpa_state=//p')
-	network=$(echo "$reply" | sed -n 's/^id=//p')
+	state=$(printf '%s\n' "$reply" | sed -n 's/^wpa_state=//p')
+	network=$(printf '%s\n' "$reply" | sed -n 's/^id=//p')
 	results=
 	case "$state" in
 	"") c=no-answer ;;
@@ -669,6 +672,7 @@ restore_improv() {
 	[ -f "$IMPROV_RESTORE" ] && [ ! -L "$IMPROV_RESTORE" ] && [ ! -d "$IMPROV_RENEW" ] || return 0
 	if reply=$(wpa reconfigure) && [ "$reply" = OK ] && mv -f "$IMPROV_RESTORE" "$IMPROV_RENEW"; then
 		names_for=unsure
+		names_want=
 		log "reloaded runtime profiles after interrupted Improv"
 	else
 		log "Improv restoration pending"
@@ -831,15 +835,28 @@ read_names() {
 	done < "$NAMES"
 	case "$names_own" in "" | *[!0-9]*) return 1 ;; esac
 	case "$names_ids" in "" | *[!0-9\ ]*) return 1 ;; esac
-	[ "$names_sum" = "$(sha256sum < "$RUN_CONF")" ]
+	[ -n "$names_sum" ] && [ "$names_sum" = "$(sha256sum < "$RUN_CONF" 2> /dev/null)" ]
 }
 
 set_names() {
 	value=$1
 	shift
 	for one; do
-		[ "$(wpa set_network "$one" scan_ssid "$value")" = OK ] || return 1
+		case "$names_done-" in *"-$one-"*) continue ;; esac
+		[ $(($(uptime_now) - names_began)) -lt "$NAMES_BUDGET" ] || return 1
+		if [ "$(wpa set_network "$one" scan_ssid "$value")" != OK ]; then
+			names_done=
+			return 1
+		fi
+		names_done="$names_done-$one"
 	done
+}
+
+names_begin() {
+	[ "$names_want" = "$1" ] || names_done=
+	names_want=$1
+	names_for=unsure
+	save_state
 }
 
 names_off() {
@@ -847,15 +864,18 @@ names_off() {
 	[ "$names_for" != "$network" ] || return 0
 	runtime_matches_file || return 0
 	printf '%s\n' "$listed" | awk -F '\t' 'NR > 1 && $1 != NR - 2 { exit 1 }' || return 0
+	mine=
 	others=
 	for one in $names_ids; do
 		[ "$one" != "$network" ] || continue
-		[ "$network" -lt "$names_own" ] || [ "$one" -ge "$names_own" ] || continue
-		others="$others $one"
+		if [ "$network" -ge "$names_own" ] && [ "$one" -lt "$names_own" ]; then
+			mine="$mine $one"
+		else
+			others="$others $one"
+		fi
 	done
-	names_for=unsure
-	save_state || return 0
-	set_names 0 $others && names_for=$network
+	names_begin "$network" || return 0
+	set_names 1 $mine && set_names 0 $others && names_for=$network names_done=
 }
 
 names_on() {
@@ -864,14 +884,16 @@ names_on() {
 	for one in $names_ids; do
 		printf '%s\n' "$listed" | grep -q "^$one	" || return 0
 	done
-	set_names 1 $names_ids && names_for=all
+	names_begin all || return 0
+	set_names 1 $names_ids && names_for=all names_done=
 }
 
 names_step() {
 	[ "$state" != COMPLETED ] || lost_for=0
 	! held && read_names || return 0
 	pid=$(pid_of "$WPA_PID" wpa_supplicant) || return 0
-	[ "$pid" = "$names_pid" ] || { names_pid=$pid; names_for=unsure; }
+	names_began=$(uptime_now)
+	[ "$pid" = "$names_pid" ] || { names_pid=$pid; names_for=unsure; names_want=; }
 	case $state in
 	"") ;;
 	COMPLETED) names_off ;;
@@ -893,7 +915,7 @@ locked_step() {
 	load_state
 	lost_before=$lost_last
 	lost_last=-1
-	[ ! -e "$IMPROV_RENEW" ] || names_for=unsure
+	[ ! -e "$IMPROV_RENEW" ] || { names_for=unsure; names_want=; }
 	silent_before=$silent_since
 	silent_since=-1
 	if [ -z "$watchdog" ]; then
