@@ -91,10 +91,11 @@ One dismissal silences every timer that rings and leaves the running ones alone.
 | Action button | with the mute off. The press only silences and starts no Assist run. If a run is active, the first press ends that run |
 | wake word | with the mute off and Home Assistant connected, in the pauses of the melody, because the input is closed while the output plays |
 | console `dismiss` or `stop` | always |
-| `media_stop` of the media player | when the agent has a player: the action `media_player.media_stop` works at any time. A timer sound does not show as playing, so the stop button of a media card is usually not there |
 | cancelling the timer in Home Assistant | for this one timer |
 | muting the microphones | silences at once; an unmute within the five minutes makes it ring again |
 | nobody | **each timer stops by itself after 5 minutes**, with sounds or without |
+
+**Stopping the media player does not dismiss.** `media_player.media_stop` ends music, a spoken answer or an announcement, and the ringing timer keeps ringing. The agent cannot tell whether a person or an automation sent it, and Music Assistant sends it on its own.
 
 A tap on the top does not dismiss a timer yet ([below](#not-connected-yet)).
 

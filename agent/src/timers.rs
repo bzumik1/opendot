@@ -450,8 +450,6 @@ pub enum Dismissal {
     #[cfg_attr(not(feature = "simulated-voice-input"), allow(dead_code))]
     WakeWord,
     Console,
-    #[cfg_attr(not(feature = "announce"), allow(dead_code))]
-    MediaStop,
 }
 
 impl Dismissal {
@@ -460,16 +458,11 @@ impl Dismissal {
             Self::Action => "the Action button",
             Self::WakeWord => "the wake word",
             Self::Console => "a command",
-            Self::MediaStop => "a media stop",
         }
     }
 
     fn needs_notice(self) -> bool {
         matches!(self, Self::Action | Self::WakeWord)
-    }
-
-    fn acknowledged(self) -> bool {
-        self != Self::MediaStop
     }
 }
 
@@ -809,9 +802,7 @@ impl Timers {
             return false;
         }
         let hushed = state.mute();
-        if by.acknowledged() {
-            state.cue(Sound::Ack, ACK_LIFE, Instant::now());
-        }
+        state.cue(Sound::Ack, ACK_LIFE, Instant::now());
         drop(state);
         self.changed.notify_all();
         self.hush(hushed);
@@ -1378,19 +1369,6 @@ pub(crate) mod tests {
         assert_eq!(timers.light(Instant::now()), Light::None);
         assert!(timers.dismiss(Dismissal::Console));
         timers.gate(true);
-        thread::sleep(Duration::from_millis(50));
-        assert_eq!(chimer.sounds().len(), 1);
-        end(&timers);
-    }
-
-    #[test]
-    fn a_media_stop_dismisses_without_a_sound() {
-        let (timers, chimer) = service(LIMIT);
-        timers.gate(true);
-        assert!(!timers.dismiss(Dismissal::MediaStop));
-        timers.receive(event(Kind::Finished, "a", 0));
-        wait("the melody", || chimer.sounds().len() == 1);
-        assert!(timers.dismiss(Dismissal::MediaStop));
         thread::sleep(Duration::from_millis(50));
         assert_eq!(chimer.sounds().len(), 1);
         end(&timers);

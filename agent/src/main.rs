@@ -797,9 +797,7 @@ fn keep_timers(
         file => Some(timer_state::Store::open(PathBuf::from(file))?),
     };
     #[cfg(feature = "announce")]
-    let chimer = player
-        .clone()
-        .map(|player| player as Arc<dyn timers::Chimer>);
+    let chimer = player.map(|player| player as Arc<dyn timers::Chimer>);
     #[cfg(not(feature = "announce"))]
     let chimer = player.map(|player| match *player {});
     let kept = if store.is_some() { "a file" } else { "memory" };
@@ -813,13 +811,6 @@ fn keep_timers(
     })?;
     if !voice.set_timers(Arc::clone(&timers)) {
         return Err("the voice satellite already has timers".into());
-    }
-    #[cfg(feature = "announce")]
-    if let Some(player) = player {
-        let stopped = Arc::clone(&timers);
-        player.on_stop(Box::new(move || {
-            stopped.dismiss(timers::Dismissal::MediaStop);
-        }));
     }
     eprintln!(
         "timers: kept in {kept}, {sound} sounds; commands on stdin: {}",
