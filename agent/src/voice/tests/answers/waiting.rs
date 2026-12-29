@@ -529,7 +529,8 @@ fn ringing(source: &Source, cut: bool) -> Ringing {
     let ringing = idle(source);
     if cut {
         ring(&ringing.timers);
-        ringing.ear.melody(0);
+        let first = ringing.ear.melody(0);
+        due_pass(&ringing.timers, Some(first));
     }
     ringing.speak(source);
     if !cut {

@@ -454,6 +454,7 @@ fn a_ringing_alarm_comes_back_in_time_over_speech_without_sound() {
         let alarm = silent_alarm(&source);
         ring(&alarm.timers);
         let first = alarm.ear.melody(0);
+        due_pass(&alarm.timers, Some(first));
         alarm.command(true);
         let speech = say(&alarm, source.addr);
         let due = due_pass(&alarm.timers, Some(first));
@@ -490,6 +491,7 @@ fn row(every: u64, ringing: bool) {
         if ringing {
             ring(&alarm.timers);
             passed = Some(alarm.ear.melody(0));
+            due_pass(&alarm.timers, passed);
         }
         alarm.command(true);
         scope.spawn(|| {
@@ -1093,7 +1095,8 @@ fn a_melody_cut_after_its_start_counts() {
     let audible = engine(Duration::ZERO, 300);
     let alarm = Alarm::new(vec![origin(audible.addr)], patient());
     ring(&alarm.timers);
-    alarm.ear.melody(0);
+    let first = alarm.ear.melody(0);
+    due_pass(&alarm.timers, Some(first));
     let done = say(&alarm, audible.addr);
     alarm.ear.melody(1);
     assert_eq!(done.played(), Some(true));
