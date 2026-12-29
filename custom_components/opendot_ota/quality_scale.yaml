@@ -26,8 +26,8 @@ rules:
   runtime-data: done
   test-before-configure: done
   test-before-setup:
-    status: exempt
-    comment: Deliberately not met. The entry also loads while the controller does not answer, because the growing pause between setup retries would keep the entities away for up to 10 minutes after it is back. The poll every 10 seconds finds it. With polling switched off for the entry the setup still fails and is retried.
+    status: todo
+    comment: The entry loads while the controller does not answer and the poll every 10 seconds finds it, which the rule allows for a temporary failure. A refusal that would be permanent, such as an unknown operation of an incompatible controller, is not told apart from it yet and is not reported at setup.
   unique-config-entry: done
   action-exceptions: done
   config-entry-unloading: done

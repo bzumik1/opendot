@@ -27,6 +27,8 @@ async def async_setup_entry(hass: HomeAssistant, entry: OtaConfigEntry) -> bool:
     else:
         await entry.runtime_data.async_refresh()
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    if entry.pref_disable_polling and not entry.runtime_data.last_update_success:
+        hass.config_entries.async_schedule_reload(entry.entry_id)
     return True
 
 
