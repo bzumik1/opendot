@@ -3,7 +3,7 @@ use common::*;
 use opendot_flasher::core::package::{Uboot, UbootSums, check_uboot};
 use opendot_flasher::core::plan::Plan;
 use opendot_flasher::core::store::Store;
-use opendot_flasher::core::uboot::{inspect_pair, inspect_single, inspect_uboot};
+use opendot_flasher::core::uboot::{inspect_new_pair, inspect_pair, inspect_single, inspect_uboot};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -84,7 +84,18 @@ fn takes_only_true_pairs() {
         if let Ok((first, second)) = result {
             assert_ne!(first.id, second.id);
         }
+        let new = inspect_new_pair(&plan, &read(a), &read(b));
+        let wanted = entry[2].as_bool().unwrap() && !a.contains("installed");
+        assert_eq!(new.is_ok(), wanted, "{a} with {b} as a new release");
     }
+}
+
+#[test]
+fn a_new_pair_that_names_another_os_is_refused() {
+    let files: &[(&str, &str)] = &[("uboot_a", "installed-a"), ("uboot_b", "installed-b")];
+    let stop = choose(files, ["", "installed-a", "installed-b"]).unwrap_err();
+    assert_eq!(stop.code, "E_PACKAGE");
+    assert!(stop.text.contains("do not name linux"), "{}", stop.text);
 }
 
 fn choose(files: &[(&str, &str)], sums: [&str; 3]) -> Outcome<Uboot> {

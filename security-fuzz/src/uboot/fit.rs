@@ -339,7 +339,7 @@ impl Plan {
             .with("data", &payload)
             .text("type", "kernel")
             .text("arch", "arm64")
-            .text("os", "u-boot")
+            .text("os", "linux")
             .text("compression", "none")
             .with("load", &LOAD.to_be_bytes())
             .with("entry", &LOAD.to_be_bytes());

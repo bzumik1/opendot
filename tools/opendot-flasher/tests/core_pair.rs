@@ -116,6 +116,28 @@ fn refuses_a_file_that_changed_on_the_disk_after_the_check() {
     untouched(&bench);
 }
 
+#[test]
+fn a_pair_chosen_before_new_releases_had_to_name_linux_is_still_written() {
+    let bench = stages().from("attach-4");
+    let path = bench.session.join("session.json");
+    let mut session = fs::read_to_string(&path).unwrap();
+    let old = ["a", "b"].map(|slot| {
+        let old = fs::read(bench.base.join(format!("installed_{slot}.fit"))).unwrap();
+        let sum = sha(&fs::read(bench.base.join(format!("uboot_{slot}.fit"))).unwrap());
+        assert!(session.contains(&sum));
+        session = session.replace(&sum, &sha(&old));
+        fs::write(bench.session.join(format!("package/uboot_{slot}")), &old).unwrap();
+        old
+    });
+    fs::write(&path, session).unwrap();
+    let engine = bench.engine().unwrap();
+    bench.drive(&engine, None).unwrap();
+    assert_eq!(engine.snapshot().at, "forward/adopt");
+    for (name, old) in ["uboot_a", "uboot_b"].into_iter().zip(old) {
+        assert!(bench.volume(name).starts_with(&old), "{name}");
+    }
+}
+
 fn answer_after_the_cold_start(later: bool) {
     let bench = stages().from("fit-1");
     let engine = bench.engine().unwrap();

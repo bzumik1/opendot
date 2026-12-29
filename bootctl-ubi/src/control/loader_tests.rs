@@ -9,7 +9,7 @@ use bootctl::bl2::{Bl2Record, Phase, READ_LEN, RECORD_AT, RESERVES, select};
 use bootctl::identity::{hex, unhex};
 use bootctl::uboot_bundle::sample::{bl2, sign};
 use bootctl::uboot_bundle::{Manifest, READY, receipt};
-use bootctl::uboot_fit::sample::image;
+use bootctl::uboot_fit::sample::{image, with_os};
 use bootctl::uboot_fit::{Fit, LEB, SIZE, Stamp};
 use bootctl::uboot_ota::{BL2_COPIES, Flash, Guard, Held, Statement, TRIAL_LIMIT};
 
@@ -305,6 +305,36 @@ fn an_update_goes_from_the_bundle_to_a_commit_and_back_into_slot_a() {
     assert_eq!(confirm(&mut b), "ok\n");
     board.borrow_mut().boot(None);
     assert_eq!(guard(&board), "stable a");
+}
+
+#[test]
+fn installed_loaders_that_name_u_boot_as_their_os_are_replaced() {
+    let board = Board::new();
+    for loader in &mut board.borrow_mut().loaders {
+        *loader = with_os(loader, b"u-boot\0");
+    }
+    let old = board.borrow().loaders.clone();
+    let mut a = daemon("os", &board);
+    let seen = statement(&mut a);
+    let same = [(Slot::A, &build(0).a), (Slot::B, &build(0).b)];
+    for ((slot, image), old) in same.into_iter().zip(&old) {
+        assert!(old != image);
+        let want = Stamp::find(image).unwrap().id;
+        assert_eq!(*seen.status.held(slot), Held::of(slot, old));
+        assert!(matches!(seen.status.held(slot), Held::Loader { id, .. } if *id == want));
+    }
+    stage(&board, 1);
+    for (slot, new) in [(Slot::B, &build(1).b), (Slot::A, &build(1).a)] {
+        let mut bench = daemon("os", &board);
+        assert_eq!(bench.ask(try_loader(slot, 1), &[]), "ok\n");
+        assert!(board.borrow().loaders[usize::from(slot.index())] == *new);
+        board.borrow_mut().boot(None);
+        assert_eq!(guard(&board), format!("trial {slot}"));
+        let mut bench = daemon("os", &board);
+        assert_eq!(confirm(&mut bench), "ok\n");
+        board.borrow_mut().boot(None);
+        assert_eq!(guard(&board), format!("stable {slot}"));
+    }
 }
 
 #[test]

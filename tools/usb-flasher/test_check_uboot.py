@@ -101,6 +101,18 @@ class CheckUbootTest(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertIn("for both slots", result.stdout)
 
+    def test_refuses_a_new_pair_with_another_os_and_still_reads_each_half(self):
+        halves = pairs()
+        old = [halves["installed-a"], halves["installed-b"]]
+        for data in old:
+            result = self.check(data)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("build 0.5.0, sequence 5", result.stdout)
+        for images in (old, [old[0], halves["pair-b"]], [halves["pair-a"], old[1]]):
+            result = self.check(*images)
+            self.assertEqual(result.returncode, 1)
+            self.assertIn("names another os than linux", result.stderr)
+
     def test_refuses_two_loaders_that_are_no_pair(self):
         halves = pairs()
         same = halves["pair-a"]
