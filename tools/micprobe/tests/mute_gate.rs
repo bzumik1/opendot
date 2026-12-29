@@ -223,3 +223,32 @@ fn random_readings_never_release_audio_captured_while_not_safely_open() {
         );
     }
 }
+
+#[test]
+fn a_block_that_panics_does_not_shorten_the_delay() {
+    let policy = Policy {
+        open_hold: 0,
+        max_reading_age: 2,
+        assumed_switch_latency: 2,
+        suspect_zero_run: 100,
+        nonzero_while_muted: 100,
+    };
+    let mut gate = Gate::new(policy, vec![0, 1]);
+    let next = |gate: &mut Gate, value: i32| {
+        gate.observe(MuteReading::Unmuted);
+        let mut block = vec![vec![value], vec![value]];
+        gate.process(&mut block);
+        block[0][0]
+    };
+    for value in 1..=10 {
+        next(&mut gate, value);
+    }
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        gate.process(&mut [vec![777], vec![]]);
+    }));
+    assert!(panicked.is_err());
+    assert_eq!(
+        [11, 12, 13, 14].map(|v| next(&mut gate, v)),
+        [8, 9, 10, 777]
+    );
+}

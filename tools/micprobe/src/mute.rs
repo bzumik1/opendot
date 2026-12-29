@@ -1,5 +1,3 @@
-use std::collections::VecDeque;
-
 pub const SW_MUTE_DEVICE: usize = 0x0e;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,7 +105,8 @@ pub struct Gate {
     unmuted_since: Option<u64>,
     open: bool,
     state: Result<(), Closed>,
-    delay: Vec<VecDeque<i32>>,
+    delay: Vec<Box<[i32]>>,
+    oldest: usize,
     zero_run: usize,
     live_run: usize,
     suspect_reported: bool,
@@ -122,7 +121,7 @@ impl Gate {
     pub fn new(policy: Policy, mics: Vec<usize>) -> Gate {
         let delay = mics
             .iter()
-            .map(|_| VecDeque::from(vec![0; policy.retention()]))
+            .map(|_| vec![0; policy.retention()].into_boxed_slice())
             .collect();
         Gate {
             policy,
@@ -134,6 +133,7 @@ impl Gate {
             open: false,
             state: Err(Closed::NoReading),
             delay,
+            oldest: 0,
             zero_run: 0,
             live_run: 0,
             suspect_reported: false,
@@ -203,9 +203,7 @@ impl Gate {
     }
 
     fn close(&mut self, reason: Closed) {
-        for d in &mut self.delay {
-            d.iter_mut().for_each(|v| *v = 0);
-        }
+        self.wipe();
         self.closures += 1;
         if self.open {
             let retracted =
@@ -217,6 +215,13 @@ impl Gate {
             });
         }
         self.open = false;
+    }
+
+    fn wipe(&mut self) {
+        for line in &mut self.delay {
+            line.fill(0);
+            std::hint::black_box(line);
+        }
     }
 
     fn decide(&mut self) -> Result<(), Closed> {
@@ -260,6 +265,7 @@ impl Gate {
     #[allow(clippy::needless_range_loop)]
     pub fn process(&mut self, block: &mut [Vec<i32>]) {
         let n = self.mics.first().map_or(0, |&m| block[m].len());
+        let retention = self.policy.retention();
         for i in 0..n {
             if self.mics.iter().all(|&m| block[m][i] == 0) {
                 self.zero_run += 1;
@@ -281,10 +287,17 @@ impl Gate {
             }
             self.open = open;
             self.state = state;
-            for (k, &m) in self.mics.iter().enumerate() {
+            let oldest = self.oldest;
+            self.oldest = if oldest + 1 < retention {
+                oldest + 1
+            } else {
+                0
+            };
+            for (line, &m) in self.delay.iter_mut().zip(&self.mics) {
                 let input = if open { block[m][i] } else { 0 };
-                self.delay[k].push_back(input);
-                let delayed = self.delay[k].pop_front().unwrap_or(0);
+                let delayed = line
+                    .get_mut(oldest)
+                    .map_or(input, |slot| std::mem::replace(slot, input));
                 block[m][i] = if open { delayed } else { 0 };
             }
             if open {
@@ -292,5 +305,11 @@ impl Gate {
             }
             self.frame += 1;
         }
+    }
+}
+
+impl Drop for Gate {
+    fn drop(&mut self) {
+        self.wipe();
     }
 }
