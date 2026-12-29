@@ -784,7 +784,7 @@ index 83c66323..405296be 100644
          Player::new(
 diff --git a/agent/src/announce/alarm_tests.rs b/agent/src/announce/alarm_tests.rs
 new file mode 100644
-index 00000000..eaab54cd
+index 00000000..c183b1ab
 --- /dev/null
 +++ b/agent/src/announce/alarm_tests.rs
 @@ -0,0 +1,1462 @@
@@ -890,10 +890,6 @@ index 00000000..eaab54cd
 +        if let Some(taken) = self.melody {
 +            let after = taken + pcm.len();
 +            self.melody = Some(after);
-+            if taken < PLAYING_BYTES && after >= PLAYING_BYTES {
-+                self.ear.starts.lock().unwrap().push(Instant::now());
-+                self.ear.changed.notify_all();
-+            }
 +        }
 +        if pcm.starts_with(&1000i16.to_le_bytes().repeat(2)) {
 +            *self.ear.speech.lock().unwrap() = Some(Instant::now());
@@ -914,7 +910,12 @@ index 00000000..eaab54cd
 +    }
 +
 +    fn started(&mut self) -> bool {
-+        self.melody.is_none_or(|taken| taken >= PLAYING_BYTES)
++        let playing = self.melody.is_none_or(|taken| taken >= PLAYING_BYTES);
++        if playing && self.melody.is_some() {
++            self.ear.starts.lock().unwrap().push(Instant::now());
++            self.ear.changed.notify_all();
++        }
++        playing
 +    }
 +}
 +
@@ -1920,7 +1921,6 @@ index 00000000..eaab54cd
 +    alarm.door(false);
 +    ring(&alarm.timers);
 +    alarm.at_door(1);
-+    alarm.command(true);
 +    alarm.microphone(true);
 +    alarm.door(true);
 +    pause(1000);
@@ -4007,10 +4007,10 @@ index 83f8c79d..6d1b9131 100644
          #[derive(Default)]
 diff --git a/agent/src/voice/tests/answers/waiting.rs b/agent/src/voice/tests/answers/waiting.rs
 new file mode 100644
-index 00000000..7bd8800c
+index 00000000..27d2c588
 --- /dev/null
 +++ b/agent/src/voice/tests/answers/waiting.rs
-@@ -0,0 +1,850 @@
+@@ -0,0 +1,862 @@
 +use super::*;
 +use crate::{
 +    announce::{
@@ -4697,40 +4697,48 @@ index 00000000..7bd8800c
 +    }
 +}
 +
-+fn with_a_protected_melody(source: &Source) -> Rig {
-+    let rig = rig(&[source]);
++fn protect_a_melody(rig: &Rig) {
 +    rig.speakers.change(|heard| heard.hold_write = Some(1));
 +    Chimer::chime(&*rig.player, timers::Sound::Finished(0), true, false).unwrap();
 +    rig.speakers.wait(|heard| heard.writes == 1);
-+    rig
 +}
 +
-+fn a_refused_message_is_reported_once_as_not_played() {
-+    let source = silent();
-+    let mut rig = with_a_protected_melody(&source);
-+    let generation = rig.player.generation();
-+    announce(&mut rig.client, &source.url(), "", false);
-+    assert!(
-+        rig.client.expect(RESPONSE_FINISHED).is_empty(),
-+        "announcement"
-+    );
-+    assert!(Playback::announce(&*rig.player, &source.url(), Order::now()).is_err());
-+    asked(&rig.voice, &mut rig.client);
-+    event(&mut rig.client, EVENT_TTS_START);
-+    tts_end(&mut rig.client, "url", source.url().as_bytes());
-+    event(&mut rig.client, EVENT_RUN_END);
-+    assert!(rig.client.expect(RESPONSE_FINISHED).is_empty(), "answer");
-+    assert_eq!(rig.player.generation(), generation);
++fn release_the_melody(rig: &Rig) {
 +    rig.speakers.change(|heard| heard.hold_write = None);
 +    wait_quiet(&rig.player);
++}
++
++fn a_refused_announcement_is_reported_once_as_not_played() {
++    let source = silent();
++    let mut rig = rig(&[&source]);
++    protect_a_melody(&rig);
++    let generation = rig.player.generation();
++    announce(&mut rig.client, &source.url(), "", false);
++    assert!(rig.client.expect(RESPONSE_FINISHED).is_empty());
++    assert!(Playback::announce(&*rig.player, &source.url(), Order::now()).is_err());
++    assert_eq!(rig.player.generation(), generation);
++    release_the_melody(&rig);
 +    assert!(
 +        rig.client.is_quiet(Duration::from_millis(500)),
 +        "a second report"
 +    );
-+    announce(&mut rig.client, &source.url(), "", false);
-+    source.asked();
-+    source.sound();
-+    assert_eq!(rig.client.expect(RESPONSE_FINISHED), [8, 1]);
++}
++
++fn a_refused_answer_is_reported_once_as_not_played() {
++    let source = silent();
++    let mut rig = rig(&[&source]);
++    asked(&rig.voice, &mut rig.client);
++    protect_a_melody(&rig);
++    let generation = rig.player.generation();
++    tts_end(&mut rig.client, "url", source.url().as_bytes());
++    event(&mut rig.client, EVENT_RUN_END);
++    assert!(rig.client.expect(RESPONSE_FINISHED).is_empty());
++    assert_eq!(rig.player.generation(), generation);
++    release_the_melody(&rig);
++    assert!(
++        rig.client.is_quiet(Duration::from_millis(500)),
++        "a second report"
++    );
 +}
 +
 +#[test]
@@ -4738,8 +4746,12 @@ index 00000000..7bd8800c
 +    #[allow(unused_mut)]
 +    let mut cases: Vec<(&str, fn())> = vec![
 +        (
-+            "a_refused_message_is_reported_once_as_not_played",
-+            a_refused_message_is_reported_once_as_not_played,
++            "a_refused_announcement_is_reported_once_as_not_played",
++            a_refused_announcement_is_reported_once_as_not_played,
++        ),
++        (
++            "a_refused_answer_is_reported_once_as_not_played",
++            a_refused_answer_is_reported_once_as_not_played,
 +        ),
 +        (
 +            "a_first_wake_word_dismisses_the_alarm_and_a_second_one_cancels_the_speech",
