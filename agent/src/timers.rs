@@ -1,5 +1,5 @@
 use crate::{
-    proto::{Fields, FrameError, Value},
+    proto::{Fields, FrameError, Message, Value},
     timer_state::{Rang, Saved, Snapshot, Store},
 };
 use std::{
@@ -11,6 +11,9 @@ use std::{
 
 pub const FEATURE: u64 = 8;
 pub const EVENT: u32 = 115;
+pub const LIST_BUTTON_RESPONSE: u32 = 61;
+pub const BUTTON_COMMAND_REQUEST: u32 = 62;
+pub const BUTTON_OBJECT_ID: &str = "dismiss_ringing_timers_and_alarms";
 pub const MAX_TIMERS: usize = 32;
 pub const MAX_RINGING: usize = 32;
 pub const MAX_ID_BYTES: usize = 64;
@@ -77,6 +80,28 @@ pub fn clean_name(name: &str) -> String {
         .filter(|c| !c.is_control())
         .take(MAX_NAME_CHARS)
         .collect()
+}
+
+pub fn button_entity(key: u32) -> Vec<u8> {
+    Message::default()
+        .string(1, BUTTON_OBJECT_ID)
+        .fixed32(2, key)
+        .string(3, "Dismiss ringing timers and alarms")
+        .string(5, "mdi:timer-off-outline")
+        .into_bytes()
+}
+
+pub fn decode_press(payload: &[u8]) -> Result<(u32, u64), FrameError> {
+    let (mut key, mut device) = (0, 0);
+    for field in Fields::new(payload) {
+        match field? {
+            (1, Value::Fixed32(value)) => key = value,
+            (2, Value::Varint(value)) => device = value,
+            (1..=2, _) => return Err(FrameError::WireType),
+            _ => {}
+        }
+    }
+    Ok((key, device))
 }
 
 pub fn decode(payload: &[u8]) -> Result<Result<Event, &'static str>, FrameError> {
@@ -450,6 +475,7 @@ pub enum Dismissal {
     #[cfg_attr(not(feature = "simulated-voice-input"), allow(dead_code))]
     WakeWord,
     Console,
+    Button,
 }
 
 impl Dismissal {
@@ -458,11 +484,16 @@ impl Dismissal {
             Self::Action => "the Action button",
             Self::WakeWord => "the wake word",
             Self::Console => "a command",
+            Self::Button => "the button in Home Assistant",
         }
     }
 
     fn needs_notice(self) -> bool {
         matches!(self, Self::Action | Self::WakeWord)
+    }
+
+    fn acknowledged(self) -> bool {
+        self != Self::Button
     }
 }
 
@@ -802,7 +833,9 @@ impl Timers {
             return false;
         }
         let hushed = state.mute();
-        state.cue(Sound::Ack, ACK_LIFE, Instant::now());
+        if by.acknowledged() {
+            state.cue(Sound::Ack, ACK_LIFE, Instant::now());
+        }
         drop(state);
         self.changed.notify_all();
         self.hush(hushed);

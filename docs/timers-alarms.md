@@ -33,6 +33,8 @@ Checked against Home Assistant 2026.12.2 and the aioesphomeapi 46.30.0 it pins. 
 
 A refused event is logged and changes nothing. A message that is not valid protobuf closes the connection, as with every other voice message. The agent sends nothing back, because the protocol has no message for it: **a dismissal on the device does not reach Home Assistant**, which already counts the timer as finished.
 
+With `--timers` the agent also lists a button, `Dismiss ringing timers and alarms` (object id `dismiss_ringing_timers_and_alarms`, key FNV-1 of it, icon `mdi:timer-off-outline`), with `ListEntitiesButtonResponse` (61). A press arrives as `ButtonCommandRequest` (62) with the key in field 1. A command with another key or a device in field 2 is ignored, and one that is not valid protobuf closes the connection.
+
 | Event | Effect |
 |---|---|
 | started | adds the timer, or replaces the one with this identifier; short rising cue |
@@ -91,11 +93,14 @@ One dismissal silences every timer that rings and leaves the running ones alone.
 | Action button | with the mute off. The press only silences and starts no Assist run. If a run is active, the first press ends that run |
 | wake word | with the mute off and Home Assistant connected, in the pauses of the melody, because the input is closed while the output plays |
 | console `dismiss` or `stop` | always |
+| the button **Dismiss ringing timers and alarms** in Home Assistant | always, also while the microphones are muted, without a sound. It does nothing if nothing rings. This version has no wall-clock alarms, so what it silences are finished timers |
 | cancelling the timer in Home Assistant | for this one timer |
 | muting the microphones | silences at once; an unmute within the five minutes makes it ring again |
 | nobody | **each timer stops by itself after 5 minutes**, with sounds or without |
 
 **Stopping the media player does not dismiss.** `media_player.media_stop` ends music, a spoken answer or an announcement, and the ringing timer keeps ringing. The agent cannot tell whether a person or an automation sent it, and Music Assistant sends it on its own.
+
+**If an automation of yours ends an alarm with `media_player.media_stop`,** change it to press the button (`button.press` on the device's `Dismiss ringing timers and alarms`).
 
 A tap on the top does not dismiss a timer yet ([below](#not-connected-yet)).
 
