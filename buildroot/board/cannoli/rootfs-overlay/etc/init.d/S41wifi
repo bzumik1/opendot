@@ -133,7 +133,7 @@ look() {
 		wpa_state) seen=$value ;;
 		esac
 	done << EOF
-$(wpa status)
+$(exec 9>&-; wpa status)
 EOF
 	case $seen in
 	"") link=unknown ;;
@@ -237,7 +237,7 @@ forget_next() {
 	for one in $left; do
 		[ "$one" = "$1" ] || rest="$rest $one"
 	done
-	if [ "$(wpa set_network "$1" scan_ssid 0)" = OK ]; then
+	if [ "$(exec 9>&-; wpa set_network "$1" scan_ssid 0)" = OK ]; then
 		left=$rest
 		pause=1
 	else
@@ -245,27 +245,44 @@ forget_next() {
 	fi
 }
 
+improv_busy() {
+	for marker in improv-restore improv-publish; do
+		[ ! -e "$RUN/$marker" ] && [ ! -L "$RUN/$marker" ] || return 0
+	done
+	return 1
+}
+
+forget_step() {
+	flock -n 9 && ! improv_busy || return 0
+	look
+	case $link in
+	own | fallback) ;;
+	*) return 0 ;;
+	esac
+	[ "$(sources)" = "$before" ] || { over=replaced; return 0; }
+	case " $added " in
+	*" $id "*) keep=$id ;;
+	*) keep=none ;;
+	esac
+	[ "$filed" = "$keep" ] || { build_conf "$kept" "$keep" && filed=$keep && before=$(sources); }
+	[ "$filed" != "$keep" ] || forget_next || over=done
+}
+
 forget_names() {
 	mv "$CONNECT_PID" "$NAMES_PID" 2> /dev/null
 	before=$(sources)
 	filed=
 	left=$added
-	while :; do
+	over=
+	while [ -z "$over" ]; do
 		pause=5
 		look
 		case $link in
-		own | fallback)
-			[ "$(sources)" = "$before" ] || return 0
-			case " $added " in
-			*" $id "*) keep=$id ;;
-			*) keep=none ;;
-			esac
-			[ "$filed" = "$keep" ] || { build_conf "$kept" "$keep" && filed=$keep && before=$(sources); }
-			[ "$filed" != "$keep" ] || forget_next || break
-			;;
+		own | fallback) forget_step 9>> "$RUN/recover.lock" ;;
 		esac
-		sleep "$pause"
+		[ -n "$over" ] || sleep "$pause"
 	done
+	[ "$over" = done ] || return 0
 	log "names of networks that are not connected are no longer sent"
 }
 
