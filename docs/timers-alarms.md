@@ -85,7 +85,7 @@ What happens when the output is in use:
 Two rules hold for a due alarm:
 
 1. A due alarm waits at most 2 s for speech without sound, counted from the later of the time it is due and the last moment a live command without speech, an open microphone or sounding speech held it back. It then starts within 2.5 s of that moment. Silent messages and the agent's own cue never move that moment. After 30 s from the time due, only an open microphone holds the alarm.
-2. New speech cuts a ringing melody. The next pass follows rule 1.
+2. New speech cuts a melody that can be heard. The next pass follows rule 1.
 
 In detail:
 
@@ -96,11 +96,17 @@ In detail:
 - A chime that Home Assistant sends ahead of a message is real speech and holds the alarm while it sounds. The message behind it is silent again once the chime has ended, and gets about 2 s.
 - The 30 s belong to each pass, not to the timer. New speech cuts the melody of an alarm that has rung for more than 30 s, and the next pass has its own time due and its own 30 s.
 - Muting and unmuting starts a new pass with a new time due. A second timer that ends changes nothing.
+- A pass counts only once the output plays it. The hardware output starts after about 80 ms of sound, and everything written before that is dropped unheard when something else takes the output.
+- A message that replaces a melody nobody has heard does not move the pass: the same melody is tried again, with the same time due.
+- From the deadline of the pass until the melody plays, a new message is refused and cuts nothing. A melody that starts because of 5 s of silence or because 30 s have passed refuses messages from its acceptance.
 
 Known limits:
 
 - Speech that needs more than about 2 s for its first sound loses to a due alarm: it is not heard, and an announcement or answer is reported as not played.
 - After a command the alarm can start up to 2.5 s after the command's last step.
+- A message, also a very short one, that is still silent when an overdue alarm starts, or that arrives before that alarm is heard, is not played. Home Assistant gets "not played" for an announcement or an answer.
+- A melody that is cut right after its start counts as rung.
+- The 2.5 s assume an output that works.
 - Speech whose first sound comes after more than 5 s sounds. An alarm that becomes due while it sounds waits for it as for any other speech, up to 30 s from the time due.
 - While speech waits for its first sound, the wake word can also dismiss a timer that has ended and not sounded yet. Then no command starts and the speech goes on waiting.
 
