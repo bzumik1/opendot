@@ -170,7 +170,7 @@ if [ "$SATELLITE" = 1 ]; then
 		echo "post-build: OPENDOT_SATELLITE requires OpenDot U-Boot, incompatible with the stock loader" >&2
 		exit 1
 	fi
-	if ! grep -q "^BR2_LINUX_KERNEL_CONFIG_FRAGMENT_FILES=.* $MUTE_FRAGMENT\"\$" "$BR2_CONFIG"; then
+	if ! grep -q "^BR2_LINUX_KERNEL_CONFIG_FRAGMENT_FILES=.*[\" ]${MUTE_FRAGMENT}[ \"]" "$BR2_CONFIG"; then
 		echo "post-build: OPENDOT_SATELLITE needs the kernel's mute diagnostics, but $MUTE_FRAGMENT is not in BR2_LINUX_KERNEL_CONFIG_FRAGMENT_FILES; build with tools/build-image.sh" >&2
 		exit 1
 	fi
