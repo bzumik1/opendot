@@ -16,7 +16,7 @@ Recordings contain voices and everything said in the room. Keep the words, the l
 
 ## The words
 
-Make a folder `words/` with two WAV files for every voice, `VOICE-stop.wav` ("stop") and `VOICE-alexa-stop.wav` ("Alexa, stop"), all at one sample rate. 16 kHz keeps the files small. Use voices that were not used to choose the cutoffs, at least eight of them: with fewer, `compare` gives no verdict on recall or latency.
+Make a folder `words/` with two WAV files for every voice, `VOICE-stop.wav` ("stop") and `VOICE-alexa-stop.wav` ("Alexa, stop"), all at one sample rate. 16 kHz keeps the files small. A word may last 2.3 s and a file 7 s: with a longer one no stop after the first word could be shown. Use voices that were not used to choose the cutoffs, at least eight of them: with fewer, `compare` gives no verdict on recall or latency. One voice is one person: the same recording under two names is refused, but the tool cannot tell that two different recordings are of the same person. Do not count anyone twice.
 
 ## Making the plan
 
@@ -97,14 +97,14 @@ python3 -I $T read --plan plan/plan.json --recordings recordings --out results.c
 python3 -I $T compare --plan plan/plan.json --results results.csv --levels levels.json --false-stops false-stops.csv
 ```
 
-`read` may be run on part of the recordings, and several result files may be given to `compare` after one `--results`, as long as no recording is in two of them. It does not overwrite a file.
+`read` may be run on part of the recordings, and several result files may be given to `compare` after one `--results`, as long as no recording is in two of them. `--results`, `--levels` and `--false-stops` may each be given once. A line with more or fewer fields than columns, a column named twice and a name that is twice in the JSON are refused. `read` does not overwrite a file.
 
 | `status` | Meaning |
 |---|---|
 | `stopped` | the sound ended within 6 s of the word, and 4 s of quiet followed; `attempt` says after which of the two words |
 | `not_stopped` | it did not |
 | `silent_before` | the device was not sounding when the chirp came; the trial does not count |
-| `attempt_unclear` | the sound was last heard before the second word, but the 4 s of quiet that prove it were complete only after that word began: it may have stopped after the first word, or only paused and then stopped under the second. The trial counts as missing, for neither attempt |
+| `attempt_unclear` | the sound was last heard before the second word, but the 4 s of quiet that prove it were complete only after that word began, wherever in the 7 s between the two words it was last heard: it may have stopped after the first word, or only paused and then stopped under the second. The trial counts as missing, for neither attempt |
 | `incomplete` | the recording ends too early |
 | `not_found` | the chirp was not found |
 
@@ -120,15 +120,15 @@ python3 -I $T compare --plan plan/plan.json --results results.csv --levels level
 | `not enough data` | neither, or too few trials | not shown |
 
 - **Recall** is judged on pairs, on the first attempt and on one of two, against whichever stock phrase did better. The margin is 5 points.
-- **Latency**: the 95th percentile at most 0.7 s, and OpenDot's median not above the stock Echo's median by more than 0.1 s. Both need 60 stops. The row `median minus stock's median` is the median latency of OpenDot's stops minus that of stock's, each over its own stops in the valid pairs; it is not the median of the differences within pairs. Its interval resamples whole pairs and voices and takes both medians anew each time.
+- **Latency**: the 95th percentile at most 0.7 s, and OpenDot's median not above the stock Echo's median by more than 0.1 s. Both need 60 stops. The row `median minus stock's median` is the median latency of OpenDot's stops minus that of stock's, each over its own stops in the valid pairs; it is not the median of the differences within pairs. Its interval resamples whole pairs and voices and takes both medians anew each time. It is computed and printed in ms, and compared with the 100 ms before rounding, so 100.5 ms is not within the margin.
 - **False stops**: an exact Poisson limit, per hour, and the smallest [hours](#false-stops). For `alarm-self` and `playback-self`, `at-least-as-good` also needs zero OpenDot events.
 - **Levels**: a sound whose levels are not equal or not finite numbers gets no verdict.
 - **Controls**: a sound gets no verdict unless every one of its planned trials without a word is there and valid (`stopped` or `not_stopped`), or when the sound ended on its own in one of them.
 - **Valid pairs**: a sound needs 95 % of its planned pairs valid for recall and for latency, from at least eight voices.
 - **Missing pairs**: `at-least-as-good` must still hold when every missing or invalid planned pair counts as "OpenDot failed, stock obeyed", against both stock phrases. `worse` must still hold when each counts the other way round. Otherwise the result is `not enough data`. The numbers in the table are those of the valid pairs.
 - **Missing stops**: for the 95th percentile, a planned OpenDot trial without a stop, missing or invalid ones included, counts as infinitely slow towards `at-least-as-good`. So with 200 pairs that verdict allows at most about 4 trials without a stop. For the two medians, towards `at-least-as-good` every planned pair without an OpenDot stop counts as infinitely slow on OpenDot and every one without a stock stop as infinitely fast on stock; a missing pair is both. Towards `worse` it is the other way round. Towards `worse` for the 95th percentile a missing trial counts as infinitely fast.
-- **Results** are checked against the plan: a row whose device, phrase, sound, distance, level, voice, pair or control differs, a row that is there twice, an unknown status, an attempt other than 1 or 2, or a stop without finite latencies ends `compare` with an error. So do latencies that `read` cannot give for that word: either one value from 0.3 s to the end of the 6 s window (after the first word also no later than 4 s of quiet before the second allow), or the range from minus the word's length to 0.3 s. A row that is not `stopped` has no attempt and no latency.
-- **The plan** is checked when it is loaded: every pair once on each device and phrase, with the same sound, distance, level and voice, the declared number of pairs, one trial without a word in every block, and complete entries. Anything else is refused.
+- **Results** are checked against the plan: a row whose device, phrase, sound, distance, level, voice, pair or control differs, a row that is there twice, an unknown status, an attempt other than 1 or 2, or a stop without finite latencies ends `compare` with an error. So do latencies that `read` cannot give for that word: either one value from 0.305 s to the end of the 6 s window (after the first word also no later than 4 s of quiet before the second allow), or the range from minus the word's length to 0.3 s. A row that is not `stopped` has no attempt and no latency.
+- **The plan** is checked when it is loaded: every pair once on each device and phrase, with the same sound, distance, level and voice, the declared number of pairs, one trial without a word in every block, complete entries, trials that follow each other without overlapping, both words 7 s apart, one word with the same times everywhere, and the hashes of both recordings of every voice, none of them shared. Anything else is refused.
 
 ## The intervals
 

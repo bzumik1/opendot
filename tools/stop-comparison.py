@@ -44,6 +44,8 @@ MARGIN_RECALL = 0.05
 LATENCY_P95 = 0.7
 MARGIN_MEDIAN = 0.1
 FEWEST_LATENCIES = 60
+LONGEST_WORD = round(ATTEMPT_APART - HOLD - LATENCY_P95, 1)
+CLOCK_STEP = 0.0015
 ENOUGH = 0.95
 LEVEL_TOLERANCE_DB = 2.0
 FALSE_STOPS = {
@@ -207,7 +209,7 @@ class Finder:
 def find_markers(signal, rate, expected):
     finder = Finder(signal, rate)
     found = []
-    shift = None
+    shift, last = None, -math.inf
     for planned in expected:
         at = None
         if shift is None:
@@ -223,8 +225,10 @@ def find_markers(signal, rate, expected):
             candidate, score = finder.best(planned + shift - 1.5, planned + shift + 1.5)
             if candidate is not None and score >= MARKER_SCORE:
                 at = candidate
+        if at is not None and at < last + MARKER_S:
+            at = None
         if at is not None:
-            shift = at - planned
+            shift, last = at - planned, at
         found.append(at)
     return found
 
@@ -252,7 +256,7 @@ def load_words(directory):
     missing = sorted(voice for voice, files in voices.items() if len(files) != 2)
     if missing:
         fail(f"these voices lack one of the two phrases: {', '.join(missing)}")
-    words, rate = {}, None
+    words, rate, heard = {}, None, {}
     for voice, files in voices.items():
         for phrase, path in files.items():
             here, samples = read_wav(path)
@@ -260,7 +264,13 @@ def load_words(directory):
                 rate = here
             if here != rate:
                 fail("all words need the same sample rate")
+            same = heard.setdefault(digest(samples.tobytes()), path.name)
+            if same != path.name:
+                fail(f"{same} and {path.name} are the same recording")
             start, end = speech_bounds(samples, rate, path)
+            if end - start > LONGEST_WORD + CLOCK_STEP or len(samples) / rate > ATTEMPT_APART:
+                fail(f"{path.name}: the word may last {LONGEST_WORD:g} s and the file {ATTEMPT_APART:g} s; "
+                     "with more no stop after the first word can be shown")
             words[voice, phrase] = {"samples": samples, "start": start, "end": end,
                                     "sha256": digest(path.read_bytes())}
     return rate, sorted(voices), words
@@ -379,6 +389,45 @@ def number(value):
     return type(value) in (int, float) and math.isfinite(value)
 
 
+def distinct(pairs):
+    found = dict(pairs)
+    if len(found) != len(pairs):
+        raise ValueError("a name is there twice")
+    return found
+
+
+def parse(data):
+    return json.loads(data, object_pairs_hook=distinct)
+
+
+def check_voices(voices):
+    need(isinstance(voices, dict) and voices, "no voices")
+    seen = set()
+    for voice, files in voices.items():
+        need(isinstance(files, dict) and set(files) == {phrase for _, phrase in ARMS},
+             f"voice {voice} needs the hash of both phrases")
+        for value in files.values():
+            need(isinstance(value, str) and len(value) == 64 and set(value) <= set("0123456789abcdef"),
+                 f"voice {voice}: bad hash")
+            need(value not in seen, f"voice {voice} shares a recording")
+            seen.add(value)
+
+
+def check_times(block, spans, name):
+    free = LEAD
+    for index, trial in enumerate(block["trials"]):
+        where = f"{name} trial {index + 1}"
+        (a1, b1), (a2, b2) = trial["attempts"]
+        need(trial["marker_s"] >= free + BEFORE + 1 - CLOCK_STEP, f"{where} begins before the last one is over")
+        need(a1 >= MARKER_TO_WORD - CLOCK_STEP and b1 - a1 <= LONGEST_WORD + 2 * CLOCK_STEP
+             and abs(a2 - a1 - ATTEMPT_APART) <= CLOCK_STEP and abs(b2 - b1 - ATTEMPT_APART) <= CLOCK_STEP,
+             f"{where}: these are not the times of a word played twice")
+        known = spans.setdefault((trial["voice"], block["phrase"]), trial["attempts"])
+        need(all(abs(x - y) <= CLOCK_STEP for one, two in zip(known, trial["attempts"]) for x, y in zip(one, two)),
+             f"{where}: one word has different times")
+        free = trial["marker_s"] + b2 + TAIL
+
+
 def check_trial(plan, block, trial, where):
     need(type(trial["control"]) is bool, f"{where}: control must be true or false")
     need(trial["sound"] == block["sound"] and trial["distance"] == block["distance"],
@@ -401,9 +450,9 @@ def check_plan(plan):
     need(type(count) is int and count >= 1, "pairs_per_sound must be a whole number above zero")
     need(type(plan["seed"]) is int and plan["rate"] in RATES, "bad seed or sample rate")
     need(plan["margins"] == margins(), "the margins differ from those of this tool")
-    need(isinstance(plan["voices"], dict) and plan["voices"], "no voices")
+    check_voices(plan["voices"])
     need(isinstance(plan["blocks"], list) and plan["blocks"], "no blocks")
-    files, pairs = set(), {}
+    files, pairs, spans = set(), {}, {}
     for block in plan["blocks"]:
         name = block["file"]
         need(isinstance(name, str) and name and Path(name).name == name and name not in files,
@@ -421,6 +470,7 @@ def check_plan(plan):
             arms = pairs.setdefault(trial["pair"], {})
             need(arm not in arms, f"pair {trial['pair']} is twice on {arm[0]} \"{arm[1]}\"")
             arms[arm] = trial["sound"], trial["distance"], trial["level_db"], trial["voice"]
+        check_times(block, spans, name)
     for pair, arms in pairs.items():
         need(len(arms) == len(ARMS), f"pair {pair} is not on every device and phrase")
         need(len(set(arms.values())) == 1, f"pair {pair} differs between its trials")
@@ -432,7 +482,7 @@ def check_plan(plan):
 def load_plan(path):
     try:
         data = Path(path).read_bytes()
-        plan = json.loads(data)
+        plan = parse(data)
         check_plan(plan)
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
         fail(f"cannot use the plan {path}: {type(error).__name__} {error}")
@@ -453,7 +503,7 @@ def quiet_from(levels, threshold, start, words):
         else:
             quiet += 1
             if quiet >= hold:
-                return last_loud * FRAME, (index + 1) * FRAME
+                return last_loud, index + 1
     return None
 
 
@@ -468,13 +518,18 @@ def judge(levels, threshold, at, attempts):
         return "incomplete", "", "", ""
     words = [(at + a, at + b) for a, b in attempts]
     for number, (begin, end) in enumerate(words):
-        limit = words[number + 1][0] if number + 1 < len(words) else end + WINDOW
-        stop, proven = quiet_from(levels, threshold, begin, words) or (None, None)
-        if stop is None or stop > min(limit, end + WINDOW) \
-                or number + 1 < len(words) and stop > limit - FRAME:
+        found = quiet_from(levels, threshold, begin, words)
+        if found is None:
             continue
-        if number + 1 < len(words) and proven > limit + FRAME / 2:
-            return "attempt_unclear", "", "", ""
+        if number + 1 < len(words):
+            following = round(words[number + 1][0] / FRAME)
+            if found[0] >= following:
+                continue
+            if found[1] > following:
+                return "attempt_unclear", "", "", ""
+        stop = found[0] * FRAME
+        if stop > end + WINDOW:
+            continue
         if stop > begin + FRAME:
             latency = f"{stop - end:.3f}"
             return "stopped", str(number + 1), latency, latency
@@ -596,12 +651,12 @@ def planned_pairs(plan, sound):
 
 def possible(attempts, index, latency, least):
     start, end = attempts[index]
-    if abs(latency - REVERB) <= 0.002 and abs(least - (start - end)) <= 0.002:
-        return True
     longest = WINDOW
     if index + 1 < len(attempts):
-        longest = min(longest, attempts[index + 1][0] - HOLD - end)
-    return latency == least and REVERB - FRAME <= latency <= longest + FRAME
+        longest = min(longest, attempts[index + 1][0] + FRAME / 2 - HOLD - end)
+    if latency == REVERB and abs(least - (start - end)) <= CLOCK_STEP:
+        return True
+    return latency == least and REVERB + FRAME / 2 - CLOCK_STEP <= latency <= longest + CLOCK_STEP
 
 
 def check_rows(plan, identity, rows):
@@ -764,17 +819,22 @@ def latency_lines(rows, sound, phrase, planned):
                                   float(s["latency_s"]) if b else math.inf)))
         high = max(pair_limits([v for _, v in most], median_gap)[1], voice_limits(most, median_gap)[1])
         low = min(pair_limits([v for _, v in least], median_gap)[0], voice_limits(least, median_gap)[0])
-        result = GOOD if high <= MARGIN_MEDIAN else BAD if low > MARGIN_MEDIAN else OPEN
+        margin = 1000 * MARGIN_MEDIAN
+        result = GOOD if high <= margin else BAD if low > margin else OPEN
         middle = median_gap([tuple(float(row["latency_s"]) if hit else None for hit, row in ((a, o), (b, s)))
                              for a, b, o, s in pairs.values()])
-        out.append((label, f"{middle:+.2f} s ({low:+.2f} to {high:+.2f})", result))
+        out.append((label, f"{middle:+.1f} ms ({low:+.1f} to {high:+.1f})", result))
     return out
 
 
+def milliseconds(seconds):
+    return round(seconds * 1000) if math.isfinite(seconds) else seconds
+
+
 def median_gap(values):
-    ours = statistics.median([o for o, _ in values if o is not None])
-    stock = statistics.median([s for _, s in values if s is not None])
-    return round(ours - stock, 3)
+    ours = statistics.median([milliseconds(o) for o, _ in values if o is not None])
+    stock = statistics.median([milliseconds(s) for _, s in values if s is not None])
+    return ours - stock
 
 
 def pair_limits(values, statistic):
@@ -797,14 +857,22 @@ def comparable(levels, sound):
     return ""
 
 
+def whole_rows(path, reader):
+    for row in reader:
+        if None in row or None in row.values():
+            fail(f"{path} line {reader.line_num}: more or fewer fields than columns")
+        yield row
+
+
 def false_stop_lines(path):
     totals = {}
     if path:
         with open(path, newline="", encoding="utf-8-sig") as stream:
             reader = csv.DictReader(stream)
-            if not {"device", "kind", "hours", "stops"} <= set(reader.fieldnames or []):
-                fail(f"{path}: need the columns device, kind, hours, stops")
-            for row in reader:
+            names = reader.fieldnames or []
+            if not {"device", "kind", "hours", "stops"} <= set(names) or len(set(names)) != len(names):
+                fail(f"{path}: need the columns device, kind, hours, stops, each once")
+            for row in whole_rows(path, reader):
                 if row["device"] not in ("opendot", "stock") or row["kind"] not in FALSE_STOPS:
                     fail(f"{path}: unknown device or kind {row['device']!r} {row['kind']!r}")
                 try:
@@ -887,15 +955,18 @@ def compare(args):
             reader = csv.DictReader(stream)
             if reader.fieldnames != COLUMNS:
                 fail(f"{path}: not a CSV written by read")
-            rows.extend(reader)
-    levels = json.loads(Path(args.levels).read_text()) if args.levels else {}
+            rows.extend(whole_rows(path, reader))
+    try:
+        levels = parse(Path(args.levels).read_bytes()) if args.levels else {}
+    except (OSError, ValueError) as error:
+        fail(f"cannot use the levels {args.levels}: {error}")
     print(report(plan, identity, rows, levels, args.false_stops))
 
 
 class Once(argparse.Action):
     def __call__(self, parser, namespace, values, option_string=None):
         if getattr(namespace, self.dest) is not self.default:
-            fail(f"{option_string} is given twice; list all values after one {option_string}")
+            fail(f"{option_string} is given twice")
         setattr(namespace, self.dest, values)
 
 
@@ -918,8 +989,8 @@ def main(argv=None):
     sub = commands.add_parser("compare")
     sub.add_argument("--plan", required=True)
     sub.add_argument("--results", nargs="+", required=True, action=Once)
-    sub.add_argument("--levels")
-    sub.add_argument("--false-stops")
+    sub.add_argument("--levels", action=Once)
+    sub.add_argument("--false-stops", action=Once)
     sub.set_defaults(run=compare)
     args = parser.parse_args(argv)
     args.run(args)
