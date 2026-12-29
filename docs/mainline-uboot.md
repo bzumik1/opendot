@@ -476,7 +476,7 @@ Register values are `0x%08x`, and a triple is three of them separated by spaces,
 - A page in Chrome sent only the greeting of the download protocol, `A0 0A 50 05`, one byte at a time, and got `5F F5 AF FA`. Then it closed the port and sent no image. This was right in 3 of 3 cold starts, and complete 0.51 to 0.63 s after the port appeared.
 - After that BL2 stayed on USB: 98.8 s, 152.2 s, and at least 92.4 s in the third start, where the watch ended first. The port did not come back by itself. The first two ended after the page had asked for the power to be cut; the watch sees only that the port is gone, not why.
 - **Before, this was open.** From reading BL2, two outcomes looked possible: BL2 waits without a time limit of its own [S], or the watchdog that BL2 arms ends the wait after about 30 to 60 s [A]. The run fits the first. It gives no upper limit, because nobody waited longer than 152 s.
-- **What follows for a loader:** the greeting has to fit into the window, the image does not. An Echo that was greeted and then left alone does not start by itself in this time; it needs a power cut.
+- **What follows for a loader:** the greeting has to fit into the window. The image probably does not, but no image was sent after a pause. An Echo that was greeted and then left alone does not start by itself in this time; it needs a power cut.
 - **Not shown:** whether BL2 still takes an image after such a pause, whether the first byte of the greeting is already enough to hold it, and any other Echo.
 
 **Run 1, 2026-12-18 [P].** `u-boot-phase1-usb.bin` from commit `434fbf4`, started from RAM on the USB test unit and watched from the Apple Silicon Mac of the bench notes:

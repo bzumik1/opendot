@@ -116,7 +116,7 @@ Safari and phones cannot do it, and the page says what to open instead. The one 
 
 ### Allow the Echo in Chrome on a Mac in advance
 
-**Status: measured with a test page on one Echo. The page of this repository does not offer the file yet.**
+**Status: measured with a test page on one Echo. The page of this repository does not offer the file yet.** An unsigned file is meant only for testers who know what it is, and the way by hand stays next to it. For everybody else it has to be signed first.
 
 Chrome has a setting that lets one web address use one kind of USB serial device without a question: [`SerialAllowUsbDevicesForUrls`](https://chromeenterprise.google/policies/serial-allow-usb-devices-for-urls/). Companies set it for their computers. On a Mac a person can set it for themselves with a small configuration profile, a file that ends in `.mobileconfig`. The page may then open the port of the Echo as soon as it appears. Nobody has to click within a second, and it does not matter that the Echo has no USB serial number.
 
@@ -126,12 +126,12 @@ Chrome has a setting that lets one web address use one kind of USB serial device
 |---|---|---|
 | `PayloadType` of the inner part | `com.google.Chrome` | only Chrome reads it |
 | `SerialAllowUsbDevicesForUrls` → `urls` | the exact address of the page | no other page gets anything. Scheme, host and port must match |
-| `SerialAllowUsbDevicesForUrls` → `devices` | vendor 3725, product 8192, which is `0e8d:2000` | the port that BL2 shows at power-on. The number is not special to the Echo: another device with a MediaTek preloader can use it too |
+| `SerialAllowUsbDevicesForUrls` → `devices` | vendor 3725, product 8192, which is `0e8d:2000` | the port that BL2 shows at power-on. This is MediaTek's general number for its loader, and phones use it too. The file does not name one Echo |
 | `PayloadScope` | `User` | only the person who installs it, not the whole Mac |
 | `PayloadRemovalDisallowed` | `false` | the person can delete it at any time |
-| [`DurationUntilRemoval`](https://developer.apple.com/documentation/devicemanagement/toplevel) | a number of seconds | macOS should delete the file by itself after this time |
+| [`DurationUntilRemoval`](https://developer.apple.com/documentation/devicemanagement/toplevel) | a number of seconds; 3 days are planned | asks macOS to delete the file after this time. Not seen working yet, so delete it yourself when you are done |
 
-The file holds this one setting and no program. It needs no key and no account. The core of it:
+The file holds this one setting and no program. The core of it:
 
 ```xml
 <key>SerialAllowUsbDevicesForUrls</key>
@@ -154,9 +154,11 @@ Never use `SerialAllowAllPortsForUrls` here, and never a whole vendor: both woul
 
 #### What it costs
 
-- macOS warns that the file is not signed. Read the address in it before you go on.
+- macOS warns that the file is not signed. It is not signed yet. Read the address in it before you go on.
+- The setting goes before your own choices for serial ports in Chrome, as long as it is there.
+- The page may also reach another device with the same number, for example some phones while they start. Disconnect them from the computer first.
 - While the setting is there, Chrome says "Managed by your organization". No organization manages the computer, Chrome shows this for every such setting.
-- Whoever controls the address in the file can talk to these devices while the setting is there. So the address must be one that you trust with the installation itself.
+- Whoever controls the address in the file can talk to these devices while the setting is there. Chrome compares only scheme, host and port, not the path. So the installer needs a host that serves nothing else and loads no scripts of others; a `github.io` host shared with other projects is not enough.
 - On a computer of a company or a school, do not install it. It can clash with their settings.
 
 #### How to delete it
@@ -177,14 +179,18 @@ Open **System Settings**, **General**, **Device Management**, choose the profile
 | greeting complete | 0.51 s | 0.54 s | 0.63 s |
 | Echo then stayed on USB for | 98.8 s in all | 152.2 s in all | at least 92.4 s |
 
-- All six starts were caught without a click in Chrome.
+- All six starts were caught without a click in Chrome, after 0.24 to 0.40 s.
+- The smallest margin was 0.14 s: a greeting complete after 0.63 s, against the 0.76 s for which the port stayed at least when nothing answered it.
 - The greeting is four bytes and carries no image. What BL2 does afterwards is described in [mainline U-Boot](mainline-uboot.md#37-phase-1-usb-build-as-implemented).
 - The page must call `navigator.serial.getPorts()` once before it asks for the plug. Chrome reports a new port only to a page that has done so; an earlier test page without that call missed a start.
-- After an answer of the Echo a page must not say that the original system starts again. The Echo waits, and the person has to cut the power.
+- As soon as a page has sent the first byte, it must not say that nothing happened or that the original system starts again. The person has to unplug the power, wait 10 seconds and plug it in again.
 
 #### What was not verified
 
 - Sending an image from a browser to a real Echo and starting it.
+- How a page can tell the Echo from another device with the same number before it sends an image. The greeting is the same for all of them.
+- The contact after a restart that the page starts itself. All starts here were cold ones.
+- Whether the Echo starts normally after an interrupted greeting and a power cut.
 - Another Echo, another Mac, another version of macOS or Chrome, a busy computer. Three starts say nothing about the slowest case.
 - That macOS deletes the file by itself after the set time, and what happens to an open connection when it does.
 - Whether people without technical knowledge manage the steps.
