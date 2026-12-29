@@ -685,7 +685,7 @@ fn the_dismiss_button_of_home_assistant_stops_the_alarm_and_not_the_speech() {
 }
 
 fn with_a_protected_melody(source: &Source) -> Rig {
-    let mut rig = rig(&[source]);
+    let rig = rig(&[source]);
     rig.speakers.change(|heard| heard.hold_write = Some(1));
     Chimer::chime(&*rig.player, timers::Sound::Finished(0), true, false).unwrap();
     rig.speakers.wait(|heard| heard.writes == 1);

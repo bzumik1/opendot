@@ -908,6 +908,7 @@ pub mod tests {
         )
         .unwrap();
         let _held = listener.accept().unwrap();
+        #[allow(irrefutable_let_patterns)]
         let Transport::Plain(socket) = &mut stream else {
             panic!("not plain");
         };

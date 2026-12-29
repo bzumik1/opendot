@@ -27,7 +27,7 @@ const COUNTDOWN: Duration = Duration::from_secs(900);
 const MAX_GONE: usize = 64;
 const GAP: Duration = Duration::from_millis(3500);
 const RETRY: Duration = Duration::from_millis(250);
-const INSIST: Duration = Duration::from_secs(30);
+pub(crate) const INSIST: Duration = Duration::from_secs(30);
 pub(crate) const ALARM_WAIT: Duration = Duration::from_secs(2);
 pub(crate) const SILENCE_LIMIT: Duration = Duration::from_secs(5);
 const REFRESH: Duration = Duration::from_secs(60);
@@ -1727,6 +1727,7 @@ pub(crate) mod tests {
             melody: None,
             cue: None,
             chiming: None,
+            early: None,
             turn: 0,
             refused: false,
             armed: None,
