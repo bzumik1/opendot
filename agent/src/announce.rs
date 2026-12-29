@@ -429,6 +429,7 @@ impl Shared {
         if state.current.as_ref().is_some_and(|job| job.id == id)
             && state.pending.take_if(|pending| pending.0 == id).is_some()
         {
+            state.armed.1 = None;
             drop(state);
             self.tell(id, Heard::Begun);
         }
