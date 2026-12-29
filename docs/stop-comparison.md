@@ -16,7 +16,7 @@ Recordings contain voices and everything said in the room. Keep the words, the l
 
 ## The words
 
-Make a folder `words/` with two WAV files for every voice, `VOICE-stop.wav` ("stop") and `VOICE-alexa-stop.wav` ("Alexa, stop"), all at one sample rate. 16 kHz keeps the files small. Use voices that were not used to choose the cutoffs, and several of them.
+Make a folder `words/` with two WAV files for every voice, `VOICE-stop.wav` ("stop") and `VOICE-alexa-stop.wav` ("Alexa, stop"), all at one sample rate. 16 kHz keeps the files small. Use voices that were not used to choose the cutoffs, at least eight of them: with fewer, `compare` gives no verdict on recall or latency.
 
 ## Making the plan
 
@@ -54,11 +54,22 @@ For each line of `order.txt`:
 4. A short chirp announces each trial, and the word follows twice, 7 s apart. After the trial, start the sound again. You have at least 30 s before the next chirp. A sound that goes on sounding stays on.
 5. Stop the recorder after the file ends. Save the recording as `recordings/block-NNNN.wav`, with the name of the file that was played.
 
-Do not speak while a file plays. One trial in eleven has a silent word, as a control: the sound must go on. You cannot help knowing which device is in front of you; the random order and the automatic reading are what keep the result honest. If something outside disturbs a recording, make that whole recording again, and decide this before looking at any number.
+Do not speak while a file plays. One trial in eleven has a silent word, as a control: the sound must go on. You cannot help knowing which device is in front of you; the random order and the automatic reading are what keep the result honest.
+
+### A recording that failed
+
+Decide it while you record or right after, and always before `read` has seen the recording: the recorder stopped or clipped, the wrong sound or device was used, the sound was not started again, or something outside disturbed the room. Then:
+
+1. Move the failed file out of `recordings/`, for example to `failed/`, and note why.
+2. Set up the same device, phrase, sound and distance as `order.txt` says.
+3. Play the same `block-NNNN.wav` again and record the whole block. Single trials are not repeated.
+4. Save it under the same name.
+
+After `read` has shown a status or a number, no recording is made again. What is missing or invalid then counts as [described below](#the-verdicts).
 
 ## False stops
 
-Run the hours of the [targets](local-stop.md#targets) on each device and write them into `false-stops.csv`, one line per session:
+Run at least the hours of the [targets](local-stop.md#targets) on each device and write them into `false-stops.csv`, one line per session:
 
 ```
 device,kind,hours,stops
@@ -72,6 +83,8 @@ stock,alarm-self,10,0
 | `alarm-speech` | rings | speech without the word | 6 |
 | `playback-self` | plays music or speech | nothing | 30 |
 | `room-speech` | plays music or speech | speech in the room without the word | 10 or more |
+
+These are the smallest hours. With fewer the tool says `not enough data`, or `worse` if the lower limit is already beyond the margin. For `alarm-speech` and `room-speech` both devices need them.
 
 ## Wi-Fi off
 
@@ -88,13 +101,13 @@ python3 -I $T compare --plan plan/plan.json --results results.csv --levels level
 
 | `status` | Meaning |
 |---|---|
-| `stopped` | the sound ended and stayed quiet for 4 s, within 6 s of the word; `attempt` says after which of the two words |
+| `stopped` | the sound ended within 6 s of the word, and 4 s of quiet followed; `attempt` says after which of the two words |
 | `not_stopped` | it did not |
 | `silent_before` | the device was not sounding when the chirp came; the trial does not count |
 | `incomplete` | the recording ends too early |
 | `not_found` | the chirp was not found |
 
-"Quiet" means less than 10 dB above the room noise, so a pause of a melody or of speech must be shorter than 4 s. `latency_s` runs from the end of the word to the last sound, so a sound that confirms the command counts against it. The loudspeaker covers the device while the word plays and for 0.3 s after it. A stop in that time has a latency known only as a range, from `latency_min_s` to `latency_s`, and the tool uses the end of the range that is worse for the statement it makes.
+"Quiet" means less than 10 dB above the room noise. The 4 s are one unbroken stretch outside the words: the device cannot be heard during a word and 0.3 s after it, so that time does not count and the count starts again after it. So a pause of a melody or of speech of up to 3.5 s is never taken for a stop, and a longer one can be. `latency_s` runs from the end of the word to the last sound, so a sound that confirms the command counts against it. The loudspeaker covers the device while the word plays and for 0.3 s after it. A stop in that time has a latency known only as a range, from `latency_min_s` to `latency_s`, and the tool uses the end of the range that is worse for the statement it makes.
 
 ## The verdicts
 
@@ -104,18 +117,32 @@ python3 -I $T compare --plan plan/plan.json --results results.csv --levels level
 | `worse` | the other 95 % limit is beyond the margin | worse |
 | `not enough data` | neither, or too few trials | not shown |
 
-- **Recall** is judged on pairs, on the first attempt and on one of two, against whichever stock phrase did better. The margin is 5 points (Tango's score interval).
+- **Recall** is judged on pairs, on the first attempt and on one of two, against whichever stock phrase did better. The margin is 5 points.
 - **Latency**: the 95th percentile at most 0.7 s, and the median not above the stock Echo's by more than 0.1 s. Both need 60 stops.
-- **False stops**: an exact Poisson limit, per hour.
-- A sound gets no verdict when less than 95 % of its planned pairs are valid for recall or latency, when a sound ended on its own in a control trial, or when its levels are not equal.
+- **False stops**: an exact Poisson limit, per hour, and the smallest [hours](#false-stops).
+- **Levels**: a sound whose levels are not equal or not finite numbers gets no verdict.
+- **Controls**: a sound gets no verdict unless every one of its planned trials without a word is there and valid (`stopped` or `not_stopped`), or when the sound ended on its own in one of them.
+- **Valid pairs**: a sound needs 95 % of its planned pairs valid for recall and for latency, from at least eight voices.
+- **Missing pairs**: `at-least-as-good` must still hold when every missing or invalid planned pair counts as "OpenDot failed, stock obeyed", against both stock phrases. `worse` must still hold when each counts the other way round. Otherwise the result is `not enough data`. The numbers in the table are those of the valid pairs.
+- **Missing stops**: for the 95th percentile, a planned OpenDot trial without a stop, missing or invalid ones included, counts as infinitely slow towards `at-least-as-good`. So with 200 pairs that verdict allows at most about 4 trials without a stop. For the median, a pair in which only stock stopped, and a missing pair, count as infinitely slow on OpenDot. Towards `worse` a missing trial counts as infinitely fast.
+- **Results** are checked against the plan: a row whose device, phrase, sound, distance, level, voice, pair or control differs, an unknown status, an attempt other than 1 or 2, or a stop without finite latencies ends `compare` with an error.
+
+## The intervals
+
+Trials with one voice are not independent: a detector that misses a voice misses it again. So for recall and latency the tool computes two one-sided 95 % limits on each side and uses the wider one:
+
+- the limit for independent trials (Tango's score interval for recall, the binomial limits for the 95th percentile, resampled pairs for the median);
+- the limit from resampling whole voices, 4000 times with a fixed seed.
+
+With about eight voices the second one is itself rough and can be too narrow. Neither covers what every trial shares: one room, one unit of each device, one loudspeaker and microphone, and the day. The verdict is about that setup, not about every Echo Dot 5.
 
 ## What it does not show
 
-- It is one room, one loudspeaker and the voices you chose.
+- It is one room, one unit of each device, one loudspeaker and the voices you chose.
 - "Stop" in a quiet room is not measured on its own, only the trials that fall into a pause of the sound.
 - It does not tell why a sound ended. A sound that ends by itself right after the word counts as stopped; the control trials show how often that can happen.
 - It says nothing about the wake word or about what an answer says.
 
 ## The tool's checks
 
-`python3 -IB tools/test-stop-comparison.py` runs on generated signals: the plan, the reading of built recordings with known stop times, and the verdicts from built tables.
+`python3 -IB tools/test-stop-comparison.py` runs on generated signals: the plan, the reading of built recordings and envelopes with known stop times, the limits against known values, the verdicts from built tables, and simulated devices that are better, equal, a little worse and much worse.

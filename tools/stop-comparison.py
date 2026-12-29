@@ -10,6 +10,7 @@ import statistics
 import sys
 import wave
 from array import array
+from itertools import accumulate
 from pathlib import Path
 
 RATES = (16000, 32000, 48000)
@@ -33,6 +34,8 @@ REVERB = 0.3
 BLOCK = 10
 Z = 1.6448536269514722
 RESAMPLES = 4000
+SEED = 20261227
+FEWEST_VOICES = 8
 SOUNDS = ("alarm", "music", "answer", "announcement")
 DISTANCES = ("1m", "3m")
 LEVELS_DB = (0.0, -6.0, -12.0)
@@ -44,11 +47,13 @@ FEWEST_LATENCIES = 60
 ENOUGH = 0.95
 LEVEL_TOLERANCE_DB = 2.0
 FALSE_STOPS = {
-    "alarm-self": ("melody dismisses itself", 0.3, False),
-    "alarm-speech": ("speech without the word dismisses a ringing timer", 0.5, True),
-    "playback-self": ("played music or speech stops itself", 0.1, False),
-    "room-speech": ("speech in the room stops the playback", 0.3, True),
+    "alarm-self": ("melody dismisses itself", 0.3, False, 10),
+    "alarm-speech": ("speech without the word dismisses a ringing timer", 0.5, True, 6),
+    "playback-self": ("played music or speech stops itself", 0.1, False, 30),
+    "room-speech": ("speech in the room stops the playback", 0.3, True, 10),
 }
+VALID = ("stopped", "not_stopped")
+STATUSES = VALID + ("silent_before", "incomplete", "not_found")
 COLUMNS = ["plan", "block", "trial", "device", "phrase", "sound", "distance", "level_db", "voice", "pair",
            "control", "status", "attempt", "latency_s", "latency_min_s"]
 GOOD, BAD, OPEN = "at-least-as-good", "worse", "not enough data"
@@ -370,7 +375,10 @@ def quiet_from(levels, threshold, start, words):
     last_loud = round(start / FRAME)
     quiet = 0
     for index in range(last_loud, len(levels)):
-        if levels[index] > threshold and not any(a <= index < b for a, b in masked):
+        if any(a <= index < b for a, b in masked):
+            quiet = 0
+            continue
+        if levels[index] > threshold:
             last_loud, quiet = index + 1, 0
         else:
             quiet += 1
@@ -392,7 +400,8 @@ def judge(levels, threshold, at, attempts):
     for number, (begin, end) in enumerate(words):
         limit = words[number + 1][0] if number + 1 < len(words) else end + WINDOW
         stop = quiet_from(levels, threshold, begin, words)
-        if stop is None or stop > min(limit, end + WINDOW):
+        if stop is None or stop > min(limit, end + WINDOW) \
+                or number + 1 < len(words) and stop > limit - FRAME:
             continue
         if stop > begin + FRAME:
             latency = f"{stop - end:.3f}"
@@ -470,28 +479,28 @@ def tango_bound(only_ours, only_stock, pairs, sign):
     return inside
 
 
-def binomial_below(count, pairs, share):
-    total, term = 0.0, (1 - share) ** pairs
-    for k in range(count):
-        total += term
-        term *= (pairs - k) / (k + 1) * share / (1 - share)
-    return total
+def binomial_cdf(pairs, share):
+    def term(k):
+        return math.exp(math.lgamma(pairs + 1) - math.lgamma(k + 1) - math.lgamma(pairs - k + 1)
+                        + k * math.log(share) + (pairs - k) * math.log1p(-share))
+
+    return list(accumulate(term(k) for k in range(pairs)))
 
 
 def p95_limits(values):
     ordered = sorted(values)
     count = len(ordered)
-    upper = next((ordered[k - 1] for k in range(1, count + 1) if binomial_below(k, count, 0.95) >= 0.95), None)
-    lower = next((ordered[k - 1] for k in range(count, 0, -1) if binomial_below(k, count, 0.95) <= 0.05), None)
+    below = binomial_cdf(count, 0.95)
+    upper = next((ordered[k] for k in range(count) if below[k] >= 0.95), None)
+    lower = next((ordered[k] for k in range(count - 1, -1, -1) if below[k] <= 0.05), None)
     return lower, upper
 
 
 def poisson_at_most(events, mean):
-    term = total = math.exp(-mean)
-    for k in range(1, events + 1):
-        term *= mean / k
-        total += term
-    return total
+    if mean <= 0:
+        return 1.0
+    log_mean = math.log(mean)
+    return math.fsum(math.exp(k * log_mean - mean - math.lgamma(k + 1)) for k in range(events + 1))
 
 
 def poisson_limits(events):
@@ -508,74 +517,176 @@ def poisson_limits(events):
     return (solve(events - 1, 0.95) if events else 0.0), solve(events, 0.05)
 
 
-def pair_up(rows, sound, phrase, within):
-    def hits(device, wanted):
-        return {row["pair"]: row for row in rows
-                if row["sound"] == sound and row["device"] == device and row["phrase"] == wanted
-                and row["control"] == "0" and row["status"] in ("stopped", "not_stopped")}
+def planned_pairs(plan, sound):
+    return {trial["pair"]: trial["voice"] for block in plan["blocks"] for trial in block["trials"]
+            if trial["sound"] == sound and not trial["control"]}
 
-    ours, stock = hits("opendot", "stop"), hits("stock", phrase)
+
+def check_rows(plan, identity, rows):
+    trials = {(block["file"], str(number + 1)): (block, trial)
+              for block in plan["blocks"] for number, trial in enumerate(block["trials"])}
+    seen = set()
+    for row in rows:
+        if row["plan"] != identity:
+            fail("a result row belongs to another plan")
+        key = row["block"], row["trial"]
+        where = f"{key[0]} trial {key[1]}"
+        if key in seen:
+            fail(f"{where} is in the results twice")
+        seen.add(key)
+        if key not in trials:
+            fail(f"{where} is not in the plan")
+        block, trial = trials[key]
+        wanted = {"device": block["device"], "phrase": block["phrase"], "sound": trial["sound"],
+                  "distance": trial["distance"], "voice": trial["voice"], "pair": trial["pair"],
+                  "control": str(int(trial["control"]))}
+        wrong = [name for name, value in wanted.items() if row[name] != value]
+        try:
+            if float(row["level_db"]) != trial["level_db"]:
+                wrong.append("level_db")
+        except (TypeError, ValueError):
+            wrong.append("level_db")
+        if wrong:
+            fail(f"{where}: {', '.join(wrong)} differs from the plan")
+        if row["status"] not in STATUSES:
+            fail(f"{where}: unknown status {row['status']!r}")
+        if row["status"] != "stopped":
+            continue
+        if row["attempt"] not in ("1", "2"):
+            fail(f"{where}: attempt must be 1 or 2, not {row['attempt']!r}")
+        try:
+            latency, least = float(row["latency_s"]), float(row["latency_min_s"])
+        except (TypeError, ValueError):
+            fail(f"{where}: a stop needs latency_s and latency_min_s")
+        if not math.isfinite(latency) or not math.isfinite(least) or least > latency:
+            fail(f"{where}: the latencies must be finite, latency_min_s not above latency_s")
+
+
+def arm_rows(rows, sound, device, phrase):
+    return {row["pair"]: row for row in rows
+            if row["sound"] == sound and row["device"] == device and row["phrase"] == phrase
+            and row["control"] == "0" and row["status"] in VALID}
+
+
+def pair_up(rows, sound, phrase, within):
+    ours, stock = arm_rows(rows, sound, "opendot", "stop"), arm_rows(rows, sound, "stock", phrase)
 
     def success(row):
         return row["status"] == "stopped" and int(row["attempt"]) <= within
 
-    return [(success(ours[key]), success(stock[key]), ours[key], stock[key])
-            for key in sorted(set(ours) & set(stock))]
+    return {key: (success(ours[key]), success(stock[key]), ours[key], stock[key])
+            for key in sorted(set(ours) & set(stock))}
+
+
+def percentile_95(values):
+    return sorted(values)[math.ceil(0.95 * len(values)) - 1]
+
+
+def mean(values):
+    return sum(values) / len(values)
+
+
+def voice_limits(values, statistic):
+    groups = {}
+    for voice, value in values:
+        groups.setdefault(voice, []).append(value)
+    names = sorted(groups)
+    draw = random.Random(SEED)
+    results = sorted(statistic([value for name in draw.choices(names, k=len(names)) for value in groups[name]])
+                     for _ in range(RESAMPLES))
+    return results[int(0.05 * RESAMPLES)], results[int(0.95 * RESAMPLES) - 1]
+
+
+def recall_bounds(outcomes):
+    count = len(outcomes)
+    only_ours = sum(o and not s for _, o, s in outcomes)
+    only_stock = sum(s and not o for _, o, s in outcomes)
+    low, high = voice_limits([(voice, o - s) for voice, o, s in outcomes], mean)
+    return (min(low, tango_bound(only_ours, only_stock, count, -1)),
+            max(high, tango_bound(only_ours, only_stock, count, 1)))
 
 
 def recall_line(rows, sound, within, planned):
     both = {phrase: pair_up(rows, sound, phrase, within) for phrase in ("stop", "alexa-stop")}
-    short = [phrase for phrase, pairs in both.items() if len(pairs) < ENOUGH * planned]
+    short = [phrase for phrase, pairs in both.items() if not pairs or len(pairs) < ENOUGH * len(planned)]
     if short:
-        counts = ", ".join(f"{len(both[p])} of {planned} with stock \"{p}\"" for p in short)
+        counts = ", ".join(f"{len(both[p])} of {len(planned)} with stock \"{p}\"" for p in short)
         return None, f"{OPEN}: valid pairs {counts}"
-    best = max(both, key=lambda phrase: sum(s for _, s, _, _ in both[phrase]) / len(both[phrase]))
+    best = max(both, key=lambda phrase: mean([s for _, s, _, _ in both[phrase].values()]))
     pairs = both[best]
     count = len(pairs)
-    only_ours = sum(o and not s for o, s, _, _ in pairs)
-    only_stock = sum(s and not o for o, s, _, _ in pairs)
-    low = tango_bound(only_ours, only_stock, count, -1)
-    high = tango_bound(only_ours, only_stock, count, 1)
-    result = GOOD if low > -MARGIN_RECALL else BAD if high < -MARGIN_RECALL else OPEN
-    text = (f"{sum(o for o, _, _, _ in pairs)}/{count} | {sum(s for _, s, _, _ in pairs)}/{count} "
-            f"(\"{best}\") | {100 * (only_ours - only_stock) / count:+.1f} ({100 * low:+.1f} to {100 * high:+.1f})")
+    observed = [(planned[key], o, s) for key, (o, s, _, _) in pairs.items()]
+    ours, stock = sum(o for _, o, _ in observed), sum(s for _, _, s in observed)
+    voices = min(len({planned[key] for key in found}) for found in both.values())
+    if voices < FEWEST_VOICES:
+        return (f"{ours}/{count} | {stock}/{count} (\"{best}\") | -", best), \
+            f"{OPEN}: {voices} voices, need {FEWEST_VOICES}"
+
+    def filled(phrase, ours_missing):
+        return [(voice, *(both[phrase][key][:2] if key in both[phrase] else (ours_missing, not ours_missing)))
+                for key, voice in planned.items()]
+
+    low, high = recall_bounds(observed)
+    if all(recall_bounds(filled(phrase, False))[0] > -MARGIN_RECALL for phrase in both):
+        result = GOOD
+    elif recall_bounds(filled(best, True))[1] < -MARGIN_RECALL:
+        result = BAD
+    else:
+        result = OPEN
+    text = (f"{ours}/{count} | {stock}/{count} (\"{best}\") | {100 * (ours - stock) / count:+.1f} "
+            f"({100 * low:+.1f} to {100 * high:+.1f})")
     return (text, best), result
 
 
 def latency_lines(rows, sound, phrase, planned):
     pairs = pair_up(rows, sound, phrase, 2)
-    if len(pairs) < ENOUGH * planned:
-        short = f"{OPEN}: {len(pairs)} of {planned} valid pairs"
+    if not pairs or len(pairs) < ENOUGH * len(planned):
+        short = f"{OPEN}: {len(pairs)} of {len(planned)} valid pairs"
         return [("95th percentile", "-", short), ("median against stock", "-", short)]
-    stopped = [row for row in rows
-               if row["sound"] == sound and row["device"] == "opendot" and row["control"] == "0"
-               and row["status"] == "stopped"]
-    ours = [float(row["latency_s"]) for row in stopped]
+    ours = arm_rows(rows, sound, "opendot", "stop")
+    stopped = {key: row for key, row in ours.items() if row["status"] == "stopped"}
     out = []
-    upper = p95_limits(ours)[1]
-    lower = p95_limits([float(row["latency_min_s"]) for row in stopped])[0]
-    if len(ours) < FEWEST_LATENCIES or upper is None:
-        out.append(("95th percentile", "-", f"{OPEN}: {len(ours)} stops, need {FEWEST_LATENCIES}"))
+    voices = len({planned[key] for key in stopped})
+    if len(stopped) < FEWEST_LATENCIES or voices < FEWEST_VOICES:
+        out.append(("95th percentile", "-",
+                    f"{OPEN}: {len(stopped)} stops of {voices} voices, need {FEWEST_LATENCIES} of {FEWEST_VOICES}"))
     else:
-        result = GOOD if upper <= LATENCY_P95 else BAD if lower is not None and lower > LATENCY_P95 else OPEN
-        value = sorted(ours)[math.ceil(0.95 * len(ours)) - 1]
-        out.append(("95th percentile", f"{value:.2f} s, upper limit {upper:.2f} s", result))
-    both = [(o, s) for a, b, o, s in pairs if a and b]
-    if len(both) < FEWEST_LATENCIES:
+        most = [(voice, float(stopped[key]["latency_s"]) if key in stopped else math.inf)
+                for key, voice in planned.items()]
+        least = [(planned[key], float(row["latency_min_s"])) for key, row in stopped.items()]
+        least += [(voice, -math.inf) for key, voice in planned.items() if key not in ours]
+        upper = max(p95_limits([value for _, value in most])[1], voice_limits(most, percentile_95)[1])
+        lower = min(p95_limits([value for _, value in least])[0], voice_limits(least, percentile_95)[0])
+        result = GOOD if upper <= LATENCY_P95 else BAD if lower > LATENCY_P95 else OPEN
+        value = percentile_95([float(row["latency_s"]) for row in stopped.values()])
+        limit = f"{upper:.2f} s" if math.isfinite(upper) else \
+            f"none, {len(planned) - len(stopped)} of {len(planned)} trials without a stop"
+        out.append(("95th percentile", f"{value:.2f} s, upper limit {limit}", result))
+    both = {key: (o, s) for key, (a, b, o, s) in pairs.items() if a and b}
+    voices = len({planned[key] for key in both})
+    if len(both) < FEWEST_LATENCIES or voices < FEWEST_VOICES:
         out.append(("median against stock", "-",
-                    f"{OPEN}: {len(both)} pairs stopped by both, need {FEWEST_LATENCIES}"))
+                    f"{OPEN}: {len(both)} pairs stopped by both, of {voices} voices, "
+                    f"need {FEWEST_LATENCIES} of {FEWEST_VOICES}"))
     else:
-        least = [float(o["latency_min_s"]) - float(s["latency_s"]) for o, s in both]
-        most = [float(o["latency_s"]) - float(s["latency_min_s"]) for o, s in both]
-        low, high = median_limits(least)[0], median_limits(most)[1]
+        def difference(o, s, ours_key, stock_key):
+            return round(float(o[ours_key]) - float(s[stock_key]), 3)
+
+        most = [(planned[key], difference(o, s, "latency_s", "latency_min_s")) for key, (o, s) in both.items()]
+        most += [(voice, math.inf) for key, voice in planned.items()
+                 if key not in pairs or pairs[key][1] and not pairs[key][0]]
+        least = [(planned[key], difference(o, s, "latency_min_s", "latency_s")) for key, (o, s) in both.items()]
+        least += [(voice, -math.inf) for key, voice in planned.items() if key not in pairs]
+        high = max(median_limits([v for _, v in most])[1], voice_limits(most, statistics.median)[1])
+        low = min(median_limits([v for _, v in least])[0], voice_limits(least, statistics.median)[0])
         result = GOOD if high <= MARGIN_MEDIAN else BAD if low > MARGIN_MEDIAN else OPEN
-        middle = statistics.median(float(o["latency_s"]) - float(s["latency_s"]) for o, s in both)
+        middle = statistics.median(float(o["latency_s"]) - float(s["latency_s"]) for o, s in both.values())
         out.append(("median against stock", f"{middle:+.2f} s ({low:+.2f} to {high:+.2f})", result))
     return out
 
 
 def median_limits(values):
-    draw = random.Random(20261227)
+    draw = random.Random(SEED)
     medians = sorted(statistics.median(draw.choices(values, k=len(values))) for _ in range(RESAMPLES))
     return medians[int(0.05 * RESAMPLES)], medians[int(0.95 * RESAMPLES) - 1]
 
@@ -584,8 +695,10 @@ def comparable(levels, sound):
     try:
         ours = float(levels["opendot"][sound])
         stock = float(levels["stock"][sound])
-        float(levels["word"])
-    except (KeyError, TypeError, ValueError):
+        word = float(levels["word"])
+        if not all(map(math.isfinite, (ours, stock, word))):
+            raise ValueError
+    except (KeyError, TypeError, ValueError, OverflowError):
         return f"not comparable: no measured level of the word and of the {sound} on both devices"
     if abs(ours - stock) > LEVEL_TOLERANCE_DB:
         return f"not comparable: the {sound} is at {ours:g} dB on OpenDot and {stock:g} dB on stock"
@@ -612,7 +725,7 @@ def false_stop_lines(path):
                 total[0] += hours
                 total[1] += stops
     lines = ["| false stops | OpenDot per hour | stock per hour | limit | result |", "|---|---|---|---|---|"]
-    for kind, (label, margin, relative) in FALSE_STOPS.items():
+    for kind, (label, margin, relative, fewest) in FALSE_STOPS.items():
         cells = []
         for device in ("opendot", "stock"):
             total = totals.get((device, kind))
@@ -625,34 +738,34 @@ def false_stop_lines(path):
             if relative:
                 stock_low, stock_high = (limit / stock[0] for limit in poisson_limits(stock[1]))
                 low, high = low - stock_high, high - stock_low
-            result = GOOD if high <= margin + 0.005 else BAD if low > margin else OPEN
+            logged = min(ours[0], stock[0]) if relative else ours[0]
+            enough = logged >= fewest or math.isclose(logged, fewest)
+            result = BAD if low > margin else GOOD if enough and high <= margin else OPEN
+            if result == OPEN and not enough:
+                result = f"{OPEN}: {logged:g} h logged, need {fewest}"
         cells.append(f"{'difference ' if relative else ''}{margin:g}")
         lines.append(f"| {label} | {cells[0]} | {cells[1]} | {cells[2]} | {result} |")
     return lines
 
 
 def report(plan, identity, rows, levels, false_stops):
-    for row in rows:
-        if row["plan"] != identity:
-            fail("a result row belongs to another plan")
-    seen = set()
-    for row in rows:
-        key = row["block"], row["trial"]
-        if key in seen:
-            fail(f"{row['block']} trial {row['trial']} is in the results twice")
-        seen.add(key)
-    planned = plan["pairs_per_sound"]
-    lines = [f"Plan {identity}, seed {plan['seed']}, {planned} pairs per sound.", "",
+    check_rows(plan, identity, rows)
+    lines = [f"Plan {identity}, seed {plan['seed']}, {plan['pairs_per_sound']} pairs per sound.", "",
              "| sound | measure | OpenDot | stock | difference in points (90 % interval) | result |",
              "|---|---|---|---|---|---|"]
     latency = ["", "| sound | latency from the end of the word to silence | value | result |", "|---|---|---|---|"]
     checks = []
     for sound in plan["sounds"]:
+        planned = planned_pairs(plan, sound)
         unequal = comparable(levels, sound)
         controls = [row for row in rows if row["sound"] == sound and row["control"] == "1"]
         alone = sum(row["status"] == "stopped" for row in controls)
+        wanted = sum(trial["control"] and trial["sound"] == sound
+                     for block in plan["blocks"] for trial in block["trials"])
+        absent = wanted - sum(row["status"] in VALID for row in controls)
         invalid = unequal or (f"{OPEN}: the {sound} ended on its own in {alone} trials without a word"
-                              if alone else "")
+                              if alone else "") or \
+            (f"{OPEN}: {absent} of {wanted} trials without a word are missing or invalid" if absent else "")
         best = "alexa-stop"
         for label, within in (("first attempt", 1), ("one of two attempts", 2)):
             found, result = recall_line(rows, sound, within, planned)
@@ -668,7 +781,7 @@ def report(plan, identity, rows, levels, false_stops):
             if row["sound"] == sound:
                 statuses[row["status"]] = statuses.get(row["status"], 0) + 1
         checks.append(f"{sound}: " + (", ".join(f"{n} {s}" for s, n in sorted(statuses.items())) or "no trials")
-                      + f"; {alone} of {len(controls)} trials without a word ended on their own.")
+                      + f"; {alone} of {wanted} trials without a word ended on their own.")
     return "\n".join(lines + latency + [""] + false_stop_lines(false_stops) + [""] + checks)
 
 

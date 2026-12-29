@@ -68,6 +68,37 @@ class Statistics(unittest.TestCase):
         self.assertAlmostEqual(tool.poisson_limits(0)[1], 2.996, places=3)
         self.assertAlmostEqual(tool.poisson_limits(3)[0], 0.818, places=3)
 
+    def test_poisson_limits_of_many_events(self):
+        def wilson_hilferty(freedom, z):
+            return freedom * (1 - 2 / (9 * freedom) + z * math.sqrt(2 / (9 * freedom))) ** 3 / 2
+
+        low, high = tool.poisson_limits(10)
+        self.assertAlmostEqual(low, 5.425, places=3)
+        self.assertAlmostEqual(high, 16.962, places=3)
+        for events in (250, 1000, 5000):
+            low, high = tool.poisson_limits(events)
+            self.assertAlmostEqual(low, wilson_hilferty(2 * events, -tool.Z), delta=0.02)
+            self.assertAlmostEqual(high, wilson_hilferty(2 * events + 2, tool.Z), delta=0.02)
+        low, high = tool.poisson_limits(1000)
+        self.assertAlmostEqual(low, 948.6, delta=0.1)
+        self.assertAlmostEqual(high, 1053.6, delta=0.1)
+
+    def test_percentile_limits_of_many_values(self):
+        for count in (59, 250, 1000, 5000):
+            term, total, below = 1, 0, []
+            whole = 20 ** count
+            for k in range(count):
+                if k == 0:
+                    term = 1
+                else:
+                    term = term * (count - k + 1) * 19 // k
+                total += term
+                below.append(total)
+            upper = next((k for k in range(count) if 20 * below[k] >= 19 * whole), None)
+            lower = next((k for k in range(count - 1, -1, -1) if 20 * below[k] <= whole), None)
+            self.assertIsNotNone(upper)
+            self.assertEqual(tool.p95_limits(range(count)), (lower, upper), count)
+
 
 class Plan(unittest.TestCase):
     @classmethod
@@ -154,22 +185,44 @@ class Plan(unittest.TestCase):
         self.assertIn("not comparable", text)
 
 
+def built_plan(voices=8, pairs=200):
+    draw = random.Random(1)
+    cases = tool.make_cases(["alarm"], pairs, [f"v{n}" for n in range(voices)], draw)
+    blocks = tool.make_blocks(cases, draw)
+    for number, block in enumerate(blocks):
+        block["file"] = f"block-{number + 1:04d}.wav"
+    return {"sounds": ["alarm"], "pairs_per_sound": pairs, "seed": 1, "blocks": blocks}
+
+
 def rows_for(plan, identity, ours_hits, stock_hits, latency=0.3, control_stops=False):
     rows = []
-    for number, pair in enumerate(range(plan["pairs_per_sound"])):
-        for device, phrase in tool.ARMS:
-            hit = (ours_hits if device == "opendot" else stock_hits)(pair)
-            rows.append({"plan": identity, "block": f"{device}-{phrase}", "trial": str(number), "device": device,
-                         "phrase": phrase, "sound": "alarm", "distance": "1m", "level_db": "0", "voice": "a",
-                         "pair": str(pair), "control": "0", "status": "stopped" if hit else "not_stopped",
-                         "attempt": "1" if hit else "", "latency_s": f"{latency:.3f}" if hit else "",
+    for block in plan["blocks"]:
+        for number, trial in enumerate(block["trials"]):
+            if trial["control"]:
+                hit = control_stops
+            else:
+                pair = int(trial["pair"].split("-")[1]) - 1
+                hit = (ours_hits if block["device"] == "opendot" else stock_hits)(pair)
+            rows.append({"plan": identity, "block": block["file"], "trial": str(number + 1),
+                         "device": block["device"], "phrase": block["phrase"], "sound": trial["sound"],
+                         "distance": trial["distance"], "level_db": str(trial["level_db"]),
+                         "voice": trial["voice"], "pair": trial["pair"], "control": str(int(trial["control"])),
+                         "status": "stopped" if hit else "not_stopped", "attempt": "1" if hit else "",
+                         "latency_s": f"{latency:.3f}" if hit else "",
                          "latency_min_s": f"{latency:.3f}" if hit else ""})
-    rows.append(dict(rows[0], block="control", control="1", status="stopped" if control_stops else "not_stopped"))
     return rows
 
 
+def voice_of(plan):
+    return {int(pair.split("-")[1]) - 1: voice for pair, voice in tool.planned_pairs(plan, "alarm").items()}
+
+
+def ours(rows):
+    return [row for row in rows if row["device"] == "opendot" and row["control"] == "0"]
+
+
 class Verdicts(unittest.TestCase):
-    plan = {"sounds": ["alarm"], "pairs_per_sound": 200, "seed": 1}
+    plan = built_plan()
     levels = {"word": 60, "opendot": {"alarm": 61}, "stock": {"alarm": 60}}
 
     def lines(self, rows, levels=None, false_stops=None):
@@ -206,7 +259,7 @@ class Verdicts(unittest.TestCase):
 
     def test_too_few_trials_are_not_enough(self):
         rows = [row for row in rows_for(self.plan, "x", lambda p: True, lambda p: True)
-                if row["control"] == "1" or int(row["pair"]) < 100]
+                if row["control"] == "1" or int(row["pair"].split("-")[1]) <= 100]
         for line in self.lines(rows):
             self.assertIn(tool.OPEN, line)
 
@@ -219,6 +272,107 @@ class Verdicts(unittest.TestCase):
         for line in self.lines(rows_for(self.plan, "x", lambda p: True, lambda p: True), levels):
             self.assertIn("not comparable", line)
 
+    def test_every_trial_without_a_word_must_be_there_and_valid(self):
+        rows = rows_for(self.plan, "x", lambda p: True, lambda p: True)
+        first = next(row for row in rows if row["control"] == "1")
+        unheard = [dict(row, status="silent_before") if row is first else row for row in rows]
+        for changed in ([row for row in rows if row is not first], unheard,
+                        [row for row in rows if row["control"] == "0"]):
+            for line in self.lines(changed):
+                self.assertIn(tool.OPEN, line)
+                self.assertNotIn(tool.GOOD, line)
+
+    def test_results_that_contradict_the_plan_are_refused(self):
+        rows = rows_for(self.plan, "x", lambda p: True, lambda p: True)
+        number = next(n for n, row in enumerate(rows) if row["control"] == "0" and row["device"] == "opendot")
+        other = {"device": "stock", "phrase": "alexa-stop", "sound": "music", "distance": "9m",
+                 "level_db": "-3.0", "voice": "nobody", "pair": "alarm-9999", "control": "1",
+                 "status": "maybe", "attempt": "3", "latency_s": "nan", "latency_min_s": "",
+                 "block": "block-9999.wav", "trial": "99"}
+        for name, value in other.items():
+            changed = [dict(row) for row in rows]
+            changed[number][name] = value
+            with self.assertRaises(SystemExit, msg=name) as caught:
+                self.lines(changed)
+            self.assertIn("stop-comparison: ", str(caught.exception))
+        for name, value in (("latency_s", "inf"), ("latency_min_s", "0.900"), ("latency_s", "")):
+            changed = [dict(row) for row in rows]
+            changed[number][name] = value
+            with self.assertRaises(SystemExit, msg=name):
+                self.lines(changed)
+
+    def test_levels_that_are_not_finite_are_not_comparable(self):
+        for bad in (float("nan"), float("inf"), "nan"):
+            for levels in ({"word": bad, "opendot": {"alarm": 60}, "stock": {"alarm": 60}},
+                           {"word": 60, "opendot": {"alarm": bad}, "stock": {"alarm": bad}},
+                           {"word": 60, "opendot": {"alarm": 60}, "stock": {"alarm": bad}}):
+                self.assertIn("not comparable", tool.comparable(levels, "alarm"), levels)
+
+    def test_missing_pairs_count_against_the_statement(self):
+        clean = rows_for(self.plan, "x", lambda p: True, lambda p: True)
+        dropped = [row for row in clean if row["control"] == "1" or int(row["pair"].split("-")[1]) > 9]
+        for line in self.lines(dropped)[:2]:
+            self.assertIn(tool.OPEN, line)
+
+    def test_missing_pairs_keep_a_worse_device_from_being_called_worse(self):
+        rows = rows_for(self.plan, "x", lambda p: p % 9 != 0, lambda p: True)
+        self.assertIn(tool.BAD, self.lines(rows)[0])
+        gone = [p for p in range(200) if p % 9 != 0][:9]
+        dropped = [row for row in rows if row["control"] == "1" or int(row["pair"].split("-")[1]) - 1 not in gone]
+        self.assertIn(tool.OPEN, self.lines(dropped)[0])
+
+    def test_a_missing_stop_does_not_improve_the_latency(self):
+        rows = rows_for(self.plan, "x", lambda p: True, lambda p: True)
+        slow = [row for row in ours(rows) if int(row["pair"].split("-")[1]) % 9 == 0]
+        for row in slow:
+            row["latency_s"] = row["latency_min_s"] = "1.500"
+        self.assertNotIn(tool.GOOD, self.lines(rows)[2])
+        for row in slow:
+            row.update(status="not_stopped", attempt="", latency_s="", latency_min_s="")
+        line = self.lines(rows)[2]
+        self.assertNotIn(tool.GOOD, line)
+        self.assertIn("without a stop", line)
+        keys = {(row["block"], row["trial"]) for row in slow[:9]}
+        self.assertNotIn(tool.GOOD, self.lines([row for row in rows if (row["block"], row["trial"]) not in keys])[2])
+
+    def test_stops_that_stock_has_and_opendot_lacks_count_against_the_median(self):
+        rows = rows_for(self.plan, "x", lambda p: p % 5 > 2, lambda p: True)
+        for row in ours(rows):
+            if row["status"] == "stopped":
+                row["latency_s"] = row["latency_min_s"] = "0.300"
+        self.assertNotIn(tool.GOOD, self.lines(rows)[3])
+
+    def test_fewer_than_eight_voices_are_not_enough(self):
+        plan = built_plan(voices=7)
+        for line in self.lines_of(plan, rows_for(plan, "x", lambda p: True, lambda p: True)):
+            self.assertIn(tool.OPEN, line)
+
+    def test_misses_of_one_voice_widen_the_interval(self):
+        voices = voice_of(self.plan)
+        one = [p for p in sorted(voices) if voices[p] == "v0"][:4]
+        spread = [next(p for p in sorted(voices) if voices[p] == f"v{n}") for n in range(4)]
+        stock = lambda p: True
+        self.assertIn(tool.GOOD, self.lines(rows_for(self.plan, "x", lambda p: p not in spread, stock))[0])
+        self.assertIn(tool.OPEN, self.lines(rows_for(self.plan, "x", lambda p: p not in one, stock))[0])
+
+    def test_slow_stops_of_one_voice_widen_the_latency_limits(self):
+        voices = voice_of(self.plan)
+        one = [p for p in sorted(voices) if voices[p] == "v0"][:4]
+        rows = rows_for(self.plan, "x", lambda p: True, lambda p: True)
+        for row in ours(rows):
+            if int(row["pair"].split("-")[1]) - 1 in one:
+                row["latency_s"] = row["latency_min_s"] = "0.900"
+        self.assertNotIn(tool.GOOD, self.lines(rows)[2])
+        rows = rows_for(self.plan, "x", lambda p: True, lambda p: True)
+        for row in ours(rows):
+            if row["voice"] in ("v0", "v1", "v2"):
+                row["latency_s"] = row["latency_min_s"] = "0.500"
+        self.assertNotIn(tool.GOOD, self.lines(rows)[3])
+
+    def lines_of(self, plan, rows):
+        text = tool.report(plan, "x", rows, self.levels, None)
+        return [line for line in text.splitlines() if line.startswith("| alarm")]
+
     def test_false_stops(self):
         with tempfile.TemporaryDirectory() as folder:
             path = Path(folder) / "stops.csv"
@@ -226,13 +380,38 @@ class Verdicts(unittest.TestCase):
                 writer = csv.writer(stream)
                 writer.writerow(["device", "kind", "hours", "stops"])
                 writer.writerows([["opendot", "alarm-self", 10, 0], ["opendot", "alarm-speech", 6, 0],
-                                  ["stock", "alarm-speech", 6, 0], ["opendot", "playback-self", 10, 0],
+                                  ["stock", "alarm-speech", 6, 0], ["opendot", "playback-self", 29, 0],
                                   ["opendot", "room-speech", 10, 12], ["stock", "room-speech", 10, 0]])
             found = {line.split("|")[1].strip(): line for line in tool.false_stop_lines(path)[2:]}
         self.assertIn(tool.GOOD, found["melody dismisses itself"])
         self.assertIn(tool.GOOD, found["speech without the word dismisses a ringing timer"])
         self.assertIn(tool.OPEN, found["played music or speech stops itself"])
         self.assertIn(tool.BAD, found["speech in the room stops the playback"])
+
+    def stops(self, *sessions):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "stops.csv"
+            with path.open("w", newline="") as stream:
+                writer = csv.writer(stream)
+                writer.writerow(["device", "kind", "hours", "stops"])
+                writer.writerows(sessions)
+            return {line.split("|")[1].strip(): line.split("|")[-2].strip()
+                    for line in tool.false_stop_lines(path)[2:]}
+
+    def test_false_stop_limits_are_exact_and_need_their_hours(self):
+        own = "played music or speech stops itself"
+        self.assertEqual(self.stops(["opendot", "playback-self", 30, 0])[own], tool.GOOD)
+        self.assertEqual(self.stops(*[["opendot", "playback-self", 10, 0]] * 3)[own], tool.GOOD)
+        self.assertIn(tool.OPEN, self.stops(["opendot", "playback-self", 29, 0])[own])
+        self.assertEqual(self.stops(["opendot", "playback-self", 46, 1])[own], tool.OPEN)
+        self.assertEqual(self.stops(["opendot", "playback-self", 1, 20])[own], tool.BAD)
+        self.assertIn(tool.OPEN, self.stops(["opendot", "alarm-self", 9.9, 0])["melody dismisses itself"])
+        for kind, label, fewest in (("alarm-speech", "speech without the word dismisses a ringing timer", 6),
+                                    ("room-speech", "speech in the room stops the playback", 10)):
+            for short in ("opendot", "stock"):
+                sessions = [[device, kind, fewest - 1 if device == short else 100, 0]
+                            for device in ("opendot", "stock")]
+                self.assertIn(tool.OPEN, self.stops(*sessions)[label], (kind, short))
 
     def test_rows_of_another_plan_or_twice_are_refused(self):
         rows = rows_for(self.plan, "y", lambda p: True, lambda p: True)
@@ -241,6 +420,87 @@ class Verdicts(unittest.TestCase):
         rows = rows_for(self.plan, "x", lambda p: True, lambda p: True)
         with self.assertRaises(SystemExit):
             tool.report(self.plan, "x", rows + rows, self.levels, None)
+
+
+def silence_judged(sound, attempts, word):
+    at = tool.BEFORE + 1
+    spans = [[1.0 + n * 7.0 + 0.1, 1.0 + n * 7.0 + 0.1 + word] for n in range(attempts)]
+    count = round((at + spans[-1][1] + tool.WINDOW + tool.HOLD + 3) / tool.FRAME)
+    levels = [1000 if sound(index * tool.FRAME - at) else 1 for index in range(count)]
+    return tool.judge(levels, 10, at, spans), spans
+
+
+class Silence(unittest.TestCase):
+    def test_a_pause_after_the_word_is_no_stop(self):
+        result, _ = silence_judged(lambda t: not 1.8 <= t < 5.5, 1, 0.7)
+        self.assertNotEqual(result[0], "stopped", result)
+
+    def test_a_sound_that_goes_on_is_never_stopped(self):
+        for attempts in (1, 2):
+            for word in (0.7, 1.2):
+                for pause in (1.0, 2.0, 3.0, 3.5):
+                    for loud in (0.1, 0.5, 1.0):
+                        period = loud + pause
+                        for step in range(round(period * 10)):
+                            result, _ = silence_judged(lambda t: (t - step / 10) % period < loud, attempts, word)
+                            self.assertNotEqual(result[0], "stopped", (attempts, word, loud, pause, step))
+                    for step in range(-30, round((attempts * 7 + 5) * 10)):
+                        start = step / 10
+                        result, _ = silence_judged(lambda t: not start <= t < start + pause, attempts, word)
+                        self.assertNotEqual(result[0], "stopped", (attempts, word, pause, start))
+
+    def test_a_sound_that_ends_is_stopped_wherever_it_ends(self):
+        for attempts in (1, 2):
+            for word in (0.7, 1.2):
+                for number in range(attempts):
+                    start = 1.1 + 7.0 * number
+                    end = start + word
+                    for step in range(round((start - 0.4) * 100), round((end + tool.WINDOW) * 100), 10):
+                        last = step / 100
+                        if number + 1 < attempts and last > start + 6.5 or number and last <= 1.1 + word + tool.WINDOW:
+                            continue
+                        for sound in (lambda t: t < last, lambda t: t < last and not start - 3 <= t < start - 0.5):
+                            result, _ = silence_judged(sound, attempts, word)
+                            self.assertEqual(result[:2], ("stopped", str(number + 1)), (attempts, word, last, result))
+
+    def test_a_sound_hidden_under_a_word_does_not_join_two_pauses(self):
+        result, _ = silence_judged(lambda t: t < 1.1 or 5.0 <= t < 5.1 or 8.1 <= t < 9.1 or t >= 12.0, 2, 0.7)
+        self.assertNotEqual(result[0], "stopped", result)
+
+    def test_a_stop_after_the_window_is_none(self):
+        result, _ = silence_judged(lambda t: t < 1.8 + tool.WINDOW + 0.1, 1, 0.7)
+        self.assertEqual(result[0], "not_stopped")
+
+
+class Simulated(unittest.TestCase):
+    plan = built_plan()
+
+    def verdicts(self, rate, stock_rate, seeds):
+        planned = tool.planned_pairs(self.plan, "alarm")
+        found = []
+        for seed in range(seeds):
+            draw = random.Random(1000 + seed)
+            hard = [draw.random() for _ in range(self.plan["pairs_per_sound"])]
+
+            def device(share):
+                hits = [draw.random() < (0.3 if value < 0.04 else share / 0.972) for value in hard]
+                return lambda pair: hits[pair]
+
+            rows = rows_for(self.plan, "x", device(rate), device(stock_rate))
+            found.append(tool.recall_line(rows, "alarm", 2, planned)[1])
+        return found
+
+    def test_the_rate_of_statements_matches_the_devices(self):
+        for label, rate, stock_rate, seeds, fewest, most in (("better", 0.97, 0.92, 20, 0.95, 1),
+                                                             ("equal", 0.96, 0.96, 20, 0.6, 1),
+                                                             ("slightly worse", 0.89, 0.96, 40, 0, 0.05),
+                                                             ("much worse", 0.66, 0.96, 10, 0, 0)):
+            found = self.verdicts(rate, stock_rate, seeds)
+            share = found.count(tool.GOOD) / seeds
+            self.assertGreaterEqual(share, fewest, label)
+            self.assertLessEqual(share, most, label)
+            if label == "much worse":
+                self.assertEqual(found.count(tool.BAD), seeds)
 
 
 if __name__ == "__main__":
