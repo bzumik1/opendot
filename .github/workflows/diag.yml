@@ -23,6 +23,8 @@ jobs:
           t() { echo "SET $*"; cargo test --locked -p opendot-agent --features announce-https,speaker-output "$@" > out.txt 2>&1 || true
             grep -a -E "^(error|warning)" -A14 out.txt | head -60
             grep -a -E "panicked at|failed: \[|FAILED|^test result|^ALARM .*(collisions)" -A2 out.txt | grep -a -v "^ALARM a message" | head -150; }
+          echo VOICE; RUST_BACKTRACE=1 cargo test --locked -p opendot-agent --features announce-https,speaker-output a_refused_message_is_reported -- --nocapture > v.txt 2>&1 || true
+          RUST_BACKTRACE=1 cargo test --locked -p opendot-agent --features announce-https,speaker-output answers::waiting::alarm_cases -- --nocapture > v.txt 2>&1 || grep -a -E "^voice|^announce|panicked|alarm_tests.rs|waiting.rs:|answers.rs:|voice.rs:" v.txt | head -80
           t
           if [ ${{ matrix.side }} = fix ]; then
             for f in "" "--features announce" "--features speaker-output" "--features announce-https,speaker-output" "--all-features"; do
