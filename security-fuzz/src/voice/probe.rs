@@ -146,6 +146,7 @@ fn timing(source: &mut Source) -> Timing {
         close: choose(8),
         signal: choose(9),
         fresh: choose(10),
+        verdict: choose(11),
     }
 }
 
@@ -316,7 +317,7 @@ pub fn machine(data: &[u8]) {
                 muted = source.pick(&[Mute::Off, Mute::Off, Mute::On, Mute::Unknown]);
                 voice.set_mute(muted);
                 if muted != Mute::Off {
-                    assert!(voice.listening().is_none());
+                    assert!(voice.attention().is_none());
                 }
             }
             17 => voice.set_ring(source.bool()),
@@ -325,9 +326,9 @@ pub fn machine(data: &[u8]) {
                 voice.confirm(run.wrapping_sub(u32::from(source.byte() % 2)), Instant::now());
             }
             19 => {
-                if let Some(epoch) = voice.listening() {
+                if let Some(Attention { epoch, .. }) = voice.attention() {
                     voice.set_ring(source.bool());
-                    let _ = voice.wake(epoch, "fuzz");
+                    let _ = voice.wake_with(epoch, "fuzz", None, || None);
                 }
             }
             20 => press = voice.action_press(),
