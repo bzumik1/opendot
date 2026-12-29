@@ -72,7 +72,7 @@ What happens when the output is in use:
 
 | Playing or active | Cue | Finished melody |
 |---|---|---|
-| media that sounds | dropped after 8 s (acknowledge: 2 s) | fades the media out and plays. The media waits as long as the timer rings and goes on where it stopped, but a wait of more than four minutes ends it, as with every pause ([media-player.md](media-player.md)) |
+| media that sounds | dropped after 8 s (acknowledge: 2 s) | fades the media out and plays. The media waits as long as the timer rings and goes on where it stopped ([media-player.md](media-player.md)) |
 | a spoken answer, an announcement or an Assist run | waits as above | waits up to 30 s from the time the pass is due, then replaces the speech |
 | an open voice input | never | never, also after 30 s |
 

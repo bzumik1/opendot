@@ -43,7 +43,7 @@ impl Default for Pace {
     fn default() -> Self {
         Self {
             settle: Duration::from_millis(500),
-            hold: Duration::from_secs(240),
+            hold: Duration::from_secs(60 * 60),
             retry: Duration::from_secs(1),
             repeat: Duration::from_secs(1),
             preroll: Duration::from_millis(1500),

@@ -951,6 +951,11 @@ fn a_hold_does_not_count_as_a_stall() {
 }
 
 #[test]
+fn a_pause_is_held_for_an_hour() {
+    assert_eq!(Pace::default().hold, Duration::from_secs(60 * 60));
+}
+
+#[test]
 fn a_long_pause_ends_the_media_and_closes_the_stream() {
     let shop = Shop::new(|_, stream| endless(stream));
     let pace = Pace {
