@@ -87,6 +87,10 @@ class OtaCoordinator(DataUpdateCoordinator[dict[str, DeviceStatus]]):
             if entry.identifiers.isdisjoint(listed):
                 registry.async_remove_device(entry.id)
 
+    @property
+    def _is_current(self) -> bool:
+        return getattr(self.config_entry, "runtime_data", None) is self
+
     @callback
     def _async_note_silence(self) -> None:
         now = self.hass.loop.time()
@@ -94,6 +98,7 @@ class OtaCoordinator(DataUpdateCoordinator[dict[str, DeviceStatus]]):
             self._silent_since = now
         if (
             now - self._silent_since >= SILENCE_NOTICE
+            and self._is_current
             and not self.config_entry.pref_disable_polling
             and self.config_entry.state is ConfigEntryState.LOADED
         ):
@@ -124,7 +129,8 @@ class OtaCoordinator(DataUpdateCoordinator[dict[str, DeviceStatus]]):
             self._async_note_silence()
             raise
         self._silent_since = None
-        reports.async_clear_silent(self.hass)
+        if self._is_current:
+            reports.async_clear_silent(self.hass)
         await reports.async_resolve(self.hass, self.client)
         await self._async_load_messages()
         self._async_remove_gone(devices)

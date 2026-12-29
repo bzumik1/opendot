@@ -5,14 +5,17 @@ from unittest.mock import patch
 from freezegun.api import FrozenDateTimeFactory
 import pytest
 from pytest_homeassistant.common import MockConfigEntry
+from pytest_homeassistant.typing import WebSocketGenerator
 
 from custom_components.opendot_ota import (
     client as client_module,
     coordinator as coordinator_module,
 )
 from custom_components.opendot_ota.const import DOMAIN
+from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import issue_registry as ir
+from homeassistant.setup import async_setup_component
 from tests.controller import line
 from tests.opendot_ota.conftest import Controller, refresh
 
@@ -201,6 +204,84 @@ async def test_an_answer_that_fails_during_the_unload_brings_no_notice_back(
     assert notice(hass) is None
 
 
+@pytest.mark.parametrize("old_answers", [False, True], ids=["old-failure", "old-answer"])
+async def test_a_late_result_for_the_previous_load_leaves_the_notice_alone(
+    hass: HomeAssistant,
+    entry: MockConfigEntry,
+    controller: Controller,
+    old_answers: bool,
+) -> None:
+    reply = controller.answer
+    asked = asyncio.Event()
+    release = asyncio.Event()
+
+    async def hold_the_first(request: str) -> bytes | None:
+        if asked.is_set():
+            return None if old_answers else await reply(request)
+        asked.set()
+        await release.wait()
+        return await reply(request) if old_answers else None
+
+    controller.answer = hold_the_first
+    old = entry.runtime_data
+    polling = asyncio.create_task(old.async_refresh())
+    await asked.wait()
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.runtime_data is not old
+    with patch.object(coordinator_module, "SILENCE_NOTICE", 0):
+        if old_answers:
+            await entry.runtime_data.async_refresh()
+            assert shown(hass)
+        assert not polling.done()
+        release.set()
+        await polling
+    assert old.last_update_success is old_answers
+    assert shown(hass) is old_answers
+
+
+async def test_polling_switched_off_and_on_while_the_notice_is_open(
+    hass: HomeAssistant,
+    entry: MockConfigEntry,
+    controller: Controller,
+    freezer: FrozenDateTimeFactory,
+    hass_ws_client: WebSocketGenerator,
+) -> None:
+    assert await async_setup_component(hass, "config", {})
+    websocket = await hass_ws_client(hass)
+
+    async def switch_polling(off: bool) -> None:
+        await websocket.send_json_auto_id(
+            {
+                "type": "config_entries/update",
+                "entry_id": entry.entry_id,
+                "pref_disable_polling": off,
+            }
+        )
+        assert (await websocket.receive_json())["success"]
+        await hass.async_block_till_done()
+
+    await controller.stop()
+    await wait(hass, freezer, 80)
+    assert shown(hass)
+    await switch_polling(True)
+    assert entry.state is ConfigEntryState.SETUP_RETRY
+    assert notice(hass) is None
+    await wait(hass, freezer, 80)
+    assert notice(hass) is None
+    await switch_polling(False)
+    assert entry.state is ConfigEntryState.SETUP_RETRY
+    assert notice(hass) is None
+    await refresh(hass, freezer, 900)
+    assert entry.state is ConfigEntryState.LOADED
+    assert notice(hass) is None
+    await wait(hass, freezer, 80)
+    assert shown(hass)
+    await controller.start()
+    await wait(hass, freezer, 11)
+    assert notice(hass) is None
+
+
 @pytest.mark.parametrize("answers", [True, False], ids=["controller-back", "still-away"])
 async def test_a_restart_of_home_assistant_while_the_notice_is_open(
     hass: HomeAssistant,
@@ -222,6 +303,7 @@ async def test_a_restart_of_home_assistant_while_the_notice_is_open(
         await controller.stop()
     await add(hass)
     assert not shown(hass)
+    assert (notice(hass) is None) is answers
     await wait(hass, freezer, 80)
     assert shown(hass) is not answers
     assert (notice(hass) is None) is answers

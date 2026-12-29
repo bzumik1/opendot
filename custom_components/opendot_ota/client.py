@@ -238,20 +238,25 @@ class ControllerClient:
         self._socket = socket
 
     async def _exchange(self, line: str) -> bytes:
+        deadline = asyncio.get_running_loop().time() + ANSWER_TIMEOUT
         try:
-            reader, writer = await asyncio.open_unix_connection(self._socket, limit=ANSWER_LIMIT)
-        except OSError as err:
+            async with asyncio.timeout_at(deadline):
+                reader, writer = await asyncio.open_unix_connection(
+                    self._socket, limit=ANSWER_LIMIT
+                )
+        except (OSError, TimeoutError, ValueError) as err:
             raise NotSent(str(err)) from err
-        try:
-            writer.write(f"{line}\n".encode())
-            await writer.drain()
-            return await reader.readline()
-        finally:
-            if writer.transport.get_write_buffer_size():
-                writer.transport.abort()
-            writer.close()
-            with suppress(OSError):
-                await writer.wait_closed()
+        async with asyncio.timeout_at(deadline):
+            try:
+                writer.write(f"{line}\n".encode())
+                await writer.drain()
+                return await reader.readline()
+            finally:
+                if writer.transport.get_write_buffer_size():
+                    writer.transport.abort()
+                writer.close()
+                with suppress(OSError):
+                    await writer.wait_closed()
 
     async def ask(self, *fields: str) -> dict[str, Any]:
         if any(
@@ -259,8 +264,7 @@ class ControllerClient:
         ):
             raise NotAsked("malformed")
         try:
-            async with asyncio.timeout(ANSWER_TIMEOUT):
-                answer = await self._exchange(" ".join(fields))
+            answer = await self._exchange(" ".join(fields))
         except (OSError, TimeoutError) as err:
             raise Unavailable(str(err)) from err
         except ValueError as err:

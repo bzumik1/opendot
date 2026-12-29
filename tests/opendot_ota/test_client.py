@@ -366,6 +366,89 @@ async def test_the_test_controller_ignores_a_connection_without_a_request(lab: C
     assert lab.asked == []
 
 
+async def never_connects(*_: Any, **__: Any) -> None:
+    await asyncio.Event().wait()
+
+
+@pytest.mark.parametrize(
+    "failure", [ValueError("no connection"), never_connects], ids=["value-error", "time-limit"]
+)
+async def test_a_failed_connection_means_not_sent(
+    lab: Controller, client: ControllerClient, failure: Any
+) -> None:
+    connect = AsyncMock(side_effect=failure)
+    with (
+        patch.object(client_module, "ANSWER_TIMEOUT", 0.05),
+        patch.object(client_module.asyncio, "open_unix_connection", connect),
+        pytest.raises(NotSent),
+    ):
+        await client.send("install", "one", "1.1")
+    assert connect.await_count == SEND_ATTEMPTS
+    assert lab.asked == []
+
+
+@pytest.mark.parametrize(
+    ("too_long", "error"), [(False, Unavailable), (True, Unreadable)], ids=["silent", "too-long"]
+)
+async def test_a_failure_after_the_request_was_written_looks_it_up_and_never_sends_it_again(
+    lab: Controller, client: ControllerClient, too_long: bool, error: type[Unavailable]
+) -> None:
+    async def answer(request: str) -> bytes | None:
+        if request.startswith("result"):
+            return line(RESULT_OPEN)
+        if too_long:
+            return b"a" * (ANSWER_LIMIT + 10) + b"\n"
+        await asyncio.sleep(0.6)
+        return None
+
+    lab.answer = answer
+    with patch.object(client_module, "ANSWER_TIMEOUT", 0.5):
+        with pytest.raises(error) as caught:
+            await client.ask("install", "r0", "one", "1.1")
+        assert not isinstance(caught.value, NotSent)
+        lab.asked.clear()
+        assert await client.send("install", "one", "1.1", request="r1") == "r1"
+    assert lab.asked == ["install r1 one 1.1", "result r1"]
+    await asyncio.sleep(0.2)
+    assert await settled(lab) == 0
+
+
+async def test_connecting_and_answering_share_one_time_limit(
+    lab: Controller, client: ControllerClient
+) -> None:
+    connect = asyncio.open_unix_connection
+    reply = lab.answer
+
+    async def slow_connect(*args: Any, **kwargs: Any) -> Any:
+        await asyncio.sleep(0.3)
+        return await connect(*args, **kwargs)
+
+    async def slow_answer(request: str) -> bytes | None:
+        await asyncio.sleep(0.3)
+        return await reply(request)
+
+    lab.answer = slow_answer
+    with (
+        patch.object(client_module, "ANSWER_TIMEOUT", 0.5),
+        patch.object(client_module.asyncio, "open_unix_connection", slow_connect),
+        pytest.raises(Unavailable) as caught,
+    ):
+        await client.ask("status")
+    assert not isinstance(caught.value, NotSent)
+    await asyncio.sleep(0.2)
+    assert await settled(lab) == 0
+
+
+async def test_a_cancel_while_connecting_stays_a_cancel(client: ControllerClient) -> None:
+    connect = AsyncMock(side_effect=never_connects)
+    with patch.object(client_module.asyncio, "open_unix_connection", connect):
+        asking = asyncio.create_task(client.ask("status"))
+        await asyncio.sleep(0.01)
+        asking.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await asking
+
+
 async def test_stopped_controller_is_unavailable(lab: Controller, client: ControllerClient) -> None:
     lab.raw["status"] = line({"ok": False, "error": "stopped"})
     with pytest.raises(Unavailable, match="stopping"):
