@@ -182,7 +182,7 @@ signature HEX
 - Only the image for B is sent. The device derives the one for A from it: slot letter, id, FIT hashes. The bundle names the SHA-256 of the result, so the derivation cannot drift between versions.
 - The list of BL2 builds holds full SHA-256 values that were measured on a unit. Each must start with the known prefix `376f67abac5b3027`. An empty list is refused, and there is no option to skip the check.
 - The FIT must have exactly the structure of the vendor's loader FIT: `conf-1`, `kernel-1`, load and entry `0x44E00000`, `arm64`, `compression = "none"`, `anti-rollback-version` 2, valid hashes, 1,032,192 B with zero padding. A raw `u-boot*.bin` is refused.
-- A **new** release must also name `linux` as its `os`, like the vendor's FIT ([The `os` value](mainline-uboot.md#35-the-bl2-fit-container)). Only `opendot-uboot pack`, `message` and `seal` ask for it. The controller, the device and the recognition of an installed loader do not look at `os`, so an older bundle whose image names `u-boot` can still be loaded, confirmed and copied to A.
+- A **new** release must also name `linux` as its `os`, like the vendor's FIT ([The `os` value](mainline-uboot.md#35-the-bl2-fit-container)). Only `opendot-uboot pack`, `message` and `seal`, `check_uboot.py --pair` and the two flashers, when a release is chosen, ask for it. The controller, the device and the recognition of an installed loader do not look at `os`, so an older bundle whose image names `u-boot` can still be loaded, confirmed and copied to A.
 - An older release is refused by its sequence. The device keeps no counter: the running stamp is the lower limit. The same sequence is allowed, so a fault can be answered with a second build under the same number.
 
 ## Using it
@@ -204,7 +204,7 @@ The controller reads bundles from `STATE_DIR/uboot/*.bundle` when it starts. A f
 
 **Keep the bundle of every build that runs on a unit.** A device that runs from B can only get the next update after its running build was copied to A, and the bundle of that build is what allows this copy. Without it the update entity shows the note `running_loader_unknown`, and every update of that unit ends with the same error. The way out is to sign a bundle of that build again: the build is reproducible from its commit, and `uboot_b.fit` gives the same ids and hashes if the `opendot-uboot` of the same commit packs it. A later one can write another FIT around the same loader, with the same ids but other hashes. When the approver's key changes, sign the bundles of all running builds again with the new key.
 
-The image of an older build can name `u-boot` as its `os`. `tools/make-uboot-bundle.sh --existing`, with the other arguments as above, signs such an image again. Use it only for a build that already runs on a unit, never for a new release.
+The image of an older build can name `u-boot` as its `os`. `tools/make-uboot-bundle.sh --existing`, with the other arguments as above, signs such an image again. Use it only for a build that already runs on a unit, never for a new release. It also takes the `opendot-uboot` of the commit of that build. For a new release the script refuses such an older tool, because it does not check `os`.
 
 Then either Home Assistant shows a second update entity for the device, "U-Boot", or the command line does it:
 

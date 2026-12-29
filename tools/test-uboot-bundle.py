@@ -63,6 +63,20 @@ def with_os(image, name):
     return changed + bytes(SIZE - len(changed))
 
 
+OLDER = """#!/bin/sh
+case ${{1:-}}:$# in
+message:4 | seal:6)
+	command=$1
+	shift
+	exec '{tool}' "$command" --existing "$@"
+	;;
+verify:3) exec '{tool}' "$@" ;;
+esac
+echo "usage: message UBOOT_B_FIT BL2_LIST NEW_MESSAGE" >&2
+exit 1
+"""
+
+
 def main():
     tool = Path(sys.argv[1]).resolve()
     script = Path(__file__).resolve().parent / "make-uboot-bundle.sh"
@@ -114,6 +128,17 @@ def main():
         done = run("sh", script, "--existing", tool, old, listed, key, public, again)
         check("an existing release that names u-boot is signed again", done.returncode == 0 and "version 2026.10-3\n" in done.stdout, done.stderr)
         check("its bundle holds the same image", again.read_bytes().endswith(old.read_bytes()))
+        older = dir / "older-tool"
+        older.write_text(OLDER.format(tool=tool))
+        older.chmod(0o755)
+        refused("an older tool signs no new release", run("sh", script, older, old, listed, key, public, dir / "x"), "older than this script")
+        refused("not even one that names linux", run("sh", script, older, b, listed, key, public, dir / "x"), "older than this script")
+        older.write_text(OLDER.format(tool=tool).replace("usage: message", "usage: message --new"))
+        refused("the rule does not rest on the usage text", run("sh", script, older, old, listed, key, public, dir / "x"), "usage")
+        older.write_text(OLDER.format(tool=tool))
+        same = dir / "same.bundle"
+        done = run("sh", script, "--existing", older, old, listed, key, public, same)
+        check("the tool of its own commit signs an existing release again", done.returncode == 0 and same.read_bytes() == again.read_bytes(), done.stderr)
         refused("another option is refused", run("sh", script, "--old", tool, old, listed, key, public, dir / "x"), "usage")
         damaged = bytearray(bundle.read_bytes())
         damaged[-SIZE + 5000] ^= 1
