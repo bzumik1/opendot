@@ -489,7 +489,7 @@ impl Endpoint {
                 "-oConnectTimeout=5",
                 "-oConnectionAttempts=1",
                 "-oServerAliveInterval=15",
-                "-oServerAliveCountMax=5",
+                "-oServerAliveCountMax=19",
                 "-oPreferredAuthentications=publickey",
                 "-i",
                 "identity",
@@ -672,7 +672,7 @@ mod tests {
     }
 
     #[test]
-    fn a_silent_device_is_given_up_after_90_seconds() {
+    fn a_silent_device_is_given_up_after_300_seconds() {
         let remote = endpoint("silent");
         let args: Vec<_> = remote
             .ssh("true")
@@ -686,7 +686,7 @@ mod tests {
                 .unwrap()
         };
         let interval = option("-oServerAliveInterval=");
-        assert_eq!(interval * (option("-oServerAliveCountMax=") + 1), 90);
+        assert_eq!(interval * (option("-oServerAliveCountMax=") + 1), 300);
         fs::remove_dir_all(&remote.dir).unwrap();
     }
 
