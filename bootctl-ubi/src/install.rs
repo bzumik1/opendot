@@ -8,8 +8,9 @@ pub use input::install_stdin;
 
 use std::io::{self, Read, Write};
 
+use bootctl::identity::BootId;
 pub use bootctl::install::Install;
-use bootctl::{ImageEvidence, Record, RunningSystem, Snapshot, TxnError, txn};
+use bootctl::{BootInfo, ImageEvidence, Record, RunningSystem, Snapshot, TxnError, txn};
 #[cfg(feature = "volume-update-writer")]
 use sha2::{Digest, Sha256};
 
@@ -19,6 +20,16 @@ use crate::sys;
 use crate::target::SlotVolume;
 use crate::verify::invalid;
 use crate::{UbiStore, current_target, require_platform};
+
+fn require_own_boot(boot: &BootInfo, boot_id: &BootId, request: &Install) -> io::Result<()> {
+    if *boot_id != request.boot_id || request.slot == boot.slot {
+        return Err(invalid("wrong install boot or slot"));
+    }
+    if boot.record_seq == 0 {
+        return Err(invalid("the boot has no record sequence"));
+    }
+    Ok(())
+}
 
 fn refused(error: TxnError) -> io::Error {
     io::Error::other(format!("install refused: {error:?}"))
@@ -106,9 +117,7 @@ impl UbiStore {
         require_platform().map_err(io::Error::other)?;
         let boot = running.boot();
         let slot = request.slot;
-        if running.boot_id() != &request.boot_id || slot == boot.slot {
-            return Err(invalid("wrong install boot or slot"));
-        }
+        require_own_boot(boot, running.boot_id(), request)?;
         #[cfg(feature = "cannoli-install")]
         {
             if !crate::guard::install_boot(boot.trial, boot.reason) {
@@ -268,6 +277,62 @@ impl UbiStore {
             fit_system: bound.identity.system,
         };
         txn::mark_installed(self, boot, lease, &evidence).map_err(refused)
+    }
+}
+
+#[cfg(test)]
+mod boot_tests {
+    use super::*;
+    use bootctl::approved::Package;
+    use bootctl::{BootReason, BuildIdentity, Slot, SystemId};
+
+    #[test]
+    fn an_install_needs_this_boot_the_other_slot_and_a_record_sequence() {
+        let boot = BootInfo {
+            slot: Slot::A,
+            reason: BootReason::TrialFailed,
+            trial: false,
+            fail_count: 0,
+            record_seq: 4,
+        };
+        let id = [7; 16];
+        let request = |boot_id, slot| Install {
+            boot_id,
+            slot,
+            seq: 4,
+            approval_sequence: 1,
+            package: Package {
+                identity: BuildIdentity {
+                    fit_sha256: [1; 32],
+                    system: SystemId {
+                        bytes: 4096,
+                        sha256: [1; 32],
+                    },
+                },
+                fit_bytes: 4096,
+            },
+        };
+        let offered = request(id, Slot::B);
+        assert!(require_own_boot(&boot, &id, &offered).is_ok());
+        for (boot, request, reason) in [
+            (
+                boot,
+                request([8; 16], Slot::B),
+                "wrong install boot or slot",
+            ),
+            (boot, request(id, Slot::A), "wrong install boot or slot"),
+            (
+                BootInfo {
+                    record_seq: 0,
+                    ..boot
+                },
+                offered,
+                "the boot has no record sequence",
+            ),
+        ] {
+            let error = require_own_boot(&boot, &id, &request).unwrap_err();
+            assert_eq!(error.to_string(), reason);
+        }
     }
 }
 

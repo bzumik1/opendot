@@ -51,6 +51,7 @@ pub enum Refusal {
     TargetIsRunning,
     RecordChangedSinceBoot { at_boot: u32, now: u32 },
     RecordOlderThanBoot { at_boot: u32, now: u32 },
+    NoBootSequence,
     RecordContradictsBoot { running: Slot, committed: Slot },
     RecordChangedSinceLease,
     TargetNotBootable,
@@ -474,6 +475,9 @@ fn require_running_committed(boot: &BootInfo, rec: &Record) -> Result<(), Refusa
             committed: rec.active,
         });
     }
+    if boot.record_seq == 0 {
+        return Err(Refusal::NoBootSequence);
+    }
     require_agrees_with_boot(boot, rec)
 }
 
@@ -524,7 +528,7 @@ fn require_agrees_with_boot(boot: &BootInfo, rec: &Record) -> Result<(), Refusal
 pub fn repair(store: &mut dyn RecordStore, boot: &BootInfo) -> Result<RepairReport, TxnError> {
     let snap = if boot.reason == BootReason::Trial {
         trial_snapshot(store, boot, None)?
-    } else if boot.reason == BootReason::NoRecord {
+    } else if boot.record_seq == 0 {
         readable(store)?
     } else {
         loaded(store)?

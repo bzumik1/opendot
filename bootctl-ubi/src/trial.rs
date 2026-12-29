@@ -319,12 +319,8 @@ mod tests {
                 ..boot
             },
         );
-        refuse(
-            copies(record),
-            BootInfo {
-                record_seq: 7,
-                ..boot
-            },
-        );
+        for record_seq in [0, 7] {
+            refuse(copies(record), BootInfo { record_seq, ..boot });
+        }
     }
 }

@@ -869,16 +869,113 @@ fn recovery_rejects_a_changed_policy_at_the_same_sequence() {
 
 #[test]
 fn recovery_without_a_boot_sequence_requires_two_reads_before_repair() {
-    for index in 0..2 {
-        let mut s = store(6, Slot::A);
-        s.lebs[index] = store(7, Slot::B).lebs[index].clone();
-        s.inject(index as u64, bootctl::mem::Fault::ReadFails);
+    for reason in BootReason::ALL {
+        if reason == BootReason::Trial {
+            continue;
+        }
+        let boot = info(Slot::A, reason, 0);
+        for index in 0..2 {
+            let mut s = store(6, Slot::A);
+            s.lebs[index] = store(7, Slot::B).lebs[index].clone();
+            s.inject(index as u64, bootctl::mem::Fault::ReadFails);
+            assert_eq!(
+                refused(txn::repair(&mut s, &boot)),
+                Refusal::Unreadable,
+                "{reason:?}"
+            );
+            assert!(changes(&s).is_empty());
+            s.clear_faults();
+            assert_eq!(
+                txn::repair(&mut s, &boot),
+                Ok(RepairReport::Repaired {
+                    lnum: 1 - index,
+                    seq: 7
+                }),
+                "{reason:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_boot_without_a_record_sequence_starts_no_update_and_no_trial() {
+    for reason in [
+        BootReason::Normal,
+        BootReason::TrialFailed,
+        BootReason::TrialLoadFailed,
+    ] {
+        let boot = info(Slot::A, reason, 0);
+        let known = info(Slot::A, reason, 4);
+
+        let mut s = store(4, Slot::A);
         assert_eq!(
-            refused(txn::repair(&mut s, &info(Slot::A, BootReason::NoRecord, 0))),
-            Refusal::Unreadable
+            refused(txn::begin_update(&mut s, &boot, Slot::B)),
+            Refusal::NoBootSequence
+        );
+        assert_eq!(
+            refused(txn::begin_verified_update(
+                &mut s,
+                &running_as(&boot, &id(1), &identity(build(1))),
+                Slot::B,
+                &identity(build(1))
+            )),
+            Refusal::NoBootSequence
+        );
+        assert_eq!(
+            refused(txn::authorize_trial(
+                &mut s,
+                &boot,
+                Slot::B,
+                &identity(build(2))
+            )),
+            Refusal::NoBootSequence
+        );
+        assert!(changes(&s).is_empty());
+
+        let lease = txn::begin_update(&mut s, &known, Slot::B).unwrap();
+        s.log.clear();
+        assert_eq!(
+            refused(txn::begin_update(&mut s, &boot, Slot::B)),
+            Refusal::NoBootSequence
+        );
+        assert_eq!(
+            refused(lease.recheck(&mut s, &boot)),
+            Refusal::NoBootSequence
+        );
+        assert_eq!(
+            refused(txn::mark_installed(
+                &mut s,
+                &boot,
+                lease,
+                &evidence(build(9))
+            )),
+            Refusal::NoBootSequence
         );
         assert!(changes(&s).is_empty());
     }
+}
+
+#[test]
+fn a_failed_trial_without_a_readable_record_needs_another_boot_before_an_update() {
+    let mut s = store(4, Slot::A);
+    let failed = uboot::decide(&Inputs {
+        el: 2,
+        reg: uboot::reg_compose(0, uboot::state(Slot::B, uboot::Kind::Trial), 0),
+        key: Key::None,
+        record_valid: false,
+        record: RawRecord::default(),
+    });
+    let boot = failed.boot_info().unwrap();
+    assert_eq!(boot, info(Slot::A, BootReason::TrialFailed, 0));
+    assert_eq!(
+        txn::repair(&mut s, &boot),
+        Ok(RepairReport::Consistent { seq: 4 })
+    );
+    assert_eq!(
+        refused(txn::begin_update(&mut s, &boot, Slot::B)),
+        Refusal::NoBootSequence
+    );
+    assert!(changes(&s).is_empty());
 }
 
 #[test]
