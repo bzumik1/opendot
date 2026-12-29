@@ -459,6 +459,10 @@ impl Core {
                     Some(LinkKind::None) => left -= 1,
                     Some(_) => {
                         was_there = true;
+                        if self.journal.dump > 0 && !self.journal.nand_start {
+                            self.journal.nand_start = true;
+                            self.persist()?;
+                        }
                         in_time(self.now())?;
                         continue 'cut;
                     }
@@ -588,16 +592,22 @@ impl Core {
     }
 
     pub(super) fn record_start(&mut self, hello: &Hello) -> Outcome<()> {
-        if self.journal.cold_starts.last() != Some(&hello.boot) {
-            self.journal.cold_starts.push(hello.boot.clone());
+        let mut next = self.journal.clone();
+        if next.cold_starts.last() != Some(&hello.boot) {
+            next.cold_starts.push(hello.boot.clone());
         }
-        self.journal.restart = None;
+        next.restart = None;
+        if !next.sound() {
+            return Err(Stop::new("E_POWER", "The Echo was not started anew."));
+        }
+        self.journal = next;
         self.unsure = false;
         self.planned = false;
         self.persist()
     }
 
     pub(super) fn plug_cycle(&mut self, why: PlugWhy) -> Outcome<Hello> {
+        self.planned = false;
         if self.unsure && self.journal.dump > 0 {
             let same = match self.join() {
                 Ok(hello) => {
@@ -632,7 +642,8 @@ impl Core {
             }
         };
         self.plug(show(PlugPhase::Found, 0));
-        let hello = match self.boot_installer(port).and_then(|hello| {
+        let hello = match self.boot_installer(port).and_then(|_| {
+            let (hello, _) = self.settle()?;
             self.examine(&hello)?;
             Ok(hello)
         }) {
@@ -657,8 +668,8 @@ impl Core {
             return self.after_start();
         }
         match self.join() {
-            Ok(hello) => {
-                self.settle()?;
+            Ok(_) => {
+                let (hello, _) = self.settle()?;
                 if self.journal.cold_starts.last() != Some(&hello.boot) {
                     if self.journal.dump > 0 && !planned {
                         self.journal.nand_start = true;
@@ -720,9 +731,9 @@ impl Core {
     pub(super) fn connect(&mut self) -> Outcome<()> {
         self.release()?;
         match self.join() {
-            Ok(hello) => {
+            Ok(_) => {
                 self.work(Part::Flasher, 0, 0);
-                self.settle()?;
+                let (hello, _) = self.settle()?;
                 self.examine(&hello)?;
                 self.record_start(&hello)?;
             }

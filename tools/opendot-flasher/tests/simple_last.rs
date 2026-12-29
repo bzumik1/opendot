@@ -62,8 +62,9 @@ fn home_waits_for_a_look_at_the_hardware() {
         }
         let home = scope.spawn(|| act(Go::Home));
         std::thread::sleep(Duration::from_millis(100));
-        assert!(!home.is_finished());
+        let early = home.is_finished();
         slow.block.store(false, Ordering::SeqCst);
+        assert!(!early);
         looking.join().unwrap();
         home.join().unwrap().unwrap();
     });

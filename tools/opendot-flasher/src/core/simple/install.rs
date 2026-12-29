@@ -386,8 +386,9 @@ impl Core {
     }
 
     pub(super) fn cycle2(&mut self) -> Outcome<()> {
-        if self.link.is_none() && self.join().is_ok() {
-            self.settle()?;
+        let linked = self.link.as_mut().is_some_and(|od| od.hello().is_ok());
+        if (linked || self.join().is_ok()) && self.settle()?.0.attached {
+            self.detach()?;
         }
         if self.started_cold().is_some() {
             self.unsure = false;
@@ -734,8 +735,17 @@ impl Core {
         }
         self.role("uboot_a")?;
         self.role("uboot_b")?;
-        if self.journal.write.is_none() || self.pair_job("verify-pair", false).is_err() {
-            self.pair_job("write-pair", true)?;
+        let written = self
+            .journal
+            .write
+            .is_some()
+            .then(|| self.pair_job("verify-pair", false));
+        match written {
+            Some(Err(stop)) if stop.code == "E_TIMEOUT" => return Err(stop),
+            Some(Ok(_)) => {}
+            _ => {
+                self.pair_job("write-pair", true)?;
+            }
         }
         self.journal.damaged.remove("uboot_a");
         self.journal.damaged.remove("uboot_b");
