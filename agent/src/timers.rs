@@ -205,6 +205,7 @@ struct Ringing {
     id: String,
     name: String,
     since: Instant,
+    end: Instant,
     until: Instant,
 }
 
@@ -288,7 +289,7 @@ impl Book {
         self.ringing.len() != before
     }
 
-    fn ring(&mut self, id: String, name: String, now: Instant, span: Duration) {
+    fn ring(&mut self, id: String, name: String, now: Instant, end: Instant, span: Duration) {
         self.silence(&id);
         if self.ringing.len() >= MAX_RINGING {
             let oldest = self.ringing.remove(0);
@@ -298,6 +299,7 @@ impl Book {
             id,
             name,
             since: now,
+            end,
             until: now + span,
         });
     }
@@ -357,12 +359,17 @@ impl Book {
                 Ok(counting.then_some(Sound::Cancelled))
             }
             Kind::Finished => {
-                let known = self.take(&event.id).is_some();
+                let taken = self.take(&event.id);
+                let known = taken.is_some();
+                let end = match taken.map(|timer| timer.clock) {
+                    Some(Clock::Running(deadline)) => deadline.min(now),
+                    _ => now,
+                };
                 let rings = self.ringing.iter().any(|ringing| ringing.id == event.id);
                 if rings || (!known && self.gone.contains(&event.id)) {
                     return Ok(None);
                 }
-                self.ring(event.id, event.name, now, self.limit);
+                self.ring(event.id, event.name, now, end, self.limit);
                 self.revision += 1;
                 Ok(None)
             }
@@ -377,7 +384,11 @@ impl Book {
             .position(|timer| matches!(timer.clock, Clock::Running(deadline) if deadline <= now))
         {
             let timer = self.timers.remove(index);
-            self.ring(timer.id, timer.name, now, self.limit);
+            let end = match timer.clock {
+                Clock::Running(deadline) => deadline,
+                Clock::Paused(_) => now,
+            };
+            self.ring(timer.id, timer.name, now, end, self.limit);
             ticked.rang += 1;
         }
         while let Some(index) = self.ringing.iter().position(|ringing| ringing.until <= now) {
@@ -401,6 +412,10 @@ impl Book {
             self.revision += 1;
         }
         count
+    }
+
+    fn ended(&self) -> Option<Instant> {
+        self.ringing.iter().map(|ringing| ringing.end).min()
     }
 
     pub fn next(&self) -> Option<Instant> {
@@ -476,7 +491,7 @@ impl Book {
         for rang in saved.ringing {
             let left = Duration::from_millis(rang.left_ms).min(limit);
             match left.checked_sub(elapsed).filter(|left| !left.is_zero()) {
-                Some(left) => book.ring(rang.id, rang.name, now, left),
+                Some(left) => book.ring(rang.id, rang.name, now, now, left),
                 None => book.forget(rang.id),
             }
         }
@@ -492,7 +507,7 @@ impl Book {
             } else {
                 let late = elapsed.saturating_sub(left);
                 match limit.checked_sub(late).filter(|left| !left.is_zero()) {
-                    Some(left) => book.ring(timer.id, timer.name, now, left),
+                    Some(left) => book.ring(timer.id, timer.name, now, now, left),
                     None => book.forget(timer.id),
                 }
                 continue;
@@ -590,6 +605,7 @@ struct State {
     book: Book,
     saved: u64,
     open: bool,
+    opened: Instant,
     melody: Option<Melody>,
     cue: Option<Cue>,
     chiming: Option<u64>,
@@ -631,8 +647,9 @@ impl State {
         } else if self.open && self.melody.is_none() {
             self.cue = None;
             self.refused = false;
+            let ended = self.book.ended().unwrap_or(now);
             self.melody = Some(Melody {
-                since: now,
+                since: ended.max(self.opened),
                 held: now,
                 pass: 0,
                 next: now,
@@ -799,6 +816,7 @@ impl Timers {
                 book: book.unwrap_or_else(|| Book::new(parts.limit)),
                 saved: 0,
                 open: false,
+                opened: now,
                 melody: None,
                 cue: None,
                 chiming: None,
@@ -992,6 +1010,9 @@ impl Timers {
             return;
         }
         state.open = open;
+        if open {
+            state.opened = Instant::now();
+        }
         let hushed = if open { None } else { state.mute() };
         let armed = state.rearm();
         drop(state);
@@ -1735,6 +1756,7 @@ pub(crate) mod tests {
             book: Book::new(LIMIT),
             saved: 0,
             open: true,
+            opened: now,
             melody: None,
             cue: None,
             chiming: None,

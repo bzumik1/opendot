@@ -321,11 +321,22 @@ impl State {
         })
     }
 
+    fn outranked(&self, began: Instant) -> bool {
+        self.armed.1.is_some_and(|pass| {
+            let quiet = self
+                .hushed
+                .map_or(Duration::ZERO, |since| began.duration_since(since));
+            pass.due <= began && pass.overdue(quiet, began)
+        })
+    }
+
     fn speech(&self) -> Speech {
         match &self.current {
             Some(job)
                 if job.part == Part::Speech
-                    && self.audible.is_some_and(|(id, _)| id == job.id) =>
+                    && self
+                        .audible
+                        .is_some_and(|(id, began)| id == job.id && !self.outranked(began)) =>
             {
                 Speech::Sounding
             }
