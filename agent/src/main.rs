@@ -157,7 +157,7 @@ use std::{
     fs,
     io::{self, BufRead},
     net::SocketAddr,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::ExitCode,
     sync::Arc,
     thread,
@@ -824,6 +824,19 @@ type Sounder = announce::Player;
 #[cfg(not(feature = "announce"))]
 enum Sounder {}
 
+fn same_file(one: &Path, other: &Path) -> bool {
+    let resolved = |path: &Path| {
+        let name = path.file_name()?;
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let parent = parent.canonicalize().ok()?;
+        Some(parent.join(name))
+    };
+    one == other || resolved(one).is_some_and(|one| resolved(other) == Some(one))
+}
+
 fn keep_alarms(place: &str, timers: &timers::Timers) -> Result<(), String> {
     let store = match place {
         "memory" => None,
@@ -1170,7 +1183,11 @@ fn serve(args: &[OsString]) -> Result<(), String> {
     if alarms.is_some() && timers.is_none() {
         return Err("--alarms needs --timers".into());
     }
-    if alarms.is_some() && alarms == timers && alarms.as_deref() != Some("memory") {
+    if let (Some(alarms), Some(timers)) = (&alarms, &timers)
+        && alarms != "memory"
+        && timers != "memory"
+        && same_file(Path::new(alarms), Path::new(timers))
+    {
         return Err("--alarms needs a file of its own".into());
     }
     if playback_disabled {
@@ -1776,6 +1793,42 @@ mod tests {
         let device = ["--mac", "02:00:00:00:00:01"];
         let alone = [&device[..], &["--alarms", "memory"]].concat();
         assert_eq!(refusal(&alone), "--alarms needs --timers");
+        let root = env::temp_dir().join(format!("opendot-same-{}", std::process::id()));
+        fs::create_dir_all(root.join("state/sub")).unwrap();
+        std::os::unix::fs::symlink(root.join("state"), root.join("link")).unwrap();
+        let at = |name: &str| root.join(name).to_str().unwrap().to_string();
+        let kept = at("state/kept.json");
+        for alarms in [
+            kept.clone(),
+            at("state/./kept.json"),
+            at("state/sub/../kept.json"),
+            at("link/kept.json"),
+        ] {
+            let options = [
+                "--timers",
+                &kept,
+                "--alarms",
+                &alarms,
+                "--voice",
+                "synthetic",
+            ];
+            let same = [&device[..], &options].concat();
+            assert_eq!(
+                refusal(&same),
+                "--alarms needs a file of its own",
+                "{alarms}"
+            );
+        }
+        assert!(same_file(Path::new("kept.json"), Path::new("./kept.json")));
+        assert!(!same_file(
+            Path::new(&kept),
+            Path::new(&at("state/sub/kept.json"))
+        ));
+        assert!(!same_file(
+            Path::new(&at("no/a.json")),
+            Path::new(&at("no/b.json"))
+        ));
+        fs::remove_dir_all(&root).unwrap();
         let (voice, _) = synthetic_voice();
         let timers = keep_timers("memory", &voice, None).unwrap();
         assert!(!timers.has_alarms());

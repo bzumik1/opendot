@@ -1,7 +1,7 @@
 use super::Call;
 use crate::{
     proto::{Fields, FrameError, Message, Value},
-    timers::{Stale, Timers, clean_name},
+    timers::{Answer, Stale, Timers, clean_name},
 };
 use std::{
     collections::VecDeque,
@@ -78,14 +78,24 @@ struct Request {
     surplus: bool,
 }
 
+impl Argument {
+    fn integer(&mut self, value: i64) {
+        if i32::try_from(value).is_ok() && self.number.is_none_or(|number| number == value) {
+            self.number = Some(value);
+        } else {
+            self.other = true;
+        }
+    }
+}
+
 fn argument(payload: &[u8]) -> Result<Argument, FrameError> {
     let mut argument = Argument::default();
     for field in Fields::new(payload) {
         match field? {
-            (2, Value::Varint(value)) => argument.number = Some(i64::from(value as u32 as i32)),
+            (2, Value::Varint(value)) => argument.integer(value as i64),
             (4, Value::Bytes(bytes)) => argument.text = Some(bytes.to_vec()),
             (5, Value::Varint(value)) => {
-                argument.number = Some((value >> 1) as i64 ^ -((value & 1) as i64));
+                argument.integer((value >> 1) as i64 ^ -((value & 1) as i64));
             }
             (2 | 4 | 5, _) => return Err(FrameError::WireType),
             _ => argument.other = true,
@@ -185,26 +195,30 @@ impl Link {
         let replies = Arc::clone(&self.replies);
         let waker = Arc::clone(&self.waker);
         let id = request.id;
-        let answer = move |result: Result<(), &'static str>| {
-            if id != 0 {
+        let answer = (id != 0).then(|| -> Answer {
+            Box::new(move |result| {
                 let mut queue = replies.0.lock().unwrap_or_else(PoisonError::into_inner);
                 queue.push_back(response(id, result));
                 drop(queue);
                 let _ = (&*waker).write(&[0]);
+            })
+        });
+        let refuse = |answer: Option<Answer>, reason| {
+            if let Some(answer) = answer {
+                answer(Err(reason));
             }
+            Ok(Ok(()))
         };
         let action = ACTIONS
             .into_iter()
             .find(|action| key(action.name()) == request.key);
         let Some(action) = action else {
-            answer(Err("unknown action"));
-            return Ok(Ok(()));
+            return refuse(answer, "unknown action");
         };
         let Some(call) = call(action, &request.arguments).filter(|_| !request.surplus) else {
-            answer(Err("wrong arguments"));
-            return Ok(Ok(()));
+            return refuse(answer, "wrong arguments");
         };
-        Ok(self.timers.alarm(self.client, call, Box::new(answer)))
+        Ok(self.timers.alarm(self.client, call, answer))
     }
 
     pub fn next(&self) -> Option<Vec<u8>> {

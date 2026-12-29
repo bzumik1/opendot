@@ -784,29 +784,50 @@ impl Timers {
         self.lock().alarms.is_some()
     }
 
-    pub fn alarm(&self, client: u64, call: alarms::Call, answer: Answer) -> Result<(), Stale> {
+    pub fn alarm(
+        &self,
+        client: u64,
+        call: alarms::Call,
+        answer: Option<Answer>,
+    ) -> Result<(), Stale> {
         let now = Instant::now();
+        let stamp = Stamp::now();
+        let refuse = |answer: Option<Answer>, reason| {
+            if let Some(answer) = answer {
+                answer(Err(reason));
+            }
+            Ok(())
+        };
         let mut state = self.lock();
         if state.closed {
             drop(state);
-            answer(Err("the device is stopping"));
-            return Ok(());
+            return refuse(answer, "the device is stopping");
         }
         let Some(alarms) = state.alarms.as_mut() else {
             drop(state);
-            answer(Err("alarms are off"));
-            return Ok(());
+            return refuse(answer, "alarms are off");
         };
         if client < alarms.newest {
             return Err(Stale);
+        }
+        let full = self
+            .alarm_store
+            .get()
+            .is_some_and(|store| store.keeper.full());
+        if answer.is_some() && full {
+            drop(state);
+            eprintln!(
+                "alarms: {} refused, too many calls wait for the disk",
+                call.verb()
+            );
+            return refuse(answer, "too many calls wait for the disk");
         }
         let ticked = match alarms.book.apply(&call, now) {
             Ok(ticked) => ticked,
             Err(reason) => {
                 drop(state);
                 eprintln!("alarms: {} refused, {reason}", call.verb());
-                answer(Err(reason));
-                return Ok(());
+                return refuse(answer, reason);
             }
         };
         alarms.newest = client;
@@ -816,18 +837,25 @@ impl Timers {
         } else {
             "armed, not saved"
         };
-        let done: Done = Box::new(move |saved| {
-            answer(if saved { Ok(()) } else { Err(unsaved) });
+        let done = answer.map(|answer| -> Done {
+            Box::new(move |saved| {
+                answer(if saved { Ok(()) } else { Err(unsaved) });
+            })
         });
         let ready = match self.alarm_store.get() {
             Some(store) => {
                 let revision = alarms.book.revision();
-                let text = alarms.book.encode(&Stamp::now(), now);
+                let text = alarms.book.encode(&stamp, now);
                 alarms.saved = revision;
-                alarms.refresh = (armed + ringing > 0).then(|| now + REFRESH);
-                store.keeper.put_then(text, revision, done)
+                match store.keeper.put_then(text, revision, done) {
+                    Ok(()) => {
+                        alarms.refresh = (armed + ringing > 0).then(|| now + REFRESH);
+                        None
+                    }
+                    Err(done) => done,
+                }
             }
-            None => Some(done),
+            None => done,
         };
         drop(state);
         self.changed.notify_all();
@@ -1086,13 +1114,15 @@ impl Timers {
             .unwrap_or_else(PoisonError::into_inner);
         let done = state.done;
         drop(state);
-        if let Some(store) = &self.store {
-            store.close(deadline);
-        }
-        if let Some(store) = self.alarm_store.get() {
-            store.keeper.close(deadline);
-        }
-        done
+        let timers = self
+            .store
+            .as_ref()
+            .is_none_or(|store| store.close(deadline));
+        let alarms = self
+            .alarm_store
+            .get()
+            .is_none_or(|store| store.keeper.close(deadline));
+        done && timers && alarms
     }
 }
 
@@ -1527,6 +1557,42 @@ pub(crate) mod tests {
         })
         .unwrap();
         (timers, chimer)
+    }
+
+    #[test]
+    fn a_call_that_changes_nothing_neither_writes_nor_postpones_the_checkpoint() {
+        use std::os::unix::fs::MetadataExt;
+        let directory = crate::timer_state::tests::Directory::new();
+        let file = directory.0.join("alarms.json");
+        let (timers, _) = service(LIMIT);
+        timers.enable_alarms(
+            Some(alarms::Store::open(file.clone()).unwrap()),
+            alarms::LIMIT,
+        );
+        let now = 1_800_000_000;
+        let call = |call| {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            let answer: Answer = Box::new(move |result| sender.send(result).unwrap());
+            timers.alarm(1, call, Some(answer)).unwrap();
+            receiver
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+                .unwrap();
+        };
+        let checkpoint = || timers.lock().alarms.as_ref().unwrap().refresh.unwrap();
+        call(alarms::Call::Set {
+            id: "a".into(),
+            due: now + 1000,
+            now,
+            name: String::new(),
+        });
+        let (first, written) = (checkpoint(), std::fs::metadata(&file).unwrap().ino());
+        thread::sleep(Duration::from_millis(20));
+        call(alarms::Call::Time { now });
+        timers.alarm(1, alarms::Call::Time { now }, None).unwrap();
+        assert_eq!(checkpoint(), first);
+        assert_eq!(std::fs::metadata(&file).unwrap().ino(), written);
+        timers.close();
     }
 
     fn ringing(timers: &Timers) -> usize {

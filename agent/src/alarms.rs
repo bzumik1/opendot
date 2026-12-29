@@ -153,6 +153,7 @@ impl Book {
     fn ring(&mut self, id: String, name: String, due: i64, now: Instant, span: Duration) {
         if self.ringing.len() >= MAX_RINGING {
             self.ringing.remove(0);
+            eprintln!("alarms: more than {MAX_RINGING} ring, the oldest is no longer listed");
         }
         self.ringing.push(Ringing {
             id,
@@ -447,9 +448,9 @@ fn time(json: &Json) -> Result<i64, &'static str> {
         .ok_or("a time is out of range")
 }
 
-fn span(json: &Json) -> Result<Duration, &'static str> {
+fn span(json: &Json, most: i64) -> Result<Duration, &'static str> {
     let millis = number(json)?;
-    if millis > HORIZON.unsigned_abs() * 1000 {
+    if millis > most.unsigned_abs() * 1000 {
         return Err("a time left is out of range");
     }
     Ok(Duration::from_millis(millis))
@@ -485,7 +486,7 @@ pub fn decode(bytes: &[u8]) -> Result<(Stamp, Saved), &'static str> {
         }
         let armed = match (due, left) {
             (Json::Null, Json::Null) => None,
-            (due, left) => Some((time(&due)?, span(&left)?)),
+            (due, left) => Some((time(&due)?, span(&left, LATEST - EARLIEST)?)),
         };
         let mut dues = Vec::new();
         for due in list(served, SERVED)? {
@@ -511,7 +512,7 @@ pub fn decode(bytes: &[u8]) -> Result<(Stamp, Saved), &'static str> {
             id: key(id)?,
             name: label(name)?,
             due: time(&due)?,
-            left: span(&left)?,
+            left: span(&left, HORIZON)?,
         });
     }
     Ok((stamp, saved))

@@ -9,6 +9,8 @@ opendot-agent serve --encryption-key-file KEY --voice ul9 --timers memory
 opendot-agent serve --encryption-key-file KEY --voice ul9 --timers /data/opendot/timers.json
 ```
 
+**What a sound needs today.** These commands alone ring nothing: the speaker output starts at volume 0, there is no sound while the microphones are muted or their state is unknown, a player has to be configured (`--announce-source` in a build with `announce`), and the evidence that the mute switch of the hardware is read correctly is absent, so on an Echo the production path refuses to open the microphone `[S]`.
+
 | Option | Meaning |
 |---|---|
 | `--timers memory` | keeps timers in memory; they are gone after a restart |
@@ -173,7 +175,7 @@ With the wake word model and a speech sample, one of the ignored tests, `the_wak
 HA_PULL=never sh tools/ha-core-check.sh STATIC_X86_64_AGENT alarms
 ```
 
-The unit and property tests hold the sync rules against a simple model with random calls, restarts, clock offsets and dismissals, feed the state file truncated and altered input, and cover calls from old connections, failed writes and every way of dismissal. `tools/ha-core-alarms-check.py` runs a stock Home Assistant Core and the static agent in one container with `--network none`: the three actions, the refusals with their texts, the blueprint, an alarm that rings with the connection cut and after the agent was killed, a restart without a clock and a restart of both sides. The unchanged `timers` check runs beside it. The service tests cover each data state, a link and a wrong mode for `auto`.
+The unit and property tests hold the sync rules against a simple model with random calls, restarts, clock offsets and dismissals, feed the state file truncated and altered input, and cover calls from old connections, failed writes and every way of dismissal. `tools/ha-core-alarms-check.py` runs a stock Home Assistant Core and the static agent in one container with `--network none`: the three actions, the refusals with their texts, the blueprint, also without a switch, with a removed entity, two long names with the same start and an unavailable switch, an alarm that rings with the connection cut and after the agent was killed, a restart without a clock and a restart of both sides. The unchanged `timers` check runs beside it. The service tests cover each data state, a link and a wrong mode for `auto`.
 
 `tools/ha-core-local-stop-check.py` rings a timer in the same kind of container, with a simulated microphone, and plays recordings of "stop" into it: connected, with the connection cut, after a restart of the agent, against the mute, speech without the word, music, and without `--local-stop`. It needs the model and the recordings, and neither is in the repository:
 
@@ -204,7 +206,7 @@ Results of 29 December 2026 on an x86-64 machine `[M]`, everything simulated, no
 | `--alarms`, `auto` | the same with `alarms.json` |
 | `--local-stop`, `auto` | `--local-stop` with the model of the image if it is readable; otherwise both lines are left out, with the reason in the log |
 
-Nothing is enabled by the image: without these lines the agent starts as before. The supervisor creates no directory and changes no mode. The resolved options are extras like every line of the file: after three quick failures the agent starts without them. `persistent` is written only after the read-write mount and the owner, mode and link checks of `opendot-data-save --prepare`.
+Nothing is enabled by the image: without these lines the agent starts as before. The supervisor creates no directory and changes no mode. The resolved options are extras like every line of the file: after three quick failures the agent starts without them. A crash later than five seconds after the start is not a quick one and does not count. `persistent` is written only after the read-write mount and the owner, mode and link checks of `opendot-data-save --prepare`.
 
 The model is part of an image only with `OPENDOT_LOCAL_STOP=1` (default 0, needs `OPENDOT_SATELLITE=1`).
 
@@ -212,13 +214,17 @@ The model is part of an image only with `OPENDOT_LOCAL_STOP=1` (default 0, needs
 
 **The call below is built and tested; the accelerometer does not call it yet.**
 
-`Voice::dismiss_tap(impact: Instant) -> bool` silences with `Dismissal::TopTap` what began to ring before the impact, if the impact is at most 1 s old. Something that begins to ring after the impact goes on. It needs the mute off; the comparison and the change happen under the lock of the timers (`Timers::dismiss_before`, which [Local "Stop"](local-stop.md#what-a-hit-does) uses too). It does nothing else. `true` means that the tap is used up. The accelerometer thread is to call it first and to go on to answers and media only after `false`.
+`Voice::dismiss_tap(impact: Instant) -> bool` silences with `Dismissal::TopTap` what began to ring before the impact, if the impact is at most 1 s old and not in the future. Something that begins to ring after the impact goes on. It needs the mute off, which is read again at the moment of the change ([ordering](local-stop.md#what-a-hit-does)); the comparison and the change happen under the lock of the timers (`Timers::dismiss_before`, which [Local "Stop"](local-stop.md#what-a-hit-does) uses too). It does nothing else. `true` means that the tap is used up. The accelerometer thread is to call it first and to go on to answers and media only after `false`.
 
 ## Alarms
 
 ```sh
 opendot-agent serve --encryption-key-file KEY --voice ul9 --timers memory --alarms /data/opendot/alarms.json
 ```
+
+**An alarm that Home Assistant got a success for can therefore still be silent.** Success is about the deadline and the file, not about the sound: the speaker output starts at volume 0, there is no sound while the mute is on or unknown, a player has to be configured, and without evidence for the mute switch of the hardware the production path on an Echo refuses to open the microphone `[S]` ([release gates](#release-gates)).
+
+One Home Assistant with alarms per speaker is supported. Two would refuse and close each other's connection with their calls.
 
 `--alarms memory` keeps alarms in memory, `--alarms FILE` also saves them in this [file](#alarm-state-file). It is off by default and needs `--timers`; the file may not be the timer file. Home Assistant 2026.12.2 has no alarm for a satellite. Two ways were compared:
 
@@ -241,7 +247,7 @@ An **occurrence** is the pair of `alarm_id` and `due`. For each `alarm_id` the d
 
 A call is handled in this order:
 
-1. Refused with a text and without effect: `wrong arguments`, `alarm_id is not valid`, `due is not within the next seven days` (not 1 to 604800 s after `now`), `now is not a time this device accepts` (before 2026), `too many alarms` (more than 32 armed).
+1. Refused with a text and without effect: `wrong arguments` (also an integer outside 32 bits, and a number sent twice with different values), `alarm_id is not valid`, `due is not within the next seven days` (not 1 to 604800 s after `now`), `now is not a time this device accepts` (before 2026), `too many alarms` (more than 32 armed), `too many calls wait for the disk` (64 answers already wait; a call that asks for no answer is not counted or refused).
 2. Every armed occurrence of every `alarm_id` is set by `now`: it is due in `due − now`. One with `due ≤ now` has come although the device has not rung it yet. It rings now if it is less than ten minutes late, otherwise it is dropped and logged. In both cases it is served. `alarm_time` ends here.
 3. `alarm_set`: an occurrence that is ringing or served changes nothing. Otherwise it is armed, in place of the armed one.
 4. `alarm_clear`: the armed occurrence is removed. A ringing one goes on.
@@ -257,11 +263,13 @@ What follows from the rules:
 | the phone's sensor forgets the alarm when it begins to ring | a clear does not silence what rings |
 | the same alarm cleared and set again | armed again |
 
-The 32 counts armed alarms. An `alarm_id` without one is remembered for its served times, 48 identifiers at most; a 49th replaces the oldest of those with nothing armed, whose served times are then forgotten. At most 32 alarms ring at once. An alarm that comes through rule 2 or after a restart, less than ten minutes late, rings for the full ten minutes. A `name` is cleaned and cut as a timer's. It is never logged.
+The 32 counts armed alarms. An `alarm_id` without one is remembered for its served times, 48 identifiers at most; a 49th replaces the oldest of those with nothing armed, whose served times are then forgotten. At most 32 alarms ring at once; a 33rd takes the place of the oldest in the list, which is logged, and the melody goes on. An alarm that comes through rule 2 or after a restart, less than ten minutes late, rings for the full ten minutes. A `name` is cleaned and cut as a timer's. It is never logged.
 
 Calls of one connection arrive in order. A call from a connection that is older than the one of the last accepted call is refused under the lock of the alarms, and the agent closes that connection. So a delayed call of a lost connection cannot undo a newer one, and a second client that is still alive reconnects and is accepted again.
 
-**What the answer means.** With a file, success is sent only after the change is on the disk; a call that changes nothing is answered at once only if the state it asks for is already on the disk, otherwise it starts the write again and waits for it. If saving fails the alarm works in memory and the answer is the error `armed, not saved` or `cleared, not saved`. The answer comes later from the writer's thread, and the connection does not wait for it. With `memory` success means in memory. If the answer does not come, the caller must repeat the call.
+**What the answer means.** With a file, success is sent only after the change is on the disk; a call that changes nothing is answered at once only if the state it asks for is already on the disk, otherwise it starts the write again and waits for it. If saving fails the alarm works in memory and the answer is the error `armed, not saved` or `cleared, not saved`. Success means that the state after this call, and after every later call that replaced it before the write, is on the disk: an `alarm_set` followed by an `alarm_clear` before the writer got to it is answered with success, and the file has the cleared state. The answer comes later from the writer's thread, and the connection does not wait for it. If the connection ends before the answer is sent, it is lost: the caller sees an error or a timeout and repeats the call. With `memory` success means in memory. If the answer does not come, the caller must repeat the call.
+
+At the end the agent waits at most one second for each of the two files. If the last state of either is not on the disk, it exits with status 1.
 
 To silence from Home Assistant use `media_player.media_stop`, as for a timer.
 
@@ -272,15 +280,17 @@ To silence from Home Assistant use `media_player.media_stop`, as for a timer.
 1. Copy the file to `blueprints/automation/opendot/` in the configuration of Home Assistant, or import it in *Settings → Automations & scenes → Blueprints*.
 2. Make an automation from it and choose the time (`input_datetime`, or a timestamp sensor such as the next alarm of the companion app), the ESPHome name of the speaker (`opendot_kitchen` for `esphome.opendot_kitchen_alarm_set`), any entity of the speaker, and if wanted a switch and a name.
 
-An `input_datetime` with only a time repeats every day. The alarm is identified by the entity ID of the automation, so renaming the automation leaves the old alarm on the device until it has rung. Deleting or disabling the automation does not clear it either; switch it off first.
+An `input_datetime` with only a time repeats every day. Over a change of the clocks, a time that does not exist that night rings an hour later (02:30 at 03:30), and a time that exists twice rings the first time only; set between the two, it rings the next day. This was checked with the same arithmetic on Python's `zoneinfo` for Europe/Prague, not by running Home Assistant over a change.
 
-It sends the next occurrence when the entity changes, when Home Assistant starts, when the device returns, and every ten minutes. Runs are queued, and the times are computed when the run starts. A run with a next occurrence sends only `alarm_set`, and one that clears only `alarm_clear`, because both set all alarms by the time as well and a call before them could let the old time ring. If the entity has no time yet, it sends `alarm_time` at once, so an alarm that came due during a power cut rings as soon as the device is back. It clears when the switch is off, when the entity has a time that is past or more than seven days ahead, and when the entity has had no time for ten minutes, because sensors have none for a moment after a restart. A past time clears nothing that rings. While the speaker is away a run fails and Home Assistant logs the error; the alarm is sent again when the speaker returns.
+The alarm is identified by the entity ID of the automation, or by its MD5 if that is longer than 64 bytes, so renaming the automation leaves the old alarm on the device until it has rung. Deleting or disabling the automation does not clear it either; switch it off first.
+
+It sends the next occurrence when the entity changes, when Home Assistant starts, when the device returns, and every ten minutes. Runs are queued, and the times are computed when the run starts. Home Assistant drops a run when ten already run or wait; the next run, at the latest the one every ten minutes, repairs that. A run with a next occurrence sends only `alarm_set`, and one that clears only `alarm_clear`, because both set all alarms by the time as well and a call before them could let the old time ring. If the entity has no time yet, it sends `alarm_time` at once, so an alarm that came due during a power cut rings as soon as the device is back. It clears when the switch is off, when the entity has a time that is past or more than seven days ahead, when the entity does not exist, and when it has been `unknown` or `unavailable` for ten minutes, because sensors are so for a moment after a restart. A switch that is `unknown`, `unavailable` or gone counts as on, only `off` clears: an alarm too many is better than a missed one. An entity that is not there yet while Home Assistant starts or reloads clears the alarm too, and its return sets it again. A past time clears nothing that rings. While the speaker is away a run fails and Home Assistant logs the error; the alarm is sent again when the speaker returns.
 
 Alarms and timers have separate identifiers and share the melody, the limits of the sounds and all ways of dismissal. An alarm makes no cue when it is set and has no countdown on the ring; only the ringing shows. It rings for up to 10 minutes.
 
 ### Alarm state file
 
-Alarms have a file of their own, so the format and the content of the timer file do not change, and an older agent in the other slot neither reads nor overwrites them. It follows the rules of the [state file](#state-file): strict reader, atomic writer, mode 0600, boot identifier, monotonic and wall stamp. Per alarm it has `id`, `name`, `due`, `left_ms` (both `null` when nothing is armed) and `served`, the last eight served times; per ringing one `id`, `name`, `due` and the time to its limit. The reader takes at most 64 KiB, and a saved time left of at most seven days. A sync that moves a deadline by two seconds or less is not written. A dismissal is written at once; a power cut before that makes the alarm ring again.
+Alarms have a file of their own, so the format and the content of the timer file do not change, and an older agent in the other slot neither reads nor overwrites them. It follows the rules of the [state file](#state-file): strict reader, atomic writer, mode 0600, boot identifier, monotonic and wall stamp. Per alarm it has `id`, `name`, `due`, `left_ms` (both `null` when nothing is armed) and `served`, the last eight served times; per ringing one `id`, `name`, `due` and the time to its limit. The reader takes at most 64 KiB, a time left of at most seven days for what rings, and for what is armed any time left that two times of a call can name: a sync that sets the clock back can leave more than seven days, and the reader takes whatever the writer writes. A sync that moves a deadline by two seconds or less is not written. A dismissal is written at once; a power cut before that makes the alarm ring again.
 
 | Situation | Alarm rings |
 |---|---|

@@ -4,7 +4,7 @@ use std::{
     io::{self, ErrorKind, Read, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
+    sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -17,6 +17,7 @@ const BOOT_ID: &str = "/proc/sys/kernel/random/boot_id";
 const PLAUSIBLE_MS: u64 = 1_767_225_600_000;
 const PAUSE: Duration = Duration::from_secs(1);
 const FLUSH: Duration = Duration::from_secs(1);
+pub const MAX_WAITING: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Saved {
@@ -48,9 +49,20 @@ pub struct Stamp {
 }
 
 impl Stamp {
+    fn boot() -> &'static str {
+        static BOOT: OnceLock<String> = OnceLock::new();
+        BOOT.get_or_init(|| {
+            let boot = fs::read_to_string(BOOT_ID).unwrap_or_default();
+            let boot = boot.trim();
+            if valid_boot(boot) {
+                boot.to_string()
+            } else {
+                String::new()
+            }
+        })
+    }
+
     pub fn now() -> Self {
-        let boot = fs::read_to_string(BOOT_ID).unwrap_or_default();
-        let boot = boot.trim();
         let mut time = libc::timespec {
             tv_sec: 0,
             tv_nsec: 0,
@@ -68,11 +80,7 @@ impl Stamp {
             .and_then(|wall| u64::try_from(wall.as_millis()).ok())
             .filter(|wall| *wall >= PLAUSIBLE_MS);
         Self {
-            boot: if valid_boot(boot) {
-                boot.to_string()
-            } else {
-                String::new()
-            },
+            boot: Self::boot().to_string(),
             clock_ms,
             wall_ms,
         }
@@ -521,6 +529,7 @@ struct Slot {
     next: Option<String>,
     tag: u64,
     waiting: Vec<Done>,
+    unanswered: usize,
     durable: u64,
     writing: bool,
     failing: bool,
@@ -552,6 +561,7 @@ impl Desk {
                 if written.is_ok() {
                     slot.durable = slot.durable.max(tag);
                 }
+                slot.unanswered -= waiting.len();
                 drop(slot);
                 let saved = written.is_ok();
                 match written {
@@ -594,6 +604,7 @@ impl Keeper {
         if path.file_name().is_none() {
             return Err("the state needs a file name".into());
         }
+        Stamp::boot();
         let desk = Arc::new(Desk::default());
         let (writer, target) = (Arc::clone(&desk), path.clone());
         thread::Builder::new()
@@ -615,24 +626,31 @@ impl Keeper {
         self.desk.changed.notify_all();
     }
 
-    pub fn put_then(&self, text: String, tag: u64, done: Done) -> Option<Done> {
+    pub fn put_then(&self, text: String, tag: u64, done: Option<Done>) -> Result<(), Option<Done>> {
         let mut slot = self.desk.lock();
         if slot.durable >= tag {
-            return Some(done);
+            return Err(done);
         }
         slot.next = Some(text);
         slot.tag = tag;
-        slot.waiting.push(done);
+        if let Some(done) = done {
+            slot.waiting.push(done);
+            slot.unanswered += 1;
+        }
         drop(slot);
         self.desk.changed.notify_all();
-        None
+        Ok(())
+    }
+
+    pub fn full(&self) -> bool {
+        self.desk.lock().unanswered >= MAX_WAITING
     }
 
     pub fn failing(&self) -> bool {
         self.desk.lock().failing
     }
 
-    pub fn close(&self, deadline: Instant) {
+    pub fn close(&self, deadline: Instant) -> bool {
         let mut slot = self.desk.lock();
         slot.closed = true;
         self.desk.changed.notify_all();
@@ -644,9 +662,13 @@ impl Keeper {
             .changed
             .wait_timeout_while(slot, limit, |slot| slot.next.is_some() || slot.writing)
             .unwrap_or_else(PoisonError::into_inner);
-        if slot.next.is_some() || slot.writing {
+        let late = slot.next.is_some() || slot.writing;
+        let written = !late && !slot.failing;
+        drop(slot);
+        if late {
             eprintln!("{}", self.words.late);
         }
+        written
     }
 }
 
@@ -695,8 +717,8 @@ impl Store {
         }
     }
 
-    pub fn close(&self, deadline: Instant) {
-        self.keeper.close(deadline);
+    pub fn close(&self, deadline: Instant) -> bool {
+        self.keeper.close(deadline)
     }
 }
 
@@ -1019,7 +1041,7 @@ pub(crate) mod tests {
         started(&timers, "b", 0);
         timers_tests::wait("the end", || timers.describe().contains("1 ringing"));
         timers.close();
-        assert!(timers.wait_closed(soon()));
+        assert!(!timers.wait_closed(soon()));
         assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 0);
     }
 }

@@ -1,8 +1,9 @@
 use super::{actions, *};
 use crate::{
     proto::{Fields, Message, Value},
+    timer_state::MAX_WAITING,
     timer_state::tests::Directory,
-    timers::{Dismissal, Sound, Stale, Timers, tests as timers_tests},
+    timers::{Answer, Dismissal, Sound, Stale, Timers, tests as timers_tests},
 };
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -404,9 +405,10 @@ fn the_largest_state_fits_the_reader() {
         }
     }
     for id in 0..MAX_ALARMS {
-        book.apply(&call(id, WALL + 1000, WALL + 500), start)
+        book.apply(&call(id, LATEST, LATEST - HORIZON), start)
             .unwrap();
     }
+    book.apply(&time(EARLIEST), start).unwrap();
     let text = book.encode(&stamp(u64::MAX), start);
     assert!(text.len() <= MAX_BYTES, "{}", text.len());
     decode(text.as_bytes()).unwrap();
@@ -421,14 +423,175 @@ fn service(store: Option<Store>) -> (Arc<Timers>, Arc<timers_tests::FakeChimer>)
 
 fn call(timers: &Timers, client: u64, call: Call) -> Result<Result<(), &'static str>, Stale> {
     let (sender, receiver) = mpsc::channel();
-    timers.alarm(
-        client,
-        call,
-        Box::new(move |result| {
-            let _ = sender.send(result);
-        }),
-    )?;
+    timers.alarm(client, call, Some(answer(sender)))?;
     Ok(receiver.recv_timeout(secs(5)).unwrap())
+}
+
+fn answer(sender: mpsc::Sender<Result<(), &'static str>>) -> Answer {
+    Box::new(move |result| {
+        let _ = sender.send(result);
+    })
+}
+
+fn stall(timers: &Timers, call: Call) -> mpsc::Sender<()> {
+    let (reached, writer) = mpsc::channel();
+    let (release, released) = mpsc::channel();
+    let held = Box::new(move |_| {
+        reached.send(()).unwrap();
+        let _ = released.recv_timeout(secs(5));
+    });
+    timers.alarm(1, call, Some(held)).unwrap();
+    writer.recv_timeout(secs(5)).unwrap();
+    release
+}
+
+#[test]
+fn a_later_call_that_replaces_the_state_before_the_write_answers_for_both() {
+    let directory = Directory::new();
+    let file = directory.0.join("alarms.json");
+    let (timers, _) = service(Some(Store::open(file.clone()).unwrap()));
+    let release = stall(&timers, time(WALL));
+    let (sender, answers) = mpsc::channel();
+    for call in [set("a", WALL + 100, WALL), clear("a", WALL + 1)] {
+        let (sender, file) = (sender.clone(), file.clone());
+        let seen = Box::new(move |result| {
+            let (_, saved) = decode(&fs::read(&file).unwrap()).unwrap();
+            let armed = saved.alarms.iter().filter(|a| a.armed.is_some()).count();
+            sender.send((result, armed)).unwrap();
+        });
+        timers.alarm(1, call, Some(seen)).unwrap();
+    }
+    release.send(()).unwrap();
+    for _ in 0..2 {
+        assert_eq!(answers.recv_timeout(secs(5)).unwrap(), (Ok(()), 0));
+    }
+    timers.close();
+}
+
+#[test]
+fn no_more_than_the_bound_of_answers_waits_for_the_disk() {
+    let directory = Directory::new();
+    let file = directory.0.join("alarms.json");
+    let (timers, _) = service(Some(Store::open(file.clone()).unwrap()));
+    let release = stall(&timers, time(WALL));
+    let (sender, answers) = mpsc::channel();
+    let due = |n: usize| WALL + 100 + i64::try_from(n).unwrap();
+    for n in 0..MAX_WAITING {
+        let call = set("a", due(n), WALL);
+        timers.alarm(1, call, Some(answer(sender.clone()))).unwrap();
+    }
+    assert!(answers.try_recv().is_err());
+    let (refused, answered) = mpsc::channel();
+    let over = set("b", WALL + 100, WALL);
+    timers.alarm(1, over, Some(answer(refused))).unwrap();
+    assert_eq!(
+        answered.try_recv().unwrap(),
+        Err("too many calls wait for the disk")
+    );
+    assert!(timers.describe().contains("alarms: 1 armed"));
+    timers.alarm(1, set("c", WALL + 100, WALL), None).unwrap();
+    assert!(timers.describe().contains("alarms: 2 armed"));
+    release.send(()).unwrap();
+    for _ in 0..MAX_WAITING {
+        assert_eq!(answers.recv_timeout(secs(5)).unwrap(), Ok(()));
+    }
+    call(&timers, 1, set("b", WALL + 100, WALL))
+        .unwrap()
+        .unwrap();
+    timers.close();
+    assert!(timers.wait_closed(Instant::now() + secs(5)));
+}
+
+#[test]
+fn a_last_state_that_is_not_written_is_reported_at_the_close() {
+    let directory = Directory::new();
+    let file = directory.0.join("none").join("alarms.json");
+    let (timers, _) = service(Some(Store::open(file).unwrap()));
+    assert_eq!(
+        call(&timers, 1, set("a", WALL + 100, WALL)).unwrap(),
+        Err("armed, not saved")
+    );
+    timers.close();
+    assert!(!timers.wait_closed(Instant::now() + secs(5)));
+}
+
+#[test]
+fn a_clock_set_back_leaves_a_state_that_a_restart_takes() {
+    let start = Instant::now();
+    let mut book = Book::new(LIMIT);
+    book.apply(&set("a", WALL + HORIZON, WALL), start).unwrap();
+    book.apply(&time(WALL - 60), start).unwrap();
+    let restored = restart(&book, start, secs(1));
+    assert_eq!(armed(&restored)["a"], WALL + HORIZON);
+    book.apply(&set("b", LATEST, LATEST - HORIZON), start)
+        .unwrap();
+    book.apply(&time(EARLIEST), start).unwrap();
+    assert_eq!(armed(&restart(&book, start, secs(1)))["b"], LATEST);
+}
+
+#[test]
+fn whatever_the_calls_and_the_clock_do_the_reader_takes_the_state() {
+    for seed in 0..200 {
+        let mut random = Random(seed);
+        let start = Instant::now();
+        let mut book = Book::new(LIMIT);
+        let mut t = 0;
+        let mut wall = WALL;
+        for step in 0..300 {
+            let id = format!("{}", random.next(40));
+            match random.next(10) {
+                0 => wall = [EARLIEST, LATEST, WALL][usize::try_from(random.next(3)).unwrap()],
+                1 => {
+                    let jump = i64::try_from(random.next(2_000_000)).unwrap() - 1_000_000;
+                    wall = (wall + jump).clamp(EARLIEST, LATEST);
+                }
+                2 => {
+                    t += random.next(900);
+                    book.tick(start + secs(t));
+                }
+                3 => {
+                    let _ = book.apply(&clear(&id, wall), start + secs(t));
+                }
+                4 => {
+                    let _ = book.apply(&time(wall), start + secs(t));
+                }
+                _ => {
+                    let span = HORIZON.unsigned_abs();
+                    let ahead = [1, span, 1 + random.next(span)];
+                    let ahead = ahead[usize::try_from(random.next(3)).unwrap()];
+                    let due = wall + i64::try_from(ahead).unwrap();
+                    let _ = book.apply(&set(&id, due, wall), start + secs(t));
+                }
+            }
+            let text = book.encode(&stamp(0), start + secs(t));
+            let (_, saved) =
+                decode(text.as_bytes()).unwrap_or_else(|e| panic!("seed {seed} step {step}: {e}"));
+            let (kept, _) = Book::restore(LIMIT, saved, Duration::ZERO, start + secs(t));
+            assert_eq!(armed(&kept), armed(&book), "seed {seed} step {step}");
+        }
+    }
+}
+
+#[test]
+fn the_thirty_third_ringing_alarm_takes_the_place_of_the_oldest() {
+    let start = Instant::now();
+    let mut book = Book::new(LIMIT);
+    for n in 0..MAX_ALARMS {
+        let due = WALL + 1 + i64::try_from(n).unwrap();
+        book.apply(&set(&format!("{n:02}"), due, WALL), start)
+            .unwrap();
+    }
+    for n in 0..MAX_ALARMS {
+        book.tick(start + secs(1 + n as u64));
+    }
+    assert_eq!(book.counts(), (0, MAX_RINGING));
+    let wall = WALL + 100;
+    book.apply(&set("one more", wall + 1, wall), start + secs(100))
+        .unwrap();
+    assert_eq!(book.tick(start + secs(101)).rang, 1);
+    let ids: Vec<String> = ringing(&book).into_iter().map(|(id, _)| id).collect();
+    assert_eq!(ids.len(), MAX_RINGING);
+    assert!(!ids.contains(&"00".to_string()) && ids.contains(&"one more".to_string()));
 }
 
 fn ring(timers: &Timers) {
@@ -468,8 +631,11 @@ fn every_dismissal_silences_a_ringing_alarm() {
             timers.light(Instant::now()),
             crate::timers::Light::Ringing(_)
         ));
-        assert!(!timers.dismiss_before(by, before));
-        assert!(timers.dismiss_before(by, Instant::now()), "{by:?}");
+        assert!(!timers.dismiss_before(by, before, &|| true));
+        assert!(
+            timers.dismiss_before(by, Instant::now(), &|| true),
+            "{by:?}"
+        );
         assert_eq!(timers.light(Instant::now()), crate::timers::Light::None);
         assert!(timers.describe().ends_with("alarms: 0 armed, 0 ringing"));
         timers.close();
@@ -659,6 +825,32 @@ fn a_call_is_answered_and_a_malformed_one_is_refused_without_a_panic() {
     refused(
         request("alarm_clear", 8, &[integer(1), integer(WALL)]),
         "wrong arguments",
+    );
+    let mut now = Message::default()
+        .uint(2, WALL as u64 + (1 << 32))
+        .into_bytes();
+    refused(request("alarm_time", 8, &[now]), "wrong arguments");
+    now = integer(WALL + (1 << 32));
+    refused(request("alarm_time", 8, &[now]), "wrong arguments");
+    let mut twice = integer(WALL);
+    twice.extend(integer(WALL + 1));
+    refused(request("alarm_time", 8, &[twice]), "wrong arguments");
+    let mut both = Message::default().uint(2, 1).into_bytes();
+    both.extend(integer(WALL));
+    refused(request("alarm_time", 8, &[both]), "wrong arguments");
+    refused(
+        request(
+            "alarm_time",
+            8,
+            &[Message::default().uint(2, -1i64 as u64).into_bytes()],
+        ),
+        "now is not a time this device accepts",
+    );
+    let same = [integer(WALL), integer(WALL)].concat();
+    send(request("alarm_time", 7, &[same])).unwrap().unwrap();
+    assert_eq!(
+        link.next(),
+        Some(Message::default().uint(1, 7).bool(2, true).into_bytes())
     );
     refused(request("alarm_snooze", 8, &[]), "unknown action");
     refused(
