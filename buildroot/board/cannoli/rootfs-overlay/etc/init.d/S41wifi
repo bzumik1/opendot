@@ -11,6 +11,7 @@ LOG=$RUN/wifi.log
 CONNECT_PID=$RUN/connect.pid
 WPA_PID=$RUN/wpa_supplicant.pid
 DHCP_PID=$RUN/udhcpc.pid
+NAMES_PID=$RUN/names.pid
 ADDRESS_SET=$RUN/address-set
 PROBE_IDS=$RUN/probe-ids
 ASSOC_SECONDS=120
@@ -82,7 +83,7 @@ build_conf() {
 				block && /^[[:space:]]*\}/ {
 					if (FILENAME != kept || !drop) {
 						if (FILENAME == kept) printf "%s\tpriority=%d\n", held, lowest - 1
-						if (probe != "" && !named && (probe != "own" || FILENAME != kept)) {
+						if (probe != "" && !named && (probe == "all" || (probe == "own" ? FILENAME != kept : probe == count + 0))) {
 							print "\tscan_ssid=1"
 							print count + 0 > ids
 						}
@@ -158,6 +159,7 @@ probe() {
 	build_conf "$kept" "$1" && [ -f "$PROBE_IDS" ] || return 1
 	log "no configured network after $PROBE_SECONDS s; searching for hidden ones by name"
 	todo=$(cat "$PROBE_IDS")
+	added=$(echo $todo)
 	failed=
 	tries=0
 	uptime_cs
@@ -209,6 +211,53 @@ give_up() {
 	failed=
 }
 
+sources() {
+	cat "$RUN_CONF" "$CONF" ${kept:+"$kept"}
+}
+
+forget_next() {
+	others=
+	for one in $left; do
+		[ "$one" = "$id" ] || others="$others $one"
+	done
+	set -- $others
+	[ $# -gt 0 ] || return 1
+	rest=
+	for one in $left; do
+		[ "$one" = "$1" ] || rest="$rest $one"
+	done
+	if [ "$(wpa set_network "$1" scan_ssid 0)" = OK ]; then
+		left=$rest
+		pause=1
+	else
+		left="$rest $1"
+	fi
+}
+
+forget_names() {
+	mv "$CONNECT_PID" "$NAMES_PID" 2> /dev/null
+	before=$(sources)
+	filed=
+	left=$added
+	while :; do
+		pause=5
+		look
+		case $link in
+		own | fallback)
+			[ "$(sources)" = "$before" ] || return 0
+			case " $added " in
+			*" $id "*) keep=$id ;;
+			*) keep=none ;;
+			esac
+			[ "$filed" = "$keep" ] || { build_conf "$kept" "$keep" && filed=$keep && before=$(sources); }
+			[ "$filed" != "$keep" ] || forget_next || break
+			;;
+		esac
+		sleep "$pause"
+	done
+	log "names of networks that are not connected are no longer sent"
+}
+
 new_lease() {
 	pid=$(cat "$DHCP_PID" 2> /dev/null) && grep -q udhcpc "/proc/$pid/cmdline" 2> /dev/null || return 0
 	log "moved to a configured network; asking for a new address"
@@ -253,6 +302,7 @@ connect() {
 	todo=
 	failed=
 	scanned=
+	added=
 	if [ "$ASSOC_SECONDS" -gt 0 ]; then
 		kept=${CONF%/*}/fallback.conf
 		[ -f "$kept" ] && [ ! -L "$kept" ] || kept=
@@ -286,6 +336,7 @@ connect() {
 		none) probe all && { wait_for "$MOVE_SECONDS" search_own || give_up; } ;;
 		esac
 	}
+	[ -z "$added" ] || forget_names
 }
 
 start() {
@@ -303,15 +354,19 @@ start() {
 	echo "OK"
 }
 
+stop_script() {
+	[ -f "$1" ] || return 0
+	pid=$(cat "$1")
+	if grep -q S41wifi "/proc/$pid/cmdline" 2> /dev/null; then
+		kill "$pid"
+	fi
+	rm -f "$1"
+}
+
 stop() {
 	printf "Stopping Wi-Fi: "
-	if [ -f "$CONNECT_PID" ]; then
-		pid=$(cat "$CONNECT_PID")
-		if grep -q S41wifi "/proc/$pid/cmdline" 2> /dev/null; then
-			kill "$pid"
-		fi
-		rm -f "$CONNECT_PID"
-	fi
+	stop_script "$CONNECT_PID"
+	stop_script "$NAMES_PID"
 	start-stop-daemon -K -q -p "$DHCP_PID"
 	start-stop-daemon -K -q -p "$WPA_PID"
 	echo "OK"

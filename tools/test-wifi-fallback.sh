@@ -80,10 +80,19 @@ if [ "\$1" = status ]; then
 		[ "\$gap" = LATE ] || exec timeout-of STATUS
 		timeout-of STATUS > /dev/null
 	fi
+	if [ -e "$WORK/conf/replaced" ] && grep -qsx udhcpc "$WORK/conf/calls"; then
+		mv "$WORK/conf/replaced" "$WORK/conf/run/wpa_supplicant.conf"
+	fi
+	if [ -e "$WORK/conf/later" ]; then
+		read -r up _ < "$WORK/conf/uptime"
+		read -r last < "$WORK/conf/until"
+		[ \${up%.*}\${up#*.} -lt \$((last - 80000)) ] || mv "$WORK/conf/later" "$WORK/conf/status"
+	fi
 	[ ! -e "$WORK/conf/then" ] || [ ! -s "$WORK/conf/times" ] || mv "$WORK/conf/then" "$WORK/conf/status"
 	while IFS= read -r line; do echo "\$line"; done < "$WORK/conf/status"
 else
 	echo "\$*" >> "$WORK/conf/cli"
+	[ "\$1" != scan ] || cp "$WORK/conf/run/wpa_supplicant.conf" "$WORK/conf/at-scan"
 	cat "$WORK/conf/uptime" >> "$WORK/conf/times"
 	reply=OK
 	if [ -s "$WORK/conf/reply.\$1" ]; then
@@ -103,6 +112,8 @@ sleep() {
 	up=\${up%.*}\${up#*.}
 	case \$1 in 0.1) up=\$((up + 10)) ;; *) up=\$((up + \$1 * 100)) ;; esac
 	echo "\$((up / 100)).\$((up / 10 % 10))\$((up % 10)) 0" > "$WORK/conf/uptime"
+	read -r last < "$WORK/conf/until"
+	[ \$up -lt \$last ] || exit 0
 }
 kill() { echo "kill \$*" >> "$WORK/conf/cli"; }
 wpa_cli() { . "$WORK/conf/wpa-cli"; }
@@ -116,6 +127,9 @@ connected() {
 	(
 		cd "$WORK/conf" || exit 1
 		rm -f calls seen
+		read -r up _ < uptime
+		up=${up%.*}${up#*.}
+		echo $((up + 100000)) > until
 		PATH="$1:$WORK/conf/bin:$PATH" $SHELL_UNDER_TEST -uc '. ./lib; connect' > /dev/null 2>&1
 		echo "exit $?"
 		cat calls 2> /dev/null
@@ -274,10 +288,14 @@ wpa_supplicant"
 wpa_supplicant"
 }
 
-asked() {
+told() {
 	: > "$WORK/conf/cli"
 	connected "$1" > /dev/null
 	cat "$WORK/conf/cli"
+}
+
+asked() {
+	told "$1" | grep -v ' scan_ssid 0$'
 }
 
 probe_tests() {
@@ -333,7 +351,7 @@ network={
 	printf 'id=1\nwpa_state=COMPLETED\n' > "$WORK/conf/status"
 	check "$awk_name: on a fallback network, only the configured one is asked for and one search is sent" "$(asked "$awk_dir")" "set_network 0 scan_ssid 1
 scan"
-	check "$awk_name: there the runtime file asks for the configured network only" "$(runtime)" "$HEAD
+	check "$awk_name: there the runtime file asks for the configured network only" "$(grep -vx '# end' "$WORK/conf/at-scan")" "$HEAD
 network={
 	ssid=\"new\"
 	scan_ssid=1
@@ -499,6 +517,77 @@ network={
 	printf 'network={\n\tssid="new"\n}\n' > "$main"
 	booted=$(cd "$WORK/conf" && env -i PATH="$awk_dir:$PATH" $SHELL_UNDER_TEST -uc '. ./boot; CONF='"$main"'; CTRL=ctrl; RUN_CONF=run/boot.conf; PROBE_IDS=run/boot.ids; build_conf && echo ok' 2>&1)
 	check "$awk_name: build_conf runs alone with what the Improv probe sets" "$booted" ok
+	printf 'network={\n\tssid="a"\n}\nnetwork={\n\tssid="b"\n}\nnetwork={\n\tssid="named"\n\tscan_ssid=1\n}\nnetwork={\n\tssid="shy"\n\tscan_ssid=0\n}\n' > "$main"
+	printf 'network={\n\tssid="old"\n}\n' > "$kept"
+	echo wpa_state=SCANNING > "$WORK/conf/status"
+	printf 'id=1\nwpa_state=COMPLETED\n' > "$WORK/conf/then"
+	: > "$WORK/conf/times"
+	echo 4242 > "$WORK/conf/run/connect.pid"
+	check "$awk_name: once connected, only the other names that were added are taken back" "$(told "$awk_dir")" "set_network 0 scan_ssid 1
+set_network 0 scan_ssid 0
+set_network 4 scan_ssid 0"
+	check "$awk_name: the runtime file then asks for the connected network and keeps the choices of the user" "$(runtime)" "$HEAD
+network={
+	ssid=\"a\"
+}
+network={
+	ssid=\"b\"
+	scan_ssid=1
+}
+network={
+	ssid=\"named\"
+	scan_ssid=1
+}
+network={
+	ssid=\"shy\"
+	scan_ssid=0
+}
+network={
+	ssid=\"old\"
+	priority=-1
+}"
+	check "$awk_name: the wait for it does not count as connecting" \
+		"$(cat "$WORK/conf/run/names.pid") $([ -e "$WORK/conf/run/connect.pid" ] && echo connecting)" "4242 "
+	rm -f "$WORK/conf/then" "$WORK/conf/run/names.pid"
+
+	printf 'id=2\nwpa_state=COMPLETED\n' > "$WORK/conf/then"
+	echo wpa_state=SCANNING > "$WORK/conf/status"
+	: > "$WORK/conf/times"
+	check "$awk_name: on a network the user named, every added name is taken back" "$(told "$awk_dir" | grep ' 0$')" "set_network 0 scan_ssid 0
+set_network 1 scan_ssid 0
+set_network 4 scan_ssid 0"
+	rm -f "$WORK/conf/then"
+
+	echo wpa_state=SCANNING > "$WORK/conf/status"
+	printf 'id=1\nwpa_state=COMPLETED\n' > "$WORK/conf/later"
+	check "$awk_name: a connection that comes after DHCP takes the names back" "$(told "$awk_dir" | grep ' 0$')" "set_network 0 scan_ssid 0
+set_network 4 scan_ssid 0"
+
+	echo wpa_state=SCANNING > "$WORK/conf/status"
+	check "$awk_name: without a connection no name is taken back" "$(told "$awk_dir" | grep -c ' 0$')" 0
+
+	echo wpa_state=SCANNING > "$WORK/conf/status"
+	echo "'STATUS' command timed out." > "$WORK/conf/after-dhcp"
+	check "$awk_name: without an answer to status no name is taken back" \
+		"$(told "$awk_dir" | grep -c ' 0$') $(grep -c '	scan_ssid=1' "$WORK/conf/run/wpa_supplicant.conf")" "0 4"
+
+	echo wpa_state=SCANNING > "$WORK/conf/status"
+	printf 'id=1\nwpa_state=COMPLETED\n' > "$WORK/conf/then"
+	: > "$WORK/conf/times"
+	printf 'OK\nFAIL\n' > "$WORK/conf/reply.set_network"
+	check "$awk_name: a name that is not taken back is tried again" "$(told "$awk_dir" | grep ' 0$')" "set_network 0 scan_ssid 0
+set_network 4 scan_ssid 0
+set_network 0 scan_ssid 0"
+	rm -f "$WORK/conf/then" "$WORK/conf/reply.set_network" "$WORK/conf/reply.rest"
+
+	echo wpa_state=SCANNING > "$WORK/conf/status"
+	printf 'id=1\nwpa_state=COMPLETED\n' > "$WORK/conf/later"
+	printf 'network={\n\tssid="stored"\n}\n' > "$WORK/conf/replaced"
+	check "$awk_name: a runtime file replaced by someone else is left alone" \
+		"$(told "$awk_dir" | grep -c ' 0$') $(cat "$WORK/conf/run/wpa_supplicant.conf")" "0 network={
+	ssid=\"stored\"
+}"
+
 }
 
 improv() {
