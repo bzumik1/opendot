@@ -169,10 +169,20 @@ in_time() {
 	[ "$now" -lt "$deadline" ]
 }
 
+own_only() {
+	for one; do
+		[ "$one" -ge "$own" ] || printf ' %s' "$one"
+	done
+}
+
 name_next() {
-	[ -n "$todo" ] || return 0
+	[ "$link" != fallback ] || [ -z "$todo$failed" ] || {
+		todo=$(own_only $todo)
+		failed=$(own_only $failed)
+	}
+	[ -n "$todo$failed" ] || return 0
 	set -- $todo
-	if [ "$link" != fallback ] || in_time; then
+	if [ $# -gt 0 ] && { [ "$link" != fallback ] || in_time; }; then
 		[ "$(wpa set_network "$1" scan_ssid 1)" = OK ] || failed="$failed $1"
 		shift
 		todo="$*"
@@ -234,6 +244,7 @@ connect() {
 	kept=
 	probed=
 	todo=
+	failed=
 	scanned=
 	if [ "$ASSOC_SECONDS" -gt 0 ]; then
 		kept=${CONF%/*}/fallback.conf
