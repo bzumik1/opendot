@@ -7,7 +7,9 @@ use crate::{
     },
     proto::Message,
     speech::Ticket,
-    timers::{self, ALARM_WAIT, Listener, Parts, Pass, RING_LIMIT, Sound, Timers, tests::message},
+    timers::{
+        self, ALARM_WAIT, Heard, Listener, Parts, Pass, RING_LIMIT, Sound, Timers, tests::message,
+    },
     wav::tests::header,
 };
 use std::{
@@ -59,17 +61,23 @@ const PLAYING_BYTES: usize = 8_160;
 pub(crate) struct Earpiece {
     ear: Arc<Ear>,
     melody: Option<usize>,
+    taken: usize,
 }
 
 impl Earpiece {
     pub(crate) fn new(ear: Arc<Ear>) -> Self {
-        Self { ear, melody: None }
+        Self {
+            ear,
+            melody: None,
+            taken: 0,
+        }
     }
 }
 
 impl Sink for Earpiece {
     fn begin(&mut self, _: Format) {
         self.melody = None;
+        self.taken = 0;
     }
 
     fn write(&mut self, pcm: &[u8], cancel: &AtomicBool) -> bool {
@@ -98,9 +106,9 @@ impl Sink for Earpiece {
             }
             self.melody = Some(0);
         }
+        self.taken += pcm.len();
         if let Some(taken) = self.melody {
-            let after = taken + pcm.len();
-            self.melody = Some(after);
+            self.melody = Some(taken + pcm.len());
         }
         if pcm.starts_with(&1000i16.to_le_bytes().repeat(2)) {
             *self.ear.speech.lock().unwrap() = Some(Instant::now());
@@ -110,7 +118,7 @@ impl Sink for Earpiece {
         }
         let until =
             Instant::now() + Duration::from_micros(pcm.len() as u64 * 1_000_000 / BYTES_PER_SECOND);
-        let buffered = self.melody.is_some_and(|taken| taken <= PLAYING_BYTES);
+        let buffered = self.taken <= PLAYING_BYTES;
         while !buffered && Instant::now() < until && !cancel.load(Ordering::SeqCst) {
             thread::sleep(Duration::from_millis(1));
         }
@@ -122,7 +130,7 @@ impl Sink for Earpiece {
     }
 
     fn started(&mut self) -> bool {
-        let playing = self.melody.is_none_or(|taken| taken >= PLAYING_BYTES);
+        let playing = self.taken >= PLAYING_BYTES;
         if playing && let Some(taken) = self.melody {
             self.ear.told.store(taken, Ordering::SeqCst);
             self.ear.starts.lock().unwrap().push(Instant::now());
@@ -156,6 +164,40 @@ struct Record {
     messages: Mutex<Vec<Instant>>,
     passes: Mutex<Vec<u32>>,
     changed: Condvar,
+    begun: Mutex<Vec<Instant>>,
+    late: AtomicBool,
+}
+
+#[derive(Default)]
+struct Door {
+    hold: AtomicUsize,
+    inside: AtomicBool,
+    released: AtomicBool,
+}
+
+impl Door {
+    fn pass(&self) {
+        if self.hold.load(Ordering::SeqCst) > 0 && self.hold.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.inside.store(true, Ordering::SeqCst);
+            let started = Instant::now();
+            while !self.released.load(Ordering::SeqCst) && started.elapsed() < Duration::from_secs(20)
+            {
+                pause(1);
+            }
+        }
+    }
+
+    fn entered(&self) {
+        let started = Instant::now();
+        while !self.inside.load(Ordering::SeqCst) {
+            assert!(started.elapsed() < Duration::from_secs(8), "nobody at the door");
+            pause(1);
+        }
+    }
+
+    fn release(&self) {
+        self.released.store(true, Ordering::SeqCst);
+    }
 }
 
 impl Record {
@@ -204,11 +246,22 @@ impl Chimer for Recording {
     }
 
     fn arm(&self, revision: u64, pass: Option<Pass>) {
+        while self.1.late.load(Ordering::SeqCst)
+            && pass.is_some_and(|pass| pass.due <= Instant::now())
+        {
+            pause(1);
+        }
         self.0.arm(revision, pass);
     }
 
     fn listen(&self, listener: Listener) {
-        self.0.listen(listener);
+        let record = Arc::clone(&self.1);
+        self.0.listen(Box::new(move |id, heard| {
+            if heard == Heard::Begun {
+                record.begun.lock().unwrap().push(Instant::now());
+            }
+            listener(id, heard);
+        }));
     }
 }
 
@@ -221,21 +274,35 @@ pub(crate) struct Alarm {
     microphone: Arc<AtomicBool>,
     output: Arc<Output>,
     record: Arc<Record>,
+    door: Arc<Door>,
 }
 
 impl Alarm {
     pub(crate) fn new(origins: Vec<Origin>, limits: Limits) -> Self {
+        Self::with(origins, limits, |ear, _| Box::new(Earpiece::new(ear)))
+    }
+
+    fn with(
+        origins: Vec<Origin>,
+        limits: Limits,
+        sink: impl FnOnce(Arc<Ear>, Arc<Output>) -> Box<dyn Sink + Send>,
+    ) -> Self {
         let ear = Arc::new(Ear::default());
         let output = Arc::new(Output::default());
         output.set_percent(100, "test");
         let microphone = Arc::new(AtomicBool::new(false));
         let open = Arc::clone(&microphone);
+        let door = Arc::<Door>::default();
+        let way = Arc::clone(&door);
         let player = Arc::new(Player::new(
             origins,
             limits,
-            Box::new(Earpiece::new(Arc::clone(&ear))),
+            sink(Arc::clone(&ear), Arc::clone(&output)),
             Arc::clone(&output),
-            Box::new(move || open.load(Ordering::SeqCst)),
+            Box::new(move || {
+                way.pass();
+                open.load(Ordering::SeqCst)
+            }),
         ));
         let engaged = Arc::new(AtomicBool::new(false));
         let busy = Arc::clone(&engaged);
@@ -261,6 +328,7 @@ impl Alarm {
             microphone,
             output,
             record,
+            door,
         }
     }
 
@@ -354,6 +422,9 @@ impl Alarm {
 
 impl Drop for Alarm {
     fn drop(&mut self) {
+        self.record.late.store(false, Ordering::SeqCst);
+        self.door.release();
+        self.ear.stalled.store(false, Ordering::SeqCst);
         self.timers.close();
         self.player.close();
     }
@@ -362,6 +433,17 @@ impl Drop for Alarm {
 struct Hanging {
     addr: SocketAddr,
     done: Arc<AtomicBool>,
+    asked: Arc<AtomicUsize>,
+}
+
+impl Hanging {
+    fn asked(&self) {
+        let started = Instant::now();
+        while self.asked.load(Ordering::SeqCst) == 0 {
+            assert!(started.elapsed() < Duration::from_secs(8), "not asked");
+            pause(1);
+        }
+    }
 }
 
 impl Drop for Hanging {
@@ -376,6 +458,8 @@ fn hanging(head: bool) -> Hanging {
     let addr = listener.local_addr().unwrap();
     let done = Arc::new(AtomicBool::new(false));
     let over = Arc::clone(&done);
+    let asked = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&asked);
     thread::spawn(move || {
         let mut held = Vec::new();
         while !over.load(Ordering::SeqCst) {
@@ -388,13 +472,14 @@ fn hanging(head: bool) -> Hanging {
                 .set_read_timeout(Some(Duration::from_millis(200)))
                 .unwrap();
             let _ = stream.read(&mut [0; 1024]);
+            count.fetch_add(1, Ordering::SeqCst);
             if head {
                 let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
             }
             held.push(stream);
         }
     });
-    Hanging { addr, done }
+    Hanging { addr, done, asked }
 }
 
 fn closing() -> Hanging {
@@ -410,7 +495,11 @@ fn closing() -> Hanging {
             }
         }
     });
-    Hanging { addr, done }
+    Hanging {
+        addr,
+        done,
+        asked: Arc::default(),
+    }
 }
 
 fn patient() -> Limits {
@@ -621,7 +710,11 @@ fn engine(delay: Duration, millis: usize) -> Hanging {
             });
         }
     });
-    Hanging { addr, done }
+    Hanging {
+        addr,
+        done,
+        asked: Arc::default(),
+    }
 }
 
 fn url_of(addr: SocketAddr) -> String {
@@ -1293,6 +1386,293 @@ fn a_message_right_after_the_melody_has_started_is_heard() {
     assert_eq!(done.played(), Some(true));
 }
 
+fn heard_after(alarm: &Alarm, from: Instant, index: usize, what: &str) -> Duration {
+    while alarm.ear.melodies() <= index {
+        assert!(from.elapsed() < Duration::from_secs(45), "{what}: no melody");
+        pause(2);
+    }
+    let waited = alarm.ear.melody(index).saturating_duration_since(from);
+    eprintln!("THIRD {what}: {} ms", waited.as_millis());
+    waited
+}
+
+fn replaced_before_its_worker_runs(speech_ms: usize, what: &str) -> Duration {
+    let silent = hanging(false);
+    let audible = engine(Duration::ZERO, speech_ms);
+    let alarm = Alarm::new(vec![origin(silent.addr), origin(audible.addr)], patient());
+    alarm.door.hold.store(2, Ordering::SeqCst);
+    ring(&alarm.timers);
+    let due = due_pass(&alarm.timers, None);
+    alarm.door.entered();
+    if speech_ms == 0 {
+        say(&alarm, silent.addr);
+        silent.asked();
+    } else {
+        say(&alarm, audible.addr);
+        let started = Instant::now();
+        while alarm.ear.speech.lock().unwrap().is_none() {
+            assert!(started.elapsed() < Duration::from_secs(5), "no speech");
+            pause(1);
+        }
+    }
+    alarm.door.release();
+    heard_after(&alarm, due, 0, what)
+}
+
+fn a_melody_replaced_before_its_worker_runs_comes_back_over_a_silent_message() {
+    let waited = replaced_before_its_worker_runs(0, "a silent message first");
+    assert!(waited <= PASS_LIMIT, "{waited:?}");
+    assert!(waited >= ALARM_WAIT - Duration::from_millis(100), "{waited:?}");
+}
+
+fn a_melody_replaced_before_its_worker_runs_is_not_held_by_speech_past_30_s() {
+    let waited = replaced_before_its_worker_runs(40_000, "40 s of speech first");
+    assert!(
+        waited >= Duration::from_secs(30) && waited <= Duration::from_millis(30_500),
+        "{waited:?}"
+    );
+}
+
+fn a_melody_replaced_behind_fading_media_is_tried_again() {
+    let music = engine(Duration::ZERO, 30_000);
+    let silent = hanging(false);
+    let alarm = Alarm::new(vec![origin(music.addr), origin(silent.addr)], patient());
+    Playback::play(&*alarm.player, &url_of(music.addr), Order::now()).unwrap();
+    let started = Instant::now();
+    while alarm.ear.speech.lock().unwrap().is_none() {
+        assert!(started.elapsed() < Duration::from_secs(5), "no media");
+        pause(1);
+    }
+    pause(300);
+    alarm.ear.stalled.store(true, Ordering::SeqCst);
+    ring(&alarm.timers);
+    let due = due_pass(&alarm.timers, None);
+    alarm.record.accepted(0);
+    say(&alarm, silent.addr);
+    while alarm.passes().len() < 2 && due.elapsed() < Duration::from_secs(4) {
+        pause(2);
+    }
+    let again = alarm.passes();
+    alarm.ear.stalled.store(false, Ordering::SeqCst);
+    let released = Instant::now();
+    let waited = heard_after(&alarm, released, 0, "behind media, after the output is free");
+    assert_eq!(again, [0, 0], "no second try while the output was held");
+    assert!(waited <= SOON, "{waited:?}");
+}
+
+fn an_interrupted_melody_is_told_before_its_worker_runs() {
+    let silent = hanging(false);
+    let alarm = silent_alarm(&silent);
+    alarm.door.hold.store(2, Ordering::SeqCst);
+    ring(&alarm.timers);
+    alarm.door.entered();
+    alarm.microphone(true);
+    alarm.microphone(false);
+    say(&alarm, silent.addr);
+    silent.asked();
+    let opened = Instant::now();
+    alarm.door.release();
+    let waited = heard_after(&alarm, opened, 0, "interrupted, then replaced");
+    assert!(
+        waited >= ALARM_WAIT - Duration::from_millis(100) && waited <= PASS_LIMIT,
+        "{waited:?}"
+    );
+}
+
+struct Buffered(usize);
+
+const THRESHOLD_BYTES: usize = 30_720;
+
+impl Sink for Buffered {
+    fn begin(&mut self, _: Format) {
+        self.0 = 0;
+    }
+
+    fn write(&mut self, pcm: &[u8], cancel: &AtomicBool) -> bool {
+        self.0 += pcm.len();
+        if self.0 > THRESHOLD_BYTES {
+            thread::sleep(Duration::from_micros(pcm.len() as u64 * 1_000_000 / 384_000));
+        }
+        !cancel.load(Ordering::SeqCst)
+    }
+
+    fn drain(&mut self, cancel: &AtomicBool) -> bool {
+        !cancel.load(Ordering::SeqCst)
+    }
+
+    fn started(&mut self) -> bool {
+        self.0 >= THRESHOLD_BYTES
+    }
+}
+
+fn frames_at(first: Duration, every: Option<Duration>) -> Hanging {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = stream.read(&mut [0; 1024]);
+        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+        let _ = stream.write_all(&header(48_000, 1, None));
+        thread::sleep(first);
+        let frame = 1000i16.to_le_bytes();
+        let _ = stream.write_all(&frame);
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_secs(40) {
+            thread::sleep(every.unwrap_or(Duration::from_secs(40)));
+            if every.is_some() {
+                let _ = stream.write_all(&frame);
+            }
+        }
+    });
+    Hanging {
+        addr,
+        done: Arc::default(),
+        asked: Arc::default(),
+    }
+}
+
+fn a_frame_the_output_cannot_play_yet(first: u64, every: Option<u64>, what: &str) {
+    let source = frames_at(
+        Duration::from_millis(first),
+        every.map(Duration::from_millis),
+    );
+    let alarm = Alarm::with(vec![origin(source.addr)], patient(), |_, output| {
+        Box::new(crate::dl2::Dl2::new(Buffered(0), output))
+    });
+    let said = Instant::now();
+    let speech = say(&alarm, source.addr);
+    thread::sleep((said + Duration::from_millis(6100)).saturating_duration_since(Instant::now()));
+    let rang = Instant::now();
+    ring(&alarm.timers);
+    let heard = loop {
+        if let Some(&heard) = alarm.record.begun.lock().unwrap().first() {
+            break heard;
+        }
+        assert!(rang.elapsed() < Duration::from_secs(45), "{what}: no melody");
+        pause(2);
+    };
+    let waited = heard.saturating_duration_since(rang);
+    eprintln!("THIRD {what}: {} ms", waited.as_millis());
+    assert!(waited <= Duration::from_millis(400), "{waited:?}");
+    assert_eq!(speech.played(), Some(false));
+}
+
+fn one_frame_through_dl2_does_not_hold_the_alarm() {
+    a_frame_the_output_cannot_play_yet(6000, None, "one frame at 6 s through DL2");
+}
+
+fn a_frame_every_4_s_through_dl2_does_not_hold_the_alarm() {
+    a_frame_the_output_cannot_play_yet(4000, Some(4000), "a frame every 4 s through DL2");
+}
+
+fn a_publication_held_back_does_not_let_late_speech_hold_the_alarm() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (sound, held) = std::sync::mpsc::channel::<()>();
+    thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let _ = stream.read(&mut [0; 1024]);
+        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+        let _ = stream.write_all(&header(48_000, 1, None));
+        let _ = held.recv_timeout(Duration::from_secs(30));
+        let _ = stream.write_all(&1000i16.to_le_bytes().repeat(48_000));
+        let _ = held.recv_timeout(Duration::from_secs(40));
+    });
+    let alarm = Alarm::new(vec![origin(addr)], patient());
+    ring(&alarm.timers);
+    let first = alarm.ear.melody(0);
+    let due = due_pass(&alarm.timers, Some(first));
+    alarm.command(true);
+    pause(200);
+    alarm.record.late.store(true, Ordering::SeqCst);
+    say(&alarm, addr);
+    thread::sleep((due + Duration::from_millis(50)).saturating_duration_since(Instant::now()));
+    let _ = sound.send(());
+    pause(300);
+    alarm.record.late.store(false, Ordering::SeqCst);
+    let waited = heard_after(&alarm, due, 1, "second pass, publication held back");
+    assert!(waited <= Duration::from_secs(1), "{waited:?}");
+}
+
+fn a_short_clip_is_heard_and_reported_as_played() {
+    let audible = engine(Duration::ZERO, 50);
+    let alarm = Alarm::new(vec![origin(audible.addr)], patient());
+    let done = say(&alarm, audible.addr);
+    let started = Instant::now();
+    while done.played().is_none() {
+        assert!(started.elapsed() < Duration::from_secs(5));
+        pause(5);
+    }
+    assert_eq!(done.played(), Some(true));
+    assert!(alarm.ear.speech.lock().unwrap().is_some());
+}
+
+fn the_wake_word_stays_closed_before_the_output_starts() {
+    let audible = engine(Duration::ZERO, 2000);
+    let alarm = Alarm::new(vec![origin(audible.addr)], patient());
+    alarm.ear.stalled.store(true, Ordering::SeqCst);
+    say(&alarm, audible.addr);
+    let started = Instant::now();
+    while alarm.ear.speech.lock().unwrap().is_none() {
+        assert!(started.elapsed() < Duration::from_secs(5));
+        pause(1);
+    }
+    let hearing = alarm.player.hearing();
+    alarm.ear.stalled.store(false, Ordering::SeqCst);
+    assert_eq!(hearing, None);
+}
+
+fn a_started_melody_clears_only_the_pass_it_was_accepted_under() {
+    let audible = engine(Duration::ZERO, 300);
+    let alarm = Alarm::new(vec![origin(audible.addr)], patient());
+    alarm.timers.close();
+    protected(&alarm, true, Duration::ZERO, Duration::ZERO);
+    let past = Instant::now() - Duration::from_secs(3);
+    alarm.player.arm(
+        2,
+        Some(Pass {
+            due: past,
+            held: past,
+        }),
+    );
+    alarm.door(true);
+    alarm.ear.melody(0);
+    pause(100);
+    let done = say(&alarm, audible.addr);
+    let started = Instant::now();
+    while done.played().is_none() {
+        assert!(started.elapsed() < Duration::from_secs(5));
+        pause(5);
+    }
+    assert_eq!(done.played(), Some(false), "the newer pass was cleared");
+}
+
+fn a_pass_that_was_overdue_when_the_speech_began_takes_the_output() {
+    let late = engine(Duration::from_millis(5200), 20_000);
+    let alarm = Alarm::new(vec![origin(late.addr)], patient());
+    alarm.timers.close();
+    say(&alarm, late.addr);
+    let started = Instant::now();
+    let began = loop {
+        if let Some(began) = *alarm.ear.speech.lock().unwrap() {
+            break began;
+        }
+        assert!(started.elapsed() < Duration::from_secs(8), "no speech");
+        pause(1);
+    };
+    pause(400);
+    let chime = |revision, due| {
+        alarm
+            .player
+            .arm(revision, Some(Pass { due, held: due }));
+        alarm.player.chime(Sound::Finished(0), false, false)
+    };
+    let after = chime(1, Instant::now());
+    assert_eq!(after.map_err(|declined| declined.speech), Err(Speech::Sounding));
+    let before = chime(2, began - Duration::from_secs(1));
+    assert!(before.is_ok(), "{before:?}");
+}
+
 pub(crate) fn side_by_side(cases: &[(&str, fn())]) {
     thread::scope(|scope| {
         let running: Vec<_> = cases
@@ -1312,7 +1692,51 @@ pub(crate) fn side_by_side(cases: &[(&str, fn())]) {
 
 #[test]
 fn alarm_cases_that_wait_in_real_time() {
-    let cases: [(&str, fn()); 40] = [
+    let cases: [(&str, fn()); 51] = [
+        (
+            "a_melody_replaced_before_its_worker_runs_comes_back_over_a_silent_message",
+            a_melody_replaced_before_its_worker_runs_comes_back_over_a_silent_message,
+        ),
+        (
+            "a_melody_replaced_before_its_worker_runs_is_not_held_by_speech_past_30_s",
+            a_melody_replaced_before_its_worker_runs_is_not_held_by_speech_past_30_s,
+        ),
+        (
+            "a_melody_replaced_behind_fading_media_is_tried_again",
+            a_melody_replaced_behind_fading_media_is_tried_again,
+        ),
+        (
+            "an_interrupted_melody_is_told_before_its_worker_runs",
+            an_interrupted_melody_is_told_before_its_worker_runs,
+        ),
+        (
+            "one_frame_through_dl2_does_not_hold_the_alarm",
+            one_frame_through_dl2_does_not_hold_the_alarm,
+        ),
+        (
+            "a_frame_every_4_s_through_dl2_does_not_hold_the_alarm",
+            a_frame_every_4_s_through_dl2_does_not_hold_the_alarm,
+        ),
+        (
+            "a_publication_held_back_does_not_let_late_speech_hold_the_alarm",
+            a_publication_held_back_does_not_let_late_speech_hold_the_alarm,
+        ),
+        (
+            "a_short_clip_is_heard_and_reported_as_played",
+            a_short_clip_is_heard_and_reported_as_played,
+        ),
+        (
+            "the_wake_word_stays_closed_before_the_output_starts",
+            the_wake_word_stays_closed_before_the_output_starts,
+        ),
+        (
+            "a_started_melody_clears_only_the_pass_it_was_accepted_under",
+            a_started_melody_clears_only_the_pass_it_was_accepted_under,
+        ),
+        (
+            "a_pass_that_was_overdue_when_the_speech_began_takes_the_output",
+            a_pass_that_was_overdue_when_the_speech_began_takes_the_output,
+        ),
         (
             "the_start_is_told_within_one_piece_of_the_output",
             the_start_is_told_within_one_piece_of_the_output,

@@ -143,6 +143,16 @@ fn rig_with(sources: &[&Source], sink: Box<dyn Sink + Send>, speakers: Arc<Speak
     }
 }
 
+impl Drop for Rig {
+    fn drop(&mut self) {
+        self.speakers.change(|heard| {
+            heard.hold_write = None;
+            heard.hold_drain = None;
+            heard.hold_discard = false;
+        });
+    }
+}
+
 fn until<T>(what: &str, found: impl Fn() -> Option<T>) -> T {
     let started = Instant::now();
     loop {
@@ -422,6 +432,10 @@ fn a_cue_that_replaces_waiting_speech_closes_listening() {
     Playback::announce(&*rig.player, &second.url(), Order::now()).unwrap();
     rig.speakers.wait(|heard| heard.writes == 1);
     rig.deaf();
+    rig.speakers.change(|heard| heard.hold_write = None);
+    second.sound();
+    wait_quiet(&rig.player);
+    assert!(rig.player.healthy());
 }
 
 #[test]
