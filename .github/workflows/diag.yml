@@ -25,4 +25,5 @@ jobs:
           cargo test --locked -p opendot-agent --features announce-https,speaker-output --no-run > build.txt 2>&1 || { grep -E "^(error|warning)" -A14 build.txt | head -80; exit 1; }
           if [ ${{ matrix.load }} = group-and-busy ]; then for n in $(seq $(nproc)); do yes > /dev/null & done; fi
           cargo test --locked -p opendot-agent --features announce-https,speaker-output lab_row_under_load -- --ignored --nocapture > out.txt 2>&1 || { grep -a -E "panicked" -A4 out.txt | head -80; grep -a "^test result" out.txt; }
+          grep -a -E -A1 "panicked at" out.txt | grep -a -v "^announce" || true
           grep -a -E "LAB " out.txt || true

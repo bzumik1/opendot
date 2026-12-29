@@ -5,11 +5,14 @@ enum Seen {
     Refused(String, crate::timers::Speech),
     Message,
     Sent,
+    PortAnswers(bool),
 }
 
 type Record = Arc<Mutex<Vec<(Instant, Seen)>>>;
 
-struct Recording(Arc<Player>, Record);
+type Probe = Arc<Mutex<Option<SocketAddr>>>;
+
+struct Recording(Arc<Player>, Record, Probe);
 
 impl Chimer for Recording {
     fn chime(
@@ -23,7 +26,12 @@ impl Chimer for Recording {
             Ok(started) => Seen::Accepted(started.id, started.length),
             Err(declined) => Seen::Refused(declined.reason.clone(), declined.speech),
         };
+        let sounding = matches!(seen, Seen::Refused(_, crate::timers::Speech::Sounding));
         self.1.lock().unwrap().push((Instant::now(), seen));
+        if sounding && let Some(addr) = *self.2.lock().unwrap() {
+            let answers = std::net::TcpStream::connect(addr).is_ok();
+            self.1.lock().unwrap().push((Instant::now(), Seen::PortAnswers(answers)));
+        }
         done
     }
 
@@ -37,41 +45,8 @@ impl Chimer for Recording {
 }
 
 fn lab_alarm(addr: SocketAddr) -> (Alarm, Record) {
-    let record: Record = Arc::default();
-    let ear = Arc::new(Ear::default());
-    let output = Arc::new(Output::default());
-    output.set_percent(100, "test");
-    let microphone = Arc::new(AtomicBool::new(false));
-    let open = Arc::clone(&microphone);
-    let player = Arc::new(Player::new(
-        vec![origin(addr)],
-        patient(),
-        Box::new(Earpiece(Arc::clone(&ear))),
-        Arc::clone(&output),
-        Box::new(move || open.load(Ordering::SeqCst)),
-    ));
-    let engaged = Arc::new(AtomicBool::new(false));
-    let busy = Arc::clone(&engaged);
-    let commanded = Arc::new(AtomicBool::new(false));
-    let command = Arc::clone(&commanded);
-    let timers = Timers::start(Parts {
-        chimer: Some(Arc::new(Recording(Arc::clone(&player), Arc::clone(&record)))),
-        busy: Box::new(move || busy.load(Ordering::SeqCst)),
-        command: Box::new(move || command.load(Ordering::SeqCst)),
-        store: None,
-        limit: RING_LIMIT,
-    })
-    .unwrap();
-    timers.gate(true);
-    let alarm = Alarm {
-        player,
-        timers,
-        ear,
-        engaged,
-        commanded,
-        microphone,
-        output,
-    };
+    let alarm = Alarm::new(vec![origin(addr)], patient());
+    let record = Arc::clone(&alarm.record);
     (alarm, record)
 }
 
@@ -89,6 +64,7 @@ fn lab_refused(turn: usize) -> usize {
     let mut slow = 0;
     for every in [500, 1500] {
         let (alarm, record) = lab_alarm(addr);
+        *alarm.probe.lock().unwrap() = Some(addr);
         let over = AtomicBool::new(false);
         let mut rang = Instant::now();
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -96,7 +72,6 @@ fn lab_refused(turn: usize) -> usize {
                 let _stop = Stop(&over);
                 scope.spawn(|| {
                     while !over.load(Ordering::SeqCst) {
-                        record.lock().unwrap().push((Instant::now(), Seen::Message));
                         say(&alarm, addr);
                         record.lock().unwrap().push((Instant::now(), Seen::Sent));
                         pause(every);
@@ -140,7 +115,6 @@ fn lab_once(turn: usize) -> [usize; 3] {
             alarm.command(true);
             scope.spawn(|| {
                 while !over.load(Ordering::SeqCst) {
-                    record.lock().unwrap().push((Instant::now(), Seen::Message));
                     say(&alarm, source.addr);
                     record.lock().unwrap().push((Instant::now(), Seen::Sent));
                     thread::sleep(Duration::from_millis(500));
