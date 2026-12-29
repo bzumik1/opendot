@@ -1231,8 +1231,27 @@ pub fn rollback(backend: &dyn Backend, opts: &Options, io: &mut Io) -> Result<()
                         "Open an SSH session to the Echo and paste this one line:",
                     );
                     say(io, &format!("  {}", report_command(&snap.nonce)));
-                    let answer = ask(io, "Type yes if you cut the power for 10 seconds:")?;
-                    if !answer.eq_ignore_ascii_case("yes") {
+                    say(
+                        io,
+                        "If the old software does not start, type GO BACK to write it again.",
+                    );
+                    let answer = ask(
+                        io,
+                        "Type yes if you cut the power for 10 seconds, or GO BACK:",
+                    )?;
+                    if answer == "GO BACK" {
+                        act(
+                            backend,
+                            io,
+                            Action::Rollback {
+                                at,
+                                input: StepInput {
+                                    phrase: Some(answer),
+                                    ..StepInput::default()
+                                },
+                            },
+                        )
+                    } else if !answer.eq_ignore_ascii_case("yes") {
                         Err(Stop::new("E_CONFIRM", "This step needs a real power cut."))
                     } else {
                         let report = ask(io, "Paste the answer here:")?;

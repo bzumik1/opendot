@@ -170,12 +170,20 @@ impl Backend for Fake {
                         snap.at = "rollback/write".into();
                     }
                     (_, Some(Back::Write)) => {
-                        snap.rollback = Some(Back::Leave);
-                        snap.at = "rollback/leave".into();
+                        if snap.link != LinkKind::Serial {
+                            return Err(Stop::new("E_LINK", "Connect first."));
+                        }
+                        snap.link = LinkKind::None;
+                        snap.rollback = Some(Back::Check);
+                        snap.at = "rollback/check".into();
                     }
                     (_, Some(Back::Leave)) => {
                         snap.rollback = Some(Back::Check);
                         snap.at = "rollback/check".into();
+                    }
+                    (_, Some(Back::Check)) if input.phrase.as_deref() == Some("GO BACK") => {
+                        snap.rollback = Some(Back::Write);
+                        snap.at = "rollback/write".into();
                     }
                     (_, Some(Back::Check)) => {
                         if input.report.is_none() || !input.cut {
@@ -624,7 +632,7 @@ fn the_way_back() {
             .iter()
             .filter(|line| line.starts_with("rollback"))
             .count(),
-        4
+        3
     );
     assert!(actions.iter().any(|line| line == "link Serial"));
 }
@@ -644,6 +652,33 @@ fn guided_continues_into_the_way_back_when_a_rollback_is_running() {
     });
     result.result.unwrap();
     assert_eq!(fake.snapshot().rollback, Some(Back::Done));
+}
+
+#[test]
+fn the_way_back_can_write_again_when_the_old_software_does_not_start() {
+    let kit = kit();
+    let fake = Fake::new();
+    fake.at(20);
+    let done = run(
+        "GO BACK\nGO BACK\nyes\nOPENDOT-REPORT 1 stub\n",
+        false,
+        |io| cli::rollback(&fake, &kit.options, io),
+    );
+    done.result.unwrap();
+    assert!(done.out.contains("type GO BACK to write it again"));
+    let steps: Vec<String> = fake.actions().into_iter().collect();
+    assert_eq!(
+        steps,
+        [
+            "rollback None",
+            "link Serial",
+            "rollback Some(Write)",
+            "rollback Some(Check)",
+            "link Serial",
+            "rollback Some(Write)",
+            "rollback Some(Check)",
+        ]
+    );
 }
 
 #[test]
