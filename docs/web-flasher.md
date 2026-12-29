@@ -177,7 +177,7 @@ Open **System Settings**, **General**, **Device Management**, choose the profile
 | port open | 0.32 s | 0.35 s | 0.44 s |
 | first answer of the Echo | 0.36 s | 0.39 s | 0.48 s |
 | greeting complete | 0.51 s | 0.54 s | 0.63 s |
-| Echo then stayed on USB for | 98.8 s in all | 152.2 s in all | at least 92.4 s |
+| Echo then stayed on USB for | 98.8 s in all | 152.2 s in all | 362.6 s in all |
 
 - All six starts were caught without a click in Chrome, after 0.24 to 0.40 s.
 - The smallest margin was 0.14 s: a greeting complete after 0.63 s, against the 0.76 s for which the port stayed at least when nothing answered it.
