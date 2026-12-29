@@ -854,6 +854,77 @@ fn a_port_that_cannot_be_opened_is_named_and_can_be_tried_again() {
     assert!(fake.actions()[1].starts_with("step "));
 }
 
+fn asked_for_a_report(id: &str) -> String {
+    let kit = kit();
+    let fake = Fake::new();
+    fake.at(fake.list.iter().position(|step| step.0 == id).unwrap());
+    let result = run("q\n", false, |io| {
+        cli::guided(&fake, None, &kit.options, io)
+    });
+    let (step, _) = result.out.split_once("Paste the answer here").unwrap();
+    assert!(!step.contains("/run/opendot/reachable"), "{id}");
+    step.to_owned()
+}
+
+fn assert_in_order(text: &str, parts: &[&str], id: &str) {
+    let mut from = 0;
+    for part in parts {
+        let at = text[from..].find(part);
+        from += at.unwrap_or_else(|| panic!("{id}: {part}\n{text}")) + part.len();
+    }
+}
+
+#[test]
+fn a_trial_needs_no_confirmation_and_says_what_a_miss_means() {
+    for (id, start) in [
+        ("trial-b", "Start the trial. Paste all of these lines"),
+        ("trial-a", "/usr/sbin/opendot-ota-restart try-a"),
+        ("fit-trial-a", "/usr/sbin/opendot-ota-restart try-a"),
+    ] {
+        let text = asked_for_a_report(id);
+        assert_in_order(
+            &text,
+            &[
+                "Open an SSH session to the Echo.",
+                start,
+                "Get the answer from the Echo within four minutes after the restart.",
+                "About five and a half minutes after the restart",
+                "An answer that you already have stays valid, even if you paste it later.",
+                "No answer in time? Nothing is broken.",
+                "start this trial again from the first step.",
+                "Paste this one line in the SSH session:",
+            ],
+            id,
+        );
+        assert!(text.contains("wait for the restart and open a new SSH session"));
+        assert!(!text.contains("two minutes"), "{id}");
+    }
+}
+
+#[test]
+fn the_wait_after_a_trial_fits_a_trial_that_nobody_confirmed() {
+    for id in ["back-a", "back-b", "fit-back-b"] {
+        let text = asked_for_a_report(id);
+        assert_in_order(
+            &text,
+            &[
+                "This takes about five and a half minutes",
+                "Open an SSH session to the Echo.",
+                "Paste this one line in the SSH session:",
+            ],
+            id,
+        );
+        assert!(!text.contains("two minutes"), "{id}");
+    }
+}
+
+#[test]
+fn the_first_report_does_not_wait_for_a_restart() {
+    let text = asked_for_a_report("baseline");
+    assert!(text.contains("Open an SSH session to the Echo."));
+    assert!(!text.contains("restarted by itself"));
+}
+
 #[test]
 fn a_missing_restart_helper_stops_the_trial() {
     let fake = Fake::new();

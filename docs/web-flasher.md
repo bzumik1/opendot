@@ -303,6 +303,8 @@ Steps that need nothing from you follow each other after one click. They always 
 
 A checkpoint is passed with evidence, not with a click. The page shows one read-only command for the SSH session of the running Echo. It prints one line `OPENDOT-REPORT 1 …` with the slot, trial, record sequence, boot reason, FIT hash, build of U-Boot, boot id, uptime and a hash of the MAC address with a nonce of the session, plus a check sum. The engine compares every field with what the plan expects. A boot id counts only once, so an old report cannot pass a new checkpoint. The MAC address itself is not in the line, but treat the report as private anyway.
 
+A trial start is asked for its report within four minutes. Nothing confirms the trial on the Echo, so its supervisor stops feeding the watchdog at 300 s of uptime and the Echo returns to the other slot at about 320 s ([section 3.16](mainline-uboot.md#316-trial-reachability-gate-and-genuine-watchdog-fallback-2026-12-18-p)). With a confirmation in `/run/opendot/reachable` it would run to 900 s and end in the same state: `trial-failed`, with the start record and the failure count unchanged. A missed report therefore costs only a repeat of that trial. The 900 s limit is not tested by an installation.
+
 What a report cannot prove:
 
 - **That the power was off.** It proves a new boot of the expected slot, not that you pulled the plug instead of restarting. The page asks for ten seconds without power, and that part is your word.
