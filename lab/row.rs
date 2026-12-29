@@ -36,8 +36,7 @@ impl Chimer for Recording {
     }
 }
 
-fn lab_once(turn: usize) -> [usize; 3] {
-    let source = hanging(false);
+fn lab_alarm(addr: SocketAddr) -> (Alarm, Record) {
     let record: Record = Arc::default();
     let ear = Arc::new(Ear::default());
     let output = Arc::new(Output::default());
@@ -45,7 +44,7 @@ fn lab_once(turn: usize) -> [usize; 3] {
     let microphone = Arc::new(AtomicBool::new(false));
     let open = Arc::clone(&microphone);
     let player = Arc::new(Player::new(
-        vec![origin(source.addr)],
+        vec![origin(addr)],
         patient(),
         Box::new(Earpiece(Arc::clone(&ear))),
         Arc::clone(&output),
@@ -73,6 +72,64 @@ fn lab_once(turn: usize) -> [usize; 3] {
         microphone,
         output,
     };
+    (alarm, record)
+}
+
+fn lab_starts(ear: &Ear) -> Vec<Instant> {
+    ear.starts
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone()
+}
+
+fn lab_refused(turn: usize) -> usize {
+    let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = closed.local_addr().unwrap();
+    drop(closed);
+    let mut slow = 0;
+    for every in [500, 1500] {
+        let (alarm, record) = lab_alarm(addr);
+        let over = AtomicBool::new(false);
+        let mut rang = Instant::now();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            thread::scope(|scope| {
+                let _stop = Stop(&over);
+                scope.spawn(|| {
+                    while !over.load(Ordering::SeqCst) {
+                        record.lock().unwrap().push((Instant::now(), Seen::Message));
+                        say(&alarm, addr);
+                        record.lock().unwrap().push((Instant::now(), Seen::Sent));
+                        pause(every);
+                    }
+                });
+                pause(100);
+                rang = Instant::now();
+                ring(&alarm.timers);
+                alarm.ear.melody(0);
+            });
+        }));
+        let heard = lab_starts(&alarm.ear);
+        let waited = heard.first().map(|at| at.saturating_duration_since(rang).as_secs_f64() * 1000.0);
+        println!("LAB REFUSED turn {turn} every {every} first {waited:?}");
+        if waited.is_none_or(|waited| waited > 1000.0) {
+            slow += 1;
+            let seen = record.lock().unwrap();
+            for (at, seen) in seen.iter() {
+                let at = if *at < rang {
+                    -(rang.duration_since(*at).as_secs_f64() * 1000.0)
+                } else {
+                    at.duration_since(rang).as_secs_f64() * 1000.0
+                };
+                println!("LAB SLOW turn {turn} every {every} {at:9.1} {seen:?}");
+            }
+        }
+    }
+    slow
+}
+
+fn lab_once(turn: usize) -> [usize; 3] {
+    let source = hanging(false);
+    let (alarm, record) = lab_alarm(source.addr);
     let over = AtomicBool::new(false);
     let rang = Instant::now();
     let failed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -99,7 +156,7 @@ fn lab_once(turn: usize) -> [usize; 3] {
     }))
     .is_err();
     let ended = Instant::now();
-    let heard = alarm.ear.starts.lock().unwrap().clone();
+    let heard = lab_starts(&alarm.ear);
     let seen = record.lock().unwrap();
     let ms = |at: Instant| at.saturating_duration_since(rang).as_secs_f64() * 1000.0;
     let accepted: Vec<_> = seen

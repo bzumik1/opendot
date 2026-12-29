@@ -6,7 +6,7 @@ start = text.index("fn alarm_cases_that_wait_in_real_time()")
 group = text[start : text.index("side_by_side(&cases);", start)]
 names = re.findall(r'"(\w+)",', group)
 assert len(names) == 25, len(names)
-others = ", ".join(f"{name} as fn()" for name in names)
+others = ", ".join(f"(\"{name}\", {name} as fn())" for name in names)
 text += pathlib.Path("lab/row.rs").read_text()
 text += f"""
 #[test]
@@ -16,14 +16,21 @@ fn lab_row_under_load() {{
     let mut sum = [0; 3];
     thread::scope(|scope| {{
         let _stop = Stop(&over);
-        for case in [{others}] {{
+        for (name, case) in [{others}] {{
             let over = &over;
-            scope.spawn(move || {{
-                while !over.load(Ordering::SeqCst) {{
-                    let _ = std::panic::catch_unwind(case);
-                }}
-            }});
+            thread::Builder::new()
+                .name(name.into())
+                .spawn_scoped(scope, move || {{
+                    while !over.load(Ordering::SeqCst) {{
+                        if std::panic::catch_unwind(case).is_err() {{
+                            println!("LAB CASE {{name}} failed");
+                        }}
+                    }}
+                }})
+                .unwrap();
         }}
+        let slow: usize = (0..200).map(lab_refused).sum();
+        println!("LAB SLOWSUM rows 400 slow {{slow}}");
         for turn in 0..50 {{
             for (total, one) in sum.iter_mut().zip(lab_once(turn)) {{
                 *total += one;

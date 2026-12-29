@@ -5,34 +5,13 @@ on:
 permissions:
   contents: read
 jobs:
-  det:
-    runs-on: ubuntu-26.04
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        side: [base]
-    steps:
-      - uses: actions/checkout@v4
-        with: {persist-credentials: false}
-      - run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq libasound2-dev >/dev/null
-          rustup toolchain install 1.100.0 --profile minimal
-          rustup default 1.100.0
-          if [ ${{ matrix.side }} = head ]; then git apply lab/fix.patch; fi
-          python3 -I lab/det.py ${{ matrix.side }}
-          cargo test --locked -p opendot-agent --features announce-https,speaker-output --no-run > build.txt 2>&1 || { grep -E "^(error|warning)" -A14 build.txt | head -80; exit 1; }
-          for turn in 1 2 3; do
-            cargo test --locked -p opendot-agent --features announce-https,speaker-output lab_a_message -- --ignored --nocapture > out.txt 2>&1 || { grep -E "panicked|FAILED" -A3 out.txt | head -20; }
-            grep "^DET" out.txt | sed "s/^/${{ matrix.side }} $turn /"
-          done
   load:
     runs-on: ubuntu-26.04
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        load: [group-and-busy]
+        load: [group, group-and-busy]
         shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v4
