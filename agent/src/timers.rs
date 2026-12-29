@@ -49,6 +49,7 @@ pub struct Started {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(feature = "announce"), allow(dead_code))]
 pub enum Speech {
     None,
     Sounding,
