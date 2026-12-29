@@ -119,6 +119,10 @@ EOF
 #!/bin/sh
 case "$1" in *.*) ;; *) echo "sleep $1" >> "$T/calls" ;; esac
 [ "$1" = 2 ] && [ -e "$T/hook_window" ] && . "$T/hook_window"
+if [ "$1" = 15 ] && [ -p "$T/next" ]; then
+	echo > "$T/checked"
+	[ "$(timeout 60 cat "$T/next")" = check ] || kill "$PPID"
+fi
 exit 0
 EOF
 	cat > "$WORK/bin/opendot-agent" << 'EOF'
@@ -207,9 +211,35 @@ run_step() {
 	with_step_env "$1" $SHELL_UNDER_TEST "$SCRIPT" step
 }
 
+supervise() {
+	mkdir -p "$T/bin"
+	mkfifo "$T/next" "$T/checked"
+}
+
+tell_supervisor() {
+	timeout 60 sh -c 'echo "$1" > "$2"' sh "$1" "$T/next"
+}
+
+supervised_check() {
+	if [ -e "$T/supervisor" ]; then
+		tell_supervisor check
+	else
+		with_step_env "$T/bin:$WORK/bin" $SHELL_UNDER_TEST "$SCRIPT" run &
+		echo $! > "$T/supervisor"
+	fi
+	timeout 60 cat "$T/checked" > /dev/null || check "the supervisor finishes its check" no yes
+}
+
+stop_supervisor() {
+	[ -e "$T/supervisor" ] || return 0
+	tell_supervisor stop
+	wait "$(cat "$T/supervisor")" 2> /dev/null
+	rm "$T/supervisor"
+}
+
 at() {
 	echo "$1.42 9999.00" > "$T/proc/uptime"
-	run_step "$WORK/bin"
+	if [ -p "$T/next" ]; then supervised_check; else run_step "$WORK/bin"; fi
 }
 
 hook() {
@@ -349,6 +379,7 @@ check_le() {
 }
 
 common_checks() {
+	stop_supervisor
 	check "no reboot or driver reload" "$(grep -cE '^(reboot|halt|poweroff|rmmod|modprobe)' "$T/calls")" 0
 	check "no second udhcpc" "$(count '^udhcpc')" 0
 	check "runtime configuration unchanged" "$(cksum < "$T/run/wpa_supplicant.conf")" "$cfg_sum"
@@ -445,6 +476,7 @@ common_checks
 
 CASE=changed-network-then-unresponsive
 setup
+supervise
 scans_stuck
 printf '0\t%s\tany\t\n' "$ABSENT" > "$T/wpa/networks"
 at 615
@@ -1058,6 +1090,7 @@ common_checks
 
 CASE=supplicant-not-answering
 setup
+supervise
 at 600
 touch "$T/wpa/hung" "$T/wpa/recovers_on_start"
 run_until 615 4500
@@ -1091,6 +1124,7 @@ common_checks
 
 CASE=short-silence-late-in-a-long-outage
 setup
+supervise
 at 600
 scans_stuck
 printf '2\tadded\tany\t\n' >> "$T/wpa/networks"
@@ -1108,6 +1142,7 @@ common_checks
 
 CASE=silent-status-with-readable-networks
 setup
+supervise
 at 600
 touch "$T/wpa/status_silent"
 printf '2\tadded\tany\t\n' >> "$T/wpa/networks"
@@ -1120,6 +1155,7 @@ common_checks
 
 CASE=silence-not-observed
 setup
+supervise
 at 600
 touch "$T/wpa/hung"
 run_until 615 1215
@@ -1129,6 +1165,7 @@ common_checks
 
 CASE=one-restart-without-the-comparison
 setup
+supervise
 at 600
 touch "$T/wpa/hung"
 hook kill 'cp "$T/run/recover.state" "$T/state_at_kill"'
@@ -1162,6 +1199,7 @@ common_checks
 
 CASE=silence-ended-while-the-state-cannot-be-saved
 setup
+supervise
 at 100
 touch "$T/wpa/hung"
 printf '2\tadded\tany\t\n' >> "$T/wpa/networks"
@@ -1183,33 +1221,57 @@ run_until 8215 9145
 check "one restart after them" "$(count '^wpa_supplicant ') $(count '^kill ')" "1 1"
 common_checks
 
-CASE=silence-ended-while-files-cannot-be-removed
+for fixed in recover.silence recover.s; do
+	CASE=silence-ended-while-$fixed-cannot-be-changed
+	setup
+	supervise
+	for cmd in rm mv; do
+		printf '#!/bin/sh\n[ -e "$T/fixed" ] && case "$*" in *%s*) exit 1 ;; esac\nexec %s "$@"\n' "$fixed" "$(command -v $cmd)" > "$T/bin/$cmd"
+		chmod +x "$T/bin/$cmd"
+	done
+	at 100 2> /dev/null
+	touch "$T/wpa/hung"
+	run_until 115 4285
+	check "nothing stopped yet" "$(count '^wpa_supplicant ') $(count '^kill ')" "0 0"
+	rm "$T/wpa/hung"
+	echo SCANNING > "$T/wpa/state"
+	touch "$T/fixed"
+	find "$T/run" -name "$fixed*" -exec chmod a-w {} +
+	[ "$fixed" = recover.silence ] || mkdir "$T/run/recover.state.new"
+	at 4300
+	check "the answer is seen" "$(logged 'state no-association')" 1
+	rm "$T/fixed"
+	find "$T/run" -name "$fixed*" -exec chmod u+w {} +
+	[ "$fixed" = recover.silence ] || rmdir "$T/run/recover.state.new"
+	touch "$T/wpa/hung"
+	at 4315
+	check "one missed check stops nothing" "$(count '^wpa_supplicant ') $(count '^kill ')" "0 0"
+	run_until 4345 8785
+	check "nothing before the next due time after 3900 s of new silence" "$(count '^wpa_supplicant ') $(count '^kill ')" "0 0"
+	at 8815
+	check "one restart then" "$(count '^wpa_supplicant ') $(count '^kill ')" "1 1"
+	common_checks
+done
+
+CASE=supervisor-restarted-during-a-silence
 setup
-at 600
+supervise
+at 100
 touch "$T/wpa/hung"
-run_until 615 4785
-rm "$T/wpa/hung"
-printf '#!/bin/sh\ncase "$*" in *recover.silence*) exit 1 ;; esac\nexec %s "$@"\n' "$(command -v rm)" > "$T/rm"
-chmod +x "$T/rm"
-echo "4800.42 9999.00" > "$T/proc/uptime"
-mkdir "$T/bin"
-mv "$T/rm" "$T/bin/rm"
-run_step "$T/bin:$WORK/bin"
-check "associated in between" "$(state_value cls)" associated
-restarts=$(count '^wpa_supplicant ')
-touch "$T/wpa/hung"
-sed -i 's/^act_since=.*/act_since=600/' "$T/run/recover.state"
-at 4815
-check "no restart on the old silence" "$(count '^wpa_supplicant ')" "$restarts"
+run_until 115 4285
+stop_supervisor
+run_until 4315 8185
+check "the silence starts again" "$(count '^wpa_supplicant ') $(count '^kill ')" "0 0"
+run_until 8215 9145
+check "one restart after 3900 s with the new supervisor" "$(count '^wpa_supplicant ') $(count '^kill ')" "1 1"
 common_checks
 
-CASE=silence-that-cannot-be-saved
+CASE=single-steps-know-no-silence
 setup
-at 600
+at 100
 touch "$T/wpa/hung"
-mkdir "$T/run/recover.silence.new"
-run_until 615 6000 60 2> /dev/null
-check "no restart without saved evidence" "$(count '^wpa_supplicant ') $(count '^kill ')" "0 0"
+run_until 115 6000 60
+check "no restart without the comparison" "$(count '^wpa_supplicant ') $(count '^kill ')" "0 0"
 common_checks
 
 CASE=half-written-state
@@ -1239,6 +1301,7 @@ common_checks
 for used in 0 1; do
 	CASE=state-from-before-the-exception-$used
 	setup
+	supervise
 	at 600
 	touch "$T/wpa/hung"
 	at 615

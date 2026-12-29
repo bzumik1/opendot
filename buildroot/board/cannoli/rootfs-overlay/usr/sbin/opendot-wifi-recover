@@ -15,7 +15,6 @@ WPA_PID=$RUN/wpa_supplicant.pid
 DHCP_PID=$RUN/udhcpc.pid
 CONNECT_PID=$RUN/connect.pid
 STATE=$RUN/recover.state
-SILENCE=$RUN/recover.silence
 LOG=$RUN/recover.log
 BEAT=$RUN/recover.beat
 HOLD=$RUN/recover-hold
@@ -56,6 +55,8 @@ STATE_KEYS="cls act_since next_scan next_reassociate next_cycle cycles next_rest
 terminated=0
 pending=
 settle=0
+silent_since=-1
+silent_seen=-1
 
 if sleep 0.1 2> /dev/null; then
 	TICK=0.1
@@ -269,23 +270,6 @@ save_state() {
 	for key in $STATE_KEYS; do
 		eval "echo \"$key=\$$key\"" || return 1
 	done > "$STATE.new" && mv "$STATE.new" "$STATE"
-}
-
-take_silence() {
-	silent_since=-1
-	silent_before=-1
-	silent_seen=-1
-	[ -e "$SILENCE" ] || return 0
-	read -r since seen < "$SILENCE" || since=
-	rm -f "$SILENCE" || echo > "$SILENCE" || return 0
-	case "$since,$seen" in *[!0-9,]* | ,* | *,) return 0 ;; esac
-	silent_before=$since
-	silent_seen=$seen
-}
-
-save_silence() {
-	[ "$silent_since" -ge 0 ] || return 0
-	echo "$silent_since $silent_seen" > "$SILENCE.new" && mv "$SILENCE.new" "$SILENCE"
 }
 
 defer_if_held() {
@@ -816,7 +800,8 @@ locked_step() {
 	flock -n 9 || return 0
 	now=$(uptime_now)
 	load_state
-	take_silence
+	silent_before=$silent_since
+	silent_since=-1
 	if [ -z "$watchdog" ]; then
 		if watchdog_tolerates_outages; then
 			watchdog=ok
@@ -842,7 +827,6 @@ locked_step() {
 	if [ -e "$IMPROV_RESTORE" ] || [ -e "$IMPROV_PUBLISH" ] || [ -L "$IMPROV_PUBLISH" ]; then
 		restore_improv
 		save_state
-		save_silence
 		return 0
 	fi
 	classify
@@ -861,7 +845,6 @@ locked_step() {
 		disassociated_step "$c"
 	fi
 	save_state
-	save_silence
 	leave_if_terminated
 }
 
@@ -879,7 +862,6 @@ diag() {
 	if watchdog_tolerates_outages; then echo "watchdog PR #22 marker present"; else echo "watchdog PR #22 marker missing"; fi
 	echo "--- recover state"
 	cat "$STATE" 2> /dev/null
-	[ -e "$SILENCE" ] && echo "silent since and last seen silent $(cat "$SILENCE")"
 	[ -e "$HOLD" ] && echo "hold file present"
 	[ -e "$LINK_RESTORE" ] && echo "link restore unfinished"
 	echo "--- daemons"
