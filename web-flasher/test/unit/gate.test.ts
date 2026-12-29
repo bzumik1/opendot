@@ -39,15 +39,15 @@ describe('the whole way through the gate', () => {
     }
     const { permit, accepted } = await permitting(r)
     expect(named(r.soft)).toEqual(['attach', 'status', ...VERIFIED, 'rollback factory', 'detach', 'attach', ...VERIFIED])
-    await r.session.echo.attach(accepted)
     expect((await r.session.echo.provision(permit, 'stage', 'saved.tar')).code).toBe(0)
+    await r.session.echo.attach(accepted)
     await r.session.echo.write(permit, 'system_b', 'image', SUM)
     await r.session.echo.writePair(permit, { file: 'image-a', sum: SUM }, { file: 'image-b', sum: 'b'.repeat(64) })
-    expect(flashed(r.soft).slice(-3)).toEqual([
-      'provision stage saved.tar', `write system_b image ${SUM}`, `write-pair image-a ${SUM} image-b ${'b'.repeat(64)}`,
+    expect(flashed(r.soft).slice(-4)).toEqual([
+      'provision stage saved.tar', `attach ${r.echo.fingerprint}`, `write system_b image ${SUM}`, `write-pair image-a ${SUM} image-b ${'b'.repeat(64)}`,
     ])
     expect(noted.filter(([name]) => ['attach', 'provision', 'write', 'write-pair'].includes(name))).toEqual([
-      ['attach', 'attached'], ['attach', 'attached'], ['attach', 'attached'], ['provision', 'writing'], ['write', 'writing'], ['write-pair', 'writing'],
+      ['attach', 'attached'], ['attach', 'attached'], ['provision', 'writing'], ['attach', 'writing'], ['write', 'writing'], ['write-pair', 'writing'],
     ])
     expect(r.record.writes).toEqual(['attached', 'writing'])
     await r.session.finished()

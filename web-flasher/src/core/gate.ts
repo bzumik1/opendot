@@ -185,6 +185,7 @@ export const openGate = async ({ rules, record, vault, download, opened }: Setup
   let link: { od: Echo; boot: string } | null = null
   let lost = false
   let confirmed: Approval | null = null
+  let granted: Grant | null = null
   let stepping = false
   let noting = false
   let noted: Promise<void> = Promise.resolve()
@@ -420,6 +421,7 @@ export const openGate = async ({ rules, record, vault, download, opened }: Setup
       const valid = holds(grant.stamp, grant.sealed)
       valid()
       isConfirmed(grant.approval)
+      if (granted !== grant) throw outdated()
       if (phase !== 'writing') {
         await intact(grant, grant.stamp)
         await during(valid, () => note('writing'))
@@ -529,6 +531,7 @@ export const openGate = async ({ rules, record, vault, download, opened }: Setup
         valid()
         isConfirmed(held)
         held.acceptance = null
+        granted = null
         factory(await command(valid, od, boot, ['status'], onLine), rules)
         await greeted(valid, od, boot)
         await verified(held, valid, od, boot, onLine)
@@ -557,11 +560,13 @@ export const openGate = async ({ rules, record, vault, download, opened }: Setup
         if (held.acceptance === null) throw new Stop('E_STATE', 'The Echo did not accept the way back yet.')
         if (held.acceptance === boot) throw new Stop('E_STATE', 'The Echo was not started again.')
         isConfirmed(held)
+        granted = null
         await greeted(valid, od, boot)
         await verified(held, valid, od, boot)
         await whole(held, ticket)
         valid()
-        return mint(permits, { sealed: held.sealed, stamp: ticket, approval: held })
+        granted = { sealed: held.sealed, stamp: ticket, approval: held }
+        return mint(permits, granted)
       })
     },
 
@@ -575,6 +580,7 @@ export const openGate = async ({ rules, record, vault, download, opened }: Setup
           const valid = holds(ticket, held.sealed)
           await intact(held, ticket)
           confirmed = null
+          if (phase !== 'writing') granted = null
           const hello = await greeted(valid, od, boot)
           if (!hello.attached) await sameFlash(held, valid, od)
           await during(valid, () => note('attached'))

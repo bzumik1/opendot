@@ -221,6 +221,32 @@ describe('Web Serial adapter', () => {
     expect(count).toBe(0)
   })
 
+  test('nothing is written when the link was lost while the port was not ready', async () => {
+    const { serial, port } = fakeSerial()
+    const link = await openSerial(serial)
+    const written: number[] = []
+    let release = (): void => {}
+    port.writable = new WritableStream<Uint8Array>({
+      write: (chunk) => {
+        written.push(chunk.length)
+        return new Promise<void>((resolve) => {
+          release = resolve
+        })
+      },
+    })
+    const first = link.send(Uint8Array.of(1))
+    await tick()
+    let asked = 0
+    const second = link.send(Uint8Array.of(2, 3), () => void asked++)
+    await tick()
+    port.fire('disconnect', { target: port })
+    release()
+    await first
+    await expect(second).rejects.toMatchObject({ code: 'E_LINK' })
+    expect(asked).toBe(0)
+    expect(written).toEqual([1])
+  })
+
   test('a write that never ends does not keep the port from closing', async () => {
     const { serial, port } = fakeSerial({ stalled: true })
     const link = await openSerial(serial)

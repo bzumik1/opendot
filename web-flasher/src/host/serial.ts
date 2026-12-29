@@ -83,6 +83,7 @@ export const openPort = async (serial: Serial, port: SerialPort): Promise<Port> 
       try {
         for (let at = 0; at < data.length; at += CHUNK) {
           await out.ready.catch(broke)
+          if (lost || closing) broke()
           ready?.()
           await out.write(data.subarray(at, at + CHUNK)).catch(broke)
         }

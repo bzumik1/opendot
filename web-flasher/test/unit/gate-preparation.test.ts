@@ -456,6 +456,43 @@ describe('the permission to write', () => {
     await nothingAsked(r, () => r.session.echo.write(permit, 'system_b', 'image', SUM), 'E_STATE', /not opened on this connection/)
   })
 
+  const repeated: [string, (r: Rig, accepted: Accepted) => Promise<unknown>][] = [
+    ['the acceptance of the way back', (r, accepted) => r.session.acceptWayBack(accepted, r.upload)],
+    ['the permission', (r, accepted) => r.session.permit(accepted, false)],
+  ]
+
+  test.each(repeated)('lets nothing be written after %s was repeated and failed', async (_, again) => {
+    const r = await rig()
+    const { permit, accepted } = await permitting(r)
+    wrongly(r, 'verify', code(1), 'boot_a')
+    await refused(again(r, accepted), 'E_FLASHSTATE')
+    await nothingAsked(r, () => r.session.echo.write(permit, 'system_b', 'image', SUM), 'E_SESSION')
+  })
+
+  test('of two permissions only the later one counts', async () => {
+    const r = await rig()
+    const { permit, accepted } = await permitting(r)
+    const later = await r.session.permit(accepted, false)
+    await nothingAsked(r, () => r.session.echo.write(permit, 'system_b', 'image', SUM), 'E_SESSION')
+    await r.session.echo.write(later, 'system_b', 'image', SUM)
+  })
+
+  test('is asked for again after the flash was opened once more before the first write', async () => {
+    const r = await rig()
+    const { permit, accepted } = await permitting(r)
+    await r.session.echo.attach(accepted)
+    await nothingAsked(r, () => r.session.echo.write(permit, 'system_b', 'image', SUM), 'E_SESSION')
+    await r.session.echo.write(await r.session.permit(accepted, false), 'system_b', 'image', SUM)
+  })
+
+  test('stays when the flash is opened once more after the first write', async () => {
+    const r = await rig()
+    const { permit, accepted } = await permitting(r)
+    await r.session.echo.write(permit, 'system_b', 'image', SUM)
+    await r.session.echo.attach(accepted)
+    await r.session.echo.write(permit, 'boot_b', 'image', SUM)
+  })
+
   test('lets nothing be written after another backup was accepted and opened', async () => {
     const r = await rig()
     const { permit, recognised, file } = await permitting(r)
