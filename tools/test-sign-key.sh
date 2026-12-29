@@ -240,6 +240,12 @@ openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -days 1 -su
 no_key "no fingerprint of a damaged certificate" "cannot read the certificate" "$private/fk/none" "$fit_key" fingerprint "$private/fk/damaged.crt"
 no_key "no fingerprint of an EC key" "no RSA key" "$private/fk/none" "$fit_key" fingerprint "$private/fk/ec.crt"
 no_key "no fingerprint of an RSA-2048 key" "no RSA-4096 key" "$private/fk/none" "$fit_key" fingerprint "$private/small/$name.crt"
+openssl req -x509 -newkey rsa:4094 -noenc -days 1 -subj /CN=short -keyout "$private/fk/short.key" -out "$private/fk/short.crt" 2>"$log"
+no_key "no fingerprint of an RSA-4094 key" "no RSA-4096 key" "$private/fk/none" "$fit_key" fingerprint "$private/fk/short.crt"
+printf '#!/bin/sh\n[ "$1" != dgst ] || exit 1\nexec openssl "$@"\n' >"$wrappers/no-dgst"
+chmod +x "$wrappers/no-dgst"
+no_key "no fingerprint without a digest" "cannot hash the modulus" "$private/fk/none" env OPENSSL="$wrappers/no-dgst" "$fit_key" fingerprint "$private/plain/$name.crt"
+no_key "no new key without its fingerprint" "cannot hash the modulus" "$private/fk/none" env OPENSSL="$wrappers/no-dgst" "$fit_key" new "$private/fk/none" "$name" --temporary
 ln -s "$private/fk/none/elsewhere" "$private/fk/link/$name.key"
 no_key "a key name that is a dangling link" "exists, not overwriting" "$private/fk/link" "$fit_key" new "$private/fk/link" "$name" --temporary
 is "nothing is written through the link" "" "$(ls -A "$private/fk/none")"
@@ -251,6 +257,11 @@ printf '#!/bin/sh\n[ "$1" != req ] || { echo "no certificate" >&2; exit 1; }\nex
 chmod +x "$wrappers/no-req"
 no_key "openssl makes no certificate" "no certificate" "$private/fk/req" env OPENSSL="$wrappers/no-req" "$fit_key" new "$private/fk/req" "$name" --temporary
 is "no temporary directory is left" "" "$(ls -A "$private/fk/req")"
+mkdir "$private/fk/bin"
+printf '#!/bin/sh\ncase $2 in\n*.crt) echo "no move" >&2; exit 1 ;;\nesac\nexec "%s" "$@"\n' "$(command -v mv)" >"$private/fk/bin/mv"
+chmod +x "$private/fk/bin/mv"
+no_key "the certificate cannot be moved into place" "no move" "$private/fk/req" env PATH="$private/fk/bin:$PATH" "$fit_key" new "$private/fk/req" "$name" --temporary
+is "no temporary directory is left after it" "" "$(ls -A "$private/fk/req")"
 rm -r "$private/fk"
 
 echo "# the checks of this test see a key"

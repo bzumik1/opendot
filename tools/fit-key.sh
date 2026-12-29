@@ -22,8 +22,14 @@ fingerprint() {
 	case $modulus in
 	*[!0-9A-F]*) fail "$1 has no RSA key" ;;
 	esac
-	[ ${#modulus} -eq 1024 ] || fail "$1 has no RSA-4096 key"
-	printf '%s' "$modulus" | tr 'A-F' 'a-f' | "$OPENSSL" dgst -sha256 -r | cut -d' ' -f1
+	case ${#modulus}$modulus in
+	1024[89A-F]*) ;;
+	*) fail "$1 has no RSA-4096 key" ;;
+	esac
+	digest=$(printf '%s' "$modulus" | tr 'A-F' 'a-f' | "$OPENSSL" dgst -sha256 -r) || fail "cannot hash the modulus of $1"
+	digest=${digest%% *}
+	[ ${#digest} -eq 64 ] || fail "cannot hash the modulus of $1"
+	echo "$digest"
 }
 
 [ $# -ge 2 ] || usage
@@ -66,7 +72,8 @@ done
 
 umask 077
 tmp=$(mktemp -d "$dir/.fit-key.XXXXXX")
-trap 'rm -rf "$tmp"' EXIT
+placing=no
+trap 'rm -rf "$tmp"; [ "$placing" = no ] || rm -f "$key" "$crt"' EXIT
 trap 'exit 1' HUP INT TERM
 if [ "$temporary" = yes ]; then
 	"$OPENSSL" genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:4096 -out "$tmp/key"
@@ -83,8 +90,10 @@ chmod 0400 "$tmp/key"
 	-subj "/O=OpenDot/CN=$name" -out "$tmp/crt"
 chmod 0444 "$tmp/crt"
 sha=$(fingerprint "$tmp/crt")
+placing=yes
 mv "$tmp/key" "$key"
 mv "$tmp/crt" "$crt"
+placing=no
 echo "$key"
 echo "$crt"
 echo "modulus SHA-256 $sha"
