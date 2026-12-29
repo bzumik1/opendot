@@ -32,6 +32,7 @@ const REAP_STEP: Duration = Duration::from_millis(2);
 const STOPPING: &str = "the agent is stopping";
 const CHIME_BLOCK: usize = 1920;
 const CHIME_PIECE: usize = CHIME_BLOCK / 4;
+const PIECES_PER_SECOND: usize = 200;
 const ALARM_FIRST: &str = "the alarm that is due goes first";
 const CUE_FORMAT: Format = Format {
     rate: 48_000,
@@ -285,7 +286,7 @@ struct State {
     current: Option<Job>,
     speaking: bool,
     drained: Option<u64>,
-    audible: Option<u64>,
+    audible: Option<(u64, Instant)>,
     hushed: Option<Instant>,
     armed: (u64, Option<Pass>),
     pending: Option<(u64, Option<Instant>)>,
@@ -322,7 +323,10 @@ impl State {
 
     fn speech(&self) -> Speech {
         match &self.current {
-            Some(job) if job.part == Part::Speech && self.audible == Some(job.id) => {
+            Some(job)
+                if job.part == Part::Speech
+                    && self.audible.is_some_and(|(id, _)| id == job.id) =>
+            {
                 Speech::Sounding
             }
             Some(job) if job.part == Part::Speech => {
@@ -402,7 +406,7 @@ impl Shared {
         let mut state = self.lock();
         if state.current.as_ref().is_some_and(|job| job.id == id) {
             state.drained = Some(id);
-            if state.audible.take() == Some(id) {
+            if state.audible.take().is_some_and(|(heard, _)| heard == id) {
                 state.hushed = Some(Instant::now());
             }
             self.changed.notify_all();
@@ -421,11 +425,24 @@ impl Shared {
             return false;
         }
         state.drained = None;
-        state.audible = Some(id);
         state.next_id += 1;
         state.speaking = true;
         self.publish(&state);
         true
+    }
+
+    fn playing(&self, id: u64) {
+        let mut state = self.lock();
+        if state.current.as_ref().is_none_or(|job| job.id != id) {
+            return;
+        }
+        if state.overdue(Instant::now()) {
+            let lost = self.take(&mut state, |_| true, Outcome::Replaced);
+            drop(state);
+            self.tell(lost);
+            return;
+        }
+        state.audible = Some((id, Instant::now()));
     }
 
     fn begun(&self, id: u64) {
@@ -1135,22 +1152,41 @@ impl Task {
             return Ok(());
         }
         sink.begin(format);
-        let mut write = |block: &[u8]| {
+        let piece = format.rate as usize / PIECES_PER_SECOND * format.frame_bytes();
+        let mut silent = true;
+        let mut write = |mut block: &[u8]| -> Result<(), String> {
             let frames = block.len() / format.frame_bytes();
             report.frames += frames as u64;
             report.seconds += frames as f64 / f64::from(format.rate);
-            sink.write(block, cancel)
-                .then_some(())
-                .ok_or_else(output_failed)
+            while !block.is_empty() {
+                let size = if silent { piece } else { block.len() };
+                let (now, later) = block.split_at(block.len().min(size));
+                block = later;
+                if !sink.write(now, cancel) {
+                    return Err(output_failed());
+                }
+                if silent && sink.started() {
+                    silent = false;
+                    shared.playing(self.job.id);
+                }
+            }
+            Ok(())
         };
-        write(&first)?;
-        while let Some(block) = decoder
-            .next_block()
-            .map_err(|e| failed(DecodeError::Io(e)))?
-        {
-            write(block)?;
+        let mut rest = || -> Result<(), String> {
+            write(&first)?;
+            while let Some(block) = decoder
+                .next_block()
+                .map_err(|e| failed(DecodeError::Io(e)))?
+            {
+                write(block)?;
+            }
+            Ok(())
+        };
+        let written = rest();
+        if silent {
+            shared.playing(self.job.id);
         }
-        Ok(())
+        written
     }
 
     fn open(&self, report: &mut Report, target: &Target) -> Result<Opened, String> {
