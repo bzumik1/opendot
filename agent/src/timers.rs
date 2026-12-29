@@ -79,7 +79,9 @@ pub struct Pass {
 impl Pass {
     #[cfg_attr(not(feature = "announce"), allow(dead_code))]
     pub fn overdue(&self, quiet: Duration, now: Instant) -> bool {
-        now >= self.held + ALARM_WAIT || now >= self.due + INSIST || quiet >= SILENCE_LIMIT
+        now >= self.held + ALARM_WAIT
+            || now >= self.due + INSIST
+            || (quiet >= SILENCE_LIMIT && now >= self.due)
     }
 }
 
@@ -660,14 +662,11 @@ impl State {
         })
     }
 
-    fn rearm(&mut self, now: Instant) -> Option<(u64, Option<Pass>)> {
-        let pass = self
-            .melody
-            .filter(|melody| melody.since <= now)
-            .map(|melody| Pass {
-                due: melody.since,
-                held: melody.held,
-            });
+    fn rearm(&mut self) -> Option<(u64, Option<Pass>)> {
+        let pass = self.melody.map(|melody| Pass {
+            due: melody.since,
+            held: melody.held,
+        });
         if pass == self.armed {
             return None;
         }
@@ -849,7 +848,7 @@ impl Timers {
             if ticked.expired > 0 {
                 eprintln!("timers: {} rang unattended to the limit", ticked.expired);
             }
-            if let Some(armed) = state.rearm(now) {
+            if let Some(armed) = state.rearm() {
                 drop(state);
                 self.arm(Some(armed));
                 state = self.lock();
@@ -968,7 +967,7 @@ impl Timers {
             state.cue(sound, CUE_LIFE, now);
         }
         let (running, paused, ringing) = state.book.counts();
-        let armed = state.rearm(now);
+        let armed = state.rearm();
         drop(state);
         self.changed.notify_all();
         self.arm(armed);
@@ -994,7 +993,7 @@ impl Timers {
         }
         state.open = open;
         let hushed = if open { None } else { state.mute() };
-        let armed = state.rearm(Instant::now());
+        let armed = state.rearm();
         drop(state);
         self.changed.notify_all();
         self.arm(armed);
@@ -1009,7 +1008,7 @@ impl Timers {
             return;
         }
         state.heard(id, heard, now);
-        let armed = state.rearm(now);
+        let armed = state.rearm();
         drop(state);
         self.changed.notify_all();
         self.arm(armed);
@@ -1028,7 +1027,7 @@ impl Timers {
         if by.acknowledged() {
             state.cue(Sound::Ack, ACK_LIFE, Instant::now());
         }
-        let armed = state.rearm(Instant::now());
+        let armed = state.rearm();
         drop(state);
         self.changed.notify_all();
         self.arm(armed);
@@ -1066,7 +1065,7 @@ impl Timers {
         let mut state = self.lock();
         state.closed = true;
         let hushed = state.mute();
-        let armed = state.rearm(Instant::now());
+        let armed = state.rearm();
         drop(state);
         self.changed.notify_all();
         self.arm(armed);
@@ -2002,7 +2001,9 @@ pub(crate) mod tests {
         timers.receive(event(Kind::Finished, "c", 0));
         due("a pass before a melody");
         *chimer.saw.lock().unwrap() = None;
-        cleared("a melody");
+        wait("the pass after the melody", || {
+            last().is_some_and(|(_, pass)| pass.is_some_and(|pass| pass.due > Instant::now()))
+        });
         *chimer.saw.lock().unwrap() = Some(Speech::Silent(Duration::ZERO));
         due("the next pass");
         end(&timers);
