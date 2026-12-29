@@ -44,6 +44,7 @@ TOKEN = "SYNTHETIC-TOKEN-4f1c"
 RATE = audio.RATE
 RAMP = int(RATE * audio.RAMP_S)
 STALL_S = 5.0
+NO_HTTPS = "announce: not played, there is no working HTTPS address for it"
 IDLE = MediaPlayerState.IDLE
 PLAYING = MediaPlayerState.PLAYING
 VOLUME = (
@@ -585,7 +586,9 @@ async def refusals(bench):
         bench.client.command(**arguments)
         await bench.agent.line(f"output: refused, {reason}", mark)
         await bench.client.state(seen, state=IDLE)
-        check(not bench.agent.count("announce:", mark), f"refused command {number + 1}: {reason}")
+        spoken = [line for line in bench.agent.lines[mark:] if "announce:" in line]
+        plain = arguments["media_url"].startswith("http://192.0.2.1:")
+        check(spoken == [NO_HTTPS] * plain, f"refused command {number + 1}: {reason}")
     await asyncio.sleep(0.2)
     check((len(source.requests), bench.capture.size) == (requests, size), "a refused command opens no connection and plays nothing")
     check(bench.client.states[-1].volume == 1.0 and not bench.client.states[-1].muted, "a refused command changes neither the volume nor the mute")
