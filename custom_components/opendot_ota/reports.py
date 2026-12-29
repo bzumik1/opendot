@@ -10,6 +10,7 @@ from .const import DOMAIN
 OK = "ok"
 NOT_SENT = "request_not_sent"
 OUTCOME_UNKNOWN = "outcome_unknown"
+CONTROLLER_SILENT = "controller_silent"
 STATES = [OK, NOT_SENT, OUTCOME_UNKNOWN]
 
 
@@ -67,6 +68,24 @@ def async_report_unknown(
     hass: HomeAssistant, entry_id: str, device: str, operation: str, version: str, request: str
 ) -> None:
     _create(hass, entry_id, OUTCOME_UNKNOWN, request, device, f"{operation} {version}", request)
+
+
+@callback
+def async_report_silent(hass: HomeAssistant, entry_id: str) -> None:
+    ir.async_create_issue(
+        hass,
+        DOMAIN,
+        CONTROLLER_SILENT,
+        config_entry_id=entry_id,
+        is_fixable=False,
+        severity=ir.IssueSeverity.WARNING,
+        translation_key=CONTROLLER_SILENT,
+    )
+
+
+@callback
+def async_clear_silent(hass: HomeAssistant) -> None:
+    ir.async_delete_issue(hass, DOMAIN, CONTROLLER_SILENT)
 
 
 @callback

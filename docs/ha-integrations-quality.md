@@ -2,7 +2,7 @@
 
 The repository has two custom integrations: `opendot_ota` ([updates](ota-home-assistant.md)) and `opendot_boot` ([read-only boot sensor](bootctl.md#home-assistant-boot-sensor)). This page compares them with Home Assistant's [integration quality scale](https://developers.home-assistant.io/docs/core/integration-quality-scale/), says how they are tested, and lists what is open.
 
-**Status.** Both meet every rule from Bronze to Platinum except `brands`, which needs an icon and a logo. `brands` is a Bronze rule, so strictly neither integration has reached a level yet. This is a self-assessment: Home Assistant gives levels only to integrations in Core, and its own checker, `hassfest`, does not read `quality_scale.yaml` of a custom integration.
+**Status.** Both meet every rule from Bronze to Platinum that applies to them, except `brands`, which needs an icon and a logo, and in `opendot_ota` also `test-before-setup`, because a permanent refusal of the controller is not reported at setup. Both are Bronze rules, so strictly neither integration has reached a level yet. This is a self-assessment: Home Assistant gives levels only to integrations in Core, and its own checker, `hassfest`, does not read `quality_scale.yaml` of a custom integration.
 
 The status of each rule is kept in [`opendot_ota/quality_scale.yaml`](../custom_components/opendot_ota/quality_scale.yaml) and [`opendot_boot/quality_scale.yaml`](../custom_components/opendot_boot/quality_scale.yaml). A test compares their rules with a list of the 54 rules of Home Assistant 2026.12.2.
 
@@ -12,7 +12,7 @@ The status of each rule is kept in [`opendot_ota/quality_scale.yaml`](../custom_
 
 | Level | Rules | `opendot_ota` | `opendot_boot` |
 |---|---|---|---|
-| Bronze | 20 | 16 done, 3 exempt, 1 open | 13 done, 6 exempt, 1 open |
+| Bronze | 20 | 15 done, 3 exempt, 2 open | 13 done, 6 exempt, 1 open |
 | Silver | 10 | 8 done, 2 exempt | 7 done, 3 exempt |
 | Gold | 21 | 18 done, 3 exempt | 15 done, 6 exempt |
 | Platinum | 3 | 1 done, 2 exempt | 1 done, 2 exempt |
@@ -39,7 +39,7 @@ The status of each rule is kept in [`opendot_ota/quality_scale.yaml`](../custom_
 | `has-entity-name` | done | done |
 | `runtime-data` | done | done |
 | `test-before-configure` | done | done |
-| `test-before-setup` | done | done |
+| `test-before-setup` | **open** | done |
 | `unique-config-entry` | done | done |
 
 ### Silver
@@ -94,6 +94,7 @@ The status of each rule is kept in [`opendot_ota/quality_scale.yaml`](../custom_
 Reasons that are not obvious:
 
 - **`reauthentication-flow`.** The OTA controller has no login; its socket has mode 0600, so the user it runs as is the access control. In the boot sensor the pinned public key is the identity of the device, not a credential that can expire.
+- **`test-before-setup`.** `opendot_ota` loads also while its controller does not answer. A failed setup is retried by Home Assistant with a growing pause of up to 10 minutes, so the entities stayed away long after the controller was back. Loaded, the integration asks every 10 seconds, shows the known entities as unavailable meanwhile and writes one line to the log. The integration page shows no error. If polling is switched off for the entry, a failed setup is still retried by Home Assistant. The rule allows this for a temporary failure. No controller in the history of the repository answers the status request with a permanent refusal, so none is told apart and reported at setup, and a refusal is polled past like an outage. The rule stays open.
 - **`discovery`.** The OTA controller listens on a fixed path. The boot sensor must not accept a device by itself: the operator pins its key independently of the connection.
 - **`entity-disabled-by-default`.** The sensor "Last request" tells that a request got lost, so it must not be hidden.
 

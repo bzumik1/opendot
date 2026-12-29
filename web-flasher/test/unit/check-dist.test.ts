@@ -51,9 +51,10 @@ describe('dist checker', () => {
   })
 
   test('services that phone home are found by name', () => {
-    for (const name of ['googleapis', 'cdnjs', 'jsdelivr', 'unpkg.com', 'google-analytics']) {
+    for (const name of ['googleapis', 'cdnjs', 'jsdelivr', 'unpkg.com', 'google-analytics', 'sentry.io', '@sentry/browser', '__SENTRY__']) {
       expect(problems({ 'assets/app.js': `var s="${name}"` }), name).not.toEqual([])
     }
+    expect(problems({ 'assets/app.js': 'item.webkitGetAsEntry()' })).toEqual([])
   })
 
   test('eval and new Function are found', () => {

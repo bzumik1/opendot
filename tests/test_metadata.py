@@ -424,7 +424,10 @@ def test_ota_state_translations_cover_every_report_state() -> None:
 
 def test_ota_issues_are_fixable_and_have_a_confirm_step() -> None:
     issues = translations("opendot_ota")["issues"]
-    assert set(issues) == {reports.NOT_SENT, reports.OUTCOME_UNKNOWN}
+    assert set(issues) == {reports.NOT_SENT, reports.OUTCOME_UNKNOWN, reports.CONTROLLER_SILENT}
+    notice = issues.pop(reports.CONTROLLER_SILENT)
+    assert notice["title"]
+    assert notice["description"]
     for issue in issues.values():
         assert issue["title"]
         confirm = issue["fix_flow"]["step"]["confirm"]

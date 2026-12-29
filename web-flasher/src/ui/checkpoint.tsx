@@ -4,16 +4,54 @@ import reportScript from '../../shared/report.sh?raw'
 import type { StepInput } from '../core/backend'
 import type { Step } from '../core/plan'
 import { Button, Checks, Command, Field, Heading, Steps } from './kit'
+import { DemoAnswer } from './demo'
 import { useApp } from './hooks'
 import { t } from './text'
 
+const Computer = (): JSX.Element => {
+  const { snap, session, hosts } = useApp()
+  const words = t.preflight.host
+  const mac = hosts.capabilities().system === 'mac'
+  return (
+    <div class="host">
+      <h3>{t.preflight.hostTitle}</h3>
+      <p class="ok">{session.storage === 'companion' ? words.companion : words.direct}</p>
+      {snap.demo ? <p>{words.demo}</p> : null}
+      <p>
+        {words.folder} <span class="mono">{snap.folder}</span>
+        {snap.second ? <span class="mono"> + {snap.second}</span> : null}
+      </p>
+      {mac && !snap.demo ? (
+        <>
+          <p>
+            {words.mac} <code>{words.macCommand}</code>
+          </p>
+          <p>{words.macAccessory}</p>
+        </>
+      ) : null}
+    </div>
+  )
+}
+
 export const Preflight = (props: { step: Step }): JSX.Element => {
-  const { snap, run, busy } = useApp()
+  const { snap, run, busy, session } = useApp()
   const [ticked, setTicked] = useState<string[]>([])
   const ids = props.step.confirm ?? []
   return (
     <section class="panel" aria-labelledby="stage-title">
       <Heading>{t.preflight.title}</Heading>
+      {session.storage === 'companion' ? (
+        <>
+          <p>{t.start.intro}</p>
+          <h3>{t.preflight.before}</h3>
+          <ul>
+            {t.start.hardware.map((line) => (
+              <li key={line}>{line}</li>
+            ))}
+          </ul>
+        </>
+      ) : null}
+      <Computer />
       <p>{t.preflight.intro}</p>
       <Checks items={ids.map((id) => ({ id, label: t.preflight.items[id] ?? id }))} value={ticked} onChange={setTicked} />
       <Button primary disabled={busy || ids.some((id) => !ticked.includes(id))} onClick={() => void run({ type: 'step', at: snap.at, input: { confirm: ticked } })}>
@@ -47,6 +85,7 @@ export const CheckpointPanel = (props: Checkpoint): JSX.Element => {
   )
   if (props.command) {
     items.push(<li key="stop">{t.report.stop}</li>)
+    items.push(ssh)
     if (props.command === 'try-b-helper') {
       items.push(
         <li key="run">
@@ -62,9 +101,10 @@ export const CheckpointPanel = (props: Checkpoint): JSX.Element => {
     }
     items.push(<li key="wait">{t.report.trialWait}</li>)
     items.push(
-      <li key="reach">
-        <Command label={t.report.reachable} text={t.report.reachCommand} />
+      <li key="time">
+        <p>{t.report.inTime}</p>
         <p class="help">{t.report.limit}</p>
+        <p class="help">{t.report.missed}</p>
       </li>,
     )
   } else if (props.cold) {
@@ -92,6 +132,7 @@ export const CheckpointPanel = (props: Checkpoint): JSX.Element => {
   items.push(
     <li key="answer">
       <Field label={t.report.answerLabel} help={t.report.answer} value={answer} onInput={setAnswer} multiline mono />
+      <DemoAnswer onAnswer={setAnswer} />
     </li>,
   )
   return (

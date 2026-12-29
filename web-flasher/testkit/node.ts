@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, readdirSync } from 'node:fs'
-import { mkdir, open, rename, rm } from 'node:fs/promises'
+import { appendFile, mkdir, open, rename, rm, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import type { Host, StepInput } from '../src/core/backend'
 import { sha } from '../src/core/bytes'
@@ -40,15 +40,10 @@ export class DiskStore implements Store {
   async create(path: string) {
     const file = join(this.root, path)
     await mkdir(dirname(file), { recursive: true })
-    const handle = await open(`${file}.part`, 'w')
+    await writeFile(`${file}.part`, '')
     return {
-      write: async (data: Uint8Array) => {
-        await handle.write(data)
-      },
-      close: async () => {
-        await handle.close()
-        await rename(`${file}.part`, file)
-      },
+      write: (data: Uint8Array) => appendFile(`${file}.part`, data),
+      close: () => rename(`${file}.part`, file),
     }
   }
 

@@ -53,6 +53,12 @@ test.each([
   await expect(readJournal(memory({ 'session.json': content }))).rejects.toMatchObject({ code: 'E_SESSION' })
 })
 
+test('a folder of the simple installation is refused', async () => {
+  const store = memory({ 'simple.json': '{}' })
+  await expect(readJournal(store)).rejects.toMatchObject({ code: 'E_SESSION' })
+  expect([...store.files.keys()]).toEqual(['simple.json'])
+})
+
 const mtd = { index: 0, size: 4096, erase: 4096, write: 2048, oob: 64, name: 'x' }
 
 const part = { mtd: 0, index: 0, offset: 0, length: 4, bytes: 4, sha256: '0'.repeat(64), ecc: [], boot: 'x' }

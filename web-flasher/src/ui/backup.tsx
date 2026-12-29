@@ -1,5 +1,6 @@
 import type { JSX } from 'preact'
 import { useState } from 'preact/hooks'
+import type { Snapshot } from '../core/backend'
 import { plan, type Step } from '../core/plan'
 import { Button, FilePick, Field, Heading } from './kit'
 import { errorOf } from './format'
@@ -12,6 +13,7 @@ export const Backup = (): JSX.Element => {
     <section class="panel" aria-labelledby="stage-title">
       <Heading>{t.backup.title}</Heading>
       <p>{t.backup.intro}</p>
+      {snap.stamped === 'reported' ? <p class="warning">{t.stamped.reported}</p> : null}
       <p class="help">{t.backup.resume}</p>
       <Button primary disabled={busy} onClick={() => void run({ type: 'step', at: snap.at, input: {} })}>
         {t.backup.start}
@@ -20,8 +22,37 @@ export const Backup = (): JSX.Element => {
   )
 }
 
+const Stamped = (props: { label: string; sequence: number }): JSX.Element => (
+  <section class="panel" aria-labelledby="stage-title">
+    <Heading>{t.stamped.title}</Heading>
+    <p class="note">{t.stamped.found(props.label, props.sequence)}</p>
+    <p>{t.stamped.why}</p>
+    <h3>{t.stamped.doneTitle}</h3>
+    <p>{t.stamped.done}</p>
+    <h3>{t.stamped.nextTitle}</h3>
+    <ol class="steps">
+      {t.stamped.next.map((line) => (
+        <li key={line}>{line}</li>
+      ))}
+    </ol>
+    <p>{t.stamped.leave}</p>
+  </section>
+)
+
+export const CopyB = (): JSX.Element => (
+  <section class="panel" aria-labelledby="stage-title">
+    <Heading>{t.copyB.title}</Heading>
+    <p>{t.copyB.why}</p>
+    <h3>{t.stamped.doneTitle}</h3>
+    <p>{t.stamped.done}</p>
+    <p>{t.stamped.leave}</p>
+  </section>
+)
+
 export const Extract = (): JSX.Element => {
   const { snap, run, busy } = useApp()
+  if (snap.stamped !== null && snap.stamped !== 'reported') return <Stamped {...snap.stamped} />
+  if (snap.error?.code === 'E_BL2') return <CopyB />
   return (
     <section class="panel" aria-labelledby="stage-title">
       <Heading>{t.backup.extractTitle}</Heading>
@@ -48,7 +79,7 @@ const ChooseSecond = (): JSX.Element | null => {
   )
 }
 
-const OneCopy = (props: { title: string }): JSX.Element => {
+const OneCopy = (props: { title: string; decline?: boolean }): JSX.Element => {
   const { snap, run, busy } = useApp()
   const [phrase, setPhrase] = useState('')
   return (
@@ -56,7 +87,10 @@ const OneCopy = (props: { title: string }): JSX.Element => {
       <summary>{props.title}</summary>
       <p>{t.backup.copyWarn}</p>
       <Field label={t.backup.copyPhrase} value={phrase} onInput={setPhrase} />
-      <Button disabled={busy || phrase !== 'ONE COPY'} onClick={() => void run({ type: 'step', at: snap.at, input: { phrase } })}>
+      <Button
+        disabled={busy || phrase !== 'ONE COPY'}
+        onClick={() => void run(props.decline ? { type: 'decline', at: snap.at, phrase } : { type: 'step', at: snap.at, input: { phrase } })}
+      >
         {t.backup.copyGo}
       </Button>
     </details>
@@ -82,9 +116,11 @@ export const Copy = (): JSX.Element => {
 
 const provisionAt = plan.forward.findIndex((step) => step.kind === 'provision')
 
+export const asksForSecond = (snap: Pick<Snapshot, 'mirror' | 'barred'>): boolean => snap.mirror === 'lost' && !snap.barred
+
 export const SecondLost = (props: { step: Step }): JSX.Element | null => {
   const { snap, session } = useApp()
-  if (snap.mirror !== 'lost') return null
+  if (!asksForSecond(snap)) return null
   const gated = ['attach', 'presave', 'provision'].includes(props.step.kind) && snap.position <= provisionAt
   return (
     <section class="panel" aria-labelledby="second-title">
@@ -92,7 +128,7 @@ export const SecondLost = (props: { step: Step }): JSX.Element | null => {
       <p>{session.chooseSecond ? t.backup.secondText : t.backup.secondCompanion}</p>
       <ChooseSecond />
       {snap.position > provisionAt ? <p class="help">{t.backup.secondLater}</p> : null}
-      {gated && snap.link === 'serial' ? <OneCopy title={t.backup.secondWithout} /> : null}
+      {gated ? <OneCopy title={t.backup.secondWithout} decline /> : null}
     </section>
   )
 }

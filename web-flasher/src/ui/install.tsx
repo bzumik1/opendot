@@ -1,6 +1,8 @@
 import type { JSX } from 'preact'
+import { useState } from 'preact/hooks'
 import { stepsFor, type Step } from '../core/plan'
 import { Connect } from './connect'
+import { allTicked, FirstWrite, needsGate } from './gate'
 import { Button, Heading } from './kit'
 import { useApp } from './hooks'
 import { t } from './text'
@@ -45,6 +47,8 @@ export const DeviceStep = (props: { step: Step }): JSX.Element => {
   const { step } = props
   const text = label(step)
   const leaving = step.kind === 'leave'
+  const [ticked, setTicked] = useState<string[]>([])
+  const gate = needsGate(snap)
   return (
     <section class="panel" aria-labelledby="stage-title">
       <Heading>{step.title}</Heading>
@@ -52,8 +56,9 @@ export const DeviceStep = (props: { step: Step }): JSX.Element => {
       <p>{text.help}</p>
       {text.warn ? <p class="warning">{text.warn}</p> : null}
       {snap.link !== 'serial' ? <Connect need="serial" /> : null}
+      {gate ? <FirstWrite ticked={ticked} onChange={setTicked} /> : null}
       {snap.link === 'serial' ? (
-        <Button primary disabled={busy} onClick={() => void run({ type: 'step', at: snap.at, input: {} })}>
+        <Button primary disabled={busy || (gate && !allTicked(ticked))} onClick={() => void run({ type: 'step', at: snap.at, input: {} })}>
           {leaving ? t.install.leave : t.install.run}
         </Button>
       ) : null}

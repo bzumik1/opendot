@@ -65,6 +65,13 @@ export interface Plan {
   rebootTools: string[]
   knownUboot: string[]
   antiRollbackVersion: number
+  releaseKeys: string[]
+  releaseSerial: number
+  known: {
+    partitions: { name: string; bytes: number }[]
+    bl2Prefix: string
+    firmware: { tee: string; scp: string; mcupm: string }
+  }
   volumes: { name: string; id: number; lebs: number }[]
   writable: string[]
   records: Record<string, RecordSpec>

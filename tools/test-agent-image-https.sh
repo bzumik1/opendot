@@ -1979,6 +1979,24 @@ post_satellite_toolchain 1
 status=$?
 check 'ul9_refused' "satellite: a fragment path that only starts like the right one is refused"
 mv "$WORK/br2-config.keep" "$WORK/br2-config"
+cp "$WORK/br2-config" "$WORK/br2-config.keep"
+for list in "/other/a.fragment $FRAGMENT /other/b.fragment /other/c.fragment" "$FRAGMENT /other/b.fragment" "$FRAGMENT"; do
+	cp "$WORK/br2-config.keep" "$WORK/br2-config"
+	printf 'BR2_LINUX_KERNEL_CONFIG_FRAGMENT_FILES="%s"\n' "$list" >> "$WORK/br2-config"
+	post_satellite_toolchain 1
+	status=$?
+	check 'status_zero' "satellite: the fragment is accepted as a whole entry of '$list'"
+done
+for wrong in "${FRAGMENT%/*}/xmute-diag.fragment" "$FRAGMENT.bak" "x$FRAGMENT"; do
+	for list in "$wrong /other/b.fragment" "/other/a.fragment $wrong /other/b.fragment" "/other/a.fragment $wrong"; do
+		cp "$WORK/br2-config.keep" "$WORK/br2-config"
+		printf 'BR2_LINUX_KERNEL_CONFIG_FRAGMENT_FILES="%s"\n' "$list" >> "$WORK/br2-config"
+		post_satellite_toolchain 1
+		status=$?
+		check 'ul9_refused' "satellite: a similar fragment name is refused in '$list'"
+	done
+done
+mv "$WORK/br2-config.keep" "$WORK/br2-config"
 satellite_config
 echo "BR2_PACKAGE_OPENDOT_STAGE1_STOCK_LOADER=y" >> "$WORK/br2-config"
 post_satellite_toolchain 1

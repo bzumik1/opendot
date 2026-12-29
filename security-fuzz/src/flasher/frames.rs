@@ -243,6 +243,9 @@ fn handle(wanted: &mut Wanted, text: &str) {
                     Some("boot") => "E_STATE",
                     _ => "null",
                 });
+                if action["type"] == "simple" {
+                    kinds.insert("E_BUSY");
+                }
                 wanted.acts.push(action);
             }
             None => drop(kinds.insert("E_ARGS")),
@@ -467,6 +470,41 @@ fn outcome(value: &Value) -> &'static str {
     }
 }
 
+fn acts_of(acts: &[Value], kinds: &[&str]) -> Vec<Value> {
+    acts.iter()
+        .filter(|act| {
+            act["type"]
+                .as_str()
+                .is_some_and(|kind| kinds.contains(&kind))
+        })
+        .cloned()
+        .collect()
+}
+
+fn others(acts: &[Value]) -> Vec<Value> {
+    acts.iter()
+        .filter(|act| !matches!(act["type"].as_str(), Some("reveal" | "language" | "simple")))
+        .cloned()
+        .collect()
+}
+
+fn same_acts(seen: &[Value], wanted: &[Value]) {
+    assert_eq!(others(seen), others(wanted));
+    let at_once = |acts: &[Value]| {
+        let mut found: Vec<String> = acts_of(acts, &["reveal", "language"])
+            .iter()
+            .map(Value::to_string)
+            .collect();
+        found.sort();
+        found
+    };
+    assert_eq!(at_once(seen), at_once(wanted));
+    let mut left = acts_of(wanted, &["simple"]).into_iter();
+    for act in acts_of(seen, &["simple"]) {
+        assert!(left.any(|next| next == act), "{act} was not asked for");
+    }
+}
+
 static BENCHES: Mutex<Benches> = Mutex::new(Benches::new());
 
 pub fn socket(data: &[u8]) {
@@ -569,11 +607,11 @@ pub fn socket(data: &[u8]) {
             line
         }
     };
-    last.send(&json!({"type": "act", "id": LAST, "action": {"type": "reveal"}}).to_string());
+    last.send(&json!({"type": "act", "id": LAST, "action": {"type": "unlink"}}).to_string());
     let mut told = Vec::new();
     last.until(LAST, &mut told);
-    assert_eq!(told.last().map(outcome), Some("shown"));
-    want.acts.push(json!({"type": "reveal"}));
+    assert_eq!(told.last().map(outcome), Some("null"));
+    want.acts.push(json!({"type": "unlink"}));
     let current = page_of(&told)
         .or(newer.clone())
         .expect("the page was not named");
@@ -612,7 +650,7 @@ pub fn socket(data: &[u8]) {
     loop {
         let seen = bench.fake.seen();
         if !want.wifi || !seen.wifi.is_empty() {
-            assert_eq!(seen.acts, want.acts);
+            same_acts(&seen.acts, &want.acts);
             assert!(want.wifi || seen.wifi.is_empty());
             break;
         }

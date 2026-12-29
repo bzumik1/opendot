@@ -253,7 +253,8 @@ export const cspViolations = (page: Page): Promise<string[]> => page.evaluate(()
 
 export const newRig = (): Rig => {
   const bench = new Bench()
-  const scratch = mkdtempSync(join(tmpdir(), 'opendot-e2e-'))
+  process.once('exit', () => bench.dispose())
+  const scratch = mkdtempSync(join(bench.root, 'e2e-'))
   return { bench, requests: [], violations: [], consoleErrors: [], scratch, wifi: { sent: [], fail: false }, firstReport: null }
 }
 
@@ -303,4 +304,16 @@ export const shoot = async (page: Page, name: string, overflow: string[] = []): 
   const wide = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)
   if (wide > 0) overflow.push(`${name}: ${wide}px wider than 360`)
   await page.setViewportSize(size)
+}
+
+export const expert = async (page: Page): Promise<void> => {
+  const stages = page.locator('.stages')
+  const open = page.getByRole('button', { name: 'Expert mode', exact: true })
+  await expect(open.or(stages).first()).toBeVisible()
+  if (await stages.isVisible()) return
+  await open.click()
+  const confirm = page.getByRole('button', { name: 'Open expert mode', exact: true })
+  await expect(confirm.or(stages).first()).toBeVisible()
+  if (await confirm.isVisible()) await confirm.click()
+  await expect(stages).toBeVisible()
 }

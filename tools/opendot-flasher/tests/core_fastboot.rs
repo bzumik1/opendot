@@ -72,7 +72,9 @@ fn the_flasher_is_loaded_only_as_the_known_file_and_only_into_a_fresh_uboot() {
     let image = fs::read(bench.base.join("flasher.itb")).unwrap();
     let mut wrong = image.clone();
     wrong[9000] ^= 1;
-    put(&engine, "flasher", &wrong).unwrap();
+    assert_eq!(code(put(&engine, "flasher", &wrong)), "E_PACKAGE");
+    assert!(!engine.snapshot().flasher);
+    fs::write(bench.session.join("flasher.itb"), &wrong).unwrap();
     assert_eq!(code(engine.act(Action::Boot)), "E_PACKAGE");
     assert!(bench.usb().lock().unwrap().image.is_empty());
     put(&engine, "flasher", &image).unwrap();

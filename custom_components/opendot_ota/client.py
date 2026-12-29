@@ -24,6 +24,10 @@ class NotSent(Unavailable):
     pass
 
 
+class Unreadable(Unavailable):
+    pass
+
+
 class OutcomeUnknown(Exception):
     def __init__(self, request: str) -> None:
         super().__init__(request)
@@ -222,10 +226,10 @@ def parse_devices(answer: dict[str, Any]) -> dict[str, DeviceStatus]:
             raise ValueError("not a list")
         listed = [_device(value) for value in answer["devices"]]
     except (AttributeError, KeyError, TypeError, ValueError) as err:
-        raise Unavailable("unreadable answer") from err
+        raise Unreadable("unreadable answer") from err
     devices = {device["id"]: device for device in listed}
     if len(devices) != len(listed):
-        raise Unavailable("unreadable answer")
+        raise Unreadable("unreadable answer")
     return devices
 
 
@@ -234,20 +238,25 @@ class ControllerClient:
         self._socket = socket
 
     async def _exchange(self, line: str) -> bytes:
+        deadline = asyncio.get_running_loop().time() + ANSWER_TIMEOUT
         try:
-            reader, writer = await asyncio.open_unix_connection(self._socket, limit=ANSWER_LIMIT)
-        except OSError as err:
+            async with asyncio.timeout_at(deadline):
+                reader, writer = await asyncio.open_unix_connection(
+                    self._socket, limit=ANSWER_LIMIT
+                )
+        except (OSError, TimeoutError, ValueError) as err:
             raise NotSent(str(err)) from err
-        try:
-            writer.write(f"{line}\n".encode())
-            await writer.drain()
-            return await reader.readline()
-        finally:
-            if writer.transport.get_write_buffer_size():
-                writer.transport.abort()
-            writer.close()
-            with suppress(OSError):
-                await writer.wait_closed()
+        async with asyncio.timeout_at(deadline):
+            try:
+                writer.write(f"{line}\n".encode())
+                await writer.drain()
+                return await reader.readline()
+            finally:
+                if writer.transport.get_write_buffer_size():
+                    writer.transport.abort()
+                writer.close()
+                with suppress(OSError):
+                    await writer.wait_closed()
 
     async def ask(self, *fields: str) -> dict[str, Any]:
         if any(
@@ -255,20 +264,23 @@ class ControllerClient:
         ):
             raise NotAsked("malformed")
         try:
-            async with asyncio.timeout(ANSWER_TIMEOUT):
-                answer = await self._exchange(" ".join(fields))
-        except (OSError, TimeoutError, ValueError) as err:
+            answer = await self._exchange(" ".join(fields))
+        except (OSError, TimeoutError) as err:
             raise Unavailable(str(err)) from err
-        if not answer.endswith(b"\n"):
+        except ValueError as err:
+            raise Unreadable(str(err)) from err
+        if not answer:
             raise Unavailable("no answer")
+        if not answer.endswith(b"\n"):
+            raise Unreadable("unreadable answer")
         try:
             parsed = json.loads(answer)
             accepted = parsed["ok"]
             error = None if accepted else parsed["error"]
         except (ValueError, KeyError, TypeError, RecursionError) as err:
-            raise Unavailable("unreadable answer") from err
+            raise Unreadable("unreadable answer") from err
         if accepted is not True and not (accepted is False and isinstance(error, str) and error):
-            raise Unavailable("unreadable answer")
+            raise Unreadable("unreadable answer")
         if error == "stopped":
             raise Unavailable("the controller is stopping")
         if error is not None:
@@ -309,12 +321,12 @@ class ControllerClient:
         try:
             state, error = answer["state"], answer["error"]
         except KeyError as err:
-            raise Unavailable("unreadable answer") from err
+            raise Unreadable("unreadable answer") from err
         if state in ("open", "done", "unknown") and error is None:
             return state, None
         if state == "failed" and isinstance(error, str) and error:
             return state, error
-        raise Unavailable("unreadable answer")
+        raise Unreadable("unreadable answer")
 
     async def knows(self, request: str) -> bool:
         state, _ = await self._result(request)

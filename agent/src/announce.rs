@@ -382,13 +382,11 @@ impl Drop for Worker {
 }
 
 type Listening = Arc<dyn Fn() -> bool + Send + Sync>;
-type OnStop = Box<dyn Fn() + Send + Sync>;
 
 pub struct Player {
     sources: Vec<Origin>,
     limits: Limits,
     listening: Listening,
-    on_stop: OnceLock<OnStop>,
     shared: Arc<Shared>,
     desk: Arc<Desk>,
 }
@@ -407,7 +405,6 @@ impl Player {
             sources,
             limits,
             listening,
-            on_stop: OnceLock::new(),
             desk: Arc::new(Desk {
                 origins: Vec::new(),
                 limits: Limits::media(),
@@ -429,10 +426,6 @@ impl Player {
     pub fn with_desk(mut self, desk: Desk) -> Self {
         self.desk = Arc::new(desk);
         self
-    }
-
-    pub fn on_stop(&self, observer: OnStop) -> bool {
-        self.on_stop.set(observer).is_ok()
     }
 
     fn admit(&self, url: &str) -> Result<Target, String> {
@@ -592,12 +585,10 @@ impl Playback for Player {
     }
 
     fn stop(&self) {
-        if let Some(observer) = self.on_stop.get() {
-            observer();
-        }
         let mut state = self.shared.lock();
         state.deck.end();
-        self.shared.take(&mut state, |_| true, Outcome::Stopped);
+        self.shared
+            .take(&mut state, |job| job.part != Part::Chime, Outcome::Stopped);
         self.shared.publish(&state);
     }
 }
@@ -1163,6 +1154,7 @@ pub(crate) mod tests {
     pub(crate) fn short_pace() -> Pace {
         Pace {
             settle: Duration::from_millis(40),
+            pause: Duration::from_secs(5),
             hold: Duration::from_secs(5),
             retry: Duration::from_millis(20),
             repeat: Duration::from_secs(1),
@@ -2398,19 +2390,8 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_media_stop_reaches_the_timers() {
+    fn a_closed_player_refuses_the_timer_sound() {
         let h = harness(dead_origin());
-        let stops = Arc::new(AtomicUsize::new(0));
-        let seen = Arc::clone(&stops);
-        let observer = move || {
-            seen.fetch_add(1, Ordering::SeqCst);
-        };
-        assert!(h.player.on_stop(Box::new(observer)));
-        assert!(!h.player.on_stop(Box::new(|| {})));
-        h.player.interrupt();
-        assert_eq!(stops.load(Ordering::SeqCst), 0);
-        h.player.stop();
-        assert_eq!(stops.load(Ordering::SeqCst), 1);
         h.player.close();
         assert!(h.player.chime(Sound::Finished(0), true).is_err());
     }

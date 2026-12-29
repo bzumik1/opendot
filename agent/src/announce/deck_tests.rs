@@ -4,14 +4,17 @@ use crate::{
     dl2::Dl2,
     http_source::tests::{origin, quick, read_request},
     output::{Level, Output, Playback},
+    proto::Message,
     speech::{Speaker, Ticket},
-    timers::{Chimer, Sound},
+    timers::{self, Chimer, Parts, RING_LIMIT, Sound, Timers, tests::message},
+    voice::{Mute, Voice},
     wav::tests::header,
 };
 use std::{
+    cell::Cell,
     io::Write,
     net::{SocketAddr, TcpListener, TcpStream},
-    sync::{Mutex, atomic::AtomicUsize},
+    sync::{Mutex, OnceLock, atomic::AtomicUsize},
 };
 
 const RATE: usize = 48_000;
@@ -680,7 +683,7 @@ fn a_pause_that_gets_too_long_during_an_announcement_ends_after_it() {
         }
     });
     let pace = Pace {
-        hold: Duration::from_millis(250),
+        pause: Duration::from_millis(250),
         ..short_pace()
     };
     let rig = Rig::paced(&shop, pace);
@@ -734,6 +737,48 @@ fn an_answer_and_the_run_around_it_are_one_hold() {
     let takes = rig.booth.takes();
     assert_eq!(takes[1].samples, vec![3_000; 4_800]);
     assert!(takes[2].begun - answered >= Duration::from_millis(160));
+}
+
+#[test]
+fn a_late_answer_plays_to_its_end_and_music_held_too_long_ends_after_it() {
+    let shop = Shop::new(|path, mut stream| {
+        if path.ends_with("speech.wav") {
+            file(&mut stream, &[3_000; RATE]);
+        } else {
+            endless(stream);
+        }
+    });
+    let pace = Pace {
+        hold: Duration::from_secs(1),
+        ..short_pace()
+    };
+    let rig = Rig::paced(&shop, pace);
+    rig.play(&shop.url("a.wav"));
+    rig.enqueue(&shop.url("b.wav"));
+    rig.sounds(2_400);
+    let held = Instant::now();
+    rig.listen();
+    thread::sleep(pace.hold / 4);
+    let ticket = ticket();
+    rig.player
+        .speak(
+            &[&shop.url("speech.wav")],
+            Order::now(),
+            ticket.completion(),
+        )
+        .unwrap();
+    rig.wait("the answer", |_| ticket.played() == Some(true));
+    assert!(held.elapsed() > pace.hold);
+    rig.idle();
+    assert!(rig.engaged.load(Ordering::SeqCst));
+    rig.wait("close", |_| shop.open() == 0);
+    rig.release();
+    rig.silent(Duration::from_millis(150));
+    assert_eq!(rig.activity(), Activity::Idle);
+    let takes = rig.booth.takes();
+    assert_eq!(takes.len(), 2);
+    assert_eq!(takes[1].samples, vec![3_000; RATE]);
+    assert_eq!(shop.paths(), ["a.wav", "speech.wav"]);
 }
 
 #[test]
@@ -909,9 +954,117 @@ fn a_hold_does_not_count_as_a_stall() {
 }
 
 #[test]
+fn a_pause_may_last_an_hour_and_an_automatic_hold_four_minutes() {
+    assert_eq!(Pace::default().pause, Duration::from_secs(60 * 60));
+    assert_eq!(Pace::default().hold, Duration::from_secs(240));
+    assert!(Pace::default().hold < crate::timers::RING_LIMIT);
+}
+
+#[test]
+fn a_hold_within_a_pause_neither_shortens_it_nor_starts_it_again() {
+    let shop = Shop::new(|_, stream| endless(stream));
+    let pace = Pace {
+        pause: Duration::from_millis(2_000),
+        hold: Duration::from_millis(200),
+        ..short_pace()
+    };
+    let rig = Rig::paced(&shop, pace);
+    rig.play(&shop.url("a.wav"));
+    rig.sounds(2_400);
+    let paused = Instant::now();
+    rig.player.transport(Transport::Pause);
+    thread::sleep(Duration::from_millis(1_000));
+    rig.listen();
+    thread::sleep(Duration::from_millis(500));
+    assert_eq!(rig.activity(), Activity::Paused);
+    let released = Instant::now();
+    rig.release();
+    rig.idle();
+    assert!(paused.elapsed() >= pace.pause);
+    assert!(released.elapsed() < pace.pause / 2);
+}
+
+#[test]
+fn a_pause_during_a_hold_and_play_during_it_each_start_their_own_limit() {
+    let shop = Shop::new(|_, stream| endless(stream));
+    let pace = Pace {
+        hold: Duration::from_millis(600),
+        ..short_pace()
+    };
+    let rig = Rig::paced(&shop, pace);
+    rig.play(&shop.url("a.wav"));
+    rig.sounds(2_400);
+    rig.listen();
+    rig.player.transport(Transport::Pause);
+    thread::sleep(pace.hold * 2);
+    assert_eq!(rig.activity(), Activity::Paused);
+    let played = Instant::now();
+    rig.player.transport(Transport::Play);
+    rig.idle();
+    assert!(played.elapsed() >= pace.hold);
+    assert!(rig.engaged.load(Ordering::SeqCst));
+}
+
+#[test]
+fn an_alarm_that_nobody_dismisses_ends_playing_music_and_keeps_paused_music() {
+    let pace = Pace {
+        pause: Duration::from_secs(60),
+        hold: Duration::from_millis(600),
+        ..short_pace()
+    };
+    for paused in [false, true] {
+        let shop = Shop::new(|_, stream| endless(stream));
+        let ringing = Arc::new(AtomicBool::new(false));
+        let rings = Arc::clone(&ringing);
+        let asks = Box::new(move || rings.load(Ordering::SeqCst));
+        let rig = Rig::with(&shop, pace, Arc::default(), asks);
+        rig.play(&shop.url("a.wav"));
+        rig.enqueue(&shop.url("b.wav"));
+        rig.sounds(2_400);
+        if paused {
+            rig.player.transport(Transport::Pause);
+            rig.wait("quiet", |rig| rig.player.quiet());
+        }
+        let count = rig.booth.takes().len();
+        let started = Instant::now();
+        ringing.store(true, Ordering::SeqCst);
+        let mut rings = 0;
+        while rings < 3 || started.elapsed() < pace.hold * 2 {
+            rings += 1;
+            let ring = rig.player.chime(Sound::Finished(0), false).unwrap();
+            thread::sleep(Duration::from_millis(300));
+            rig.player.silence(ring.id);
+            rig.wait("the end of a ring", |rig| {
+                rig.player.shared.lock().current.is_none() && !rig.player.shared.busy()
+            });
+            thread::sleep(Duration::from_millis(100));
+        }
+        ringing.store(false, Ordering::SeqCst);
+        let melody = crate::chime::samples(Sound::Finished(0));
+        assert!(
+            rig.booth.takes()[count..]
+                .iter()
+                .all(|take| melody.starts_with(&take.samples))
+        );
+        rig.silent(Duration::from_millis(200));
+        assert_eq!(shop.paths(), ["a.wav"]);
+        if paused {
+            assert_eq!(rig.activity(), Activity::Paused);
+            rig.player.transport(Transport::Play);
+            rig.sounds(2_400);
+        } else {
+            rig.idle();
+            rig.player.transport(Transport::Play);
+            rig.silent(Duration::from_millis(200));
+        }
+    }
+}
+
+#[test]
 fn a_long_pause_ends_the_media_and_closes_the_stream() {
     let shop = Shop::new(|_, stream| endless(stream));
     let pace = Pace {
+        pause: Duration::from_millis(150),
         hold: Duration::from_millis(150),
         ..short_pace()
     };
@@ -1370,4 +1523,248 @@ fn the_speaker_chain_keeps_full_scale_media_below_the_ceiling() {
     assert!(player.healthy());
     let formats: Vec<_> = booth.takes().iter().map(|take| take.format).collect();
     assert_eq!(formats, [crate::dl2::FORMAT; 2]);
+}
+
+struct Alarm {
+    rig: Rig,
+    timers: Arc<Timers>,
+    _voice: Arc<Voice>,
+}
+
+impl Alarm {
+    fn new(shop: &Shop) -> Self {
+        Self::paced(shop, short_pace())
+    }
+
+    fn paced(shop: &Shop, pace: Pace) -> Self {
+        let engaged = Arc::new(AtomicBool::new(false));
+        let input = Arc::clone(&engaged);
+        Self::melody_of_each_pass();
+        let voice = Arc::new(Voice::synthetic());
+        let assist = Arc::downgrade(&voice);
+        let asks = move || {
+            input.load(Ordering::SeqCst) || assist.upgrade().is_some_and(|voice| voice.engaged())
+        };
+        let rig = Rig::with(shop, pace, engaged, Box::new(asks));
+        let chimer = Arc::clone(&rig.player) as Arc<dyn Chimer>;
+        let timers = Timers::start(Parts {
+            chimer: Some(chimer),
+            busy: Box::new(|| false),
+            store: None,
+            limit: RING_LIMIT,
+        })
+        .unwrap();
+        assert!(voice.set_timers(Arc::clone(&timers)));
+        voice.set_mute(Mute::Off);
+        Self {
+            rig,
+            timers,
+            _voice: voice,
+        }
+    }
+
+    fn ring(&self) {
+        let finished = message(3, "a", "", 0, 0, false);
+        self.timers
+            .receive(timers::decode(&finished).unwrap().unwrap());
+        assert!(self.ringing());
+    }
+
+    fn ringing(&self) -> bool {
+        self.timers.describe().contains("1 ringing")
+    }
+
+    fn melody_of_each_pass() -> &'static [Vec<i16>] {
+        static MELODIES: OnceLock<Vec<Vec<i16>>> = OnceLock::new();
+        MELODIES.get_or_init(|| {
+            (0..8)
+                .map(|pass| crate::chime::samples(Sound::Finished(pass)))
+                .collect()
+        })
+    }
+
+    fn whole(take: &Take) -> bool {
+        Self::melody_of_each_pass().contains(&take.samples)
+    }
+
+    fn partial(take: &Take) -> bool {
+        take.samples.len() > 100
+            && Self::melody_of_each_pass().iter().any(|melody| {
+                melody.len() > take.samples.len() && melody.starts_with(&take.samples)
+            })
+    }
+
+    fn melodies(&self) -> usize {
+        let takes = self.rig.booth.takes();
+        takes.iter().filter(|take| Self::whole(take)).count()
+    }
+
+    fn sounding(&self) -> usize {
+        let found = Cell::new(None);
+        self.rig.wait("the melody", |rig| {
+            found.set(rig.booth.takes().iter().rposition(Self::partial));
+            found.get().is_some()
+        });
+        found.get().unwrap()
+    }
+
+    fn rings_on(&self, sounding: usize) {
+        assert!(self.ringing(), "the media stop dismissed the timer");
+        self.rig.wait("the rest of the melody", |rig| {
+            Self::whole(&rig.booth.takes()[sounding])
+        });
+        let heard = self.melodies();
+        let completed = Instant::now();
+        while self.melodies() == heard {
+            assert!(
+                completed.elapsed() < Duration::from_secs(12),
+                "no next melody after the media stop"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    fn command_stop(&self) {
+        let stop = Message::default()
+            .fixed32(1, 1)
+            .bool(2, true)
+            .uint(3, 2)
+            .into_bytes();
+        let mut link = self.rig.output.attach().unwrap();
+        link.receive(1, &stop, Some(&*self.rig.player)).unwrap();
+    }
+
+    fn answer(&self, shop: &Shop) -> Arc<Ticket> {
+        let ticket = ticket();
+        self.rig
+            .player
+            .speak(
+                &[&shop.url("speech.wav")],
+                Order::now(),
+                ticket.completion(),
+            )
+            .unwrap();
+        self.rig.sounds(2_400);
+        ticket
+    }
+
+    fn pause(&self) {
+        self.rig.player.transport(Transport::Pause);
+        self.rig.wait("quiet", |rig| rig.player.quiet());
+    }
+}
+
+impl Drop for Alarm {
+    fn drop(&mut self) {
+        self.timers.close();
+        let closed = self
+            .timers
+            .wait_closed(Instant::now() + Duration::from_secs(2));
+        if !thread::panicking() {
+            assert!(closed, "the timer thread did not end");
+        }
+    }
+}
+
+fn music_or_speech() -> Shop {
+    Shop::new(|_, stream| endless(stream))
+}
+
+fn playing(shop: &Shop) -> Alarm {
+    let alarm = Alarm::new(shop);
+    alarm.rig.play(&shop.url("a.wav"));
+    alarm.rig.sounds(2_400);
+    alarm
+}
+
+#[test]
+fn a_media_stop_over_held_media_lets_the_alarm_ring_on() {
+    let shop = music_or_speech();
+    let alarm = playing(&shop);
+    alarm.ring();
+    let melody = alarm.sounding();
+    assert_eq!(alarm.rig.activity(), Activity::Playing);
+    alarm.command_stop();
+    assert_eq!(alarm.rig.activity(), Activity::Idle);
+    alarm.rings_on(melody);
+}
+
+#[test]
+fn a_media_stop_after_a_pause_on_the_device_lets_the_alarm_ring_on() {
+    let shop = music_or_speech();
+    let alarm = playing(&shop);
+    alarm.pause();
+    alarm.ring();
+    let melody = alarm.sounding();
+    assert_eq!(alarm.rig.activity(), Activity::Paused);
+    alarm.command_stop();
+    assert_eq!(alarm.rig.activity(), Activity::Idle);
+    alarm.rings_on(melody);
+}
+
+#[test]
+fn a_media_stop_and_a_play_over_held_media_let_the_alarm_ring_on() {
+    let shop = music_or_speech();
+    let alarm = playing(&shop);
+    alarm.ring();
+    let melody = alarm.sounding();
+    alarm.command_stop();
+    alarm.rig.play(&shop.url("b.wav"));
+    assert_eq!(alarm.rig.activity(), Activity::Playing);
+    alarm.rings_on(melody);
+}
+
+#[test]
+fn two_media_stops_without_media_let_the_alarm_ring_on() {
+    let shop = music_or_speech();
+    let alarm = Alarm::new(&shop);
+    alarm.ring();
+    let melody = alarm.sounding();
+    alarm.command_stop();
+    alarm.command_stop();
+    alarm.rings_on(melody);
+}
+
+#[test]
+fn a_media_stop_after_held_media_ended_by_itself_lets_the_alarm_ring_on() {
+    let shop = music_or_speech();
+    let pace = Pace {
+        hold: Duration::from_secs(4),
+        ..short_pace()
+    };
+    let alarm = Alarm::paced(&shop, pace);
+    alarm.rig.play(&shop.url("a.wav"));
+    alarm.rig.sounds(2_400);
+    let rang = Instant::now();
+    alarm.ring();
+    alarm.sounding();
+    assert_eq!(alarm.rig.activity(), Activity::Playing);
+    while alarm.rig.activity() != Activity::Idle {
+        assert!(
+            rang.elapsed() < Duration::from_secs(12),
+            "the hold did not end"
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(rang.elapsed() >= pace.hold);
+    assert!(alarm.ringing());
+    let melody = alarm.sounding();
+    alarm.command_stop();
+    alarm.rings_on(melody);
+}
+
+#[test]
+fn a_media_stop_ends_an_answer_and_the_media_under_it_and_not_the_alarm() {
+    let shop = music_or_speech();
+    let alarm = playing(&shop);
+    alarm.pause();
+    let ticket = alarm.answer(&shop);
+    alarm.ring();
+    alarm.command_stop();
+    alarm
+        .rig
+        .wait("the answer ends", |_| ticket.played() == Some(false));
+    assert_eq!(alarm.rig.activity(), Activity::Idle);
+    let melody = alarm.sounding();
+    alarm.rings_on(melody);
 }

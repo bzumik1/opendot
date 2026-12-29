@@ -54,23 +54,21 @@ async def test_user_step_reports_cannot_connect_then_recovers(
     assert result["type"] is FlowResultType.CREATE_ENTRY
 
 
-async def test_user_step_reports_cannot_connect_for_a_malformed_answer(
+async def test_user_step_reports_an_unreadable_answer(
     hass: HomeAssistant, controller: Controller
 ) -> None:
     controller.devices = [{"id": 5}]
     result = await start_user(hass)
     result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
-    assert result["errors"] == {"base": "cannot_connect"}
+    assert result["errors"] == {"base": "invalid_answer"}
     assert hass.config_entries.async_entries(DOMAIN) == []
 
 
-async def test_user_step_reports_cannot_connect_for_a_refusal(
-    hass: HomeAssistant, controller: Controller
-) -> None:
+async def test_user_step_reports_a_refusal(hass: HomeAssistant, controller: Controller) -> None:
     controller.raw["status"] = line({"ok": False, "error": "busy"})
     result = await start_user(hass)
     result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
-    assert result["errors"] == {"base": "cannot_connect"}
+    assert result["errors"] == {"base": "refused"}
 
 
 async def test_second_user_flow_is_refused_as_single_instance(
@@ -117,5 +115,5 @@ async def test_reconfigure_with_malformed_answer_keeps_the_entry_as_it_was(
     controller.devices = ["x"]
     result = await entry.start_reconfigure_flow(hass)
     result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
-    assert result["errors"] == {"base": "cannot_connect"}
+    assert result["errors"] == {"base": "invalid_answer"}
     assert entry.state is ConfigEntryState.LOADED

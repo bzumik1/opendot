@@ -115,17 +115,18 @@ The gate measures the sample clock against the host clock and stays closed until
 | 4, 5 | references | never reach the output |
 
 - **A period is whole or nothing.** An empty period, one whose length is not a multiple of 24 bytes (a cut frame or a stray byte) and one above `MAX_PERIOD_FRAMES` (4800 frames, 50 ms, `MAX_PERIOD_BYTES` = 115 200) all close the input as `malformed-block`, like a malformed planar block: the pipeline is faulted, the queue is overwritten and dropped, a running session ends, nothing is released and the gate needs its 250 ms again. The length is checked before decoding, so an oversized period allocates nothing.
-- **The scratch is not kept.** The decoded samples live in a buffer that `Input` uses again for every period. It is overwritten with zeros when the call ends, on every path: success, rejection and, in builds that unwind such as the tests, a panic of the `released` closure. The release profile aborts on a panic, so there the process ends without the overwrite and the kernel takes its memory back. The buffer holds no sample between calls, and dropping `Input` still closes the session. This covers the adapter's buffer only. micprobe's pipeline uses its own copies again (the gated block, the normalised samples and the filter's work buffers) and overwrites them before the call returns, in the planar path as well. The caller's own byte buffer is the caller's.
+- **The scratch is not kept.** The decoded samples live in a buffer that `Input` uses again for every period. It is overwritten with zeros when the call ends, on every path: success, rejection and, in builds that unwind such as the tests, a panic of the `released` closure. The release profile aborts on a panic, so there the process ends without the overwrite and the kernel takes its memory back. micprobe's copies (the gated block, the normalised samples and the filter's input and output buffers) and the buffer of released samples are used again too and are overwritten before the call returns, in the planar path as well. Some samples stay between calls: the mute gate's delay lines hold up to one retention of all three microphones, the voice filter's history holds the last 240 input samples (2.5 ms) of the chosen one, and during a run the queue holds what the client has not read. Every close of the gate overwrites the delay lines. The history is overwritten when the pipeline finds the gate closed at a block, and on a fault or an xrun. A run that is dropped or found stalled closes only the queue; the delay lines and the history are overwritten at the next period. Dropping `Input` closes the session, overwrites the queue and the delay lines and frees the history as it is. The caller's own byte buffer and whatever `released` copies are the caller's, and copies on the stack or in registers are not overwritten.
 - **The simulated agent capture uses it for every period.** In `--voice simulated-ul9` (both clocks, with and without `--wake-word`) the capture thread takes each block from the generator, encodes it with micprobe's `Capture::to_s32le` into the interleaved bytes of one period and gives only those bytes to `Input::period_with`. The decision, the timing (the due time, the sleep and the stepped clock are taken from the block before it is encoded and are not changed), the released samples for the wake word, the references and the unwired slot are those of the planar path, which the voice-input tests still cover. The bytes of the period and the planar block they come from are overwritten with zeros when the period has been delivered. The console has no command that produces a bad period, there is no option for it and no fault injection in the build; the periods the generator makes are always whole.
 - **The bound is the adapter's, not the device's.** 4800 frames is a limit chosen for memory and for the gate's timing; it is not a measured period size.
 
-What the tests show, with generated fixtures only (the bytes are built by hand with `to_le_bytes`, not by micprobe's encoder):
+What the tests show, with generated fixtures only (the bytes are built by hand with `to_le_bytes`, not by micprobe's encoder `Capture::to_s32le`; only the fixtures of `tests/wipe.rs` and of `no_sample_stays_in_the_reused_buffers_after_a_period` in `src/period.rs` use that encoder):
 
 - the same scenario, fed once as planar blocks and once as periods, gives equal states, equal released samples, equal queued PCM, equal gate events and closure counts, and equal dropped counts, for each of the three microphones, with a press, a release, a session and its end, speech, an xrun, and with samples at `i32::MIN`, `i32::MAX`, −1 and 1 (signedness);
 - loud full-scale noise in the unwired and the reference slots, and rewritten samples in the microphones that are not chosen, change nothing the chosen microphone gives;
 - big-endian bytes, the first two slots swapped, and the channels one after another instead of interleaved each give different audio, so the checks can see those mistakes;
 - the largest period is accepted and one frame more is closed; each of an empty period, a cut frame, a stray byte, an oversized period and a period dated in the future closes, drops the queue and the session, and holds the input closed until a new hold and a new `start`;
-- the decoded scratch is zero after the guard ends and after a panic unwinds it (test builds only, since the release profile aborts).
+- the decoded scratch is zero after the guard ends and after a panic unwinds it (test builds only, since the release profile aborts);
+- `tests/wipe.rs` gives every channel a constant level it knows and searches the heap buffers for samples of these levels, live ones and those just being freed. It covers the delay lines, the decoded and the gated block, the filter's buffers, the released samples and the queue; it knows these buffers by their size and alignment, refuses an allocation of 512 bytes or more whose size and alignment it does not know, and does not read smaller ones. A foreign buffer with a known size and alignment counts as a known one. In an open input it finds such samples only in the delay lines, the filter's history and, while a run is read, the queue; after each way of closing it finds none, and after dropping an open input only the filter's history. It cannot see samples of another value, and it does not read the stack or the registers.
 
 What the agent's tests show on the same path (`agent/src/voice_input.rs`, stepped clock, an empty period, a cut frame, a stray byte and an oversized one in turn, each handed to the capture's own delivery step in place of the generated period):
 
@@ -159,9 +160,29 @@ If *L* > *A*, nothing is guaranteed. How much leaves then depends on the age of 
 
 Audio captured **before** the press is another matter:
 
-- Frames already handed to the socket cannot be recalled. They may arrive at the client after the press.
+- Frames already handed to the socket cannot be recalled. They may arrive at the client after the press. If you press mute while you speak, a little of what you said just before the press can still reach your own Home Assistant, because it is already in the kernel's TCP queue: about 0.65 s by calculation, which is not measured and not a guaranteed maximum.
 - Until the switch reports, the agent does not know of the press and goes on sending older audio out of the retention. The table counts these samples as "sent after the press".
-- Once the input closes, everything unsent is dropped.
+- Once the input closes, no further frame is taken from it, and what waits in the input is dropped. The one frame whose sending has already begun may still have to be finished before the stop (see [Order on the wire](voice-satellite.md#a-client-that-stops-taking-audio)).
+
+## Copies in the agent's memory
+
+On its way to the socket a frame is copied several times: from the input, into the frame, into the API message, into the queue of the connection and, with Noise, into the buffer that is encrypted. The queue of the input (`voice-input/src/tap.rs`) overwrites samples with volatile writes when they are read or discarded, and `agent/src/wiped.rs` does the same with each later copy when it is no longer needed: after the send, after an error, when a run is stopped and when a connection ends with messages in its queue. Without Noise the frame on its way to the kernel is wiped once the kernel has taken all of it.
+
+The cipher library keeps blocks of the plain audio on the stack while it encrypts. The agent therefore also clears the 8 KiB of stack below the call. This is best effort: what stays on the stack, and how deep, depends on the compiler, the target, the build options and the stack layout. The tests check it in their own release builds, which differ from the installed agent in the allocator, the test code and the handling of panics.
+
+The agent starts with both core limits at 0 and `PR_SET_DUMPABLE` at 0 and does not start if the kernel refuses either. A crash then writes no core dump.
+
+What this does not cover:
+
+- The kernel's socket buffers, and copies outside the agent.
+- Root and other privileged access to the running agent.
+- The stages before the queue: the capture, the filter and the period buffers. They clear their buffers with ordinary writes, some of which the compiler is asked to keep (`black_box`), which is weaker than a volatile write. The delay line of the gate uses volatile writes.
+- CPU registers, and an agent killed by a signal: its memory goes back to the kernel without being wiped.
+- The tests find every run of 64 bytes of a frame. They can miss shorter remains.
+
+**For checks and tools:** with `PR_SET_DUMPABLE` at 0, `/proc/PID/fd`, `exe`, `maps` and `wchan` of the agent are closed to its own user. Root with `CAP_SYS_PTRACE` still sees them, as on the device; `cmdline`, `comm`, `stat`, `status` and `limits` stay readable. `tools/ha-peripherals-check.py` and `tools/ha-combined-check.py` look at the open files and therefore need root or `unshare --map-root-user`.
+
+The tests are `agent/src/api_wipe.rs`, `test_memory.rs` and `agent/tests/dumps.rs`. The allocator of the test build searches every block that is freed, and the test then searches the stack of the finished thread. The tests in `voice-input/src/tap.rs` look at the slots of the queue after a read and after a discard. `voice-input.yml` repeats these memory tests in the release build with musl, for ARM64 under QEMU and for x86-64, because an optimized build leaves other remains than a debug build. It runs `dumps.rs` with musl only on x86-64, because QEMU's user mode does not show the limits and the dump flag of a real ARM64 process.
 
 ## Verification
 

@@ -11,7 +11,9 @@
       }
     },
     "error": {
-      "cannot_connect": "The controller does not answer on opendot_ota/control.sock in the configuration directory."
+      "cannot_connect": "The controller does not answer on opendot_ota/control.sock in the configuration directory.",
+      "invalid_answer": "The controller sent an answer that cannot be read. Its version may not fit this integration.",
+      "refused": "The controller refused the status request. Its version may not fit this integration."
     }
   },
   "entity": {
@@ -55,6 +57,10 @@
     }
   },
   "issues": {
+    "controller_silent": {
+      "title": "No usable answer from the OpenDot OTA controller",
+      "description": "Home Assistant has had no usable answer from the OpenDot OTA controller for more than a minute, so updates are not available.\n\nCheck that the controller is running. The log of Home Assistant says what was wrong when the answers stopped.\n\nThis message goes away by itself with the next good answer."
+    },
     "request_not_sent": {
       "title": "{device}: a request was not confirmed by the OTA controller",
       "fix_flow": {
@@ -107,7 +113,9 @@
     "build_failed": { "message": "{version} is blocked on all devices. Allow a retry first." },
     "build_not_available": { "message": "The approved files of {version} are missing or damaged in the controller. Nothing was sent to the device." },
     "busy": { "message": "The controller is busy with this device. An update or rollback is open, or a trial command is still in progress. This request was refused. Check the trial and the reported version before trying again." },
+    "controller_refused": { "message": "The OpenDot OTA controller refused the status request: {code}." },
     "controller_unavailable": { "message": "The OpenDot OTA controller does not answer." },
+    "controller_unreadable": { "message": "The OpenDot OTA controller sent an answer that cannot be read." },
     "device_not_committed": { "message": "The device runs a system that is not committed, so {version} was not started." },
     "device_silent": { "message": "The device does not answer. {version} was not tried." },
     "device_undecided": { "message": "The device could not verify both copies of its boot record. The update to {version} did not start. Check the record and available recovery options before restarting the device." },
