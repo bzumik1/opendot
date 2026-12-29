@@ -56,18 +56,21 @@ log() { :; }
 take_wifi
 export CONF=$NEWROOT/etc/wpa_supplicant/wpa_supplicant.conf
 export CTRL=/run/wpa_supplicant
-RUN_CONF=/run/profile
+mkdir /run/compare
+RUN_CONF=/run/compare/wpa_supplicant.conf
 build_conf
 grep -qx 'country=CZ' "$RUN_CONF"
 grep -qx 'ssid=6c6162225cc3a9' "$RUN_CONF"
-wpa() {
-    echo 'network id / ssid / bssid / flags'
-    printf '0\t%s\tany\t[CURRENT]\n' "$name"
+compare() {
+    result=0
+    LISTED_SSID=$2 OPENDOT_WIFI_RUN=${RUN_CONF%/*} OPENDOT_WIFI_CTRL=$CTRL /compare || result=$?
+    if [ "$result" != "$1" ]; then
+        echo "The comparison returns $result instead of $1"
+        exit 1
+    fi
 }
-name='lab\"\\\xc3\xa9'
-runtime_matches_file
-name=other
-if runtime_matches_file; then exit 1; fi
+compare 0 'lab\"\\\xc3\xa9'
+compare 1 other
 echo 'IMPROV-BOOT saved=1 country=1 matched=1 changed=refused'
 /listen
 BOOT_CONF=/etc/wpa_supplicant/wpa_supplicant.conf
@@ -171,10 +174,8 @@ if [ -e /btvirt ]; then
     test "$(grep -c '^network={' "$RUN_CONF")" = 1
     test "$(busybox stat -c %a "$CONF")" = 600
     test "$(busybox stat -c %a "$RUN_CONF")" = 600
-    name=synthetic-lab
-    runtime_matches_file
-    name=other
-    if runtime_matches_file; then exit 1; fi
+    compare 0 synthetic-lab
+    compare 1 other
     echo 'IMPROV-PERSIST once=1 early=0 previous=1 readonly=1 write_refused=1 ssid=1 mode=1 matched=1 changed=refused'
 fi
 trap - EXIT
