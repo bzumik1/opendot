@@ -593,7 +593,7 @@ test('expert mode is asked for and then shows the present view', async ({ page }
 
 test('the page without the program offers expert mode only', async ({ page }) => {
   await page.goto('/?lang=cs')
-  await expect(page.locator('#stage-title')).toHaveText(cs.noProgram.title)
+  await expect(page.locator('#stage-title')).toHaveText(cs.web.none.title)
   await expect(page.locator('html')).toHaveAttribute('lang', 'cs')
   expect(await primaries(page)).toBe(0)
   expect(await fits(page)).toBe(true)
@@ -603,7 +603,7 @@ test('the page without the program offers expert mode only', async ({ page }) =>
   await expect(page.locator('html')).toHaveAttribute('lang', 'en')
   await expect(page.locator('#stage-title')).toHaveText('Check hardware and safety')
   await press(page, 'Leave expert mode')
-  await expect(page.locator('#stage-title')).toHaveText(cs.noProgram.title)
+  await expect(page.locator('#stage-title')).toHaveText(cs.web.none.title)
 })
 
 const differs = (over: Partial<Parameters<typeof state>[0]> = {}) => state({ screen: 'stopped', stage: 3, problem: stop('E_DEVICE', 'help', ['misc', 'aa:bb:cc:dd:ee:ff']), ...over })

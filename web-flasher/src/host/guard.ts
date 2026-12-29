@@ -35,15 +35,17 @@ export const takeTab = async (env: LockEnvironment): Promise<() => void> => {
   const held = new Promise<void>((resolve) => {
     release = resolve
   })
-  const granted = await new Promise<boolean>((resolve) => {
-    void locks.request(LOCK_NAME, { ifAvailable: true }, (lock) => {
-      if (lock === null) {
-        resolve(false)
-        return
-      }
-      resolve(true)
-      return held
-    })
+  const granted = await new Promise<boolean>((resolve, reject) => {
+    locks
+      .request(LOCK_NAME, { ifAvailable: true }, (lock) => {
+        if (lock === null) {
+          resolve(false)
+          return
+        }
+        resolve(true)
+        return held
+      })
+      .catch(reject)
   })
   if (!granted) throw new Stop('E_TAB', 'The flasher is already open in another tab or window. Close that one first.')
   return release

@@ -35,11 +35,10 @@
     "on": "Echo Dot 5 s připojeným napájením i USB kabelem.",
     "done": "Echo Dot 5 se zeleným světelným kruhem, s připojeným napájením i USB kabelem.",
     "power": "Napájení",
-    "usb": "USB"
-  },
-  "noProgram": {
-    "title": "K instalaci je potřeba program OpenDot ve vašem počítači",
-    "text": "Samotná stránka OpenDot nenainstaluje. Spusťte program a ten si tuto stránku otevře sám."
+    "usb": "USB",
+    "plainOff": "Echo Dot bez napájení, s kabelem zapojeným do počítače.",
+    "plainOn": "Echo Dot s napájením a s kabelem zapojeným do počítače.",
+    "computer": "Počítač"
   },
   "connecting": {
     "title": "Připojuji se k programu",
@@ -441,6 +440,153 @@
     "stop": {
       "q": "Program se zastavil a nenabízí další krok",
       "a": "Oba kabely nechte připojené a složku se zálohou nemažte. V Podrobnostech najdete kód chyby. Uveďte ho, až budete žádat o pomoc s instalací OpenDot. Samotnou zálohu nikdy neposílejte."
+    }
+  },
+  "web": {
+    "none": {
+      "title": "Zatím není co instalovat",
+      "text": "Žádné oficiální vydání OpenDotu zatím není, takže tato stránka nemůže nic nainstalovat. Na vaše Echo nesahá."
+    },
+    "refused": {
+      "title": "Toto vydání bylo odmítnuto",
+      "text": "Soubory vydání neprošly kontrolou. Do Echa se nic neposlalo."
+    },
+    "cannot": {
+      "title": "Otevřete stránku v jiném prohlížeči",
+      "text": "Tento prohlížeč se s Echem nedomluví. Otevřete stránku na počítači v Chromu nebo Edgi.",
+      "insecure": "Stránka je otevřená bez zabezpečeného spojení. Otevřete ji z adresy začínající https v Chromu nebo Edgi.",
+      "phone": "Na telefonu ani tabletu to nejde. Otevřete stránku na počítači v Chromu nebo Edgi."
+    },
+    "check": {
+      "title": "Připravte si Echo",
+      "text": "Potřebujete Echo Dot 5. generace s kabelem vyvedeným zevnitř a zapojeným do tohoto počítače a jeho napájecí adaptér po ruce. Tento první krok na Echu nic nemění.",
+      "button": "Pokračovat"
+    },
+    "off": {
+      "title": "Odpojte napájení",
+      "text": "Vytáhněte napájecí adaptér Echa ze zásuvky. Kabel do počítače nechte zapojený.",
+      "button": "Napájení je odpojené"
+    },
+    "rest": {
+      "title": "Chvíli počkejte",
+      "text": "Echo musí být 10 sekund bez napájení."
+    },
+    "ready": {
+      "title": "Připravte se na zapojení",
+      "text": "Držte napájecí adaptér těsně u zásuvky. Po stisku tlačítka stránka odpočítá: zapojte ho, až řekne TEĎ, a potom stiskněte tlačítko, které se objeví.",
+      "button": "Spustit odpočet"
+    },
+    "count": {
+      "title": "Zapojte, až zazní TEĎ",
+      "text": "Mějte adaptér připravený.",
+      "now": "TEĎ"
+    },
+    "click": {
+      "title": "Teď stiskněte tlačítko",
+      "text": "Máte na to pár sekund.",
+      "button": "Stiskněte zde"
+    },
+    "hold": {
+      "title": "Chvíli počkejte",
+      "text": "Prohlížeč se vás za okamžik zeptá na povolení."
+    },
+    "answer": {
+      "title": "Podívejte se do okna nahoře",
+      "text": "Pokud okno nabízí vaše Echo, v klidu klikněte na Povolit. Pokud píše, že nic nenašlo, klikněte na Blokovat.",
+      "addon": "Prohlížeč může nejdřív chtít přidat svůj vlastní malý doplněk. I ten povolte."
+    },
+    "pick": {
+      "title": "Teď přijde jedna rychlá chvíle",
+      "text": "Držte napájecí adaptér těsně u zásuvky. Tlačítko otevře malé okno. Echo se v něm asi 5 sekund po zapojení ukáže jen na okamžik. Když to nestihnete, nic se nestane a zkusíte to znovu.",
+      "button": "Otevřít okno"
+    },
+    "plugNow": {
+      "title": "Teď zapojte napájení",
+      "text": "Pak se dívejte do malého okna. Echo se v něm objeví asi za 5 sekund.",
+      "mouse": "Dejte myš těsně pod nadpis okna. Rychle klikejte a přitom s ní jezděte trochu ze strany na stranu.",
+      "enter": "Jakmile se pod myší objeví modrý řádek, stiskněte jednou Enter. Dřív ne, okno by se zavřelo.",
+      "miss": "Nic se neobjevilo, nebo už je řádek pryč? Klikněte v okně na Zrušit."
+    },
+    "plug": {
+      "title": "Zapojte napájení",
+      "text": "Zasuňte adaptér do zásuvky. Stránka si Echo najde sama.",
+      "nothing": "Zapojeno a nic se neděje"
+    },
+    "sending": {
+      "title": "Posílám do Echa",
+      "text": "Nic neodpojujte."
+    },
+    "missed": {
+      "title": "Tentokrát to nevyšlo, nic se neděje",
+      "late": "Tlačítko nebylo stisknuté včas.",
+      "blocked": "Povolení nebylo uděleno. Echo bylo možná zapojené moc brzy nebo pozdě.",
+      "busy": "K Echu se nepodařilo dostat. Zavřete jiné stránky a programy, které ho mohou používat.",
+      "failed": "Echo přestalo poslouchat dřív, než se všechno odeslalo.",
+      "silent": "Stránka tentokrát Echo neviděla.",
+      "calm": "Na Echu se nic nezměnilo.",
+      "button": "Zkusit znovu",
+      "gone": "Echo se ukazuje jen na okamžik, takže se to stává. Další pokus bývá snazší.",
+      "firefox": "Nedaří se to? Chrome a Edge dávají na potvrzení jen půl sekundy. Když tuto stránku otevřete ve Firefoxu 151 nebo novějším, budete na to mít času dost."
+    },
+    "help": {
+      "title": "Pojďme zkontrolovat pár věcí",
+      "text": "Několikrát po sobě to nevyšlo. Na Echu se nic nezměnilo.",
+      "cable": "Zapojte kabel přímo do počítače, ne přes rozbočovač.",
+      "power": "Adaptér vytáhněte ze zásuvky úplně a počkejte celých 10 sekund.",
+      "mac": "Na Macu povolte nové příslušenství, pokud se na to macOS zeptá, a zkuste to znovu.",
+      "linux": "V Linuxu může váš uživatel potřebovat právo používat takové zařízení. Prohlížeč nainstalovaný jako Snap nebo Flatpak ho nemusí mít vůbec.",
+      "other": "Zavřete jiné karty a programy, které s Echem komunikují.",
+      "button": "Zkusit znovu"
+    },
+    "forgotten": {
+      "title": "Prohlížeč Echo znovu nepoznal",
+      "button": "Začít znovu",
+      "text": "Prohlížeč si po obnovení napájení Echa nevšiml. Začněte znovu od začátku."
+    },
+    "sent": {
+      "title": "Echo dostalo první program",
+      "confirmed": "Echo potvrdilo, že ho spouští.",
+      "unknown": "Všechno se odeslalo, ale Echo nepotvrdilo, že se program spustil.",
+      "next": "Dál zatím tato stránka neumí. Na Echu se nic natrvalo nezměnilo, napájení můžete odpojit."
+    },
+    "closed": {
+      "title": "Okno je zavřené",
+      "text": "Pokud se Echo ještě neukázalo, stiskněte Enter a okno se znovu otevře.",
+      "button": "Otevřít okno znovu",
+      "gone": "Zmizelo, nebo se vůbec neukázalo",
+      "help": "Otevřela se místo toho stránka s nápovědou? Zavřete ji, nepotřebujete ji."
+    },
+    "leftover": "Malé okno nahoře zavřete. Stránka ho teď nepotřebuje.",
+    "questions": {
+      "need": {
+        "q": "Co potřebuji?",
+        "a": "Echo Dot 5. generace s datovým kabelem připájeným uvnitř a zapojeným do tohoto počítače a jeho napájecí adaptér. Nic nestahujete ani neinstalujete."
+      },
+      "changes": {
+        "q": "Změní se tím něco na Echu?",
+        "a": "Ne. Tento první krok jen pošle malý program do paměti Echa. Jakmile odpojíte napájení, program zmizí."
+      },
+      "unplug": {
+        "q": "Kdy smím Echo odpojit?",
+        "a": "Kdykoli, jen ne když stránka píše „Nic neodpojujte“. Kdyby napájení vypadlo i tehdy, nic se nerozbije, jen začnete znovu."
+      },
+      "missing": {
+        "q": "Echo se neukázalo",
+        "a": "Ukáže se asi 5 sekund po zapojení napájení, a jen na okamžik. Adaptér odpojte na celých 10 sekund, kabel zapojte přímo do počítače bez rozbočovače a odpojte ostatní Echa."
+      },
+      "closed": {
+        "q": "Stránka se mi zavřela",
+        "a": "Na Echu se nic nezměnilo. Otevřete stránku znovu a začněte od začátku."
+      }
+    },
+    "taken": {
+      "title": "Stránka je otevřená v jiné kartě",
+      "text": "Pokračujte v té druhé kartě. Nebo ji zavřete a načtěte tuto stránku znovu."
+    },
+    "unready": {
+      "title": "Stránka se nespustila správně",
+      "text": "Do Echa se nic neposlalo. Načtěte stránku znovu.",
+      "button": "Načíst znovu"
     }
   }
 }

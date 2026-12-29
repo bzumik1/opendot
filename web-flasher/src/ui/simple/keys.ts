@@ -151,7 +151,21 @@ export const stopView = (problem: NonNullable<Simple['problem']>, restoring = fa
   }
 }
 
-export const QUESTIONS: { id: Entry; q: Key; a: Key }[] = [
+export interface Question {
+  id: string
+  q: Key
+  a: Key
+}
+
+export const WEB_QUESTIONS: Question[] = [
+  { id: 'need', q: 'web.questions.need.q', a: 'web.questions.need.a' },
+  { id: 'changes', q: 'web.questions.changes.q', a: 'web.questions.changes.a' },
+  { id: 'unplug', q: 'web.questions.unplug.q', a: 'web.questions.unplug.a' },
+  { id: 'missing', q: 'web.questions.missing.q', a: 'web.questions.missing.a' },
+  { id: 'closed', q: 'web.questions.closed.q', a: 'web.questions.closed.a' },
+]
+
+export const QUESTIONS: (Question & { id: Entry })[] = [
   { id: 'need', q: 'help.need.q', a: 'help.need.a' },
   { id: 'unplug', q: 'help.unplug.q', a: 'help.unplug.a' },
   { id: 'found', q: 'help.found.q', a: 'help.found.a' },

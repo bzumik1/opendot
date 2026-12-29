@@ -129,7 +129,7 @@ describe('WebUSB adapter', () => {
   })
 })
 
-const fakeSerial = (script: { chunks?: Uint8Array[]; readError?: Error; openError?: Error } = {}) => {
+const fakeSerial = (script: { chunks?: Uint8Array[]; readError?: Error; openError?: Error; stalled?: boolean } = {}) => {
   const written: Uint8Array[] = []
   const port = Object.assign(new Events(), {
     opened: null as unknown,
@@ -157,7 +157,7 @@ const fakeSerial = (script: { chunks?: Uint8Array[]; readError?: Error; openErro
           },
         })
       port.readable = make()
-      port.writable = new WritableStream<Uint8Array>({ write: (chunk) => void written.push(chunk.slice()) })
+      port.writable = new WritableStream<Uint8Array>({ write: (chunk) => (script.stalled ? new Promise(() => {}) : void written.push(chunk.slice())) })
     },
     close: async () => {
       port.closed = true
@@ -219,6 +219,16 @@ describe('Web Serial adapter', () => {
     closing.port.fire('disconnect', { target: closing.port })
     await closed
     expect(count).toBe(0)
+  })
+
+  test('a write that never ends does not keep the port from closing', async () => {
+    const { serial, port } = fakeSerial({ stalled: true })
+    const link = await openSerial(serial)
+    void link.send(new Uint8Array(8192)).catch(() => {})
+    await tick()
+    await link.close()
+    expect(port.closed).toBe(true)
+    expect(port.writable?.locked).toBe(false)
   })
 
   test('a cancelled chooser and a busy port give plain errors', async () => {

@@ -19,6 +19,7 @@ import { Recover } from './recover'
 import { Release } from './release'
 import { Rollback, RollbackStart } from './rollback'
 import { Entry, type Before } from './simple/entry'
+import { FirstContact } from './simple/first'
 import { SimpleSession } from './simple/session'
 import { Start, useOpening, type Opening } from './start'
 import { Danger, ErrorBox, Lost, Working } from './status'
@@ -345,18 +346,19 @@ export const Root = (props: { hosts: Hosts; language?: string | null }): JSX.Ele
     saveLanguage(next)
     setLanguage(next)
   })
-  const before: Before = opening.problem
+  const before: Before | null = opening.problem
     ? { kind: 'failed', problem: opening.problem }
     : code !== null
       ? { kind: 'connecting' }
       : hosts.served
         ? { kind: 'gone' }
-        : { kind: 'none' }
+        : null
 
   let view: JSX.Element
   if (session && simple && snap) view = <SimpleSession client={session.client} snap={snap} simple={simple} lost={lost} machine={hosts.capabilities()} />
   else if (session) view = <Running session={session} hosts={hosts} home={switched.current} />
   else if (expert) view = <ExpertStart hosts={hosts} code={code} opening={opening} close={() => choose(false)} />
-  else view = <Entry state={before} onExpert={() => choose(true)} />
+  else if (before) view = <Entry state={before} onExpert={() => choose(true)} />
+  else view = <FirstContact machine={hosts.capabilities()} onExpert={() => choose(true)} />
   return <LangContext.Provider value={lang}>{view}</LangContext.Provider>
 }

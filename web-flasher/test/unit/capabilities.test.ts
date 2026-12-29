@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'vitest'
-import { detect, type NavigatorLike } from '../../src/host/capabilities'
+import { contactWay, detect, type NavigatorLike } from '../../src/host/capabilities'
 
 const agents = {
   chromeMac: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36',
@@ -96,5 +96,18 @@ describe('capabilities', () => {
 
   test('an unknown browser is other', () => {
     expect(detect({ navigator: { userAgent: 'Lynx/2.9', platform: 'Plan9' }, isSecureContext: true })).toMatchObject({ browser: 'other', system: 'other', direct: false })
+  })
+
+  test('the way to the first contact follows the browser and needs serial access', () => {
+    const way = (userAgent: string, over: NavigatorLike = {}, secure = true): string | null =>
+      contactWay(detect({ navigator: { userAgent, platform: 'Linux x86_64', serial: {}, ...over }, isSecureContext: secure }))
+    const firefox151 = agents.firefox.replace(/140/g, '151')
+    expect(way(firefox151)).toBe('countin')
+    expect(way(agents.chromeLinux)).toBe('dialog')
+    expect(way(firefox151, { serial: undefined })).toBeNull()
+    expect(way(agents.safariMac, { serial: undefined, platform: 'MacIntel' })).toBeNull()
+    expect(way(agents.androidChrome, { userAgentData: { mobile: true } })).toBeNull()
+    expect(way(agents.iphoneChrome, { platform: 'iPhone' })).toBeNull()
+    expect(way(agents.chromeLinux, {}, false)).toBeNull()
   })
 })

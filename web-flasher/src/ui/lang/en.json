@@ -35,11 +35,10 @@
     "on": "Echo Dot 5 with power and USB cable connected.",
     "done": "Echo Dot 5 with a green light ring, power and USB cable connected.",
     "power": "Power",
-    "usb": "USB"
-  },
-  "noProgram": {
-    "title": "Installing needs the OpenDot program on your computer",
-    "text": "This page alone cannot install OpenDot. Start the program, and it opens this page by itself."
+    "usb": "USB",
+    "plainOff": "Echo Dot with the power unplugged and the cable to the computer connected.",
+    "plainOn": "Echo Dot with power and the cable to the computer connected.",
+    "computer": "Computer"
   },
   "connecting": {
     "title": "Connecting to the program",
@@ -441,6 +440,153 @@
     "stop": {
       "q": "The program stopped and offers no next step",
       "a": "Leave both cables connected and keep the backup folder. Find the error code under Details. Include it when asking for help with OpenDot. Never send the backup itself."
+    }
+  },
+  "web": {
+    "none": {
+      "title": "There is nothing to install yet",
+      "text": "No official release of OpenDot is available yet, so this page cannot install anything. It does not touch your Echo."
+    },
+    "refused": {
+      "title": "This release was refused",
+      "text": "The files of the release did not pass the check. Nothing was sent to the Echo."
+    },
+    "cannot": {
+      "title": "Open this page in another browser",
+      "text": "This browser cannot talk to the Echo. Open this page on a computer in Chrome or Edge.",
+      "insecure": "This page was opened without a secure connection. Open it from its https address in Chrome or Edge.",
+      "phone": "A phone or a tablet cannot do this. Open this page on a computer in Chrome or Edge."
+    },
+    "check": {
+      "title": "Get your Echo ready",
+      "text": "You need your Echo Dot 5th generation with the cable from inside it plugged into this computer, and its power adapter within reach. This first step changes nothing on the Echo.",
+      "button": "Continue"
+    },
+    "off": {
+      "title": "Unplug the power",
+      "text": "Pull the Echo’s power adapter out of the socket. Leave the cable to the computer plugged in.",
+      "button": "I unplugged the power"
+    },
+    "rest": {
+      "title": "Wait a moment",
+      "text": "The Echo has to be without power for 10 seconds."
+    },
+    "ready": {
+      "title": "Get ready to plug in",
+      "text": "Hold the power adapter right at the socket. After the button the page counts down: plug in when it says NOW, then press the button that appears.",
+      "button": "Start counting"
+    },
+    "count": {
+      "title": "Plug in when it says NOW",
+      "text": "Keep the adapter ready.",
+      "now": "NOW"
+    },
+    "click": {
+      "title": "Now press the button",
+      "text": "You have a few seconds.",
+      "button": "Press here"
+    },
+    "hold": {
+      "title": "Wait a moment",
+      "text": "The browser is about to ask for your permission."
+    },
+    "answer": {
+      "title": "Look at the window at the top",
+      "text": "If the window offers your Echo, take your time and press Allow. If it says that nothing was found, press Block.",
+      "addon": "The browser may first ask to add a small add-on of its own. Allow that too."
+    },
+    "pick": {
+      "title": "One quick moment comes next",
+      "text": "Hold the power adapter right at the socket. The button opens a small window. About 5 seconds after you plug in, the Echo shows up in it only for an instant. If you miss it, nothing happens and you try again.",
+      "button": "Open the window"
+    },
+    "plugNow": {
+      "title": "Plug in the power now",
+      "text": "Then watch the small window. The Echo shows up in it after about 5 seconds.",
+      "mouse": "Put the mouse just below the title of the window. Click quickly and move it a little from side to side while you do.",
+      "enter": "As soon as a blue line appears under the mouse, press Enter once. Not earlier, that would close the window.",
+      "miss": "Nothing appeared, or the line is gone already? Press Cancel in the window."
+    },
+    "plug": {
+      "title": "Plug in the power",
+      "text": "Plug the adapter into the socket. The page finds the Echo by itself.",
+      "nothing": "I plugged it in, nothing happens"
+    },
+    "sending": {
+      "title": "Sending to the Echo",
+      "text": "Do not unplug anything."
+    },
+    "missed": {
+      "title": "That did not work, and that is fine",
+      "late": "The button was not pressed in time.",
+      "blocked": "No permission was given. The Echo may have been plugged in too early or too late.",
+      "busy": "The Echo could not be reached. Close other pages and programs that may be using it.",
+      "failed": "The Echo stopped listening before everything was sent.",
+      "silent": "The page did not see the Echo this time.",
+      "calm": "Nothing on the Echo was changed.",
+      "button": "Try again",
+      "gone": "The Echo shows up only for an instant, so this happens. The next try is usually easier.",
+      "firefox": "Is it not working? Chrome and Edge give you only half a second to confirm. If you open this page in Firefox 151 or newer, you have plenty of time."
+    },
+    "help": {
+      "title": "Let us check a few things",
+      "text": "It did not work several times in a row. Nothing on the Echo was changed.",
+      "cable": "Plug the cable straight into the computer, without a hub.",
+      "power": "Pull the power adapter out completely and wait the full 10 seconds.",
+      "mac": "On a Mac, allow the new accessory if macOS asks, then try again.",
+      "linux": "On Linux, your user may need the right to use this kind of device. A browser installed as Snap or Flatpak may not have it at all.",
+      "other": "Close other tabs and programs that talk to the Echo.",
+      "button": "Try again"
+    },
+    "forgotten": {
+      "title": "The browser did not recognise the Echo again",
+      "button": "Start again",
+      "text": "The browser did not notice the Echo after the power came back. Start again from the beginning."
+    },
+    "sent": {
+      "title": "The Echo received the first program",
+      "confirmed": "The Echo confirmed that it is starting it.",
+      "unknown": "Everything was sent, but the Echo did not confirm that it started.",
+      "next": "This is as far as this page goes for now. Nothing on the Echo was changed for good; you may unplug the power."
+    },
+    "closed": {
+      "title": "The window is closed",
+      "text": "If the Echo has not shown up yet, press Enter and the window opens again.",
+      "button": "Open the window again",
+      "gone": "It disappeared or never appeared",
+      "help": "Did a help page open instead? Close it, you do not need it."
+    },
+    "leftover": "Close the small window at the top. The page does not need it now.",
+    "questions": {
+      "need": {
+        "q": "What do I need?",
+        "a": "An Echo Dot 5th generation with a data cable soldered inside, plugged into this computer, and its power adapter. You do not download or install anything."
+      },
+      "changes": {
+        "q": "Does this change anything on the Echo?",
+        "a": "No. This first step only sends a small program into the memory of the Echo. It is gone as soon as you unplug the power."
+      },
+      "unplug": {
+        "q": "When may I unplug the Echo?",
+        "a": "Any time except while the page says “Do not unplug anything”. If the power goes away even then, nothing breaks, you only start again."
+      },
+      "missing": {
+        "q": "The Echo does not show up",
+        "a": "It shows up about 5 seconds after you plug in the power, and only for an instant. Pull the adapter out for the full 10 seconds, plug the cable straight into the computer without a hub, and disconnect other Echos."
+      },
+      "closed": {
+        "q": "I closed the page",
+        "a": "Nothing on the Echo was changed. Open the page again and start from the beginning."
+      }
+    },
+    "taken": {
+      "title": "This page is open in another tab",
+      "text": "Go on in the other tab. Or close it and load this page again."
+    },
+    "unready": {
+      "title": "The page did not start properly",
+      "text": "Nothing was sent to the Echo. Load the page again.",
+      "button": "Load again"
     }
   }
 }

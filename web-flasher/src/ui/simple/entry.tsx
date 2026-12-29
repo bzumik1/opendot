@@ -1,10 +1,9 @@
 import type { JSX } from 'preact'
 import type { Problem } from '../hooks'
 import { useLang } from '../lang'
-import { Echo } from './art'
 import { Card, Details, Frame, useHelp } from './frame'
 
-export type Before = { kind: 'none' } | { kind: 'connecting' } | { kind: 'gone' } | { kind: 'failed'; problem: Problem }
+export type Before = { kind: 'connecting' } | { kind: 'gone' } | { kind: 'failed'; problem: Problem }
 
 export const Entry = (props: { state: Before; onExpert: () => void }): JSX.Element => {
   const { t } = useLang()
@@ -12,12 +11,7 @@ export const Entry = (props: { state: Before; onExpert: () => void }): JSX.Eleme
   const { state } = props
   return (
     <Frame stage={1} pill={null} onExpert={state.kind === 'connecting' ? null : props.onExpert} help={help} setHelp={setHelp}>
-      {state.kind === 'none' ? (
-        <Card title={t('noProgram.title')}>
-          <p>{t('noProgram.text')}</p>
-          <Echo powered light="idle" />
-        </Card>
-      ) : state.kind === 'connecting' ? (
+      {state.kind === 'connecting' ? (
         <Card title={t('connecting.title')}>
           <p role="status">{t('connecting.text')}</p>
           <progress class="meter" aria-label={t('connecting.title')} />

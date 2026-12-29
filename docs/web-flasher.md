@@ -76,9 +76,9 @@ The program opens the page in the default browser and prints its link. `--no-ope
 
 For a real installation prefer the companion over the direct mode: it goes on when the tab sleeps or closes, it writes files with `fsync`, and it needs nothing from the browser.
 
-### Direct mode (Chrome or Edge on a computer)
+### Direct mode (a page in the browser)
 
-Expert mode only.
+Expert mode needs Chrome or Edge. The simple installation is being moved here; so far only its [first step](#the-first-step-in-the-browser) exists.
 
 ```sh
 cd web-flasher
@@ -88,7 +88,22 @@ npm run build
 
 Serve `web-flasher/dist/hosted` from `localhost` or over HTTPS and open it. A hosted copy needs an origin of its own: any other page on the same origin could reach the granted USB and serial devices.
 
-The simple installation does not run in this mode. It would have to catch the BL2 window (`0e8d:2000`, open for about half a second) at three of its four plug cycles, and a browser can only use a port that the person has allowed. In the source of Chromium (December 2026) that permission survives unplugging on macOS and Linux only if the device reports a USB serial number, for Web Serial and WebUSB alike. Whether the BL2 of this Echo reports one has not been checked `[U]`. A mocked browser cannot answer this.
+### The first step in the browser
+
+The page sends the first program to the Echo over Web Serial and stops there. It changes nothing in the flash. Without an official release, which is the case today, it says so and touches no device.
+
+BL2 shows its port (`0e8d:2000`) only for about half a second after power-on, and a browser may use only a port that the person has allowed.
+
+| | Chrome, Edge (main way) | Firefox 151 or newer |
+|---|---|---|
+| The person | reads what to do with the mouse, opens the browser's window, plugs in, keeps clicking where the line will appear, moves the mouse a little while doing so, and presses Enter when the line is there | plugs in when the page says NOW and allows it without hurry; one more power cycle follows |
+| Window closed too early | Enter opens it again, no new power cycle | – |
+| Too late | nothing is sent until the person asks for the next try; after three misses the page also names Firefox, with the reason | the person asks for the next try |
+| Next power cycles | no click if the Echo reports a USB serial number that stays the same, or on Windows as long as the device instance stays the same; otherwise the same again | no click while the page stays open and the port keeps its name |
+
+If the page waits for a known Echo twice in vain, it forgets the permission and asks again.
+
+Safari and phones cannot do it, and the page says what to open instead. Whether BL2 of this Echo reports a serial number has not been checked `[U]`. All of this was tried with software Echos only. The tests use a mock. A real Chromium and a real Firefox under Linux sent this first program to a USB device made in software; that is a trial of this one step in the browser, not of a whole installation. How fast a person is, and macOS and Windows, are not tried.
 
 ### Terminal only
 
@@ -262,6 +277,7 @@ The demo shows the steps and the texts. It proves nothing about a real Echo, and
 | | Chrome, Edge (computer) | Safari, Firefox | Companion on Linux | Companion on macOS (Apple silicon) | Companion on Windows |
 |---|---|---|---|---|---|
 | Fastboot over USB | yes; Windows needs the WinUSB driver, Linux the udev rule | no | yes, with the udev rule | yes, not run with a device | not supported |
+| First step of the simple installation | yes | Firefox 151 or newer: yes. Safari: no | not needed | not needed | – |
 | Serial console | yes | no | yes | yes, tested with a pseudo terminal only | not supported |
 | Backup to a folder | yes | no | yes, with `fsync` | yes | not supported |
 | Backup by downloads | yes, each file must be chosen again and is hashed | no | not needed | not needed | not supported |

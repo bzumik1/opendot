@@ -4,7 +4,7 @@ import type { Stage } from '../../core/backend'
 import { languages, useLang } from '../lang'
 import { Mark } from './art'
 import { Dialog } from './dialog'
-import { QUESTIONS, STAGES, type Entry } from './keys'
+import { QUESTIONS, STAGES, type Entry, type Question } from './keys'
 
 export type Pill = 'connected' | 'waiting' | 'lost' | 'demo'
 export type HelpAt = Entry | 'all' | null
@@ -47,13 +47,13 @@ const Flow = (props: { stage: Stage; complete: boolean }): JSX.Element => {
   )
 }
 
-const Help = (props: { at: Entry | 'all'; onClose: () => void }): JSX.Element => {
+const Help = (props: { at: Entry | 'all'; questions: Question[]; onClose: () => void }): JSX.Element => {
   const { t } = useLang()
   const chosen = useRef<HTMLElement | null>(null)
   useEffect(() => chosen.current?.focus(), [])
   return (
     <Dialog title={t('help.title')} onClose={props.onClose} class="drawer">
-      {QUESTIONS.map(({ id, q, a }) => (
+      {props.questions.map(({ id, q, a }) => (
         <details key={id} data-entry={id} open={id === props.at ? true : undefined}>
           <summary ref={id === props.at ? (node) => void (chosen.current = node) : undefined}>{t(q)}</summary>
           <p>{t(a)}</p>
@@ -76,6 +76,7 @@ export const Frame = (props: {
   restore?: (() => void) | null
   help: HelpAt
   setHelp: (at: HelpAt) => void
+  questions?: Question[]
   says?: string
   children: ComponentChildren
 }): JSX.Element => {
@@ -119,7 +120,7 @@ export const Frame = (props: {
         {props.stage ? <Flow stage={props.stage} complete={props.complete ?? false} /> : null}
         <main id="main">{props.children}</main>
       </div>
-      {props.help ? <Help at={props.help} onClose={() => props.setHelp(null)} /> : null}
+      {props.help ? <Help at={props.help} questions={props.questions ?? QUESTIONS} onClose={() => props.setHelp(null)} /> : null}
       <p class="offscreen" role="status" id="says">
         {props.says ?? ''}
       </p>
@@ -140,8 +141,8 @@ export const Details = (props: { lines: string[] }): JSX.Element => {
   )
 }
 
-export const Card = (props: { eyebrow?: string; title: string; children: ComponentChildren }): JSX.Element => (
-  <section class="card-step" aria-labelledby="stage-title">
+export const Card = (props: { eyebrow?: string; title: string; below?: boolean; children: ComponentChildren }): JSX.Element => (
+  <section class={props.below ? 'card-step below' : 'card-step'} aria-labelledby="stage-title">
     {props.eyebrow ? <p class="eyebrow">{props.eyebrow}</p> : null}
     <h2 id="stage-title" tabIndex={-1}>
       {props.title}
