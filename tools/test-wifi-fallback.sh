@@ -586,7 +586,8 @@ EOF
 recorded() {
 	(
 		cd "$WORK/conf" || exit 1
-		$SHELL_UNDER_TEST -c 'eval "$(sed -n "/^read_names() {$/,/^}$/p; /^runtime_file_readable() {$/,/^}$/p" "$0")"
+		$SHELL_UNDER_TEST -c 'code=$(sed -n "/^read_names() {$/,/^}$/p; /^runtime_file_readable() {$/,/^}$/p" "$0")
+			eval "$code"
 			NAMES=run/names RUN_CONF=run/wpa_supplicant.conf RUN_CONF_BYTES=65536
 			read_names && echo "$names_own/$names_ids" || echo none' "$BOARD/rootfs-overlay/usr/sbin/opendot-wifi-recover" 2> /dev/null
 	)
@@ -599,6 +600,7 @@ ending() {
 if [ \$up -ge $((up + $1)) ] && grep -qsx udhcpc "$WORK/conf/calls"; then
 	rm "$WORK/conf/ends"
 	cp "$WORK/conf/cli" "$WORK/conf/at-end.cli"
+	cp "$WORK/conf/run/wpa_supplicant.conf" "$WORK/conf/at-end.conf"
 	$2
 fi
 EOF
@@ -607,7 +609,8 @@ EOF
 later_asked() {
 	rm -f "$WORK/conf/at-end.cli"
 	sent=$(asked "$1")
-	[ -f "$WORK/conf/at-end.cli" ] && [ ! -s "$WORK/conf/at-end.cli" ] && echo "later $sent"
+	[ -f "$WORK/conf/at-end.cli" ] && [ ! -s "$WORK/conf/at-end.cli" ] && ! grep -q scan_ssid "$WORK/conf/at-end.conf" &&
+		echo "later $sent"
 }
 
 record_tests() {
@@ -680,8 +683,15 @@ scan"
 	printf 'id=0\nwpa_state=COMPLETED\n' > "$WORK/conf/locked"
 	ending 1500 "rm '$WORK/conf/locked'"
 	asked "$1" > "$WORK/conf/sent"
-	check "$2: after DHCP the status read under the lock decides" "$(cat "$WORK/conf/sent")" ""
+	check "$2: after DHCP the status read under the lock decides" \
+		"$(cat "$WORK/conf/sent")$(grep -c scan_ssid "$WORK/conf/run/wpa_supplicant.conf")" 0
 	rm -f "$WORK/conf/locked" "$WORK/conf/ends"
+
+	printf 'network={\n\tssid="chosen"\n}\n# end\n' > "$WORK/conf/replaced"
+	cp "$WORK/conf/replaced" "$WORK/conf/published"
+	asked "$1" > "$WORK/conf/sent"
+	check "$2: a file replaced during DHCP is left alone" \
+		"$(cat "$WORK/conf/sent" "$WORK/conf/run/wpa_supplicant.conf") $(recorded)" "$(cat "$WORK/conf/published") none"
 
 	mkdir -p "$WORK/conf/race"
 	cat > "$WORK/conf/race/awk" << EOF
