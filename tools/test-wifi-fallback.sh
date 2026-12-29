@@ -308,7 +308,6 @@ scan"
 	check "$awk_name: a move to the configured network asks for a new address" "$(asked "$awk_dir")" "set_network 0 scan_ssid 1
 set_network 1 scan_ssid 1
 scan
-kill -USR2 4242
 kill -USR1 4242"
 	rm -f "$WORK/conf/run/udhcpc.pid"
 

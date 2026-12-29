@@ -136,7 +136,7 @@ probe() {
 new_lease() {
 	pid=$(cat "$DHCP_PID" 2> /dev/null) && grep -q udhcpc "/proc/$pid/cmdline" 2> /dev/null || return 0
 	log "moved to a configured network; asking for a new address"
-	kill -USR2 "$pid" && kill -USR1 "$pid"
+	kill -USR1 "$pid"
 }
 
 associated_or_probe() {
