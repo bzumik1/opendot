@@ -267,7 +267,7 @@ printf '#!/bin/sh\n[ "$1" != req ] || { echo "no certificate" >&2; exit 1; }\nex
 chmod +x "$wrappers/no-req"
 no_key "openssl makes no certificate" "no certificate" "$private/fk/req" env OPENSSL="$wrappers/no-req" "$fit_key" new "$private/fk/req" "$name" --temporary
 is "no temporary directory is left" "" "$(ls -A "$private/fk/req")"
-mkdir "$private/fk/bin" "$private/fk/race" "$private/fk/twice"
+mkdir "$private/fk/bin" "$private/fk/race" "$private/fk/linked" "$private/fk/twice"
 printf '#!/bin/sh\ncase $2 in\n*.crt) echo "no link" >&2; exit 1 ;;\nesac\nexec "%s" "$@"\n' "$(command -v ln)" >"$private/fk/bin/ln"
 chmod +x "$private/fk/bin/ln"
 no_key "the certificate cannot be put into place" "no link" "$private/fk/req" env PATH="$private/fk/bin:$PATH" "$fit_key" new "$private/fk/req" "$name" --temporary
@@ -277,6 +277,14 @@ if PATH="$private/fk/bin:$PATH" "$fit_key" new "$private/fk/race" "$name" --temp
 	not_ok "a certificate that appears in between is refused" "accepted: $(cat "$log")"
 else
 	is "a certificate that appears in between is refused and kept" "$name.crt other" "$(ls -A "$private/fk/race") $(cat "$private/fk/race/$name.crt")"
+fi
+printf '#!/bin/sh\ncase $2 in\n*.key) "%s" -s "$1" "$2" ;;\nesac\nexec "%s" "$@"\n' "$(command -v ln)" "$(command -v ln)" >"$private/fk/bin/ln"
+if PATH="$private/fk/bin:$PATH" "$fit_key" new "$private/fk/linked" "$name" --temporary >"$log" 2>&1; then
+	not_ok "a link to the staged key that appears in between is refused" "accepted: $(cat "$log")"
+elif [ -L "$private/fk/linked/$name.key" ]; then
+	is "a link to the staged key that appears in between is refused and kept" "$name.key" "$(ls -A "$private/fk/linked")"
+else
+	not_ok "a link to the staged key that appears in between is refused and kept" "it was removed"
 fi
 cat >"$wrappers/second-run" <<EOF
 #!/bin/sh

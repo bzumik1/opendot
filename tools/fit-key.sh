@@ -75,10 +75,17 @@ done
 umask 077
 tmp=$(mktemp -d "$dir/.fit-key.XXXXXX")
 complete=no
+inode() {
+	ls -di "$1" 2>/dev/null | awk 'NR == 1 { print $1 }'
+}
+placed() {
+	staged=$(inode "$2")
+	[ -n "$staged" ] && [ "$(inode "$1")" = "$staged" ]
+}
 cleanup() {
 	if [ "$complete" = no ]; then
-		[ ! "$key" -ef "$tmp/key" ] || rm -f "$key"
-		[ ! "$crt" -ef "$tmp/crt" ] || rm -f "$crt"
+		! placed "$key" "$tmp/key" || rm -f "$key"
+		! placed "$crt" "$tmp/crt" || rm -f "$crt"
 	fi
 	rm -rf "$tmp"
 }
