@@ -13,6 +13,8 @@ export LAB_NET_OUT="$dir" LAB_NET_IMAGE="$dir/Image" LAB_NET_CONFIG="$dir/config
 export PATH="$dir:$PATH"
 cat >"$dir/docker" <<'STUB'
 #!/bin/sh
+[ "$1" != info ] || exit 0
+case "$*" in *"--user $(id -u):$(id -g) "*) ;; *) exit 2 ;; esac
 case "$LAB_LOG" in
 healthdrop*.log) case "$*" in *"GROUPS_ARG=lab.groups=health opendot.health=1 lab.dropbear=1"*) ;; *) exit 2 ;; esac ;;
 health*.log) case "$*" in *"GROUPS_ARG=lab.groups=health opendot.health=1"*) ;; *) exit 2 ;; esac ;;

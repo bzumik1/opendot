@@ -36,7 +36,9 @@ wifi_case() {
 		-e "s|/sys/class/net|$WORK/conf/net|g" \
 		-e "s|/proc/idme|$WORK/conf/none|g" \
 		-e "s|/sys/firmware/devicetree|$WORK/conf/none|g" \
+		-e "s|/proc/uptime|$WORK/conf/uptime|g" \
 		-e "s|/dev/kmsg|/dev/null|g" "$BOARD/rootfs-overlay/etc/init.d/S41wifi" > "$WORK/conf/lib"
+	echo "100.00 100.00" > "$WORK/conf/uptime"
 	cat > "$WORK/conf/bin/wpa_supplicant" << EOF
 #!/bin/sh
 conf=

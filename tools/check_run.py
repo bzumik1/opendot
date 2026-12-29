@@ -1,7 +1,9 @@
 import asyncio
 import contextlib
 import gc
+import json
 import logging
+import pathlib
 import re
 import signal
 import subprocess
@@ -12,6 +14,7 @@ import traceback
 
 OUTPUT = threading.Lock()
 EOF_SECONDS = 10
+PROXY = pathlib.Path(__file__).with_name("ha-loopback-proxy.py")
 URL = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s'\"]+")
 faults = []
 running = []
@@ -112,6 +115,64 @@ class Process:
             with contextlib.suppress(OSError):
                 self.process.stdin.close()
         running.remove(self)
+
+
+class Flow:
+    def __init__(self, proxy):
+        self.proxy = proxy
+
+    def set(self):
+        self.proxy.ask("flow")
+
+    def clear(self):
+        self.proxy.ask("pause")
+
+
+class Proxy:
+    def __init__(self, target, script=PROXY):
+        self.process = subprocess.Popen(
+            [sys.executable, str(script), str(target)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True
+        )
+        running.append(self)
+        self.port = self.ask("port")
+        self.flowing = Flow(self)
+
+    def ask(self, command):
+        answer = ""
+        with contextlib.suppress(OSError):
+            self.process.stdin.write(f"{command}\n")
+            self.process.stdin.flush()
+            answer = self.process.stdout.readline()
+        if not answer:
+            raise SystemExit(f"FAIL: the loopback proxy ended at '{command}'")
+        return json.loads(answer)
+
+    def accept(self, accepting):
+        self.ask("accept" if accepting else "refuse")
+
+    accepting = property(fset=accept)
+
+    @property
+    def accepted(self):
+        return self.ask("accepted")
+
+    def cut(self):
+        self.ask("cut")
+
+    def stop(self):
+        running.remove(self)
+        early = self.process.poll()
+        with contextlib.suppress(OSError):
+            self.process.stdin.close()
+        limit = threading.Timer(EOF_SECONDS, self.process.kill)
+        limit.start()
+        code = self.process.wait()
+        limit.cancel()
+        if early is None and code == -signal.SIGKILL:
+            fault("the loopback proxy did not end")
+        elif early is not None or code:
+            fault(f"the loopback proxy ended by itself with status {code}")
+        self.process.stdout.close()
 
 
 class Plain(logging.Formatter):

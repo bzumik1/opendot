@@ -46,12 +46,12 @@ pub fn packet(data: &[u8]) {
         assert!(name.len() <= MAX_NAME);
         assert!(next <= data.len());
     }
-    let Some(query) = parse_query(data) else {
-        return;
-    };
-    assert!(query.questions.len() <= MAX_QUESTIONS);
-    answer_to(&query, true);
-    answer_to(&query, false);
+    for (legacy, limit) in [(true, MAX_LEGACY_QUESTIONS), (false, MAX_QUESTIONS)] {
+        if let Some(query) = parse_query(data, legacy) {
+            assert!(query.questions.len() <= limit);
+            answer_to(&query, legacy);
+        }
+    }
 }
 
 pub fn questions(data: &[u8]) {

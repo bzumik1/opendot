@@ -45,8 +45,10 @@ done
 aarch64-linux-gnu-gcc -static -O2 -Wall -Wextra -Werror "$here/../led-probe/init.c" -o "$tree/root/init"
 printf '\nobj-y += amp-monitor.o led-probe.o led-bus.o led-ring.o key-lab.o light-lab.o\n' >>"$tree/lib/Makefile"
 printf '\nconfig AMP_LAB\n\tdef_bool y\n\tselect REGMAP\n' >>"$tree/lib/Kconfig"
+user=$(id -u):$(id -g)
+if docker info --format '{{json .SecurityOptions}}' | grep -q rootless; then user=0:0; fi
 docker run --rm --network=none --cap-drop ALL --security-opt=no-new-privileges \
-	-u 0 -v "$tree:/linux" -v "$here/../../bootctl-ubi/lab/kernel.config:/base.config:ro" \
+	--user "$user" -v "$tree:/linux" -v "$here/../../bootctl-ubi/lab/kernel.config:/base.config:ro" \
 	"${ALOOP_IMAGE:?}" sh -euc '
 	cd /linux
 	export ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- KBUILD_BUILD_TIMESTAMP=@0 KBUILD_BUILD_USER=lab KBUILD_BUILD_HOST=lab KBUILD_BUILD_VERSION=1
