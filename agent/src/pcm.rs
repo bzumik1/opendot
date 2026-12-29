@@ -36,6 +36,10 @@ pub trait Sink {
     fn healthy(&self) -> bool {
         true
     }
+    #[cfg(feature = "announce")]
+    fn started(&mut self) -> bool {
+        true
+    }
     fn owns_volume(&self) -> bool {
         false
     }
@@ -57,6 +61,11 @@ impl<S: Sink + ?Sized> Sink for Box<S> {
 
     fn discard(&mut self) {
         (**self).discard();
+    }
+
+    #[cfg(feature = "announce")]
+    fn started(&mut self) -> bool {
+        (**self).started()
     }
 
     fn healthy(&self) -> bool {
@@ -192,6 +201,11 @@ impl<S: Sink> Sink for Attenuated<S> {
     fn discard(&mut self) {
         self.stream = None;
         self.sink.discard();
+    }
+
+    #[cfg(feature = "announce")]
+    fn started(&mut self) -> bool {
+        self.sink.started()
     }
 
     #[cfg(feature = "announce")]

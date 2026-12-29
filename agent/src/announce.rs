@@ -7,7 +7,7 @@ use crate::{
     output::{Activity, Order, Output, Playback, Transport},
     pcm::{Attenuated, Format, Sink},
     speech::{Completion, Speaker},
-    timers::{Chimer, Declined, Pass, Sound, Speech, Started},
+    timers::{ALARM_WAIT, Chimer, Declined, Heard, INSIST, Listener, Pass, Sound, Speech, Started},
     wav::{DecodeError, Decoder},
 };
 use std::{
@@ -31,6 +31,8 @@ const MAX_WORKERS: usize = 2;
 const REAP_STEP: Duration = Duration::from_millis(2);
 const STOPPING: &str = "the agent is stopping";
 const CHIME_BLOCK: usize = 1920;
+const CHIME_PIECE: usize = CHIME_BLOCK / 4;
+const ALARM_FIRST: &str = "the alarm that is due goes first";
 const CUE_FORMAT: Format = Format {
     rate: 48_000,
     channels: 1,
@@ -198,6 +200,10 @@ impl<S: Sink> Sink for Capture<S> {
         self.sink.discard();
     }
 
+    fn started(&mut self) -> bool {
+        self.sink.started()
+    }
+
     fn healthy(&self) -> bool {
         self.sink.healthy()
     }
@@ -282,6 +288,7 @@ struct State {
     audible: Option<u64>,
     hushed: Option<Instant>,
     armed: (u64, Option<Pass>),
+    pending: Option<(u64, Option<Instant>)>,
     deck: deck::Deck,
     closed: bool,
     #[cfg(test)]
@@ -306,6 +313,13 @@ impl State {
         }
     }
 
+    fn guarded(&self, now: Instant) -> bool {
+        self.pending.is_some_and(|(id, from)| {
+            from.is_some_and(|from| now >= from)
+                && self.current.as_ref().is_some_and(|job| job.id == id)
+        })
+    }
+
     fn speech(&self) -> Speech {
         match &self.current {
             Some(job) if job.part == Part::Speech && self.audible == Some(job.id) => {
@@ -327,6 +341,7 @@ struct Shared {
     workers: AtomicUsize,
     unhealthy: AtomicBool,
     handles: Mutex<Vec<JoinHandle<()>>>,
+    listener: OnceLock<Listener>,
 }
 
 fn reap(handles: &mut Vec<JoinHandle<()>>, shared: &Shared) {
@@ -409,6 +424,40 @@ impl Shared {
         true
     }
 
+    fn begun(&self, id: u64) {
+        let mut state = self.lock();
+        if state.current.as_ref().is_some_and(|job| job.id == id)
+            && state.pending.take_if(|pending| pending.0 == id).is_some()
+        {
+            drop(state);
+            self.tell(id, Heard::Begun);
+        }
+    }
+
+    fn ended(&self, id: u64, outcome: &Outcome) {
+        if self
+            .lock()
+            .pending
+            .take_if(|pending| pending.0 == id)
+            .is_some()
+        {
+            self.tell(
+                id,
+                match outcome {
+                    Outcome::Replaced => Heard::Replaced,
+                    Outcome::Interrupted => Heard::Interrupted,
+                    _ => Heard::Ended,
+                },
+            );
+        }
+    }
+
+    fn tell(&self, id: u64, heard: Heard) {
+        if let Some(listener) = self.listener.get() {
+            listener(id, heard);
+        }
+    }
+
     fn finished(&self, id: u64) {
         let mut state = self.lock();
         if state.current.as_ref().is_some_and(|job| job.id == id) {
@@ -478,6 +527,7 @@ impl Player {
                 state: Mutex::new(State::default()),
                 changed: Condvar::new(),
                 workers: AtomicUsize::new(0),
+                listener: OnceLock::new(),
                 unhealthy: AtomicBool::new(false),
                 handles: Mutex::default(),
             }),
@@ -530,7 +580,8 @@ impl Player {
                 let shared = &worker.0;
                 let report = task.run(shared);
                 log_end(&report);
-                let played = report.outcome == Outcome::Finished;
+                let outcome = report.outcome.clone();
+                let played = outcome == Outcome::Finished;
                 #[cfg(test)]
                 {
                     let mut state = shared.lock();
@@ -540,6 +591,7 @@ impl Player {
                     }
                 }
                 shared.finished(task.job.id);
+                shared.ended(task.job.id, &outcome);
                 if let Some(done) = done {
                     done.finish(played);
                 }
@@ -582,8 +634,16 @@ impl Player {
         self.shared.publish(&state);
     }
 
-    fn replace(&self, part: Part) -> Option<Job> {
-        self.replace_locked(&mut self.shared.lock(), part)
+    fn take_over(&self) -> Result<(Worker, Job), String> {
+        let mut state = self.shared.lock();
+        if state.guarded(Instant::now()) {
+            return Err(ALARM_FIRST.into());
+        }
+        let worker = self.worker(MAX_WORKERS)?;
+        let job = self
+            .replace_locked(&mut state, Part::Speech)
+            .ok_or(STOPPING)?;
+        Ok((worker, job))
     }
 
     fn replace_locked(&self, state: &mut State, part: Part) -> Option<Job> {
@@ -616,8 +676,7 @@ impl Player {
     fn begin(&self, url: &str, order: Order) -> Result<(), String> {
         self.refuse_broken()?;
         let target = self.admit(url)?;
-        let worker = self.worker(MAX_WORKERS)?;
-        let job = self.replace(Part::Speech).ok_or(STOPPING)?;
+        let (worker, job) = self.take_over()?;
         if (self.listening)() {
             self.interrupt();
             return Err("the voice input is open".into());
@@ -694,6 +753,15 @@ impl Chimer for Player {
                 .replace_locked(&mut state, Part::Chime)
                 .ok_or_else(|| refused(STOPPING))?;
             state.speaking = false;
+            state.pending = alarm.then(|| {
+                let from = if insist || overdue {
+                    Some(Instant::now())
+                } else {
+                    let deadline = |pass: Pass| (pass.held + ALARM_WAIT).min(pass.due + INSIST);
+                    state.armed.1.map(deadline)
+                };
+                (job.id, from)
+            });
             self.shared.publish(&state);
             (worker, job)
         };
@@ -715,11 +783,16 @@ impl Chimer for Player {
         Ok(Started {
             id,
             length: chime::length(sound),
+            pending: matches!(sound, Sound::Finished(_)),
         })
     }
 
     fn silence(&self, id: u64) {
         self.shared.end_job(id, Outcome::Stopped);
+    }
+
+    fn listen(&self, listener: Listener) {
+        let _ = self.shared.listener.set(listener);
     }
 
     fn arm(&self, revision: u64, pass: Option<Pass>) {
@@ -737,8 +810,7 @@ impl Speaker for Player {
             .iter()
             .map(|url| self.admit(url))
             .collect::<Result<Vec<_>, _>>()?;
-        let worker = self.worker(MAX_WORKERS)?;
-        let job = self.replace(Part::Speech).ok_or(STOPPING)?;
+        let (worker, job) = self.take_over()?;
         let id = job.id;
         let task = Task {
             sound: None,
@@ -885,7 +957,7 @@ impl Task {
         pending: &mut bool,
     ) -> Result<(), String> {
         if let Some(sound) = self.sound {
-            return self.synthesized(sink, report, pending, sound);
+            return self.synthesized(shared, sink, report, pending, sound);
         }
         let mut targets = self.targets.iter();
         if self.cue
@@ -916,6 +988,7 @@ impl Task {
 
     fn synthesized(
         &self,
+        shared: &Shared,
         sink: &mut (dyn Sink + Send),
         report: &mut Report,
         pending: &mut bool,
@@ -928,11 +1001,20 @@ impl Task {
         sink.begin(chime::FORMAT);
         *pending = true;
         report.format = Some(chime::FORMAT);
-        for block in pcm.chunks(CHIME_BLOCK) {
+        let mut rest = pcm.as_slice();
+        let mut silent = matches!(sound, Sound::Finished(_));
+        while !rest.is_empty() {
+            let size = if silent { CHIME_PIECE } else { CHIME_BLOCK };
+            let (block, left) = rest.split_at(rest.len().min(size));
+            rest = left;
             if !sink.write(block, &self.job.cancel) {
                 return Err(output_failed());
             }
             report.frames += (block.len() / chime::FORMAT.frame_bytes()) as u64;
+            if silent && sink.started() {
+                silent = false;
+                shared.begun(self.job.id);
+            }
         }
         report.seconds = report.frames as f64 / f64::from(chime::FORMAT.rate);
         Ok(())

@@ -122,6 +122,10 @@ impl Sink for Earpiece {
     fn drain(&mut self, cancel: &AtomicBool) -> bool {
         !cancel.load(Ordering::SeqCst)
     }
+
+    fn started(&mut self) -> bool {
+        self.melody.is_none_or(|taken| taken >= PLAYING_BYTES)
+    }
 }
 
 pub(crate) fn ring(timers: &Timers) {

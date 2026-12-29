@@ -46,7 +46,19 @@ pub enum Sound {
 pub struct Started {
     pub id: u64,
     pub length: Duration,
+    pub pending: bool,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(feature = "announce"), allow(dead_code))]
+pub enum Heard {
+    Begun,
+    Replaced,
+    Interrupted,
+    Ended,
+}
+
+pub type Listener = Box<dyn Fn(u64, Heard) + Send + Sync>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(not(feature = "announce"), allow(dead_code))]
@@ -81,6 +93,7 @@ pub trait Chimer: Send + Sync {
     fn chime(&self, sound: Sound, insist: bool, busy: bool) -> Result<Started, Declined>;
     fn silence(&self, id: u64);
     fn arm(&self, _revision: u64, _pass: Option<Pass>) {}
+    fn listen(&self, _listener: Listener) {}
 }
 
 pub type Busy = Box<dyn Fn() -> bool + Send + Sync>;
@@ -535,6 +548,26 @@ struct Melody {
     held: Instant,
     pass: u32,
     next: Instant,
+    awaiting: Option<(u64, Duration)>,
+}
+
+impl Melody {
+    fn settle(&mut self, heard: Heard, length: Duration, now: Instant) {
+        self.awaiting = None;
+        match heard {
+            Heard::Begun | Heard::Ended => {
+                self.pass = self.pass.saturating_add(1);
+                self.next = now + length + GAP;
+                self.since = self.next;
+                self.held = self.next;
+            }
+            Heard::Replaced => self.next = now,
+            Heard::Interrupted => {
+                self.held = now;
+                self.next = now;
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -558,6 +591,7 @@ struct State {
     melody: Option<Melody>,
     cue: Option<Cue>,
     chiming: Option<u64>,
+    early: Option<(u64, Heard)>,
     turn: u64,
     refused: bool,
     armed: Option<Pass>,
@@ -600,6 +634,7 @@ impl State {
                 held: now,
                 pass: 0,
                 next: now,
+                awaiting: None,
             });
         }
         if self.cue.is_some_and(|cue| cue.until <= now) {
@@ -611,7 +646,7 @@ impl State {
 
     fn wanted(&self, now: Instant) -> Option<Call> {
         let (sound, due) = match (&self.melody, &self.cue) {
-            (Some(melody), _) if melody.next <= now => (
+            (Some(melody), _) if melody.awaiting.is_none() && melody.next <= now => (
                 Sound::Finished(melody.pass),
                 now.saturating_duration_since(melody.since),
             ),
@@ -657,12 +692,16 @@ impl State {
             return started.map(|started| started.id);
         }
         match (call.sound, started) {
-            (Sound::Finished(pass), Some(started)) => {
+            (Sound::Finished(_), Some(started)) => {
                 if let Some(melody) = &mut self.melody {
-                    melody.pass = pass.saturating_add(1);
-                    melody.next = now + started.length + GAP;
-                    melody.since = melody.next;
-                    melody.held = melody.next;
+                    let early = self.early.take_if(|early| early.0 == started.id);
+                    let heard = early
+                        .map(|(_, heard)| heard)
+                        .or((!started.pending).then_some(Heard::Begun));
+                    melody.awaiting = Some((started.id, started.length));
+                    if let Some(heard) = heard {
+                        melody.settle(heard, started.length, now);
+                    }
                 }
             }
             (Sound::Finished(_), None) => {
@@ -697,8 +736,24 @@ impl State {
         None
     }
 
+    fn heard(&mut self, id: u64, heard: Heard, now: Instant) {
+        let awaiting = self
+            .melody
+            .as_mut()
+            .and_then(|melody| Some((melody.awaiting?, melody)));
+        match awaiting {
+            Some(((awaited, length), melody)) if awaited == id => melody.settle(heard, length, now),
+            _ if self.early.is_none_or(|(seen, _)| seen < id) => self.early = Some((id, heard)),
+            _ => {}
+        }
+    }
+
     fn next(&self, sounds: bool) -> Option<Instant> {
-        let melody = self.melody.as_ref().map(|melody| melody.next);
+        let waiting = self
+            .melody
+            .as_ref()
+            .filter(|melody| melody.awaiting.is_none());
+        let melody = waiting.map(|melody| melody.next);
         let cue = self.cue.as_ref().map(|cue| cue.next);
         let sound = melody.or(cue).filter(|_| sounds);
         let times = [self.book.next(), sound, self.refresh];
@@ -748,6 +803,7 @@ impl Timers {
                 melody: None,
                 cue: None,
                 chiming: None,
+                early: None,
                 turn: 0,
                 refused: false,
                 armed: None,
@@ -762,6 +818,14 @@ impl Timers {
             command: parts.command,
             store: parts.store,
         });
+        if let Some(chimer) = &timers.chimer {
+            let listening = Arc::downgrade(&timers);
+            chimer.listen(Box::new(move |id, heard| {
+                if let Some(timers) = listening.upgrade() {
+                    timers.heard(id, heard);
+                }
+            }));
+        }
         let worker = Arc::clone(&timers);
         thread::Builder::new()
             .name("timers".into())
@@ -935,6 +999,20 @@ impl Timers {
         self.changed.notify_all();
         self.arm(armed);
         self.hush(hushed);
+    }
+
+    #[cfg_attr(not(feature = "announce"), allow(dead_code))]
+    fn heard(&self, id: u64, heard: Heard) {
+        let now = Instant::now();
+        let mut state = self.lock();
+        if state.closed {
+            return;
+        }
+        state.heard(id, heard, now);
+        let armed = state.rearm(now);
+        drop(state);
+        self.changed.notify_all();
+        self.arm(armed);
     }
 
     pub fn dismiss(&self, by: Dismissal) -> bool {
@@ -1414,6 +1492,7 @@ pub(crate) mod tests {
             Ok(Started {
                 id: self.next.fetch_add(1, Ordering::SeqCst) + 1,
                 length: Duration::from_millis(10),
+                pending: false,
             })
         }
 
@@ -1461,6 +1540,93 @@ pub(crate) mod tests {
     fn end(timers: &Timers) {
         timers.close();
         assert!(timers.wait_closed(Instant::now() + secs(5)));
+    }
+
+    #[derive(Default)]
+    struct Deferred {
+        passes: Mutex<Vec<u32>>,
+        listener: Mutex<Option<Listener>>,
+        at_once: Mutex<Option<Heard>>,
+    }
+
+    impl Deferred {
+        fn tell(&self, id: u64, heard: Heard) {
+            (self.listener.lock().unwrap().as_ref().unwrap())(id, heard);
+        }
+
+        fn passes(&self) -> Vec<u32> {
+            self.passes.lock().unwrap().clone()
+        }
+    }
+
+    impl Chimer for Deferred {
+        fn chime(&self, sound: Sound, _: bool, _: bool) -> Result<Started, Declined> {
+            let Sound::Finished(pass) = sound else {
+                panic!("{sound:?}");
+            };
+            let id = {
+                let mut passes = self.passes.lock().unwrap();
+                passes.push(pass);
+                passes.len() as u64
+            };
+            if let Some(heard) = *self.at_once.lock().unwrap() {
+                self.tell(id, heard);
+            }
+            Ok(Started {
+                id,
+                length: Duration::from_millis(10),
+                pending: true,
+            })
+        }
+
+        fn silence(&self, _: u64) {}
+
+        fn listen(&self, listener: Listener) {
+            *self.listener.lock().unwrap() = Some(listener);
+        }
+    }
+
+    fn deferred(at_once: Option<Heard>) -> (Arc<Timers>, Arc<Deferred>) {
+        let chimer = Arc::new(Deferred::default());
+        *chimer.at_once.lock().unwrap() = at_once;
+        let timers = Timers::start(Parts {
+            chimer: Some(Arc::clone(&chimer) as Arc<dyn Chimer>),
+            busy: Box::new(|| false),
+            command: Box::new(|| false),
+            store: None,
+            limit: LIMIT,
+        })
+        .unwrap();
+        timers.gate(true);
+        timers.receive(event(Kind::Finished, "a", 0));
+        wait("the melody", || chimer.passes() == [0]);
+        (timers, chimer)
+    }
+
+    #[test]
+    fn a_result_that_comes_before_the_melody_is_noted_is_not_lost() {
+        let (timers, chimer) = deferred(Some(Heard::Begun));
+        wait("the next pass", || chimer.passes().len() == 2);
+        assert_eq!(chimer.passes(), [0, 1]);
+        end(&timers);
+    }
+
+    #[test]
+    fn only_the_first_result_of_the_pending_melody_is_taken() {
+        let (timers, chimer) = deferred(None);
+        thread::sleep(GAP + RETRY);
+        assert_eq!(chimer.passes(), [0], "a second melody before a result");
+        chimer.tell(0, Heard::Replaced);
+        thread::sleep(2 * RETRY);
+        assert_eq!(chimer.passes(), [0], "an old result was taken");
+        chimer.tell(1, Heard::Replaced);
+        wait("the retry", || chimer.passes().len() == 2);
+        assert_eq!(chimer.passes(), [0, 0]);
+        chimer.tell(2, Heard::Begun);
+        chimer.tell(2, Heard::Replaced);
+        wait("the next pass", || chimer.passes().len() == 3);
+        assert_eq!(chimer.passes(), [0, 0, 1]);
+        end(&timers);
     }
 
     #[test]
@@ -1586,6 +1752,7 @@ pub(crate) mod tests {
         let started = Started {
             id: 1,
             length: secs(3),
+            pending: false,
         };
         assert_eq!(
             calm.sounded(first, Some(started), Speech::None, false, now),
@@ -1636,7 +1803,17 @@ pub(crate) mod tests {
         for id in 0..9 {
             let call = state.wanted(at).unwrap();
             assert!(!call.insist);
-            state.sounded(call, Some(Started { id, length }), Speech::None, false, at);
+            state.sounded(
+                call,
+                Some(Started {
+                    id,
+                    length,
+                    pending: false,
+                }),
+                Speech::None,
+                false,
+                at,
+            );
             at += length + GAP;
         }
         assert!(at > now + INSIST);
@@ -1668,6 +1845,7 @@ pub(crate) mod tests {
         let started = Started {
             id: 9,
             length: secs(3),
+            pending: false,
         };
         assert_eq!(
             state.sounded(call, Some(started), Speech::None, false, now),
