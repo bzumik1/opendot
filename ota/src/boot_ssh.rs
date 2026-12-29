@@ -678,15 +678,13 @@ mod tests {
             .ssh("true")
             .get_args()
             .map(|arg| arg.to_string_lossy().into_owned())
-            .take_while(|arg| arg != "192.0.2.7")
             .collect();
-        let option = |name: &str| {
-            args.iter()
-                .find_map(|arg| arg.strip_prefix(name)?.parse::<u64>().ok())
-                .unwrap()
-        };
-        let interval = option("-oServerAliveInterval=");
-        assert_eq!(interval * (option("-oServerAliveCountMax=") + 1), 300);
+        let host = args.iter().position(|arg| arg == "192.0.2.7").unwrap();
+        for option in ["-oServerAliveInterval=15", "-oServerAliveCountMax=19"] {
+            let (name, _) = option.split_once('=').unwrap();
+            let first = args[..host].iter().find(|arg| arg.starts_with(name));
+            assert_eq!(first.map(String::as_str), Some(option));
+        }
         fs::remove_dir_all(&remote.dir).unwrap();
     }
 
