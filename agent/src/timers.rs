@@ -79,7 +79,9 @@ pub struct Pass {
 impl Pass {
     #[cfg_attr(not(feature = "announce"), allow(dead_code))]
     pub fn overdue(&self, quiet: Duration, now: Instant) -> bool {
-        now >= self.held + ALARM_WAIT || now >= self.due + INSIST || quiet >= SILENCE_LIMIT
+        now >= self.held + ALARM_WAIT
+            || now >= self.due + INSIST
+            || (quiet >= SILENCE_LIMIT && now >= self.due)
     }
 }
 
@@ -203,6 +205,7 @@ struct Ringing {
     id: String,
     name: String,
     since: Instant,
+    end: Instant,
     until: Instant,
 }
 
@@ -286,7 +289,7 @@ impl Book {
         self.ringing.len() != before
     }
 
-    fn ring(&mut self, id: String, name: String, now: Instant, span: Duration) {
+    fn ring(&mut self, id: String, name: String, now: Instant, end: Instant, span: Duration) {
         self.silence(&id);
         if self.ringing.len() >= MAX_RINGING {
             let oldest = self.ringing.remove(0);
@@ -296,6 +299,7 @@ impl Book {
             id,
             name,
             since: now,
+            end,
             until: now + span,
         });
     }
@@ -355,12 +359,17 @@ impl Book {
                 Ok(counting.then_some(Sound::Cancelled))
             }
             Kind::Finished => {
-                let known = self.take(&event.id).is_some();
+                let taken = self.take(&event.id);
+                let known = taken.is_some();
+                let end = match taken.map(|timer| timer.clock) {
+                    Some(Clock::Running(deadline)) => deadline.min(now),
+                    _ => now,
+                };
                 let rings = self.ringing.iter().any(|ringing| ringing.id == event.id);
                 if rings || (!known && self.gone.contains(&event.id)) {
                     return Ok(None);
                 }
-                self.ring(event.id, event.name, now, self.limit);
+                self.ring(event.id, event.name, now, end, self.limit);
                 self.revision += 1;
                 Ok(None)
             }
@@ -375,7 +384,11 @@ impl Book {
             .position(|timer| matches!(timer.clock, Clock::Running(deadline) if deadline <= now))
         {
             let timer = self.timers.remove(index);
-            self.ring(timer.id, timer.name, now, self.limit);
+            let end = match timer.clock {
+                Clock::Running(deadline) => deadline,
+                Clock::Paused(_) => now,
+            };
+            self.ring(timer.id, timer.name, now, end, self.limit);
             ticked.rang += 1;
         }
         while let Some(index) = self.ringing.iter().position(|ringing| ringing.until <= now) {
@@ -399,6 +412,10 @@ impl Book {
             self.revision += 1;
         }
         count
+    }
+
+    fn ended(&self) -> Option<Instant> {
+        self.ringing.iter().map(|ringing| ringing.end).min()
     }
 
     pub fn next(&self) -> Option<Instant> {
@@ -474,7 +491,7 @@ impl Book {
         for rang in saved.ringing {
             let left = Duration::from_millis(rang.left_ms).min(limit);
             match left.checked_sub(elapsed).filter(|left| !left.is_zero()) {
-                Some(left) => book.ring(rang.id, rang.name, now, left),
+                Some(left) => book.ring(rang.id, rang.name, now, now, left),
                 None => book.forget(rang.id),
             }
         }
@@ -490,7 +507,7 @@ impl Book {
             } else {
                 let late = elapsed.saturating_sub(left);
                 match limit.checked_sub(late).filter(|left| !left.is_zero()) {
-                    Some(left) => book.ring(timer.id, timer.name, now, left),
+                    Some(left) => book.ring(timer.id, timer.name, now, now, left),
                     None => book.forget(timer.id),
                 }
                 continue;
@@ -588,6 +605,7 @@ struct State {
     book: Book,
     saved: u64,
     open: bool,
+    opened: Instant,
     melody: Option<Melody>,
     cue: Option<Cue>,
     chiming: Option<u64>,
@@ -629,8 +647,9 @@ impl State {
         } else if self.open && self.melody.is_none() {
             self.cue = None;
             self.refused = false;
+            let ended = self.book.ended().unwrap_or(now);
             self.melody = Some(Melody {
-                since: now,
+                since: ended.max(self.opened),
                 held: now,
                 pass: 0,
                 next: now,
@@ -660,14 +679,11 @@ impl State {
         })
     }
 
-    fn rearm(&mut self, now: Instant) -> Option<(u64, Option<Pass>)> {
-        let pass = self
-            .melody
-            .filter(|melody| melody.since <= now)
-            .map(|melody| Pass {
-                due: melody.since,
-                held: melody.held,
-            });
+    fn rearm(&mut self) -> Option<(u64, Option<Pass>)> {
+        let pass = self.melody.map(|melody| Pass {
+            due: melody.since,
+            held: melody.held,
+        });
         if pass == self.armed {
             return None;
         }
@@ -800,6 +816,7 @@ impl Timers {
                 book: book.unwrap_or_else(|| Book::new(parts.limit)),
                 saved: 0,
                 open: false,
+                opened: now,
                 melody: None,
                 cue: None,
                 chiming: None,
@@ -849,7 +866,7 @@ impl Timers {
             if ticked.expired > 0 {
                 eprintln!("timers: {} rang unattended to the limit", ticked.expired);
             }
-            if let Some(armed) = state.rearm(now) {
+            if let Some(armed) = state.rearm() {
                 drop(state);
                 self.arm(Some(armed));
                 state = self.lock();
@@ -968,7 +985,7 @@ impl Timers {
             state.cue(sound, CUE_LIFE, now);
         }
         let (running, paused, ringing) = state.book.counts();
-        let armed = state.rearm(now);
+        let armed = state.rearm();
         drop(state);
         self.changed.notify_all();
         self.arm(armed);
@@ -993,8 +1010,11 @@ impl Timers {
             return;
         }
         state.open = open;
+        if open {
+            state.opened = Instant::now();
+        }
         let hushed = if open { None } else { state.mute() };
-        let armed = state.rearm(Instant::now());
+        let armed = state.rearm();
         drop(state);
         self.changed.notify_all();
         self.arm(armed);
@@ -1009,7 +1029,7 @@ impl Timers {
             return;
         }
         state.heard(id, heard, now);
-        let armed = state.rearm(now);
+        let armed = state.rearm();
         drop(state);
         self.changed.notify_all();
         self.arm(armed);
@@ -1028,7 +1048,7 @@ impl Timers {
         if by.acknowledged() {
             state.cue(Sound::Ack, ACK_LIFE, Instant::now());
         }
-        let armed = state.rearm(Instant::now());
+        let armed = state.rearm();
         drop(state);
         self.changed.notify_all();
         self.arm(armed);
@@ -1066,7 +1086,7 @@ impl Timers {
         let mut state = self.lock();
         state.closed = true;
         let hushed = state.mute();
-        let armed = state.rearm(Instant::now());
+        let armed = state.rearm();
         drop(state);
         self.changed.notify_all();
         self.arm(armed);
@@ -1736,6 +1756,7 @@ pub(crate) mod tests {
             book: Book::new(LIMIT),
             saved: 0,
             open: true,
+            opened: now,
             melody: None,
             cue: None,
             chiming: None,
@@ -1835,6 +1856,54 @@ pub(crate) mod tests {
         state.sounded(blocked, None, Speech::None, false, at);
         assert!(!state.wanted(at + INSIST - RETRY).unwrap().insist);
         assert!(state.wanted(at + INSIST).unwrap().insist);
+    }
+
+    #[test]
+    fn the_first_pass_is_due_when_the_timer_ended() {
+        let now = Instant::now();
+        let mut late = state(now);
+        late.book.dismiss();
+        late.mute();
+        late.book.apply(event(Kind::Started, "a", 10), now).unwrap();
+        late.advance(now + secs(13));
+        assert_eq!(late.melody.map(|melody| melody.since), Some(now + secs(10)));
+        for (received, due) in [(12, 10), (4, 4)] {
+            let mut told = state(now);
+            told.book.dismiss();
+            told.mute();
+            told.book.apply(event(Kind::Started, "a", 10), now).unwrap();
+            told.book
+                .apply(event(Kind::Finished, "a", 0), now + secs(received))
+                .unwrap();
+            told.advance(now + secs(13));
+            assert_eq!(
+                told.melody.map(|melody| melody.since),
+                Some(now + secs(due))
+            );
+        }
+    }
+
+    #[test]
+    fn an_unmute_is_the_earliest_time_a_pass_is_due() {
+        let (timers, _) = service(LIMIT);
+        timers.receive(event(Kind::Finished, "a", 0));
+        thread::sleep(Duration::from_millis(50));
+        let unmuted = Instant::now();
+        timers.gate(true);
+        wait("a pass", || timers.lock().melody.is_some());
+        assert!(timers.lock().melody.unwrap().since >= unmuted);
+        end(&timers);
+    }
+
+    #[test]
+    fn silence_does_not_make_a_pass_overdue_before_it_is_due() {
+        let now = Instant::now();
+        let pass = Pass {
+            due: now + secs(5),
+            held: now + secs(5),
+        };
+        assert!(!pass.overdue(secs(10), now));
+        assert!(pass.overdue(secs(5), now + secs(5)));
     }
 
     #[test]
@@ -1957,7 +2026,9 @@ pub(crate) mod tests {
         timers.receive(event(Kind::Finished, "c", 0));
         due("a pass before a melody");
         *chimer.saw.lock().unwrap() = None;
-        cleared("a melody");
+        wait("the pass after the melody", || {
+            last().is_some_and(|(_, pass)| pass.is_some_and(|pass| pass.due > Instant::now()))
+        });
         *chimer.saw.lock().unwrap() = Some(Speech::Silent(Duration::ZERO));
         due("the next pass");
         end(&timers);
