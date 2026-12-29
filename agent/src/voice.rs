@@ -2,6 +2,7 @@ use crate::proto::{Fields, FrameError, Message, Value};
 #[cfg(feature = "announce-https")]
 use crate::session_time::Clock;
 use crate::timers::{self, Dismissal, Timers};
+use crate::wiped::Wiped;
 #[cfg(feature = "announce")]
 use crate::{
     output::Order,
@@ -2069,20 +2070,20 @@ impl Voice {
                     if !outlet.writable()? {
                         return Ok(Wait::writable(due + self.timing.lag));
                     }
-                    let mut frame = [0u8; FRAME_BYTES];
+                    let mut frame = Wiped::new([0u8; FRAME_BYTES]);
                     let read = inner
                         .source
                         .as_mut()
                         .map_or(Supply::End, |source| source.read(&mut frame));
-                    let message = match read {
-                        Supply::Frame => Message::default().bytes(1, &frame).into_bytes(),
+                    let message = Wiped::new(match read {
+                        Supply::Frame => Message::default().bytes(1, &*frame).into_bytes(),
                         Supply::Pending => return Ok(Wait::until(now + PENDING_RETRY)),
                         Supply::Lost => {
                             inner.abort("the input closed");
                             continue;
                         }
                         Supply::End => Message::default().bool(2, true).into_bytes(),
-                    };
+                    });
                     if inner
                         .source
                         .as_ref()

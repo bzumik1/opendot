@@ -125,6 +125,8 @@ mod stop;
 ))]
 mod tap_voice;
 mod telemetry;
+#[cfg(test)]
+mod test_memory;
 mod timer_state;
 mod timers;
 mod voice;
@@ -139,6 +141,7 @@ mod wake;
 mod wav;
 #[cfg(feature = "weekly-lab")]
 mod weekly;
+mod wiped;
 
 #[cfg(feature = "simulated-peripherals")]
 use opendot_peripherals::health::Health;
