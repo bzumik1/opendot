@@ -157,7 +157,7 @@ jobs:
         run: |
           cargo build --locked -p opendot-agent --target-dir target/default
           cargo build --locked -p opendot-agent --target-dir target/all --all-features
-          python -I tools/ha-combined-check.py target/all/debug/opendot-agent --default-build target/default/debug/opendot-agent
+          sudo "$(command -v python)" -I tools/ha-combined-check.py target/all/debug/opendot-agent --default-build target/default/debug/opendot-agent
       - name: Wake word against the reference implementation
         run: |
           pip install ai-edge-litert==2.5.0 pymicro-features==2.0.2 numpy
@@ -182,7 +182,7 @@ jobs:
           persist-credentials: false
       - name: Select Rust
         run: |
-          rustup toolchain install 1.100.0 --profile minimal --component clippy --target aarch64-unknown-linux-musl
+          rustup toolchain install 1.100.0 --profile minimal --component clippy --target aarch64-unknown-linux-musl --target x86_64-unknown-linux-musl
           rustup default 1.100.0
       - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
         with:
@@ -217,6 +217,32 @@ jobs:
           grep -Fx 'test voice::tests::reconnect_waits_for_the_previous_pipeline_without_sending_audio ... ok' target/switch.log
           grep -Fx 'test voice::tests::reconnect_without_an_end_does_not_extend_the_wait_on_another_disconnect ... ok' target/switch.log
           grep -F 'test result: ok.' target/switch.log
+        shell: bash
+      - name: Find no sent audio in freed memory or on the stack with musl
+        run: |
+          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_RUNNER=qemu-aarch64
+          for target in aarch64-unknown-linux-musl x86_64-unknown-linux-musl; do
+            cargo test --locked --release --target "$target" -p opendot-agent --bin opendot-agent --features simulated-voice-input -- api::wipe:: test_memory:: a_read_leaves_no_samples | tee target/wipe.log
+            grep -Fx 'test api::wipe::a_connection_leaves_no_audio_in_freed_memory ... ok' target/wipe.log
+            grep -Fx 'test api::wipe::a_refused_message_is_wiped ... ok' target/wipe.log
+            grep -Fx 'test api::wipe::a_sent_message_is_wiped_at_once ... ok' target/wipe.log
+            grep -Fx 'test api::wipe::queued_audio_is_wiped_with_the_connection ... ok' target/wipe.log
+            grep -Fx 'test tap_voice::tests::a_read_leaves_no_samples_on_the_stack ... ok' target/wipe.log
+            grep -Fx 'test test_memory::tests::a_wiped_buffer_leaves_nothing ... ok' target/wipe.log
+            grep -Fx 'test test_memory::tests::the_search_finds_a_remnant_that_starts_anywhere_in_a_mark ... ok' target/wipe.log
+            grep -Fx 'test test_memory::tests::the_search_finds_what_an_ordinary_buffer_leaves ... ok' target/wipe.log
+            grep -F 'test result: ok. 8 passed;' target/wipe.log
+            cargo test --locked --release --target "$target" -p voice-input --lib -- tap::tests:: | tee target/tap.log
+            grep -Fx 'test tap::tests::clearing_the_queue_alone_keeps_the_samples ... ok' target/tap.log
+            grep -Fx 'test tap::tests::discarded_samples_are_wiped_in_the_queue ... ok' target/tap.log
+            grep -Fx 'test tap::tests::read_samples_are_wiped_in_the_queue ... ok' target/tap.log
+          done
+        shell: bash
+      - name: Write no core dumps with musl
+        run: |
+          cargo test --locked --release --target x86_64-unknown-linux-musl -p opendot-agent --test dumps | tee target/dumps.log
+          grep -Fx 'test a_running_agent_can_leave_no_core_dump ... ok' target/dumps.log
+          grep -Fx 'test an_agent_that_cannot_refuse_core_dumps_does_not_start ... ok' target/dumps.log
         shell: bash
       - name: Whole chain under QEMU, simulated time
         run: python -I tools/ha-voice-input-check.py target/aarch64-unknown-linux-musl/release/opendot-agent --runner qemu-aarch64 --part simulated-time

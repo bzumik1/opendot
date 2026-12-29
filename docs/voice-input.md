@@ -160,9 +160,29 @@ If *L* > *A*, nothing is guaranteed. How much leaves then depends on the age of 
 
 Audio captured **before** the press is another matter:
 
-- Frames already handed to the socket cannot be recalled. They may arrive at the client after the press.
+- Frames already handed to the socket cannot be recalled. They may arrive at the client after the press. If you press mute while you speak, a little of what you said just before the press can still reach your own Home Assistant, because it is already in the kernel's TCP queue: about 0.65 s by calculation, which is not measured and not a guaranteed maximum.
 - Until the switch reports, the agent does not know of the press and goes on sending older audio out of the retention. The table counts these samples as "sent after the press".
-- Once the input closes, everything unsent is dropped.
+- Once the input closes, no further frame is taken from it, and what waits in the input is dropped. The one frame whose sending has already begun may still have to be finished before the stop (see [Order on the wire](voice-satellite.md#a-client-that-stops-taking-audio)).
+
+## Copies in the agent's memory
+
+On its way to the socket a frame is copied several times: from the input, into the frame, into the API message, into the queue of the connection and, with Noise, into the buffer that is encrypted. The queue of the input (`voice-input/src/tap.rs`) overwrites samples with volatile writes when they are read or discarded, and `agent/src/wiped.rs` does the same with each later copy when it is no longer needed: after the send, after an error, when a run is stopped and when a connection ends with messages in its queue. Without Noise the frame on its way to the kernel is wiped once the kernel has taken all of it.
+
+The cipher library keeps blocks of the plain audio on the stack while it encrypts. The agent therefore also clears the 8 KiB of stack below the call. This is best effort: what stays on the stack, and how deep, depends on the compiler, the target, the build options and the stack layout. The tests check it in their own release builds, which differ from the installed agent in the allocator, the test code and the handling of panics.
+
+The agent starts with both core limits at 0 and `PR_SET_DUMPABLE` at 0 and does not start if the kernel refuses either. A crash then writes no core dump.
+
+What this does not cover:
+
+- The kernel's socket buffers, and copies outside the agent.
+- Root and other privileged access to the running agent.
+- The stages before the queue: the capture, the filter and the period buffers. They clear their buffers with ordinary writes, some of which the compiler is asked to keep (`black_box`), which is weaker than a volatile write. The delay line of the gate uses volatile writes.
+- CPU registers, and an agent killed by a signal: its memory goes back to the kernel without being wiped.
+- The tests find every run of 64 bytes of a frame. They can miss shorter remains.
+
+**For checks and tools:** with `PR_SET_DUMPABLE` at 0, `/proc/PID/fd`, `exe`, `maps` and `wchan` of the agent are closed to its own user. Root with `CAP_SYS_PTRACE` still sees them, as on the device; `cmdline`, `comm`, `stat`, `status` and `limits` stay readable. `tools/ha-peripherals-check.py` and `tools/ha-combined-check.py` look at the open files and therefore need root or `unshare --map-root-user`.
+
+The tests are `agent/src/api_wipe.rs`, `test_memory.rs` and `agent/tests/dumps.rs`. The allocator of the test build searches every block that is freed, and the test then searches the stack of the finished thread. The tests in `voice-input/src/tap.rs` look at the slots of the queue after a read and after a discard. `voice-input.yml` repeats these memory tests in the release build with musl, for ARM64 under QEMU and for x86-64, because an optimized build leaves other remains than a debug build. It runs `dumps.rs` with musl only on x86-64, because QEMU's user mode does not show the limits and the dump flag of a real ARM64 process.
 
 ## Verification
 
