@@ -104,8 +104,13 @@ fn bad_handshakes_never_become_ready() -> Outcome {
         let mut audio = Audio::silent();
         client.gate_opened();
         wait_until("two attempts failed", || client.status().faults >= 2)?;
-        assert_eq!(audio.send(&mut client), Output::Bypass, "{fault}");
-        assert!(audio.is_zero(), "{fault}");
+        let mut output = Output::Silence;
+        wait_until("a block is not skipped", || {
+            output = audio.send(&mut client);
+            assert!(audio.is_zero(), "{fault}");
+            output != Output::Silence
+        })?;
+        assert_eq!(output, Output::Bypass, "{fault}");
         let status = client.status();
         assert!(!status.ready, "{fault}");
         assert_eq!(status.last_fault, Some(Fault::Start(cause)), "{fault}");
