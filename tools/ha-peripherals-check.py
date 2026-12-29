@@ -16,6 +16,7 @@ from aioesphomeapi import (
     EntityCategory,
     MediaPlayerCommand,
     MediaPlayerEntityState,
+    MediaPlayerFormatPurpose,
     MediaPlayerInfo,
     SensorInfo,
     TextSensorInfo,
@@ -49,6 +50,12 @@ STABLE = 5
 DIAGNOSTICS = {"ring_problem": BinarySensorInfo, "voice_control": TextSensorInfo, "voice_notice": TextSensorInfo}
 NOTICE = "The last request was cancelled, check its result"
 FEATURES = 4 | 8 | 1024
+PLAYER_FEATURES = 0x36760D
+PLAYER_FORMATS = [
+    ("wav", 48000, 1, MediaPlayerFormatPurpose.DEFAULT, 2),
+    ("wav", 0, 1, MediaPlayerFormatPurpose.ANNOUNCEMENT, 2),
+]
+PLAYER_SENSORS = {"output_problem", "announcement_notice", "spoken_answers"}
 MEDIA = "http://media.invalid/answer.wav?token=not-for-any-log"
 HARDWARE = ("/dev/input", "/dev/snd", "/dev/i2c", "/sys/")
 
@@ -73,13 +80,15 @@ class Panel:
 
 
 class Agent(voice.Agent):
-    def __init__(self, binary, port, key_file, chip, source, polarity=POLARITY, output=True, history=None):
+    def __init__(self, binary, port, key_file, chip, source, polarity=POLARITY, output=True, history=None, player=False):
         options = [chip, str(CEILING), *([polarity] if polarity else [])]
         self.since = len(LOG)
         self.source = source
         self.history = history or ring_history()
         self.panel_options = ["--peripherals", "simulated-" + ":".join(options), "--ring-history", self.history.name]
         extra = [*self.panel_options, *(["--output", "simulated"] if output else [])]
+        if output and not player:
+            extra.append("--playback-disabled")
         super().__init__(binary, port, key_file, SOURCES[source], *extra)
 
     async def logged(self, text, since):
@@ -502,6 +511,7 @@ class Speaker:
         players = [entity for entity in entities if isinstance(entity, MediaPlayerInfo)]
         check(len(players) == 1, "there is one media player")
         self.info = players[0]
+        self.sensors = PLAYER_SENSORS & {entity.object_id for entity in entities}
         self.client.subscribe_states(self.heard)
         await self.told(0)
         return self
@@ -565,6 +575,7 @@ async def output(agent, assist, port, key):
         "it is the announcer, with volume, mute and volume steps only",
     )
     check(not first.info.supports_pause and not first.info.supported_formats, "it claims no pause and no format")
+    check(not first.sensors, "and there is no sensor of a player")
     both = [first, second]
     since = len(LOG)
     first.order(volume=0.3)
@@ -917,6 +928,35 @@ async def unverified(binary, port, key, key_file, chip):
         agent.stop()
 
 
+async def with_player(binary, port, key, key_file, chip):
+    say(f"== {chip}, an output that also plays")
+    agent = Agent(binary, port, key_file, chip, "synthetic", player=True)
+    try:
+        await agent.wait_for("panel: input open")
+        speaker = await Speaker(await voice.connect(port, key)).subscribe()
+        info = speaker.info
+        check(
+            (info.object_id, info.key, info.feature_flags) == (OBJECT_ID, fnv1(OBJECT_ID), PLAYER_FEATURES),
+            "it is the same announcer, with exactly the features of the player",
+        )
+        formats = [(item.format, item.sample_rate, item.num_channels, item.purpose, item.sample_bytes) for item in info.supported_formats]
+        check(info.supports_pause and formats == PLAYER_FORMATS, "it claims pause and exactly the two WAV formats")
+        check(speaker.sensors == PLAYER_SENSORS, "and it has every sensor of a player")
+        speaker.order(volume=0.3)
+        await agreed(agent, [speaker], 30, False, "a client sets the volume")
+        await agent.panel("tap volume-up")
+        await agreed(agent, [speaker], 35, False, "a button steps up")
+        for announcement in (False, True):
+            since = len(LOG)
+            state = await speaker.answered(media_url=MEDIA, announcement=announcement)
+            check(state == (35, False, "IDLE"), f"announcement={announcement}: the client is told the unchanged state")
+            await agent.panel()
+            check("output: refused, source not approved\n" in LOG[since:], f"announcement={announcement}: an address that is not approved is refused")
+        await speaker.client.disconnect()
+    finally:
+        agent.stop()
+
+
 def no_live_input(binary, key_file, build):
     for source in ("live", "ul9", "mic", "hw:0,0", "simulated-ul9:live", "/dev/snd/pcmC0D0c"):
         voice.refused_start(binary, ["--encryption-key-file", key_file, "--voice", source], "unknown voice source", f"{build}: no live input, {source} is refused")
@@ -972,6 +1012,7 @@ async def main():
             voice.refused_start(default, options, "unknown option --output", "the default build has no simulated output")
         for chip in [args.chip] if args.chip else CHIPS:
             await unverified(binary, args.port, key, key_file, chip)
+            await with_player(binary, args.port, key, key_file, chip)
             for source in [args.source] if args.source else SOURCES:
                 await chain(binary, args.port, key, key_file, chip, source)
                 await extra(binary, args.port, key, key_file, chip, source)

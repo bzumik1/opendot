@@ -15,7 +15,7 @@ opendot-agent serve --encryption-key-file PATH --voice simulated-ul9 --periphera
 
 | `--output` (feature `simulated-output`) | Meaning |
 |---|---|
-| `simulated` | a `media_player` entity for the volume and mute of a software output; it needs `--encryption-key-file`, and neither `--voice` nor `--peripherals` |
+| `simulated` | a `media_player` entity for the volume and mute of a software output; it needs `--encryption-key-file`, and neither `--voice` nor `--peripherals`. In a build with `announce` a voice satellite also [plays through it](announcements.md#which-way-an-answer-takes), even without `--announce-source`; `--playback-disabled` leaves only volume and mute |
 
 | `--ring-history` (feature build only) | Meaning |
 |---|---|
@@ -196,12 +196,12 @@ A passive listing of one Echo (2026-12-19) has `gpio-keys` as `event0`, device 1
 |---|---|
 | `cargo test -p opendot-agent --features simulated-peripherals` | panel, strictest mute, observer, refused options, the history of faults over restarts and storage errors |
 | `cargo test -p opendot-agent --features simulated-output` | shared state, messages, reports to several connections, amplitude, saturation, ramp and mute of the PCM |
-| `tools/ha-core-check.sh AGENT simulated-lp5036` or `simulated-is31fl3246` | a real Home Assistant without a route to the network: volume and mute both ways, refused values and services, another client, the microphone's mute, a fault of the ring during a run, the three diagnostics, a disabled entry, a killed and restarted agent |
-| `tools/ha-peripherals-check.py` | the real aioesphomeapi over Noise with both LED chips and both simulated sources: run, stop, volume, mute during the stream, lost events, removed input, failed writes, faults of the ring before, during and after a run and while muted, a blue that comes too late, the hold after three faults, the diagnostics and that no client can change them, output volume and mute from several clients, the panel and the console, reconnects, refused commands, a ring in use, disconnection, a late answer, restart of the agent, also while the ring is held, a damaged history, a directory in use, unverified polarity, refused live inputs |
+| `tools/ha-core-check.sh AGENT simulated-lp5036` or `simulated-is31fl3246` | a real Home Assistant without a route to the network: volume and mute both ways, refused values and services, another client, the microphone's mute, a fault of the ring during a run, the three diagnostics, a disabled entry, a killed and restarted agent. The output has no player (`--playback-disabled`); `https-choice` checks the satellite with one |
+| `tools/ha-peripherals-check.py` | the real aioesphomeapi over Noise with both LED chips and both simulated sources: run, stop, volume, mute during the stream, lost events, removed input, failed writes, faults of the ring before, during and after a run and while muted, a blue that comes too late, the hold after three faults, the diagnostics and that no client can change them, output volume and mute from several clients, the panel and the console, reconnects, refused commands, a ring in use, disconnection, a late answer, restart of the agent, also while the ring is held, a damaged history, a directory in use, unverified polarity, refused live inputs. The output takes only volume and mute there (`--playback-disabled`); a last part starts the satellite without that option and checks the player it then has |
 
 ```sh
 cargo build --locked -p opendot-agent && cp target/debug/opendot-agent default-agent
-cargo build --locked -p opendot-agent --features simulated-peripherals
+cargo build --locked -p opendot-agent --all-features
 python -I tools/ha-peripherals-check.py target/debug/opendot-agent --default-build ./default-agent
 ```
 

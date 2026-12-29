@@ -727,9 +727,12 @@ pub fn console(output: Arc<Output>, next: Console) -> Console {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::api::{
-        fnv1_hash,
-        tests::{KEY, NoiseClient, noise_config, start, start_counted, wait_for_free_slots},
+    use crate::{
+        api::{
+            fnv1_hash,
+            tests::{KEY, NoiseClient, noise_config, start, start_counted, wait_for_free_slots},
+        },
+        voice::Voice,
     };
     #[cfg(feature = "announce")]
     use std::sync::atomic::AtomicBool;
@@ -826,7 +829,6 @@ pub(crate) mod tests {
         client.send(SUBSCRIBE, &[]);
         client.expect(UPTIME);
         assert_eq!(client.receive().unwrap(), problem(failed));
-        client.expect(NOTICE_STATE_RESPONSE);
         assert_eq!(
             client.expect(STATE_RESPONSE),
             state(key(), level(50, false))
@@ -1181,11 +1183,33 @@ pub(crate) mod tests {
             client.expect(LIST_PROBLEM_RESPONSE),
             problem_entity(fnv1_hash(PROBLEM_OBJECT_ID))
         );
-        assert_eq!(
-            client.expect(LIST_NOTICE_RESPONSE),
-            notice_entity(fnv1_hash(NOTICE_OBJECT_ID))
-        );
         client.expect(DONE);
+    }
+
+    #[test]
+    fn only_a_voice_satellite_with_a_player_has_the_announcement_notice() {
+        for (voice, plays) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut config = noise_config();
+            config.output = Some(Arc::new(Output::default()));
+            if plays {
+                config.player = Some(Arc::new(Calls::default()));
+            }
+            if voice {
+                config.enable_voice(Arc::new(Voice::synthetic())).unwrap();
+            }
+            let mut client = connect(start(config));
+            let listed = notice_entity(fnv1_hash(NOTICE_OBJECT_ID));
+            let reported = notice_state(fnv1_hash(NOTICE_OBJECT_ID), Notice::None);
+            for (request, last, notice) in [
+                (LIST, DONE, (LIST_NOTICE_RESPONSE, listed)),
+                (SUBSCRIBE, STATE_RESPONSE, (NOTICE_STATE_RESPONSE, reported)),
+            ] {
+                client.send(request, &[]);
+                let messages = std::iter::from_fn(|| client.receive().filter(|m| m.0 != last));
+                let count = messages.filter(|message| *message == notice).count();
+                assert_eq!(count, usize::from(voice && plays));
+            }
+        }
     }
 
     #[test]
@@ -1246,7 +1270,6 @@ pub(crate) mod tests {
         client.send(SUBSCRIBE, &[]);
         client.expect(UPTIME);
         assert_eq!(client.receive().unwrap(), problem(true));
-        client.expect(NOTICE_STATE_RESPONSE);
         client.expect(STATE_RESPONSE);
         sync(&mut client);
     }

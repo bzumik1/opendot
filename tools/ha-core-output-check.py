@@ -346,7 +346,7 @@ if __name__ == "__main__":
     history = tempfile.TemporaryDirectory(prefix="opendot-ring-", dir="/dev/shm")
     try:
         core.Agent.options = (
-            "--output", "simulated", "--peripherals", f"{arguments.source}:20:set-is-muted", "--ring-history", history.name
+            "--output", "simulated", "--playback-disabled", "--peripherals", f"{arguments.source}:20:set-is-muted", "--ring-history", history.name
         )
         core.run(arguments.agent, scenario)
     finally:

@@ -1253,6 +1253,7 @@ pub(crate) mod tests {
         http_source::tests::{origin, quick, read_request, serve},
         output::{self, Level},
         speech::Ticket,
+        voice::Voice,
         wav::{
             BLOCK_BYTES,
             tests::{header, pcm},
@@ -3633,7 +3634,6 @@ pub(crate) mod tests {
             client.expect(output::PROBLEM_STATE_RESPONSE),
             problem(failed)
         );
-        client.expect(output::NOTICE_STATE_RESPONSE);
         client.expect(output::STATE_RESPONSE);
         client
     }
@@ -3811,12 +3811,30 @@ pub(crate) mod tests {
     fn the_announcement_notice_reaches_home_assistant_when_it_changes() {
         let gate = Arc::new(Gate::default());
         gate.release();
-        let (player, addr) = serve_api(logged_player(
+        let player = Arc::new(logged_player(
             &[dead_origin()],
             Brittle::new(&Arc::new(Log::default()), Fault::Never, &gate),
         ));
+        let mut config = noise_config();
+        config.output = Some(Arc::clone(&player.shared.output));
+        config.player = Some(Arc::clone(&player) as Arc<dyn Playback>);
+        config.enable_voice(Arc::new(Voice::synthetic())).unwrap();
+        let addr = start(config);
         let state = |notice| output::notice_state(fnv1_hash(output::NOTICE_OBJECT_ID), notice);
-        let mut client = subscribe_to_problem(addr, false);
+        let subscribed = |notice| {
+            let mut client = NoiseClient::connect(addr);
+            client.handshake(KEY).unwrap();
+            client.send(1, &[]);
+            client.expect(2);
+            client.send(20, &[]);
+            client.expect(25);
+            client.expect(output::PROBLEM_STATE_RESPONSE);
+            assert_eq!(client.expect(output::NOTICE_STATE_RESPONSE), state(notice));
+            client.expect(output::STATE_RESPONSE);
+            client.expect(output::NOTICE_STATE_RESPONSE);
+            client
+        };
+        let mut client = subscribed(Notice::None);
         assert!(
             player
                 .announce("http://192.0.2.7:8123/x.wav", Order::now())
@@ -3826,17 +3844,7 @@ pub(crate) mod tests {
             client.expect(output::NOTICE_STATE_RESPONSE),
             state(Notice::NoHttps)
         );
-        let mut late = NoiseClient::connect(addr);
-        late.handshake(KEY).unwrap();
-        late.send(1, &[]);
-        late.expect(2);
-        late.send(20, &[]);
-        late.expect(25);
-        late.expect(output::PROBLEM_STATE_RESPONSE);
-        assert_eq!(
-            late.expect(output::NOTICE_STATE_RESPONSE),
-            state(Notice::NoHttps)
-        );
+        subscribed(Notice::NoHttps);
     }
 
     #[cfg(all(

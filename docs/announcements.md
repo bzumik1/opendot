@@ -197,7 +197,7 @@ On the connection way there is a second case. Home Assistant 2026.12.2 makes ann
 
 The same is said, on either way, for an announcement or media from one of the two proxy paths over `https` whose address the check refused, or whose download failed because of the connection or TLS. An `https` address with another path, such as a radio station, does not set it, and neither does a stop, a replacement or a mute. If the address was still being checked when the wait ended, HTTPS may work a moment later. The log then says `announce: not played, the HTTPS address for it was still being checked`, and the sensor `Not played: the HTTPS address of Home Assistant was still being checked, try again`.
 
-The sensor is separate from [Voice notice](voice-satellite.md#checking-a-cancelled-request): that one says that a request was cancelled and may have acted, and the next request clears it, which would hide this reason. It exists on every voice satellite with a player.
+The sensor is separate from [Voice notice](voice-satellite.md#checking-a-cancelled-request): that one says that a request was cancelled and may have acted, and the next request clears it, which would hide this reason. It exists on every voice satellite with a player; a player without `--voice` does not have it.
 
 ### Why not `SPEAKER`
 

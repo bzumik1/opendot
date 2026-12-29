@@ -767,8 +767,13 @@ impl<'a> Connection<'a> {
     }
 
     #[cfg(feature = "media-output")]
+    fn tells_notice(&self) -> bool {
+        self.config.player.is_some() && self.config.voice.is_some()
+    }
+
+    #[cfg(feature = "media-output")]
     fn report_notice(&mut self) -> io::Result<bool> {
-        if self.config.player.is_none() {
+        if !self.tells_notice() {
             return Ok(false);
         }
         let Some(notice) = self.output.as_ref().and_then(output::Link::pending_notice) else {
@@ -983,6 +988,8 @@ impl<'a> Connection<'a> {
                     if plays {
                         let key = fnv1_hash(output::PROBLEM_OBJECT_ID);
                         self.send(output::LIST_PROBLEM_RESPONSE, &output::problem_entity(key))?;
+                    }
+                    if self.tells_notice() {
                         let key = fnv1_hash(output::NOTICE_OBJECT_ID);
                         self.send(output::LIST_NOTICE_RESPONSE, &output::notice_entity(key))?;
                     }
