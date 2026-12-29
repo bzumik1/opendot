@@ -139,10 +139,10 @@ impl Sink for Earpiece {
         let needed = PLAYING_BYTES.max(self.ear.needed.load(Ordering::SeqCst));
         let playing = self.taken >= needed;
         if playing && self.melody.is_none() {
-            let _ = self
-                .ear
-                .spoke
-                .compare_exchange(0, self.taken, Ordering::SeqCst, Ordering::SeqCst);
+            let _ =
+                self.ear
+                    .spoke
+                    .compare_exchange(0, self.taken, Ordering::SeqCst, Ordering::SeqCst);
         }
         if playing && let Some(taken) = self.melody {
             self.ear.told.store(taken, Ordering::SeqCst);
@@ -193,7 +193,8 @@ impl Door {
         if self.hold.load(Ordering::SeqCst) > 0 && self.hold.fetch_sub(1, Ordering::SeqCst) == 1 {
             self.inside.store(true, Ordering::SeqCst);
             let started = Instant::now();
-            while !self.released.load(Ordering::SeqCst) && started.elapsed() < Duration::from_secs(20)
+            while !self.released.load(Ordering::SeqCst)
+                && started.elapsed() < Duration::from_secs(20)
             {
                 pause(1);
             }
@@ -203,7 +204,10 @@ impl Door {
     fn entered(&self) {
         let started = Instant::now();
         while !self.inside.load(Ordering::SeqCst) {
-            assert!(started.elapsed() < Duration::from_secs(8), "nobody at the door");
+            assert!(
+                started.elapsed() < Duration::from_secs(8),
+                "nobody at the door"
+            );
             pause(1);
         }
     }
@@ -1402,7 +1406,10 @@ fn a_message_right_after_the_melody_has_started_is_heard() {
 
 fn heard_after(alarm: &Alarm, from: Instant, index: usize, what: &str) -> Duration {
     while alarm.ear.melodies() <= index {
-        assert!(from.elapsed() < Duration::from_secs(45), "{what}: no melody");
+        assert!(
+            from.elapsed() < Duration::from_secs(45),
+            "{what}: no melody"
+        );
         pause(2);
     }
     let waited = alarm.ear.melody(index).saturating_duration_since(from);
@@ -1436,7 +1443,10 @@ fn replaced_before_its_worker_runs(speech_ms: usize, what: &str) -> Duration {
 fn a_melody_replaced_before_its_worker_runs_comes_back_over_a_silent_message() {
     let waited = replaced_before_its_worker_runs(0, "a silent message first");
     assert!(waited <= PASS_LIMIT, "{waited:?}");
-    assert!(waited >= ALARM_WAIT - Duration::from_millis(100), "{waited:?}");
+    assert!(
+        waited >= ALARM_WAIT - Duration::from_millis(100),
+        "{waited:?}"
+    );
 }
 
 fn a_melody_replaced_before_its_worker_runs_is_not_held_by_speech_past_30_s() {
@@ -1469,7 +1479,12 @@ fn a_melody_replaced_behind_fading_media_is_tried_again() {
     let again = alarm.passes();
     alarm.ear.stalled.store(false, Ordering::SeqCst);
     let released = Instant::now();
-    let waited = heard_after(&alarm, released, 0, "behind media, after the output is free");
+    let waited = heard_after(
+        &alarm,
+        released,
+        0,
+        "behind media, after the output is free",
+    );
     assert_eq!(again, [0, 0], "no second try while the output was held");
     assert!(waited <= SOON, "{waited:?}");
 }
@@ -1505,7 +1520,9 @@ impl Sink for Buffered {
     fn write(&mut self, pcm: &[u8], cancel: &AtomicBool) -> bool {
         self.0 += pcm.len();
         if self.0 > THRESHOLD_BYTES {
-            thread::sleep(Duration::from_micros(pcm.len() as u64 * 1_000_000 / 384_000));
+            thread::sleep(Duration::from_micros(
+                pcm.len() as u64 * 1_000_000 / 384_000,
+            ));
         }
         !cancel.load(Ordering::SeqCst)
     }
@@ -1562,7 +1579,10 @@ fn a_frame_the_output_cannot_play_yet(first: u64, every: Option<u64>, what: &str
         if let Some(&heard) = alarm.record.begun.lock().unwrap().first() {
             break heard;
         }
-        assert!(rang.elapsed() < Duration::from_secs(45), "{what}: no melody");
+        assert!(
+            rang.elapsed() < Duration::from_secs(45),
+            "{what}: no melody"
+        );
         pause(2);
     };
     let waited = heard.saturating_duration_since(rang);
@@ -1676,13 +1696,14 @@ fn a_pass_that_was_overdue_when_the_speech_began_takes_the_output() {
     };
     pause(400);
     let chime = |revision, due| {
-        alarm
-            .player
-            .arm(revision, Some(Pass { due, held: due }));
+        alarm.player.arm(revision, Some(Pass { due, held: due }));
         alarm.player.chime(Sound::Finished(0), false, false)
     };
     let after = chime(1, Instant::now());
-    assert_eq!(after.map_err(|declined| declined.speech), Err(Speech::Sounding));
+    assert_eq!(
+        after.map_err(|declined| declined.speech),
+        Err(Speech::Sounding)
+    );
     let before = chime(2, began - Duration::from_secs(1));
     assert!(before.is_ok(), "{before:?}");
 }
@@ -1728,10 +1749,19 @@ fn a_clip_shorter_than_the_start_of_the_output_counts_at_its_end() {
     spoken(&alarm);
     pause(200);
     let now = Instant::now();
-    alarm.player.arm(1, Some(Pass { due: now, held: now }));
+    alarm.player.arm(
+        1,
+        Some(Pass {
+            due: now,
+            held: now,
+        }),
+    );
     let declined = alarm.player.chime(Sound::Finished(0), false, false);
     alarm.ear.draining.store(false, Ordering::SeqCst);
-    assert_eq!(declined.map_err(|declined| declined.speech), Err(Speech::Sounding));
+    assert_eq!(
+        declined.map_err(|declined| declined.speech),
+        Err(Speech::Sounding)
+    );
 }
 
 fn speech_is_told_within_one_piece_of_the_output() {
@@ -1757,9 +1787,18 @@ fn a_pass_that_was_only_due_when_the_speech_began_waits_for_it() {
     let began = Instant::now();
     pause(5500);
     let due = began - Duration::from_millis(100);
-    alarm.player.arm(1, Some(Pass { due, held: Instant::now() }));
+    alarm.player.arm(
+        1,
+        Some(Pass {
+            due,
+            held: Instant::now(),
+        }),
+    );
     let declined = alarm.player.chime(Sound::Finished(0), false, false);
-    assert_eq!(declined.map_err(|declined| declined.speech), Err(Speech::Sounding));
+    assert_eq!(
+        declined.map_err(|declined| declined.speech),
+        Err(Speech::Sounding)
+    );
 }
 
 pub(crate) fn side_by_side(cases: &[(&str, fn())]) {
@@ -1779,69 +1818,11 @@ pub(crate) fn side_by_side(cases: &[(&str, fn())]) {
     });
 }
 
+const LATER_CASES: Duration = Duration::from_secs(10);
+
 #[test]
 fn alarm_cases_that_wait_in_real_time() {
-    let cases: [(&str, fn()); 55] = [
-        (
-            "a_pass_that_was_only_due_when_the_speech_began_waits_for_it",
-            a_pass_that_was_only_due_when_the_speech_began_waits_for_it,
-        ),
-        (
-            "speech_whose_start_crosses_the_deadline_loses",
-            speech_whose_start_crosses_the_deadline_loses,
-        ),
-        (
-            "a_clip_shorter_than_the_start_of_the_output_counts_at_its_end",
-            a_clip_shorter_than_the_start_of_the_output_counts_at_its_end,
-        ),
-        (
-            "speech_is_told_within_one_piece_of_the_output",
-            speech_is_told_within_one_piece_of_the_output,
-        ),
-        (
-            "a_melody_replaced_before_its_worker_runs_comes_back_over_a_silent_message",
-            a_melody_replaced_before_its_worker_runs_comes_back_over_a_silent_message,
-        ),
-        (
-            "a_melody_replaced_before_its_worker_runs_is_not_held_by_speech_past_30_s",
-            a_melody_replaced_before_its_worker_runs_is_not_held_by_speech_past_30_s,
-        ),
-        (
-            "a_melody_replaced_behind_fading_media_is_tried_again",
-            a_melody_replaced_behind_fading_media_is_tried_again,
-        ),
-        (
-            "an_interrupted_melody_is_told_before_its_worker_runs",
-            an_interrupted_melody_is_told_before_its_worker_runs,
-        ),
-        (
-            "one_frame_through_dl2_does_not_hold_the_alarm",
-            one_frame_through_dl2_does_not_hold_the_alarm,
-        ),
-        (
-            "a_frame_every_4_s_through_dl2_does_not_hold_the_alarm",
-            a_frame_every_4_s_through_dl2_does_not_hold_the_alarm,
-        ),
-        (
-            "a_publication_held_back_does_not_let_late_speech_hold_the_alarm",
-            a_publication_held_back_does_not_let_late_speech_hold_the_alarm,
-        ),
-        (
-            "a_short_clip_is_heard_and_reported_as_played",
-            a_short_clip_is_heard_and_reported_as_played,
-        ),
-        (
-            "the_wake_word_stays_closed_before_the_output_starts",
-            the_wake_word_stays_closed_before_the_output_starts,
-        ),
-        (
-            "a_started_melody_clears_only_the_pass_it_was_accepted_under",
-            a_started_melody_clears_only_the_pass_it_was_accepted_under,
-        ),
-        (
-            "a_pass_that_was_overdue_when_the_speech_began_takes_the_output",
-            a_pass_that_was_overdue_when_the_speech_began_takes_the_output,
-        ),
+    let cases: [(&str, fn()); 40] = [
         (
             "the_start_is_told_within_one_piece_of_the_output",
             the_start_is_told_within_one_piece_of_the_output,
@@ -2003,5 +1984,71 @@ fn alarm_cases_that_wait_in_real_time() {
             a_message_right_after_the_melody_has_started_is_heard,
         ),
     ];
-    side_by_side(&cases);
+    let later: [(&str, fn()); 15] = [
+        (
+            "a_pass_that_was_only_due_when_the_speech_began_waits_for_it",
+            a_pass_that_was_only_due_when_the_speech_began_waits_for_it,
+        ),
+        (
+            "speech_whose_start_crosses_the_deadline_loses",
+            speech_whose_start_crosses_the_deadline_loses,
+        ),
+        (
+            "a_clip_shorter_than_the_start_of_the_output_counts_at_its_end",
+            a_clip_shorter_than_the_start_of_the_output_counts_at_its_end,
+        ),
+        (
+            "speech_is_told_within_one_piece_of_the_output",
+            speech_is_told_within_one_piece_of_the_output,
+        ),
+        (
+            "a_melody_replaced_before_its_worker_runs_comes_back_over_a_silent_message",
+            a_melody_replaced_before_its_worker_runs_comes_back_over_a_silent_message,
+        ),
+        (
+            "a_melody_replaced_before_its_worker_runs_is_not_held_by_speech_past_30_s",
+            a_melody_replaced_before_its_worker_runs_is_not_held_by_speech_past_30_s,
+        ),
+        (
+            "a_melody_replaced_behind_fading_media_is_tried_again",
+            a_melody_replaced_behind_fading_media_is_tried_again,
+        ),
+        (
+            "an_interrupted_melody_is_told_before_its_worker_runs",
+            an_interrupted_melody_is_told_before_its_worker_runs,
+        ),
+        (
+            "one_frame_through_dl2_does_not_hold_the_alarm",
+            one_frame_through_dl2_does_not_hold_the_alarm,
+        ),
+        (
+            "a_frame_every_4_s_through_dl2_does_not_hold_the_alarm",
+            a_frame_every_4_s_through_dl2_does_not_hold_the_alarm,
+        ),
+        (
+            "a_publication_held_back_does_not_let_late_speech_hold_the_alarm",
+            a_publication_held_back_does_not_let_late_speech_hold_the_alarm,
+        ),
+        (
+            "a_short_clip_is_heard_and_reported_as_played",
+            a_short_clip_is_heard_and_reported_as_played,
+        ),
+        (
+            "the_wake_word_stays_closed_before_the_output_starts",
+            the_wake_word_stays_closed_before_the_output_starts,
+        ),
+        (
+            "a_started_melody_clears_only_the_pass_it_was_accepted_under",
+            a_started_melody_clears_only_the_pass_it_was_accepted_under,
+        ),
+        (
+            "a_pass_that_was_overdue_when_the_speech_began_takes_the_output",
+            a_pass_that_was_overdue_when_the_speech_began_takes_the_output,
+        ),
+    ];
+    thread::scope(|scope| {
+        scope.spawn(|| side_by_side(&cases));
+        thread::sleep(LATER_CASES);
+        side_by_side(&later);
+    });
 }

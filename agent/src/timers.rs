@@ -1876,7 +1876,10 @@ pub(crate) mod tests {
                 .apply(event(Kind::Finished, "a", 0), now + secs(received))
                 .unwrap();
             told.advance(now + secs(13));
-            assert_eq!(told.melody.map(|melody| melody.since), Some(now + secs(due)));
+            assert_eq!(
+                told.melody.map(|melody| melody.since),
+                Some(now + secs(due))
+            );
         }
     }
 
