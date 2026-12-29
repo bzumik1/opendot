@@ -10,6 +10,7 @@ use crate::{
     proto::{Frame, MAX_PAYLOAD, Message, encode_frame, parse_frame},
     sensors::{self, Sensors},
     telemetry::{self, Telemetry},
+    timers,
     voice::{self, Outlet, Voice, Wait},
 };
 use std::{
@@ -846,6 +847,14 @@ impl<'a> Connection<'a> {
                         self.send(output::LIST_PROBLEM_RESPONSE, &output::problem_entity(key))?;
                     }
                 }
+                if self
+                    .voice
+                    .as_ref()
+                    .is_some_and(|link| link.voice.has_timers())
+                {
+                    let entity = timers::button_entity(fnv1_hash(timers::BUTTON_OBJECT_ID));
+                    self.send(timers::LIST_BUTTON_RESPONSE, &entity)?;
+                }
                 if let Some(link) = &self.diagnostics {
                     for (kind, entity) in link.entities(fnv1_hash) {
                         self.send(kind, &entity)?;
@@ -892,6 +901,12 @@ impl<'a> Connection<'a> {
                 if let Some(link) = &mut self.output {
                     let player = self.config.player.as_deref();
                     link.receive(fnv1_hash(output::OBJECT_ID), &frame.payload, player)?;
+                }
+            }
+            timers::BUTTON_COMMAND_REQUEST => {
+                if let Some(link) = &self.voice {
+                    let key = fnv1_hash(timers::BUTTON_OBJECT_ID);
+                    link.voice.press(key, &frame.payload)?;
                 }
             }
             #[cfg(feature = "announce-https")]

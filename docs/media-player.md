@@ -62,7 +62,7 @@ The object id, name and key are those of the volume-only entity ([voice-peripher
 | a media URL | replaces the playing item and the queue |
 | a media URL with `ENQUEUE` | goes to the end of the queue; starts when nothing plays; stays paused when paused |
 | `PLAY`, `PAUSE`, `TOGGLE` | change what the user wants. During a voice run or an announcement they decide what happens afterwards |
-| `STOP` | ends the media, the queue and a sounding answer or announcement. It does not end a recording |
+| `STOP` | ends the media, the queue and a sounding answer or announcement. It does not end a recording, and it never dismisses a timer or an alarm: a ringing timer keeps ringing ([timers-alarms.md](timers-alarms.md#dismissal)) |
 | `MUTE`, `UNMUTE`, volume | as before, at once |
 | `REPEAT_ONE`, `REPEAT_OFF` | repeat the current item; kept until changed, also across `STOP` |
 | `CLEAR_PLAYLIST` | drops what waits, not what plays |

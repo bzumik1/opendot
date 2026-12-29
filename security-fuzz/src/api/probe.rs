@@ -246,7 +246,7 @@ pub fn messages(data: &[u8]) {
 
 fn source_kind(choice: u8) -> u32 {
     const KINDS: [u32; 19] = [
-        1, 5, 6, 7, 8, 9, 11, 11, 11, 20, 20, 36, 37, 65, 89, 92, 119, 121, 115,
+        1, 5, 6, 7, 8, 9, 11, 11, 62, 20, 20, 36, 37, 65, 89, 92, 119, 121, 115,
     ];
     KINDS[usize::from(choice) % KINDS.len()]
 }
