@@ -32,6 +32,7 @@ pub(crate) struct Ear {
     knocks: AtomicUsize,
     told: AtomicUsize,
     spoke: AtomicUsize,
+    needed: AtomicUsize,
     draining: AtomicBool,
 }
 
@@ -135,7 +136,8 @@ impl Sink for Earpiece {
     }
 
     fn started(&mut self) -> bool {
-        let playing = self.taken >= PLAYING_BYTES;
+        let needed = PLAYING_BYTES.max(self.ear.needed.load(Ordering::SeqCst));
+        let playing = self.taken >= needed;
         if playing && self.melody.is_none() {
             let _ = self
                 .ear
@@ -1735,13 +1737,15 @@ fn a_clip_shorter_than_the_start_of_the_output_counts_at_its_end() {
 fn speech_is_told_within_one_piece_of_the_output() {
     let audible = engine(Duration::ZERO, 1000);
     let alarm = Alarm::new(vec![origin(audible.addr)], patient());
+    alarm.ear.needed.store(8200, Ordering::SeqCst);
     let done = say(&alarm, audible.addr);
     let started = Instant::now();
     while done.played().is_none() {
         assert!(started.elapsed() < Duration::from_secs(5));
         pause(5);
     }
-    assert_eq!(alarm.ear.spoke.load(Ordering::SeqCst), PLAYING_BYTES);
+    let spoke = alarm.ear.spoke.load(Ordering::SeqCst);
+    assert!((8200..8200 + 480).contains(&spoke), "{spoke}");
 }
 
 fn a_pass_that_was_only_due_when_the_speech_began_waits_for_it() {
