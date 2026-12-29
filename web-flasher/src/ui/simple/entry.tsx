@@ -1,7 +1,9 @@
 import type { JSX } from 'preact'
+import { useState } from 'preact/hooks'
 import type { Problem } from '../hooks'
 import { useLang } from '../lang'
 import { Echo } from './art'
+import { ExpertConfirm } from './dialog'
 import { Card, Details, Frame, useHelp } from './frame'
 
 export type Before = { kind: 'none' } | { kind: 'connecting' } | { kind: 'gone' } | { kind: 'failed'; problem: Problem }
@@ -9,9 +11,11 @@ export type Before = { kind: 'none' } | { kind: 'connecting' } | { kind: 'gone' 
 export const Entry = (props: { state: Before; onExpert: () => void }): JSX.Element => {
   const { t } = useLang()
   const [help, setHelp] = useHelp()
+  const [asking, setAsking] = useState(false)
   const { state } = props
+  const mayLeave = state.kind !== 'connecting'
   return (
-    <Frame stage={1} pill={null} onExpert={state.kind === 'connecting' ? null : props.onExpert} help={help} setHelp={setHelp}>
+    <Frame stage={1} pill={null} onExpert={mayLeave ? () => setAsking(true) : null} help={help} setHelp={setHelp}>
       {state.kind === 'none' ? (
         <Card title={t('noProgram.title')}>
           <p>{t('noProgram.text')}</p>
@@ -44,6 +48,7 @@ export const Entry = (props: { state: Before; onExpert: () => void }): JSX.Eleme
           <Details lines={[t('error.code', { code: state.problem.code })]} />
         </>
       )}
+      {asking && mayLeave ? <ExpertConfirm demo={false} onConfirm={props.onExpert} onCancel={() => setAsking(false)} /> : null}
     </Frame>
   )
 }

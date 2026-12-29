@@ -524,6 +524,34 @@ test('the steps never cover the card when the page scrolls', async ({ page }) =>
   }
 })
 
+for (const [code, lang] of [['en', en], ['cs', cs]] as const) {
+  test(`the way to expert mode says that it can write to a real Echo, ${code}`, async ({ page }) => {
+    await page.addInitScript((value) => localStorage.setItem('opendot.language', value), code)
+    const asked = page.getByRole('dialog')
+
+    await page.goto('/')
+    await press(page, lang.app.expert)
+    await expect(asked).toContainText(lang.expert.text)
+    await expect(page.locator('.stages')).toHaveCount(0)
+    await asked.getByRole('button', { name: lang.expert.cancel }).click()
+    await expect(asked).toHaveCount(0)
+    await press(page, lang.app.expert)
+    await asked.getByRole('button', { name: lang.expert.confirm }).click()
+    await expect(page.locator('.stages')).toBeVisible()
+  })
+
+  for (const demo of [false, true]) {
+    test(`the dialog of the program ${demo ? 'in the demo' : 'outside the demo'}, ${code}`, async ({ page }) => {
+      await page.addInitScript((value) => localStorage.setItem('opendot.language', value), code)
+      const mock = await mockCompanion(page, state({ screen: 'check', stage: 1 }), { demo })
+      await mock.open()
+      await press(page, lang.app.expert)
+      await expect(page.getByRole('dialog')).toContainText(demo ? lang.expert.demo : lang.expert.text)
+      expect(goes(mock.actions)).toEqual([])
+    })
+  }
+}
+
 test('expert mode can be left again when the page came from the steps', async ({ page }) => {
   const mock = await mockCompanion(page, state({ screen: 'check', stage: 1 }))
   await mock.open()
@@ -600,6 +628,7 @@ test('the page without the program offers expert mode only', async ({ page }) =>
   await expect(page.locator('main button')).toHaveCount(0)
   expect((await page.request.get('/favicon.svg')).status()).toBe(200)
   await page.locator('header').getByRole('button', { name: cs.app.expert, exact: true }).click()
+  await page.getByRole('dialog').getByRole('button', { name: cs.expert.confirm }).click()
   await expect(page.locator('html')).toHaveAttribute('lang', 'en')
   await expect(page.locator('#stage-title')).toHaveText('Check hardware and safety')
   await press(page, 'Leave expert mode')

@@ -29,7 +29,7 @@ For the separate read-only [boot sensor](bootctl.md#home-assistant-boot-sensor),
 
 1. Copy `custom_components/opendot_ota` into `custom_components/` of the configuration directory and restart Home Assistant. HACS does not install this integration from this repository ([why](ha-integrations-quality.md#hacs)).
 2. Start the controller so that its socket is `opendot_ota/control.sock` in the configuration directory.
-3. In Settings, Devices & services, add **OpenDot OTA**. There is nothing to enter and there are no options. The form ends with `cannot_connect` while the controller does not answer, and can be sent again.
+3. In Settings, Devices & services, add **OpenDot OTA**. There is nothing to enter and there are no options. The form ends with `cannot_connect` while the controller does not answer, with `invalid_answer` for an answer that cannot be read and with `refused` when the controller refuses the status request. It can be sent again.
 
 **Data.** Home Assistant asks the controller every 10 s, and every second while a job is open. A device that is added to the registry of the controller appears by itself. A device that is no longer in it is removed from Home Assistant with its entities at the next answer. An outage or an unreadable answer removes nothing. Reports in Repairs about a removed device stay.
 
@@ -61,7 +61,7 @@ Name the update entity itself, a group of update entities, a label or `all`. Hom
 
 **Remove.** Delete the entry in Settings, Devices & services. This also deletes its open reports in Repairs, so read them first. Then delete `custom_components/opendot_ota` and restart. The controller, its journal and the devices are not changed.
 
-**If something does not work:** the entity is `unavailable` or the form says `cannot_connect` when the controller does not run, listens elsewhere, runs as another user, or sends an answer that is not a complete status. Its log says which. A request with an error: see [below](#when-the-controller-does-not-answer). For more detail, turn on debug logging in the menu of the integration.
+**If something does not work:** the entity is `unavailable` or the form reports an error when the controller does not run, listens elsewhere, runs as another user, or sends an answer that is not a complete status. Its log says which. A request with an error: see [below](#when-the-controller-does-not-answer). For more detail, turn on debug logging in the menu of the integration.
 
 ## Decision: update entity plus services
 
@@ -323,7 +323,7 @@ The price is that an automation cannot update a device, even one written by an a
 
 ## When the controller does not answer
 
-The update entity is then `unavailable`, as Home Assistant expects of an entity that cannot be reached. A request ends in one of two errors.
+The update entity is then `unavailable`, as Home Assistant expects of an entity that cannot be reached. After one to one and a half minutes without a usable answer Repairs shows one notice about the controller. It goes away by itself with the next good answer and when the entry is unloaded or removed. A shorter restart of the controller brings no notice, and there is none while polling is switched off for the entry. A request ends in one of two errors.
 
 | Error | Meaning | What the operator does |
 |---|---|---|

@@ -343,7 +343,7 @@ flowchart LR
     RT["Room temperature"]
     MV["Movement and Tap"]
     MP["Media player"]
-    TM["Local timers"]
+    TM["Local timers and their dismiss button"]
     UPD["Update"]
   end
   AG["opendot-agent"]
@@ -373,6 +373,7 @@ flowchart LR
 | Room temperature, Movement, Tap and their diagnostics | sensor, binary_sensor, event | No, needs `--sensors` and kernel patches that are not in the image | Room temperature needs a calibration of each unit |
 | Media player | media_player | No, needs a satellite build or the feature `announce` | Uses the limited speaker output above |
 | Local timers | none, part of Assist | No, needs `--timers` | Keep running without Home Assistant |
+| Dismiss ringing timers and alarms | button | No, needs `--timers` | Silences the timers that ring ([timers-alarms.md](timers-alarms.md#dismissal)) |
 | Update | update | No, needs `OPENDOT_OTA=1` and the update service | From the OpenDot update integration, not from the agent |
 
 ## Where to go next

@@ -948,6 +948,19 @@ impl Voice {
         self.timers.get().is_some_and(|timers| timers.dismiss(by))
     }
 
+    pub fn has_timers(&self) -> bool {
+        self.timers.get().is_some()
+    }
+
+    pub fn press(&self, key: u32, payload: &[u8]) -> io::Result<()> {
+        if timers::decode_press(payload).map_err(malformed)? != (key, 0) {
+            eprintln!("timers: command for another entity ignored");
+            return Ok(());
+        }
+        self.dismiss(Dismissal::Button);
+        Ok(())
+    }
+
     fn timer(&self, id: u64, payload: &[u8]) -> io::Result<()> {
         let Some(timers) = self.timers.get() else {
             return Ok(());
@@ -2580,6 +2593,8 @@ pub(crate) mod tests {
     const PING: u16 = 7;
     const PONG: u32 = 8;
     const DEVICE_INFO: u16 = 9;
+    const LIST_ENTITIES: u16 = 11;
+    const LIST_ENTITIES_DONE: u32 = 19;
 
     fn timing() -> Timing {
         Timing {
@@ -3147,6 +3162,105 @@ pub(crate) mod tests {
         assert!(voice.set_timers(Arc::clone(&timers)));
         assert!(!voice.set_timers(Arc::clone(&timers)));
         (timers, chimer)
+    }
+
+    fn buttons(client: &mut NoiseClient) -> Vec<Vec<u8>> {
+        client.send(LIST_ENTITIES, &[]);
+        let mut buttons = Vec::new();
+        let mut keys = HashSet::new();
+        loop {
+            let (kind, payload) = client.receive().unwrap();
+            if kind == LIST_ENTITIES_DONE {
+                return buttons;
+            }
+            let key = Fields::new(&payload).find_map(|field| match field.unwrap() {
+                (2, Value::Fixed32(key)) => Some(key),
+                _ => None,
+            });
+            assert!(keys.insert(key.unwrap()), "two entities share a key");
+            if kind == crate::timers::LIST_BUTTON_RESPONSE {
+                buttons.push(payload);
+            }
+        }
+    }
+
+    fn button_key() -> u32 {
+        crate::api::fnv1_hash(crate::timers::BUTTON_OBJECT_ID)
+    }
+
+    fn press(client: &mut NoiseClient, key: u32, device: u64) {
+        let command = Message::default().fixed32(1, key).uint(2, device);
+        client.send(
+            crate::timers::BUTTON_COMMAND_REQUEST as u16,
+            &command.into_bytes(),
+        );
+        sync(client);
+    }
+
+    #[test]
+    fn the_dismiss_button_is_listed_only_with_timers() {
+        let (voice, _, mut client) = ready(timing());
+        assert_eq!(buttons(&mut client), Vec::<Vec<u8>>::new());
+        press(&mut client, button_key(), 0);
+        timed(&voice);
+        assert_eq!(
+            buttons(&mut client),
+            [crate::timers::button_entity(button_key())]
+        );
+    }
+
+    #[test]
+    fn the_dismiss_button_ends_every_ringing_timer_and_no_running_one() {
+        let (voice, _, mut client) = ready(timing());
+        let (timers, chimer) = timed(&voice);
+        timer_event(&mut client, 0, "runs", 600);
+        timer_event(&mut client, 3, "a", 0);
+        timer_event(&mut client, 3, "b", 0);
+        press(&mut client, button_key(), 0);
+        assert!(
+            timers
+                .describe()
+                .starts_with("1 running, 0 paused, 0 ringing")
+        );
+        press(&mut client, button_key(), 0);
+        assert!(
+            timers
+                .describe()
+                .starts_with("1 running, 0 paused, 0 ringing")
+        );
+        thread::sleep(Duration::from_millis(100));
+        assert!(!chimer.sounds().contains(&crate::timers::Sound::Ack));
+    }
+
+    #[test]
+    fn the_dismiss_button_works_while_the_microphone_is_muted() {
+        let (voice, _, mut client) = ready(timing());
+        let (timers, _) = timed(&voice);
+        voice.set_mute(Mute::On);
+        timer_event(&mut client, 3, "a", 0);
+        assert!(timers.describe().contains("1 ringing"));
+        press(&mut client, button_key(), 0);
+        assert!(timers.describe().contains("0 ringing"));
+    }
+
+    #[test]
+    fn a_press_for_another_entity_is_ignored() {
+        let (voice, _, mut client) = ready(timing());
+        let (timers, _) = timed(&voice);
+        timer_event(&mut client, 3, "a", 0);
+        press(&mut client, button_key() ^ 1, 0);
+        press(&mut client, button_key(), 1);
+        assert!(timers.describe().contains("1 ringing"));
+    }
+
+    #[test]
+    fn a_malformed_press_closes_the_connection() {
+        let (voice, _, mut client) = ready(timing());
+        let (timers, _) = timed(&voice);
+        timer_event(&mut client, 3, "a", 0);
+        client.send(crate::timers::BUTTON_COMMAND_REQUEST as u16, &[0x08, 1]);
+        while client.receive().is_some() {}
+        assert!(timers.describe().contains("1 ringing"));
     }
 
     fn timer_event(client: &mut NoiseClient, kind: u64, id: &str, left: u64) {

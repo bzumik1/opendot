@@ -152,6 +152,110 @@ async def test_polling_switched_off_while_the_platforms_load_leaves_a_retry(
     assert hass.states.get("update.one") is not None
 
 
+@pytest.mark.parametrize("away", [False, True], ids=["answering", "away"])
+@pytest.mark.parametrize(("first", "second"), [("sensor", "update"), ("update", "sensor")])
+async def test_polling_switched_off_and_on_while_the_platforms_load_keeps_a_poll_planned(
+    hass: HomeAssistant,
+    controller: Controller,
+    freezer: FrozenDateTimeFactory,
+    monkeypatch: pytest.MonkeyPatch,
+    first: str,
+    second: str,
+    away: bool,
+) -> None:
+    if away:
+        await controller.stop()
+    loading = {name: asyncio.Event() for name in (first, second)}
+    release = {name: asyncio.Event() for name in (first, second)}
+    loaded = asyncio.Event()
+
+    def held(name: str) -> None:
+        module = importlib.import_module(f"custom_components.opendot_ota.{name}")
+        load = module.async_setup_entry
+
+        async def wait_and_load(*args: Any) -> None:
+            loading[name].set()
+            await release[name].wait()
+            await load(*args)
+            if name == first:
+                loaded.set()
+
+        monkeypatch.setattr(module, "async_setup_entry", wait_and_load)
+
+    held(first)
+    held(second)
+    assert await async_setup_component(hass, DOMAIN, {})
+    added = MockConfigEntry(domain=DOMAIN, title="OpenDot OTA", data={})
+    added.add_to_hass(hass)
+    setting_up = hass.async_create_task(hass.config_entries.async_setup(added.entry_id))
+    await loading[first].wait()
+    await loading[second].wait()
+    freezer.tick(1)
+    hass.config_entries.async_update_entry(added, pref_disable_polling=True)
+    release[first].set()
+    await loaded.wait()
+    freezer.tick(1)
+    hass.config_entries.async_update_entry(added, pref_disable_polling=False)
+    release[second].set()
+    assert await setting_up
+    await hass.async_block_till_done()
+    if away:
+        await controller.start()
+    controller.asked.clear()
+    await refresh(hass, freezer)
+    await refresh(hass, freezer)
+    assert controller.sent("status")
+    state = hass.states.get("update.one")
+    assert state is not None
+    assert state.state == "on"
+
+
+async def test_polling_switched_off_during_the_extra_poll_leaves_a_retry(
+    hass: HomeAssistant,
+    controller: Controller,
+    freezer: FrozenDateTimeFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loading = asyncio.Event()
+    release = asyncio.Event()
+    asked = asyncio.Event()
+    hang_up_now = asyncio.Event()
+    reply = controller.answer
+    module = importlib.import_module("custom_components.opendot_ota.update")
+    load = module.async_setup_entry
+
+    async def wait_and_load(*args: Any) -> None:
+        loading.set()
+        await release.wait()
+        await load(*args)
+
+    async def hang_up(request: str) -> bytes | None:
+        asked.set()
+        await hang_up_now.wait()
+        return None
+
+    monkeypatch.setattr(module, "async_setup_entry", wait_and_load)
+    assert await async_setup_component(hass, DOMAIN, {})
+    added = MockConfigEntry(domain=DOMAIN, title="OpenDot OTA", data={})
+    added.add_to_hass(hass)
+    setting_up = hass.async_create_task(hass.config_entries.async_setup(added.entry_id))
+    await loading.wait()
+    freezer.tick(1)
+    hass.config_entries.async_update_entry(added, title="Renamed")
+    controller.answer = hang_up
+    release.set()
+    await asked.wait()
+    hass.config_entries.async_update_entry(added, pref_disable_polling=True)
+    hang_up_now.set()
+    await setting_up
+    await hass.async_block_till_done()
+    assert added.state is ConfigEntryState.SETUP_RETRY
+    controller.answer = reply
+    await refresh(hass, freezer)
+    assert added.state is ConfigEntryState.LOADED
+    assert hass.states.get("update.one") is not None
+
+
 async def test_polling_switched_off_during_a_good_first_request_keeps_the_entry_loaded(
     hass: HomeAssistant, controller: Controller
 ) -> None:
@@ -171,25 +275,36 @@ async def test_polling_switched_off_during_a_good_first_request_keeps_the_entry_
     assert len(controller.sent("status")) == 1
 
 
-@pytest.mark.parametrize("failure", ["malformed", "refused"])
+@pytest.mark.parametrize(
+    ("answer", "said"),
+    [
+        (line({"ok": True, "devices": [{"id": "x"}]}), "sent an answer that cannot be read"),
+        (b'{"ok": tr', "sent an answer that cannot be read"),
+        (b"\xff\n", "sent an answer that cannot be read"),
+        (
+            line({"ok": False, "error": "unknown_operation"}),
+            "refused the status request: unknown_operation",
+        ),
+        (b"", "does not answer"),
+    ],
+    ids=["malformed", "cut-off", "garbage", "refused", "hung-up"],
+)
 async def test_an_unusable_answer_at_start_is_logged_once_and_polled_past(
     hass: HomeAssistant,
     controller: Controller,
     freezer: FrozenDateTimeFactory,
     caplog: pytest.LogCaptureFixture,
-    failure: str,
+    answer: bytes,
+    said: str,
 ) -> None:
-    controller.raw["status"] = {
-        "malformed": line({"ok": True, "devices": [{"id": "x"}]}),
-        "refused": line({"ok": False, "error": "unknown_operation"}),
-    }[failure]
+    controller.raw["status"] = answer
     added = await add_without_controller(hass)
     await refresh(hass, freezer)
     await refresh(hass, freezer)
     assert added.state is ConfigEntryState.LOADED
     assert added.runtime_data.last_update_success is False
     assert fetch_errors(caplog) == [
-        "Error fetching opendot_ota data: The OpenDot OTA controller does not answer"
+        f"Error fetching opendot_ota data: The OpenDot OTA controller {said}"
     ]
     del controller.raw["status"]
     await refresh(hass, freezer)

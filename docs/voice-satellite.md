@@ -38,6 +38,7 @@ Checked on 2026-12-19 against the message descriptors and client code of aioesph
 | `VoiceAssistantEventResponse` | 92 | from the client | pipeline events |
 | `VoiceAssistantAudio` | 106 | to the client | 1024 bytes: 512 samples, 16-bit little-endian; `end` true after the last frame |
 | `VoiceAssistantTimerEventResponse` | 115 | from the client | a timer started, changed, was cancelled or finished; only with `--timers` ([timers-alarms.md](timers-alarms.md#protocol)) |
+| `ListEntitiesButtonResponse` / `ButtonCommandRequest` | 61 / 62 | both | the button `Dismiss ringing timers and alarms`; listed only with `--timers` ([timers-alarms.md](timers-alarms.md#dismissal)) |
 | `VoiceAssistantAnnounceFinished` | 120 | to the client | the spoken answer or the announcement is over; `success` is true only if it was played to its end |
 | `VoiceAssistantAnnounceRequest` | 119 | from the client | an announcement, only with an output |
 | `VoiceAssistantConfigurationRequest` / `Response` | 121 / 122 | both | answered empty: no wake words to choose from |
