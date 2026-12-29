@@ -3,6 +3,7 @@ use common::*;
 use opendot_flasher::core::bytes::sha;
 use opendot_flasher::core::engine::Engine;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::sync::OnceLock;
 
 fn stages() -> &'static Stages {
@@ -115,8 +116,7 @@ fn refuses_a_file_that_changed_on_the_disk_after_the_check() {
     untouched(&bench);
 }
 
-#[test]
-fn the_answer_after_the_cold_start_must_name_copy_a() {
+fn answer_after_the_cold_start(later: bool) {
     let bench = stages().from("fit-1");
     let engine = bench.engine().unwrap();
     let right = bench.report(&engine, None).trim_end().to_owned();
@@ -144,12 +144,55 @@ fn the_answer_after_the_cold_start_must_name_copy_a() {
             },
         )
     };
-    let stop = act(forged(&coded("b"))).unwrap_err();
-    assert!(stop.text.contains("copy A does not start"));
     let stop = act(forged("none")).unwrap_err();
     assert!(stop.text.contains("another U-Boot"));
-    act(right.clone()).unwrap();
-    assert_eq!(engine.snapshot().at, "forward/fit-2");
+    assert!(!engine.snapshot().barred);
+    if !later {
+        act(right.clone()).unwrap();
+        assert_eq!(engine.snapshot().at, "forward/fit-2");
+        return;
+    }
+    let writable = |yes: bool| {
+        let mode = if yes { 0o700 } else { 0o500 };
+        fs::set_permissions(&bench.session, fs::Permissions::from_mode(mode)).unwrap();
+    };
+    writable(false);
+    for report in [forged(&coded("b")), right.clone()] {
+        let stop = act(report).unwrap_err();
+        assert_eq!(stop.code, "E_COPY_B");
+        assert!(stop.text.contains("could not be saved"), "{stop}");
+        assert!(engine.snapshot().barred);
+    }
+    assert_eq!(bench.session_json()["barred"], false);
+    writable(true);
+    let stop = act(right.clone()).unwrap_err();
+    assert_eq!(stop.code, "E_COPY_B");
+    assert!(stop.text.ends_with("Use the way back."), "{stop}");
+    assert_eq!(bench.session_json()["barred"], true);
+    drop(engine);
+    let again = bench.engine().unwrap();
+    let now = again.snapshot();
+    assert_eq!(now.at, "forward/fit-1");
+    assert!(now.barred && now.can_rollback);
+    let input = StepInput {
+        report: Some(right),
+        cut: true,
+        ..Default::default()
+    };
+    assert_eq!(code(step(&again, "forward/fit-1", input)), "E_COPY_B");
+    bench.go_back(&again).unwrap();
+    assert_eq!(again.snapshot().rollback, Some(Back::Done));
+    bench.is_old();
+}
+
+#[test]
+fn the_answer_after_the_cold_start_must_name_copy_a() {
+    answer_after_the_cold_start(false);
+}
+
+#[test]
+fn an_answer_that_names_copy_b_leaves_only_the_way_back() {
+    answer_after_the_cold_start(true);
 }
 
 fn cut(volume: &str) -> Bench {

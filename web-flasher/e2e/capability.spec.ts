@@ -1,5 +1,5 @@
 import { expect, test } from '@playwright/test'
-import { newRig, prepare, snap, watch } from './harness'
+import { expert, newRig, prepare, snap, watch } from './harness'
 
 test.setTimeout(120000)
 
@@ -13,6 +13,7 @@ test.describe('without browser features', () => {
     watch(page, rig)
     await prepare(page, rig, { noUsb: true, noSerial: true, noBluetooth: true, noPicker: true })
     await page.goto('/')
+    await expert(page)
     await expect(page.getByRole('button', { name: 'Choose a folder for this session' })).toHaveCount(0)
     await expect(page.getByText('tools/opendot-flasher/install.sh').first()).toBeVisible()
     await expect(page.getByRole('button', { name: /^Copy/ }).first()).toBeVisible()
@@ -29,6 +30,7 @@ test.describe('on a phone', () => {
     watch(page, rig)
     await prepare(page, rig)
     await page.goto('/')
+    await expert(page)
     await expect(page.getByText(/phone|mobile|computer/i).first()).toBeVisible()
     await snap(page, 'capability-phone')
   })
@@ -40,6 +42,7 @@ test('the companion build tells that the program cannot be reached', async ({ pa
   await prepare(page, rig)
   const code = 'A'.repeat(43)
   await page.goto(`http://127.0.0.1:${Number(process.env.OPENDOT_TEST_PORT ?? 4173) + 1}/#code=${code}`)
+  await expert(page)
   await expect(page.getByText(/companion program could not be reached/i)).toBeVisible({ timeout: 30000 })
   await snap(page, 'capability-companion')
 })

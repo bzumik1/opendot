@@ -1,5 +1,5 @@
 import type { JSX } from 'preact'
-import { useEffect, useState } from 'preact/hooks'
+import { useState } from 'preact/hooks'
 import type { Hosts, Session } from '../host/types'
 import { Button, Command, FilePick, Heading } from './kit'
 import { errorOf } from './format'
@@ -14,26 +14,33 @@ const List = (props: { items: string[] }): JSX.Element => (
   </ul>
 )
 
-export const Start = (props: { hosts: Hosts; onSession: (session: Session) => void }): JSX.Element => {
-  const { hosts } = props
-  const caps = hosts.capabilities()
-  const [code] = useState(() => hosts.companionCode())
+export interface Opening {
+  opening: boolean
+  problem: Problem | null
+  open(work: () => Promise<Session>): Promise<void>
+}
+
+export const useOpening = (onSession: (session: Session) => void): Opening => {
   const [opening, setOpening] = useState(false)
   const [problem, setProblem] = useState<Problem | null>(null)
-  const [earlier, setEarlier] = useState<File[]>([])
   const open = async (work: () => Promise<Session>): Promise<void> => {
     setProblem(null)
     setOpening(true)
     try {
-      props.onSession(await work())
+      onSession(await work())
     } catch (error) {
       setProblem(errorOf(error))
       setOpening(false)
     }
   }
-  useEffect(() => {
-    if (code !== null) void open(() => hosts.openCompanion(code))
-  }, [])
+  return { opening, problem, open }
+}
+
+export const Start = (props: { hosts: Hosts; code: string | null; opening: Opening }): JSX.Element => {
+  const { hosts, code } = props
+  const { opening, problem, open } = props.opening
+  const caps = hosts.capabilities()
+  const [earlier, setEarlier] = useState<File[]>([])
   const rows: [keyof typeof t.start.caps, boolean][] = [
     ['secure', caps.secure],
     ['usb', caps.usb],
@@ -59,6 +66,14 @@ export const Start = (props: { hosts: Hosts; onSession: (session: Session) => vo
         <p role="status">{opening ? t.start.companionConnecting : ''}</p>
         {error}
         {problem ? <Button onClick={() => location.reload()}>{t.error.reload}</Button> : null}
+      </section>
+    )
+  }
+  if (hosts.served) {
+    return (
+      <section class="panel" aria-labelledby="stage-title">
+        <Heading>{t.start.companionGone}</Heading>
+        <p>{t.start.companionGoneHelp}</p>
       </section>
     )
   }

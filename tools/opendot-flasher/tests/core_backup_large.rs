@@ -6,10 +6,40 @@ use opendot_flasher::core::bytes::sha;
 use opendot_flasher::core::od1::{Od1, Tuning};
 use opendot_flasher::core::plan::Plan;
 use opendot_flasher::core::store::Store;
+#[cfg(not(target_os = "linux"))]
+use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::VecDeque;
 use std::io;
+#[cfg(not(target_os = "linux"))]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+#[cfg(not(target_os = "linux"))]
+struct Counted;
+
+#[cfg(not(target_os = "linux"))]
+static LIVE: AtomicUsize = AtomicUsize::new(0);
+#[cfg(not(target_os = "linux"))]
+static PEAK: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(not(target_os = "linux"))]
+unsafe impl GlobalAlloc for Counted {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let live = LIVE.fetch_add(layout.size(), Ordering::Relaxed) + layout.size();
+        PEAK.fetch_max(live, Ordering::Relaxed);
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, block: *mut u8, layout: Layout) {
+        LIVE.fetch_sub(layout.size(), Ordering::Relaxed);
+        unsafe { System.dealloc(block, layout) }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+#[global_allocator]
+static COUNTED: Counted = Counted;
 
 const PEB: u64 = 262144;
 const PAGE: u64 = 4096;
@@ -150,10 +180,12 @@ fn od(dev: &Arc<Mutex<Dev>>, plan: &Arc<Plan>) -> Od1 {
             root: "/none".into(),
             idle: Duration::from_secs(5),
             poll: Duration::from_millis(50),
+            ..Tuning::default()
         },
     )
 }
 
+#[cfg(target_os = "linux")]
 fn peak_kib() -> u64 {
     std::fs::read_to_string("/proc/self/status")
         .unwrap()
@@ -161,6 +193,11 @@ fn peak_kib() -> u64 {
         .find_map(|line| line.strip_prefix("VmHWM:"))
         .map(|rest| rest.trim().trim_end_matches(" kB").trim().parse().unwrap())
         .unwrap()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn peak_kib() -> u64 {
+    (PEAK.load(Ordering::Relaxed) / 1024) as u64
 }
 
 fn start(dev: &Arc<Mutex<Dev>>) {
@@ -322,7 +359,7 @@ fn a_large_backup_runs_in_small_memory_resumes_and_finds_a_damaged_part() {
     assert!(peak_kib() < 200 * 1024, "peak {} KiB", peak_kib());
     let _ = std::fs::remove_dir_all(&folder);
     assert!(
-        began.elapsed() < Duration::from_secs(60),
+        began.elapsed() < Duration::from_secs(if cfg!(target_os = "linux") { 60 } else { 180 }),
         "{:?}",
         began.elapsed()
     );

@@ -24,6 +24,10 @@ fn fail(error: impl std::fmt::Display) -> Stop {
     Stop::new("E_WIFI", format!("Bluetooth failed: {error}"))
 }
 
+fn within<F: Future>(runtime: &Runtime, limit: Duration, work: F) -> Option<F::Output> {
+    runtime.block_on(async { tokio::time::timeout(limit, work).await.ok() })
+}
+
 fn parse(uuid: &str) -> Uuid {
     Uuid::parse_str(uuid).unwrap_or_default()
 }
@@ -149,18 +153,15 @@ impl Gatt for BleGatt {
         let started = Instant::now();
         loop {
             let left = limit.saturating_sub(started.elapsed());
-            let item = self
-                .runtime
-                .block_on(tokio::time::timeout(left, stream.next()));
-            match item {
-                Err(_) => return Ok(None),
-                Ok(None) => {
+            match within(&self.runtime, left, stream.next()) {
+                None => return Ok(None),
+                Some(None) => {
                     return Err(Stop::new(
                         "E_WIFI",
                         "The Bluetooth connection to the Echo was lost.",
                     ));
                 }
-                Ok(Some(value)) => {
+                Some(Some(value)) => {
                     if let Some(uuid) = known
                         .iter()
                         .find(|candidate| parse(candidate) == value.uuid)
@@ -179,5 +180,21 @@ impl Gatt for BleGatt {
 impl Drop for BleGatt {
     fn drop(&mut self) {
         let _ = self.runtime.block_on(self.peripheral.disconnect());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_wait_runs_on_a_thread_without_a_runtime() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let limit = Duration::from_millis(20);
+        assert_eq!(within(&runtime, limit, async { 7 }), Some(7));
+        assert_eq!(within(&runtime, limit, std::future::pending::<u8>()), None);
     }
 }

@@ -198,6 +198,27 @@ pub struct RollbackItem {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+pub struct Partition {
+    pub name: String,
+    pub bytes: u64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Firmware {
+    pub tee: String,
+    pub scp: String,
+    pub mcupm: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Known {
+    pub partitions: Vec<Partition>,
+    pub bl2_prefix: String,
+    pub firmware: Firmware,
+}
+
+#[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Plan {
     pub version: u32,
@@ -208,6 +229,9 @@ pub struct Plan {
     pub reboot_tools: Vec<String>,
     pub known_uboot: Vec<String>,
     pub anti_rollback_version: u32,
+    pub release_keys: Vec<String>,
+    pub release_serial: u32,
+    pub known: Known,
     pub volumes: Vec<Volume>,
     pub writable: Vec<String>,
     pub records: BTreeMap<String, RecordSpec>,

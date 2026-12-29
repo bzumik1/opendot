@@ -61,6 +61,24 @@ describe('start report', () => {
     expect(() => judgeReport(good, expectFor({ fit: 'b' as never, fitRequired: true }), known)).toThrow('proves nothing')
   })
 
+  test('copy B is named before everything else that is wrong with the start', () => {
+    const pair = { a: 'a'.repeat(64), b: 'b'.repeat(64) }
+    const code = (uboot: string, over: object = {}, fitRequired = true): string => {
+      try {
+        const report = parseReport(line({ uboot: hexOf(uboot), fit: 'none' }), NONCE)
+        judgeReport(report, expectFor({ slot: 'b', trial: 1, reasons: ['cold'], seq: 5, fitRequired }), { ...known, pair, ...over })
+        return ''
+      } catch (error) {
+        return (error as { code: string }).code
+      }
+    }
+    expect(code(pair.b)).toBe('E_COPY_B')
+    expect(code(pair.a)).toBe('E_REPORT')
+    expect(code(pair.b, { boots: [BOOT] })).toBe('E_REPORT')
+    expect(code(pair.b, { mac: 'ee'.repeat(32) })).toBe('E_REPORT')
+    expect(code(pair.b, {}, false)).toBe('E_REPORT')
+  })
+
   test('the build of U-Boot must be the one that was written', () => {
     const pair = { a: '1a'.repeat(32), b: '2b'.repeat(32) }
     const judge = (uboot: string, other: typeof pair | null, fitRequired = true): (() => void) => () =>

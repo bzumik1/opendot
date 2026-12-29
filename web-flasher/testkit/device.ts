@@ -1,6 +1,6 @@
 import { ed25519 } from '@noble/curves/ed25519.js'
 import { execFileSync, spawn, type ChildProcessByStdio } from 'node:child_process'
-import { cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { Readable, Writable } from 'node:stream'
@@ -108,6 +108,18 @@ export class Device {
     writeFileSync(join(this.base, 'faults.json'), JSON.stringify(faults))
   }
 
+  starts(): number {
+    return Number(readFileSync(join(this.base, 'generation'), 'utf8'))
+  }
+
+  half(name: string): Buffer {
+    const path = join(this.base, 'vol', name)
+    chmodSync(path, 0o600)
+    const data = readFileSync(path)
+    chmodSync(path, 0)
+    return data
+  }
+
   original(name: string): Buffer {
     return readFileSync(join(template, 'vol', name))
   }
@@ -161,7 +173,15 @@ export class Device {
           child.kill()
           throw new Error('unplugged')
         }
-        if (!child.stdin.write(copy)) await new Promise((resolve) => child.stdin.once('drain', resolve))
+        if (child.stdin.write(copy)) return
+        await new Promise<void>((resolve, reject) => {
+          const stop = (): void => reject(new Error('closed'))
+          child.once('exit', stop)
+          child.stdin.once('drain', () => {
+            child.off('exit', stop)
+            resolve()
+          })
+        })
       },
       onData: (listener) => {
         child.stdout.on('data', (data: Buffer) => {

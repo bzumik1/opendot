@@ -26,6 +26,26 @@
   "rebootTools": ["1c0db1456ddb93788e1c7bc4f5fbc16e9649d2356cb881af228436603531bbe0"],
   "knownUboot": ["0386851fb455cfcaedf6e580db93981c9fe095ceb0c0fd818071e7fb5e675cd9"],
   "antiRollbackVersion": 2,
+  "releaseKeys": [],
+  "releaseSerial": 1,
+  "known": {
+    "partitions": [
+      { "name": "brhgptlk_0", "bytes": 262144 },
+      { "name": "reserve_0", "bytes": 786432 },
+      { "name": "brhgptlk_1", "bytes": 262144 },
+      { "name": "reserve_1", "bytes": 786432 },
+      { "name": "brhgptlk_2", "bytes": 262144 },
+      { "name": "reserve_2", "bytes": 786432 },
+      { "name": "brhgptlk_3", "bytes": 262144 },
+      { "name": "ubi0", "bytes": 531365888 }
+    ],
+    "bl2Prefix": "376f67abac5b3027",
+    "firmware": {
+      "tee": "b91f0c7e15fac777beff60ef319a6850f595a6345184bf842389edd75ae664a7",
+      "scp": "eee02d31595afa378f94a76ea08c160fe434bb2e5616bc5f76599af9146f8502",
+      "mcupm": "054cee5afda7a34af6de4a822b9cb49d0bade1386aca42b464a0fa63733ecc6f"
+    }
+  },
   "volumes": [
     { "name": "uboot_a", "id": 0, "lebs": 4 },
     { "name": "uboot_b", "id": 1, "lebs": 4 },

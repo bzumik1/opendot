@@ -8,7 +8,7 @@ use base64::engine::general_purpose::STANDARD;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const HELPER: &str = include_str!("../../../../web-flasher/shared/od1.sh");
 const DATA_CHARS: usize = 508;
@@ -49,6 +49,7 @@ pub struct Tuning {
     pub root: String,
     pub idle: Duration,
     pub poll: Duration,
+    pub stall: Duration,
 }
 
 impl Default for Tuning {
@@ -57,6 +58,7 @@ impl Default for Tuning {
             root: String::new(),
             idle: Duration::from_secs(30),
             poll: Duration::from_millis(500),
+            stall: Duration::from_secs(900),
         }
     }
 }
@@ -96,6 +98,13 @@ fn damaged() -> Stop {
 
 fn silent() -> Stop {
     Stop::new("E_TIMEOUT", "The Echo did not answer in time.")
+}
+
+fn stalled() -> Stop {
+    Stop::new(
+        "E_TIMEOUT",
+        "The Echo has reported no progress for a long time.",
+    )
 }
 
 fn number(word: Option<&String>) -> Outcome<u64> {
@@ -242,6 +251,43 @@ impl Od1 {
         let mark = nonce();
         self.type_line(&format!("{command}; echo OD1C''{mark}.$?"))?;
         self.until(&format!("OD1C{mark}."), None)
+    }
+
+    pub fn probe(&mut self) -> Outcome<()> {
+        self.sync()?;
+        let mark = nonce();
+        self.type_line(&format!(
+            "echo OD1P''{mark}.$(command -v nanddump >/dev/null 2>&1 && t=$(command -v opendot-flash) && busybox sha256sum < \"$t\" | busybox cut -c1-64)"
+        ))?;
+        let reply = self.until(&format!("OD1P{mark}."), None)?;
+        let known = reply
+            .get(..64)
+            .is_some_and(|sum| self.plan.flash_tools.iter().any(|tool| tool == sum));
+        if !known {
+            return Err(Stop::new(
+                "E_TOOL",
+                "What answers on the cable is not the installer system that this program knows.",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn log_holds(&mut self, text: &str) -> Outcome<bool> {
+        if !text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b','))
+        {
+            return Err(Stop::new(
+                "E_ARGS",
+                "A command holds an unexpected character.",
+            ));
+        }
+        let mark = nonce();
+        self.type_line(&format!(
+            "echo OD1W''{mark}.$(dmesg 2>/dev/null | busybox grep -c '{text}')"
+        ))?;
+        let reply = self.until(&format!("OD1W{mark}."), None)?;
+        Ok(reply.trim().parse::<u64>().is_ok_and(|count| count > 0))
     }
 
     pub fn start(&mut self) -> Outcome<Hello> {
@@ -645,8 +691,10 @@ impl Od1 {
 
     pub fn drain(&mut self, on_line: &mut dyn FnMut(&str)) -> Outcome<Option<JobResult>> {
         let code;
+        let mut seen = (String::new(), String::new());
+        let mut since = Instant::now();
         loop {
-            let (state, finished, last) = self.retry(|od| {
+            let (state, finished, size, last) = self.retry(|od| {
                 let pending = od.request(&["poll".to_owned()], None)?;
                 let mut last = String::new();
                 let mut logged = 0;
@@ -666,6 +714,7 @@ impl Od1 {
                         return Ok((
                             state,
                             reply.get(2).cloned().unwrap_or_else(|| "-".to_owned()),
+                            reply.get(3).cloned().unwrap_or_default(),
                             last,
                         ));
                     }
@@ -684,6 +733,12 @@ impl Od1 {
                     None
                 };
                 break;
+            }
+            if seen != (size.clone(), last.clone()) {
+                seen = (size, last);
+                since = Instant::now();
+            } else if since.elapsed() >= self.tuning.stall {
+                return Err(stalled());
             }
             sleep(self.tuning.poll);
         }

@@ -302,10 +302,10 @@ impl Store {
         }
         let file = unsafe { File::from_raw_fd(fd) };
         let meta = file.metadata().map_err(io_stop)?;
-        if !meta.is_file() {
+        if !meta.is_file() || meta.uid() != unsafe { libc::geteuid() } {
             return Err(Stop::new(
                 "E_FILE",
-                format!("{path} in the session folder is not a plain file."),
+                format!("{path} in the session folder is not a plain file of this user."),
             ));
         }
         Ok(Some(Box::new(FileSource {

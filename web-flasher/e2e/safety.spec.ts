@@ -1,6 +1,6 @@
 import { expect, test } from '@playwright/test'
 import { enter, walk } from './flow'
-import { newRig, nonceOf, prepare, watch } from './harness'
+import { expert, newRig, nonceOf, prepare, watch } from './harness'
 
 test.setTimeout(240000)
 
@@ -52,9 +52,13 @@ test('stage 1 works with the keyboard alone', async ({ page }) => {
   watch(page, rig)
   await prepare(page, rig)
   await page.goto('/')
+  await expert(page)
+  await page.reload()
   await page.keyboard.press('Tab')
   const first = await page.evaluate(() => document.activeElement?.textContent ?? '')
   expect(first.toLowerCase()).toContain('skip')
+  await page.keyboard.press('Tab')
+  await expect(page.getByRole('button', { name: 'Help and recovery' })).toBeFocused()
   await page.keyboard.press('Tab')
   await expect(page.getByRole('button', { name: 'Choose a folder for this session' })).toBeFocused()
   await page.keyboard.press('Enter')

@@ -57,7 +57,7 @@ export const makeConfig = (options: Options): InlineConfig => {
       cssCodeSplit: false,
       modulePreload: { polyfill: false },
       reportCompressedSize: false,
-      copyPublicDir: false,
+      copyPublicDir: true,
       license: { fileName: 'licenses.md' },
       rollupOptions: { output: { entryFileNames: 'assets/[name]-[hash].js', chunkFileNames: 'assets/[name]-[hash].js', assetFileNames: 'assets/[name]-[hash][extname]' } },
     },

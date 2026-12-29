@@ -44,7 +44,7 @@ const List = (): JSX.Element => {
         <li data-state={snap.mode === 'rollback' ? 'done' : 'todo'}>{t.rollback.begin}</li>
         {order.map(({ step }, index) => (
           <li key={step} data-state={state(index)} aria-current={state(index) === 'now' ? 'step' : undefined}>
-            {step} <span class="help">({t.rollback.state[state(index)]})</span>
+            {t.rollback.steps[step] ?? step} <span class="state">({t.rollback.state[state(index)]})</span>
           </li>
         ))}
       </ol>

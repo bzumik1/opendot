@@ -111,6 +111,26 @@ pub fn check_version(
     slot: Slot,
     progress: &mut dyn FnMut(u64),
 ) -> Outcome<Build> {
+    check_folder(
+        plan,
+        store,
+        &format!("package/{version}"),
+        version,
+        sums,
+        slot,
+        progress,
+    )
+}
+
+pub fn check_folder(
+    plan: &Plan,
+    store: &Store,
+    folder: &str,
+    version: &str,
+    sums: &Sums,
+    slot: Slot,
+    progress: &mut dyn FnMut(u64),
+) -> Outcome<Build> {
     let Some((_, files)) = sums.iter().find(|(name, _)| name == version) else {
         return refuse(format!("The package has no version {version}."));
     };
@@ -118,7 +138,7 @@ pub fn check_version(
     let mut done = 0u64;
     let own = plan.capacity(&format!("system_{}", slot.letter()))? as u64;
     for (file, sum) in files {
-        let Some(source) = store.open(&format!("package/{version}/{file}"))? else {
+        let Some(source) = store.open(&format!("{folder}/{file}"))? else {
             return refuse(format!("{version}/{file} is missing."));
         };
         if source.size() > own {
@@ -146,13 +166,13 @@ pub fn check_version(
     if fit.bytes > plan.limits.max_boot_fit as u64 {
         return refuse(format!("The boot image of {version} is too large."));
     }
-    let image = store.load(&format!("package/{version}/{FIT}"), None)?;
+    let image = store.load(&format!("{folder}/{FIT}"), None)?;
     if !boot_fits(plan, &image)? {
         return refuse(format!(
             "The boot image of {version} is damaged or not a FIT."
         ));
     }
-    let root = store.open(&format!("package/{version}/{SYSTEM}"))?;
+    let root = store.open(&format!("{folder}/{SYSTEM}"))?;
     let cut = match root {
         None => true,
         Some(root) => {
@@ -165,7 +185,7 @@ pub fn check_version(
         ));
     }
     let manifest = text(&store.load(
-        &format!("package/{version}/system-cannoli-base.manifest"),
+        &format!("{folder}/system-cannoli-base.manifest"),
         Some(4096),
     )?)?;
     let want = format!(
@@ -177,7 +197,7 @@ pub fn check_version(
             "The manifest of {version} describes another system image, or a build that this layout cannot start."
         ));
     }
-    let origin = text(&store.load(&format!("package/{version}/ORIGIN"), Some(65536))?)?;
+    let origin = text(&store.load(&format!("{folder}/ORIGIN"), Some(65536))?)?;
     let commits: Vec<&str> = origin
         .split('\n')
         .filter(|line| line.starts_with("commit "))

@@ -1,12 +1,12 @@
 use super::security::constant_eq;
-use super::{Job, Shared, Slot};
+use super::{Job, Shared, Slot, admit};
 use crate::api::{Action, Stop};
 use serde_json::{Value, json};
 use std::io;
 use std::net::{Shutdown, TcpStream};
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 use tungstenite::protocol::frame::coding::CloseCode;
@@ -126,6 +126,23 @@ fn reject(tx: &Sender<Out>, id: u64, code: &str, text: &str) {
     });
 }
 
+fn at_once(shared: &Shared, action: &Action) -> Option<Result<Option<String>, Stop>> {
+    if shared.backend.nudge(action) {
+        return Some(Ok(None));
+    }
+    match action {
+        Action::Reveal | Action::Language { .. } => match shared.backend.act(action.clone()) {
+            Err(stop) if stop.code == "E_BUSY" => None,
+            outcome => Some(outcome),
+        },
+        Action::Simple { .. } => Some(Err(Stop::new(
+            "E_BUSY",
+            "Another action is still running. Wait until it is done.",
+        ))),
+        _ => None,
+    }
+}
+
 fn handle(shared: &Arc<Shared>, tx: &Sender<Out>, text: &str) {
     let Ok(value) = serde_json::from_str::<Value>(text) else {
         return;
@@ -140,16 +157,28 @@ fn handle(shared: &Arc<Shared>, tx: &Sender<Out>, text: &str) {
             };
             match serde_json::from_value::<Action>(raw.clone()) {
                 Ok(action) => {
+                    if shared.queued.load(Ordering::SeqCst) > 0
+                        && let Some(outcome) = at_once(shared, &action)
+                    {
+                        let _ = tx.send(Out::Result { id, outcome });
+                        return;
+                    }
                     let job = Job {
                         id,
                         action,
                         reply: tx.clone(),
                     };
+                    let Some(open) = admit(shared) else {
+                        return reject(tx, id, "E_STATE", "The program is stopping.");
+                    };
+                    shared.queued.fetch_add(1, Ordering::SeqCst);
                     let sent = match shared.jobs.lock() {
                         Ok(jobs) => jobs.as_ref().is_some_and(|queue| queue.send(job).is_ok()),
                         Err(_) => false,
                     };
+                    drop(open);
                     if !sent {
+                        shared.queued.fetch_sub(1, Ordering::SeqCst);
                         reject(tx, id, "E_STATE", "The program is stopping.");
                     }
                 }
@@ -172,6 +201,15 @@ fn wifi(shared: &Arc<Shared>, tx: &Sender<Out>, id: u64, value: &Value) {
             "The Wi-Fi name must be 1 to 32 bytes and the password at most 64.",
         );
     }
+    let views = shared.views.lock().unwrap_or_else(PoisonError::into_inner);
+    if !shared.backend.wifi_allowed() {
+        return reject(
+            tx,
+            id,
+            "E_STATE",
+            "Wi-Fi setup by Bluetooth belongs to the expert view.",
+        );
+    }
     let Some(provider) = shared.wifi.clone() else {
         return reject(
             tx,
@@ -180,9 +218,14 @@ fn wifi(shared: &Arc<Shared>, tx: &Sender<Out>, id: u64, value: &Value) {
             "This build cannot set up Wi-Fi by Bluetooth.",
         );
     };
+    let Some(open) = admit(shared) else {
+        return reject(tx, id, "E_STATE", "The program is stopping.");
+    };
     if shared.wifi_busy.swap(true, Ordering::SeqCst) {
         return reject(tx, id, "E_BUSY", "A Wi-Fi setup is already running.");
     }
+    drop(open);
+    drop(views);
     let (ssid, password) = (ssid.to_owned(), password.to_owned());
     let (tx, shared) = (tx.clone(), Arc::clone(shared));
     let spawned = thread::Builder::new().name("wifi".into()).spawn({

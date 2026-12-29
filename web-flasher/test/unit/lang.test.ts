@@ -1,0 +1,207 @@
+import { readdirSync, readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { describe, expect, test } from 'vitest'
+import { givenLanguage } from '../../src/host/fragment'
+import { languages, pickLanguage, plural, translate, type Tree } from '../../src/ui/lang/index'
+import { passwordError, ssidError } from '../../src/ui/simple/form'
+import { CODES, codeKey, FAULTS, KIND, outcome, PART, PHASE, POINT_TEXT, QUESTIONS, STAGES, stopView, WHY, workTitle } from '../../src/ui/simple/keys'
+
+const source = fileURLToPath(new URL('../../src', import.meta.url))
+
+const flat = (tree: Tree, prefix = ''): [string, string][] =>
+  Object.entries(tree).flatMap(([key, value]) => (typeof value === 'string' ? [[`${prefix}${key}`, value] as [string, string]] : flat(value, `${prefix}${key}.`)))
+
+const FORMS = ['few', 'many', 'one', 'other']
+const plurals = (tree: Tree, prefix = ''): [string, Tree][] =>
+  Object.entries(tree).flatMap(([key, value]) => {
+    if (typeof value === 'string') return []
+    return typeof value.one === 'string' && typeof value.other === 'string' ? [[`${prefix}${key}`, value] as [string, Tree]] : plurals(value, `${prefix}${key}.`)
+  })
+
+const holes = (text: string): string[] => [...text.matchAll(/\{[a-z]+\}/g)].map((found) => found[0]).sort()
+
+const files = readdirSync(source, { recursive: true, encoding: 'utf8' }).filter((name) => /\.tsx?$/.test(name) && /^ui[/\\](simple|lang|app\.tsx)/.test(name))
+const code = files.map((name) => readFileSync(`${source}/${name}`, 'utf8')).join('\n')
+const literals = new Set([...code.matchAll(/'([a-zA-Z]+(?:\.[\w-]+)+)'|\bt\('([a-z]+)'\)/g)].map((found) => (found[1] ?? found[2]) as string))
+const patterns = [...code.matchAll(/`([a-z]+\.\$\{[^}]+\}(?:\.[a-z]+)?)`/g)].map(
+  (found) => new RegExp(`^${(found[1] as string).replace(/\$\{[^}]+\}/, '[\\w-]+').replace(/\./g, '\\.')}$`),
+)
+const used = (key: string): boolean => literals.has(key) || patterns.some((pattern) => pattern.test(key))
+
+const en = languages.en as Tree
+const keys = flat(en).map(([key]) => key)
+const pluralKeys = plurals(en).map(([key]) => key)
+
+describe('language files', () => {
+  test('English and Czech are there', () => {
+    expect(Object.keys(languages).sort()).toEqual(['cs', 'en'])
+  })
+
+  for (const [name, tree] of Object.entries(languages)) {
+    test(`${name} has every key and the same placeholders`, () => {
+      const own = new Map(flat(tree))
+      expect([...own.keys()].sort()).toEqual([...keys].sort())
+      for (const [key, text] of flat(en)) {
+        expect(own.get(key)?.trim(), key).not.toBe('')
+        expect(holes(own.get(key) ?? ''), key).toEqual(holes(text))
+      }
+    })
+
+    test(`${name} has complete plural forms`, () => {
+      const found = plurals(tree)
+      expect(found.map(([key]) => key)).toEqual(pluralKeys)
+      for (const [key, forms] of found) {
+        expect(Object.keys(forms).sort(), key).toEqual(FORMS)
+        for (const category of new Intl.PluralRules(name).resolvedOptions().pluralCategories) expect(Object.keys(forms), `${key}.${category}`).toContain(category)
+      }
+    })
+
+    test(`${name} has no technical words`, () => {
+      const banned = /\b(slots?|NAND|SHA(-?256)?|U-?Boot|fastboot|nonce|trial|record|SSH|terminal|flash(ed|er|ing)?|kernel)\b/i
+      for (const [key, text] of flat(tree)) {
+        expect(text.replace(/flash dis[^\s,.]*/gi, ''), key).not.toMatch(banned)
+        expect(text, key).not.toMatch(/\bFIT\b/)
+      }
+    })
+  }
+
+  test('every key is used by the page', () => {
+    const own = keys.filter((key) => !key.startsWith('language.') && !pluralKeys.some((parent) => key.startsWith(`${parent}.`)))
+    expect([...own, ...pluralKeys].filter((key) => !used(key))).toEqual([])
+  })
+
+  test('no key that the page names is missing', () => {
+    const known = new Set([...keys, ...pluralKeys])
+    const named = [...literals].filter((key) => (key.split('.')[0] as string) in en)
+    expect(named.filter((key) => !known.has(key))).toEqual([])
+  })
+})
+
+describe('texts of the states', () => {
+  const has = (key: string): void => {
+    for (const name of Object.keys(languages)) expect(translate(name, key), `${name} ${key}`).not.toBe(key)
+  }
+
+  test('every reason, phase, part, stage, kind, point, fault and question has a text', () => {
+    for (const key of [...Object.values(WHY), ...Object.values(PART), ...Object.values(STAGES), ...Object.values(FAULTS)]) has(key)
+    for (const entry of [...Object.values(PHASE), ...Object.values(POINT_TEXT)]) {
+      has(entry.title)
+      has(entry.text)
+    }
+    for (const entry of Object.values(KIND)) {
+      has(entry.next)
+      has(entry.button)
+    }
+    for (const entry of QUESTIONS) {
+      has(entry.q)
+      has(entry.a)
+    }
+    for (const restoring of [false, true]) for (const stage of [1, 2, 3, 4] as const) has(workTitle(restoring, stage))
+  })
+
+  test('every screen has a title', () => {
+    const titles = {
+      check: 'check.title',
+      plug: 'plug.unplug.title',
+      working: 'work.title.install',
+      backup: 'backup.title',
+      second: 'second.title',
+      install: 'install.title',
+      done: 'done.started.title',
+      restore: 'restore.title',
+      restored: 'restored.title',
+      stopped: 'stopped.title',
+    } satisfies Record<import('../../src/core/backend').Screen, string>
+    Object.values(titles).forEach(has)
+  })
+
+  test('known codes have their own text and unknown ones a general one', () => {
+    Object.values(CODES).forEach(has)
+    expect(codeKey('E_NEVER_SEEN')).toBe('stopped.codes.unknown')
+    expect(codeKey('toString')).toBe('stopped.codes.unknown')
+    has('stopped.codes.unknown')
+  })
+
+  test('only a checked result counts as fully done', () => {
+    expect(outcome({ started: true, reserve: 'checked', name: '' })).toBe('started')
+    expect(outcome({ started: true, reserve: 'unknown', name: '' })).toBe('unchecked')
+    expect(outcome({ started: true, reserve: 'waiting', name: '' })).toBe('waiting')
+    expect(outcome({ started: false, reserve: 'checked', name: '' })).toBe('unverified')
+    expect(outcome(null)).toBe('unverified')
+  })
+})
+
+describe('stops and results', () => {
+  const problem = (code: string, checks: string[] = []) => ({ code, kind: 'help' as const, checks, interrupted: false })
+
+  test('other software opens its own help entry', () => {
+    expect(stopView(problem('E_DEVICE', ['misc']))).toMatchObject({ text: 'stopped.differs', action: 'help', entry: 'other' })
+    expect(stopView(problem('E_DEVICE'))).toMatchObject({ text: 'stopped.codes.E_DEVICE', entry: 'stop' })
+  })
+
+  test('a missing address opens its help, keeps the key and offers no retry', () => {
+    expect(stopView({ ...problem('E_ADDRESS'), kind: 'retry' })).toEqual({
+      title: 'stopped.address.title',
+      text: 'stopped.address.text',
+      action: 'help',
+      entry: 'address',
+      light: 'idle',
+      key: true,
+      cut: false,
+    })
+  })
+
+  test('an unconfirmed return opens its help and offers no retry', () => {
+    expect(stopView({ ...problem('E_RETURN'), kind: 'retry' })).toMatchObject({ title: 'stopped.unconfirmed.title', action: 'help', entry: 'return', key: false })
+  })
+
+  test('an interrupted write offers the retry before the cut', () => {
+    const plug = { ...problem('E_POWER'), kind: 'plug' as const }
+    expect(stopView({ ...plug, interrupted: true })).toMatchObject({ title: 'stopped.interrupted.title', action: 'retry', cut: true })
+    expect(stopView(plug)).toMatchObject({ title: 'stopped.title', action: 'plug', cut: false })
+  })
+
+  test('the help has the entries of the stops', () => {
+    expect(QUESTIONS.map((entry) => entry.id)).toEqual(expect.arrayContaining(['other', 'unverified', 'address', 'return', 'stop']))
+  })
+})
+
+describe('choice of the language', () => {
+  const all = ['cs', 'en']
+
+  test('the value of the program wins, then the saved one, then the browser, then English', () => {
+    expect(pickLanguage(all, 'cs', 'en', ['en'])).toBe('cs')
+    expect(pickLanguage(all, null, 'cs', ['en'])).toBe('cs')
+    expect(pickLanguage(all, null, null, ['de-DE', 'cs-CZ', 'en'])).toBe('cs')
+    expect(pickLanguage(all, 'xx', null, ['de'])).toBe('en')
+    expect(pickLanguage(all, 'cz', null, [])).toBe('cs')
+  })
+
+  test('the program can name the language in the address', () => {
+    expect(givenLanguage({ search: '?lang=cs', hash: '' })).toBe('cs')
+    expect(givenLanguage({ search: '', hash: '#code=abc&lang=en-GB' })).toBe('en-GB')
+    expect(givenLanguage({ search: '', hash: '#code=abc' })).toBeNull()
+  })
+
+  test('plural forms follow the rules of the language', () => {
+    expect(plural('en', 'plug.seconds', 1)).toBe('1 second')
+    expect(plural('en', 'plug.seconds', 5)).toBe('5 seconds')
+  })
+})
+
+describe('the Wi-Fi form', () => {
+  test('limits the name to 32 bytes', () => {
+    expect(ssidError('')).toBe('install.errors.ssidEmpty')
+    expect(ssidError('a'.repeat(32))).toBeNull()
+    expect(ssidError('a'.repeat(33))).toBe('install.errors.ssidLong')
+    expect(ssidError('é'.repeat(17))).toBe('install.errors.ssidLong')
+  })
+
+  test('wants 8 to 63 ASCII characters for the password', () => {
+    expect(passwordError('a'.repeat(7))).toBe('install.errors.passwordShort')
+    expect(passwordError('a'.repeat(8))).toBeNull()
+    expect(passwordError('a'.repeat(63))).toBeNull()
+    expect(passwordError('a'.repeat(64))).toBe('install.errors.passwordLong')
+    expect(passwordError(`a long ${(languages.cs as { language: { name: string } }).language.name}`)).toBe('install.errors.passwordChars')
+  })
+})

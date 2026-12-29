@@ -1,7 +1,7 @@
 import { errors, expect, type Page } from '@playwright/test'
 import { join } from 'node:path'
 import { MockFastboot } from '../testkit/device'
-import { approvedFile, keyFiles, nonceOf, snap, type Rig } from './harness'
+import { approvedFile, expert, keyFiles, nonceOf, snap, type Rig } from './harness'
 
 export interface Walk {
   until?: (heading: string) => boolean
@@ -27,6 +27,7 @@ const chooseFolder = async (page: Page, label: string, folder: string): Promise<
 
 export const enter = async (page: Page): Promise<void> => {
   await page.goto('/')
+  await expert(page)
   await page.getByRole('button', { name: 'Choose a folder for this session' }).click()
   await expect(page.getByRole('heading', { level: 2, name: 'Confirm that everything is ready' })).toBeVisible()
 }
@@ -46,6 +47,35 @@ const trialOf = async (page: Page): Promise<string | undefined> => {
   if (text.includes('opendot-ota-restart try-a')) return 'a'
   if (text.includes('Paste all of these lines')) return 'b'
   return undefined
+}
+
+const checkInstructions = (text: string, trial?: string): void => {
+  const inOrder = (...parts: string[]): void => {
+    const places = parts.map((part) => text.indexOf(part))
+    expect(places, parts.join(' | ')).not.toContain(-1)
+    expect(places).toEqual([...places].sort((a, b) => a - b))
+  }
+  expect(text).not.toContain('/run/opendot/reachable')
+  if (trial) {
+    inOrder(
+      'Open an SSH session to the Echo.',
+      'Start the trial.',
+      'Wait for the restart and open a new SSH session.',
+      'Get the answer from the Echo within four minutes after the restart.',
+      'About five and a half minutes after the restart',
+      'An answer that you already have stays valid, even if you paste it later.',
+      'No answer in time? Nothing is broken.',
+      'start this trial again from the first step.',
+      'Paste this one line in the SSH session:',
+    )
+    expect(text).not.toContain('two minutes')
+  } else if (text.includes('The report must show the normal start again after the trial.')) {
+    inOrder('Wait until the Echo has restarted by itself. This takes about five and a half minutes', 'Open an SSH session to the Echo.', 'Paste this one line in the SSH session:')
+    expect(text).not.toContain('two minutes')
+  } else {
+    inOrder('Open an SSH session to the Echo.', 'Paste this one line in the SSH session:')
+    expect(text).not.toContain('restarted by itself')
+  }
 }
 
 export const walk = async (page: Page, rig: Rig, options: Walk = {}): Promise<string> => {
@@ -72,7 +102,9 @@ export const walk = async (page: Page, rig: Rig, options: Walk = {}): Promise<st
     await options.onHeading?.(heading)
     if (options.shots) await snap(page, `${options.shots}-${options.trace?.length ?? 0}`)
     if ((await page.getByLabel('Answer from the Echo').count()) > 0) {
-      await report(page, rig, await trialOf(page))
+      const trial = await trialOf(page)
+      checkInstructions(await page.locator('main').innerText(), trial)
+      await report(page, rig, trial)
     } else if (heading === 'Confirm that everything is ready') {
       for (const box of await page.getByRole('checkbox').all()) await box.check()
       await page.getByRole('button', { name: 'Continue' }).click()
@@ -80,7 +112,7 @@ export const walk = async (page: Page, rig: Rig, options: Walk = {}): Promise<st
       await page.getByRole('button', { name: 'Connect to the running flasher', exact: true }).click()
     } else if (heading === 'Connect to the Echo' || (await present(page, 'Connect to the flasher'))) {
       const file = page.getByLabel('Choose the flasher image')
-      if ((await file.count()) > 0) await file.setInputFiles(join(bench.base, 'flasher.itb'))
+      if ((await file.count()) > 0 && (await page.getByText('The flasher image is in the session.').count()) === 0) await file.setInputFiles(join(bench.base, 'flasher.itb'))
       if (await present(page, 'Load the flasher')) await page.getByRole('button', { name: 'Load the flasher' }).click()
       else if (await present(page, 'Connect to U-Boot') && (await page.getByRole('button', { name: 'Connect to U-Boot' }).isEnabled())) {
         bench.usb = new MockFastboot()
@@ -122,6 +154,7 @@ export const walk = async (page: Page, rig: Rig, options: Walk = {}): Promise<st
       await page.getByLabel('Build for slot A').selectOption(a)
       await page.getByLabel('Build for slot B').selectOption(b)
       for (const { suffix, sum } of bench.uboots()) await page.getByLabel(`SHA-256 of the U-Boot file${suffix}`, { exact: true }).fill(sum)
+      await page.getByRole('checkbox', { name: /not from this folder/ }).check()
       await page.getByRole('button', { name: 'Check the release' }).click()
     } else if (heading === 'Keys for this Echo') {
       if (await present(page, 'Use this way')) {
@@ -145,6 +178,7 @@ export const walk = async (page: Page, rig: Rig, options: Walk = {}): Promise<st
     } else if (await present(page, 'Connect to the flasher', true)) {
       await page.getByRole('button', { name: 'Connect to the flasher', exact: true }).first().click()
     } else if (await present(page, 'Run this step', true)) {
+      for (const box of await page.locator('.gate').getByRole('checkbox').all()) await box.check()
       await page.getByRole('button', { name: 'Run this step', exact: true }).click()
     } else if (await present(page, 'Close the flash and restart', true)) {
       await page.getByRole('button', { name: 'Close the flash and restart', exact: true }).click()
