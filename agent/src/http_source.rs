@@ -355,10 +355,8 @@ impl Transport {
     ) -> Result<Self, Refusal> {
         #[cfg(feature = "announce-https")]
         if let Some(identity) = &origin.identity {
-            let attended = || origin.watch.as_ref().and_then(Watch::clock);
-            let clock = order.clock.clone().filter(|clock| !clock.is_closed());
-            let clock = clock
-                .or_else(attended)
+            let attended = origin.watch.as_ref().and_then(Watch::clock);
+            let clock = attended
                 .or_else(|| order.clock.clone())
                 .ok_or(Fault::NoTime)?;
             let sample = clock.sample(cancel).map_err(|missing| match missing {

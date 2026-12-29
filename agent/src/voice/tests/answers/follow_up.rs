@@ -703,6 +703,7 @@ fn mute_stop_and_the_button_end_a_listening_follow_up() {
         bench.stopped();
         bench.voice.set_mute(Mute::Off);
         bench.nothing_follows();
+        assert_eq!(bench.voice.lock().follow.listening, None);
     }
 }
 

@@ -158,6 +158,7 @@ struct State {
     failed: Option<Reason>,
     held: Option<Instant>,
     failures: u32,
+    unproven: bool,
     raised: Option<Instant>,
     used: Option<Way>,
     due: bool,
@@ -176,6 +177,7 @@ impl State {
             failed: None,
             held: None,
             failures: 0,
+            unproven: false,
             raised: None,
             used: None,
             due: false,
@@ -240,6 +242,17 @@ impl State {
         self.failed = None;
         self.held = None;
         self.failures = 0;
+        self.unproven = false;
+        true
+    }
+
+    fn forget_plain(&mut self) -> bool {
+        if self.check != Check::Refused(Reason::NoHttps) {
+            return false;
+        }
+        self.named = Named::Nothing;
+        self.check = Check::Pending;
+        self.generation += 1;
         true
     }
 
@@ -257,10 +270,11 @@ impl State {
     }
 
     fn delivered(&mut self, generation: u64, speech: bool) {
-        let proves = speech || self.failed != Some(Reason::NotDelivered);
-        if generation == self.generation && proves {
-            self.failures = 0;
+        if generation != self.generation || (self.unproven && !speech) {
+            return;
         }
+        self.unproven = false;
+        self.failures = 0;
     }
 
     fn checked(&mut self, generation: u64, outcome: Result<Vec<Origin>, Reason>) -> bool {
@@ -288,6 +302,7 @@ impl State {
             return false;
         }
         self.failed = Some(reason);
+        self.unproven |= reason == Reason::NotDelivered;
         self.due = true;
         if self.held.is_none_or(|until| now >= until) {
             let pause = self
@@ -603,8 +618,13 @@ impl Chooser {
         }
         state.clock = Some(Arc::clone(clock));
         state.due = true;
+        let forgot = state.forget_plain();
         drop(state);
-        self.changed.notify_all();
+        if forgot {
+            self.notify();
+        } else {
+            self.changed.notify_all();
+        }
     }
 
     pub fn origins(&self) -> Vec<Origin> {
@@ -690,10 +710,13 @@ impl Chooser {
         wake.set_nonblocking(true)?;
         waker.set_nonblocking(true)?;
         let waker = Arc::new(waker);
-        self.listeners
+        let mut listeners = self
+            .listeners
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push(Arc::downgrade(&waker));
+            .unwrap_or_else(PoisonError::into_inner);
+        listeners.retain(|listener| listener.strong_count() > 0);
+        listeners.push(Arc::downgrade(&waker));
+        drop(listeners);
         Ok(Link {
             chooser: Arc::clone(self),
             serving,
@@ -834,7 +857,7 @@ mod tests {
         https_source::tests::{
             AROUND_NOW, CA, Home, LOCAL, NAME as HOME, PAST, address_leaf, leaf, usual_trust,
         },
-        output::{Activity, Order, Output},
+        output::{Activity, Order, Output, Playback, Transport},
         proto::{Fields, Value},
         session_time::tests::{NOW, answering},
         speech::{Completion, Speaker},
@@ -1231,6 +1254,20 @@ mod tests {
         }
     }
 
+    impl Playback for Unused {
+        fn announce(&self, _: &str, _: Order) -> Result<(), String> {
+            Ok(())
+        }
+        fn play(&self, _: &str, _: Order) -> Result<(), String> {
+            Ok(())
+        }
+        fn enqueue(&self, _: &str, _: Order) -> Result<(), String> {
+            Ok(())
+        }
+        fn transport(&self, _: Transport) {}
+        fn stop(&self) {}
+    }
+
     fn satellite(addr: SocketAddr) -> (NoiseClient, bool) {
         let mut client = NoiseClient::connect(addr);
         client.handshake(KEY).unwrap();
@@ -1287,6 +1324,7 @@ mod tests {
         let mut config = noise_config();
         config.enable_voice(Arc::clone(&voice)).unwrap();
         config.output = Some(Arc::clone(&output));
+        config.player = Some(Arc::new(Unused));
         let addr = start(config);
         (voice, chooser, output, addr)
     }
@@ -1306,11 +1344,13 @@ mod tests {
         thread::sleep(SETTLE + Duration::from_millis(700));
         sync(&mut client);
         assert!(voice.status().subscribed);
+        assert!(chooser.lock().open_clock().is_some());
 
         voice.set_mute(Mute::Off);
         output.set_activity(Activity::Paused);
         assert!(client.receive().is_none());
         assert!(!voice.status().subscribed);
+        assert!(chooser.lock().open_clock().is_none());
         assert!(matches!(voice.start(20), Err(Refused::NoClient)));
         assert_eq!(output.activity(), Activity::Paused);
         let (_client, speaker) = satellite(addr);
@@ -1612,6 +1652,52 @@ mod tests {
             watch.report(Refusal::Io, false);
             assert_eq!(chooser.lock().failed, Some(reason));
         }
+    }
+
+    #[test]
+    fn media_that_fails_after_a_lost_answer_does_not_hide_it() {
+        let mut state = State::new(false, PAUSE);
+        state.learn(FIRST);
+        passes(&mut state);
+        let generation = state.generation;
+        let now = Instant::now();
+        state.lost(generation, Reason::NotDelivered, now);
+        state.lost(generation, Reason::Unreachable, now);
+        state.delivered(generation, false);
+        assert_eq!(state.failures, 1);
+        state.delivered(generation, true);
+        assert_eq!(state.failures, 0);
+        state.lost(generation, Reason::Unreachable, now + PAUSE);
+        state.delivered(generation, false);
+        assert_eq!(state.failures, 0);
+    }
+
+    #[test]
+    fn connections_that_are_gone_leave_no_listener() {
+        let chooser = chooser(false);
+        let _stays = chooser.attach(Way::Connection).unwrap();
+        for _ in 0..20 {
+            chooser.attach(Way::Connection).unwrap();
+        }
+        assert!(chooser.listeners.lock().unwrap().len() <= 2);
+    }
+
+    #[test]
+    fn a_plain_address_counts_only_for_the_connection_that_named_it() {
+        const MEDIA: &str = "https://ha.example:8123/api/esphome/ffmpeg_proxy/a/b.wav?token=t";
+        let chooser = chooser(false);
+        let clock = answering(NOW);
+        chooser.attend(&clock);
+        chooser.learn(PLAIN);
+        chooser.attend(&clock);
+        chooser.hint(MEDIA);
+        assert!(!chooser.awaits(MEDIA));
+        chooser.attend(&answering(NOW));
+        assert_eq!(chooser.wanted(), Way::Connection);
+        chooser.hint(MEDIA);
+        assert!(chooser.awaits(MEDIA));
+        chooser.attend(&answering(NOW));
+        assert!(chooser.awaits(MEDIA));
     }
 
     #[test]

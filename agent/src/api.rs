@@ -538,6 +538,9 @@ impl<'a> Connection<'a> {
             #[cfg(feature = "announce-https")]
             match self.change_of_way() {
                 Some(true) => {
+                    if let Some(time) = &self.time {
+                        time.clock.close();
+                    }
                     drop(self.voice.take());
                     self.hang_up();
                     return Ok("the way of the answers changes");

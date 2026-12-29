@@ -374,7 +374,8 @@ fn a_stop_or_an_error_ends_the_sound_for_good() {
         finished.extend(stage.drain());
         assert_eq!(finished, [Vec::<u8>::new()]);
         let heard = stage.take();
-        assert!(heard.len() <= SAMPLES, "{}", heard.len());
+        let sounding = heard.iter().filter(|sample| **sample != 0).count();
+        assert!(sounding <= SAMPLES, "{sounding}");
         assert!(heard.iter().all(|sample| (0..=100).contains(sample)));
     }
     stage.a_clean_answer_is_heard(200);

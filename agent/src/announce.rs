@@ -4002,8 +4002,10 @@ pub(crate) mod tests {
                     let set = Set::new();
                     set.chooser.finish_check(Some(set.home.addr));
                     let player = &set.h.player;
+                    let clock = answering(time);
+                    set.chooser.attend(&clock);
                     let order = Order {
-                        clock: Some(answering(time)),
+                        clock: Some(clock),
                         ..Order::now()
                     };
                     let url = set.url(MEDIA, file);
@@ -4051,6 +4053,21 @@ pub(crate) mod tests {
                     assert_eq!(set.chooser.failures(), 0, "{media}");
                 }
             }
+        }
+
+        #[test]
+        fn the_time_comes_from_the_voice_client_and_not_from_whoever_asks() {
+            let set = Set::new();
+            set.chooser.finish_check(Some(set.home.addr));
+            set.chooser.attend(&answering(NOW));
+            let order = Order {
+                clock: Some(answering(0)),
+                ..Order::now()
+            };
+            set.h.player.play(&set.url(MEDIA, "a"), order).unwrap();
+            wait_media_idle(&set.h.player);
+            assert_eq!(set.home.requests().len(), 1);
+            assert_eq!(set.chooser.failures(), 0);
         }
 
         #[test]

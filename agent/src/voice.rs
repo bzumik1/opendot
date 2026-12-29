@@ -726,6 +726,7 @@ impl Inner {
         self.source = None;
         self.capture = Capture::Waiting;
         self.verdict = None;
+        self.follow.listening = None;
         self.phase = phase;
         #[cfg(feature = "announce")]
         if !matches!(phase, Phase::AwaitingEnd { .. }) {
@@ -1369,6 +1370,7 @@ impl Voice {
         let inner = self.lock();
         self.closing().is_none()
             && inner.owned_by(id)
+            && !inner.reconnecting()
             && inner.waiting.is_none()
             && inner.held.is_none()
             && matches!(inner.phase, Phase::Idle)
@@ -2532,7 +2534,8 @@ impl Voice {
         }
         if unended && stays {
             let started = inner.started;
-            let spoke = inner.tts != Tts::Waiting;
+            let answering = inner.responding && !inner.announcing();
+            let spoke = inner.tts != Tts::Waiting || answering;
             inner.owed.push(Owed {
                 link: id,
                 started,
@@ -9080,6 +9083,23 @@ pub(crate) mod tests {
 
         #[cfg(feature = "announce-https")]
         #[test]
+        fn the_way_of_the_answers_waits_for_the_end_of_an_older_run() {
+            let (voice, _fake, _, mut client) = speaking_with(brief_hold());
+            let id = voice.lock().owner.as_ref().unwrap().id;
+            asked(&voice, &mut client);
+            sync(&mut client);
+            client.send(SUBSCRIBE_REQUEST as u16, &[]);
+            assert!(client.expect(RUN_REQUEST).is_empty());
+            subscribe(&mut client, 4);
+            assert!(!voice.settled(id));
+            event(&mut client, EVENT_RUN_END);
+            assert!(client.expect(RESPONSE_FINISHED).is_empty());
+            sync(&mut client);
+            assert!(voice.settled(id));
+        }
+
+        #[cfg(feature = "announce-https")]
+        #[test]
         fn the_way_of_the_answers_changes_only_when_nothing_is_going_on() {
             let (voice, fake, addr, mut client) = speaking();
             let id = voice.lock().owner.as_ref().unwrap().id;
@@ -10246,6 +10266,22 @@ pub(crate) mod tests {
             expect_silence(&mut client);
             fake.finish(true);
             assert_eq!(client.expect(RESPONSE_FINISHED), [8, 1]);
+            expect_silence(&mut client);
+        }
+
+        #[test]
+        fn an_early_answer_replaced_after_a_new_subscription_is_reported_once() {
+            let (voice, fake, _, mut client) = speaking_with(brief_hold());
+            streaming_answer(&voice, &fake, &mut client);
+            client.send(SUBSCRIBE_REQUEST as u16, &[]);
+            assert!(client.expect(RUN_REQUEST).is_empty());
+            subscribe(&mut client, 4);
+            announce(&mut client, "", "", false);
+            assert!(client.expect(RESPONSE_FINISHED).is_empty());
+            event(&mut client, EVENT_TTS_START);
+            expect_silence(&mut client);
+            assert!(voice.lock().unreported.is_empty());
+            event(&mut client, EVENT_RUN_END);
             expect_silence(&mut client);
         }
 
