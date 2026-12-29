@@ -39,7 +39,7 @@ pub use identity::{BuildIdentity, IdentityError, RunningSystem, SystemId};
 pub use link::SupervisorSocket;
 pub use record::{ParseError, Record, RecordError};
 pub use slot::Slot;
-pub use snapshot::{Copy, Snapshot};
+pub use snapshot::{Copy, Seen, Snapshot};
 pub use store::{IoError, RecordStore};
 pub use supervisor::{
     Keepalive, Moment, SupervisorCheck, SupervisorError, SupervisorLink, SupervisorReport,

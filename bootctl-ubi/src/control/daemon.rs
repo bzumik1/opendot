@@ -9,7 +9,7 @@ use bootctl::txn::{
     self, AutoRepair, CommitLink, HealthCheck, LocalHealth, Proof, Refusal, TxnError,
 };
 use bootctl::uboot_ota::{Flash, Witness};
-use bootctl::{BootReason, Order, RecordStore, RunningSystem, Slot, Snapshot, TrialRequest};
+use bootctl::{BootReason, Order, RecordStore, RunningSystem, Seen, Slot, Snapshot, TrialRequest};
 
 use super::listfile;
 use super::loader::Loader;
@@ -41,7 +41,7 @@ pub trait Disk: RecordStore {
 pub trait World {
     type Disk: Disk;
 
-    fn open(&mut self) -> Result<Self::Disk, UbiError>;
+    fn open(&mut self, seen: &Seen) -> Result<Self::Disk, UbiError>;
     fn health(&mut self, running: &RunningSystem) -> Result<LocalHealth, HealthCheck>;
     fn link(&mut self) -> &mut dyn CommitLink;
     fn now(&mut self) -> Instant;
@@ -143,7 +143,7 @@ impl<W: World> Daemon<W> {
 
     fn open(&mut self) -> Result<W::Disk, Reply> {
         self.world
-            .open()
+            .open(self.auto_repair.seen())
             .map_err(|e| Reply::refused(open_reason(&e)))
     }
 
@@ -606,13 +606,16 @@ mod tests {
     pub(super) struct Disc {
         board: Option<Rc<RefCell<Board>>>,
         store: Rc<RefCell<MemStore>>,
+        seen: Seen,
         verified: Verified,
         slot_b: u8,
     }
 
     impl RecordStore for Disc {
         fn read(&mut self, lnum: usize) -> Result<Vec<u8>, bootctl::IoError> {
-            self.store.borrow_mut().read(lnum)
+            let read = self.store.borrow_mut().read(lnum);
+            self.seen.note(lnum, &read);
+            read
         }
 
         fn change(&mut self, lnum: usize, data: &[u8]) -> Result<(), bootctl::IoError> {
@@ -724,13 +727,14 @@ mod tests {
     impl World for Fake {
         type Disk = Disc;
 
-        fn open(&mut self) -> Result<Disc, UbiError> {
+        fn open(&mut self, seen: &Seen) -> Result<Disc, UbiError> {
             self.log.opens.set(self.log.opens.get() + 1);
             if self.log.busy.get() {
                 return Err(UbiError::Busy);
             }
             Ok(Disc {
                 store: self.store.clone(),
+                seen: seen.clone(),
                 verified: self.verified.clone(),
                 slot_b: 2,
                 board: self.board.clone(),
@@ -1165,6 +1169,70 @@ mod tests {
         }
         assert_eq!(b.changes(), 0);
         assert_eq!(b.store.borrow().lebs, lebs);
+    }
+
+    #[test]
+    fn flags_read_by_another_request_are_not_overwritten() {
+        let requests: [(&str, fn(&mut Bench) -> String, u64, &str); 3] = [
+            (
+                "approve",
+                |b| {
+                    let offered = list(6, &[1]);
+                    b.ask(Request::Approve(offered.len()), &offered)
+                },
+                0,
+                "refused approval-retained-unknown\n",
+            ),
+            (
+                "statement",
+                |b| b.ask(Request::Statement([1; 32]), &[]),
+                2,
+                "ok ",
+            ),
+            (
+                "try",
+                |b| {
+                    let from = *b.daemon.running.boot_id();
+                    let request = Request::Try {
+                        from,
+                        slot: Slot::B,
+                        seq: 5,
+                        build: identity(2),
+                        rollback: false,
+                    };
+                    b.ask(request, &[])
+                },
+                2,
+                "refused refused\n",
+            ),
+        ];
+        for (name, request, reads, answer) in requests {
+            let mut b = bench(&format!("flags-{name}"), "normal", Some(list(5, &[1, 2])));
+            let lebs = [record(), older_copy_with_unknown_flags()];
+            b.store.borrow_mut().lebs = lebs.clone();
+            b.tick_at(0, Some(1));
+            b.log.ahead.set(Duration::from_secs(2));
+            if reads > 0 {
+                let mut store = b.store.borrow_mut();
+                let next = store.ops() + 1;
+                store.inject(next, Fault::ReadFails);
+            }
+            let before = b.store.borrow().ops();
+            let reply = request(&mut b);
+            assert_eq!(
+                b.store.borrow().ops(),
+                before + reads + 2,
+                "{name}: {reply}"
+            );
+            assert!(reply.starts_with(answer), "{name}: {reply}");
+            b.tick_with(5, Some((1, Fault::ReadCorrupt { offset: 20, xor: 1 })));
+            for seconds in [15, 35, 75, 135] {
+                b.tick_at(seconds, Some(1));
+                assert!(b.daemon.pending());
+            }
+            assert_eq!(b.changes(), 0, "{name}");
+            assert_eq!(b.store.borrow().lebs, lebs, "{name}");
+        }
     }
 
     #[test]

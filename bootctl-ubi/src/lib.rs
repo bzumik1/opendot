@@ -29,6 +29,7 @@ use std::io::{self, Write};
 use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
+use bootctl::Seen;
 use bootctl::file::VOLUME_LEB_BYTES;
 use bootctl::record::{LEB_SIZE, PAD_BYTE};
 use bootctl::store::{COPIES, IoError, RecordStore};
@@ -92,6 +93,7 @@ pub struct UbiStore {
     volume: Option<File>,
     target: Target,
     failed: bool,
+    seen: Seen,
 }
 
 #[cfg(not(feature = "cannoli-install"))]
@@ -229,6 +231,10 @@ fn sample(
 
 impl UbiStore {
     pub fn open() -> Result<UbiStore, UbiError> {
+        UbiStore::open_noting(&Seen::default())
+    }
+
+    pub fn open_noting(seen: &Seen) -> Result<UbiStore, UbiError> {
         require_platform()?;
         #[cfg(feature = "cannoli-install")]
         guard::require_store()?;
@@ -244,6 +250,7 @@ impl UbiStore {
             volume: Some(volume),
             target,
             failed: false,
+            seen: seen.clone(),
         })
     }
 
@@ -260,6 +267,18 @@ impl UbiStore {
             .filter(same)
             .and_then(|t| open_volume(&t).ok());
         error
+    }
+
+    fn fetch(&self, lnum: usize) -> Result<Vec<u8>, IoError> {
+        if lnum >= COPIES {
+            return Err(IoError::Read);
+        }
+        let volume = self.volume.as_ref().ok_or(IoError::Read)?;
+        let mut data = vec![0; LEB_SIZE];
+        match volume.read_at(&mut data, (lnum * VOLUME_LEB_BYTES) as u64) {
+            Ok(LEB_SIZE) => Ok(data),
+            _ => Err(IoError::Read),
+        }
     }
 
     fn replace(&self, lnum: usize, data: &[u8]) -> Result<(), IoError> {
@@ -284,15 +303,9 @@ impl UbiStore {
 
 impl RecordStore for UbiStore {
     fn read(&mut self, lnum: usize) -> Result<Vec<u8>, IoError> {
-        if lnum >= COPIES {
-            return Err(IoError::Read);
-        }
-        let volume = self.volume.as_ref().ok_or(IoError::Read)?;
-        let mut data = vec![0; LEB_SIZE];
-        match volume.read_at(&mut data, (lnum * VOLUME_LEB_BYTES) as u64) {
-            Ok(LEB_SIZE) => Ok(data),
-            _ => Err(IoError::Read),
-        }
+        let read = self.fetch(lnum);
+        self.seen.note(lnum, &read);
+        read
     }
 
     fn change(&mut self, lnum: usize, data: &[u8]) -> Result<(), IoError> {
@@ -309,6 +322,47 @@ impl RecordStore for UbiStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_read_of_a_store_is_noted() {
+        let path = std::env::temp_dir().join(format!("noted-{}", std::process::id()));
+        let good = bootctl::Record {
+            seq: 5,
+            active: bootctl::Slot::A,
+            flags: 3,
+            max_fail: 3,
+            commit_time: 0,
+            build_id: [[1; 8]; 2],
+        }
+        .encode()
+        .unwrap();
+        let mut torn = good.clone();
+        torn[20] ^= 1;
+        let mut flash = vec![0xff; 2 * VOLUME_LEB_BYTES];
+        flash[..LEB_SIZE].copy_from_slice(&torn);
+        flash[VOLUME_LEB_BYTES..][..LEB_SIZE].copy_from_slice(&good);
+        fs::write(&path, flash).unwrap();
+        let seen = Seen::default();
+        let mut store = UbiStore {
+            volume: Some(File::open(&path).unwrap()),
+            target: Target {
+                major: 0,
+                minor: 0,
+                read_only: false,
+            },
+            failed: false,
+            seen: seen.clone(),
+        };
+        fs::remove_file(&path).unwrap();
+        assert_eq!(store.read(0), Ok(torn));
+        assert_eq!(store.read(1), Ok(good));
+        assert!(store.read(COPIES).is_err());
+        let noted = bootctl::Snapshot::load(&mut store).copies[1].clone();
+        assert!(noted.record().is_some());
+        store.volume = None;
+        assert!(store.read(1).is_err());
+        assert_eq!((seen.copy(0), seen.copy(1)), (None, Some(noted)));
+    }
 
     #[cfg(feature = "cannoli-install")]
     #[test]

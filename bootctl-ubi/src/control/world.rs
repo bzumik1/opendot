@@ -9,7 +9,7 @@ use bootctl::identity::BootId;
 use bootctl::supervisor::parse_uptime;
 use bootctl::txn::{CommitLink, HealthCheck, LocalHealth};
 use bootctl::uboot_ota::Flash;
-use bootctl::{DeviceLink, Order, RunningSystem, Slot, TrialRequest};
+use bootctl::{DeviceLink, Order, RunningSystem, Seen, Slot, TrialRequest};
 
 use super::daemon::{Disk, World};
 use crate::maintenance::Approvals;
@@ -55,8 +55,8 @@ pub struct Device {
 impl World for Device {
     type Disk = UbiStore;
 
-    fn open(&mut self) -> Result<UbiStore, UbiError> {
-        UbiStore::open()
+    fn open(&mut self, seen: &Seen) -> Result<UbiStore, UbiError> {
+        UbiStore::open_noting(seen)
     }
 
     fn health(&mut self, running: &RunningSystem) -> Result<LocalHealth, HealthCheck> {

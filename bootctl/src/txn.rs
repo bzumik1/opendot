@@ -9,8 +9,8 @@ use crate::record::{
 };
 use crate::seq;
 use crate::slot::Slot;
-use crate::snapshot::{Copy, Snapshot};
-use crate::store::{COPIES, IoError, RecordStore};
+use crate::snapshot::{Copy, Seen, Snapshot};
+use crate::store::{IoError, RecordStore};
 use crate::supervisor::{
     LIVE_TIMEOUT, Moment, SupervisorCheck, SupervisorLink, SupervisorReport, live_report, settle,
 };
@@ -540,11 +540,15 @@ pub fn repair(store: &mut dyn RecordStore, boot: &BootInfo) -> Result<RepairRepo
 
 #[derive(Debug, Default)]
 pub struct AutoRepair {
-    seen: [Option<Copy>; COPIES],
+    seen: Seen,
     lost: Option<(usize, u32, Instant)>,
 }
 
 impl AutoRepair {
+    pub fn seen(&self) -> &Seen {
+        &self.seen
+    }
+
     pub fn repair(
         &mut self,
         store: &mut dyn RecordStore,
@@ -555,11 +559,6 @@ impl AutoRepair {
             return repair(store, boot);
         }
         let snap = loaded(store)?;
-        for (seen, copy) in self.seen.iter_mut().zip(&snap.copies) {
-            if copy.record().is_some() {
-                *seen = Some(copy.clone());
-            }
-        }
         let refusal = if snap.fully_readable() {
             Refusal::RecordsDiverge
         } else {
@@ -568,14 +567,12 @@ impl AutoRepair {
         let lnum = match (snap.copies[0].record(), snap.copies[1].record()) {
             (None, Some(_)) => 0,
             (Some(_), None) => 1,
-            _ => {
+            (Some(_), Some(_)) => {
                 self.lost = None;
-                return if snap.fully_readable() {
-                    repair_snapshot(store, boot, snap)
-                } else {
-                    Err(refusal.into())
-                };
+                return repair_snapshot(store, boot, snap);
             }
+            (None, None) if snap.fully_readable() => return Err(Refusal::NoValidRecord.into()),
+            (None, None) => return Err(refusal.into()),
         };
         let lost_for_good = self.lost_for_good(lnum, now);
         self.may_replace(&snap, lnum)?;
@@ -586,18 +583,18 @@ impl AutoRepair {
     }
 
     fn may_replace(&self, snap: &Snapshot, lnum: usize) -> Result<(), Refusal> {
-        let Some(seen) = &self.seen[lnum] else {
+        let Some(seen) = self.seen.copy(lnum) else {
             return Ok(());
         };
         let mut known = snap.clone();
-        known.copies[lnum] = seen.clone();
+        known.copies[lnum] = seen;
         if known.consistent() {
             return Ok(());
         }
         if known.stale() != Some(lnum) {
             return Err(Refusal::RecordsDiverge);
         }
-        if let Some(record) = seen.record() {
+        if let Some(record) = known.copies[lnum].record() {
             record.validate().map_err(Refusal::Record)?;
         }
         Ok(())
