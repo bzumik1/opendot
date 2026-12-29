@@ -1744,6 +1744,20 @@ fn speech_is_told_within_one_piece_of_the_output() {
     assert_eq!(alarm.ear.spoke.load(Ordering::SeqCst), PLAYING_BYTES);
 }
 
+fn a_pass_that_was_only_due_when_the_speech_began_waits_for_it() {
+    let audible = engine(Duration::ZERO, 20_000);
+    let alarm = Alarm::new(vec![origin(audible.addr)], patient());
+    alarm.timers.close();
+    say(&alarm, audible.addr);
+    spoken(&alarm);
+    let began = Instant::now();
+    pause(5500);
+    let due = began - Duration::from_millis(100);
+    alarm.player.arm(1, Some(Pass { due, held: Instant::now() }));
+    let declined = alarm.player.chime(Sound::Finished(0), false, false);
+    assert_eq!(declined.map_err(|declined| declined.speech), Err(Speech::Sounding));
+}
+
 pub(crate) fn side_by_side(cases: &[(&str, fn())]) {
     thread::scope(|scope| {
         let running: Vec<_> = cases
@@ -1763,7 +1777,11 @@ pub(crate) fn side_by_side(cases: &[(&str, fn())]) {
 
 #[test]
 fn alarm_cases_that_wait_in_real_time() {
-    let cases: [(&str, fn()); 54] = [
+    let cases: [(&str, fn()); 55] = [
+        (
+            "a_pass_that_was_only_due_when_the_speech_began_waits_for_it",
+            a_pass_that_was_only_due_when_the_speech_began_waits_for_it,
+        ),
         (
             "speech_whose_start_crosses_the_deadline_loses",
             speech_whose_start_crosses_the_deadline_loses,
