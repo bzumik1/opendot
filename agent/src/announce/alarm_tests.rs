@@ -28,6 +28,7 @@ pub(crate) struct Ear {
     closed: AtomicBool,
     broken: AtomicBool,
     knocks: AtomicUsize,
+    told: AtomicUsize,
 }
 
 impl Ear {
@@ -53,7 +54,7 @@ impl Ear {
     }
 }
 
-const PLAYING_BYTES: usize = 7_680;
+const PLAYING_BYTES: usize = 8_160;
 
 pub(crate) struct Earpiece {
     ear: Arc<Ear>,
@@ -121,7 +122,8 @@ impl Sink for Earpiece {
 
     fn started(&mut self) -> bool {
         let playing = self.melody.is_none_or(|taken| taken >= PLAYING_BYTES);
-        if playing && self.melody.is_some() {
+        if playing && let Some(taken) = self.melody {
+            self.ear.told.store(taken, Ordering::SeqCst);
             self.ear.starts.lock().unwrap().push(Instant::now());
             self.ear.changed.notify_all();
         }
@@ -1091,6 +1093,13 @@ fn a_message_that_replaces_an_unheard_melody_is_heard_and_the_same_pass_follows(
     assert_eq!(alarm.passes(), [0, 0]);
 }
 
+fn the_start_is_told_within_one_piece_of_the_output() {
+    let alarm = Alarm::new(Vec::new(), patient());
+    ring(&alarm.timers);
+    alarm.ear.melody(0);
+    assert_eq!(alarm.ear.told.load(Ordering::SeqCst), PLAYING_BYTES);
+}
+
 fn a_melody_cut_after_its_start_counts() {
     let audible = engine(Duration::ZERO, 300);
     let alarm = Alarm::new(vec![origin(audible.addr)], patient());
@@ -1302,7 +1311,11 @@ pub(crate) fn side_by_side(cases: &[(&str, fn())]) {
 
 #[test]
 fn alarm_cases_that_wait_in_real_time() {
-    let cases: [(&str, fn()); 39] = [
+    let cases: [(&str, fn()); 40] = [
+        (
+            "the_start_is_told_within_one_piece_of_the_output",
+            the_start_is_told_within_one_piece_of_the_output,
+        ),
         (
             "an_alarm_replaces_speech_without_sound_in_time",
             an_alarm_replaces_speech_without_sound_in_time,
