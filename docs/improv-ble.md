@@ -421,6 +421,18 @@ If the active profile is missing or damaged, the reader tries the previous gener
 
 The rootfs binding tests take `WIFI_AGENT` pointing to a native agent build and exercise both slots, fallback, permissions, country handling and unchanged stored profiles. The ARM64 Improv guest runs the production import and S41wifi configuration functions against read-only UBIFS backed by mtdram, then checks the recovery script against escaped and mismatched SSIDs. These tests use synthetic profiles and no radio.
 
+## Before Improv enters a released image
+
+The [recovery service](wifi-recovery.md#names-after-the-connection) turns names off only while the ids of `list_networks` are the positions of the blocks. `wpa_supplicant` 2.11 goes on numbering after `RECONFIGURE`, so every name then stays on until a restart. Before Improv enters a released image, ids have to be mapped by position, with these limits:
+
+- the complete list equals the runtime file in count, ordered SSIDs and disabled flags;
+- one common nonnegative offset applies to all rows, and the current id and the recorded positions are translated through it;
+- the `[CURRENT]` row is consistent with the status;
+- extra profiles, gaps, ambiguous duplicates and mismatches are rejected;
+- the same check runs before names are turned on.
+
+The tests have to cover repeated real `RECONFIGURE`, a failed and an interrupted trial, ids shifted in both directions, duplicate SSIDs with different own choices, a cut list, a leftover trial profile and the return after 120 s.
+
 ## Publishing a successful trial
 
 With `improv-store` enabled, [saved_trial](../peripherals/src/improv/wifi.rs) checks the mount ID of the locked profile directory before changing the network. The mount must be the root of `ubi0:userdata` at `/data`, with both the mount and UBIFS writable. No code in this path mounts or remounts it. The shipping image does not provide that writable mount.
