@@ -8,6 +8,7 @@ SSID=TestNet-Example
 OTHER=Neighbour-Example
 ABSENT=opendot-absent-ap
 REAL_SLEEP=$(command -v sleep)
+REAL_MV=$(command -v mv)
 FAILS=0
 TESTS=0
 CASES=0
@@ -29,7 +30,7 @@ echo "wpa_cli \$*" >> "\$T/calls"
 case "\$1" in
 status) printf 'bssid=00:11:22:33:44:55\nssid=TestNet-Example\nwpa_state=%s\nip_address=192.0.2.10\naddress=02:00:00:00:00:01\n' "\$(cat "\$T/wpa/state")" ;;
 scan_results) printf 'bssid / frequency / signal level / flags / ssid\n'; cat "\$T/wpa/scan" 2> /dev/null ;;
-list_networks) printf 'network id / ssid / bssid / flags\n'; cat "\$T/wpa/networks" ;;
+list_networks) [ -e "\$T/wpa/list_fails" ] && echo FAIL && exit 0; printf 'network id / ssid / bssid / flags\n'; cat "\$T/wpa/networks" ;;
 scan) cat "\$T/wpa/scan_reply" 2> /dev/null || echo OK ;;
 reconfigure) cat "\$T/wpa/reconfigure_reply" 2> /dev/null || echo OK ;;
 *) echo OK ;;
@@ -125,6 +126,19 @@ if [ "$1" = 15 ] && [ -p "$T/next" ]; then
 	[ "$(timeout 60 cat "$T/next")" = check ] || kill "$PPID"
 fi
 exit 0
+EOF
+	cat > "$WORK/bin/mv" << EOF
+#!/bin/sh
+case "\$2" in
+*/recover.state)
+	if [ -e "\$T/failing_saves" ]; then
+		n=\$((\$(cat "\$T/saves") + 1))
+		echo "\$n" > "\$T/saves"
+		case "\$(cat "\$T/failing_saves")" in *" \$n "* | " all ") exit 1 ;; esac
+	fi
+	;;
+esac
+exec $REAL_MV "\$@"
 EOF
 	cat > "$WORK/bin/opendot-agent" << 'EOF'
 #!/bin/sh
@@ -349,6 +363,11 @@ logged_at() {
 
 state_value() {
 	sed -n "s/^$1=//p" "$T/run/recover.state"
+}
+
+fail_saves() {
+	echo 0 > "$T/saves"
+	echo " $* " > "$T/failing_saves"
 }
 
 first_kill() {
@@ -1884,6 +1903,182 @@ printf 'network={\nssid=616\n}\n' > "$T/run/wpa_supplicant.conf"
 check "odd hex length refuses restart" "$(hex_compare a)" 0
 printf 'network={\nssid=616263\n' > "$T/run/wpa_supplicant.conf"
 check "unclosed block refuses restart" "$(hex_compare abc)" 0
+
+CASE=one-failed-save-before-the-restart
+setup
+supervise
+at 600
+scans_stuck
+run_until 615 1200
+fail_saves 1
+at 1215
+check "nothing stopped" "$(count '^kill ') $(logged 'the restart cannot be recorded')" "0 1"
+check "nothing counted" "$(state_value episode_restarts) $(state_value boot_restarts)" "0 0"
+at 1230
+check "restart at the next check" "$(count '^kill ') $(count '^wpa_supplicant ')" "1 1"
+run_until 1245 4500
+check "all three restarts of the episode" "$(count '^wpa_supplicant ')" 3
+common_checks
+
+CASE=one-failed-save-before-the-restart-without-the-comparison
+setup
+supervise
+at 600
+touch "$T/wpa/hung"
+run_until 615 4800 45
+fail_saves 1
+at 4845
+check "nothing stopped" "$(count '^kill ') $(logged 'the restart cannot be recorded')" "0 1"
+check "exception not spent" "$(state_value silent_restart)" 0
+at 4860
+check "restart at the next check" "$(count '^kill ') $(count '^wpa_supplicant ')" "1 1"
+run_until 4920 9900 60
+check "still one per episode" "$(count '^wpa_supplicant ')" 1
+common_checks
+
+CASE=one-failed-save-at-the-end-of-an-episode
+setup
+supervise
+at 600
+touch "$T/wpa/hung"
+run_until 615 4815 60
+check "exception used" "$(count '^wpa_supplicant ') $(state_value silent_restart)" "1 1"
+rm "$T/wpa/hung"
+fail_saves 1
+at 4830
+touch "$T/wpa/hung"
+run_until 4845 9045 60
+check "the next episode has its exception" "$(count '^wpa_supplicant ')" 2
+common_checks
+
+CASE=one-failed-save-after-a-failed-restart
+setup
+supervise
+at 600
+scans_stuck
+run_until 615 1200
+touch "$T/wpa_start_fails"
+fail_saves 2
+at 1215
+check "three starts failed" "$(count '^kill ') $(count '^wpa_supplicant ')" "1 3"
+rm "$T/wpa_start_fails"
+mkdir "$T/proc/900"
+echo wpa_supplicant > "$T/proc/900/comm"
+echo 900 > "$T/run/wpa_supplicant.pid"
+run_until 1230 3600 30
+check "never again in this boot" "$(count '^kill 900$')" 0
+common_checks
+
+cycle_downs() {
+	count '^ip link set wlan0 down'
+}
+
+for failing in 1 2 '1 2' all; do
+	CASE=link-cycle-with-failed-saves-$failing
+	setup
+	supervise
+	at 600
+	disassociate_no_scan
+	run_until 615 900
+	fail_saves $failing
+	run_until 915 1200
+	check "one cycle in 300 s" "$(cycle_downs)" 1
+	at 1215
+	check "the next one on time" "$(cycle_downs)" 2
+	common_checks
+done
+
+several_actions() {
+	setup
+	supervise
+	at 600
+	scans_stuck
+	run_until 615 1200
+	fail_saves "$1"
+	for s in 1215 1230 1245 1260; do at "$s"; done
+	associate
+	for s in 1275 1290 1305; do at "$s"; done
+	disassociate_ap_missing
+	at 1320
+	associate
+	for s in 1335 1350; do at "$s"; done
+	rm "$T/gateway_answers"
+	for s in 1365 1425 1440 1545 1560; do at "$s"; done
+	action_calls=$(grep -E '^(kill|wpa_supplicant|ip link|wpa_cli (scan|reassociate)$)' "$T/calls" | sed 's/ -c .*//')
+}
+
+CASE=no-failed-save
+several_actions none
+expected=$action_calls
+saves=$(cat "$T/saves")
+check "every kind of action" \
+	"$(count '^wpa_supplicant ') $(cycle_downs) $(count '^kill -USR1')" "1 2 4"
+common_checks
+for failing in $(seq 1 "${saves:-0}"); do
+	CASE=one-failed-save-$failing-of-$saves
+	several_actions "$failing"
+	check "the same actions" "$action_calls" "$expected"
+	common_checks
+done
+
+CASE=configuration-files
+sh "$ROOT/tools/wifi-config-cases.sh" "$WORK/configs"
+setup
+echo "600.42 9999.00" > "$T/proc/uptime"
+compared() {
+	PATH="$WORK/bin:$PATH" OPENDOT_WIFI_RUN="$T/run" OPENDOT_WIFI_CTRL="$T/ctrl" OPENDOT_PROC="$T/proc" \
+		OPENDOT_SYSNET="$T/sys" OPENDOT_KMSG="$T/kmsg" $SHELL_UNDER_TEST "$SCRIPT" diag |
+		sed -n -e 's/^networks in memory match the runtime file$/match/p' \
+			-e 's/^networks in memory differ from the runtime file$/differ/p' \
+			-e 's/^networks in the runtime file cannot be read$/unreadable/p'
+}
+for config in "$WORK/configs/"*.conf; do
+	name=${config##*/}
+	name=${name%.conf}
+	cp "$config" "$T/run/wpa_supplicant.conf"
+	if [ -e "$WORK/configs/$name.list" ]; then
+		cp "$WORK/configs/$name.list" "$T/wpa/networks"
+		check "$name" "$(compared)" match
+		printf '9\tadded\tany\t\n' >> "$T/wpa/networks"
+		check "$name with a network added at run time" "$(compared)" differ
+	else
+		printf '0\ta\tany\t\n' > "$T/wpa/networks"
+		check "$name" "$(compared)" unreadable
+	fi
+done
+rm "$T/run/wpa_supplicant.conf"
+check "no file" "$(compared)" unreadable
+check "all files compared" "$(find "$WORK/configs" -name '*.conf' | wc -l | tr -d ' ')" 67
+
+CASE=closing-line-with-a-comment
+setup
+at 600
+scans_stuck
+sed -i 's/^}$/} # end of network/' "$T/run/wpa_supplicant.conf"
+cfg_sum=$(cksum < "$T/run/wpa_supplicant.conf")
+run_until 615 1215
+check "restart" "$(count '^wpa_supplicant ')" 1
+common_checks
+
+for reading in file list; do
+	CASE=comparison-cannot-read-the-$reading
+	setup
+	supervise
+	at 600
+	if [ "$reading" = file ]; then
+		scans_stuck
+		sed -i 's/^}$/} end/' "$T/run/wpa_supplicant.conf"
+		cfg_sum=$(cksum < "$T/run/wpa_supplicant.conf")
+	else
+		touch "$T/wpa/status_silent" "$T/wpa/list_fails"
+	fi
+	run_until 615 4485 30
+	check "put off" "$(count '^kill ') $(logged 'cannot be read, put off')" "0 4"
+	run_until 4515 10500 60
+	check "one restart in the episode" "$(count '^wpa_supplicant ') $(count '^kill ')" "1 1"
+	check "later attempts refused" "$(($(logged 'the one restart without the comparison is used') > 0))" 1
+	common_checks
+done
 
 echo "$TESTS checks, $FAILS failed ($SHELL_UNDER_TEST)"
 [ "$FAILS" = 0 ]

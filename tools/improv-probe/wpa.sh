@@ -23,6 +23,49 @@ printf "%s\n" CONFIG_DRIVER_NONE=y CONFIG_CTRL_IFACE=y CONFIG_BACKEND=file CONFI
 make -s -j4 wpa_supplicant wpa_cli > /build/log || { tail /build/log; exit 1; }
 cp wpa_cli /build/
 cp wpa_supplicant /build/wpa'
+sh tools/wifi-config-cases.sh "$work/cases"
+sed 's/^run) run ;;$/*) runtime_matches_file ;;/' buildroot/board/cannoli/rootfs-overlay/usr/sbin/opendot-wifi-recover >"$work/compare"
+grep -qxF '*) runtime_matches_file ;;' "$work/compare"
+docker run --rm --network none --cap-drop ALL --cap-add NET_RAW --read-only --tmpfs /run --tmpfs /tmp \
+    --security-opt=no-new-privileges -v "$work/wpa:/wpa:ro" -v "$work/wpa_cli:/usr/bin/wpa_cli:ro" \
+    -v "$work/cases:/cases:ro" -v "$work/compare:/compare:ro" "$image" sh -euc '
+export OPENDOT_WIFI_RUN=/run/client OPENDOT_WIFI_CTRL=/run/ctrl OPENDOT_WIFI_IFACE=lo
+export OPENDOT_PROC=/run/proc OPENDOT_KMSG=/dev/null
+mkdir -p /run/client /run/proc
+echo 100.00 >/run/proc/uptime
+printf "%s\n" ctrl_interface=/run/ctrl "network={" "ssid=\"other\"" "}" >/run/other.conf
+differences=0
+different() {
+    differences=$((differences + 1))
+    echo "$1"
+}
+for file in /cases/*.conf; do
+    name=${file##*/}
+    name=${name%.conf}
+    accepted=1
+    /wpa -B -i lo -D none -c "$file" >/run/log 2>&1 || accepted=0
+    if [ "$accepted" = 0 ]; then /wpa -B -i lo -D none -c /run/other.conf >/run/log 2>&1; fi
+    wpa_cli -p /run/ctrl -i lo list_networks | tail -n +2 | sed "s/\[CURRENT\]//" >/run/rows
+    cp "$file" /run/client/wpa_supplicant.conf
+    compared=0
+    sh /compare || compared=$?
+    if [ -e "/cases/$name.list" ]; then
+        [ "$accepted" = 1 ] || different "$name: wpa_supplicant refuses the file"
+        cmp -s /run/rows "/cases/$name.list" || different "$name: wpa_supplicant lists other networks"
+        [ "$compared" = 0 ] || different "$name: the comparison returns $compared instead of 0"
+    else
+        [ "$accepted" = 0 ] || different "$name: wpa_supplicant accepts the file"
+        [ "$compared" = 3 ] || different "$name: the comparison returns $compared instead of 3"
+    fi
+    wpa_cli -p /run/ctrl -i lo terminate >/dev/null
+    for i in $(seq 1 100); do
+        [ -S /run/ctrl/lo ] || break
+        sleep 0.02
+    done
+    test ! -S /run/ctrl/lo
+done
+test "$differences" = 0
+echo "$(ls /cases/*.conf | wc -l) configuration files read alike"'
 printf 'improv\n' >"$work/marker"
 sed 's/^run) run ;;$/*) step ;;/' buildroot/board/cannoli/rootfs-overlay/usr/sbin/opendot-wifi-recover >"$work/check"
 grep -qxF '*) step ;;' "$work/check"
