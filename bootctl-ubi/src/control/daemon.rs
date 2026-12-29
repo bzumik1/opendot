@@ -653,19 +653,37 @@ mod tests {
     #[derive(Default)]
     struct Quiet {
         healthy: bool,
+        settles: bool,
+        asked: String,
     }
 
     impl SupervisorLink for Quiet {
         fn now(&mut self) -> Result<Moment, SupervisorCheck> {
-            Err(SupervisorCheck::NoClock)
+            if !self.settles {
+                return Err(SupervisorCheck::NoClock);
+            }
+            Ok(Moment {
+                monotonic: Instant::now(),
+                uptime: Duration::from_secs(201),
+            })
         }
 
-        fn ask(&mut self, _: &str) -> Result<(), SupervisorCheck> {
-            Err(SupervisorCheck::Unreachable)
+        fn ask(&mut self, request: &str) -> Result<(), SupervisorCheck> {
+            request.clone_into(&mut self.asked);
+            Ok(())
         }
 
         fn answer(&mut self, _: Duration) -> Result<String, SupervisorCheck> {
-            Err(SupervisorCheck::NoReply)
+            let nonce = self
+                .asked
+                .strip_prefix("committed ")
+                .ok_or(SupervisorCheck::NoReply)?;
+            Ok(format!(
+                "reply {nonce}\nformat 2\nboot-id 07070707-0707-0707-0707-070707070707\nslot a\n\
+                 trial 1\nchecked 201.00\nalive 1\nnetwork 1\nfeed 1\nkeepalive ok\n\
+                 keepalive-failures 0\nfed 201.00\ndeadline 300\nconfirmed 26.10\n\
+                 commit-deadline 900\ncommitted 201.00\nexpired 0\nend\n"
+            ))
         }
     }
 
@@ -808,6 +826,7 @@ mod tests {
             verified: verified.clone(),
             link: Quiet {
                 healthy: board.is_some(),
+                ..Quiet::default()
             },
             board,
         };
@@ -1032,6 +1051,24 @@ mod tests {
         assert!(b.log.restarts.borrow().is_empty());
         b.daemon.tick();
         assert_eq!(b.ask(Request::Reach(ID), &[]), format!("ok {}\n", hex(&ID)));
+    }
+
+    #[test]
+    fn a_restarted_daemon_settles_a_committed_trial_with_unknown_flags() {
+        let mut b = bench("settle-flags", "trial", Some(list(5, &[1, 2])));
+        let mut raw = record();
+        raw[8..12].copy_from_slice(&6u32.to_le_bytes());
+        raw[13] |= 8;
+        let crc = bootctl::crc::crc32(&raw[..60]);
+        raw[60..64].copy_from_slice(&crc.to_le_bytes());
+        b.store.borrow_mut().lebs = [raw.clone(), raw.clone()];
+        b.daemon.world.link.settles = true;
+        b.daemon.tick();
+        assert!(b.daemon.world.link.asked.starts_with("committed "));
+        assert!(b.daemon.trial_settled);
+        assert!(!b.daemon.pending());
+        assert_eq!(b.changes(), 0);
+        assert_eq!(b.store.borrow().lebs, [raw.clone(), raw]);
     }
 
     #[test]

@@ -204,6 +204,13 @@ pub fn confirm_by_hand(key: &SigningKey, signed_statement: &[u8]) -> [u8; 64] {
     key.sign(&message).to_bytes()
 }
 
+pub fn with_unknown_flag(mut raw: Vec<u8>) -> Vec<u8> {
+    raw[13] |= 8;
+    let crc = bootctl::crc::crc32(&raw[..60]);
+    raw[60..64].copy_from_slice(&crc.to_le_bytes());
+    raw
+}
+
 pub fn supervisor_text(running: &RunningSystem) -> String {
     let boot = running.boot();
     format!(

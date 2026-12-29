@@ -554,7 +554,6 @@ fn trial_snapshot(
     }
     let snap = readable(store)?;
     let rec = snap.newest().ok_or(Refusal::NoValidRecord)?;
-    rec.validate().map_err(Refusal::Record)?;
     let committed = rec.active == boot.slot;
     let expected = if committed {
         seq::next(boot.record_seq)
@@ -575,6 +574,7 @@ fn trial_snapshot(
         require_build(rec, boot.slot, build)?;
     }
     if let Some(stale) = snap.stale() {
+        rec.validate().map_err(Refusal::Record)?;
         if let Copy::Valid { record: other, raw } = &snap.copies[stale] {
             if other.seq == rec.seq {
                 let chosen = snap.newest_raw().ok_or(Refusal::NoValidRecord)?;
@@ -615,6 +615,9 @@ fn repair_snapshot(
     let Some(stale) = snap.stale() else {
         return Ok(RepairReport::Consistent { seq: record.seq });
     };
+    if let Copy::Valid { record: other, .. } = &snap.copies[stale] {
+        other.validate().map_err(Refusal::Record)?;
+    }
     let seq = record.seq;
     let raw = raw.clone();
     put_one(store, 0, stale, &raw)?;

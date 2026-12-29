@@ -4,12 +4,12 @@ use bootctl::chosen::{BootInfo, BootReason};
 use bootctl::identity::RunningSystem;
 use bootctl::mem::{Fault, MemStore, OpKind};
 use bootctl::record::{
-    BuildId, FLAG_FALLBACK_ALLOWED, LEB_SIZE, PAD_BYTE, RECORD_LEN, Record, SEQ_LAST,
+    BuildId, FLAG_FALLBACK_ALLOWED, LEB_SIZE, PAD_BYTE, RECORD_LEN, Record, RecordError, SEQ_LAST,
 };
 use bootctl::seq;
 use bootctl::slot::Slot;
 use bootctl::txn::{self, Refusal, RepairReport, TxnError};
-use common::{boot_id, build, info, proof_before, record, running};
+use common::{boot_id, build, info, proof_before, record, running, with_unknown_flag};
 
 const BOOT_SEQS: [u32; 5] = [1, 6, 0x7fff_ffff, SEQ_LAST - 1, SEQ_LAST];
 const BOOT_SEQ: u32 = 6;
@@ -695,5 +695,60 @@ fn a_half_range_sequence_difference_cannot_authorize_trial_repair() {
             ..old
         };
         assert_pair_refused(&bytes(&old), &bytes(&peer), &running, "ambiguous order");
+    }
+}
+
+#[test]
+fn an_older_copy_with_unknown_flags_is_not_written_over_in_a_trial() {
+    let refusal = Err(TxnError::Refused(Refusal::Record(
+        RecordError::UnknownFlags,
+    )));
+    for slot in Slot::ALL {
+        let good = bytes(&before(slot, BOOT_SEQ));
+        let peer = with_unknown_flag(bytes(&older(slot, BOOT_SEQ)));
+        for at in [0, 1] {
+            let mut store = arranged(at, &good, &peer);
+            let lebs = store.lebs.clone();
+            assert_eq!(
+                txn::repair(&mut store, &trial(slot, BOOT_SEQ)),
+                refusal.clone()
+            );
+            assert_eq!(
+                txn::repair_trial(&mut store, &running_trial(slot, BOOT_SEQ)),
+                refusal.clone()
+            );
+            assert!(changes(&store).is_empty());
+            assert_eq!(store.lebs, lebs);
+        }
+    }
+}
+
+#[test]
+fn matching_copies_with_unknown_flags_need_no_repair() {
+    for slot in Slot::ALL {
+        for rec in [before(slot, BOOT_SEQ), committed(slot, BOOT_SEQ)] {
+            let raw = with_unknown_flag(bytes(&rec));
+            let mut store = arranged(0, &raw, &raw);
+            assert_eq!(
+                txn::repair_trial(&mut store, &running_trial(slot, BOOT_SEQ)),
+                Ok(RepairReport::Consistent { seq: rec.seq })
+            );
+            assert!(changes(&store).is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_record_with_unknown_flags_is_not_copied_in_a_trial() {
+    let slot = Slot::B;
+    let running = running_trial(slot, BOOT_SEQ);
+    for rec in [before(slot, BOOT_SEQ), committed(slot, BOOT_SEQ)] {
+        let good = with_unknown_flag(bytes(&rec));
+        assert_pair_refused(
+            &good,
+            &erased(),
+            &running,
+            "unknown flags over an erased copy",
+        );
     }
 }

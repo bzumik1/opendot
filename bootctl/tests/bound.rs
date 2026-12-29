@@ -672,12 +672,11 @@ fn only_the_running_committed_trial_is_settled() {
 #[test]
 fn unknown_flags_do_not_stop_a_committed_trial_from_being_settled() {
     let mut link = Link::new(confirmed_board("settle-flags", &trial_boot()));
-    let mut raw = record(SEQ + 1, Slot::B, [build(1), build(2)])
-        .encode()
-        .unwrap();
-    raw[13] |= 8;
-    let crc = bootctl::crc::crc32(&raw[..60]);
-    raw[60..64].copy_from_slice(&crc.to_le_bytes());
+    let raw = common::with_unknown_flag(
+        record(SEQ + 1, Slot::B, [build(1), build(2)])
+            .encode()
+            .unwrap(),
+    );
     let mut store = MemStore::with_copies(raw.clone(), raw.clone());
     txn::settle_trial(&mut store, &running(), &mut link).unwrap();
     assert_eq!(link.sent("committed"), 1);

@@ -505,11 +505,7 @@ fn adoption_preserves_records_with_unknown_flags() {
         [(Slot::A, Slot::B, build(2)), (Slot::B, Slot::A, build(1))]
     {
         let mut s = store(4, active);
-        for bytes in &mut s.lebs {
-            bytes[13] |= 8;
-            let crc = bootctl::crc::crc32(&bytes[..60]);
-            bytes[60..64].copy_from_slice(&crc.to_le_bytes());
-        }
+        s.lebs = s.lebs.map(common::with_unknown_flag);
         let before = s.lebs.clone();
         let fb = info(running, BootReason::Fallback, 4);
         let ok = OperatorApproval { boot_id: id(3) };
@@ -615,6 +611,41 @@ fn repair_rewrites_an_unreadable_copy_from_the_readable_one() {
         );
         assert_eq!(s.lebs[lnum], good);
         assert_eq!(changes(&s), vec![lnum]);
+    }
+}
+
+#[test]
+fn repair_does_not_write_over_a_copy_with_unknown_flags() {
+    let copy = |seq| record(seq, Slot::A, [build(1), build(2)]).encode().unwrap();
+    for (lnum, seq) in [(1, 4), (0, 3), (1, 3)] {
+        let mut lebs = [copy(4), copy(4)];
+        lebs[lnum] = common::with_unknown_flag(copy(seq));
+        let [copy0, copy1] = lebs.clone();
+        let mut s = MemStore::with_copies(copy0, copy1);
+        assert_eq!(
+            refused(txn::repair(&mut s, &info(Slot::A, BootReason::Normal, 4))),
+            Refusal::Record(record::RecordError::UnknownFlags),
+            "copy {lnum}, sequence {seq}"
+        );
+        assert!(changes(&s).is_empty());
+        assert_eq!(s.lebs, lebs);
+    }
+}
+
+#[test]
+fn repair_copies_a_newer_record_with_unknown_flags_unchanged() {
+    let old = record(4, Slot::A, [build(1), build(2)]).encode().unwrap();
+    let new = common::with_unknown_flag(record(5, Slot::A, [build(1), build(2)]).encode().unwrap());
+    for lnum in 0..2 {
+        let mut lebs = [new.clone(), new.clone()];
+        lebs[lnum] = old.clone();
+        let [copy0, copy1] = lebs;
+        let mut s = MemStore::with_copies(copy0, copy1);
+        assert_eq!(
+            txn::repair(&mut s, &info(Slot::A, BootReason::Normal, 5)).unwrap(),
+            RepairReport::Repaired { lnum, seq: 5 }
+        );
+        assert_eq!(s.lebs, [new.clone(), new.clone()]);
     }
 }
 
