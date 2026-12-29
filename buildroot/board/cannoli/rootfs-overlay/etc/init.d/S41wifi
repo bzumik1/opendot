@@ -110,16 +110,30 @@ wpa() {
 	wpa_cli -p "$CTRL" -i "$IFACE" "$@" 2> /dev/null
 }
 
-associated() {
-	wpa_cli -p "$CTRL" -i "$IFACE" status 2> /dev/null | grep -qx 'wpa_state=COMPLETED'
+look() {
+	seen=
+	id=
+	while IFS== read -r key value; do
+		case $key in
+		id) id=$value ;;
+		wpa_state) seen=$value ;;
+		esac
+	done << EOF
+$(wpa status)
+EOF
+	case $seen in
+	"") link=unknown ;;
+	COMPLETED)
+		link=own
+		[ -z "$kept" ] || [ "${id:-0}" -lt "$own" ] || link=fallback
+		;;
+	*) link=none ;;
+	esac
 }
 
-own_associated() {
-	wpa status | awk -F= -v own="$own" '
-		$1 == "id" { id = $2 }
-		$0 == "wpa_state=COMPLETED" { done = 1 }
-		END { exit !(done && id != "" && id + 0 < own) }
-	'
+own_joined() {
+	look
+	[ "$link" = own ]
 }
 
 probe() {
@@ -130,7 +144,7 @@ probe() {
 	while read -r id; do
 		wpa set_network "$id" scan_ssid 1
 	done < "$PROBE_IDS" > /dev/null
-	associated && wpa scan > /dev/null
+	[ "$link" != fallback ] || wpa scan > /dev/null
 }
 
 new_lease() {
@@ -140,8 +154,11 @@ new_lease() {
 }
 
 associated_or_probe() {
-	associated && return 0
-	[ -n "$probed" ] || [ $((now - since)) -lt $((PROBE_SECONDS * 100)) ] || probe
+	look
+	case $link in
+	own | fallback) return 0 ;;
+	none) [ -n "$probed" ] || [ $((now - since)) -lt $((PROBE_SECONDS * 100)) ] || probe ;;
+	esac
 	return 1
 }
 
@@ -173,6 +190,7 @@ connect() {
 		[ -f "$kept" ] && [ ! -L "$kept" ] || kept=
 		build_conf "$kept" || { log "no network block in $CONF"; return 1; }
 	fi
+	own=$(grep -c '^[[:space:]]*network[[:space:]]*=[[:space:]]*{' "$CONF" 2> /dev/null) || own=0
 	mkdir -p -m 0700 "$CTRL"
 	: >> "$RUN/wpa_supplicant.log"
 	: >> "$RUN/udhcpc.log"
@@ -191,11 +209,11 @@ connect() {
 		log "not associated after $ASSOC_SECONDS s; starting DHCP anyway"
 	fi
 	udhcpc -b -A 3 -i "$IFACE" -p "$DHCP_PID" -x "hostname:$(hostname)" >> "$RUN/udhcpc.log" 2>&1
-	[ -z "$kept" ] || [ -n "$probed" ] || {
-		own=$(grep -c '^[[:space:]]*network[[:space:]]*=[[:space:]]*{' "$CONF")
-		[ "$own" -eq 0 ] || wait_for "$PROBE_SECONDS" own_associated || {
-			probe && wait_for "$MOVE_SECONDS" own_associated && new_lease
-		}
+	[ -z "$kept" ] || [ -n "$probed" ] || [ "$own" -eq 0 ] || wait_for "$PROBE_SECONDS" own_joined || {
+		case $link in
+		fallback) probe && wait_for "$MOVE_SECONDS" own_joined && new_lease ;;
+		none) probe ;;
+		esac
 	}
 }
 
