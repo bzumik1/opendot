@@ -12,7 +12,11 @@ CONNECT_PID=$RUN/connect.pid
 WPA_PID=$RUN/wpa_supplicant.pid
 DHCP_PID=$RUN/udhcpc.pid
 ADDRESS_SET=$RUN/address-set
+PROBE_IDS=$RUN/probe-ids
 ASSOC_SECONDS=120
+PROBE_SECONDS=8
+MOVE_SECONDS=30
+NAME_SECONDS=30
 
 log() {
 	echo "wifi: $*" > /dev/kmsg
@@ -53,34 +57,50 @@ set_mac() {
 }
 
 build_conf() {
-	{
-		echo "ctrl_interface=DIR=$CTRL"
-		echo "update_config=0"
-		awk -v kept="${1:-}" '
-			/^[[:space:]]*country=/ { if (FILENAME != kept) print; next }
-			/^[[:space:]]*network[[:space:]]*=[[:space:]]*\{/ { block = 1; held = ""; drop = 0 }
-			block && FILENAME == kept && /^[[:space:]]*(mode|disabled)[[:space:]]*=/ {
-				value = $0
-				sub(/^[^=]*=[[:space:]]*/, "", value)
-				sub(/[[:space:]]*$/, "", value)
-				if ($0 ~ /^[[:space:]]*mode/ ? value != "0" : value != "0" && value != "1") drop = 1
-			}
-			block && /^[[:space:]]*priority[[:space:]]*=/ {
-				if (FILENAME == kept) next
-				level = $0
-				sub(/^[^=]*=[[:space:]]*/, "", level)
-				if (level + 0 < lowest) lowest = level + 0
-			}
-			block && /^[[:space:]]*\}/ {
-				if (FILENAME == kept && !drop) printf "%s\tpriority=%d\n", held, lowest - 1
-				if (FILENAME != kept || !drop) print
-				block = 0
-				next
-			}
-			block && FILENAME == kept { held = held $0 "\n"; next }
-			block { print }
-		' "$CONF" ${1:+"$1"}
-	} > "$RUN_CONF"
+	new=$RUN_CONF.$$
+	(
+		umask 077
+		{
+			echo "ctrl_interface=DIR=$CTRL" &&
+			echo "update_config=0" &&
+			awk -v kept="${1:-}" -v probe="${2:-}" -v ids="$PROBE_IDS" '
+				/^[[:space:]]*country=/ { if (FILENAME != kept) print; next }
+				/^[[:space:]]*network[[:space:]]*=[[:space:]]*\{/ { block = 1; held = ""; drop = 0; named = 0 }
+				block && /^[[:space:]]*scan_ssid[[:space:]]*=/ { named = 1 }
+				block && FILENAME == kept && /^[[:space:]]*(mode|disabled)[[:space:]]*=/ {
+					value = $0
+					sub(/^[^=]*=[[:space:]]*/, "", value)
+					sub(/[[:space:]]*$/, "", value)
+					if ($0 ~ /^[[:space:]]*mode/ ? value != "0" : value != "0" && value != "1") drop = 1
+				}
+				block && /^[[:space:]]*priority[[:space:]]*=/ {
+					if (FILENAME == kept) next
+					level = $0
+					sub(/^[^=]*=[[:space:]]*/, "", level)
+					if (level + 0 < lowest) lowest = level + 0
+				}
+				block && /^[[:space:]]*\}/ {
+					if (FILENAME != kept || !drop) {
+						if (FILENAME == kept) printf "%s\tpriority=%d\n", held, lowest - 1
+						if (probe != "" && !named && (probe != "own" || FILENAME != kept)) {
+							print "\tscan_ssid=1"
+							print count + 0 > ids
+						}
+						print
+						count++
+					}
+					block = 0
+					next
+				}
+				block && FILENAME == kept { held = held $0 "\n"; next }
+				block { print }
+		' "$CONF" ${1:+"$1"} &&
+			echo "# end"
+		} > "$new" && grep -qx '# end' "$new" && mv "$new" "$RUN_CONF"
+	) || {
+		rm -f "$new"
+		return 1
+	}
 	grep -q '^[[:space:]]*network[[:space:]]*=' "$RUN_CONF"
 }
 
@@ -95,8 +115,109 @@ empty_config() {
 		/usr/bin/opendot-improv --prepare-empty
 }
 
-associated() {
-	wpa_cli -p "$CTRL" -i "$IFACE" status 2> /dev/null | grep -qx 'wpa_state=COMPLETED'
+wpa() {
+	wpa_cli -p "$CTRL" -i "$IFACE" "$@" 2> /dev/null
+}
+
+look() {
+	seen=
+	id=
+	while IFS='=' read -r key value; do
+		case $key in
+		id) id=$value ;;
+		wpa_state) seen=$value ;;
+		esac
+	done << EOF
+$(wpa status)
+EOF
+	case $seen in
+	"") link=unknown ;;
+	COMPLETED)
+		link=own
+		[ -z "$kept" ] || [ "${id:-0}" -lt "$own" ] || link=fallback
+		;;
+	*) link=none ;;
+	esac
+}
+
+own_joined() {
+	look
+	[ "$link" = own ]
+}
+
+search_own() {
+	own_joined && return 0
+	[ "$link" = unknown ] || name_next
+	[ -n "$scanned" ] || [ -n "$todo" ] || [ "$link" != fallback ] || ! in_time || [ "$(wpa scan)" != OK ] || scanned=1
+	return 1
+}
+
+probe() {
+	probed=1
+	rm -f "$PROBE_IDS"
+	build_conf "$kept" "$1" && [ -f "$PROBE_IDS" ] || return 1
+	log "no configured network after $PROBE_SECONDS s; searching for hidden ones by name"
+	todo=$(cat "$PROBE_IDS")
+	failed=
+	tries=0
+	uptime_cs
+	deadline=$((now + NAME_SECONDS * 100))
+}
+
+in_time() {
+	uptime_cs
+	[ "$now" -lt "$deadline" ]
+}
+
+own_only() {
+	for one; do
+		[ "$one" -ge "$own" ] || printf ' %s' "$one"
+	done
+}
+
+name_next() {
+	[ "$link" != fallback ] || [ -z "$todo$failed" ] || {
+		todo=$(own_only $todo)
+		failed=$(own_only $failed)
+	}
+	[ -n "$todo$failed" ] || return 0
+	set -- $todo
+	if [ $# -gt 0 ] && { [ "$link" != fallback ] || in_time; }; then
+		[ "$(wpa set_network "$1" scan_ssid 1)" = OK ] || failed="$failed $1"
+		shift
+		todo="$*"
+	fi
+	in_time || {
+		failed="$failed${todo:+ ${todo# }}"
+		todo=
+		tries=3
+	}
+	[ -z "$todo" ] && [ -n "${failed# }" ] || return 0
+	if [ "$tries" -lt 3 ]; then
+		tries=$((tries + 1))
+		todo=$failed
+	else
+		log "could not ask for every network by name; wpa_supplicant did not answer OK for$failed"
+	fi
+	failed=
+}
+
+new_lease() {
+	pid=$(cat "$DHCP_PID" 2> /dev/null) && grep -q udhcpc "/proc/$pid/cmdline" 2> /dev/null || return 0
+	log "moved to a configured network; asking for a new address"
+	kill -USR1 "$pid"
+}
+
+associated_or_probe() {
+	look
+	case $link in
+	own | fallback) return 0 ;;
+	none)
+		[ -n "$probed" ] || [ $((now - since)) -lt $((PROBE_SECONDS * 100)) ] || probe all
+		name_next
+		;;
+	esac
+	return 1
 }
 
 uptime_cs() {
@@ -121,11 +242,19 @@ connect() {
 	set_mac
 	: > "$ADDRESS_SET"
 	kept=
+	probed=
+	todo=
+	failed=
+	scanned=
 	if [ "$ASSOC_SECONDS" -gt 0 ]; then
 		kept=${CONF%/*}/fallback.conf
 		[ -f "$kept" ] && [ ! -L "$kept" ] || kept=
-		build_conf "$kept" || { log "no network block in $CONF"; return 1; }
+		build_conf "$kept" || {
+			kept=
+			build_conf "" || { log "no network block in $CONF"; return 1; }
+		}
 	fi
+	own=$(grep -c '^[[:space:]]*network[[:space:]]*=[[:space:]]*{' "$CONF" 2> /dev/null) || own=0
 	mkdir -p -m 0700 "$CTRL"
 	: >> "$RUN/wpa_supplicant.log"
 	: >> "$RUN/udhcpc.log"
@@ -134,15 +263,22 @@ connect() {
 	if ! supplicant; then
 		[ -n "$kept" ] && build_conf "" || { log "wpa_supplicant did not start"; return 1; }
 		log "wpa_supplicant did not start with the fallback networks; trying without them"
+		kept=
 		supplicant || { log "wpa_supplicant did not start"; return 1; }
 	fi
-	if wait_for "$ASSOC_SECONDS" associated; then
+	if wait_for "$ASSOC_SECONDS" associated_or_probe; then
 		uptime_cs
 		log "associated after $(((now - since) / 100)) s"
 	else
 		log "not associated after $ASSOC_SECONDS s; starting DHCP anyway"
 	fi
 	udhcpc -b -A 3 -i "$IFACE" -p "$DHCP_PID" -x "hostname:$(hostname)" >> "$RUN/udhcpc.log" 2>&1
+	[ -z "$kept" ] || [ -n "$probed" ] || [ "$own" -eq 0 ] || wait_for "$PROBE_SECONDS" own_joined || {
+		case $link in
+		fallback) probe own && wait_for "$MOVE_SECONDS" search_own && new_lease ;;
+		none) probe all && wait_for "$MOVE_SECONDS" search_own ;;
+		esac
+	}
 }
 
 start() {
