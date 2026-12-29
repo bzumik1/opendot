@@ -242,6 +242,16 @@ no_key "no fingerprint of an EC key" "no RSA key" "$private/fk/none" "$fit_key" 
 no_key "no fingerprint of an RSA-2048 key" "no RSA-4096 key" "$private/fk/none" "$fit_key" fingerprint "$private/small/$name.crt"
 openssl req -x509 -newkey rsa:4094 -noenc -days 1 -subj /CN=short -keyout "$private/fk/short.key" -out "$private/fk/short.crt" 2>"$log"
 no_key "no fingerprint of an RSA-4094 key" "no RSA-4096 key" "$private/fk/none" "$fit_key" fingerprint "$private/fk/short.crt"
+printf '#!/bin/sh\n[ "$1" = x509 ] || exec openssl "$@"\necho "Modulus=$MODULUS"\n' >"$wrappers/modulus"
+chmod +x "$wrappers/modulus"
+no_key "no fingerprint of a 407-bit modulus" "no RSA-4096 key" "$private/fk/none" \
+	env OPENSSL="$wrappers/modulus" MODULUS="4$(printf '%0101d' 0 | tr 0 8)" "$fit_key" fingerprint "$private/plain/$name.crt"
+no_key "no fingerprint of a 40992-bit modulus" "no RSA-4096 key" "$private/fk/none" \
+	env OPENSSL="$wrappers/modulus" MODULUS="$(printf '%010248d' 0 | tr 0 8)" "$fit_key" fingerprint "$private/plain/$name.crt"
+mkdir "$private/fk/no-tr"
+printf '#!/bin/sh\nexit 1\n' >"$private/fk/no-tr/tr"
+chmod +x "$private/fk/no-tr/tr"
+no_key "no fingerprint without tr" "cannot hash the modulus" "$private/fk/none" env PATH="$private/fk/no-tr:$PATH" "$fit_key" fingerprint "$private/plain/$name.crt"
 printf '#!/bin/sh\n[ "$1" != dgst ] || exit 1\nexec openssl "$@"\n' >"$wrappers/no-dgst"
 chmod +x "$wrappers/no-dgst"
 no_key "no fingerprint without a digest" "cannot hash the modulus" "$private/fk/none" env OPENSSL="$wrappers/no-dgst" "$fit_key" fingerprint "$private/plain/$name.crt"
@@ -257,11 +267,37 @@ printf '#!/bin/sh\n[ "$1" != req ] || { echo "no certificate" >&2; exit 1; }\nex
 chmod +x "$wrappers/no-req"
 no_key "openssl makes no certificate" "no certificate" "$private/fk/req" env OPENSSL="$wrappers/no-req" "$fit_key" new "$private/fk/req" "$name" --temporary
 is "no temporary directory is left" "" "$(ls -A "$private/fk/req")"
-mkdir "$private/fk/bin"
-printf '#!/bin/sh\ncase $2 in\n*.crt) echo "no move" >&2; exit 1 ;;\nesac\nexec "%s" "$@"\n' "$(command -v mv)" >"$private/fk/bin/mv"
-chmod +x "$private/fk/bin/mv"
-no_key "the certificate cannot be moved into place" "no move" "$private/fk/req" env PATH="$private/fk/bin:$PATH" "$fit_key" new "$private/fk/req" "$name" --temporary
+mkdir "$private/fk/bin" "$private/fk/race" "$private/fk/twice"
+printf '#!/bin/sh\ncase $2 in\n*.crt) echo "no link" >&2; exit 1 ;;\nesac\nexec "%s" "$@"\n' "$(command -v ln)" >"$private/fk/bin/ln"
+chmod +x "$private/fk/bin/ln"
+no_key "the certificate cannot be put into place" "no link" "$private/fk/req" env PATH="$private/fk/bin:$PATH" "$fit_key" new "$private/fk/req" "$name" --temporary
 is "no temporary directory is left after it" "" "$(ls -A "$private/fk/req")"
+printf '#!/bin/sh\ncase $2 in\n*.crt) echo other >"$2" ;;\nesac\nexec "%s" "$@"\n' "$(command -v ln)" >"$private/fk/bin/ln"
+if PATH="$private/fk/bin:$PATH" "$fit_key" new "$private/fk/race" "$name" --temporary >"$log" 2>&1; then
+	not_ok "a certificate that appears in between is refused" "accepted: $(cat "$log")"
+else
+	is "a certificate that appears in between is refused and kept" "$name.crt other" "$(ls -A "$private/fk/race") $(cat "$private/fk/race/$name.crt")"
+fi
+cat >"$wrappers/second-run" <<EOF
+#!/bin/sh
+if [ "\$1" = req ]; then
+	OPENSSL=openssl "$fit_key" new "$private/fk/twice" "$name" --temporary >"$private/fk/second.log" 2>&1 || exit 1
+	cp -p "$private/fk/twice/$name.key" "$private/fk/twice/$name.crt" "$private/fk/none/"
+fi
+exec openssl "\$@"
+EOF
+chmod +x "$wrappers/second-run"
+if OPENSSL="$wrappers/second-run" "$fit_key" new "$private/fk/twice" "$name" --temporary >"$log" 2>&1; then
+	not_ok "of two runs with one name only one succeeds" "both did"
+else
+	is "of two runs with one name only one succeeds" "modulus SHA-256 $("$fit_key" fingerprint "$private/fk/none/$name.crt")" "$(tail -1 "$private/fk/second.log")"
+fi
+is "the failing run leaves the other pair" "$name.crt $name.key" "$(ls -A "$private/fk/twice" | sort | tr '\n' ' ' | sed 's/ $//')"
+if cmp -s "$private/fk/twice/$name.key" "$private/fk/none/$name.key" && cmp -s "$private/fk/twice/$name.crt" "$private/fk/none/$name.crt"; then
+	ok "and does not change it"
+else
+	not_ok "and does not change it"
+fi
 rm -r "$private/fk"
 
 echo "# the checks of this test see a key"

@@ -22,11 +22,13 @@ fingerprint() {
 	case $modulus in
 	*[!0-9A-F]*) fail "$1 has no RSA key" ;;
 	esac
-	case ${#modulus}$modulus in
-	1024[89A-F]*) ;;
+	[ ${#modulus} -eq 1024 ] || fail "$1 has no RSA-4096 key"
+	case $modulus in
+	[89A-F]*) ;;
 	*) fail "$1 has no RSA-4096 key" ;;
 	esac
-	digest=$(printf '%s' "$modulus" | tr 'A-F' 'a-f' | "$OPENSSL" dgst -sha256 -r) || fail "cannot hash the modulus of $1"
+	modulus=$(printf '%s' "$modulus" | tr 'A-F' 'a-f') || fail "cannot hash the modulus of $1"
+	digest=$(printf '%s' "$modulus" | "$OPENSSL" dgst -sha256 -r) || fail "cannot hash the modulus of $1"
 	digest=${digest%% *}
 	[ ${#digest} -eq 64 ] || fail "cannot hash the modulus of $1"
 	echo "$digest"
@@ -72,8 +74,15 @@ done
 
 umask 077
 tmp=$(mktemp -d "$dir/.fit-key.XXXXXX")
-placing=no
-trap 'rm -rf "$tmp"; [ "$placing" = no ] || rm -f "$key" "$crt"' EXIT
+complete=no
+cleanup() {
+	if [ "$complete" = no ]; then
+		[ ! "$key" -ef "$tmp/key" ] || rm -f "$key"
+		[ ! "$crt" -ef "$tmp/crt" ] || rm -f "$crt"
+	fi
+	rm -rf "$tmp"
+}
+trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 if [ "$temporary" = yes ]; then
 	"$OPENSSL" genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:4096 -out "$tmp/key"
@@ -90,10 +99,9 @@ chmod 0400 "$tmp/key"
 	-subj "/O=OpenDot/CN=$name" -out "$tmp/crt"
 chmod 0444 "$tmp/crt"
 sha=$(fingerprint "$tmp/crt")
-placing=yes
-mv "$tmp/key" "$key"
-mv "$tmp/crt" "$crt"
-placing=no
+ln "$tmp/key" "$key"
+ln "$tmp/crt" "$crt"
+complete=yes
 echo "$key"
 echo "$crt"
 echo "modulus SHA-256 $sha"
