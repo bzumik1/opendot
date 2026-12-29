@@ -63,8 +63,7 @@ up=\$((up + 1000))
 echo "\$((up / 100)).\$((up / 10 % 10))\$((up % 10)) 0" > "$WORK/conf/uptime"
 echo "'\$1' command timed out."
 EOF
-	cat > "$WORK/conf/bin/wpa_cli" << EOF
-#!/bin/sh
+	cat > "$WORK/conf/wpa-cli" << EOF
 shift 4
 if [ "\$1" = status ]; then
 	if [ -e "$WORK/conf/slow" ] && grep -qsx udhcpc "$WORK/conf/calls"; then
@@ -82,7 +81,7 @@ if [ "\$1" = status ]; then
 		timeout-of STATUS > /dev/null
 	fi
 	[ ! -e "$WORK/conf/then" ] || [ ! -s "$WORK/conf/times" ] || mv "$WORK/conf/then" "$WORK/conf/status"
-	cat "$WORK/conf/status"
+	while IFS= read -r line; do echo "\$line"; done < "$WORK/conf/status"
 else
 	echo "\$*" >> "$WORK/conf/cli"
 	cat "$WORK/conf/uptime" >> "$WORK/conf/times"
@@ -106,6 +105,7 @@ sleep() {
 	echo "\$((up / 100)).\$((up / 10 % 10))\$((up % 10)) 0" > "$WORK/conf/uptime"
 }
 kill() { echo "kill \$*" >> "$WORK/conf/cli"; }
+wpa_cli() { . "$WORK/conf/wpa-cli"; }
 EOF
 	chmod 0755 "$WORK/conf/bin"/*
 	main=$WORK/conf/etc/wpa_supplicant.conf
