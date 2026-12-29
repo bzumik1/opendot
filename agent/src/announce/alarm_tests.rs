@@ -31,6 +31,8 @@ pub(crate) struct Ear {
     broken: AtomicBool,
     knocks: AtomicUsize,
     told: AtomicUsize,
+    spoke: AtomicUsize,
+    draining: AtomicBool,
 }
 
 impl Ear {
@@ -126,11 +128,20 @@ impl Sink for Earpiece {
     }
 
     fn drain(&mut self, cancel: &AtomicBool) -> bool {
+        while self.ear.draining.load(Ordering::SeqCst) && !cancel.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(1));
+        }
         !cancel.load(Ordering::SeqCst)
     }
 
     fn started(&mut self) -> bool {
         let playing = self.taken >= PLAYING_BYTES;
+        if playing && self.melody.is_none() {
+            let _ = self
+                .ear
+                .spoke
+                .compare_exchange(0, self.taken, Ordering::SeqCst, Ordering::SeqCst);
+        }
         if playing && let Some(taken) = self.melody {
             self.ear.told.store(taken, Ordering::SeqCst);
             self.ear.starts.lock().unwrap().push(Instant::now());
@@ -425,6 +436,7 @@ impl Drop for Alarm {
         self.record.late.store(false, Ordering::SeqCst);
         self.door.release();
         self.ear.stalled.store(false, Ordering::SeqCst);
+        self.ear.draining.store(false, Ordering::SeqCst);
         self.timers.close();
         self.player.close();
     }
@@ -1673,6 +1685,65 @@ fn a_pass_that_was_overdue_when_the_speech_began_takes_the_output() {
     assert!(before.is_ok(), "{before:?}");
 }
 
+fn spoken(alarm: &Alarm) {
+    let started = Instant::now();
+    while alarm.ear.speech.lock().unwrap().is_none() {
+        assert!(started.elapsed() < Duration::from_secs(5), "no speech");
+        pause(1);
+    }
+}
+
+fn speech_whose_start_crosses_the_deadline_loses() {
+    let audible = engine(Duration::ZERO, 1000);
+    let alarm = Alarm::new(vec![origin(audible.addr)], patient());
+    alarm.timers.close();
+    alarm.ear.stalled.store(true, Ordering::SeqCst);
+    let done = say(&alarm, audible.addr);
+    spoken(&alarm);
+    let past = Instant::now() - Duration::from_secs(3);
+    alarm.player.arm(
+        1,
+        Some(Pass {
+            due: past,
+            held: past,
+        }),
+    );
+    alarm.ear.stalled.store(false, Ordering::SeqCst);
+    let started = Instant::now();
+    while done.played().is_none() {
+        assert!(started.elapsed() < Duration::from_secs(5));
+        pause(5);
+    }
+    assert_eq!(done.played(), Some(false));
+}
+
+fn a_clip_shorter_than_the_start_of_the_output_counts_at_its_end() {
+    let audible = engine(Duration::ZERO, 50);
+    let alarm = Alarm::new(vec![origin(audible.addr)], patient());
+    alarm.timers.close();
+    alarm.ear.draining.store(true, Ordering::SeqCst);
+    say(&alarm, audible.addr);
+    spoken(&alarm);
+    pause(200);
+    let now = Instant::now();
+    alarm.player.arm(1, Some(Pass { due: now, held: now }));
+    let declined = alarm.player.chime(Sound::Finished(0), false, false);
+    alarm.ear.draining.store(false, Ordering::SeqCst);
+    assert_eq!(declined.map_err(|declined| declined.speech), Err(Speech::Sounding));
+}
+
+fn speech_is_told_within_one_piece_of_the_output() {
+    let audible = engine(Duration::ZERO, 1000);
+    let alarm = Alarm::new(vec![origin(audible.addr)], patient());
+    let done = say(&alarm, audible.addr);
+    let started = Instant::now();
+    while done.played().is_none() {
+        assert!(started.elapsed() < Duration::from_secs(5));
+        pause(5);
+    }
+    assert_eq!(alarm.ear.spoke.load(Ordering::SeqCst), PLAYING_BYTES);
+}
+
 pub(crate) fn side_by_side(cases: &[(&str, fn())]) {
     thread::scope(|scope| {
         let running: Vec<_> = cases
@@ -1692,7 +1763,19 @@ pub(crate) fn side_by_side(cases: &[(&str, fn())]) {
 
 #[test]
 fn alarm_cases_that_wait_in_real_time() {
-    let cases: [(&str, fn()); 51] = [
+    let cases: [(&str, fn()); 54] = [
+        (
+            "speech_whose_start_crosses_the_deadline_loses",
+            speech_whose_start_crosses_the_deadline_loses,
+        ),
+        (
+            "a_clip_shorter_than_the_start_of_the_output_counts_at_its_end",
+            a_clip_shorter_than_the_start_of_the_output_counts_at_its_end,
+        ),
+        (
+            "speech_is_told_within_one_piece_of_the_output",
+            speech_is_told_within_one_piece_of_the_output,
+        ),
         (
             "a_melody_replaced_before_its_worker_runs_comes_back_over_a_silent_message",
             a_melody_replaced_before_its_worker_runs_comes_back_over_a_silent_message,
