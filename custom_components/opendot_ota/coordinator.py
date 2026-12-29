@@ -9,7 +9,7 @@ from homeassistant.helpers.translation import async_get_translations
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from . import reports
-from .client import ControllerClient, DeviceStatus, Refused, Unavailable
+from .client import ControllerClient, DeviceStatus, Refused, Unavailable, Unreadable
 from .const import DOMAIN, IDLE_INTERVAL, JOB_INTERVAL
 
 _LOGGER = logging.getLogger(__name__)
@@ -87,7 +87,17 @@ class OtaCoordinator(DataUpdateCoordinator[dict[str, DeviceStatus]]):
     async def _async_update_data(self) -> dict[str, DeviceStatus]:
         try:
             devices = await self.client.devices()
-        except (Unavailable, Refused) as err:
+        except Refused as err:
+            raise UpdateFailed(
+                translation_domain=DOMAIN,
+                translation_key="controller_refused",
+                translation_placeholders={"code": err.code},
+            ) from err
+        except Unreadable as err:
+            raise UpdateFailed(
+                translation_domain=DOMAIN, translation_key="controller_unreadable"
+            ) from err
+        except Unavailable as err:
             raise UpdateFailed(
                 translation_domain=DOMAIN, translation_key="controller_unavailable"
             ) from err

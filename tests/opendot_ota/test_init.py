@@ -171,25 +171,36 @@ async def test_polling_switched_off_during_a_good_first_request_keeps_the_entry_
     assert len(controller.sent("status")) == 1
 
 
-@pytest.mark.parametrize("failure", ["malformed", "refused"])
+@pytest.mark.parametrize(
+    ("answer", "said"),
+    [
+        (line({"ok": True, "devices": [{"id": "x"}]}), "sent an answer that cannot be read"),
+        (b'{"ok": tr', "sent an answer that cannot be read"),
+        (b"\xff\n", "sent an answer that cannot be read"),
+        (
+            line({"ok": False, "error": "unknown_operation"}),
+            "refused the status request: unknown_operation",
+        ),
+        (b"", "does not answer"),
+    ],
+    ids=["malformed", "cut-off", "garbage", "refused", "hung-up"],
+)
 async def test_an_unusable_answer_at_start_is_logged_once_and_polled_past(
     hass: HomeAssistant,
     controller: Controller,
     freezer: FrozenDateTimeFactory,
     caplog: pytest.LogCaptureFixture,
-    failure: str,
+    answer: bytes,
+    said: str,
 ) -> None:
-    controller.raw["status"] = {
-        "malformed": line({"ok": True, "devices": [{"id": "x"}]}),
-        "refused": line({"ok": False, "error": "unknown_operation"}),
-    }[failure]
+    controller.raw["status"] = answer
     added = await add_without_controller(hass)
     await refresh(hass, freezer)
     await refresh(hass, freezer)
     assert added.state is ConfigEntryState.LOADED
     assert added.runtime_data.last_update_success is False
     assert fetch_errors(caplog) == [
-        "Error fetching opendot_ota data: The OpenDot OTA controller does not answer"
+        f"Error fetching opendot_ota data: The OpenDot OTA controller {said}"
     ]
     del controller.raw["status"]
     await refresh(hass, freezer)

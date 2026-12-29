@@ -14,6 +14,7 @@ from custom_components.opendot_ota.client import (
     OutcomeUnknown,
     Refused,
     Unavailable,
+    Unreadable,
 )
 from custom_components.opendot_ota.const import ANSWER_LIMIT, SEND_ATTEMPTS
 from tests.controller import SocketController, line
@@ -336,7 +337,7 @@ async def test_answer_over_the_limit_is_unavailable(
     lab: Controller, client: ControllerClient
 ) -> None:
     lab.raw["status"] = b"a" * (ANSWER_LIMIT + 10) + b"\n"
-    with pytest.raises(Unavailable):
+    with pytest.raises(Unreadable):
         await client.ask("status")
 
 
@@ -344,7 +345,7 @@ async def test_answer_without_newline_is_unavailable(
     lab: Controller, client: ControllerClient
 ) -> None:
     lab.raw["status"] = b'{"ok": true, "devices": []}'
-    with pytest.raises(Unavailable, match="no answer"):
+    with pytest.raises(Unavailable, match="unreadable answer"):
         await client.ask("status")
 
 

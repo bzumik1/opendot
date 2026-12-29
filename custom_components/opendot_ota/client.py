@@ -24,6 +24,10 @@ class NotSent(Unavailable):
     pass
 
 
+class Unreadable(Unavailable):
+    pass
+
+
 class OutcomeUnknown(Exception):
     def __init__(self, request: str) -> None:
         super().__init__(request)
@@ -222,10 +226,10 @@ def parse_devices(answer: dict[str, Any]) -> dict[str, DeviceStatus]:
             raise ValueError("not a list")
         listed = [_device(value) for value in answer["devices"]]
     except (AttributeError, KeyError, TypeError, ValueError) as err:
-        raise Unavailable("unreadable answer") from err
+        raise Unreadable("unreadable answer") from err
     devices = {device["id"]: device for device in listed}
     if len(devices) != len(listed):
-        raise Unavailable("unreadable answer")
+        raise Unreadable("unreadable answer")
     return devices
 
 
@@ -257,18 +261,22 @@ class ControllerClient:
         try:
             async with asyncio.timeout(ANSWER_TIMEOUT):
                 answer = await self._exchange(" ".join(fields))
-        except (OSError, TimeoutError, ValueError) as err:
+        except (OSError, TimeoutError) as err:
             raise Unavailable(str(err)) from err
-        if not answer.endswith(b"\n"):
+        except ValueError as err:
+            raise Unreadable(str(err)) from err
+        if not answer:
             raise Unavailable("no answer")
+        if not answer.endswith(b"\n"):
+            raise Unreadable("unreadable answer")
         try:
             parsed = json.loads(answer)
             accepted = parsed["ok"]
             error = None if accepted else parsed["error"]
         except (ValueError, KeyError, TypeError, RecursionError) as err:
-            raise Unavailable("unreadable answer") from err
+            raise Unreadable("unreadable answer") from err
         if accepted is not True and not (accepted is False and isinstance(error, str) and error):
-            raise Unavailable("unreadable answer")
+            raise Unreadable("unreadable answer")
         if error == "stopped":
             raise Unavailable("the controller is stopping")
         if error is not None:
@@ -309,12 +317,12 @@ class ControllerClient:
         try:
             state, error = answer["state"], answer["error"]
         except KeyError as err:
-            raise Unavailable("unreadable answer") from err
+            raise Unreadable("unreadable answer") from err
         if state in ("open", "done", "unknown") and error is None:
             return state, None
         if state == "failed" and isinstance(error, str) and error:
             return state, error
-        raise Unavailable("unreadable answer")
+        raise Unreadable("unreadable answer")
 
     async def knows(self, request: str) -> bool:
         state, _ = await self._result(request)

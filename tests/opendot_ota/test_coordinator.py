@@ -91,10 +91,11 @@ async def test_malformed_answer_after_setup_makes_entities_unavailable_without_e
     assert state_of(hass, "update.one") == "unavailable"
     assert state_of(hass, "update.two") == "unavailable"
     errors = [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
-    assert errors == ["Error fetching opendot_ota data: The OpenDot OTA controller does not answer"]
+    said = "sent an answer that cannot be read"
+    assert errors == [f"Error fetching opendot_ota data: The OpenDot OTA controller {said}"]
     error = entry.runtime_data.last_exception
     assert isinstance(error, UpdateFailed)
-    assert error.translation_key == "controller_unavailable"
+    assert error.translation_key == "controller_unreadable"
     controller.devices = [status("one"), status("two")]
     await refresh(hass, freezer)
     assert state_of(hass, "update.one") == "on"
