@@ -12,7 +12,14 @@ expect() {
 		echo ctrl_interface=DIR=/run/ctrl
 		cat
 	} > "$dir/$name.conf"
-	[ "$1" != refused ] || return 0
+	refused=0
+	[ "$1" != refused ] || { refused=1; shift; }
+	case "${1:-}" in
+	differ | unreadable) compared=$1; shift ;;
+	*) if [ "$refused" = 1 ]; then compared=unreadable; else compared=match; fi ;;
+	esac
+	echo "$compared" > "$dir/$name.compared"
+	[ "$refused" = 0 ] || return 0
 	row=0
 	: > "$dir/$name.list"
 	for network; do
@@ -115,11 +122,11 @@ EOF
 block empty-value + << 'EOF'
 ssid=
 EOF
-block unset-name + << 'EOF'
+block unset-name differ + << 'EOF'
 ssid="a"
 ssid=NULL
 EOF
-block last-value-counts +b << 'EOF'
+block last-value-counts differ +b << 'EOF'
 ssid="a"
 disabled=1
 ssid="b"
@@ -146,7 +153,7 @@ ssid="a"
 wep_tx_keyidx=0
 disabled=0
 EOF
-expect other-blocks +a << 'EOF'
+expect other-blocks unreadable +a << 'EOF'
 cred={
 	realm="network={"
 	username="ssid"
@@ -195,7 +202,7 @@ key_mgmt=NONE
 }
 }
 EOF
-expect name-outside refused << 'EOF'
+expect name-outside refused differ << 'EOF'
 network={
 ssid="a"
 key_mgmt=NONE
@@ -209,6 +216,17 @@ key_mgmt=NONE
 }
 cred={
 realm="b"
+EOF
+expect cred-around-a-network refused differ << 'EOF'
+network={
+ssid="a"
+key_mgmt=NONE
+}
+cred={
+network={
+ssid="b"
+key_mgmt=NONE
+}
 EOF
 block block-in-a-block refused << 'EOF'
 network={
@@ -229,6 +247,44 @@ id_str="b
 EOF
 block text-after-the-name refused << 'EOF'
 ssid="a" b
+EOF
+block short-passphrase refused << 'EOF'
+ssid="a"
+psk="1234567"
+EOF
+block short-key refused << 'EOF'
+ssid="a"
+psk=0123456789abcdef
+EOF
+block unknown-field refused << 'EOF'
+ssid="a"
+psc="12345678"
+EOF
+block unknown-value refused << 'EOF'
+ssid="a"
+proto=RS
+EOF
+block unlisted-field unreadable +a << 'EOF'
+ssid="a"
+id_str="b"
+EOF
+block listed-fields +a -b << 'EOF'
+scan_ssid=1
+ssid="a"
+psk="a "quoted" passphrase"
+key_mgmt=WPA-PSK SAE
+sae_password="p"
+proto=RSN WPA
+pairwise=CCMP TKIP
+group=TKIP
+ieee80211w=1
+priority=-1
+mode=0
+}
+network={
+ssid="b"
+psk=000102030405060708090a0b0c0d0e0f101112131415161718191A1B1C1D1E1F
+disabled=1
 EOF
 block odd-hex refused << 'EOF'
 ssid=616

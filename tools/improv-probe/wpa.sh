@@ -19,7 +19,7 @@ docker run --rm --network none --cap-drop ALL --security-opt=no-new-privileges \
     --user "$user" -v "$work:/build" -w /build "$image" sh -euc '
 tar --no-same-owner -xzf source.tar.gz
 cd wpa_supplicant-2.11/wpa_supplicant
-printf "%s\n" CONFIG_DRIVER_NONE=y CONFIG_CTRL_IFACE=y CONFIG_BACKEND=file CONFIG_TLS=openssl >.config
+printf "%s\n" CONFIG_DRIVER_NONE=y CONFIG_CTRL_IFACE=y CONFIG_BACKEND=file CONFIG_TLS=openssl CONFIG_SAE=y >.config
 make -s -j4 wpa_supplicant wpa_cli > /build/log || { tail /build/log; exit 1; }
 cp wpa_cli /build/
 cp wpa_supplicant /build/wpa'
@@ -52,13 +52,14 @@ for file in /cases/*.conf; do
     cp "$file" /run/client/wpa_supplicant.conf
     compared=0
     sh /compare || compared=$?
+    case $compared in 0) compared=match ;; 1) compared=differ ;; 3) compared=unreadable ;; esac
+    expected=$(cat "/cases/$name.compared")
+    [ "$compared" = "$expected" ] || different "$name: the comparison returns $compared instead of $expected"
     if [ -e "/cases/$name.list" ]; then
         [ "$accepted" = 1 ] || different "$name: wpa_supplicant refuses the file"
         cmp -s /run/rows "/cases/$name.list" || different "$name: wpa_supplicant lists other networks"
-        [ "$compared" = 0 ] || different "$name: the comparison returns $compared instead of 0"
     else
         [ "$accepted" = 0 ] || different "$name: wpa_supplicant accepts the file"
-        [ "$compared" = 3 ] || different "$name: the comparison returns $compared instead of 3"
     fi
     wpa_cli -p /run/ctrl -i lo terminate >/dev/null
     for i in $(seq 1 100); do
@@ -69,6 +70,12 @@ for file in /cases/*.conf; do
 done
 test "$differences" = 0
 echo "$(ls /cases/*.conf | wc -l) configuration files read alike"'
+docker run --rm --network none --cap-drop ALL --cap-add NET_RAW --read-only --tmpfs /run --tmpfs /tmp \
+    --security-opt=no-new-privileges --init -v "$work/wpa:/wpa:ro" -v "$work/wpa_cli:/usr/bin/wpa_cli:ro" \
+    -v "$PWD/tools/improv-probe/damage.py:/damage.py:ro" \
+    -v "$PWD/buildroot/board/cannoli/rootfs-overlay/usr/sbin/opendot-wifi-recover:/recover:ro" \
+    "$image" sh -c 'ln -s "$(command -v busybox)" /run/awk
+        PATH=/run:$PATH exec python3 -I /damage.py /recover "$(nproc)"'
 printf 'improv\n' >"$work/marker"
 sed 's/^run) run ;;$/*) step ;;/' buildroot/board/cannoli/rootfs-overlay/usr/sbin/opendot-wifi-recover >"$work/check"
 grep -qxF '*) step ;;' "$work/check"

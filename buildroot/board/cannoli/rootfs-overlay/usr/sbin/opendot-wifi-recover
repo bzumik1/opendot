@@ -55,8 +55,7 @@ STATE_KEYS="cls act_since next_scan next_reassociate next_cycle cycles next_rest
 terminated=0
 pending=
 settle=0
-unsaved=0
-unsaved_over=
+loaded=0
 silent_since=-1
 silent_seen=-1
 
@@ -84,7 +83,7 @@ bounded() {
 		echo $! > "$base.pid"
 		wait $!
 		result=$?
-		[ -e "$base.pid" ] && echo "$result" > "$base.rc") 9>&- > /dev/null 2>&1 &
+		[ -e "$base.pid" ] && echo "$result" > "$base.rc") 8<&- 9>&- > /dev/null 2>&1 &
 	runner=$!
 	started=$(date +%s)
 	while [ ! -s "$base.rc" ]; do
@@ -187,7 +186,10 @@ networks_all_disabled() {
 runtime_matches_file() {
 	[ -r "$RUN_CONF" ] || return 3
 	listed=$(wpa list_networks) || return 2
-	printf '%s\n' "$listed" | LC_ALL=C awk -F '\t' '
+	{
+		tr '\000' '\001' < "$RUN_CONF"
+		printf '\n%s\n' "$listed"
+	} | CTRL="$CTRL" LC_ALL=C awk -F '\t' '
 		function content(s,   start,quote,hash) {
 			sub(/^[ \t\r]+/,"",s)
 			if (s ~ /^#/) return ""
@@ -268,56 +270,72 @@ runtime_matches_file() {
 			if (s !~ /^[-+]?(0[xX])?0*[0-2]$/ || s ~ /^-.*[12]$/) wrong = 1
 			return s ~ /0$/ ? "s" : "d"
 		}
+		function known(field,value) {
+			if (field == "psk" && value !~ /^"/) return length(value) == 64 && value !~ /[^0-9A-Fa-f]/
+			if (field == "psk") return value ~ /^"[^[:cntrl:]]*"$/ && length(value) >= 10 && length(value) <= 65
+			if (field == "sae_password") return value ~ /^"[^[:cntrl:]]+"$/
+			if (field == "key_mgmt") return value ~ /^((NONE|SAE|WPA-PSK|WPA-PSK-SHA256) )*(NONE|SAE|WPA-PSK|WPA-PSK-SHA256)$/
+			if (field == "proto") return value ~ /^((WPA|WPA2|RSN) )*(WPA|WPA2|RSN)$/
+			if (field ~ /^(pairwise|group)$/) return value ~ /^((CCMP|TKIP) )*(CCMP|TKIP)$/
+			if (field == "priority") return value ~ /^-?[0-9]+$/ && length(value) < 10
+			if (field ~ /^(scan_ssid|mode|ieee80211w)$/) return field value ~ /^(scan_ssid[01]|mode0|ieee80211w[0-2])$/
+			return field ~ /^(ssid|disabled|wep_key[0-3]|wep_tx_keyidx)$/
+		}
 		BEGIN {
 			for (i = 1; i < 256; i++) code[sprintf("%c",i)] = i
 			escape[34] = "\\\""; escape[92] = "\\\\"; escape[27] = "\\e"
 			escape[10] = "\\n"; escape[13] = "\\r"; escape[9] = "\\t"
 		}
-		FILENAME != "-" {
-			line = content(substr($0,1,block == "network" ? 1999 : block ? 255 : 511))
+		$0 == "network id / ssid / bssid / flags" {
+			if (listing++) bad = 1
+			bytes = length($0) + 1
+			next
+		}
+		!listing {
+			line = content(substr($0,1,block ? 1999 : 511))
 			if (line == "") next
-			if (block != "other" && line ~ /^network[[:space:]]*=/) {
+			if (line ~ /^network[[:space:]]*=/ || (!block && line ~ /^ssid[[:space:]]*=/)) {
 				damaged = block || line != "network={"
 				if (damaged) bad = 1
-				block = "network"
+				block = 1
 				last = total++
-				next
+				if (line ~ /^network/) next
 			}
 			if (!block) {
-				if (line == "cred={" || line ~ /^blob-base64-/) block = "other"
-				else if (line !~ /=/ || line ~ /^(ssid|disabled)[[:space:]]*=/) bad = 1
+				if (line == "ctrl_interface=" ENVIRON["CTRL"] || line == "ctrl_interface=DIR=" ENVIRON["CTRL"]) reachable = 1
+				else if (line !~ /^(update_config=[01]|country=[A-Za-z0-9][A-Za-z0-9])$/) bad = 1
 				next
 			}
 			if (line == "}") {
-				if (block == "network" && !damaged) {
+				if (!damaged) {
 					if (!(last in names)) names[last] = ""
 					if (!(last in flags)) flags[last] = "s"
 				}
-				block = ""
+				block = 0
 				next
 			}
-			if (block != "network") next
 			wrong = 0
 			equals = index(line,"=")
 			field = substr(line,1,equals-1)
 			value = substr(line,equals+1)
-			if (field !~ /^[A-Za-z0-9_]+$/ || field ~ /^(network|cred)$/ || value ~ /^"[^"]*$/) wrong = 1
+			if (!equals || !known(field,value) || value ~ /^"[^"]*$|\001/) wrong = 1
 			if (field == "ssid") {
-				names[last] = printable(value)
+				name = printable(value)
 				if (size > 32) wrong = 1
-				if (wrong) delete names[last]
+				if (last in names) damaged = bad = 1
+				if (!wrong && last in names && names[last] != name) last = total++
+				if (!wrong) names[last] = name
 			}
 			if (field == "disabled") {
-				flags[last] = disabled(value)
-				if (wrong) delete flags[last]
+				flag = disabled(value)
+				if (!wrong) flags[last] = flag
 			}
 			if (field ~ /^wep_(key[0-3]|tx_keyidx)$/) flags[last] = "d"
 			if (wrong) damaged = bad = 1
 			next
 		}
-		{ bytes += length($0) + 1 }
-		FNR == 1 { if ($0 != "network id / ssid / bssid / flags") unlisted = 1; next }
 		{
+			bytes += length($0) + 1
 			key = "s"
 			if ($4 ~ /\[DISABLED\]/) key = "d"
 			row = seen++
@@ -326,18 +344,18 @@ runtime_matches_file() {
 			if (row in flags && flags[row] != key) differ = 1
 		}
 		END {
-			if (unlisted) exit 2
+			if (!listing) exit 2
 			cut = bytes >= 3886
 			if (differ || (seen < total && !cut)) exit 1
 			if (cut) exit 4
-			if (bad || block || !total) exit 3
+			if (bad || block || !total || !reachable) exit 3
 		}
-	' "$RUN_CONF" -
+	'
 }
 
 load_state() {
-	[ "$unsaved" = 1 ] && [ "$(cat "$STATE" 2> /dev/null)" = "$unsaved_over" ] && return 0
-	unsaved=0
+	[ "$loaded" = 0 ] || return 0
+	loaded=1
 	cls=
 	act_since=-1
 	next_scan=0
@@ -371,18 +389,10 @@ load_state() {
 	[ -n "$silent_restart" ] || silent_restart=$((episode_restarts > 0))
 }
 
-write_state() {
+save_state() {
 	for key in $STATE_KEYS; do
 		eval "echo \"$key=\$$key\"" || return 1
 	done > "$STATE.new" && mv "$STATE.new" "$STATE"
-}
-
-save_state() {
-	unsaved=0
-	write_state && return 0
-	unsaved=1
-	unsaved_over=$(cat "$STATE" 2> /dev/null)
-	return 1
 }
 
 defer_if_held() {
@@ -1009,10 +1019,12 @@ beat() {
 
 run() {
 	while :; do
-		step
-		beat
-		sleep "$CHECK_SECONDS"
-	done
+		if flock -n 8; then
+			step
+			beat
+		fi
+		sleep "$CHECK_SECONDS" 8<&-
+	done 8< "$RUN"
 }
 
 umask 077
