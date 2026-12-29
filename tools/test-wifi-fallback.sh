@@ -54,7 +54,7 @@ EOF
 	for name in ip hostname; do
 		printf '#!/bin/sh\nexit 0\n' > "$WORK/conf/bin/$name"
 	done
-	printf '#!/bin/sh\necho udhcpc >> "%s"\n[ ! -e publish ] || mv publish armed\n' "$WORK/conf/calls" > "$WORK/conf/bin/udhcpc"
+	printf '#!/bin/sh\necho udhcpc >> "%s"\n[ ! -e publish ] || mv publish armed\n[ ! -e replaced ] || mv replaced run/wpa_supplicant.conf\n' "$WORK/conf/calls" > "$WORK/conf/bin/udhcpc"
 	cat > "$WORK/conf/bin/timeout-of" << EOF
 #!/bin/sh
 read -r up _ < "$WORK/conf/uptime"
@@ -79,9 +79,6 @@ if [ "\$1" = status ]; then
 		cat "$WORK/conf/silence.rest" > "$WORK/conf/silence"
 		[ "\$gap" = LATE ] || exec timeout-of STATUS
 		timeout-of STATUS > /dev/null
-	fi
-	if [ -e "$WORK/conf/replaced" ] && grep -qsx udhcpc "$WORK/conf/calls"; then
-		mv "$WORK/conf/replaced" "$WORK/conf/run/wpa_supplicant.conf"
 	fi
 	if [ -e "$WORK/conf/later" ]; then
 		read -r up _ < "$WORK/conf/uptime"
@@ -639,14 +636,14 @@ record_tests() {
 	echo wpa_state=SCANNING > "$WORK/conf/status"
 	printf 'network={\n\tssid="stored"\n}\n' > "$WORK/conf/replaced"
 	asked "$1" > /dev/null
-	check "$2: no record of a runtime file that someone else replaced" "$(recorded) $(ls "$WORK/conf/run" | grep -c '^names')" "none 0"
+	check "$2: no record of a runtime file that someone else replaced" "$(recorded) $(find "$WORK/conf/run" -name 'names*' | wc -l | tr -d ' ')" "none 0"
 
 	mkdir -p "$WORK/conf/norecord"
 	printf '#!/bin/sh\ncase $2 in */names) exit 1 ;; esac\nexec /bin/mv "$@"\n' > "$WORK/conf/norecord/mv"
 	chmod 0755 "$WORK/conf/norecord/mv"
 	echo wpa_state=SCANNING > "$WORK/conf/status"
 	asked "$WORK/conf/norecord:$1" > /dev/null
-	check "$2: a record that cannot be published leaves nothing behind" "$(ls "$WORK/conf/run" | grep -c '^names')" 0
+	check "$2: a record that cannot be published leaves nothing behind" "$(find "$WORK/conf/run" -name 'names*' | wc -l | tr -d ' ')" 0
 
 	printf 'id=1\nwpa_state=COMPLETED\n' > "$WORK/conf/status"
 	printf 'network={\n\tssid="old"\n}\n' > "$kept"

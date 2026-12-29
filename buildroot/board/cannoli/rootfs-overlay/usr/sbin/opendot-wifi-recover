@@ -820,7 +820,7 @@ disassociated_step() {
 }
 
 read_names() {
-	names_sum= names_own= names_ids=
+	names_sum='' names_own='' names_ids=''
 	[ -f "$NAMES" ] && runtime_file_readable || return 1
 	while IFS='=' read -r key value; do
 		case $key in

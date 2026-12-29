@@ -2674,6 +2674,7 @@ fi
 
 if part 5; then
 
+# shellcheck disable=SC2034
 write_record() {
 	(
 		NAMES=$T/run/names
@@ -2913,6 +2914,7 @@ forget_calls
 : > "$T/run/improv-restore"
 at 615
 check "nothing is sent beside the Improv restoration" "$(sent)" ""
+rm -f "$T/run/improv-renew"
 at 630
 check "after its own RECONFIGURE the names are turned off again" "$(sent)" "1:0 2:0"
 common_checks 1
@@ -2964,7 +2966,7 @@ run_until 600 660 15
 check "without the watchdog marker the names stay on" "$(sent)" ""
 common_checks
 
-names_case names-unknown-id 3 "0 1 2"
+names_case names-unknown-id 1 "0 1 2"
 rm "$T/wpa/id"
 run_until 600 660 15
 check "nothing is sent for an unknown current network" "$(sent)" ""
