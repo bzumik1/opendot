@@ -127,6 +127,10 @@ fn fit(version: u32) -> Vec<u8> {
 }
 
 pub fn release_files(base: &Path, serial: u32, key: u8) -> BTreeMap<String, Vec<u8>> {
+    release_with(base, serial, key, "uboot")
+}
+
+pub fn release_with(base: &Path, serial: u32, key: u8, loader: &str) -> BTreeMap<String, Vec<u8>> {
     let package = base.join("package/0.9.1-a");
     let mut files: BTreeMap<&str, Vec<u8>> = BTreeMap::new();
     for name in PACKAGE_FILES {
@@ -153,8 +157,10 @@ pub fn release_files(base: &Path, serial: u32, key: u8) -> BTreeMap<String, Vec<
     );
     files.insert("ram-uboot", fit(2));
     files.insert("flasher", fs::read(base.join("flasher.itb")).unwrap());
-    files.insert("uboot_a", fs::read(base.join("uboot_a.fit")).unwrap());
-    files.insert("uboot_b", fs::read(base.join("uboot_b.fit")).unwrap());
+    for (role, slot) in [("uboot_a", "a"), ("uboot_b", "b")] {
+        let image = fs::read(base.join(format!("{loader}_{slot}.fit"))).unwrap();
+        files.insert(role, image);
+    }
     files.insert("sums", sums.into_bytes());
     files.insert("approved", approved.into_bytes());
     files.insert("reboot-arg", fs::read(base.join("helper")).unwrap());

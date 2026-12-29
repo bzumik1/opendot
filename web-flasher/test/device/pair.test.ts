@@ -55,6 +55,26 @@ describe('an installation with a stamped pair', () => {
     isPair(bench)
   })
 
+  test('goes on with a pair that was chosen before new releases had to name linux', async () => {
+    const bench = from('attach-4')
+    const path = join(bench.store.root, 'session.json')
+    let session = readFileSync(path, 'utf8')
+    for (const slot of ['a', 'b']) {
+      const old = file(bench, `installed_${slot}.fit`)
+      const sum = sha(new Uint8Array(file(bench, `uboot_${slot}.fit`)))
+      expect(session).toContain(sum)
+      session = session.replaceAll(sum, sha(new Uint8Array(old)))
+      writeFileSync(join(bench.store.root, `package/uboot_${slot}`), old)
+    }
+    writeFileSync(path, session)
+    await bench.drive(await bench.engine())
+    expect((await bench.engine()).snapshot().at).toBe('forward/adopt')
+    for (const slot of ['a', 'b']) {
+      const old = file(bench, `installed_${slot}.fit`)
+      expect(bench.volume(`uboot_${slot}`).subarray(0, old.length).equals(old)).toBe(true)
+    }
+  })
+
   test('refuses files that are no pair before anything is written', async () => {
     const bench = from('package')
     const engine = await bench.engine()

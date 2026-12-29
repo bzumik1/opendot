@@ -263,6 +263,19 @@ fn masked(data: &[u8], ranges: &[Range<usize>]) -> Vec<u8> {
     copy
 }
 
+pub fn inspect_new_pair(plan: &Plan, first: &[u8], second: &[u8]) -> Outcome<(Stamp, Stamp)> {
+    let pair = inspect_pair(plan, first, second)?;
+    for data in [first, second] {
+        let system = strict_tree(data)?.field(KERNEL, "os").map(|os| os.value);
+        if system != Some(&b"linux\0"[..]) {
+            return refuse(
+                "The U-Boot files do not name linux as their system, so they are no new release.",
+            );
+        }
+    }
+    Ok(pair)
+}
+
 pub fn inspect_pair(plan: &Plan, first: &[u8], second: &[u8]) -> Outcome<(Stamp, Stamp)> {
     let half = |data: &[u8], slot: Slot| -> Outcome<Stamp> {
         let name = format!("The U-Boot file for copy {}", slot.letter().to_uppercase());

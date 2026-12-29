@@ -420,6 +420,51 @@ fn a_release_older_than_one_seen_is_allowed_only_to_finish_what_was_written() {
     }
 }
 
+fn with_a_release_that_names_u_boot(phase: Phase) -> Bench {
+    let bench = Bench::at(phase);
+    let files = release_with(&bench.base, 3, 5, "installed");
+    for (name, data) in &files {
+        let path = match name.as_str() {
+            release::JSON_NAME | release::SIGNATURE_NAME => name.clone(),
+            _ => release::path_of(name.strip_prefix("file-").unwrap_or(name)),
+        };
+        assert!(bench.session.join(&path).is_file(), "{path}");
+        fs::write(bench.session.join(path), data).unwrap();
+    }
+    let digest = opendot_flasher::core::bytes::sha(&files[release::JSON_NAME]);
+    bench.edit_journal(|state| state.release.as_mut().unwrap().digest = digest);
+    bench
+}
+
+#[test]
+fn a_release_that_names_u_boot_is_allowed_only_to_finish_what_was_written() {
+    let bench = with_a_release_that_names_u_boot(Phase::SystemB);
+    let engine = bench.engine();
+    until_ready(&engine, "Ready");
+    proceed(&engine);
+    assert_eq!(view(&engine).screen, Screen::Done);
+    for slot in ["a", "b"] {
+        let old = fs::read(bench.base.join(format!("installed_{slot}.fit"))).unwrap();
+        assert!(bench.volume(&format!("uboot_{slot}")).starts_with(&old));
+    }
+    let bench = with_a_release_that_names_u_boot(Phase::Accept);
+    let engine = bench.engine();
+    until_ready(&engine, "Refused");
+    assert_eq!(code(go(&engine, Go::Retry)), "E_RELEASE");
+    bench.nothing_written();
+}
+
+#[test]
+fn a_new_release_that_names_u_boot_is_refused() {
+    let bench = Bench::new();
+    *bench.server.files.lock().unwrap() = release_with(&bench.base, 3, 5, "installed");
+    let engine = bench.engine();
+    until_ready(&engine, "Refused");
+    let details = view(&engine).details;
+    let told = |line: &String| line.contains("do not name linux");
+    assert!(details.iter().any(told), "{details:?}");
+}
+
 #[test]
 fn a_journal_that_lacks_a_fact_of_its_phase_is_refused() {
     let bench = Bench::at(Phase::SystemB);
