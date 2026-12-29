@@ -1,29 +1,20 @@
-name: diag-dry
+name: diag-third
 on:
   push:
     branches: [t3-jakub-macbook-pro/v1-diag-r6-sound]
 permissions:
   contents: read
 jobs:
-  dry:
+  third:
     runs-on: ubuntu-26.04
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        side: [base, head]
     steps:
       - uses: actions/checkout@v4
-        with: {persist-credentials: false, fetch-depth: 0}
+        with: {persist-credentials: false}
       - run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq libasound2-dev >/dev/null
           rustup toolchain install 1.100.0 --profile minimal
           rustup default 1.100.0
-          rev=${{ matrix.side == 'base' && 'bb1b4686' || 'bfa7ca75' }}
-          git fetch -q origin t3-jakub-macbook-pro/10wh-slow-speech
-          git worktree add -q ../tree $rev
-          python3 -I lab/dry.py ${{ matrix.side }} ../tree
-          cd ../tree
-          git log --oneline -1
-          cargo test --locked -p opendot-agent --all-features --no-run > build.txt 2>&1 || { grep -E "^(error|warning)" -A12 build.txt | head -60; exit 1; }
-          cargo test --locked -p opendot-agent --all-features -- lab_dry --nocapture 2>&1 | grep -a "^DRY\|test result: .* 1 passed\|FAILED\|panicked" -A2 | grep -v "^--"
+          cargo test --locked -p opendot-agent --all-features --no-run > build.txt 2>&1 || { grep -E "^(error|warning)" -A15 build.txt | head -90; exit 1; }
+          cargo test --locked -p opendot-agent --all-features -- --nocapture > out.txt 2>&1 || true
+          grep -a "^THIRD\|^test result\|^failed\|FAILED\|panicked" -A2 out.txt | grep -a -v "^--\|^announce:\|^timers:\|^media:\|^ALARM\|^TABLE\|^voice:\|^input:" | head -200

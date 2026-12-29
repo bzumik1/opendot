@@ -1838,6 +1838,51 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_first_pass_is_due_when_the_timer_ended() {
+        let now = Instant::now();
+        let mut late = state(now);
+        late.book.dismiss();
+        late.mute();
+        late.book.apply(event(Kind::Started, "a", 10), now).unwrap();
+        late.advance(now + secs(13));
+        assert_eq!(late.melody.map(|melody| melody.since), Some(now + secs(10)));
+        for (received, due) in [(12, 10), (4, 4)] {
+            let mut told = state(now);
+            told.book.dismiss();
+            told.mute();
+            told.book.apply(event(Kind::Started, "a", 10), now).unwrap();
+            told.book
+                .apply(event(Kind::Finished, "a", 0), now + secs(received))
+                .unwrap();
+            told.advance(now + secs(13));
+            assert_eq!(told.melody.map(|melody| melody.since), Some(now + secs(due)));
+        }
+    }
+
+    #[test]
+    fn an_unmute_is_the_earliest_time_a_pass_is_due() {
+        let (timers, _) = service(LIMIT);
+        timers.receive(event(Kind::Finished, "a", 0));
+        thread::sleep(Duration::from_millis(50));
+        let unmuted = Instant::now();
+        timers.gate(true);
+        wait("a pass", || timers.lock().melody.is_some());
+        assert!(timers.lock().melody.unwrap().since >= unmuted);
+        end(&timers);
+    }
+
+    #[test]
+    fn silence_does_not_make_a_pass_overdue_before_it_is_due() {
+        let now = Instant::now();
+        let pass = Pass {
+            due: now + secs(5),
+            held: now + secs(5),
+        };
+        assert!(!pass.overdue(secs(10), now));
+        assert!(pass.overdue(secs(5), now + secs(5)));
+    }
+
+    #[test]
     fn a_running_timer_is_saved_again_from_time_to_time() {
         let now = Instant::now();
         let mut state = state(now);
