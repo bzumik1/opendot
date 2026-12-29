@@ -1,0 +1,4171 @@
+diff --git a/agent/src/announce.rs b/agent/src/announce.rs
+index 83c66323..efd484f6 100644
+--- a/agent/src/announce.rs
++++ b/agent/src/announce.rs
+@@ -7,7 +7,7 @@ use crate::{
+     output::{Activity, Order, Output, Playback, Transport},
+     pcm::{Attenuated, Format, Sink},
+     speech::{Completion, Speaker},
+-    timers::{Chimer, Sound, Started},
++    timers::{Chimer, Declined, Pass, Sound, Speech, Started},
+     wav::{DecodeError, Decoder},
+ };
+ use std::{
+@@ -278,6 +278,10 @@ struct State {
+     next_id: u64,
+     current: Option<Job>,
+     speaking: bool,
++    drained: Option<u64>,
++    audible: Option<u64>,
++    hushed: Option<Instant>,
++    armed: (u64, Option<Pass>),
+     deck: deck::Deck,
+     closed: bool,
+     #[cfg(test)]
+@@ -286,6 +290,35 @@ struct State {
+     reported: u64,
+ }
+ 
++impl State {
++    fn waiting(&self) -> bool {
++        !self.deck.sounding
++            && self
++                .current
++                .as_ref()
++                .is_some_and(|job| self.drained == Some(job.id))
++    }
++
++    fn overdue(&self, now: Instant) -> bool {
++        match (self.speech(), self.armed.1) {
++            (Speech::Silent(quiet), Some(pass)) => pass.overdue(quiet, now),
++            _ => false,
++        }
++    }
++
++    fn speech(&self) -> Speech {
++        match &self.current {
++            Some(job) if job.part == Part::Speech && self.audible == Some(job.id) => {
++                Speech::Sounding
++            }
++            Some(job) if job.part == Part::Speech => {
++                Speech::Silent(self.hushed.map_or(Duration::ZERO, |since| since.elapsed()))
++            }
++            _ => Speech::None,
++        }
++    }
++}
++
+ struct Shared {
+     output: Arc<Output>,
+     sink: Mutex<Attenuated<Device>>,
+@@ -348,6 +381,34 @@ impl Shared {
+         }
+     }
+ 
++    fn drained(&self, id: u64) {
++        let mut state = self.lock();
++        if state.current.as_ref().is_some_and(|job| job.id == id) {
++            state.drained = Some(id);
++            if state.audible.take() == Some(id) {
++                state.hushed = Some(Instant::now());
++            }
++            self.changed.notify_all();
++        }
++    }
++
++    fn sounding(&self, id: u64) -> bool {
++        let mut state = self.lock();
++        if state.current.as_ref().is_none_or(|job| job.id != id) {
++            return false;
++        }
++        if state.overdue(Instant::now()) {
++            self.take(&mut state, |_| true, Outcome::Replaced);
++            return false;
++        }
++        state.drained = None;
++        state.audible = Some(id);
++        state.next_id += 1;
++        state.speaking = true;
++        self.publish(&state);
++        true
++    }
++
+     fn finished(&self, id: u64) {
+         let mut state = self.lock();
+         if state.current.as_ref().is_some_and(|job| job.id == id) {
+@@ -452,8 +513,8 @@ impl Player {
+         }
+     }
+ 
+-    fn worker(&self) -> Result<Worker, String> {
+-        if self.shared.workers.fetch_add(1, Ordering::SeqCst) >= MAX_WORKERS {
++    fn worker(&self, slots: usize) -> Result<Worker, String> {
++        if self.shared.workers.fetch_add(1, Ordering::SeqCst) >= slots {
+             self.shared.workers.fetch_sub(1, Ordering::SeqCst);
+             return Err("busy with earlier announcements".into());
+         }
+@@ -537,6 +598,7 @@ impl Player {
+             fetch: Arc::default(),
+             why: Arc::default(),
+         };
++        state.hushed = Some(Instant::now());
+         if let Some(previous) = state.current.replace(job.clone()) {
+             previous.end(Outcome::Replaced);
+         }
+@@ -546,10 +608,15 @@ impl Player {
+ }
+ 
+ impl Player {
++    #[cfg(test)]
++    pub(crate) fn limits(&self) -> Limits {
++        self.limits
++    }
++
+     fn begin(&self, url: &str, order: Order) -> Result<(), String> {
+         self.refuse_broken()?;
+         let target = self.admit(url)?;
+-        let worker = self.worker()?;
++        let worker = self.worker(MAX_WORKERS)?;
+         let job = self.replace(Part::Speech).ok_or(STOPPING)?;
+         if (self.listening)() {
+             self.interrupt();
+@@ -594,32 +661,46 @@ impl Playback for Player {
+ }
+ 
+ impl Chimer for Player {
+-    fn chime(&self, sound: Sound, insist: bool) -> Result<Started, String> {
+-        self.refuse_broken()?;
++    fn chime(&self, sound: Sound, insist: bool, busy: bool) -> Result<Started, Declined> {
++        let refused = |speech, reason: &str| Declined {
++            speech,
++            reason: reason.into(),
++        };
++        let input = || refused(Speech::Input, "the voice input is open");
++        if !self.shared.healthy() {
++            return Err(refused(Speech::None, &output_failed()));
++        }
+         if (self.listening)() {
+-            return Err("the voice input is open".into());
++            return Err(input());
+         }
+-        let worker = self.worker()?;
+-        let job = {
++        let (worker, job) = {
+             let mut state = self.shared.lock();
++            let speech = state.speech();
++            let refused = |reason: &str| refused(speech, reason);
+             let alarm = matches!(sound, Sound::Finished(_));
++            let overdue = alarm && state.overdue(Instant::now());
++            if busy && !overdue {
++                return Err(refused("Assist is active"));
++            }
+             match state.current.as_ref().map(|job| job.part) {
+                 None if alarm || !state.deck.sounding => {}
+-                Some(Part::Chime) => return Err("another sound is playing".into()),
+-                Some(Part::Speech) if alarm && insist => {}
+-                _ => return Err("the output is in use".into()),
++                Some(Part::Chime) => return Err(refused("another sound is playing")),
++                Some(Part::Speech) if alarm && (insist || overdue) => {}
++                _ => return Err(refused("the output is in use")),
+             }
++            let slots = MAX_WORKERS + usize::from(alarm);
++            let worker = self.worker(slots).map_err(|reason| refused(&reason))?;
+             let job = self
+                 .replace_locked(&mut state, Part::Chime)
+-                .ok_or(STOPPING)?;
++                .ok_or_else(|| refused(STOPPING))?;
+             state.speaking = false;
+             self.shared.publish(&state);
+-            job
++            (worker, job)
+         };
+         let id = job.id;
+         if (self.listening)() {
+             self.shared.end_job(id, Outcome::Interrupted);
+-            return Err("the voice input is open".into());
++            return Err(input());
+         }
+         let task = Task {
+             sound: Some(sound),
+@@ -629,7 +710,8 @@ impl Chimer for Player {
+             order: Order::now(),
+             job,
+         };
+-        self.spawn(worker, task, None)?;
++        self.spawn(worker, task, None)
++            .map_err(|reason| refused(Speech::None, &reason))?;
+         Ok(Started {
+             id,
+             length: chime::length(sound),
+@@ -639,6 +721,13 @@ impl Chimer for Player {
+     fn silence(&self, id: u64) {
+         self.shared.end_job(id, Outcome::Stopped);
+     }
++
++    fn arm(&self, revision: u64, pass: Option<Pass>) {
++        let mut state = self.shared.lock();
++        if revision > state.armed.0 {
++            state.armed = (revision, pass);
++        }
++    }
+ }
+ 
+ impl Speaker for Player {
+@@ -648,7 +737,7 @@ impl Speaker for Player {
+             .iter()
+             .map(|url| self.admit(url))
+             .collect::<Result<Vec<_>, _>>()?;
+-        let worker = self.worker()?;
++        let worker = self.worker(MAX_WORKERS)?;
+         let job = self.replace(Part::Speech).ok_or(STOPPING)?;
+         let id = job.id;
+         let task = Task {
+@@ -690,6 +779,24 @@ impl Speaker for Player {
+     fn healthy(&self) -> bool {
+         self.shared.healthy()
+     }
++
++    fn hearing(&self) -> Option<(u64, bool)> {
++        let state = self.shared.lock();
++        let waiting = state.waiting();
++        let quiet = state.current.is_none()
++            && !state.deck.sounding
++            && self.shared.workers.load(Ordering::SeqCst) == 0;
++        (waiting || quiet).then_some((state.next_id, waiting))
++    }
++
++    fn claim(&self, generation: u64) -> bool {
++        let mut state = self.shared.lock();
++        let claimed = state.next_id == generation && state.waiting();
++        if claimed {
++            self.shared.take(&mut state, |_| true, Outcome::Interrupted);
++        }
++        claimed
++    }
+ }
+ 
+ #[derive(Clone)]
+@@ -796,8 +903,9 @@ impl Task {
+                 return Ok(());
+             }
+             let opened = if *pending {
+-                self.drained(sink, report, target, pending)?
++                self.drained(shared, sink, report, target, pending)?
+             } else {
++                shared.drained(self.job.id);
+                 self.open(report, target)?
+             };
+             *pending = true;
+@@ -846,12 +954,17 @@ impl Task {
+         self.alongside(report, target, || {
+             let written = sink.write(cue(), cancel);
+             *pending = !written;
+-            written && sink.drain(cancel)
++            let drained = written && sink.drain(cancel);
++            if drained {
++                shared.drained(self.job.id);
++            }
++            drained
+         })
+     }
+ 
+     fn drained(
+         &self,
++        shared: &Shared,
+         sink: &mut (dyn Sink + Send),
+         report: &mut Report,
+         target: &Target,
+@@ -861,6 +974,9 @@ impl Task {
+         self.alongside(report, target, || {
+             let drained = sink.drain(cancel);
+             *pending = false;
++            if drained {
++                shared.drained(self.job.id);
++            }
+             drained
+         })
+     }
+@@ -910,8 +1026,10 @@ impl Task {
+     ) -> Result<(), String> {
+         let cancel = &*self.job.cancel;
+         let format = decoder.format();
++        if !shared.sounding(self.job.id) {
++            return Ok(());
++        }
+         sink.begin(format);
+-        shared.started(self.job.id);
+         let mut write = |block: &[u8]| {
+             let frames = block.len() / format.frame_bytes();
+             report.frames += frames as u64;
+@@ -932,15 +1050,18 @@ impl Task {
+ 
+     fn open(&self, report: &mut Report, target: &Target) -> Result<Opened, String> {
+         let cancel = Arc::clone(&self.job.fetch);
+-        let body = http_source::fetch(
++        let late = Instant::now() + self.limits.response;
++        let mut body = http_source::fetch(
+             &target.origin,
+             &target.path,
+             self.limits,
++            Some(late),
+             cancel,
+             &self.order,
+         )
+         .map_err(Refusal::describe)?;
+         report.response = Some(body.responded - self.order.received);
++        body.within(late, Refusal::ResponseTimeout);
+         let mut decoder = Decoder::open(body).map_err(failed)?;
+         report.format = Some(decoder.format());
+         let first = decoder
+@@ -948,6 +1069,10 @@ impl Task {
+             .map_err(|e| failed(DecodeError::Io(e)))?
+             .ok_or("no audio in the stream")?
+             .to_vec();
++        if Instant::now() >= late {
++            return Err(Refusal::ResponseTimeout.describe());
++        }
++        decoder.source().stalls_after(self.limits.stall);
+         report.first_block = Some(self.order.received.elapsed());
+         log_start(report, self.cue);
+         Ok((decoder, first))
+@@ -1007,6 +1132,10 @@ fn log_end(report: &Report) {
+     );
+ }
+ 
++#[cfg(test)]
++#[path = "announce/alarm_tests.rs"]
++pub(crate) mod alarm_tests;
++
+ #[cfg(test)]
+ pub(crate) mod tests {
+     use super::*;
+@@ -1381,6 +1510,37 @@ pub(crate) mod tests {
+         assert!(decode < Duration::from_millis(50), "{decode:?}");
+     }
+ 
++    #[test]
++    fn speech_may_start_later_than_the_stall_limit() {
++        let script = serve(|mut s| {
++            let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
++            thread::sleep(Duration::from_millis(700));
++            let _ = s.write_all(&header(48_000, 1, None));
++            let _ = s.write_all(&pcm(960));
++        });
++        let mut h = harness(script.addr);
++        h.player.limits.response = Duration::from_secs(2);
++        h.player.announce(&url(script.addr), Order::now()).unwrap();
++        assert_eq!(settle(&h.player).outcome, Outcome::Finished);
++    }
++
++    #[test]
++    fn a_stop_ends_the_wait_for_the_first_sound() {
++        let (hold, release) = mpsc::channel::<()>();
++        let script = serve(move |mut s| {
++            let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
++            let _ = release.recv_timeout(Duration::from_secs(5));
++        });
++        let mut h = harness(script.addr);
++        h.player.limits.response = Duration::from_secs(5);
++        h.player.announce(&url(script.addr), Order::now()).unwrap();
++        thread::sleep(Duration::from_millis(700));
++        assert!(!h.player.quiet());
++        h.player.stop();
++        assert_eq!(settle(&h.player).outcome, Outcome::Stopped);
++        drop(hold);
++    }
++
+     #[test]
+     fn a_closed_player_goes_quiet_and_stays_quiet() {
+         let (hold, release) = mpsc::channel::<()>();
+@@ -1555,7 +1715,7 @@ pub(crate) mod tests {
+         let h = harness(listener.local_addr().unwrap());
+         let busy = Err("busy with earlier announcements".into());
+         let held: Vec<_> = (0..MAX_WORKERS)
+-            .map(|_| h.player.worker().unwrap())
++            .map(|_| h.player.worker(MAX_WORKERS).unwrap())
+             .collect();
+         let refused = ticket();
+         assert_eq!(h.player.announce(&source, Order::now()), busy);
+@@ -1967,7 +2127,7 @@ pub(crate) mod tests {
+     }
+ 
+     #[test]
+-    fn the_generation_counts_accepted_playback_and_keeps_it_after_the_playback_has_ended() {
++    fn the_generation_counts_accepted_playback_and_first_blocks_and_keeps_it() {
+         let addr = serve_all(pcm(4800));
+         let h = harness(addr);
+         let source = url(addr);
+@@ -1988,17 +2148,17 @@ pub(crate) mod tests {
+         assert!(played(&spoken));
+         wait_quiet(&h.player);
+         assert!(!h.player.playing() && h.player.quiet());
+-        assert_eq!(h.player.generation(), before + 1);
++        assert_eq!(h.player.generation(), before + 2);
+         h.player.play(&source, Order::now()).unwrap();
+         wait_media_idle(&h.player);
+         assert!(!h.player.playing());
+-        assert_eq!(h.player.generation(), before + 2);
++        assert_eq!(h.player.generation(), before + 3);
+         h.player.announce(&source, Order::now()).unwrap();
+         wait_quiet(&h.player);
+-        assert_eq!(h.player.generation(), before + 3);
++        assert_eq!(h.player.generation(), before + 5);
+         h.player.interrupt();
+         h.player.hush(0);
+-        assert_eq!(h.player.generation(), before + 3);
++        assert_eq!(h.player.generation(), before + 5);
+     }
+ 
+     #[test]
+@@ -2008,12 +2168,12 @@ pub(crate) mod tests {
+         let before = h.player.generation();
+         h.player.announce(&url(script.addr), Order::now()).unwrap();
+         h.first_block.recv_timeout(Duration::from_secs(2)).unwrap();
+-        assert_eq!(h.player.generation(), before + 1);
++        assert_eq!(h.player.generation(), before + 2);
+         h.player.stop();
+-        assert_eq!(h.player.generation(), before + 1);
++        assert_eq!(h.player.generation(), before + 2);
+         assert_eq!(settle(&h.player).outcome, Outcome::Stopped);
+         h.player.announce(&url(script.addr), Order::now()).unwrap();
+-        assert_eq!(h.player.generation(), before + 2);
++        assert_eq!(h.player.generation(), before + 3);
+         drop(hold);
+     }
+ 
+@@ -2291,7 +2451,7 @@ pub(crate) mod tests {
+             let h = harness(dead_origin());
+             h.plain();
+             h.output.set_percent(percent, "test");
+-            let started = h.player.chime(Sound::Finished(9), false).unwrap();
++            let started = h.player.chime(Sound::Finished(9), false, false).unwrap();
+             assert!(h.player.playing());
+             let report = settle(&h.player);
+             assert_eq!(report.outcome, Outcome::Finished);
+@@ -2323,7 +2483,7 @@ pub(crate) mod tests {
+         let h = harness(dead_origin());
+         h.plain();
+         h.output.set_muted(true, "test");
+-        h.player.chime(Sound::Finished(9), true).unwrap();
++        h.player.chime(Sound::Finished(9), true, false).unwrap();
+         assert_eq!(settle(&h.player).outcome, Outcome::Finished);
+         assert!(h.samples().iter().all(|sample| *sample == 0));
+     }
+@@ -2334,7 +2494,9 @@ pub(crate) mod tests {
+         h.listening.store(true, Ordering::SeqCst);
+         for insist in [false, true] {
+             assert_eq!(
+-                h.player.chime(Sound::Finished(0), insist),
++                h.player
++                    .chime(Sound::Finished(0), insist, false)
++                    .map_err(|refusal| refusal.reason),
+                 Err("the voice input is open".into())
+             );
+         }
+@@ -2353,11 +2515,13 @@ pub(crate) mod tests {
+             .unwrap();
+         h.first_block.recv_timeout(Duration::from_secs(2)).unwrap();
+         assert_eq!(
+-            h.player.chime(Sound::Finished(0), false),
++            h.player
++                .chime(Sound::Finished(0), false, false)
++                .map_err(|refusal| refusal.reason),
+             Err("the output is in use".into())
+         );
+         assert_eq!(spoken.played(), None);
+-        h.player.chime(Sound::Finished(0), true).unwrap();
++        h.player.chime(Sound::Finished(0), true, false).unwrap();
+         assert!(!played(&spoken));
+         assert_eq!(settle(&h.player).outcome, Outcome::Finished);
+         drop(hold);
+@@ -2368,7 +2532,7 @@ pub(crate) mod tests {
+         let (script, hold) = held(constant(10_000, 48_000));
+         let h = harness(script.addr);
+         h.plain();
+-        let sound = h.player.chime(Sound::Finished(9), false).unwrap();
++        let sound = h.player.chime(Sound::Finished(9), false, false).unwrap();
+         h.first_block.recv_timeout(Duration::from_secs(2)).unwrap();
+         h.player.silence(sound.id + 1);
+         assert!(h.player.playing());
+@@ -2393,7 +2557,7 @@ pub(crate) mod tests {
+     fn a_closed_player_refuses_the_timer_sound() {
+         let h = harness(dead_origin());
+         h.player.close();
+-        assert!(h.player.chime(Sound::Finished(0), true).is_err());
++        assert!(h.player.chime(Sound::Finished(0), true, false).is_err());
+     }
+ 
+     #[test]
+@@ -2471,7 +2635,7 @@ pub(crate) mod tests {
+         let h = harness(script.addr);
+         h.plain();
+         let held: Vec<_> = (0..MAX_WORKERS)
+-            .map(|_| h.player.worker().unwrap())
++            .map(|_| h.player.worker(MAX_WORKERS).unwrap())
+             .collect();
+         h.player.play(&url(script.addr), Order::now()).unwrap();
+         thread::sleep(Duration::from_millis(250));
+@@ -2803,7 +2967,7 @@ pub(crate) mod tests {
+         patient_player(origins, sink, quick())
+     }
+ 
+-    fn patient_player(origins: &[SocketAddr], sink: Device, limits: Limits) -> Player {
++    pub(crate) fn patient_player(origins: &[SocketAddr], sink: Device, limits: Limits) -> Player {
+         let output = Arc::new(Output::default());
+         output.set_percent(100, "test");
+         Player::new(
+diff --git a/agent/src/announce/alarm_tests.rs b/agent/src/announce/alarm_tests.rs
+new file mode 100644
+index 00000000..b077a757
+--- /dev/null
++++ b/agent/src/announce/alarm_tests.rs
+@@ -0,0 +1,1453 @@
++use super::{tests::ticket, *};
++use crate::{
++    chime,
++    http_source::{
++        Limits,
++        tests::{origin, serve},
++    },
++    proto::Message,
++    speech::Ticket,
++    timers::{self, ALARM_WAIT, Parts, Pass, RING_LIMIT, Sound, Timers, tests::message},
++    wav::tests::header,
++};
++use std::{
++    io::{Read, Write},
++    net::{SocketAddr, TcpListener},
++    sync::{Condvar, OnceLock, atomic::AtomicUsize},
++};
++
++pub(crate) const PASS_LIMIT: Duration = Duration::from_millis(2500);
++const BYTES_PER_SECOND: u64 = 96_000;
++
++#[derive(Default)]
++pub(crate) struct Ear {
++    starts: Mutex<Vec<Instant>>,
++    stalled: AtomicBool,
++    speech: Mutex<Option<Instant>>,
++    changed: Condvar,
++    closed: AtomicBool,
++    broken: AtomicBool,
++    knocks: AtomicUsize,
++}
++
++impl Ear {
++    pub(crate) fn melodies(&self) -> usize {
++        self.starts.lock().unwrap().len()
++    }
++
++    pub(crate) fn melody(&self, index: usize) -> Instant {
++        let found = self.find(index);
++        found.unwrap_or_else(|| panic!("no melody {index}"))
++    }
++
++    fn find(&self, index: usize) -> Option<Instant> {
++        let (starts, _) = self
++            .changed
++            .wait_timeout_while(
++                self.starts.lock().unwrap(),
++                Duration::from_secs(12),
++                |starts| starts.len() <= index,
++            )
++            .unwrap();
++        starts.get(index).copied()
++    }
++}
++
++const PLAYING_BYTES: usize = 7_680;
++
++pub(crate) struct Earpiece {
++    ear: Arc<Ear>,
++    melody: Option<usize>,
++}
++
++impl Earpiece {
++    pub(crate) fn new(ear: Arc<Ear>) -> Self {
++        Self { ear, melody: None }
++    }
++}
++
++impl Sink for Earpiece {
++    fn begin(&mut self, _: Format) {
++        self.melody = None;
++    }
++
++    fn write(&mut self, pcm: &[u8], cancel: &AtomicBool) -> bool {
++        if cancel.load(Ordering::SeqCst) {
++            return false;
++        }
++        static MELODIES: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
++        let melodies = MELODIES.get_or_init(|| {
++            (0..8)
++                .map(|pass| chime::pcm(Sound::Finished(pass)))
++                .collect()
++        });
++        if self.melody.is_none()
++            && pcm.iter().any(|&byte| byte != 0)
++            && melodies.iter().any(|melody| melody.starts_with(pcm))
++        {
++            self.ear.knocks.fetch_add(1, Ordering::SeqCst);
++            while self.ear.closed.load(Ordering::SeqCst) {
++                if cancel.load(Ordering::SeqCst) {
++                    return false;
++                }
++                thread::sleep(Duration::from_millis(1));
++            }
++            if self.ear.broken.load(Ordering::SeqCst) {
++                return false;
++            }
++            self.melody = Some(0);
++        }
++        if let Some(taken) = self.melody {
++            let after = taken + pcm.len();
++            self.melody = Some(after);
++            if taken < PLAYING_BYTES && after >= PLAYING_BYTES {
++                self.ear.starts.lock().unwrap().push(Instant::now());
++                self.ear.changed.notify_all();
++            }
++        }
++        if pcm.starts_with(&1000i16.to_le_bytes().repeat(2)) {
++            *self.ear.speech.lock().unwrap() = Some(Instant::now());
++        }
++        while self.ear.stalled.load(Ordering::SeqCst) {
++            thread::sleep(Duration::from_millis(1));
++        }
++        let until =
++            Instant::now() + Duration::from_micros(pcm.len() as u64 * 1_000_000 / BYTES_PER_SECOND);
++        while Instant::now() < until && !cancel.load(Ordering::SeqCst) {
++            thread::sleep(Duration::from_millis(1));
++        }
++        !cancel.load(Ordering::SeqCst)
++    }
++
++    fn drain(&mut self, cancel: &AtomicBool) -> bool {
++        !cancel.load(Ordering::SeqCst)
++    }
++}
++
++pub(crate) fn ring(timers: &Timers) {
++    let finished = message(3, "a", "", 0, 0, false);
++    timers.receive(timers::decode(&finished).unwrap().unwrap());
++}
++
++pub(crate) fn due_pass(timers: &Timers, after: Option<Instant>) -> Instant {
++    let started = Instant::now();
++    loop {
++        if let Some(due) = timers.pass_due()
++            && after.is_none_or(|after| due > after)
++        {
++            return due;
++        }
++        assert!(started.elapsed() < Duration::from_secs(8), "no pass is due");
++        thread::sleep(Duration::from_millis(1));
++    }
++}
++
++#[derive(Default)]
++struct Record {
++    accepted: Mutex<Vec<(Instant, Instant)>>,
++    messages: Mutex<Vec<Instant>>,
++    passes: Mutex<Vec<u32>>,
++    changed: Condvar,
++}
++
++impl Record {
++    fn message(&self) {
++        self.messages.lock().unwrap().push(Instant::now());
++    }
++
++    fn accepted(&self, index: usize) -> (Instant, Instant) {
++        let found = self
++            .changed
++            .wait_timeout_while(
++                self.accepted.lock().unwrap(),
++                Duration::from_secs(12),
++                |accepted| accepted.len() <= index,
++            )
++            .unwrap()
++            .0
++            .get(index)
++            .copied();
++        found.unwrap_or_else(|| panic!("no acceptance {index}"))
++    }
++}
++
++struct Recording(Arc<Player>, Arc<Record>);
++
++impl Chimer for Recording {
++    fn chime(&self, sound: Sound, insist: bool, busy: bool) -> Result<Started, Declined> {
++        let asked = Instant::now();
++        let done = self.0.chime(sound, insist, busy);
++        if done.is_ok()
++            && let Sound::Finished(pass) = sound
++        {
++            self.1.passes.lock().unwrap().push(pass);
++            self.1
++                .accepted
++                .lock()
++                .unwrap()
++                .push((asked, Instant::now()));
++            self.1.changed.notify_all();
++        }
++        done
++    }
++
++    fn silence(&self, id: u64) {
++        self.0.silence(id);
++    }
++
++    fn arm(&self, revision: u64, pass: Option<Pass>) {
++        self.0.arm(revision, pass);
++    }
++}
++
++pub(crate) struct Alarm {
++    pub(crate) player: Arc<Player>,
++    pub(crate) timers: Arc<Timers>,
++    pub(crate) ear: Arc<Ear>,
++    pub(crate) engaged: Arc<AtomicBool>,
++    commanded: Arc<AtomicBool>,
++    microphone: Arc<AtomicBool>,
++    output: Arc<Output>,
++    record: Arc<Record>,
++}
++
++impl Alarm {
++    pub(crate) fn new(origins: Vec<Origin>, limits: Limits) -> Self {
++        let ear = Arc::new(Ear::default());
++        let output = Arc::new(Output::default());
++        output.set_percent(100, "test");
++        let microphone = Arc::new(AtomicBool::new(false));
++        let open = Arc::clone(&microphone);
++        let player = Arc::new(Player::new(
++            origins,
++            limits,
++            Box::new(Earpiece::new(Arc::clone(&ear))),
++            Arc::clone(&output),
++            Box::new(move || open.load(Ordering::SeqCst)),
++        ));
++        let engaged = Arc::new(AtomicBool::new(false));
++        let busy = Arc::clone(&engaged);
++        let commanded = Arc::new(AtomicBool::new(false));
++        let command = Arc::clone(&commanded);
++        let record = Arc::<Record>::default();
++        let recording = Recording(Arc::clone(&player), Arc::clone(&record));
++        let timers = Timers::start(Parts {
++            chimer: Some(Arc::new(recording)),
++            busy: Box::new(move || busy.load(Ordering::SeqCst)),
++            command: Box::new(move || command.load(Ordering::SeqCst)),
++            store: None,
++            limit: RING_LIMIT,
++        })
++        .unwrap();
++        timers.gate(true);
++        Self {
++            player,
++            timers,
++            ear,
++            engaged,
++            commanded,
++            microphone,
++            output,
++            record,
++        }
++    }
++
++    pub(crate) fn pass_after_due(&self, before: usize, due: Instant, what: &str) {
++        self.pass_between(
++            before,
++            due,
++            what,
++            ALARM_WAIT - Duration::from_millis(100),
++            PASS_LIMIT,
++        );
++    }
++
++    fn pass_between(
++        &self,
++        before: usize,
++        from: Instant,
++        what: &str,
++        least: Duration,
++        most: Duration,
++    ) {
++        let block = self.ear.find(before).unwrap_or_else(|| {
++            panic!("{what}: no melody {before}; {}", self.story(from));
++        });
++        let waited = block
++            .checked_duration_since(from)
++            .unwrap_or_else(|| panic!("{what}: a melody before its time; {}", self.story(from)));
++        eprintln!("ALARM {what}: {} ms after due", waited.as_millis());
++        assert!(
++            waited >= least && waited <= most,
++            "{what}: {waited:?}; {}",
++            self.story(from)
++        );
++    }
++
++    fn story(&self, from: Instant) -> String {
++        let after = |at: Instant| match at.checked_duration_since(from) {
++            Some(later) => later.as_millis() as i128,
++            None => -(from.duration_since(at).as_millis() as i128),
++        };
++        let accepted = self.record.accepted.lock().unwrap();
++        let accepted: Vec<_> = accepted.iter().map(|&(_, at)| after(at)).collect();
++        let blocks = self.ear.starts.lock().unwrap();
++        let blocks: Vec<_> = blocks.iter().map(|&at| after(at)).collect();
++        let messages = self.record.messages.lock().unwrap();
++        let messages: Vec<_> = messages.iter().map(|&at| after(at)).collect();
++        format!("in ms: accepted {accepted:?}, first blocks {blocks:?}, messages {messages:?}")
++    }
++
++    fn passes(&self) -> Vec<u32> {
++        self.record.passes.lock().unwrap().clone()
++    }
++
++    fn door(&self, open: bool) {
++        self.ear.closed.store(!open, Ordering::SeqCst);
++    }
++
++    fn at_door(&self, times: usize) {
++        let started = Instant::now();
++        while self.ear.knocks.load(Ordering::SeqCst) < times {
++            assert!(
++                started.elapsed() < Duration::from_secs(8),
++                "no melody {times} at the door"
++            );
++            pause(2);
++        }
++    }
++
++    fn microphone(&self, open: bool) {
++        self.microphone.store(open, Ordering::SeqCst);
++        if open {
++            self.player.interrupt();
++        }
++    }
++
++    fn command(&self, live: bool) {
++        self.engaged.store(live, Ordering::SeqCst);
++        self.commanded.store(live, Ordering::SeqCst);
++    }
++
++    fn command_stop(&self) {
++        let stop = Message::default()
++            .fixed32(1, 1)
++            .bool(2, true)
++            .uint(3, 2)
++            .into_bytes();
++        let mut link = self.output.attach().unwrap();
++        link.receive(1, &stop, Some(&*self.player)).unwrap();
++    }
++}
++
++impl Drop for Alarm {
++    fn drop(&mut self) {
++        self.timers.close();
++        self.player.close();
++    }
++}
++
++struct Hanging {
++    addr: SocketAddr,
++    done: Arc<AtomicBool>,
++}
++
++impl Drop for Hanging {
++    fn drop(&mut self) {
++        self.done.store(true, Ordering::SeqCst);
++    }
++}
++
++fn hanging(head: bool) -> Hanging {
++    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
++    listener.set_nonblocking(true).unwrap();
++    let addr = listener.local_addr().unwrap();
++    let done = Arc::new(AtomicBool::new(false));
++    let over = Arc::clone(&done);
++    thread::spawn(move || {
++        let mut held = Vec::new();
++        while !over.load(Ordering::SeqCst) {
++            let Ok((mut stream, _)) = listener.accept() else {
++                thread::sleep(Duration::from_millis(2));
++                continue;
++            };
++            stream.set_nonblocking(false).unwrap();
++            stream
++                .set_read_timeout(Some(Duration::from_millis(200)))
++                .unwrap();
++            let _ = stream.read(&mut [0; 1024]);
++            if head {
++                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
++            }
++            held.push(stream);
++        }
++    });
++    Hanging { addr, done }
++}
++
++fn closing() -> Hanging {
++    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
++    listener.set_nonblocking(true).unwrap();
++    let addr = listener.local_addr().unwrap();
++    let done = Arc::new(AtomicBool::new(false));
++    let over = Arc::clone(&done);
++    thread::spawn(move || {
++        while !over.load(Ordering::SeqCst) {
++            if listener.accept().is_err() {
++                thread::sleep(Duration::from_millis(2));
++            }
++        }
++    });
++    Hanging { addr, done }
++}
++
++fn patient() -> Limits {
++    Limits {
++        response: Duration::from_secs(30),
++        ..Limits::speech()
++    }
++}
++
++fn silent_alarm(source: &Hanging) -> Alarm {
++    Alarm::new(vec![origin(source.addr)], patient())
++}
++
++fn say(alarm: &Alarm, addr: SocketAddr) -> Arc<Ticket> {
++    let ticket = ticket();
++    let spoken = alarm.player.speak(
++        &[&format!("http://{addr}/announce/x.wav?token=t")],
++        Order::now(),
++        ticket.completion(),
++    );
++    if spoken.is_ok() {
++        alarm.record.message();
++    }
++    ticket
++}
++
++fn an_alarm_replaces_speech_without_sound_in_time() {
++    for head in [false, true] {
++        let source = hanging(head);
++        let alarm = silent_alarm(&source);
++        alarm.engaged.store(true, Ordering::SeqCst);
++        let speech = say(&alarm, source.addr);
++        thread::sleep(Duration::from_millis(100));
++        ring(&alarm.timers);
++        let due = due_pass(&alarm.timers, None);
++        alarm.pass_after_due(0, due, if head { "header only" } else { "no answer" });
++        assert_eq!(speech.played(), Some(false));
++    }
++}
++
++fn a_ringing_alarm_comes_back_in_time_over_speech_without_sound() {
++    for head in [false, true] {
++        let source = hanging(head);
++        let alarm = silent_alarm(&source);
++        ring(&alarm.timers);
++        let first = alarm.ear.melody(0);
++        alarm.command(true);
++        let speech = say(&alarm, source.addr);
++        let due = due_pass(&alarm.timers, Some(first));
++        alarm.pass_between(
++            1,
++            due,
++            if head {
++                "ringing, header only"
++            } else {
++                "ringing, no answer"
++            },
++            Duration::ZERO,
++            SOON,
++        );
++        assert_eq!(speech.played(), Some(false));
++    }
++}
++
++struct Stop<'a>(&'a AtomicBool);
++
++impl Drop for Stop<'_> {
++    fn drop(&mut self) {
++        self.0.store(true, Ordering::SeqCst);
++    }
++}
++
++fn row(every: u64, ringing: bool) {
++    let source = hanging(false);
++    let alarm = silent_alarm(&source);
++    let over = AtomicBool::new(false);
++    thread::scope(|scope| {
++        let _stop = Stop(&over);
++        let mut passed = None;
++        if ringing {
++            ring(&alarm.timers);
++            passed = Some(alarm.ear.melody(0));
++        }
++        alarm.command(true);
++        scope.spawn(|| {
++            while !over.load(Ordering::SeqCst) {
++                say(&alarm, source.addr);
++                thread::sleep(Duration::from_millis(every));
++            }
++        });
++        thread::sleep(Duration::from_millis(100));
++        if !ringing {
++            ring(&alarm.timers);
++        }
++        for (before, pass) in (usize::from(ringing)..).zip(0..2) {
++            let due = due_pass(&alarm.timers, passed);
++            let what = format!("a message every {every} ms, ringing {ringing}, pass {pass}");
++            alarm.pass_after_due(before, due, &what);
++            passed = Some(due);
++        }
++    });
++}
++
++fn messages_every_half_second_do_not_add_up_before_the_alarm() {
++    row(500, false);
++}
++
++fn messages_every_second_and_a_half_do_not_add_up_before_the_alarm() {
++    row(1500, false);
++}
++
++fn messages_every_half_second_do_not_add_up_while_the_alarm_rings() {
++    row(500, true);
++}
++
++fn messages_every_second_and_a_half_do_not_add_up_while_the_alarm_rings() {
++    row(1500, true);
++}
++
++fn sound(frames: usize) -> crate::http_source::tests::Script {
++    serve(move |mut stream| {
++        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
++        let _ = stream.write_all(&header(48_000, 1, None));
++        let _ = stream.write_all(&1000i16.to_le_bytes().repeat(frames));
++    })
++}
++
++fn speech_that_sounds_is_left_alone_and_the_silence_after_it_is_not() {
++    let audible = sound(48_000 * 4);
++    let source = hanging(true);
++    let alarm = Alarm::new(vec![origin(audible.addr), origin(source.addr)], patient());
++    alarm.command(true);
++    let speech = ticket();
++    alarm
++        .player
++        .speak(
++            &[
++                &format!("http://{}/announce/x.wav?token=t", audible.addr),
++                &format!("http://{}/announce/x.wav?token=t", source.addr),
++            ],
++            Order::now(),
++            speech.completion(),
++        )
++        .unwrap();
++    thread::sleep(Duration::from_millis(100));
++    ring(&alarm.timers);
++    let heard = alarm.ear.melody(0);
++    let spoken = alarm.ear.speech.lock().unwrap().expect("no speech");
++    let after = heard.saturating_duration_since(spoken);
++    assert!(
++        after >= Duration::from_millis(1700) && after <= PASS_LIMIT,
++        "{after:?}"
++    );
++    assert_eq!(speech.played(), Some(false));
++}
++
++fn a_media_stop_ends_silent_speech_and_not_the_due_alarm() {
++    let source = hanging(true);
++    let alarm = silent_alarm(&source);
++    alarm.engaged.store(true, Ordering::SeqCst);
++    let speech = say(&alarm, source.addr);
++    ring(&alarm.timers);
++    let due = due_pass(&alarm.timers, None);
++    alarm.engaged.store(false, Ordering::SeqCst);
++    let stopped = Instant::now();
++    alarm.command_stop();
++    let heard = alarm.ear.melody(0);
++    assert!(heard - stopped < Duration::from_secs(1));
++    assert!(heard - due <= PASS_LIMIT);
++    while speech.played().is_none() && stopped.elapsed() < Duration::from_secs(5) {
++        pause(5);
++    }
++    assert_eq!(
++        speech.played(),
++        Some(false),
++        "the report of the stopped speech"
++    );
++    assert!(alarm.timers.pass_due().is_some());
++}
++
++const SOON: Duration = Duration::from_millis(400);
++
++fn pause(millis: u64) {
++    thread::sleep(Duration::from_millis(millis));
++}
++
++fn engine(delay: Duration, millis: usize) -> Hanging {
++    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
++    listener.set_nonblocking(true).unwrap();
++    let addr = listener.local_addr().unwrap();
++    let done = Arc::new(AtomicBool::new(false));
++    let over = Arc::clone(&done);
++    thread::spawn(move || {
++        while !over.load(Ordering::SeqCst) {
++            let Ok((mut stream, _)) = listener.accept() else {
++                thread::sleep(Duration::from_millis(2));
++                continue;
++            };
++            thread::spawn(move || {
++                stream.set_nonblocking(false).unwrap();
++                let _ = stream.read(&mut [0; 1024]);
++                thread::sleep(delay);
++                let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
++                let _ = stream.write_all(&header(48_000, 1, Some(96 * millis as u32)));
++                let _ = stream.write_all(&1000i16.to_le_bytes().repeat(48 * millis));
++            });
++        }
++    });
++    Hanging { addr, done }
++}
++
++fn url_of(addr: SocketAddr) -> String {
++    format!("http://{addr}/announce/x.wav?token=t")
++}
++
++#[derive(Clone, Copy)]
++enum Case {
++    After(u64),
++    Chimed,
++}
++
++fn trial(case: Case, delay: u64, shift: u64) -> (bool, Duration, Duration) {
++    let speech = engine(Duration::from_millis(delay), 300);
++    let chime = engine(Duration::ZERO, 2500);
++    let alarm = Alarm::new(vec![origin(speech.addr), origin(chime.addr)], patient());
++    alarm.command(true);
++    let urls = [url_of(chime.addr), url_of(speech.addr)];
++    let urls: Vec<&str> = urls.iter().map(String::as_str).collect();
++    let done = ticket();
++    let asked;
++    match case {
++        Case::After(run) => {
++            ring(&alarm.timers);
++            pause(run + shift);
++            asked = Instant::now();
++            alarm
++                .player
++                .speak(&urls[1..], Order::now(), done.completion())
++                .unwrap();
++        }
++        Case::Chimed => {
++            asked = Instant::now();
++            alarm
++                .player
++                .speak(&urls, Order::now(), done.completion())
++                .unwrap();
++            pause(200);
++            ring(&alarm.timers);
++        }
++    }
++    let started = Instant::now();
++    while done.played().is_none() {
++        assert!(started.elapsed() < Duration::from_secs(20));
++        pause(5);
++    }
++    if done.played() == Some(true) {
++        return (true, Duration::ZERO, Duration::ZERO);
++    }
++    let heard = alarm.ear.melody(0);
++    let held = match case {
++        Case::After(_) => asked,
++        Case::Chimed => alarm.ear.speech.lock().unwrap().expect("no chime"),
++    };
++    let (_, accepted) = alarm.record.accepted(0);
++    (
++        false,
++        heard.saturating_duration_since(held),
++        accepted.saturating_duration_since(held),
++    )
++}
++
++fn table(name: &str, case: Case) {
++    for delay in [50, 300, 500, 1000, 1500, 3000] {
++        let trials: Vec<_> = (0..20)
++            .map(|i| thread::spawn(move || trial(case, delay, i * 13)))
++            .collect();
++        let results: Vec<_> = trials
++            .into_iter()
++            .map(|trial| trial.join().unwrap())
++            .collect();
++        let heard = results.iter().filter(|result| result.0).count();
++        let latest = results.iter().map(|result| result.1).max().unwrap();
++        let accepted = results.iter().map(|result| result.2).max().unwrap();
++        let slowest = results.iter().max_by_key(|result| result.1).unwrap().2;
++        eprintln!(
++            "TABLE {name} | {delay} ms | heard {heard}/20 | alarm at most {} ms after H, accepted at most {} ms after H",
++            latest.as_millis(),
++            accepted.as_millis()
++        );
++        if delay <= 1500 {
++            assert_eq!(heard, 20, "{name} {delay}");
++        } else {
++            assert_eq!(heard, 0, "{name} {delay}");
++            assert!(
++                accepted <= PASS_LIMIT,
++                "{name}: accepted {accepted:?} after H"
++            );
++            assert!(
++                latest <= PASS_LIMIT,
++                "{name}: first block {latest:?} after H, its acceptance {slowest:?} after H"
++            );
++        }
++    }
++}
++
++fn an_answer_3_s_after_the_timer_is_heard_up_to_1_5_s_to_its_first_sound() {
++    table("answer, timer ended 3 s before it", Case::After(3000));
++}
++
++fn an_answer_1_s_after_the_timer_is_heard_up_to_1_5_s_to_its_first_sound() {
++    table("answer, timer ended 1 s before it", Case::After(1000));
++}
++
++fn an_announcement_after_its_chime_is_heard_up_to_1_5_s_to_its_first_sound() {
++    table("announcement, 2.5 s chime", Case::Chimed);
++}
++
++fn an_answer_3_s_after_the_timer_with_300_ms_to_its_first_sound_is_heard() {
++    assert!(trial(Case::After(3000), 300, 0).0);
++}
++
++fn rows_with_cues_and_with_messages_that_fail_do_not_add_up() {
++    let source = hanging(false);
++    let failing = closing();
++    for (cued, addr, least) in [
++        (true, source.addr, ALARM_WAIT - Duration::from_millis(100)),
++        (false, failing.addr, Duration::ZERO),
++    ] {
++        for every in [500, 1500] {
++            let alarm = Alarm::new(vec![origin(addr)], patient());
++            alarm.command(cued);
++            let over = AtomicBool::new(false);
++            thread::scope(|scope| {
++                let _stop = Stop(&over);
++                scope.spawn(|| {
++                    while !over.load(Ordering::SeqCst) {
++                        if cued {
++                            let url = url_of(addr);
++                            if Playback::announce(&*alarm.player, &url, Order::now()).is_ok() {
++                                alarm.record.message();
++                            }
++                        } else {
++                            say(&alarm, addr);
++                        }
++                        pause(every);
++                    }
++                });
++                pause(100);
++                let rang = Instant::now();
++                ring(&alarm.timers);
++                let due = due_pass(&alarm.timers, None);
++                let what = format!("row every {every} ms, cues {cued}");
++                let from = if cued { due } else { rang };
++                alarm.pass_between(0, from, &what, least, PASS_LIMIT);
++            });
++        }
++    }
++}
++
++fn sounding_and_silent_messages_in_turn_hold_the_alarm_for_30_s_and_no_longer() {
++    let audible = engine(Duration::ZERO, 2000);
++    let source = hanging(false);
++    let alarm = Alarm::new(vec![origin(audible.addr), origin(source.addr)], patient());
++    let over = AtomicBool::new(false);
++    thread::scope(|scope| {
++        let _stop = Stop(&over);
++        scope.spawn(|| {
++            for addr in [audible.addr, source.addr].into_iter().cycle() {
++                if over.load(Ordering::SeqCst) {
++                    break;
++                }
++                say(&alarm, addr);
++                pause(1000);
++            }
++        });
++        pause(100);
++        ring(&alarm.timers);
++        let due = due_pass(&alarm.timers, None);
++        while alarm.ear.melodies() == 0 && due.elapsed() < Duration::from_secs(29) {
++            pause(100);
++        }
++        alarm.pass_between(
++            0,
++            due,
++            "sounding and silent in turn",
++            Duration::from_secs(30),
++            Duration::from_millis(30_500),
++        );
++    });
++}
++
++fn only_an_open_microphone_holds_the_alarm_after_30_s() {
++    let source = hanging(false);
++    let alarm = silent_alarm(&source);
++    alarm.command(true);
++    alarm.microphone.store(true, Ordering::SeqCst);
++    ring(&alarm.timers);
++    pause(32_000);
++    assert_eq!(alarm.ear.melodies(), 0);
++    let closed = Instant::now();
++    alarm.microphone.store(false, Ordering::SeqCst);
++    alarm.pass_between(
++        0,
++        closed,
++        "open microphone past 30 s",
++        Duration::ZERO,
++        Duration::from_secs(1),
++    );
++}
++
++fn an_open_microphone_moves_the_start_of_the_2_s() {
++    let source = hanging(false);
++    let alarm = silent_alarm(&source);
++    alarm.command(true);
++    alarm.microphone.store(true, Ordering::SeqCst);
++    ring(&alarm.timers);
++    pause(3000);
++    alarm.microphone.store(false, Ordering::SeqCst);
++    let closed = Instant::now();
++    say(&alarm, source.addr);
++    alarm.pass_between(
++        0,
++        closed,
++        "after the microphone",
++        Duration::from_millis(1700),
++        PASS_LIMIT,
++    );
++}
++
++fn mute_and_unmute_start_the_pass_again_and_a_second_timer_does_not() {
++    let source = hanging(false);
++    let alarm = silent_alarm(&source);
++    say(&alarm, source.addr);
++    pause(100);
++    ring(&alarm.timers);
++    pause(1000);
++    alarm.timers.gate(false);
++    pause(500);
++    assert_eq!(alarm.ear.melodies(), 0);
++    alarm.timers.gate(true);
++    let due = due_pass(&alarm.timers, None);
++    alarm.pass_after_due(0, due, "after an unmute");
++
++    let alarm = silent_alarm(&source);
++    say(&alarm, source.addr);
++    pause(100);
++    ring(&alarm.timers);
++    let due = due_pass(&alarm.timers, None);
++    pause(1000);
++    let second = message(3, "b", "", 0, 0, false);
++    alarm
++        .timers
++        .receive(timers::decode(&second).unwrap().unwrap());
++    alarm.pass_after_due(0, due, "a second timer");
++}
++
++fn speech_silent_for_4_9_s_at_the_due_time_loses_at_5_s() {
++    let source = hanging(false);
++    let alarm = silent_alarm(&source);
++    alarm.command(true);
++    let said = Instant::now();
++    say(&alarm, source.addr);
++    pause(4900);
++    ring(&alarm.timers);
++    alarm.pass_between(
++        0,
++        said,
++        "silent for 5 s",
++        Duration::from_millis(4950),
++        Duration::from_millis(5400),
++    );
++}
++
++fn a_cut_melody_comes_back_at_most_one_retry_after_its_time() {
++    let source = hanging(false);
++    let alarm = silent_alarm(&source);
++    ring(&alarm.timers);
++    let first = alarm.ear.melody(0);
++    pause(500);
++    alarm.command(true);
++    say(&alarm, source.addr);
++    let due = due_pass(&alarm.timers, Some(first));
++    alarm.pass_between(
++        1,
++        due,
++        "cut melody",
++        Duration::ZERO,
++        Duration::from_millis(350),
++    );
++    let back = alarm.ear.melody(1) - first;
++    let length = Duration::from_millis(chime::pcm(Sound::Finished(0)).len() as u64 / 96);
++    assert!(back <= length + Duration::from_millis(3850), "{back:?}");
++}
++
++fn an_alarm_older_than_30_s_rings_again_after_each_cut() {
++    let source = hanging(false);
++    let alarm = silent_alarm(&source);
++    ring(&alarm.timers);
++    alarm.ear.melody(0);
++    pause(31_000);
++    let mut heard = alarm.ear.melody(alarm.ear.melodies());
++    for cut in 0..3 {
++        pause(300);
++        let before = alarm.ear.melodies();
++        say(&alarm, source.addr);
++        let due = due_pass(&alarm.timers, Some(heard));
++        alarm.pass_between(
++            before,
++            due,
++            &format!("cut {cut}"),
++            Duration::ZERO,
++            PASS_LIMIT,
++        );
++        heard = alarm.ear.melody(before);
++    }
++}
++
++fn late_speech_that_sounds_when_the_timer_ends_holds_the_alarm_for_30_s() {
++    let late = engine(Duration::from_millis(5500), 40_000);
++    let alarm = Alarm::new(vec![origin(late.addr)], patient());
++    say(&alarm, late.addr);
++    pause(6000);
++    assert!(alarm.ear.speech.lock().unwrap().is_some());
++    ring(&alarm.timers);
++    let due = due_pass(&alarm.timers, None);
++    pause(29_000);
++    alarm.pass_between(
++        0,
++        due,
++        "late speech",
++        Duration::from_secs(30),
++        Duration::from_millis(30_500),
++    );
++}
++
++fn speech_that_would_sound_after_8_s_loses_to_a_timer_due_before_it() {
++    for (ends, least, most) in [
++        (3000, Duration::from_millis(1700), PASS_LIMIT),
++        (
++            4000,
++            Duration::from_millis(500),
++            Duration::from_millis(1600),
++        ),
++        (7000, Duration::ZERO, SOON),
++    ] {
++        let late = engine(Duration::from_secs(8), 300);
++        let alarm = Alarm::new(vec![origin(late.addr)], patient());
++        let speech = say(&alarm, late.addr);
++        pause(ends);
++        let rang = Instant::now();
++        ring(&alarm.timers);
++        alarm.pass_between(0, rang, &format!("timer due after {ends} ms"), least, most);
++        assert_eq!(speech.played(), Some(false));
++        assert!(alarm.ear.speech.lock().unwrap().is_none());
++    }
++}
++
++fn speech_that_starts_just_after_5_s_of_silence_does_not_hold_the_alarm() {
++    let late = engine(Duration::from_millis(5120), 10_000);
++    let alarm = Alarm::new(vec![origin(late.addr)], patient());
++    let said = Instant::now();
++    let speech = say(&alarm, late.addr);
++    thread::sleep((said + Duration::from_millis(4960)).saturating_duration_since(Instant::now()));
++    let rang = Instant::now();
++    ring(&alarm.timers);
++    alarm.pass_between(0, rang, "speech just after 5 s", Duration::ZERO, SOON);
++    assert_eq!(speech.played(), Some(false));
++    assert!(alarm.ear.speech.lock().unwrap().is_none());
++}
++
++fn speech_does_not_begin_to_sound_after_the_deadline_of_the_pass() {
++    let speech = engine(Duration::ZERO, 100);
++    let alarm = Alarm::new(vec![origin(speech.addr)], patient());
++    let past = Instant::now() - Duration::from_secs(3);
++    let expired = Some(Pass {
++        due: past,
++        held: past,
++    });
++    let heard = |alarm: &Alarm| {
++        let done = say(alarm, speech.addr);
++        let started = Instant::now();
++        while done.played().is_none() {
++            assert!(started.elapsed() < Duration::from_secs(5));
++            pause(5);
++        }
++        done.played() == Some(true)
++    };
++    alarm.player.arm(1, expired);
++    assert!(!heard(&alarm));
++    assert!(alarm.ear.speech.lock().unwrap().is_none());
++    alarm.player.arm(3, None);
++    assert!(heard(&alarm));
++    alarm.player.arm(2, expired);
++    assert!(heard(&alarm), "a late deadline was taken");
++}
++
++fn the_alarm_gets_a_third_worker_when_two_are_still_ending() {
++    let audible = engine(Duration::ZERO, 2000);
++    let source = hanging(false);
++    let alarm = Alarm::new(vec![origin(audible.addr), origin(source.addr)], patient());
++    alarm.ear.stalled.store(true, Ordering::SeqCst);
++    say(&alarm, audible.addr);
++    let started = Instant::now();
++    while alarm.ear.speech.lock().unwrap().is_none() {
++        assert!(started.elapsed() < Duration::from_secs(5));
++        pause(5);
++    }
++    say(&alarm, source.addr);
++    pause(6000);
++    let before = alarm.player.generation();
++    let rang = Instant::now();
++    ring(&alarm.timers);
++    while alarm.player.generation() == before && rang.elapsed() < Duration::from_secs(1) {
++        pause(5);
++    }
++    let admitted = alarm.player.generation() != before;
++    let third = alarm
++        .player
++        .speak(&[&url_of(source.addr)], Order::now(), ticket().completion());
++    alarm.ear.stalled.store(false, Ordering::SeqCst);
++    assert!(admitted, "the alarm got no worker");
++    assert!(third.is_err(), "speech took the alarm's worker");
++}
++
++fn message_to(alarm: &Alarm, addr: SocketAddr, cued: bool) -> Result<(), String> {
++    let url = url_of(addr);
++    if cued {
++        Playback::announce(&*alarm.player, &url, Order::now())
++    } else {
++        alarm
++            .player
++            .speak(&[&url], Order::now(), ticket().completion())
++            .map(drop)
++    }
++}
++
++fn collisions_on_both_sides_of_the_deadline(cued: bool) {
++    let source = hanging(false);
++    let alarm = silent_alarm(&source);
++    alarm.command(true);
++    alarm.door(false);
++    ring(&alarm.timers);
++    let due = due_pass(&alarm.timers, None);
++    alarm.at_door(1);
++    message_to(&alarm, source.addr, cued).expect("a message before the deadline was refused");
++    alarm.at_door(2);
++    let late = message_to(&alarm, source.addr, cued);
++    alarm.door(true);
++    alarm.pass_after_due(0, due, "collisions");
++    assert!(late.is_err(), "a message was taken after the deadline");
++    assert_eq!(alarm.passes(), [0, 0]);
++}
++
++fn colliding_answers_do_not_hold_the_alarm() {
++    collisions_on_both_sides_of_the_deadline(false);
++}
++
++fn colliding_announcements_do_not_hold_the_alarm() {
++    collisions_on_both_sides_of_the_deadline(true);
++}
++
++fn a_message_that_replaces_an_unheard_melody_is_heard_and_the_same_pass_follows() {
++    let audible = engine(Duration::from_millis(300), 500);
++    let alarm = Alarm::new(vec![origin(audible.addr)], patient());
++    alarm.door(false);
++    ring(&alarm.timers);
++    alarm.at_door(1);
++    let done = say(&alarm, audible.addr);
++    alarm.door(true);
++    let heard = alarm.ear.melody(0);
++    assert_eq!(done.played(), Some(true));
++    assert!(
++        alarm
++            .ear
++            .speech
++            .lock()
++            .unwrap()
++            .is_some_and(|speech| speech < heard)
++    );
++    assert_eq!(alarm.passes(), [0, 0]);
++}
++
++fn a_melody_cut_after_its_start_counts() {
++    let audible = engine(Duration::ZERO, 300);
++    let alarm = Alarm::new(vec![origin(audible.addr)], patient());
++    ring(&alarm.timers);
++    alarm.ear.melody(0);
++    let done = say(&alarm, audible.addr);
++    alarm.ear.melody(1);
++    assert_eq!(done.played(), Some(true));
++    assert_eq!(alarm.passes(), [0, 1]);
++}
++
++fn a_failed_melody_counts_and_does_not_spin() {
++    let alarm = Alarm::new(Vec::new(), patient());
++    alarm.ear.broken.store(true, Ordering::SeqCst);
++    let rang = Instant::now();
++    ring(&alarm.timers);
++    alarm.at_door(1);
++    alarm.ear.broken.store(false, Ordering::SeqCst);
++    alarm.ear.melody(0);
++    assert!(rang.elapsed() >= chime::length(Sound::Finished(0)));
++    assert_eq!(alarm.passes(), [0, 1]);
++}
++
++fn a_blocked_first_write_does_not_hold_the_shutdown() {
++    let alarm = Alarm::new(Vec::new(), patient());
++    alarm.door(false);
++    ring(&alarm.timers);
++    alarm.at_door(1);
++    alarm.timers.close();
++    alarm.player.close();
++    let limit = Instant::now() + Duration::from_secs(2);
++    assert!(alarm.player.wait_closed(limit));
++    assert!(alarm.timers.wait_closed(limit));
++}
++
++fn an_open_microphone_keeps_the_unheard_pass_due_and_its_answer_is_heard() {
++    let audible = engine(Duration::from_millis(300), 500);
++    let alarm = Alarm::new(vec![origin(audible.addr)], patient());
++    alarm.door(false);
++    ring(&alarm.timers);
++    alarm.at_door(1);
++    alarm.command(true);
++    alarm.microphone(true);
++    alarm.door(true);
++    pause(1000);
++    assert_eq!(alarm.ear.melodies(), 0);
++    alarm.microphone(false);
++    let done = say(&alarm, audible.addr);
++    let heard = alarm.ear.melody(0);
++    assert_eq!(done.played(), Some(true));
++    assert!(
++        alarm
++            .ear
++            .speech
++            .lock()
++            .unwrap()
++            .is_some_and(|speech| speech < heard)
++    );
++    assert!(alarm.passes().iter().all(|&pass| pass == 0));
++}
++
++fn what_ends_the_ringing_ends_an_unheard_pass() {
++    for by in 0..3 {
++        let alarm = Alarm::new(Vec::new(), patient());
++        alarm.door(false);
++        ring(&alarm.timers);
++        alarm.at_door(1);
++        match by {
++            0 => {
++                alarm.timers.dismiss(timers::Dismissal::Console);
++            }
++            1 => alarm.timers.gate(false),
++            _ => {
++                let cancelled = message(2, "a", "", 0, 0, false);
++                alarm
++                    .timers
++                    .receive(timers::decode(&cancelled).unwrap().unwrap());
++            }
++        }
++        pause(100);
++        alarm.door(true);
++        pause(800);
++        assert_eq!(alarm.ear.melodies(), 0, "ending {by}");
++        assert_eq!(alarm.passes(), [0], "ending {by}");
++        if by == 1 {
++            alarm.timers.gate(true);
++            ring(&alarm.timers);
++            alarm.ear.melody(0);
++            assert_eq!(alarm.passes(), [0, 0]);
++        }
++    }
++}
++
++fn a_second_timer_keeps_the_unheard_pass() {
++    let alarm = Alarm::new(Vec::new(), patient());
++    alarm.door(false);
++    ring(&alarm.timers);
++    alarm.at_door(1);
++    let second = message(3, "b", "", 0, 0, false);
++    alarm
++        .timers
++        .receive(timers::decode(&second).unwrap().unwrap());
++    pause(500);
++    alarm.door(true);
++    alarm.ear.melody(0);
++    assert_eq!(alarm.passes(), [0]);
++}
++
++fn protected(alarm: &Alarm, insist: bool, held: Duration, due: Duration) {
++    let now = Instant::now();
++    alarm.player.arm(
++        1,
++        Some(Pass {
++            held: now - held,
++            due: now - due,
++        }),
++    );
++    alarm.door(false);
++    alarm
++        .player
++        .chime(Sound::Finished(0), insist, false)
++        .unwrap();
++    alarm.at_door(1);
++}
++
++fn refused(alarm: &Alarm, addr: SocketAddr) {
++    let generation = alarm.player.generation();
++    assert!(message_to(alarm, addr, false).is_err(), "speak");
++    assert!(message_to(alarm, addr, true).is_err(), "announce");
++    assert_eq!(alarm.player.generation(), generation);
++    alarm.door(true);
++    alarm.ear.melody(0);
++}
++
++fn a_bare_player(source: &Hanging) -> Alarm {
++    let alarm = silent_alarm(source);
++    alarm.timers.close();
++    alarm
++}
++
++fn a_message_is_refused_from_2_s_after_the_pass_is_held() {
++    let source = hanging(false);
++    let early = a_bare_player(&source);
++    protected(&early, false, Duration::from_millis(1000), Duration::ZERO);
++    message_to(&early, source.addr, false).expect("refused before the deadline");
++    let late = a_bare_player(&source);
++    protected(&late, false, Duration::from_millis(1500), Duration::ZERO);
++    pause(600);
++    refused(&late, source.addr);
++}
++
++fn a_message_is_refused_from_30_s_after_the_pass_is_due() {
++    let source = hanging(false);
++    let alarm = a_bare_player(&source);
++    protected(&alarm, false, Duration::ZERO, Duration::from_millis(29_800));
++    pause(300);
++    refused(&alarm, source.addr);
++}
++
++fn a_melody_that_insists_is_protected_from_its_start() {
++    let source = hanging(false);
++    let alarm = a_bare_player(&source);
++    protected(&alarm, true, Duration::ZERO, Duration::ZERO);
++    refused(&alarm, source.addr);
++}
++
++fn a_melody_admitted_after_5_s_of_silence_is_protected_from_its_start() {
++    let source = hanging(false);
++    let alarm = a_bare_player(&source);
++    message_to(&alarm, source.addr, false).unwrap();
++    pause(5100);
++    protected(&alarm, false, Duration::ZERO, Duration::ZERO);
++    refused(&alarm, source.addr);
++}
++
++fn a_message_right_after_the_melody_has_started_is_heard() {
++    let audible = engine(Duration::ZERO, 300);
++    let alarm = Alarm::new(vec![origin(audible.addr)], patient());
++    alarm.timers.close();
++    protected(&alarm, true, Duration::from_secs(3), Duration::from_secs(3));
++    alarm.door(true);
++    alarm.ear.melody(0);
++    let done = say(&alarm, audible.addr);
++    let started = Instant::now();
++    while done.played().is_none() {
++        assert!(started.elapsed() < Duration::from_secs(5));
++        pause(5);
++    }
++    assert_eq!(done.played(), Some(true));
++}
++
++pub(crate) fn side_by_side(cases: &[(&str, fn())]) {
++    thread::scope(|scope| {
++        let running: Vec<_> = cases
++            .iter()
++            .map(|&(name, case)| {
++                let thread = thread::Builder::new().name(name.into());
++                (name, thread.spawn_scoped(scope, case).unwrap())
++            })
++            .collect();
++        let failed: Vec<_> = running
++            .into_iter()
++            .filter_map(|(name, running)| running.join().err().map(|_| name))
++            .collect();
++        assert!(failed.is_empty(), "failed: {failed:?}");
++    });
++}
++
++#[test]
++fn alarm_cases_that_wait_in_real_time() {
++    let cases: [(&str, fn()); 39] = [
++        (
++            "an_alarm_replaces_speech_without_sound_in_time",
++            an_alarm_replaces_speech_without_sound_in_time,
++        ),
++        (
++            "a_ringing_alarm_comes_back_in_time_over_speech_without_sound",
++            a_ringing_alarm_comes_back_in_time_over_speech_without_sound,
++        ),
++        (
++            "messages_every_half_second_do_not_add_up_before_the_alarm",
++            messages_every_half_second_do_not_add_up_before_the_alarm,
++        ),
++        (
++            "messages_every_second_and_a_half_do_not_add_up_before_the_alarm",
++            messages_every_second_and_a_half_do_not_add_up_before_the_alarm,
++        ),
++        (
++            "messages_every_half_second_do_not_add_up_while_the_alarm_rings",
++            messages_every_half_second_do_not_add_up_while_the_alarm_rings,
++        ),
++        (
++            "messages_every_second_and_a_half_do_not_add_up_while_the_alarm_rings",
++            messages_every_second_and_a_half_do_not_add_up_while_the_alarm_rings,
++        ),
++        (
++            "speech_that_sounds_is_left_alone_and_the_silence_after_it_is_not",
++            speech_that_sounds_is_left_alone_and_the_silence_after_it_is_not,
++        ),
++        (
++            "a_media_stop_ends_silent_speech_and_not_the_due_alarm",
++            a_media_stop_ends_silent_speech_and_not_the_due_alarm,
++        ),
++        (
++            "an_answer_3_s_after_the_timer_is_heard_up_to_1_5_s_to_its_first_sound",
++            an_answer_3_s_after_the_timer_is_heard_up_to_1_5_s_to_its_first_sound,
++        ),
++        (
++            "an_answer_1_s_after_the_timer_is_heard_up_to_1_5_s_to_its_first_sound",
++            an_answer_1_s_after_the_timer_is_heard_up_to_1_5_s_to_its_first_sound,
++        ),
++        (
++            "an_announcement_after_its_chime_is_heard_up_to_1_5_s_to_its_first_sound",
++            an_announcement_after_its_chime_is_heard_up_to_1_5_s_to_its_first_sound,
++        ),
++        (
++            "an_answer_3_s_after_the_timer_with_300_ms_to_its_first_sound_is_heard",
++            an_answer_3_s_after_the_timer_with_300_ms_to_its_first_sound_is_heard,
++        ),
++        (
++            "rows_with_cues_and_with_messages_that_fail_do_not_add_up",
++            rows_with_cues_and_with_messages_that_fail_do_not_add_up,
++        ),
++        (
++            "sounding_and_silent_messages_in_turn_hold_the_alarm_for_30_s_and_no_longer",
++            sounding_and_silent_messages_in_turn_hold_the_alarm_for_30_s_and_no_longer,
++        ),
++        (
++            "only_an_open_microphone_holds_the_alarm_after_30_s",
++            only_an_open_microphone_holds_the_alarm_after_30_s,
++        ),
++        (
++            "an_open_microphone_moves_the_start_of_the_2_s",
++            an_open_microphone_moves_the_start_of_the_2_s,
++        ),
++        (
++            "mute_and_unmute_start_the_pass_again_and_a_second_timer_does_not",
++            mute_and_unmute_start_the_pass_again_and_a_second_timer_does_not,
++        ),
++        (
++            "speech_silent_for_4_9_s_at_the_due_time_loses_at_5_s",
++            speech_silent_for_4_9_s_at_the_due_time_loses_at_5_s,
++        ),
++        (
++            "a_cut_melody_comes_back_at_most_one_retry_after_its_time",
++            a_cut_melody_comes_back_at_most_one_retry_after_its_time,
++        ),
++        (
++            "an_alarm_older_than_30_s_rings_again_after_each_cut",
++            an_alarm_older_than_30_s_rings_again_after_each_cut,
++        ),
++        (
++            "late_speech_that_sounds_when_the_timer_ends_holds_the_alarm_for_30_s",
++            late_speech_that_sounds_when_the_timer_ends_holds_the_alarm_for_30_s,
++        ),
++        (
++            "speech_that_would_sound_after_8_s_loses_to_a_timer_due_before_it",
++            speech_that_would_sound_after_8_s_loses_to_a_timer_due_before_it,
++        ),
++        (
++            "speech_that_starts_just_after_5_s_of_silence_does_not_hold_the_alarm",
++            speech_that_starts_just_after_5_s_of_silence_does_not_hold_the_alarm,
++        ),
++        (
++            "speech_does_not_begin_to_sound_after_the_deadline_of_the_pass",
++            speech_does_not_begin_to_sound_after_the_deadline_of_the_pass,
++        ),
++        (
++            "the_alarm_gets_a_third_worker_when_two_are_still_ending",
++            the_alarm_gets_a_third_worker_when_two_are_still_ending,
++        ),
++        (
++            "colliding_answers_do_not_hold_the_alarm",
++            colliding_answers_do_not_hold_the_alarm,
++        ),
++        (
++            "colliding_announcements_do_not_hold_the_alarm",
++            colliding_announcements_do_not_hold_the_alarm,
++        ),
++        (
++            "a_message_that_replaces_an_unheard_melody_is_heard_and_the_same_pass_follows",
++            a_message_that_replaces_an_unheard_melody_is_heard_and_the_same_pass_follows,
++        ),
++        (
++            "a_melody_cut_after_its_start_counts",
++            a_melody_cut_after_its_start_counts,
++        ),
++        (
++            "a_failed_melody_counts_and_does_not_spin",
++            a_failed_melody_counts_and_does_not_spin,
++        ),
++        (
++            "a_blocked_first_write_does_not_hold_the_shutdown",
++            a_blocked_first_write_does_not_hold_the_shutdown,
++        ),
++        (
++            "an_open_microphone_keeps_the_unheard_pass_due_and_its_answer_is_heard",
++            an_open_microphone_keeps_the_unheard_pass_due_and_its_answer_is_heard,
++        ),
++        (
++            "what_ends_the_ringing_ends_an_unheard_pass",
++            what_ends_the_ringing_ends_an_unheard_pass,
++        ),
++        (
++            "a_second_timer_keeps_the_unheard_pass",
++            a_second_timer_keeps_the_unheard_pass,
++        ),
++        (
++            "a_message_is_refused_from_2_s_after_the_pass_is_held",
++            a_message_is_refused_from_2_s_after_the_pass_is_held,
++        ),
++        (
++            "a_message_is_refused_from_30_s_after_the_pass_is_due",
++            a_message_is_refused_from_30_s_after_the_pass_is_due,
++        ),
++        (
++            "a_melody_that_insists_is_protected_from_its_start",
++            a_melody_that_insists_is_protected_from_its_start,
++        ),
++        (
++            "a_melody_admitted_after_5_s_of_silence_is_protected_from_its_start",
++            a_melody_admitted_after_5_s_of_silence_is_protected_from_its_start,
++        ),
++        (
++            "a_message_right_after_the_melody_has_started_is_heard",
++            a_message_right_after_the_melody_has_started_is_heard,
++        ),
++    ];
++    side_by_side(&cases);
++}
+diff --git a/agent/src/announce/deck.rs b/agent/src/announce/deck.rs
+index cd86b9e0..49ee319d 100644
+--- a/agent/src/announce/deck.rs
++++ b/agent/src/announce/deck.rs
+@@ -281,6 +281,7 @@ impl Reader {
+             &self.entry.target.origin,
+             &self.entry.target.path,
+             limits,
++            None,
+             Arc::clone(&self.cancel),
+             &self.entry.order,
+         )
+diff --git a/agent/src/announce/deck_tests.rs b/agent/src/announce/deck_tests.rs
+index 244ec47f..55323ccb 100644
+--- a/agent/src/announce/deck_tests.rs
++++ b/agent/src/announce/deck_tests.rs
+@@ -637,14 +637,18 @@ fn only_a_finished_timer_interrupts_media_and_the_media_goes_on_after_it() {
+     rig.sounds(9_600);
+     for sound in [Sound::Ack, Sound::Started, Sound::Cancelled] {
+         assert_eq!(
+-            rig.player.chime(sound, false),
++            rig.player
++                .chime(sound, false, false)
++                .map_err(|refusal| refusal.reason),
+             Err("the output is in use".into())
+         );
+     }
+-    rig.player.chime(Sound::Finished(0), false).unwrap();
++    rig.player.chime(Sound::Finished(0), false, false).unwrap();
+     assert_eq!(rig.activity(), Activity::Playing);
+     assert_eq!(
+-        rig.player.chime(Sound::Finished(0), true),
++        rig.player
++            .chime(Sound::Finished(0), true, false)
++            .map_err(|refusal| refusal.reason),
+         Err("another sound is playing".into())
+     );
+     rig.idle();
+@@ -666,7 +670,7 @@ fn a_timer_cue_plays_over_paused_media_and_leaves_it_paused() {
+     rig.player.transport(Transport::Pause);
+     rig.wait("quiet", |rig| rig.player.quiet());
+     let count = rig.booth.takes().len();
+-    rig.player.chime(Sound::Started, false).unwrap();
++    rig.player.chime(Sound::Started, false, false).unwrap();
+     rig.wait("quiet", |rig| rig.player.quiet());
+     assert_eq!(rig.booth.takes().len(), count + 1);
+     rig.silent(Duration::from_millis(150));
+@@ -1031,7 +1035,7 @@ fn an_alarm_that_nobody_dismisses_ends_playing_music_and_keeps_paused_music() {
+         let mut rings = 0;
+         while rings < 3 || started.elapsed() < pace.hold * 2 {
+             rings += 1;
+-            let ring = rig.player.chime(Sound::Finished(0), false).unwrap();
++            let ring = rig.player.chime(Sound::Finished(0), false, false).unwrap();
+             thread::sleep(Duration::from_millis(300));
+             rig.player.silence(ring.id);
+             rig.wait("the end of a ring", |rig| {
+@@ -1550,6 +1554,7 @@ impl Alarm {
+         let timers = Timers::start(Parts {
+             chimer: Some(chimer),
+             busy: Box::new(|| false),
++            command: Box::new(|| false),
+             store: None,
+             limit: RING_LIMIT,
+         })
+diff --git a/agent/src/http_source.rs b/agent/src/http_source.rs
+index 64fb335c..a619f34b 100644
+--- a/agent/src/http_source.rs
++++ b/agent/src/http_source.rs
+@@ -273,6 +273,13 @@ impl Limits {
+             ..Self::default()
+         }
+     }
++
++    pub fn speech() -> Self {
++        Self {
++            response: Duration::from_secs(30),
++            ..Self::default()
++        }
++    }
+ }
+ 
+ impl Default for Limits {
+@@ -466,6 +473,11 @@ impl Body {
+         self.wire.deadline_kind = late;
+     }
+ 
++    pub fn stalls_after(&mut self, stall: Duration) {
++        self.wire.stall = stall;
++        self.wire.deadline = None;
++    }
++
+     pub fn capacity(&self) -> usize {
+         receive_buffer(self.wire.stream.socket()).unwrap_or(0)
+     }
+@@ -548,6 +560,7 @@ pub fn fetch(
+     origin: &Origin,
+     target: &str,
+     limits: Limits,
++    late: Option<Instant>,
+     cancel: Arc<AtomicBool>,
+     order: &Order,
+ ) -> Result<Body, Refusal> {
+@@ -568,7 +581,7 @@ pub fn fetch(
+         stream,
+         cancel,
+         stall: limits.response,
+-        deadline: Some(started + limits.response),
++        deadline: Some(late.unwrap_or(started + limits.response)),
+         deadline_kind: Refusal::ResponseTimeout,
+         buffer: Box::new([0; 1024]),
+         start: 0,
+@@ -803,6 +816,13 @@ pub mod tests {
+     }
+ 
+     pub fn serve(respond: impl FnOnce(TcpStream) + Send + 'static) -> Script {
++        serve_within(Duration::from_secs(3), respond)
++    }
++
++    pub fn serve_within(
++        wait: Duration,
++        respond: impl FnOnce(TcpStream) + Send + 'static,
++    ) -> Script {
+         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+         let addr = listener.local_addr().unwrap();
+         let handle = thread::spawn(move || {
+@@ -811,7 +831,7 @@ pub mod tests {
+             let mut stream = loop {
+                 match listener.accept() {
+                     Ok((stream, _)) => break stream,
+-                    Err(_) if started.elapsed() < Duration::from_secs(3) => {
++                    Err(_) if started.elapsed() < wait => {
+                         thread::sleep(Duration::from_millis(5));
+                     }
+                     Err(_) => return None,
+@@ -857,6 +877,7 @@ pub mod tests {
+             &origin(addr),
+             "/announce/a.wav",
+             limits,
++            None,
+             Arc::new(AtomicBool::new(false)),
+             &Order::now(),
+         )?;
+@@ -1068,6 +1089,7 @@ pub mod tests {
+             &origin(script.addr),
+             "/announce/a.wav",
+             limits,
++            None,
+             Arc::clone(&cancel),
+             &Order::now(),
+         )
+@@ -1118,6 +1140,7 @@ pub mod tests {
+                 &origin(addr),
+                 "/announce/a.wav",
+                 patient,
++                None,
+                 stop,
+                 &Order::now(),
+             )
+@@ -1285,12 +1308,20 @@ pub mod tests {
+             &origin(addr),
+             "/announce/a.wav",
+             limits,
++            None,
+             Arc::new(AtomicBool::new(false)),
+             &Order::now(),
+         )
+         .unwrap()
+     }
+ 
++    #[test]
++    fn speech_gets_half_a_minute_for_its_first_sound() {
++        assert_eq!(Limits::speech().response, Duration::from_secs(30));
++        assert_eq!(Limits::speech().stall, Duration::from_secs(5));
++        assert_eq!(Limits::speech().connect, Limits::default().connect);
++    }
++
+     #[test]
+     fn the_receive_buffer_is_bounded_for_speech_and_for_media() {
+         assert_eq!(Limits::default().receive, 64 * 1024);
+@@ -1500,6 +1531,7 @@ pub mod tests {
+             &foreign,
+             "/announce/a.wav",
+             quick(),
++            None,
+             Arc::new(AtomicBool::new(false)),
+             &Order::now(),
+         )
+@@ -1528,6 +1560,7 @@ pub mod tests {
+             &foreign,
+             "/announce/a.wav",
+             quick(),
++            None,
+             Arc::new(AtomicBool::new(false)),
+             &Order::now(),
+         )
+@@ -1551,6 +1584,7 @@ pub mod tests {
+             &origin(listener.local_addr().unwrap()),
+             "/announce/a.wav",
+             quick(),
++            None,
+             Arc::new(AtomicBool::new(true)),
+             &Order::now(),
+         )
+diff --git a/agent/src/https_source.rs b/agent/src/https_source.rs
+index 35950535..b8cff088 100644
+--- a/agent/src/https_source.rs
++++ b/agent/src/https_source.rs
+@@ -522,6 +522,11 @@ fn passing(error: &io::Error) -> bool {
+ pub mod tests {
+     use super::*;
+     use crate::{
++        announce::{
++            Player, SoftwareSink,
++            alarm_tests::{Alarm, due_pass, ring},
++            tests::ticket,
++        },
+         api::tests::{KEY, NoiseClient, noise_config, start},
+         http_source::{Origin, fetch},
+         output::{Order, Output},
+@@ -530,6 +535,7 @@ pub mod tests {
+             Clock, REQUEST, RESPONSE,
+             tests::{NOW, answering, response, sample},
+         },
++        speech::Speaker,
+         voice::{Mute, Voice},
+         wav::tests::{header, pcm},
+     };
+@@ -696,6 +702,14 @@ pub mod tests {
+         fn serving(
+             leaf: Vec<u8>,
+             respond: impl Fn(&mut Tls, &str) -> bool + Send + 'static,
++        ) -> Self {
++            Self::slowed(leaf, Duration::ZERO, respond)
++        }
++
++        fn slowed(
++            leaf: Vec<u8>,
++            pause: Duration,
++            respond: impl Fn(&mut Tls, &str) -> bool + Send + 'static,
+         ) -> Self {
+             let key = PrivateKeyDer::Pkcs8(private_key(9));
+             let config = ServerConfig::builder_with_details(provider(), Arc::new(sample(NOW)))
+@@ -706,6 +720,7 @@ pub mod tests {
+                 .unwrap();
+             let config = Arc::new(config);
+             Self::new(move |socket, seen| {
++                thread::sleep(pause);
+                 let session = ServerConnection::new(Arc::clone(&config)).unwrap();
+                 let mut tls = StreamOwned::new(session, socket);
+                 let mut head = Vec::new();
+@@ -773,12 +788,89 @@ pub mod tests {
+     fn get(origin: &Origin, order: &Order) -> Result<Vec<u8>, Refusal> {
+         let cancel = Arc::new(AtomicBool::new(false));
+         let mut out = Vec::new();
+-        fetch(origin, "/api/a.wav?token=t", quick(), cancel, order)?
++        fetch(origin, "/api/a.wav?token=t", quick(), None, cancel, order)?
+             .read_to_end(&mut out)
+             .map_err(|e| Refusal::from_io(&e))?;
+         Ok(out)
+     }
+ 
++    const TOTAL: Duration = Duration::from_secs(2);
++    const SLOW_HANDSHAKE: Duration = Duration::from_millis(1200);
++
++    fn speech_limits() -> Limits {
++        Limits {
++            handshake: Duration::from_secs(3),
++            response: TOTAL,
++            ..quick()
++        }
++    }
++
++    fn talking(after: Duration) -> Home {
++        Home::slowed(address_leaf(AROUND_NOW), SLOW_HANDSHAKE, move |tls, _| {
++            thread::sleep(after - SLOW_HANDSHAKE);
++            let mut reply = b"HTTP/1.1 200 OK\r\n\r\n".to_vec();
++            reply.extend(header(48_000, 1, None));
++            reply.extend(pcm(960));
++            tls.write_all(&reply).is_ok()
++        })
++    }
++
++    fn spoken(home: &Home) -> (bool, Duration) {
++        let output = Arc::new(Output::default());
++        output.set_percent(100, "test");
++        let player = Player::new(
++            vec![home.origin(&usual_trust())],
++            speech_limits(),
++            Box::new(SoftwareSink::default()),
++            output,
++            Box::new(|| false),
++        );
++        let ended = ticket();
++        let began = Instant::now();
++        player
++            .speak(
++                &[&home.url("a.wav")],
++                at(Some(answering(NOW))),
++                ended.completion(),
++            )
++            .unwrap();
++        loop {
++            if let Some(heard) = ended.played() {
++                return (heard, began.elapsed());
++            }
++            assert!(began.elapsed() < Duration::from_secs(10), "not settled");
++            thread::sleep(Duration::from_millis(5));
++        }
++    }
++
++    #[test]
++    fn speech_counts_the_handshake_and_media_does_not() {
++        let home = talking(TOTAL + Duration::from_millis(600));
++        let (heard, taken) = spoken(&home);
++        assert!(!heard);
++        assert!(
++            taken >= TOTAL && taken < TOTAL + Duration::from_millis(500),
++            "{taken:?}"
++        );
++        let origin = home.origin(&usual_trust());
++        let cancel = Arc::new(AtomicBool::new(false));
++        let order = at(Some(answering(NOW)));
++        let mut body = fetch(&origin, "/api/a.wav", speech_limits(), None, cancel, &order).unwrap();
++        assert_eq!(body.read_to_end(&mut Vec::new()).unwrap(), 44 + 960);
++    }
++
++    #[test]
++    fn speech_whose_first_block_is_just_past_the_limit_is_refused() {
++        let (heard, _) = spoken(&talking(TOTAL + Duration::from_millis(10)));
++        assert!(!heard);
++    }
++
++    #[test]
++    fn speech_whose_first_block_is_just_within_the_limit_is_heard() {
++        let (heard, _) = spoken(&talking(TOTAL - Duration::from_millis(400)));
++        assert!(heard);
++    }
++
+     fn get_at(origin: &Origin, now: u64) -> Result<Vec<u8>, Refusal> {
+         get(origin, &at(Some(answering(now))))
+     }
+@@ -1039,7 +1131,7 @@ pub mod tests {
+             receive: crate::http_source::Limits::default().receive,
+         };
+         let fetching = thread::spawn(move || {
+-            let mut body = fetch(&origin, "/api/a.wav", patient, stop, &at(Some(clock)))?;
++            let mut body = fetch(&origin, "/api/a.wav", patient, None, stop, &at(Some(clock)))?;
+             let read = body.read_to_end(&mut Vec::new());
+             read.map_err(|e| Refusal::from_io(&e))
+         });
+@@ -1080,6 +1172,74 @@ pub mod tests {
+         }
+     }
+ 
++    fn alarm_over(origin: Origin, url: String, clock: Arc<Clock>, stage: &str) {
++        let limits = Limits {
++            connect: Duration::from_secs(10),
++            handshake: Duration::from_secs(10),
++            response: Duration::from_secs(30),
++            ..Limits::speech()
++        };
++        let alarm = Alarm::new(vec![origin], limits);
++        alarm.engaged.store(true, Ordering::SeqCst);
++        let speech = ticket();
++        alarm
++            .player
++            .speak(&[&url], at(Some(clock)), speech.completion())
++            .unwrap();
++        thread::sleep(Duration::from_millis(100));
++        assert_eq!(speech.played(), None, "{stage}");
++        ring(&alarm.timers);
++        let due = due_pass(&alarm.timers, None);
++        alarm.pass_after_due(0, due, stage);
++        assert_eq!(speech.played(), Some(false), "{stage}");
++    }
++
++    #[test]
++    fn an_alarm_is_in_time_over_a_clock_that_does_not_answer() {
++        let home = Home::sending(address_leaf(AROUND_NOW), OK);
++        let unanswered = Arc::new(Clock::pair(Duration::from_secs(10)).unwrap().0);
++        let origin = home.origin(&usual_trust());
++        alarm_over(origin, home.url("a.wav"), unanswered, "https clock");
++        assert_eq!(home.connections(), 0);
++    }
++
++    #[test]
++    fn an_alarm_is_in_time_over_a_connect_that_hangs() {
++        let (listener, held) = full();
++        let url = format!("https://{}/api/", listener.local_addr().unwrap());
++        let origin = Origin::secure(&Site::parse(&url).unwrap(), &[], &usual_trust()).unwrap();
++        alarm_over(
++            origin,
++            format!("{url}a.wav"),
++            answering(NOW),
++            "https connect",
++        );
++        drop((listener, held));
++    }
++
++    #[test]
++    fn an_alarm_is_in_time_over_a_handshake_that_hangs() {
++        for (home, stage) in [
++            (silent(), "https handshake"),
++            (dripping(), "https dripping"),
++        ] {
++            let origin = home.origin(&usual_trust());
++            alarm_over(origin, home.url("a.wav"), answering(NOW), stage);
++            assert_eq!(home.connections(), 1);
++        }
++    }
++
++    #[test]
++    fn an_alarm_is_in_time_over_a_head_that_does_not_come() {
++        let home = Home::serving(address_leaf(AROUND_NOW), |tls, _| {
++            while tls.sock.read(&mut [0; 64]).is_ok_and(|read| read > 0) {}
++            true
++        });
++        let origin = home.origin(&usual_trust());
++        alarm_over(origin, home.url("a.wav"), answering(NOW), "https head");
++        assert_eq!(home.requests().len(), 1);
++    }
++
+     #[test]
+     fn a_ca_file_holds_readable_certificates_only() {
+         let ca = authority(CA, AROUND_NOW);
+diff --git a/agent/src/main.rs b/agent/src/main.rs
+index 0cc571e4..18b25f80 100644
+--- a/agent/src/main.rs
++++ b/agent/src/main.rs
+@@ -576,7 +576,7 @@ pub(crate) fn player_with_sink(
+     let assist = voice.clone();
+     let player = announce::Player::new(
+         sources,
+-        http_source::Limits::default(),
++        http_source::Limits::speech(),
+         sink,
+         output,
+         Box::new(move || input.as_ref().is_some_and(|voice| voice.input_open())),
+@@ -807,9 +807,11 @@ fn keep_timers(
+     let kept = if store.is_some() { "a file" } else { "memory" };
+     let sound = if chimer.is_some() { "with" } else { "without" };
+     let assist = Arc::clone(voice);
++    let commands = Arc::clone(voice);
+     let timers = timers::Timers::start(timers::Parts {
+         chimer,
+         busy: Box::new(move || assist.occupied()),
++        command: Box::new(move || commands.commanding()),
+         store,
+         limit: timers::RING_LIMIT,
+     })?;
+@@ -1381,6 +1383,21 @@ fn main() -> ExitCode {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    #[cfg(feature = "announce")]
++    #[test]
++    fn the_announce_player_gives_speech_its_time() {
++        let player = player_with_sink(
++            Vec::new(),
++            Vec::new(),
++            Box::new(announce::SoftwareSink::default()),
++            Arc::default(),
++            None,
++            false,
++        )
++        .unwrap();
++        let speech = http_source::Limits::speech();
++        assert_eq!(player.limits().response, speech.response);
++    }
+     #[test]
+     fn linux_snapshot() {
+         let mem = "MemFree:  12 kB\nMemTotal:  512000 kB\nMemAvailable:  123456 kB\n";
+diff --git a/agent/src/speech.rs b/agent/src/speech.rs
+index 5c72ffb6..9607a3e3 100644
+--- a/agent/src/speech.rs
++++ b/agent/src/speech.rs
+@@ -15,6 +15,13 @@ pub trait Speaker: Send + Sync {
+     fn healthy(&self) -> bool {
+         true
+     }
++    fn hearing(&self) -> Option<(u64, bool)> {
++        let generation = self.generation();
++        (!self.playing() && self.quiet()).then_some((generation, false))
++    }
++    fn claim(&self, _generation: u64) -> bool {
++        false
++    }
+ }
+ 
+ pub struct Ticket {
+diff --git a/agent/src/timer_state.rs b/agent/src/timer_state.rs
+index 719c0ee3..277505c2 100644
+--- a/agent/src/timer_state.rs
++++ b/agent/src/timer_state.rs
+@@ -859,6 +859,7 @@ mod tests {
+         Timers::start(Parts {
+             chimer: None,
+             busy: Box::new(|| false),
++            command: Box::new(|| false),
+             store: Some(Store::open(path).unwrap()),
+             limit: RING_LIMIT,
+         })
+diff --git a/agent/src/timers.rs b/agent/src/timers.rs
+index 8dbca44f..f153e8e6 100644
+--- a/agent/src/timers.rs
++++ b/agent/src/timers.rs
+@@ -28,6 +28,8 @@ const MAX_GONE: usize = 64;
+ const GAP: Duration = Duration::from_millis(3500);
+ const RETRY: Duration = Duration::from_millis(250);
+ const INSIST: Duration = Duration::from_secs(30);
++pub(crate) const ALARM_WAIT: Duration = Duration::from_secs(2);
++pub(crate) const SILENCE_LIMIT: Duration = Duration::from_secs(5);
+ const REFRESH: Duration = Duration::from_secs(60);
+ const CUE_LIFE: Duration = Duration::from_secs(8);
+ const ACK_LIFE: Duration = Duration::from_secs(2);
+@@ -46,9 +48,39 @@ pub struct Started {
+     pub length: Duration,
+ }
+ 
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++#[cfg_attr(not(feature = "announce"), allow(dead_code))]
++pub enum Speech {
++    None,
++    Sounding,
++    Silent(Duration),
++    Input,
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++#[cfg_attr(not(feature = "announce"), allow(dead_code))]
++pub struct Pass {
++    pub due: Instant,
++    pub held: Instant,
++}
++
++impl Pass {
++    #[cfg_attr(not(feature = "announce"), allow(dead_code))]
++    pub fn overdue(&self, quiet: Duration, now: Instant) -> bool {
++        now >= self.held + ALARM_WAIT || now >= self.due + INSIST || quiet >= SILENCE_LIMIT
++    }
++}
++
++#[derive(Debug, Clone, PartialEq, Eq)]
++pub struct Declined {
++    pub speech: Speech,
++    pub reason: String,
++}
++
+ pub trait Chimer: Send + Sync {
+-    fn chime(&self, sound: Sound, insist: bool) -> Result<Started, String>;
++    fn chime(&self, sound: Sound, insist: bool, busy: bool) -> Result<Started, Declined>;
+     fn silence(&self, id: u64);
++    fn arm(&self, _revision: u64, _pass: Option<Pass>) {}
+ }
+ 
+ pub type Busy = Box<dyn Fn() -> bool + Send + Sync>;
+@@ -500,6 +532,7 @@ impl Dismissal {
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ struct Melody {
+     since: Instant,
++    held: Instant,
+     pass: u32,
+     next: Instant,
+ }
+@@ -527,6 +560,8 @@ struct State {
+     chiming: Option<u64>,
+     turn: u64,
+     refused: bool,
++    armed: Option<Pass>,
++    revision: u64,
+     refresh: Option<Instant>,
+     closed: bool,
+     done: bool,
+@@ -562,6 +597,7 @@ impl State {
+             self.refused = false;
+             self.melody = Some(Melody {
+                 since: now,
++                held: now,
+                 pass: 0,
+                 next: now,
+             });
+@@ -574,26 +610,49 @@ impl State {
+     }
+ 
+     fn wanted(&self, now: Instant) -> Option<Call> {
+-        let (sound, insist) = match (&self.melody, &self.cue) {
++        let (sound, due) = match (&self.melody, &self.cue) {
+             (Some(melody), _) if melody.next <= now => (
+                 Sound::Finished(melody.pass),
+-                now.saturating_duration_since(melody.since) >= INSIST,
++                now.saturating_duration_since(melody.since),
+             ),
+-            (None, Some(cue)) if cue.next <= now => (cue.sound, false),
++            (None, Some(cue)) if cue.next <= now => (cue.sound, Duration::ZERO),
+             _ => return None,
+         };
+         Some(Call {
+             sound,
+-            insist,
++            insist: due >= INSIST,
+             turn: self.turn,
+         })
+     }
+ 
++    fn rearm(&mut self, now: Instant) -> Option<(u64, Option<Pass>)> {
++        let pass = self
++            .melody
++            .filter(|melody| melody.since <= now)
++            .map(|melody| Pass {
++                due: melody.since,
++                held: melody.held,
++            });
++        if pass == self.armed {
++            return None;
++        }
++        self.armed = pass;
++        self.revision += 1;
++        Some((self.revision, pass))
++    }
++
+     fn first_refusal(&mut self, call: Call) -> bool {
+         self.turn == call.turn && !std::mem::replace(&mut self.refused, true)
+     }
+ 
+-    fn sounded(&mut self, call: Call, started: Option<Started>, now: Instant) -> Option<u64> {
++    fn sounded(
++        &mut self,
++        call: Call,
++        started: Option<Started>,
++        saw: Speech,
++        held: bool,
++        now: Instant,
++    ) -> Option<u64> {
+         if self.turn != call.turn {
+             return started.map(|started| started.id);
+         }
+@@ -603,11 +662,26 @@ impl State {
+                     melody.pass = pass.saturating_add(1);
+                     melody.next = now + started.length + GAP;
+                     melody.since = melody.next;
++                    melody.held = melody.next;
+                 }
+             }
+             (Sound::Finished(_), None) => {
+                 if let Some(melody) = &mut self.melody {
++                    if held {
++                        melody.held = now;
++                    }
+                     melody.next = now + RETRY;
++                    let silent = match saw {
++                        Speech::Silent(quiet) => SILENCE_LIMIT.checked_sub(quiet),
++                        _ => None,
++                    };
++                    let ends = [
++                        Some(melody.held + ALARM_WAIT),
++                        silent.map(|left| now + left),
++                    ];
++                    for end in ends.into_iter().flatten().filter(|end| *end > now) {
++                        melody.next = melody.next.min(end);
++                    }
+                 }
+             }
+             (_, Some(_)) => self.cue = None,
+@@ -635,6 +709,7 @@ impl State {
+ pub struct Parts {
+     pub chimer: Option<Arc<dyn Chimer>>,
+     pub busy: Busy,
++    pub command: Busy,
+     pub store: Option<Store>,
+     pub limit: Duration,
+ }
+@@ -644,6 +719,7 @@ pub struct Timers {
+     changed: Condvar,
+     chimer: Option<Arc<dyn Chimer>>,
+     busy: Busy,
++    command: Busy,
+     store: Option<Store>,
+ }
+ 
+@@ -674,6 +750,8 @@ impl Timers {
+                 chiming: None,
+                 turn: 0,
+                 refused: false,
++                armed: None,
++                revision: 0,
+                 refresh: None,
+                 closed: false,
+                 done: false,
+@@ -681,6 +759,7 @@ impl Timers {
+             changed: Condvar::new(),
+             chimer: parts.chimer,
+             busy: parts.busy,
++            command: parts.command,
+             store: parts.store,
+         });
+         let worker = Arc::clone(&timers);
+@@ -706,17 +785,29 @@ impl Timers {
+             if ticked.expired > 0 {
+                 eprintln!("timers: {} rang unattended to the limit", ticked.expired);
+             }
++            if let Some(armed) = state.rearm(now) {
++                drop(state);
++                self.arm(Some(armed));
++                state = self.lock();
++                continue;
++            }
+             self.save(&mut state, now, false);
+             let wanted = state.wanted(now).filter(|_| self.chimer.is_some());
+             if let Some(call) = wanted {
+                 drop(state);
+-                let started = self.sound(call);
++                let (started, saw, held) = self.sound(call);
+                 state = self.lock();
+                 let first = started.is_err() && state.first_refusal(call);
+                 if started.is_ok() {
+                     state.refused = false;
+                 }
+-                let stale = state.sounded(call, started.as_ref().ok().copied(), Instant::now());
++                let stale = state.sounded(
++                    call,
++                    started.as_ref().ok().copied(),
++                    saw,
++                    held,
++                    Instant::now(),
++                );
+                 if first || stale.is_some() {
+                     drop(state);
+                     if let (true, Err(reason)) = (first, &started) {
+@@ -746,12 +837,31 @@ impl Timers {
+         self.changed.notify_all();
+     }
+ 
+-    fn sound(&self, call: Call) -> Result<Started, String> {
+-        let chimer = self.chimer.as_ref().ok_or("there is no output")?;
+-        if !call.insist && (self.busy)() {
+-            return Err("Assist is active".into());
++    fn sound(&self, call: Call) -> (Result<Started, String>, Speech, bool) {
++        let Some(chimer) = self.chimer.as_ref() else {
++            return (Err("there is no output".into()), Speech::None, false);
++        };
++        let busy = match call.sound {
++            Sound::Finished(_) => &self.command,
++            _ => &self.busy,
++        };
++        match chimer.chime(call.sound, call.insist, !call.insist && busy()) {
++            Ok(started) => (Ok(started), Speech::None, false),
++            Err(Declined { speech, reason }) => {
++                let held = match speech {
++                    Speech::Sounding | Speech::Input => true,
++                    Speech::Silent(_) => false,
++                    Speech::None => (self.command)(),
++                };
++                (Err(reason), speech, held)
++            }
++        }
++    }
++
++    fn arm(&self, armed: Option<(u64, Option<Pass>)>) {
++        if let (Some(chimer), Some((revision, pass))) = (&self.chimer, armed) {
++            chimer.arm(revision, pass);
+         }
+-        chimer.chime(call.sound, call.insist)
+     }
+ 
+     fn save(&self, state: &mut State, now: Instant, last: bool) {
+@@ -794,8 +904,10 @@ impl Timers {
+             state.cue(sound, CUE_LIFE, now);
+         }
+         let (running, paused, ringing) = state.book.counts();
++        let armed = state.rearm(now);
+         drop(state);
+         self.changed.notify_all();
++        self.arm(armed);
+         self.hush(hushed);
+         let verb = match kind {
+             Kind::Started => "started",
+@@ -818,8 +930,10 @@ impl Timers {
+         }
+         state.open = open;
+         let hushed = if open { None } else { state.mute() };
++        let armed = state.rearm(Instant::now());
+         drop(state);
+         self.changed.notify_all();
++        self.arm(armed);
+         self.hush(hushed);
+     }
+ 
+@@ -836,13 +950,20 @@ impl Timers {
+         if by.acknowledged() {
+             state.cue(Sound::Ack, ACK_LIFE, Instant::now());
+         }
++        let armed = state.rearm(Instant::now());
+         drop(state);
+         self.changed.notify_all();
++        self.arm(armed);
+         self.hush(hushed);
+         eprintln!("timers: {count} dismissed by {}", by.name());
+         true
+     }
+ 
++    #[cfg(all(test, feature = "announce"))]
++    pub(crate) fn pass_due(&self) -> Option<Instant> {
++        self.lock().melody.map(|melody| melody.since)
++    }
++
+     pub fn light(&self, now: Instant) -> Light {
+         let state = self.lock();
+         if state.open && !state.closed {
+@@ -867,8 +988,10 @@ impl Timers {
+         let mut state = self.lock();
+         state.closed = true;
+         let hushed = state.mute();
++        let armed = state.rearm(Instant::now());
+         drop(state);
+         self.changed.notify_all();
++        self.arm(armed);
+         self.hush(hushed);
+     }
+ 
+@@ -1273,13 +1396,19 @@ pub(crate) mod tests {
+         pub(crate) calls: Mutex<Vec<(Sound, bool)>>,
+         pub(crate) silenced: Mutex<Vec<u64>>,
+         refuse: AtomicBool,
++        saw: Mutex<Option<Speech>>,
++        armed: Mutex<Vec<(u64, Option<Pass>)>>,
+         next: AtomicU64,
+     }
+ 
+     impl Chimer for FakeChimer {
+-        fn chime(&self, sound: Sound, insist: bool) -> Result<Started, String> {
+-            if self.refuse.load(Ordering::SeqCst) {
+-                return Err("scripted".into());
++        fn chime(&self, sound: Sound, insist: bool, busy: bool) -> Result<Started, Declined> {
++            let saw = *self.saw.lock().unwrap();
++            if busy || saw.is_some() || self.refuse.load(Ordering::SeqCst) {
++                return Err(Declined {
++                    speech: saw.unwrap_or(Speech::None),
++                    reason: "scripted".into(),
++                });
+             }
+             self.calls.lock().unwrap().push((sound, insist));
+             Ok(Started {
+@@ -1291,6 +1420,10 @@ pub(crate) mod tests {
+         fn silence(&self, id: u64) {
+             self.silenced.lock().unwrap().push(id);
+         }
++
++        fn arm(&self, revision: u64, pass: Option<Pass>) {
++            self.armed.lock().unwrap().push((revision, pass));
++        }
+     }
+ 
+     impl FakeChimer {
+@@ -1313,6 +1446,7 @@ pub(crate) mod tests {
+         let timers = Timers::start(Parts {
+             chimer: Some(Arc::clone(&chimer) as Arc<dyn Chimer>),
+             busy: Box::new(|| false),
++            command: Box::new(|| false),
+             store: None,
+             limit,
+         })
+@@ -1429,6 +1563,8 @@ pub(crate) mod tests {
+             chiming: None,
+             turn: 0,
+             refused: false,
++            armed: None,
++            revision: 0,
+             refresh: None,
+             closed: false,
+             done: false,
+@@ -1451,7 +1587,10 @@ pub(crate) mod tests {
+             id: 1,
+             length: secs(3),
+         };
+-        assert_eq!(calm.sounded(first, Some(started), now), None);
++        assert_eq!(
++            calm.sounded(first, Some(started), Speech::None, false, now),
++            None
++        );
+         assert_eq!(calm.wanted(now + secs(6)), None);
+         let second = calm.wanted(now + secs(3) + GAP).unwrap();
+         assert_eq!(second.sound, Sound::Finished(1));
+@@ -1461,7 +1600,7 @@ pub(crate) mod tests {
+         while at < now + INSIST {
+             if let Some(call) = blocked.wanted(at) {
+                 assert!(!call.insist);
+-                blocked.sounded(call, None, at);
++                blocked.sounded(call, None, Speech::None, false, at);
+                 calls += 1;
+             }
+             at += Duration::from_millis(50);
+@@ -1497,13 +1636,13 @@ pub(crate) mod tests {
+         for id in 0..9 {
+             let call = state.wanted(at).unwrap();
+             assert!(!call.insist);
+-            state.sounded(call, Some(Started { id, length }), at);
++            state.sounded(call, Some(Started { id, length }), Speech::None, false, at);
+             at += length + GAP;
+         }
+         assert!(at > now + INSIST);
+         let blocked = state.wanted(at).unwrap();
+         assert!(!blocked.insist);
+-        state.sounded(blocked, None, at);
++        state.sounded(blocked, None, Speech::None, false, at);
+         assert!(!state.wanted(at + INSIST - RETRY).unwrap().insist);
+         assert!(state.wanted(at + INSIST).unwrap().insist);
+     }
+@@ -1530,7 +1669,10 @@ pub(crate) mod tests {
+             id: 9,
+             length: secs(3),
+         };
+-        assert_eq!(state.sounded(call, Some(started), now), Some(9));
++        assert_eq!(
++            state.sounded(call, Some(started), Speech::None, false, now),
++            Some(9)
++        );
+         assert_eq!(state.chiming, None);
+         state.advance(now);
+         assert_eq!(state.wanted(now + secs(60)), None);
+@@ -1544,7 +1686,7 @@ pub(crate) mod tests {
+         state.mute();
+         state.cue(Sound::Started, CUE_LIFE, now);
+         let call = state.wanted(now).unwrap();
+-        state.sounded(call, None, now);
++        state.sounded(call, None, Speech::None, false, now);
+         assert_eq!(state.next(true), Some(now + RETRY));
+         assert_eq!(state.next(false), None);
+         state.advance(now + CUE_LIFE);
+@@ -1555,6 +1697,87 @@ pub(crate) mod tests {
+         assert_eq!(state.cue, None);
+     }
+ 
++    #[test]
++    fn a_try_comes_at_the_end_of_5_s_of_silence() {
++        let now = Instant::now();
++        let mut state = state(now);
++        let call = state.wanted(now).unwrap();
++        let quiet = Speech::Silent(Duration::from_millis(4960));
++        state.sounded(call, None, quiet, false, now);
++        assert_eq!(state.next(true), Some(now + Duration::from_millis(40)));
++    }
++
++    #[test]
++    fn a_try_that_saw_speech_that_sounds_or_an_open_input_moves_the_start_of_the_2_s() {
++        let chimer = Arc::new(FakeChimer::default());
++        let timers = Timers::start(Parts {
++            chimer: Some(Arc::clone(&chimer) as Arc<dyn Chimer>),
++            busy: Box::new(|| false),
++            command: Box::new(|| false),
++            store: None,
++            limit: LIMIT,
++        })
++        .unwrap();
++        let call = Call {
++            sound: Sound::Finished(0),
++            insist: false,
++            turn: 0,
++        };
++        for (saw, held) in [
++            (Speech::Sounding, true),
++            (Speech::Input, true),
++            (Speech::Silent(Duration::ZERO), false),
++            (Speech::None, false),
++        ] {
++            *chimer.saw.lock().unwrap() = Some(saw);
++            let (_, seen, moved) = timers.sound(call);
++            assert_eq!((seen, moved), (saw, held));
++        }
++        end(&timers);
++    }
++
++    #[test]
++    fn the_deadline_is_cleared_with_the_pass_and_each_change_is_numbered() {
++        let (timers, chimer) = service(LIMIT);
++        let last = || {
++            let armed = chimer.armed.lock().unwrap();
++            armed.iter().max_by_key(|(revision, _)| *revision).copied()
++        };
++        let due = |what: &str| {
++            wait(what, || last().is_some_and(|(_, pass)| pass.is_some()));
++        };
++        let cleared = |what: &str| {
++            wait(what, || last().is_some_and(|(_, pass)| pass.is_none()));
++        };
++        *chimer.saw.lock().unwrap() = Some(Speech::Silent(Duration::ZERO));
++        timers.gate(true);
++        timers.receive(event(Kind::Finished, "a", 0));
++        due("a pass");
++        timers.gate(false);
++        cleared("a mute");
++        timers.gate(true);
++        due("a pass after the mute");
++        assert!(timers.dismiss(Dismissal::Console));
++        cleared("a dismissal");
++        timers.receive(event(Kind::Finished, "b", 0));
++        due("a pass of the next timer");
++        timers.receive(event(Kind::Cancelled, "b", 0));
++        cleared("a cancel");
++        timers.receive(event(Kind::Finished, "c", 0));
++        due("a pass before a melody");
++        *chimer.saw.lock().unwrap() = None;
++        cleared("a melody");
++        *chimer.saw.lock().unwrap() = Some(Speech::Silent(Duration::ZERO));
++        due("the next pass");
++        end(&timers);
++        cleared("a close");
++        let armed = chimer.armed.lock().unwrap();
++        let mut numbers: Vec<_> = armed.iter().map(|(revision, _)| *revision).collect();
++        numbers.sort_unstable();
++        numbers.dedup();
++        assert_eq!(numbers.len(), armed.len());
++    }
++
+     #[test]
+     fn assist_holds_the_melody_back() {
+         let chimer = Arc::new(FakeChimer::default());
+@@ -1562,7 +1785,8 @@ pub(crate) mod tests {
+         let assist = Arc::clone(&busy);
+         let timers = Timers::start(Parts {
+             chimer: Some(Arc::clone(&chimer) as Arc<dyn Chimer>),
+-            busy: Box::new(move || assist.load(Ordering::SeqCst)),
++            busy: Box::new(|| false),
++            command: Box::new(move || assist.load(Ordering::SeqCst)),
+             store: None,
+             limit: LIMIT,
+         })
+@@ -1592,6 +1816,7 @@ pub(crate) mod tests {
+         let timers = Timers::start(Parts {
+             chimer: None,
+             busy: Box::new(|| false),
++            command: Box::new(|| false),
+             store: None,
+             limit: LIMIT,
+         })
+diff --git a/agent/src/voice.rs b/agent/src/voice.rs
+index 83f8c79d..6d1b9131 100644
+--- a/agent/src/voice.rs
++++ b/agent/src/voice.rs
+@@ -945,6 +945,11 @@ impl Voice {
+         inner.phase != Phase::Idle || inner.responding
+     }
+ 
++    pub fn commanding(&self) -> bool {
++        let inner = self.lock();
++        inner.reserved() || matches!(inner.phase, Phase::AwaitingEnd { .. })
++    }
++
+     fn dismiss(&self, by: Dismissal) -> bool {
+         self.timers.get().is_some_and(|timers| timers.dismiss(by))
+     }
+@@ -1062,23 +1067,27 @@ impl Voice {
+     }
+ 
+     #[cfg(feature = "announce")]
+-    fn playing(&self) -> bool {
+-        self.speaker.get().is_some_and(|speaker| speaker.playing())
++    fn hearing(&self) -> Option<(u64, bool)> {
++        self.speaker
++            .get()
++            .map_or(Some((0, false)), |speaker| speaker.hearing())
+     }
+ 
+     #[cfg(not(feature = "announce"))]
+-    fn playing(&self) -> bool {
+-        false
++    fn hearing(&self) -> Option<(u64, bool)> {
++        Some((0, false))
+     }
+ 
+     #[cfg(feature = "announce")]
+-    fn generation(&self) -> u64 {
+-        self.speaker.get().map_or(0, |speaker| speaker.generation())
++    fn claim_speech(&self, generation: u64) -> bool {
++        self.speaker
++            .get()
++            .is_some_and(|speaker| speaker.claim(generation))
+     }
+ 
+     #[cfg(not(feature = "announce"))]
+-    fn generation(&self) -> u64 {
+-        0
++    fn claim_speech(&self, _generation: u64) -> bool {
++        false
+     }
+ 
+     #[cfg(feature = "announce")]
+@@ -1253,36 +1262,43 @@ impl Voice {
+     #[cfg_attr(not(feature = "simulated-voice-input"), allow(dead_code))]
+     pub fn listening(&self) -> Option<u64> {
+         let inner = self.lock();
+-        let generation = self.generation();
+         let ready = inner.mute() == Mute::Off
+             && inner.ring_ready()
+             && inner.owner.is_some()
+             && inner.waiting.is_none()
+             && inner.phase == Phase::Idle
+             && !inner.reconnecting()
+-            && !inner.responding
+             && self.closing().is_none()
+-            && !self.playing()
+-            && self.quiet()
+             && self.healthy();
+-        ready.then_some(inner.epoch.wrapping_add(generation))
++        let (generation, _) = self
++            .hearing()
++            .filter(|&(_, waiting)| ready && (waiting || !inner.responding))?;
++        Some(inner.epoch.wrapping_add(generation))
+     }
+ 
+     #[cfg_attr(not(feature = "simulated-voice-input"), allow(dead_code))]
+     pub fn wake(&self, epoch: u64, phrase: &'static str) -> Result<(), Refused> {
+         let inner = self.lock();
+-        if inner.waiting.is_some()
+-            || inner.responding
+-            || self.playing()
+-            || !self.quiet()
+-            || !self.healthy()
+-            || inner.epoch.wrapping_add(self.generation()) != epoch
+-        {
++        let Some((generation, waiting)) = self.hearing().filter(|&(generation, waiting)| {
++            inner.waiting.is_none()
++                && (waiting || !inner.responding)
++                && self.healthy()
++                && inner.epoch.wrapping_add(generation) == epoch
++        }) else {
+             return Err(Refused::Outdated);
+-        }
++        };
+         if self.dismiss(Dismissal::WakeWord) {
+             return Err(Refused::Dismissed);
+         }
++        if waiting {
++            self.admit(&inner, MAX_FRAMES)?;
++            if inner.phase != Phase::Idle {
++                return Err(Refused::Busy);
++            }
++            if !self.claim_speech(generation) {
++                return Err(Refused::Outdated);
++            }
++        }
+         self.begin(inner, MAX_FRAMES, Some(phrase))
+     }
+ 
+@@ -2724,6 +2740,47 @@ pub(crate) mod tests {
+         }
+     }
+ 
++    #[test]
++    fn a_live_command_is_one_of_five_phases_and_never_responding_alone() {
++        let (voice, _) = serve(timing());
++        let deadline = Instant::now() + Duration::from_secs(60);
++        for (phase, live) in [
++            (Phase::Idle, false),
++            (
++                Phase::Quieting {
++                    deadline,
++                    frames: 1,
++                },
++                true,
++            ),
++            (Phase::Starting { deadline }, true),
++            (Phase::Requested { deadline }, true),
++            (
++                Phase::Streaming {
++                    started: Instant::now(),
++                },
++                true,
++            ),
++            (Phase::AwaitingEnd { deadline }, true),
++            (Phase::Aborting, false),
++            (
++                Phase::Draining {
++                    deadline,
++                    heard: false,
++                },
++                false,
++            ),
++            (Phase::Retiring { deadline }, false),
++        ] {
++            let mut inner = voice.lock();
++            inner.phase = phase;
++            inner.responding = true;
++            drop(inner);
++            assert_eq!(voice.commanding(), live, "{}", phase.name());
++            assert!(voice.occupied());
++        }
++    }
++
+     fn full_run(voice: &Voice, client: &mut NoiseClient, frames: u32) {
+         voice.start(frames).unwrap();
+         accept(client);
+@@ -5185,6 +5242,8 @@ pub(crate) mod tests {
+             mpsc,
+         };
+ 
++        mod waiting;
++
+         const URL: &str = "http://127.0.0.1:8123/api/tts_proxy/token.wav";
+ 
+         #[derive(Default)]
+diff --git a/agent/src/voice/tests/answers/waiting.rs b/agent/src/voice/tests/answers/waiting.rs
+new file mode 100644
+index 00000000..2179a813
+--- /dev/null
++++ b/agent/src/voice/tests/answers/waiting.rs
+@@ -0,0 +1,850 @@
++use super::*;
++use crate::{
++    announce::{
++        alarm_tests::{Ear, Earpiece, due_pass, ring, side_by_side},
++        tests::patient_player,
++    },
++    http_source::{
++        Limits,
++        tests::{Script, serve_within},
++    },
++    output::{Order, Playback},
++    pcm::{Format, Sink},
++    timers::{self, Chimer, Light, Parts, RING_LIMIT, Timers},
++    wav::tests::header,
++};
++use std::sync::Condvar;
++
++const WAIT: Duration = Duration::from_secs(10);
++const PHRASE: &str = "okay nabu";
++
++#[derive(Default)]
++struct Heard {
++    writes: usize,
++    drains: usize,
++    hold_write: Option<usize>,
++    hold_drain: Option<usize>,
++    discards: usize,
++    hold_discard: bool,
++}
++
++#[derive(Default)]
++struct Speakers {
++    heard: Mutex<Heard>,
++    changed: Condvar,
++}
++
++impl Speakers {
++    fn change(&self, act: impl FnOnce(&mut Heard)) {
++        act(&mut self.heard.lock().unwrap());
++        self.changed.notify_all();
++    }
++
++    fn wait(&self, ready: impl Fn(&Heard) -> bool) {
++        let (heard, timeout) = self
++            .changed
++            .wait_timeout_while(self.heard.lock().unwrap(), WAIT, |heard| !ready(heard))
++            .unwrap();
++        drop(heard);
++        assert!(!timeout.timed_out(), "the output did not get there");
++    }
++
++    fn writes(&self) -> usize {
++        self.heard.lock().unwrap().writes
++    }
++}
++
++struct Stepped(Arc<Speakers>);
++
++impl Sink for Stepped {
++    fn begin(&mut self, _: Format) {}
++
++    fn write(&mut self, _: &[u8], cancel: &AtomicBool) -> bool {
++        self.0.change(|heard| heard.writes += 1);
++        let writes = self.0.writes();
++        self.0
++            .wait(|heard| heard.hold_write != Some(writes) || cancel.load(Ordering::SeqCst));
++        !cancel.load(Ordering::SeqCst)
++    }
++
++    fn drain(&mut self, cancel: &AtomicBool) -> bool {
++        self.0.change(|heard| heard.drains += 1);
++        let drains = self.0.heard.lock().unwrap().drains;
++        self.0
++            .wait(|heard| heard.hold_drain != Some(drains) || cancel.load(Ordering::SeqCst));
++        !cancel.load(Ordering::SeqCst)
++    }
++
++    fn discard(&mut self) {
++        self.0.change(|heard| heard.discards += 1);
++        self.0.wait(|heard| !heard.hold_discard);
++    }
++}
++
++struct Source {
++    script: Script,
++    sound: mpsc::Sender<()>,
++    asked: mpsc::Receiver<()>,
++}
++
++fn silent() -> Source {
++    let (sound, held) = mpsc::channel::<()>();
++    let (ask, asked) = mpsc::channel();
++    let script = serve_within(WAIT, move |mut stream| {
++        let _ = ask.send(());
++        if held.recv_timeout(WAIT).is_ok() {
++            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
++            let _ = stream.write_all(&header(48_000, 1, None));
++            let _ = stream.write_all(&constant(10_000, 480));
++        }
++    });
++    Source {
++        script,
++        sound,
++        asked,
++    }
++}
++
++impl Source {
++    fn url(&self) -> String {
++        url(self.script.addr)
++    }
++
++    fn asked(&self) {
++        self.asked.recv_timeout(WAIT).expect("not asked");
++    }
++
++    fn sound(&self) {
++        let _ = self.sound.send(());
++    }
++}
++
++struct Rig {
++    voice: Arc<Voice>,
++    player: Arc<Player>,
++    speakers: Arc<Speakers>,
++    client: NoiseClient,
++}
++
++fn rig(sources: &[&Source]) -> Rig {
++    let speakers = Arc::new(Speakers::default());
++    rig_with(sources, Box::new(Stepped(Arc::clone(&speakers))), speakers)
++}
++
++fn rig_with(sources: &[&Source], sink: Box<dyn Sink + Send>, speakers: Arc<Speakers>) -> Rig {
++    let origins: Vec<_> = sources.iter().map(|source| source.script.addr).collect();
++    let player = Arc::new(patient_player(&origins, sink, Limits::speech()));
++    let (voice, _, client) = counting(timing(), true, Arc::clone(&player) as Arc<dyn Speaker>);
++    Rig {
++        voice,
++        player,
++        speakers,
++        client,
++    }
++}
++
++fn until<T>(what: &str, found: impl Fn() -> Option<T>) -> T {
++    let started = Instant::now();
++    loop {
++        if let Some(found) = found() {
++            return found;
++        }
++        assert!(started.elapsed() < Duration::from_secs(3), "{what}");
++        thread::sleep(Duration::from_millis(1));
++    }
++}
++
++impl Rig {
++    fn listens(&self) -> u64 {
++        until("not listening", || self.voice.listening())
++    }
++
++    fn epoch(&self) -> u64 {
++        let epoch = self.voice.lock().epoch;
++        epoch.wrapping_add(self.player.generation())
++    }
++
++    fn deaf(&self) {
++        assert_eq!(self.voice.listening(), None);
++        assert_eq!(
++            self.voice.wake(self.epoch(), PHRASE),
++            Err(Refused::Outdated)
++        );
++    }
++
++    fn run_requested(&mut self) {
++        assert_eq!(self.client.expect(RUN_REQUEST), run_request(Some(PHRASE)));
++    }
++}
++
++fn wakes(rig: &mut Rig, source: &Source, sounded: bool) {
++    source.asked();
++    let heard = rig.listens();
++    let written = rig.speakers.writes();
++    assert_eq!(written > 0, sounded);
++    assert_eq!(rig.voice.wake(heard, PHRASE), Ok(()));
++    source.sound();
++    wait_quiet(&rig.player);
++    assert_eq!(
++        rig.speakers.writes(),
++        written,
++        "the cancelled speech sounded"
++    );
++}
++
++#[test]
++fn the_wake_word_cancels_tts_speak_that_has_no_sound_yet() {
++    let source = silent();
++    let mut rig = rig(&[&source]);
++    Playback::announce(&*rig.player, &source.url(), Order::now()).unwrap();
++    wakes(&mut rig, &source, true);
++    rig.run_requested();
++}
++
++#[test]
++fn the_wake_word_cancels_a_silent_announcement_and_reports_it() {
++    let source = silent();
++    let mut rig = rig(&[&source]);
++    announce(&mut rig.client, &source.url(), "", false);
++    wakes(&mut rig, &source, false);
++    assert!(rig.client.expect(RESPONSE_FINISHED).is_empty());
++    rig.run_requested();
++}
++
++#[test]
++fn the_wake_word_cancels_a_silent_answer_and_reports_it() {
++    let source = silent();
++    let mut rig = rig(&[&source]);
++    asked(&rig.voice, &mut rig.client);
++    tts_end(&mut rig.client, "url", source.url().as_bytes());
++    event(&mut rig.client, EVENT_RUN_END);
++    wait_phase(&rig.voice, "idle");
++    wakes(&mut rig, &source, false);
++    assert!(rig.client.expect(RESPONSE_FINISHED).is_empty());
++    rig.run_requested();
++}
++
++#[test]
++fn the_first_block_ends_listening_and_drops_what_was_heard() {
++    let source = silent();
++    let rig = rig(&[&source]);
++    rig.speakers.change(|heard| heard.hold_write = Some(1));
++    let playing = ticket();
++    rig.player
++        .speak(&[&source.url()], Order::now(), playing.completion())
++        .unwrap();
++    source.asked();
++    let heard = rig.listens();
++    source.sound();
++    rig.speakers.wait(|heard| heard.writes == 1);
++    assert_eq!(rig.voice.listening(), None);
++    assert_eq!(rig.voice.wake(heard, PHRASE), Err(Refused::Outdated));
++    assert_ne!(rig.epoch(), heard);
++    rig.deaf();
++    assert_eq!(rig.voice.status().run, 0);
++    assert_eq!(playing.played(), None);
++    rig.speakers.change(|heard| heard.hold_write = None);
++    wait_quiet(&rig.player);
++    assert_eq!(playing.played(), Some(true));
++    assert_ne!(rig.listens(), heard);
++    assert_eq!(rig.voice.wake(heard, PHRASE), Err(Refused::Outdated));
++}
++
++#[test]
++fn a_wake_word_just_before_the_first_block_keeps_the_speech_silent() {
++    let source = silent();
++    let mut rig = rig(&[&source]);
++    let playing = ticket();
++    rig.player
++        .speak(&[&source.url()], Order::now(), playing.completion())
++        .unwrap();
++    wakes(&mut rig, &source, false);
++    assert_eq!(playing.played(), Some(false));
++    rig.run_requested();
++}
++
++#[test]
++fn listening_starts_only_when_the_cue_has_drained() {
++    let source = silent();
++    let mut rig = rig(&[&source]);
++    rig.speakers.change(|heard| heard.hold_drain = Some(1));
++    Playback::announce(&*rig.player, &source.url(), Order::now()).unwrap();
++    rig.speakers.wait(|heard| heard.drains == 1);
++    rig.deaf();
++    assert_eq!(rig.voice.status().run, 0);
++    rig.speakers.change(|heard| heard.hold_drain = None);
++    wakes(&mut rig, &source, true);
++    rig.run_requested();
++}
++
++#[test]
++fn a_sound_before_the_speech_closes_listening_until_it_has_drained() {
++    let chime = silent();
++    let speech = silent();
++    let mut rig = rig(&[&chime, &speech]);
++    rig.speakers.change(|heard| heard.hold_write = Some(1));
++    announce(&mut rig.client, &speech.url(), &chime.url(), false);
++    chime.asked();
++    let before = rig.listens();
++    chime.sound();
++    rig.speakers.wait(|heard| heard.writes == 1);
++    rig.deaf();
++    assert_eq!(rig.voice.wake(before, PHRASE), Err(Refused::Outdated));
++    rig.speakers.change(|heard| {
++        heard.hold_write = None;
++        heard.hold_drain = Some(1);
++    });
++    rig.speakers.wait(|heard| heard.drains == 1);
++    rig.deaf();
++    rig.speakers.change(|heard| heard.hold_drain = None);
++    assert_ne!(rig.listens(), before);
++    wakes(&mut rig, &speech, true);
++    assert!(rig.client.expect(RESPONSE_FINISHED).is_empty());
++    rig.run_requested();
++}
++
++#[test]
++fn the_mute_keeps_listening_off_during_the_wait() {
++    let source = silent();
++    let rig = rig(&[&source]);
++    let playing = ticket();
++    rig.player
++        .speak(&[&source.url()], Order::now(), playing.completion())
++        .unwrap();
++    source.asked();
++    let heard = rig.listens();
++    for mute in [Mute::On, Mute::Unknown] {
++        rig.voice.set_mute(mute);
++        assert_eq!(rig.voice.listening(), None);
++        assert!(rig.voice.wake(heard, PHRASE).is_err());
++        assert!(rig.voice.wake(rig.epoch(), PHRASE).is_err());
++        rig.voice.set_mute(Mute::Off);
++        rig.listens();
++    }
++    assert_eq!(playing.played(), None);
++    assert_eq!(rig.voice.status().run, 0);
++    source.sound();
++    rig.speakers.wait(|heard| heard.writes > 0);
++    wait_quiet(&rig.player);
++    assert_eq!(playing.played(), Some(true));
++}
++
++#[test]
++fn new_speech_makes_an_older_wake_word_outdated() {
++    let first = silent();
++    let second = silent();
++    let rig = rig(&[&first, &second]);
++    rig.player
++        .speak(&[&first.url()], Order::now(), ticket().completion())
++        .unwrap();
++    first.asked();
++    let heard = rig.listens();
++    let playing = ticket();
++    rig.player
++        .speak(&[&second.url()], Order::now(), playing.completion())
++        .unwrap();
++    assert_eq!(rig.voice.wake(heard, PHRASE), Err(Refused::Outdated));
++    assert!(!rig.player.claim(heard));
++    assert_eq!(playing.played(), None);
++    first.sound();
++    second.sound();
++    wait_quiet(&rig.player);
++    assert_eq!(playing.played(), Some(true));
++}
++
++#[cfg(any(
++    feature = "simulated-peripherals",
++    feature = "simulated-voice-input",
++    all(feature = "ul9-button", opendot_ul9)
++))]
++#[test]
++fn the_button_ends_a_silent_answer() {
++    let source = silent();
++    let mut rig = rig(&[&source]);
++    asked(&rig.voice, &mut rig.client);
++    tts_end(&mut rig.client, "url", source.url().as_bytes());
++    event(&mut rig.client, EVENT_RUN_END);
++    wait_phase(&rig.voice, "idle");
++    source.asked();
++    rig.listens();
++    let press = rig.voice.action_press();
++    assert_eq!(rig.voice.action_release(&press), Ok(()));
++    source.sound();
++    assert!(rig.client.expect(RESPONSE_FINISHED).is_empty());
++    assert_eq!(rig.client.expect(RUN_REQUEST), run_request(None));
++    assert_eq!(rig.speakers.writes(), 0);
++}
++
++#[test]
++fn the_run_starts_while_the_server_stays_silent() {
++    let source = silent();
++    let mut rig = rig(&[&source]);
++    rig.player
++        .speak(&[&source.url()], Order::now(), ticket().completion())
++        .unwrap();
++    source.asked();
++    let heard = rig.listens();
++    let at = Instant::now();
++    assert_eq!(rig.voice.wake(heard, PHRASE), Ok(()));
++    rig.run_requested();
++    assert!(at.elapsed() < Duration::from_secs(2));
++}
++
++fn a_ringing_timer_is_dismissed_first_and_the_speech_stays() {
++    let source = silent();
++    let rig = rig(&[&source]);
++    let (timers, chimer) = timed(&rig.voice);
++    let ring = crate::timers::tests::message(3, "a", "", 0, 0, false);
++    timers.receive(crate::timers::decode(&ring).unwrap().unwrap());
++    until("the timer did not sound", || {
++        (!chimer.calls.lock().unwrap().is_empty()).then_some(())
++    });
++    rig.player
++        .speak(&[&source.url()], Order::now(), ticket().completion())
++        .unwrap();
++    source.asked();
++    let heard = rig.listens();
++    assert_eq!(rig.voice.wake(heard, PHRASE), Err(Refused::Dismissed));
++    assert!(rig.player.playing());
++}
++
++#[test]
++fn a_cue_that_replaces_waiting_speech_closes_listening() {
++    let first = silent();
++    let second = silent();
++    let rig = rig(&[&first, &second]);
++    rig.player
++        .speak(&[&first.url()], Order::now(), ticket().completion())
++        .unwrap();
++    first.asked();
++    rig.listens();
++    rig.speakers.change(|heard| heard.hold_write = Some(1));
++    Playback::announce(&*rig.player, &second.url(), Order::now()).unwrap();
++    rig.speakers.wait(|heard| heard.writes == 1);
++    rig.deaf();
++}
++
++#[test]
++fn a_claim_needs_the_wait_and_its_generation() {
++    let chime = silent();
++    let speech = silent();
++    let rig = rig(&[&chime, &speech]);
++    rig.speakers.change(|heard| heard.hold_write = Some(1));
++    let urls = [&*chime.url(), &*speech.url()];
++    rig.player
++        .speak(&urls, Order::now(), ticket().completion())
++        .unwrap();
++    chime.asked();
++    rig.listens();
++    let before = rig.player.generation();
++    chime.sound();
++    rig.speakers.wait(|heard| heard.writes == 1);
++    assert!(!rig.player.claim(rig.player.generation()));
++    rig.speakers.change(|heard| heard.hold_write = None);
++    rig.listens();
++    assert!(!rig.player.claim(before));
++    assert!(rig.player.claim(rig.player.generation()));
++}
++
++#[test]
++fn a_stopped_worker_still_at_the_output_closes_listening() {
++    let source = silent();
++    let rig = rig(&[&source]);
++    rig.speakers.change(|heard| {
++        heard.hold_write = Some(1);
++        heard.hold_discard = true;
++    });
++    rig.player
++        .speak(&[&source.url()], Order::now(), ticket().completion())
++        .unwrap();
++    source.asked();
++    source.sound();
++    rig.speakers.wait(|heard| heard.writes == 1);
++    rig.player.interrupt();
++    rig.speakers.change(|heard| heard.hold_write = None);
++    rig.speakers.wait(|heard| heard.discards == 1);
++    rig.deaf();
++    rig.speakers.change(|heard| heard.hold_discard = false);
++    wait_quiet(&rig.player);
++    rig.listens();
++}
++
++#[test]
++fn plain_media_that_sounds_closes_listening() {
++    let music = silent();
++    let rig = rig(&[&music]);
++    rig.speakers.change(|heard| heard.hold_write = Some(1));
++    Playback::play(&*rig.player, &music.url(), Order::now()).unwrap();
++    music.asked();
++    music.sound();
++    rig.speakers.wait(|heard| heard.writes == 1);
++    rig.deaf();
++    Playback::stop(&*rig.player);
++    rig.speakers.change(|heard| heard.hold_write = None);
++    wait_quiet(&rig.player);
++    rig.listens();
++}
++
++struct Ringing {
++    rig: Rig,
++    ear: Arc<Ear>,
++    timers: Arc<Timers>,
++    speech: Arc<Ticket>,
++}
++
++impl Drop for Ringing {
++    fn drop(&mut self) {
++        self.timers.close();
++        self.rig.player.close();
++    }
++}
++
++fn idle(source: &Source) -> Ringing {
++    let ear = Arc::new(Ear::default());
++    let rig = rig_with(
++        &[source],
++        Box::new(Earpiece::new(Arc::clone(&ear))),
++        Arc::new(Speakers::default()),
++    );
++    let assist = Arc::clone(&rig.voice);
++    let commands = Arc::clone(&rig.voice);
++    let timers = Timers::start(Parts {
++        chimer: Some(Arc::clone(&rig.player) as Arc<dyn Chimer>),
++        busy: Box::new(move || assist.occupied()),
++        command: Box::new(move || commands.commanding()),
++        store: None,
++        limit: RING_LIMIT,
++    })
++    .unwrap();
++    assert!(rig.voice.set_timers(Arc::clone(&timers)));
++    Ringing {
++        rig,
++        ear,
++        timers,
++        speech: ticket(),
++    }
++}
++
++fn ringing(source: &Source, cut: bool) -> Ringing {
++    let ringing = idle(source);
++    if cut {
++        ring(&ringing.timers);
++        ringing.ear.melody(0);
++    }
++    ringing.speak(source);
++    if !cut {
++        ring(&ringing.timers);
++        due_pass(&ringing.timers, None);
++    }
++    ringing
++}
++
++impl Ringing {
++    fn speak(&self, source: &Source) {
++        self.rig
++            .player
++            .speak(&[&source.url()], Order::now(), self.speech.completion())
++            .unwrap();
++        source.asked();
++    }
++
++    fn stays_off(&self) {
++        assert_eq!(self.timers.pass_due(), None);
++        assert_eq!(self.timers.light(Instant::now()), Light::None);
++        let heard = self.ear.melodies();
++        thread::sleep(Duration::from_secs(6));
++        assert_eq!(self.ear.melodies(), heard, "a further pass");
++        assert_eq!(self.speech.played(), None, "the speech did not go on");
++    }
++}
++
++fn the_wired_alarm_waits_for_a_command_and_not_for_what_is_left_of_one() {
++    let deadline = Instant::now() + Duration::from_secs(60);
++    for (phase, responding, waits) in [
++        (
++            Phase::Draining {
++                deadline,
++                heard: false,
++            },
++            false,
++            false,
++        ),
++        (Phase::Retiring { deadline }, false, false),
++        (Phase::Idle, true, false),
++        (Phase::AwaitingEnd { deadline }, false, true),
++    ] {
++        let source = silent();
++        let ear = Arc::new(Ear::default());
++        let rig = rig_with(
++            &[&source],
++            Box::new(Earpiece::new(Arc::clone(&ear))),
++            Arc::new(Speakers::default()),
++        );
++        let timers =
++            crate::keep_timers("memory", &rig.voice, Some(Arc::clone(&rig.player))).unwrap();
++        let name = phase.name();
++        let mut inner = rig.voice.lock();
++        inner.phase = phase;
++        inner.responding = responding;
++        drop(inner);
++        ring(&timers);
++        if waits {
++            thread::sleep(Duration::from_secs(1));
++            assert_eq!(ear.melodies(), 0, "{name}");
++            let mut inner = rig.voice.lock();
++            inner.phase = Phase::Idle;
++            drop(inner);
++        }
++        let left = Instant::now();
++        ear.melody(0);
++        assert!(left.elapsed() < Duration::from_secs(1), "{name}");
++        timers.close();
++        rig.player.close();
++    }
++}
++
++fn an_alarm_waits_for_a_command_and_then_at_most_2_s_for_its_answer() {
++    for delay in [Some(300), Some(3000), None] {
++        let source = silent();
++        let mut ringing = idle(&source);
++        asked(&ringing.rig.voice, &mut ringing.rig.client);
++        ring(&ringing.timers);
++        due_pass(&ringing.timers, None);
++        thread::sleep(Duration::from_secs(3));
++        assert_eq!(ringing.ear.melodies(), 0, "{delay:?}");
++        let answered = Instant::now();
++        tts_end(&mut ringing.rig.client, "url", source.url().as_bytes());
++        event(&mut ringing.rig.client, EVENT_RUN_END);
++        source.asked();
++        if let Some(delay) = delay {
++            thread::sleep(Duration::from_millis(delay));
++            source.sound();
++        }
++        let report = ringing.rig.client.expect(RESPONSE_FINISHED);
++        if delay == Some(300) {
++            assert_eq!(report, [8, 1]);
++            continue;
++        }
++        assert!(report.is_empty(), "{delay:?}");
++        let waited = ringing.ear.melody(0) - answered;
++        eprintln!(
++            "ALARM real voice, answer {delay:?}: {} ms",
++            waited.as_millis()
++        );
++        assert!(
++            waited >= Duration::from_millis(1700) && waited <= Duration::from_millis(2500),
++            "{delay:?}: {waited:?}"
++        );
++    }
++}
++
++fn a_command_dismisses_the_alarm_while_it_waits_for_the_answer() {
++    let source = silent();
++    let mut ringing = idle(&source);
++    asked(&ringing.rig.voice, &mut ringing.rig.client);
++    ring(&ringing.timers);
++    tts_end(&mut ringing.rig.client, "url", source.url().as_bytes());
++    event(&mut ringing.rig.client, EVENT_RUN_END);
++    source.asked();
++    due_pass(&ringing.timers, None);
++    assert!(ringing.timers.dismiss(Dismissal::Console));
++    thread::sleep(Duration::from_secs(3));
++    assert_eq!(ringing.ear.melodies(), 0);
++    source.sound();
++    assert_eq!(ringing.rig.client.expect(RESPONSE_FINISHED), [8, 1]);
++}
++
++fn a_first_wake_word_dismisses_the_alarm_and_a_second_one_cancels_the_speech() {
++    let source = silent();
++    let mut ringing = ringing(&source, true);
++    let heard = ringing.rig.listens();
++    assert_eq!(
++        ringing.rig.voice.wake(heard, PHRASE),
++        Err(Refused::Dismissed)
++    );
++    ringing.stays_off();
++    let heard = ringing.rig.listens();
++    assert_eq!(ringing.rig.voice.wake(heard, PHRASE), Ok(()));
++    ringing.rig.run_requested();
++    assert_eq!(ringing.speech.played(), Some(false));
++}
++
++fn the_dismiss_button_of_home_assistant_stops_the_alarm_and_not_the_speech() {
++    for (cut, muted) in [(false, false), (true, false), (false, true), (true, true)] {
++        let source = silent();
++        let ringing = ringing(&source, cut);
++        if muted {
++            ringing.rig.voice.set_mute(Mute::On);
++        }
++        let key = crate::api::fnv1_hash(timers::BUTTON_OBJECT_ID);
++        let press = Message::default().fixed32(1, key).uint(2, 0).into_bytes();
++        ringing.rig.voice.press(key, &press).unwrap();
++        ringing.rig.voice.set_mute(Mute::Off);
++        ringing.stays_off();
++    }
++}
++
++fn with_a_protected_melody(source: &Source) -> Rig {
++    let mut rig = rig(&[source]);
++    rig.speakers.change(|heard| heard.hold_write = Some(1));
++    Chimer::chime(&*rig.player, timers::Sound::Finished(0), true, false).unwrap();
++    rig.speakers.wait(|heard| heard.writes == 1);
++    rig
++}
++
++fn a_refused_message_is_reported_once_as_not_played() {
++    let source = silent();
++    let mut rig = with_a_protected_melody(&source);
++    let generation = rig.player.generation();
++    announce(&mut rig.client, &source.url(), "", false);
++    assert!(
++        rig.client.expect(RESPONSE_FINISHED).is_empty(),
++        "announcement"
++    );
++    assert!(Playback::announce(&*rig.player, &source.url(), Order::now()).is_err());
++    asked(&rig.voice, &mut rig.client);
++    event(&mut rig.client, EVENT_TTS_START);
++    tts_end(&mut rig.client, "url", source.url().as_bytes());
++    event(&mut rig.client, EVENT_RUN_END);
++    assert!(rig.client.expect(RESPONSE_FINISHED).is_empty(), "answer");
++    assert_eq!(rig.player.generation(), generation);
++    rig.speakers.change(|heard| heard.hold_write = None);
++    wait_quiet(&rig.player);
++    assert!(
++        rig.client.is_quiet(Duration::from_millis(500)),
++        "a second report"
++    );
++    announce(&mut rig.client, &source.url(), "", false);
++    source.asked();
++    source.sound();
++    assert_eq!(rig.client.expect(RESPONSE_FINISHED), [8, 1]);
++}
++
++#[test]
++fn alarm_cases_with_the_voice_that_wait_in_real_time() {
++    #[allow(unused_mut)]
++    let mut cases: Vec<(&str, fn())> = vec![
++        (
++            "a_refused_message_is_reported_once_as_not_played",
++            a_refused_message_is_reported_once_as_not_played,
++        ),
++        (
++            "a_first_wake_word_dismisses_the_alarm_and_a_second_one_cancels_the_speech",
++            a_first_wake_word_dismisses_the_alarm_and_a_second_one_cancels_the_speech,
++        ),
++        (
++            "the_dismiss_button_of_home_assistant_stops_the_alarm_and_not_the_speech",
++            the_dismiss_button_of_home_assistant_stops_the_alarm_and_not_the_speech,
++        ),
++        (
++            "an_alarm_waits_for_a_command_and_then_at_most_2_s_for_its_answer",
++            an_alarm_waits_for_a_command_and_then_at_most_2_s_for_its_answer,
++        ),
++        (
++            "a_command_dismisses_the_alarm_while_it_waits_for_the_answer",
++            a_command_dismisses_the_alarm_while_it_waits_for_the_answer,
++        ),
++        (
++            "the_wired_alarm_waits_for_a_command_and_not_for_what_is_left_of_one",
++            the_wired_alarm_waits_for_a_command_and_not_for_what_is_left_of_one,
++        ),
++        (
++            "a_ringing_timer_is_dismissed_first_and_the_speech_stays",
++            a_ringing_timer_is_dismissed_first_and_the_speech_stays,
++        ),
++    ];
++    #[cfg(any(
++        feature = "simulated-peripherals",
++        feature = "simulated-voice-input",
++        all(feature = "ul9-button", opendot_ul9)
++    ))]
++    cases.extend([
++        (
++            "the_button_stops_the_alarm_and_not_the_speech",
++            action::the_button_stops_the_alarm_and_not_the_speech as fn(),
++        ),
++        (
++            "a_muted_press_is_refused_and_the_alarm_is_silent_until_the_mute_ends",
++            action::a_muted_press_is_refused_and_the_alarm_is_silent_until_the_mute_ends as fn(),
++        ),
++    ]);
++    side_by_side(&cases);
++}
++
++#[cfg(any(
++    feature = "simulated-peripherals",
++    feature = "simulated-voice-input",
++    all(feature = "ul9-button", opendot_ul9)
++))]
++mod action {
++    use super::*;
++
++    pub(super) fn the_button_stops_the_alarm_and_not_the_speech() {
++        for cut in [false, true] {
++            let source = silent();
++            let ringing = ringing(&source, cut);
++            let press = ringing.rig.voice.action_press();
++            assert_eq!(
++                ringing.rig.voice.action_release(&press),
++                Err(Refused::Dismissed),
++                "{cut}"
++            );
++            ringing.stays_off();
++        }
++    }
++
++    #[derive(Clone, Copy, Debug)]
++    enum Muted {
++        Before,
++        Waiting,
++        Cut,
++        Sounding,
++    }
++
++    pub(super) fn a_muted_press_is_refused_and_the_alarm_is_silent_until_the_mute_ends() {
++        for case in [Muted::Before, Muted::Waiting, Muted::Cut, Muted::Sounding] {
++            let source = silent();
++            let ringing = match case {
++                Muted::Before => {
++                    let ringing = idle(&source);
++                    ringing.rig.voice.set_mute(Mute::On);
++                    ringing.speak(&source);
++                    ring(&ringing.timers);
++                    ringing
++                }
++                Muted::Waiting | Muted::Cut => {
++                    let ringing = ringing(&source, matches!(case, Muted::Cut));
++                    ringing.rig.voice.set_mute(Mute::On);
++                    ringing
++                }
++                Muted::Sounding => {
++                    let ringing = idle(&source);
++                    ring(&ringing.timers);
++                    ringing.ear.melody(0);
++                    ringing.rig.voice.set_mute(Mute::On);
++                    ringing.speak(&source);
++                    ringing
++                }
++            };
++            assert_eq!(ringing.timers.pass_due(), None, "{case:?}");
++            assert_eq!(ringing.timers.light(Instant::now()), Light::None);
++            let press = ringing.rig.voice.action_press();
++            assert_eq!(
++                ringing.rig.voice.action_release(&press),
++                Err(Refused::Muted),
++                "{case:?}"
++            );
++            assert_eq!(ringing.speech.played(), None);
++            let heard = ringing.ear.melodies();
++            thread::sleep(Duration::from_secs(3));
++            assert_eq!(ringing.ear.melodies(), heard, "{case:?}");
++            ringing.rig.voice.set_mute(Mute::Off);
++            let due = due_pass(&ringing.timers, None);
++            assert!(ringing.ear.melody(heard) - due <= Duration::from_millis(2500));
++            assert!(matches!(
++                ringing.timers.light(Instant::now()),
++                Light::Ringing(_)
++            ));
++        }
++    }
++}
+diff --git a/docs/announcements.md b/docs/announcements.md
+index f3e42040..a53beb3f 100644
+--- a/docs/announcements.md
++++ b/docs/announcements.md
+@@ -79,7 +79,7 @@ The voice input has priority, so that the agent never plays into a listening mic
+ - a run that starts, from the console or a button, ends the announcement first (`interrupted by the voice input`); plain media is only paused;
+ - while a run is starting, requested or streaming, an announcement is refused (`the voice input is open`), and plain media waits until the run and its answer are over;
+ - once the input is closed and the satellite only waits for the end of the answer, announcements are accepted.
+-- the [wake word](wake-word.md) is not listened for while an announcement, an answer or plain media sounds, so the agent does not hear itself; a button or the console can still interrupt.
++- the [wake word](wake-word.md) is not listened for while an announcement, an answer or plain media sounds, so the agent does not hear itself; a button or the console can still interrupt. While an announcement or an answer still waits for its next sound and the output has drained, the wake word is listened for.
+ 
+ **The start waits for the output.** Ending a job does not release the output: `playing` turns false at once, but the job's worker thread may still write, drain or discard, and a replaced or cancelled worker waits for the one before it. The player therefore also reports `quiet`, true when the count of active and reserved workers reaches zero, counting those of replaced and cancelled jobs, and plain media has released the output, and a run starts in this order:
+ 1. A start (console, button, wake word) checks what does not need the input (the agent is not stopping, the mute state, the ring, the length, a subscribed client, no active run). If the player is not quiet it interrupts the playback.
+@@ -88,7 +88,7 @@ The voice input has priority, so that the agent never plays into a listening mic
+ 4. A stop, a mute, a stopping agent, a lost ring, a new announcement, a disconnect or an unsubscribe while it waits ends the run idle at once and the source is never opened, also when the playback ends a moment later. The report for an interrupted answer or announcement (message 120, not played) is still sent first.
+ 5. Without playback, or with a quiet player, nothing changes: the input is opened in `start`, a closed input is refused as `the input is not open`, and the player is interrupted as before. While workers are still alive the input cannot be probed without opening it, so a start with a closed input is accepted and ends idle (`not started, the input is not open`) once they are gone.
+ 
+-The wake word is held back by `quiet` as well as by `playing`: it is not listened for, and a wake word heard before the workers were gone is outdated. Every announcement or speech the player accepts, and every start or continuation of plain media at the output, also counts up a generation of the player, and the token that the voice satellite hands to the wake word listener is the sum of its own epoch and that generation. A wake word that was heard before a playback came and went, even one that began and ended between two hearings, finds a different token and is outdated, because the audio it was decided on may hold the sound of that playback.
++The wake word is held back by `quiet` as well as by `playing`: it is not listened for, and a wake word heard before the workers were gone is outdated. The one exception is speech without sound. Once the cue or the sound before it has drained, and at once when there is none, the player says that the output waits, and the wake word is listened for. In practice it works about 3 s after an audible chime, 1.6 s of silence at the end of the chime plus about 1.5 s until the [detector](wake-word.md) starts, and hardly at all in a shorter wait. That ends in the same step in which the next block of speech starts, which also counts up the generation. A wake word accepted before that step takes the pending speech away, so it never sounds; an announcement or answer is then reported as not played. If the input closes at that moment, the speech is lost and no run starts. Every announcement or speech the player accepts, and every start or continuation of plain media at the output, also counts up a generation of the player, and the token that the voice satellite hands to the wake word listener is the sum of its own epoch and that generation. A wake word that was heard before a playback came and went, even one that began and ended between two hearings, finds a different token and is outdated, because the audio it was decided on may hold the sound of that playback.
+ 
+ When the agent stops (SIGTERM or SIGINT, [voice-satellite.md](voice-satellite.md#stopping-the-agent)), the running announcement or spoken answer ends first (`stopped`) and every later one is refused (`the agent is stopping`, for the voice satellite `the agent stops`), also the answer of a command that is already complete. Message 120 then says not played. Otherwise an announcement would go on, or a new one start, for up to 2.75 s while the agent waits for the client to end the run. The signal thread requests cancellation, closes voice and waits for both. It joins playback workers under the [shutdown deadline](voice-satellite.md#stopping-the-agent).
+ 
+@@ -278,10 +278,11 @@ These are the limits for announcements and answers. Plain media has [its own](me
+ | Limit | Value |
+ |---|---|
+ | connect | 3 s |
+-| response header | 10 s from the request, at most 8 KiB, status line and headers |
+-| stall | 5 s without a byte once the body has started |
+-| `https`: time from Home Assistant | 5 s, before the connection |
+-| `https`: TLS handshake | 5 s in total, also when data drips in; the response header has its 10 s after that |
++| first sound | 30 s for the request up to the first block: clock, connect, TLS handshake, response head and WAV header included, so a speech engine that cannot stream has time to finish |
++| response header | at most 8 KiB, status line and headers |
++| stall | 5 s without a byte once the first block has arrived |
++| `https`: time from Home Assistant | 5 s, before the connection; it counts towards the 30 s for the first sound |
++| `https`: TLS handshake | 5 s in total, also when data drips in; it counts towards the 30 s for the first sound |
+ | chunk size line | 256 bytes |
+ | WAV header before the data chunk | 64 KiB, other chunks are skipped without buffering |
+ | memory per announcement | one 4 KiB PCM block, a scaled piece of 5 ms, one 1 KiB read buffer, the cue (15 KiB, shared) |
+@@ -421,6 +422,7 @@ With Home Assistant the first decoded block came 35–52 ms after the command (d
+ - HTTPS on a physical Echo. TLS timing and memory use on the device remain unmeasured. The [x86 and ARM checks](assist-https.md) used standalone builds and a temporary CA. The [image and CA import checks](agent-image-https.md) cover the optional Buildroot profile. On-device provisioning remains open.
+ - Renewal of certificates, and revocation.
+ - Continued conversation (`assist_satellite.start_conversation`, or an answer that asks back).
+-- A long answer whose speech engine needs more than 10 s for the first sound: it fails with the limit above. The limit is the same for all sources.
++- A long answer whose speech engine needs more than 30 s for the first sound: it fails with the limit above. Home Assistant itself waits 300 s. The limit is the same for all sources. While the agent waits, plain media stays paused. The wake word ends the wait, once a spoken cue or chime has drained. The Action button ends it too, but not while the microphones are muted. `media_stop` and new `tts.speak` speech end it. The console `stop` ends only a spoken answer or an `assist_satellite` announcement, not `tts.speak`. Home Assistant refuses a second `assist_satellite` announcement while one is pending.
++- **Known limit: a timer alarm and slow speech.** A due alarm waits at most 2 s for speech without sound, counted from the later of the time it is due and the last moment a live command without speech, an open microphone or sounding speech held it back. Speech that needs longer for its first sound loses: the alarm replaces it and it is not heard. Speech whose first sound comes after more than 5 s sounds, and an alarm that becomes due while it sounds waits for it, up to 30 s from the time due. See [timers-alarms.md](timers-alarms.md#known-limit-speech-and-the-alarm).
+ - Ducking and a second stream at the same time. Plain media [pauses and continues](media-player.md) instead.
+ - The `core` job in `voice-input.yml` runs `synthetic`, `announcements` and a separate `output-failure` build. The Core checks for spoken answers, DL2 conversion, media and HTTPS remain manual.
+diff --git a/docs/home-assistant.md b/docs/home-assistant.md
+index 9eabd672..aebb70a6 100644
+--- a/docs/home-assistant.md
++++ b/docs/home-assistant.md
+@@ -25,7 +25,7 @@ These are the default build's service options.
+ | `--mdns` | none | advertise the API over mDNS with the IPv4 address of this interface ([mDNS](#mdns)); needs `--encryption-key-file` and a `--listen` address others can reach |
+ | `--mdns-listen` | `0.0.0.0:5353` | UDP address of the mDNS responder (tests put it on loopback) |
+ | `--voice` | off | `synthetic` turns on the voice satellite with generated test audio; needs `--encryption-key-file` ([voice-satellite.md](voice-satellite.md)) |
+-| `--timers` | off | `memory` or a state file: keeps the timers of Assist; needs `--voice` ([timers-alarms.md](timers-alarms.md)) |
++| `--timers` | off | `memory` or a state file: keeps the timers of Assist; needs `--voice`. Read the known limit in [timers-alarms.md](timers-alarms.md) before switching it on |
+ | `--sensors` | off | sysfs root to read the CPU temperature, the light channels, the thermistors and the accelerometer from, `/sys` on an Echo ([Sensors](#sensors)); sets the accelerometer to 100 Hz |
+ | `--room-temperature` | none | calibration of the room temperature for this unit ([sensors-ha-entities.md](sensors-ha-entities.md#options)); needs `--sensors` |
+ | `--proc` | `/proc` | where the room temperature gets the uptime and the playback state from, and `--diagnostics` the memory and the Wi-Fi signal (tests); needs `--sensors` or `--diagnostics` |
+diff --git a/docs/satellite.md b/docs/satellite.md
+index 5e9d7628..f33261d4 100644
+--- a/docs/satellite.md
++++ b/docs/satellite.md
+@@ -59,7 +59,7 @@ The feature `satellite-ring` (it implies `satellite` and the ring writer, not `u
+ | A finished timer rings | violet, breathing ([timers-alarms.md](timers-alarms.md#ring)) |
+ | The last 15 minutes of a timer | violet countdown |
+ 
+-The priority is muted, listening, thinking, error, speaking, ringing timer, countdown, idle. The two timer scenes need `--timers`, which the service does not pass yet. A new run replaces the error scene. Every scene is dark unless the mute switch is off, and a Mute press releases the ring at once. Only a failed run is an error. A Mute press, a stop or an announcement is not. `opendot-peripherals simulate --voice` accepts `speaking` and `error` as well.
++The priority is muted, listening, thinking, error, speaking, ringing timer, countdown, idle. The two timer scenes need `--timers`, which the service does not pass by itself; `/etc/opendot/satellite.args` can add it ([timers-alarms.md](timers-alarms.md)). A new run replaces the error scene. Every scene is dark unless the mute switch is off, and a Mute press releases the ring at once. Only a failed run is an error. A Mute press, a stop or an announcement is not. `opendot-peripherals simulate --voice` accepts `speaking` and `error` as well.
+ 
+ Nothing waits for the ring: audio and the mute path never depend on a transfer.
+ 
+diff --git a/docs/timers-alarms.md b/docs/timers-alarms.md
+index cb53a05a..e790be6d 100644
+--- a/docs/timers-alarms.md
++++ b/docs/timers-alarms.md
+@@ -15,7 +15,9 @@ opendot-agent serve --encryption-key-file KEY --voice ul9 --timers /data/opendot
+ | `--timers FILE` | also saves them in this file ([State file](#state-file)); an unusable path is logged and the timers work in memory. A value without a file name, such as `/`, is an error and the agent does not start |
+ | `--playback-disabled` | takes no value and wins over `--announce-source`: no player is built, so there is no sound of any kind, and timers still count, light the ring and can be dismissed |
+ 
+-`--timers` needs `--voice`. Sounds need a build with an output (`announce`) and `--announce-source`. Without them the agent logs `without sounds` and a finished timer shows on the ring only. The service of the image, which runs `serve` with the `satellite` feature, does not pass `--timers`, and `serve-ul9` has no timers.
++`--timers` needs `--voice`. Sounds need a build with an output (`announce`) and `--announce-source`. Without them the agent logs `without sounds` and a finished timer shows on the ring only. The service of the image, which runs `serve` with the `satellite` feature, does not pass `--timers` by itself, but the optional `/etc/opendot/satellite.args` ([satellite.md](satellite.md#extra-arguments)) can add it. `serve-ul9` has no timers.
++
++**Before any image switches timers on,** two changes have to be merged: speech is fetched first and takes the output only with its first sound, so that no alarm is delayed and no speech is lost; and a wake word no longer dismisses a timer that nobody has noticed. Until then see the [known limits](#known-limit-speech-and-the-alarm).
+ 
+ There are no wall-clock alarms ("wake me at seven"). Home Assistant 2026.12.2 has no such message for a satellite. In this document an alarm is the ringing of a finished timer.
+ 
+@@ -75,9 +77,33 @@ What happens when the output is in use:
+ | Playing or active | Cue | Finished melody |
+ |---|---|---|
+ | media that sounds | dropped after 8 s (acknowledge: 2 s) | fades the media out and plays. The media goes on where it stopped when the timer is dismissed within four minutes. After that it ends and its queue is dropped, so nothing starts by itself when a timer that nobody dismisses stops after 5 minutes. Media that the user had paused stays paused and can still go on ([media-player.md](media-player.md)) |
+-| a spoken answer, an announcement or an Assist run | waits as above | waits up to 30 s from the time the pass is due, then replaces the speech |
++| a spoken answer, an announcement or an Assist run | waits for the whole run and for the sound, as above | waits up to 30 s from the time the pass is due, then replaces the speech. Speech without sound gets 2 s ([speech and the alarm](#known-limit-speech-and-the-alarm)) |
+ | an open voice input | never | never, also after 30 s |
+ 
++### Known limit: speech and the alarm
++
++Two rules hold for a due alarm:
++
++1. A due alarm waits at most 2 s for speech without sound, counted from the later of the time it is due and the last moment a live command without speech, an open microphone or sounding speech held it back. It then starts within 2.5 s of that moment. Silent messages and the agent's own cue never move that moment. After 30 s from the time due, only an open microphone holds the alarm.
++2. New speech cuts a ringing melody. The next pass follows rule 1.
++
++In detail:
++
++- The alarm replaces silent speech at the first of: 2 s after that moment, 30 s after the time due, or the first try from the time due on at which this speech has been silent for 5 s without a break. A try is made at the end of the 2 s and at the end of the 5 s. Silence counts from when the speech was accepted or from the end of its last sound.
++- From that same moment silent speech cannot begin to sound any more, even before the alarm has taken the output. It is then reported as not played.
++- The melody waits for a live command: one that the agent is starting, streaming or waiting for the end of. It can start while a command is being aborted or cleared away, when the microphone source is gone and a late answer is dropped, and while a failed announcement still waits to be reported. The short cues wait for those too.
++- The melody has one player worker of its own beside the two that speech, cues and media share, so speech that is still ending cannot keep it out.
++- A chime that Home Assistant sends ahead of a message is real speech and holds the alarm while it sounds. The message behind it is silent again once the chime has ended, and gets about 2 s.
++- The 30 s belong to each pass, not to the timer. New speech cuts the melody of an alarm that has rung for more than 30 s, and the next pass has its own time due and its own 30 s.
++- Muting and unmuting starts a new pass with a new time due. A second timer that ends changes nothing.
++
++Known limits:
++
++- Speech that needs more than about 2 s for its first sound loses to a due alarm: it is not heard, and an announcement or answer is reported as not played.
++- After a command the alarm can start up to 2.5 s after the command's last step.
++- Speech whose first sound comes after more than 5 s sounds. An alarm that becomes due while it sounds waits for it as for any other speech, up to 30 s from the time due.
++- While speech waits for its first sound, the wake word can also dismiss a timer that has ended and not sounded yet. Then no command starts and the speech goes on waiting.
++
+ ## Mute
+ 
+ The microphone mute switch is the privacy state of the device, and OpenDot treats it as "no lights, no sounds of its own". While it is on, or its state is unknown, a timer makes no sound and no light, and one that already sounds stops at once. The timers go on counting. A timer that ends meanwhile stays pending and rings after the unmute if its five minutes are not over.
+@@ -91,7 +117,7 @@ One dismissal silences every timer that rings and leaves the running ones alone.
+ | Way | Works |
+ |---|---|
+ | Action button | with the mute off. The press only silences and starts no Assist run. If a run is active, the first press ends that run |
+-| wake word | with the mute off and Home Assistant connected, in the pauses of the melody, because the input is closed while the output plays |
++| wake word | with the mute off and Home Assistant connected, in the pauses of the melody, because the input is closed while the output plays, and while speech has no sound yet ([known limit](#known-limit-speech-and-the-alarm)) |
+ | console `dismiss` or `stop` | always |
+ | the button **Dismiss ringing timers and alarms** in Home Assistant | always, also while the microphones are muted, without a sound. It does nothing if nothing rings. This version has no wall-clock alarms, so what it silences are finished timers |
+ | cancelling the timer in Home Assistant | for this one timer |
+@@ -176,6 +202,6 @@ With the wake word model and a speech sample, one of the ignored tests, `the_wak
+ 
+ Each of these needs its own review.
+ 
+-1. **The service.** The launcher does not pass `--timers`. It may pass `--timers /data/opendot/timers.json` only when `$RUN/data-state` is `persistent`, otherwise `--timers memory`, and the agent must be able to write in that 0700 directory. `opendot-data-save` does not fit, because it accepts a fixed list of names.
++1. **The service.** The launcher does not pass `--timers` by itself. It may pass `--timers /data/opendot/timers.json` only when `$RUN/data-state` is `persistent`, otherwise `--timers memory`, and the agent must be able to write in that 0700 directory. `opendot-data-save` does not fit, because it accepts a fixed list of names.
+ 2. **Top tap.** The [accelerometer](accelerometer.md) detects taps. A new `Dismissal` for it is treated like the Action button (`needs_notice`), and a tap that silences does nothing else.
+ 3. **The speaker.** With `--output speaker` the sounds pass through its `Sink` and ceiling. `--playback-disabled` builds no player, and without the device tree property `opendot,playback-enabled` the kernel refuses every speaker PCM, so each of them forbids the sounds by itself. No timer sound has been played on an Echo.
