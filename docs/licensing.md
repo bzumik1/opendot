@@ -86,7 +86,7 @@ Lab binaries that never leave the machine are not distributed, so they are not a
 
 ## Licences in the repository
 
-[LICENSES/](../LICENSES) has the text for every identifier used in a file, in `REUSE.toml` or in a `Cargo.toml`, taken from the [SPDX list](https://github.com/spdx/license-list-data) 3.27.0. `tools/check-repo.py` fails when one is missing. The texts there show which licences occur; [LICENSE-MIT](../LICENSE-MIT) and [LICENSE-APACHE](../LICENSE-APACHE) are the ones that license OpenDot's own code.
+[LICENSES/](../LICENSES) has the text for every identifier used in a file, in `REUSE.toml` or in a `Cargo.toml`, taken from the [SPDX list](https://github.com/spdx/license-list-data) 3.27.0. `tools/check-repo.py` fails when one is missing. The texts there show which licences occur; [LICENSE-MIT](../LICENSE-MIT) and [LICENSE-APACHE](../LICENSE-APACHE) are the ones that license OpenDot's own code. [CDLA-Permissive-2.0](../LICENSES/CDLA-Permissive-2.0.txt) is there for the certificate list in the agent and is an unchanged copy of the file in the package `webpki-roots` 1.0.12.
 
 ### Own crates
 
@@ -184,7 +184,7 @@ Three points to know:
 
 - `ring` is the only package in an agent that forces Apache-2.0 on the binary. Its ISC part needs its own notice.
 - `unicode-ident` adds Unicode-3.0, but only the compiler uses it.
-- `webpki-roots` is the list of Mozilla's public certificate authorities and is under a data licence, CDLA-Permissive-2.0, which asks that its text goes with the data. The image notices hold it. The supply-chain policy accepts it for this one package only.
+- `webpki-roots` is the list of Mozilla's public certificate authorities and is under a data licence, CDLA-Permissive-2.0, which asks that its text goes with the data. The image notices and [LICENSES/](../LICENSES/CDLA-Permissive-2.0.txt) hold it. The supply-chain policy accepts it as an exception for version 1.0.12 of this one package only and does not allow the licence in general: another version, or another package under it, is an open finding until it has been reviewed. [Which certificates are trusted](announcements.md#which-certificates-are-trusted) says when the list is used.
 - The notices for the agent and the observer come from the packages that Cargo really compiled ([agent-notices.md](agent-notices.md)), not from this table.
 
 `tools/accel` and `tools/player-loop` have only `libc`, and `tools/room-temp`, `tools/micprobe` and `tools/acoustic-emi-diag` have no registry package (the tests of `tools/room-temp` bring `libc`). To make the table again, run `cargo metadata --locked --format-version 1` in the root, `bootctl-ubi`, `bootctl-ubi/pair`, `tools/accel`, `tools/room-temp`, `tools/micprobe` and `tools/player-loop`, and read `name`, `version` and `license`. [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) can refuse a new licence in CI.

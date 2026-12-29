@@ -10,7 +10,7 @@ How OpenDot speaks an answer while the language model still writes it, sends the
 | 1 | speaking while the answer is still written | built and [simulated](#stage-1-1); not yet on an Echo |
 | 2 | wake word audio for the second opinion | built in [wake word v2](wake-word-ha-nextgen.md), off by default; [simulated](#stage-2-1) with the real Voice Support app; not yet on an Echo |
 | 3 | follow-up without a wake word | built, off by default, and [simulated](#stage-3-1); not yet on an Echo |
-| 4 | answers without HTTPS | [compared](answers-without-https.md) and [decided](#stage-4): the device picks HTTPS or the encrypted connection. The [connection way](announcements.md#answers-over-the-connection) and the [choice by itself](announcements.md#which-way-an-answer-takes) (`--answer-way auto`, the default) are built and simulated, not yet on an Echo |
+| 4 | answers without HTTPS | [compared](answers-without-https.md) and [decided](#stage-4): the device picks HTTPS or the encrypted connection. The [connection way](announcements.md#answers-over-the-connection) and the [choice by itself](announcements.md#which-way-an-answer-takes) (`--answer-way auto`, the default) are built and [simulated](#stage-4-1), not yet on an Echo |
 | 5 | interrupting an answer with the wake word | built in `t3-hp/aec-engine`; here only [what it must respect](#stage-5) |
 
 ## What the protocol gives
@@ -80,9 +80,9 @@ The real Voice Support app runs in a container beside an unchanged Home Assistan
 Plain HTTP to another machine stays refused. It is never the fallback.
 
 1. **The way belongs to a connection, not to an answer.** Home Assistant reads whether a device wants the sound (`SPEAKER`) when the device connects, and from then on makes every answer in 16 kHz, also the one behind the address. So a change of the way needs a short reconnection. It happens only when nothing runs, sounds or rings, and not more often than once in 10 minutes towards HTTPS. Towards the connection way it does not wait.
-2. **The address comes from Home Assistant**, in the first `RUN_START` or `TTS_END` after a start, on the encrypted connection. The device keeps its host and port in memory only. The first answer after a start therefore takes the connection way.
+2. **The address comes from Home Assistant**, on the encrypted connection: in the `RUN_START` or `TTS_END` of an answer, and, while no usable address is known, in an announcement or a media command. The device keeps its host and port in memory only. The first answer after a start therefore takes the connection way, unless an announcement named the address before. A sound that arrives while its address is still being checked waits for the check, at most 8 s.
 3. **An address is used only after a check** of name, connection and certificate, with the time from Home Assistant as today and without sending a request or a token. Trusted are the public certificate authorities built into the agent or, if given, the home's own (`--announce-ca`). The check is repeated at every connection and every 5 minutes, so that a failure is mostly found before an answer needs the address.
-4. **An answer that HTTPS loses stays lost.** If the address fails between two checks, Home Assistant has no second way for that one answer: it is reported as not played, or ends where it broke off, and the next one takes the connection way. Avoiding this would mean 16 kHz for every answer in every home.
+4. **An answer that HTTPS loses stays lost.** If the address fails between two checks, Home Assistant has no second way for that one answer: it is reported as not played, or ends where it broke off, and the next one takes the connection way. Avoiding this would mean 16 kHz for every answer in every home. HTTPS is then left alone for 10 minutes, and twice as long after each further failure in a row, up to a day, so an address that passes the check but never delivers costs fewer and fewer answers.
 5. **On the connection way the device decides when an answer is over.** Sound counts only between Home Assistant's start and end of the stream of the current run. The microphone stays closed until the last sample is out, although Home Assistant shows the satellite as *idle* about 0.4 s earlier. What Home Assistant still sends after a stop is thrown away.
 6. The options for a fixed address stay as they are, for a home with its own certificate authority. An option chooses one way for good, for tests and for whoever wants it. Without any option the device picks.
 7. A sensor in Home Assistant and the log say in plain words which way is in use and, if HTTPS was tried and refused, why.
@@ -213,6 +213,31 @@ The three cases need an app that fails within the few seconds of a command. The 
 **The wake word right after an answer.** A recorded word that starts 0.4 s or more after the end of an answer starts a run, after a whole answer and after one that started early (at 0.4, 0.7, 1.0 and 1.5 s, one try each). One that starts 0.1 s after it is missed both times, because the detector begins anew after every sound of the Echo ([limits](wake-word.md#limits)). A user who answers at once without a follow-up has to say it again.
 
 Not shown: media that was playing before the answer, a room, and how the ring looks on an Echo.
+
+### Stage 4
+
+28 and 29 December 2026. **Simulated**: Home Assistant 2026.12.2 in a container without a network, a debug build of the agent on x86-64, stand-ins for the model and the speech engine, and certificates made for the test. How the device chooses is in [announcements.md](announcements.md#which-way-an-answer-takes).
+
+| Home Assistant's address | What the device did |
+|---|---|
+| `https`, certificate of a public-style authority under an intermediate one | first answer over the connection, then HTTPS, with the early start |
+| `https`, self-signed, unknown authority, wrong name or expired | connection; the sensor names the reason |
+| `https` with a name that is not found, a closed port, or a port that never answers | connection; the sensor names the reason |
+| plain `http` | connection; nothing is requested from the plain address |
+| `https` that breaks before or in an answer | that answer is lost or cut and reported, the next one comes over the connection, later HTTPS is used again |
+| `https` behind a proxy that gives status 502 three times in a row | HTTPS left alone for 17.3, 33.3 and 61.3 s, with the 10 minutes shortened to 15 s for the test |
+| an announcement as the very first thing after a start, over `https` | played whole, after the check |
+| an announcement with a refused certificate | not played; sensor and log say why |
+| a speech engine that fails or stays silent for 14 s, over `https` | that answer is reported as not played; the device stays on HTTPS without a new connection |
+| `https` that breaks while a second title waits in the queue | change to the connection; the title is fetched after it and plays whole |
+| `https` that breaks while media is paused | change to the connection; the media goes on from the same download |
+
+- Apart from the answers marked above and the first one after a change to a refused address, every answer was compared with what the speech engine made: less than 1 ms lost, nothing doubled or changed. A timer ran throughout and was kept.
+- **A change of the way** made the satellite unavailable for 6 to 8 ms (3 changes each way).
+- **Over the connection** the first sound came 142.6 ms after `TTS_END` (median of 20), and the agent's memory stayed at 6.5 MiB over an answer of almost 5 minutes. The early start is missing, as [decided](#stage-4).
+- Two independent reviews of the choice were made. The first found an HTTPS address that would have cost one answer every 10 minutes for ever, `https` announcements refused without a reason after every start, and paused media that kept the device on a broken way. The second found titles in the queue that failed after a change of the way, and small cases in which the reason was missing or wrong. All are fixed. One finding was declined: [status 404 still counts as a failure of HTTPS](announcements.md#which-way-an-answer-takes).
+
+**Known limits.** A server that completes TLS and then never answers looks like a slow model, so the device stays on HTTPS and reports those answers as not played. Announcements in a home without HTTPS still do not play and [say so](announcements.md#an-announcement-without-a-working-https-address). Real certificates, a real router with name lookup, and Wi-Fi were not part of the test.
 
 ## Other branches
 
