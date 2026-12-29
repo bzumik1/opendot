@@ -500,6 +500,43 @@ fn adopt_running_fallback_needs_operator_and_confirmation() {
 }
 
 #[test]
+fn adoption_preserves_records_with_unknown_flags() {
+    for (active, running, running_build) in
+        [(Slot::A, Slot::B, build(2)), (Slot::B, Slot::A, build(1))]
+    {
+        let mut s = store(4, active);
+        for bytes in &mut s.lebs {
+            bytes[13] |= 8;
+            let crc = bootctl::crc::crc32(&bytes[..60]);
+            bytes[60..64].copy_from_slice(&crc.to_le_bytes());
+        }
+        let before = s.lebs.clone();
+        let fb = info(running, BootReason::Fallback, 4);
+        let ok = OperatorApproval { boot_id: id(3) };
+        let system = common::running(&fb, &id(3), running_build);
+        let seen = Proof {
+            health: common::health(&system, common::epoch()),
+            remote: common::remote_with(&system, common::epoch(), &mut s),
+        };
+        assert_eq!(
+            refused(common::adopt_running(
+                &mut s,
+                &fb,
+                &id(3),
+                &ok,
+                &seen,
+                running_build,
+                5
+            )),
+            Refusal::Record(record::RecordError::UnknownFlags)
+        );
+        assert!(changes(&s).is_empty());
+        assert_eq!(s.lebs, before);
+        assert_eq!(s.lebs[0], s.lebs[1]);
+    }
+}
+
+#[test]
 fn recreate_only_when_both_copies_are_readable_and_invalid() {
     let boot = info(Slot::A, BootReason::NoRecord, 0);
     let mut s = store(6, Slot::A);

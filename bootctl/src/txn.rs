@@ -367,12 +367,18 @@ fn readable(store: &mut dyn RecordStore) -> Result<Snapshot, TxnError> {
     Ok(snap)
 }
 
-fn writable(store: &mut dyn RecordStore) -> Result<(Snapshot, Record), TxnError> {
+fn agreed(store: &mut dyn RecordStore) -> Result<(Snapshot, Record), TxnError> {
     let snap = readable(store)?;
     let rec = *snap.newest().ok_or(Refusal::NoValidRecord)?;
     if !snap.consistent() {
         return Err(Refusal::RecordsDiverge.into());
     }
+    Ok((snap, rec))
+}
+
+fn writable(store: &mut dyn RecordStore) -> Result<(Snapshot, Record), TxnError> {
+    let (snap, rec) = agreed(store)?;
+    rec.validate().map_err(Refusal::Record)?;
     Ok((snap, rec))
 }
 
@@ -657,7 +663,6 @@ fn disable_target(
         require_build(&rec, boot.slot, build)?;
     }
     if !rec.is_bootable(target) {
-        rec.validate().map_err(Refusal::Record)?;
         return Ok(InactiveSlotLease {
             boot: *boot,
             raw: snap.newest_raw().ok_or(Refusal::NoValidRecord)?.to_vec(),
@@ -770,7 +775,7 @@ pub fn settle_trial(
     if !boot.trial || boot.reason != BootReason::Trial {
         return Err(Refusal::NotAnUpdateTrial.into());
     }
-    let (_, rec) = writable(store)?;
+    let (_, rec) = agreed(store)?;
     if rec.active != boot.slot {
         return Err(Refusal::NotCommitted.into());
     }

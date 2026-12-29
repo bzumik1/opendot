@@ -25,7 +25,7 @@
 
 Every write goes through one routine: the new record is written to the older or invalid copy first (LEB 1 when both are equal), read back and compared byte for byte, then the other copy the same way, and finally both copies are read again and must be identical and equal to what was written. Any error stops at once; the result is reported as uncertain, and the caller reads the record again and repairs before anything else. The untouched copy still holds the previous record, so the newest valid record is always the old or the new one.
 
-All writing transactions except the two repair paths refuse (`Refusal`, nothing written) when a copy cannot be read, when no copy is valid, or when the two copies differ.
+All writing transactions except the two repair paths refuse (`Refusal`, nothing written) when a copy cannot be read, when no copy is valid, or when the two copies differ. `begin_update`, `begin_verified_update`, the lease's `recheck`, `mark_installed`, `authorize_trial`, `commit_trial`, `adopt_running` and both repair paths during an update trial also refuse a record with unknown flag bits (`Refusal::Record(UnknownFlags)`, nothing written). `settle_trial` accepts one: it writes no record, and a refusal would only let the time limit reset a committed trial. `recreate` refuses it as a valid record that is present, and `repair` outside update trials copies its bytes unchanged, unknown bits included.
 
 | Transaction | When | Writes |
 |---|---|---|

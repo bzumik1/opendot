@@ -669,6 +669,21 @@ fn only_the_running_committed_trial_is_settled() {
     settle(SEQ + 1, &trial_boot(), &mut link).unwrap();
 }
 
+#[test]
+fn unknown_flags_do_not_stop_a_committed_trial_from_being_settled() {
+    let mut link = Link::new(confirmed_board("settle-flags", &trial_boot()));
+    let mut raw = record(SEQ + 1, Slot::B, [build(1), build(2)])
+        .encode()
+        .unwrap();
+    raw[13] |= 8;
+    let crc = bootctl::crc::crc32(&raw[..60]);
+    raw[60..64].copy_from_slice(&crc.to_le_bytes());
+    let mut store = MemStore::with_copies(raw.clone(), raw.clone());
+    txn::settle_trial(&mut store, &running(), &mut link).unwrap();
+    assert_eq!(link.sent("committed"), 1);
+    assert_eq!(store.lebs, [raw.clone(), raw]);
+}
+
 fn messenger(board: &Board, name: &str) -> UnixDatagram {
     let own = format!("opendot/test/bound/{}/{name}", std::process::id());
     let socket = UnixDatagram::bind_addr(&SocketAddr::from_abstract_name(own).unwrap()).unwrap();

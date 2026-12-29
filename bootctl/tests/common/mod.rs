@@ -298,7 +298,11 @@ pub fn remote_at(running: &RunningSystem, now: Instant) -> RemoteConfirmation {
     remote_with(running, now, &mut store)
 }
 
-fn remote_with(running: &RunningSystem, now: Instant, store: &mut MemStore) -> RemoteConfirmation {
+pub fn remote_with(
+    running: &RunningSystem,
+    now: Instant,
+    store: &mut MemStore,
+) -> RemoteConfirmation {
     let mut confirmer = Confirmer::new(device_key(1), controller_key().verifying_key());
     let record = Snapshot::load(store);
     let statement = confirmer.statement(running, &record, [7; 32], now).unwrap();
