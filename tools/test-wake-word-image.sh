@@ -72,16 +72,25 @@ check 'run none' "an image without a model passes as none"
 check 'refused stock "wrong type, size or mode"' "a missing stock model is refused"
 check 'refused other "must be none, stock or local"' "another kind is refused"
 STOP=usr/share/opendot/stop-word/stop.tflite
+STOP_SHA=b5a18c4ad681a89950dfade31011e1631bdcb333e93c84519a1a63ff4f071146
+STOP_MANIFEST_SHA=bd13aeb1b83852649dc4fb6135cb160ff68716d14612b06f6a405342c57447aa
+stop_provenance() {
+    printf '{\n"sha256": "%s",\n"manifest": {"url": "x/stop.json", "sha256": "%s"}\n}\n' "$1" "$2" > "$root/$NOTICES/stop-PROVENANCE.json"
+}
 stop_image() {
     image okay_nabu stock true
     mkdir -p "$root/${STOP%/*}"
     echo synthetic > "$root/$STOP"
-    echo provenance > "$root/$NOTICES/stop-PROVENANCE.json"
+    stop_provenance "$STOP_SHA" "$STOP_MANIFEST_SHA"
     chmod 644 "$root/$STOP" "$root/$NOTICES/stop-PROVENANCE.json"
 }
 stop_image
 check 'refused stock "wrong stop model"' "a stop model that is not the pinned one is refused"
 check 'refused none "unexpected $STOP"' "an image without the satellite holds no stop model"
+stop_provenance "$STOP_MANIFEST_SHA" "$STOP_MANIFEST_SHA"
+check 'refused stock "does not name the pinned stop model and manifest"' "a stop provenance with another model hash is refused"
+stop_provenance "$STOP_SHA" "$STOP_SHA"
+check 'refused stock "does not name the pinned stop model and manifest"' "a stop provenance with another manifest hash is refused"
 rm "$root/$NOTICES/stop-PROVENANCE.json"
 check 'refused stock "wrong type, size or mode for $NOTICES/stop-PROVENANCE.json"' "a stop model without its provenance is refused"
 stop_image
@@ -94,7 +103,7 @@ if [ -s "${OPENDOT_TEST_STOP_MODEL:-}" ]; then
     image local local false
     mkdir -p "$root/${STOP%/*}"
     cp "$OPENDOT_TEST_STOP_MODEL" "$root/$STOP"
-    echo provenance > "$root/$NOTICES/stop-PROVENANCE.json"
+    stop_provenance "$STOP_SHA" "$STOP_MANIFEST_SHA"
     chmod 644 "$root/$STOP" "$root/$NOTICES/stop-PROVENANCE.json"
     check 'run local' "the pinned stop model passes beside the wake word model"
 fi

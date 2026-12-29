@@ -32,7 +32,12 @@ if [ -e "$root/$stop" ] || [ -L "$root/$stop" ]; then
         [ ! -L "$root/$f" ] && [ -f "$root/$f" ] && [ -s "$root/$f" ] &&
             [ "$(stat -c %a "$root/$f")" = 644 ] || fail "wrong type, size or mode for $f"
     done
-    [ "$(digest "$stop")" = b5a18c4ad681a89950dfade31011e1631bdcb333e93c84519a1a63ff4f071146 ] || fail "wrong stop model"
+    stop_sha=b5a18c4ad681a89950dfade31011e1631bdcb333e93c84519a1a63ff4f071146
+    stop_manifest_sha=bd13aeb1b83852649dc4fb6135cb160ff68716d14612b06f6a405342c57447aa
+    for line in "\"sha256\": \"$stop_sha\"" "stop.json\", \"sha256\": \"$stop_manifest_sha\""; do
+        grep -Fq "$line" "$root/$stop_provenance" || fail "the provenance does not name the pinned stop model and manifest"
+    done
+    [ "$(digest "$stop")" = "$stop_sha" ] || fail "wrong stop model"
 else
     absent "$stop_provenance"
 fi

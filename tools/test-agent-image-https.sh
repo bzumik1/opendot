@@ -2203,10 +2203,16 @@ for arguments in "--local" "--local x" "--other x" "--okay-nabu" "a b"; do
 done
 
 rm -f "$WORK/curl.urls"
+mkdir "$WORK/stop-out"
+for file in stop.tflite.part stop.json.part stop-PROVENANCE.json.part; do
+	ln -s "$WORK/wake-target" "$WORK/stop-out/$file"
+done
 PATH=$WORK/wake-stub:$PATH "$SHELL_UNDER_TEST" "$REAL_WAKE" --stop "$WORK/stop-out" > "$WORK/wake.log" 2>&1
 status=$?
 check 'status_zero && [ "$(cat "$WORK/curl.urls" | tr "\n" " ")" = "https://github.com/OHF-Voice/micro-wake-word/releases/download/stop/stop.tflite https://github.com/OHF-Voice/micro-wake-word/releases/download/stop/stop.json " ]' "wake-word-models: --stop fetches only the stop model and its manifest from the release"
 check 'python3 -I -c "import json, sys; d = json.load(open(sys.argv[1])); assert d[\"kind\"] == \"stop\" and d[\"license\"] == \"Apache-2.0\" and d[\"sha256\"] == sys.argv[2]" "$WORK/stop-out/stop-PROVENANCE.json" "$STOP_PIN"' "wake-word-models: --stop writes the provenance with the pinned hash"
+check '[ "$(cat "$WORK/wake-target")" = target ] && [ -z "$(find "$WORK/stop-out" -name ".wake-word-models.*")" ]' "wake-word-models: --stop writes through no planted partial file and leaves no scratch directory"
+check 'grep -Fq "\"sha256\": \"$STOP_PIN\"" "$WORK/stop-out/stop-PROVENANCE.json" && grep -Fq "stop.json\", \"sha256\": \"bd13aeb1b83852649dc4fb6135cb160ff68716d14612b06f6a405342c57447aa\"" "$WORK/stop-out/stop-PROVENANCE.json"' "wake-word-models: the provenance has the two lines that the image check reads"
 check '[ ! -e "$WORK/stop-out/PROVENANCE.json" ] && grep -q "non-commercial" "$WORK/wake.log"' "wake-word-models: --stop leaves the wake word provenance alone and names the training data terms"
 PATH=$WORK/wake-bad:$PATH "$SHELL_UNDER_TEST" "$REAL_WAKE" --stop "$WORK/stop-bad" > /dev/null 2>&1
 status=$?
