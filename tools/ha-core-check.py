@@ -56,6 +56,7 @@ ENTITIES = {
     "wake_word",
     "wake_word_2",
 }
+WAKE_WORD_STATES = {"wake_word": "unavailable", "wake_word_2": "unavailable"}
 PLAYER_ENTITIES = {"0/media_player/Announcer", "0/binary_sensor/Output problem"}
 CONFIGURATION = """\
 homeassistant:
@@ -223,6 +224,12 @@ async def notice(hass, expected, label):
     await until(lambda: hass.states.is_state(entity, expected), f"{label}: Voice notice is {expected}")
 
 
+def wake_word_select(hass, entry):
+    items = entity_registry.async_entries_for_config_entry(entity_registry.async_get(hass), entry.entry_id)
+    [entity_id] = [item.entity_id for item in items if item.unique_id.endswith("-wake_word")]
+    return entity_id
+
+
 async def check_entities(hass, entry):
     registry = entity_registry.async_get(hass)
 
@@ -243,9 +250,9 @@ async def check_entities(hass, entry):
         say(f"  entity: {entity_id} = {state.state if state else item.disabled_by} ({item.unique_id})")
     kinds = {item.unique_id.removeprefix(MAC).strip("-/"): entity_id for entity_id, item in found.items()}
     check(kinds.keys() == ENTITIES, f"the entities are exactly {', '.join(sorted(ENTITIES))}")
-    check(
-        all(hass.states.get(kinds[name]).state == "unavailable" for name in ("wake_word", "wake_word_2")),
-        "the wake word selects are unavailable, the agent has no wake word",
+    await until(
+        lambda: all(hass.states.is_state(kinds[name], state) for name, state in WAKE_WORD_STATES.items()),
+        f"the wake word selects are {', '.join(WAKE_WORD_STATES.values())}",
     )
     check(found[kinds[NOTICE]].entity_category == "diagnostic", "Voice notice is a diagnostic")
     hass.data["opendot_test_notice"] = kinds[NOTICE]

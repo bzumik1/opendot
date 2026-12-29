@@ -1867,6 +1867,7 @@ case "$1" in
 	shift
 	mkdir -p "$2"
 	[ -e "@WORK@/wake.nopin" ] || printf 'sha256=%064d\nname=okay_nabu_open\nphrase=Okay Nabu\ncutoff=230\n' 7 > "$2/PIN"
+	[ ! -e "@WORK@/wake.paired" ] || cat "@WORK@/wake.paired" >> "$2/PIN"
 	;;
 *) exit 2 ;;
 esac
@@ -2027,12 +2028,22 @@ check 'status_zero && [ "$(cat "$WORK/target/$LOCAL_MODEL")" = "model bytes" ] &
 check 'grep -q "^--local $WORK/emptylocal/wake-word-local $WORK/cargo-build/opendot-satellite/wake-word-local$" "$WORK/wake.calls" && [ "$(wc -l < "$WORK/wake.calls")" -eq 1 ]' "satellite: a local model comes only from the local directory"
 check '[ "$(cat "$WORK/target/$NOTICE_DIR/local-NOTICE")" = "notice bytes" ] && [ "$(cat "$WORK/target/$NOTICE_DIR/local-LICENSE")" = "licence bytes" ] && [ "$(cat "$WORK/target/$NOTICE_DIR/local-PROVENANCE.json")" = "provenance bytes" ]' "satellite: a local model brings its own notices"
 check '[ "$(ul9_env OPENDOT_WAKE_WORD_PIN_SHA256)" = "$(printf %064d 7)" ] && [ "$(ul9_env OPENDOT_WAKE_WORD_PIN_NAME)" = okay_nabu_open ] && [ "$(ul9_env OPENDOT_WAKE_WORD_PIN_PHRASE)" = "Okay Nabu" ] && [ "$(ul9_env OPENDOT_WAKE_WORD_PIN_CUTOFF)" = 230 ]' "satellite: the agent is built with the pin of the local model"
+check '[ "$(grep -c "^OPENDOT_WAKE_WORD_PIN_" "$WORK/ul9.env")" -eq 4 ]' "satellite: a local model without a paired cutoff pins none"
 check '! grep -q OPENDOT_WAKE_WORD_PIN "$WORK/cargo.env"' "satellite: the default agent gets no pin"
 KEEP_TARGET=1
 post_satellite_toolchain 1
 status=$?
 KEEP_TARGET=
 check 'status_zero && [ -f "$WORK/target/$SAT_MODEL" ] && [ ! -e "$WORK/target/$LOCAL_MODEL" ] && [ ! -e "$WORK/target/$NOTICE_DIR/local-NOTICE" ]' "satellite: going back to the stock model removes the local one"
+echo paired=170 > "$WORK/wake.paired"
+post_satellite_toolchain 1 OPENDOT_WAKE_WORD=local
+status=$?
+check 'status_zero && [ "$(ul9_env OPENDOT_WAKE_WORD_PIN_PAIRED)" = 170 ] && [ "$(ul9_env OPENDOT_WAKE_WORD_PIN_CUTOFF)" = 230 ]' "satellite: the agent is built with the paired cutoff of the local model"
+echo paired= > "$WORK/wake.paired"
+post_satellite_toolchain 1 OPENDOT_WAKE_WORD=local
+status=$?
+check 'status_nonzero && [ ! -e "$WORK/target/$LOCAL_MODEL" ] && [ ! -e "$WORK/target/$SAT_MODEL" ]' "satellite: an empty paired cutoff stops the build"
+rm -f "${WORK:?}/wake.paired"
 for marker in fail nomodel nolicense nonotice noprovenance nopin; do
 	: > "$WORK/wake.$marker"
 	post_satellite_toolchain 1 OPENDOT_WAKE_WORD=local

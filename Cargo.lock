@@ -442,6 +442,7 @@ dependencies = [
  "opendot-speaker-dsp",
  "opendot-ultrasound-presence",
  "rustls",
+ "sha2",
  "snow",
  "voice-input",
  "wake-word",

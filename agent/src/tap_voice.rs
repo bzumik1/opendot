@@ -43,6 +43,10 @@ impl AudioSource for TapSource {
             voice_input::Capture::Lost => Captures::Lost,
         }
     }
+
+    fn queued(&self) -> u32 {
+        (self.0.queued() / FRAME_SAMPLES) as u32
+    }
 }
 
 pub(crate) fn read(path: &Path, limit: usize) -> Result<Vec<u8>, String> {

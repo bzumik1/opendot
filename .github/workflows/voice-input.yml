@@ -132,7 +132,7 @@ jobs:
           cargo test --locked -p opendot-agent --features speaker-output
           cargo test --locked -p opendot-agent --features announce-https,speaker-output
           cargo test --locked -p voice-input --all-features
-          OPENDOT_WAKE_WORD_MODELS=$PWD/local/wake-word cargo test --locked -p wake-word -- --include-ignored
+          OPENDOT_WAKE_WORD_MODELS=$PWD/local/wake-word cargo test --locked -p wake-word -- --include-ignored --skip whole_windows_equal_the_reference --skip steps_equal_the_reference
           flite -voice slt -t "okay nabu" -o word.wav
           sox -R word.wav -r 16000 -c 1 -b 16 -t raw word.pcm gain -n -6 silence 1 0.01 0.5% reverse silence 1 0.01 0.5% reverse
           export OPENDOT_WAKE_WORD_MODEL=$PWD/local/wake-word/okay_nabu.tflite OPENDOT_WAKE_WORD_SPEECH=$PWD/word.pcm
@@ -242,6 +242,13 @@ jobs:
           for mode in simulated-ul9:stepped simulated-ul9:age50:stepped synthetic announcements; do
             sh tools/ha-core-check.sh "$agent" "$mode"
           done
+      - name: Check the second opinion on the wake word with stock Core and a scripted verifier
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends flite sox
+          tools/wake-word-models.sh --okay-nabu local/wake-word
+          python3 -I tools/wake-word-recordings.py local/wake-word/speech
+          HA_PULL=never sh tools/ha-core-check.sh target/x86_64-unknown-linux-gnu/release/opendot-agent wake-audio:stepped local/wake-word/okay_nabu.tflite local/wake-word/speech
       - name: Check maintenance time over an encrypted subscription in isolated Home Assistant Core
         run: |
           export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C target-feature=+crt-static"

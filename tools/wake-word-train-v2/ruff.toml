@@ -1,0 +1,6 @@
+target-version = "py312"
+line-length = 100
+src = ["."]
+
+[lint]
+select = ["E", "F", "W", "B", "UP", "C4", "SIM"]

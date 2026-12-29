@@ -15,6 +15,7 @@ stop) check=ha-core-stop-check.py ;;
 answers | flite) check=ha-core-answer-check.py ;;
 wake-light | wake-light:stepped | wake-light:age50 | wake-light:age50:stepped | wake-light-gap | wake-light-gap:stepped | wake-light-answer | wake-light-answer:stepped | wake-light-feedback | wake-light-feedback:stepped | wake-light-reconnect | wake-light-loss) check=ha-core-light-check.py ;;
 wake | wake:stepped | wake:age50 | wake:age50:stepped) check=ha-core-wake-check.py ;;
+wake-audio | wake-audio:stepped) check=ha-core-wake-audio-check.py ;;
 wake-media | wake-media:stepped) check=ha-core-wake-media-check.py ;;
 simulated-ul9 | simulated-ul9:stepped | simulated-ul9:age50 | simulated-ul9:age50:stepped) check=ha-core-input-check.py ;;
 simulated-lp5036 | simulated-is31fl3246) check=ha-core-output-check.py ;;
@@ -33,7 +34,7 @@ esac
 if [ $# -lt 1 ] || [ $# -gt $most ] || [ ! -f "$1" ] || [ -z "$check" ] ||
 	{ [ $most = 4 ] && { [ ! -f "${3:-}" ] || [ ! -d "${4:-}" ]; }; }; then
 	echo "usage: $0 STATIC_X86_64_AGENT [synthetic|announcements|output-failure|answers|flite|stall|loss|reconnect|stop|simulated-ul9|simulated-ul9:stepped|simulated-ul9:age50|simulated-ul9:age50:stepped|simulated-lp5036|simulated-is31fl3246|simulated-dl2|simulated-dl2:control|media|player|timers|timers-unattended|https]" >&2
-	echo "       $0 STATIC_X86_64_AGENT wake-light|wake-light:stepped|wake-light:age50|wake-light:age50:stepped|wake-light-gap|wake-light-gap:stepped|wake-light-answer|wake-light-answer:stepped|wake-light-feedback|wake-light-feedback:stepped|wake-light-reconnect|wake-light-loss|wake|wake:stepped|wake:age50|wake:age50:stepped|wake-media|wake-media:stepped|satellite|satellite-soak MODEL RECORDINGS" >&2
+	echo "       $0 STATIC_X86_64_AGENT wake-light|wake-light:stepped|wake-light:age50|wake-light:age50:stepped|wake-light-gap|wake-light-gap:stepped|wake-light-answer|wake-light-answer:stepped|wake-light-feedback|wake-light-feedback:stepped|wake-light-reconnect|wake-light-loss|wake|wake:stepped|wake:age50|wake:age50:stepped|wake-audio|wake-audio:stepped|wake-media|wake-media:stepped|satellite|satellite-soak MODEL RECORDINGS" >&2
 	echo "       HA_SOAK_MINUTES=N sets the length of satellite-soak, default 30" >&2
 	exit 2
 fi
@@ -71,6 +72,11 @@ satellite*)
 	satellite-soak) set -- "$1" /model /recordings --minutes "${HA_SOAK_MINUTES:-30}" ;;
 	*) set -- "$1" /model /recordings ;;
 	esac
+	;;
+wake-audio*)
+	model=$(realpath "$3")
+	recordings=$(realpath "$4")
+	set -- "$1" /model /recordings --source "simulated-ul9${source#wake-audio}"
 	;;
 wake-media*)
 	model=$(realpath "$3")

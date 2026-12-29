@@ -4,22 +4,28 @@ use std::process::ExitCode;
 use std::time::Instant;
 use std::{env, fs};
 
-use wake_word::{CHANNELS, Detector, Frontend, Known, SAMPLE_RATE, STEP};
+use wake_word::{CHANNELS, Detector, Frontend, Known, MAX_MODEL, SAMPLE_RATE, STEP, Stream};
 
 const MAX_CLIP: usize = 4 * 3600 * SAMPLE_RATE;
-const USAGE: &str = "opendot-wake-harness features | detect MODEL SHA256 CUTOFF";
+const USAGE: &str = "opendot-wake-harness features | load | detect MODEL SHA256 CUTOFF";
 
-fn clip(input: &mut impl Read) -> Result<Option<Vec<i16>>, String> {
+fn size(input: &mut impl Read) -> Result<Option<usize>, String> {
     let mut size = [0; 4];
     let mut filled = 0;
     while filled < size.len() {
         match input.read(&mut size[filled..]).map_err(text)? {
             0 if filled == 0 => return Ok(None),
-            0 => return Err("a clip length is cut off".into()),
+            0 => return Err("a length is cut off".into()),
             count => filled += count,
         }
     }
-    let size = u32::from_le_bytes(size) as usize;
+    Ok(Some(u32::from_le_bytes(size) as usize))
+}
+
+fn clip(input: &mut impl Read) -> Result<Option<Vec<i16>>, String> {
+    let Some(size) = size(input)? else {
+        return Ok(None);
+    };
     if size > MAX_CLIP {
         return Err(format!("a clip of {size} samples is too long"));
     }
@@ -55,6 +61,25 @@ fn features(input: &mut impl Read, output: &mut impl Write) -> Result<(), String
         }
         output.write_all(&count.to_le_bytes()).map_err(text)?;
         output.write_all(&rows).map_err(text)?;
+    }
+    output.flush().map_err(text)
+}
+
+fn load(input: &mut impl Read, output: &mut impl Write) -> Result<(), String> {
+    while let Some(size) = size(input)? {
+        if size > 2 * MAX_MODEL {
+            return Err(format!("a model of {size} bytes is too long"));
+        }
+        let mut data = vec![0; size];
+        input
+            .read_exact(&mut data)
+            .map_err(|_| "a model is cut off")?;
+        let answer = match Stream::parse(&data) {
+            _ if size > MAX_MODEL => "the wake word model is too large".into(),
+            Ok(_) => "loaded".into(),
+            Err(reason) => reason,
+        };
+        writeln!(output, "{answer}").map_err(text)?;
     }
     output.flush().map_err(text)
 }
@@ -114,6 +139,7 @@ fn run(arguments: &[String]) -> Result<(), String> {
     let mut output = io::BufWriter::new(io::stdout().lock());
     match arguments {
         [command] if command == "features" => features(&mut input, &mut output),
+        [command] if command == "load" => load(&mut input, &mut output),
         [command, model, sha256, cutoff] if command == "detect" => {
             let cutoff = cutoff
                 .parse()
@@ -196,6 +222,31 @@ mod tests {
                 .unwrap_err()
                 .contains("too long")
         );
+    }
+
+    #[test]
+    fn each_model_gets_an_answer() {
+        let mut data = Vec::new();
+        for model in [&b"no model"[..], &vec![0; MAX_MODEL + 1]] {
+            data.extend((model.len() as u32).to_le_bytes());
+            data.extend(model);
+        }
+        let mut output = Vec::new();
+        load(&mut &data[..], &mut output).unwrap();
+        let answers = String::from_utf8(output).unwrap();
+        let answers: Vec<_> = answers.lines().collect();
+        assert_eq!(
+            answers,
+            [
+                "not a TensorFlow Lite model",
+                "the wake word model is too large"
+            ]
+        );
+        for cut in [2, 6] {
+            assert!(load(&mut &data[..cut], &mut Vec::new()).is_err());
+        }
+        let long = ((2 * MAX_MODEL + 1) as u32).to_le_bytes();
+        assert!(load(&mut &long[..], &mut Vec::new()).is_err());
     }
 
     #[test]

@@ -83,6 +83,10 @@ class Bench:
             len(self.calls) <= count + 1 and len(core.new_runs(self.hass, runs)) == 1,
             f"{label}: Home Assistant ran one pipeline",
         )
+        check(
+            [len(self.agent.since(mark, f"wake: {line}")) for line in ("not listening", "run ")] == [1, 1],
+            f"{label}: the log says that the detector stopped and started the run",
+        )
 
     async def handed_over(self, name):
         label = f"the wake word, {name}"

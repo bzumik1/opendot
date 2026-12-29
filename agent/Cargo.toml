@@ -43,3 +43,5 @@ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(opendot_aloop)', 'cfg(open
 [dev-dependencies]
 opendot-bootctl = { path = "../bootctl" }
 opendot-bootctl-ubi = { path = "../bootctl-ubi" }
+sha2 = { version = "0.11", default-features = false }
+wake-word = { path = "../wake-word", features = ["evaluate"] }

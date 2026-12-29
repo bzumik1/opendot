@@ -41,6 +41,20 @@ def call(binary, arguments, clips):
     return result.stdout
 
 
+def load(binary, models):
+    parts = []
+    for data in models:
+        parts += [struct.pack("<I", len(data)), data]
+    result = subprocess.run(
+        [binary, "load"], input=b"".join(parts), capture_output=True, check=False
+    )
+    if result.returncode:
+        raise Refused(result.stderr.decode(errors="replace").strip()[:500])
+    answers = result.stdout.decode().splitlines()
+    require(len(answers) == len(models), "the harness did not answer for every model")
+    return answers
+
+
 def features(binary, clips):
     data = call(binary, ["features"], clips)
     rows = []

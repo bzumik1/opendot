@@ -118,6 +118,7 @@ jobs:
         run: |
           python3 -IB tools/mute_log_check_test.py
           python3 -IB tools/mute_irq_check_test.py
+          python3 -IB tools/wake_word_first_run_test.py
           cargo build --locked -p opendot-agent
           sh tools/test-bench-supervise.sh "$PWD/target/debug/opendot-agent"
   wifi-recover:

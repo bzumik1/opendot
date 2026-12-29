@@ -68,6 +68,8 @@ These are listed in `corpora.json` with their evidence. An entry that names one 
 | Sam, the non-binary voice; Piper `sam` | Apache-2.0 | the repository also has audio of other speakers, described only as publicly available, and the voice card does not say which files were used |
 | Alba speech corpus; Piper `alba` | CC BY 4.0 and a condition | the record adds "Any use derogatory to the voice talent is prohibited." |
 
+A small pilot on 22 December 2026, before the list was final, used two of these voices: `alba` for test phrases and `sam` for training phrases. Its model failed, is not used and is not in the repository; no later training, validation or test data of a model has either voice.
+
 ### Rules of the validator
 
 `python3 -I tools/wake-word-train/run.py check` reads the manifest, the trainer list and the recipe. Every other command does the same before it starts. It refuses:
@@ -182,7 +184,7 @@ The export must be a TensorFlow Lite file of at most 256 KiB with
 
 ## Measuring
 
-`tools/wake-word-train/harness` is a small program around the crate `wake-word`. It gives each clip to a fresh detector in steps of 10 ms and prints when it fired. The crate's feature `evaluate` lets it load a model that is not pinned; the SHA-256 is still required and checked. The agent never enables the feature, and CI builds it without.
+`tools/wake-word-train/harness` is a small program around the crate `wake-word`. Its command `load` takes models and answers for each whether the shipping loader accepts it, and if not why; the tests use it. For a measurement it gives each clip to a fresh detector in steps of 10 ms and prints when it fired. The crate's feature `evaluate` lets it load a model that is not pinned; the SHA-256 is still required and checked. The agent never enables the feature, and CI builds it without.
 
 | Number | Meaning | Limit |
 |---|---|---|
@@ -274,7 +276,44 @@ So another host may get other bytes with rates close to these. Compare the diges
 OPENDOT_SATELLITE=1 OPENDOT_WAKE_WORD=local tools/build-image.sh
 ```
 
-The build takes the bundle from `local/wake-word-local`, checks it again, installs the model with its `LICENSE`, `NOTICE` and `PROVENANCE.json`, and compiles its SHA-256, name, phrase and cutoff into the satellite agent. See [satellite.md](satellite.md#what-the-image-contains). `tools/wake-word-models.sh --local BUNDLE DIRECTORY` does the check and the copy alone; its file `PIN` has the four values that the build passes on as `OPENDOT_WAKE_WORD_PIN_SHA256`, `_NAME`, `_PHRASE` and `_CUTOFF`. An incomplete or malformed pin stops the compiler.
+The build takes the bundle from `local/wake-word-local`, checks it again, installs the model with its `LICENSE`, `NOTICE` and `PROVENANCE.json`, and compiles its SHA-256, name, phrase and cutoff into the satellite agent. See [satellite.md](satellite.md#what-the-image-contains). `tools/wake-word-models.sh --local BUNDLE DIRECTORY` does the check and the copy alone; its file `PIN` has the four values that the build passes on as `OPENDOT_WAKE_WORD_PIN_SHA256`, `_NAME`, `_PHRASE` and `_CUTOFF`. A model with a lower cutoff for a [checked word](wake-word-ha-nextgen.md#a-lower-cutoff-while-the-word-is-checked) has a fifth line, `paired`, passed on as `OPENDOT_WAKE_WORD_PIN_PAIRED`; this trainer makes none. An incomplete or malformed pin stops the compiler.
+
+### A model that sees a whole window
+
+`run.py bundle` makes the bundle of a model trained by the steps above. A model of the [second kind](wake-word.md#models-that-see-a-whole-window) comes from another trainer, which writes five files into one directory; `run.py pack DIRECTORY BUNDLE` turns them into a bundle that the build takes in the same way:
+
+| File | Contents |
+|---|---|
+| `model.tflite` | the model, one of the two known designs and nothing else |
+| `LICENSE` | the same Apache-2.0 text as above |
+| `training.json` | SHA-256 of the model, its name and phrase, digests of the recipe, code, data and packages, the seed, the processor |
+| `corpora.json` | every work used to train, select, calibrate or test, with its licence, as in the first kind of bundle |
+| `report.json` | both cutoffs, digests of the split and of the scoring code, the result on development with which the model was selected, the calibration at each cutoff, the test value for each limit, and the time of a step or why there is none |
+
+`report.json` in full:
+
+| Key | Value |
+|---|---|
+| `schema`, `model_sha256` | 2, and the model it is about |
+| `split`, `score` | SHA-256 of the split and of the scoring code |
+| `cutoff`, `paired`, `unpaired` | the two cutoffs, the second lower than the first; without a lower one `paired` is null and `unpaired` says why |
+| `selection` | the result on the development part with which this checkpoint was selected: the same five values as a point of the calibration. Its cutoff may differ from the one set later on calibration |
+| `calibration` | `standalone` and `paired`, each with `cutoff`, `armed_hours`, `speech_accepts_per_hour`, `missed_worst` (the worst language group) and `missed` (all files), from 0 to 1. `paired` is null without a lower cutoff |
+| `limits` | the value measured on the test for each limit. `latency_p95_ms` may be negative: a hit can come before the marked end of the word |
+| `timing` | `step_p95_ms`, the 95th percentile of the time of a step on one core of the device, or null with the reason in `unmeasured` |
+| `passed` | true |
+
+`pack` and the build both check, whatever the report calls it:
+
+- **The graph.** It has to be exactly one of the two designs: the operators and their versions, shapes, scales, zero points and options, no tensor that no layer uses, and no numbers the integer arithmetic cannot carry. Layers may share a constant that suits each of them. The loader in the agent is a small interpreter and takes a wider family of models than this, so it accepts some that are refused here. The other direction must not happen: what is packed has to load. Tests give both sides the same good, wrong and damaged models to look for that. The size is checked per design: 150,000 bytes for T, 256 KiB for T-L.
+- **The selection.** On development the model accepted speech at most 0.10 times an armed hour, at a cutoff from 128 to 254.
+- **The calibration.** Each point has to be of the cutoff that is built in. The ordinary cutoff may accept speech at most 0.10 times an armed hour, the lower one 2 times. The lower one has to be below the ordinary one, because an equal one changes nothing, and it has to miss fewer words: in the worst group or over all files, and more in neither.
+- **The test.** Each value against its [limit](wake-word-v2.md).
+- **The time of a step.** Below 3 ms. Until the model has run on an Echo the report can only say that it has not. The bundle then passes, and its provenance keeps saying that this limit is open. A time measured on a computer does not belong there.
+
+What they cannot check: whether the numbers were measured as the report says, on the audio it says, and whether the test was opened only once. That is up to whoever scored, and to the review. `tools/check-wake-word-image.sh` looks for the SHA-256 of the model in the agent. This shows that the agent expects this file, not that it can load it; the check of the graph shows that.
+
+The provenance of this kind has `schema` 2.
 
 The way back is a build without `OPENDOT_WAKE_WORD`. Images with a satellite are not uploaded by CI, whichever model they have.
 
@@ -297,4 +336,4 @@ sh tools/test-wake-word-image.sh
 python3 -I tools/check-model-files.py
 ```
 
-The tests make their own corpora, voices and models from generated signals. Tests that need NumPy, soundfile, TensorFlow, the harness or the pinned trainer are skipped when it is missing; `WWT_HARNESS` and `WWT_TRAINER` name the harness and the trainer directory, and `WWT_REQUIRE` turns a skip into a failure. The workflow `wake-word-train` runs all of them in three environments. It downloads no corpus.
+The tests make their own corpora, voices and models from generated signals. Tests that need NumPy, soundfile, TensorFlow, the harness or the pinned trainer are skipped when it is missing; `WWT_HARNESS` and `WWT_TRAINER` name the harness and the trainer directory, and `WWT_REQUIRE` turns a skip into a failure. `test_reference.py` makes three window models with random weights and runs the ignored tests of `wake-word/tests/window.rs` against the reference kernels of TensorFlow; it needs TensorFlow and `cargo`. The workflow `wake-word-train` runs all of them in three environments. It downloads no corpus.

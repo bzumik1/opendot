@@ -24,7 +24,8 @@
     "opendot-uboot-ota-lab": "test",
     "opendot-wake-harness": "test",
     "player-loop": "test",
-    "speaker-cal": "test"
+    "speaker-cal": "test",
+    "wake-word-bench": "test"
   },
   "rust_target": {
     "triple": "aarch64-unknown-linux-musl",
