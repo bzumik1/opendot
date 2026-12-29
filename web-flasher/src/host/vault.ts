@@ -84,8 +84,10 @@ export const openVault = (start: () => Channel = startWorker): PrivateVault => {
   const waiting = new Map<number, Waiting>()
   let last = 0
   let gone: Stop | null = null
+  let epoch = 0
 
   const end = (why: string): void => {
+    epoch++
     gone ??= new Stop('E_DISK', why)
     channel.terminate()
     for (const { reject } of waiting.values()) reject(gone)
@@ -98,8 +100,9 @@ export const openVault = (start: () => Channel = startWorker): PrivateVault => {
     if (!request) return
     if (reply.total !== undefined) return request.progress?.(reply.done as number, reply.total)
     waiting.delete(reply.id)
-    if (reply.code !== undefined) request.reject(new Stop(reply.code, reply.message as string))
-    else request.resolve(reply.value as never)
+    if (reply.code === undefined) return request.resolve(reply.value as never)
+    if (reply.code !== 'E_FILE') epoch++
+    request.reject(new Stop(reply.code, reply.message as string))
   }
   channel.onerror = () => end('The part of the page that holds the backup stopped.')
 
@@ -130,7 +133,11 @@ export const openVault = (start: () => Channel = startWorker): PrivateVault => {
     file: () => ask({ op: 'file' }),
     check: (expected, progress) => ask({ op: 'check', expected }, [], progress),
     digest: (file, progress) => ask({ op: 'digest', file }, [], progress),
-    remove: () => ask({ op: 'delete' }),
+    remove: () => {
+      epoch++
+      return ask({ op: 'delete' })
+    },
     drop: () => end('The storage of the browser was closed.'),
+    epoch: () => epoch,
   }
 }

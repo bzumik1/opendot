@@ -124,6 +124,32 @@ describe('the page side of the vault', () => {
   })
 })
 
+describe('the count of what the vault has lost', () => {
+  test('changes when the vault is closed, deleted or has failed, and not otherwise', async () => {
+    const { vault, sent, reply, channel } = manual()
+    const start = vault.epoch()
+    const answered = async (asked: Promise<unknown>, data: object) => {
+      reply({ id: sent.at(-1)!.message.id, ...data })
+      await asked.catch(() => {})
+      return vault.epoch()
+    }
+    expect(await answered(vault.close(), {})).toBe(start)
+    expect(await answered(vault.digest(new Blob([])), { code: 'E_FILE', message: 'no' })).toBe(start)
+    const failed = await answered(vault.flush(), { code: 'E_DISK', message: 'no' })
+    expect(failed).toBeGreaterThan(start)
+    const refused = await answered(vault.check(null), { code: 'E_BACKUP', message: 'no' })
+    expect(refused).toBeGreaterThan(failed)
+    vault.remove().catch(() => {})
+    const removed = vault.epoch()
+    expect(removed).toBeGreaterThan(refused)
+    channel.onerror?.({})
+    const stopped = vault.epoch()
+    expect(stopped).toBeGreaterThan(removed)
+    vault.drop()
+    expect(vault.epoch()).toBeGreaterThan(stopped)
+  })
+})
+
 describe('what the browser says about its storage', () => {
   test.each<[string, object, number | null]>([
     ['the rest of the quota', { estimate: async () => ({ quota: 100, usage: 30 }) }, 70],

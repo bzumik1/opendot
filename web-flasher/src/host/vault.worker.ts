@@ -43,6 +43,8 @@ export interface Port {
 
 export const FILES: Record<Name, string> = { backup: 'backup.tar', journal: 'journal' }
 
+export const JOURNAL_LIMIT = 16777216
+
 const CAUSES: Record<string, string> = {
   QuotaExceededError: 'The storage of the browser is full.',
   NoModificationAllowedError: 'The storage of the browser is in use in another window or tab. If there is none, close the browser and open it again.',
@@ -69,45 +71,59 @@ const quietly = (work: () => void): void => {
 }
 
 export const keeper = (shelf: Shelf, rules: Plan): Keeper => {
-  let held: Record<Name, Handle> | null = null
+  const held: Partial<Record<Name, Handle>> = {}
   let broken = false
 
+  const release = (name: Name): void => {
+    held[name]?.close()
+    delete held[name]
+  }
+
+  const forget = (): void => {
+    delete held.backup
+    delete held.journal
+  }
+
   const open = async (): Promise<void> => {
-    if (held) return
-    const backup = await shelf.open(FILES.backup)
+    if (held.backup) return
+    held.backup = await shelf.open(FILES.backup)
     try {
-      held = { backup, journal: await shelf.open(FILES.journal) }
+      held.journal = await shelf.open(FILES.journal)
     } catch (error) {
-      quietly(() => backup.close())
+      quietly(() => release('backup'))
       throw error
     }
   }
 
   const close = async (): Promise<void> => {
-    const open = held
-    held = null
-    if (!open) return
-    await shelf.find(FILES.backup)
+    if (!held.backup && !held.journal) return
     try {
-      open.backup.close()
+      await shelf.find(FILES.backup)
+    } catch (error) {
+      if ((error as Error).name === 'NotFoundError') forget()
+      throw error
+    }
+    try {
+      release('backup')
     } finally {
-      open.journal.close()
+      release('journal')
     }
   }
 
-  const handles = (): Record<Name, Handle> => {
-    if (!held) throw new Stop('E_DISK', 'The storage of the browser is not open.')
-    return held
+  const handle = (name: Name): Handle => {
+    const found = held[name]
+    if (!found) throw new Stop('E_DISK', 'The storage of the browser is not open.')
+    return found
   }
 
   const changing = async (name: Name): Promise<Handle> => {
-    const handle = handles()[name]
+    const found = handle(name)
     await shelf.find(FILES[name])
-    return handle
+    return found
   }
 
   const closed = (): void => {
-    if (held) throw new Stop('E_DISK', 'The storage of the browser still holds the file.')
+    if (held.backup) throw new Stop('E_DISK', 'The storage of the browser still holds the file.')
   }
 
   const put = (handle: Handle, data: Bytes, at: number): void => {
@@ -124,16 +140,36 @@ export const keeper = (shelf: Shelf, rules: Plan): Keeper => {
     return source.read(0, source.size)
   }
 
-  const former = async (longerThan: number): Promise<Former | null> => {
+  const stored = async (): Promise<Blob | null> => {
     try {
-      const file = await shelf.file(FILES.backup)
-      if (file.size <= longerThan) return null
-      const checked = await checkArchive(rules, blobSource(file), null)
+      return await shelf.file(FILES.backup)
+    } catch (error) {
+      if ((error as Error).name === 'NotFoundError') return null
+      throw error
+    }
+  }
+
+  const former = async (longerThan: number): Promise<Former | null> => {
+    const file = await stored()
+    if (!file || file.size <= longerThan) return null
+    const plain = blobSource(file)
+    const failed: unknown[] = []
+    const source: Source = {
+      size: plain.size,
+      read: (offset, length) =>
+        plain.read(offset, length).catch((error: unknown) => {
+          failed.push(error)
+          throw error
+        }),
+    }
+    try {
+      const checked = await checkArchive(rules, source, null)
       const unit = {} as AccessFiles
       for (const name of ACCESS_FILES) unit[name] = await member(checked, `unit/${name}`)
       return { manifest: checked.manifest, json: await member(checked, 'release.json'), unit }
-    } catch {
-      return null
+    } catch (error) {
+      if (failed.length === 0 && error instanceof Stop) return null
+      throw failed[0] ?? error
     }
   }
 
@@ -142,12 +178,13 @@ export const keeper = (shelf: Shelf, rules: Plan): Keeper => {
       case 'open':
         return open()
       case 'read':
-        return get(handles().backup, request.offset, request.length)
+        return get(handle('backup'), request.offset, request.length)
       case 'write':
         return put(await changing('backup'), request.data, request.offset)
       case 'journal': {
-        const { journal } = handles()
-        return get(journal, 0, journal.getSize())
+        const journal = handle('journal')
+        const size = journal.getSize()
+        return get(journal, 0, size > JOURNAL_LIMIT ? 0 : size)
       }
       case 'append': {
         const journal = await changing('journal')
@@ -155,16 +192,16 @@ export const keeper = (shelf: Shelf, rules: Plan): Keeper => {
         return journal.flush()
       }
       case 'resize': {
-        const handle = await changing(request.name)
-        handle.truncate(request.length)
-        return handle.flush()
+        const changed = await changing(request.name)
+        changed.truncate(request.length)
+        return changed.flush()
       }
       case 'flush':
-        return handles().backup.flush()
+        return handle('backup').flush()
       case 'close':
         return close()
       case 'size':
-        return held ? held.backup.getSize() : (await shelf.file(FILES.backup)).size
+        return held.backup ? held.backup.getSize() : (await shelf.file(FILES.backup)).size
       case 'file':
         closed()
         return shelf.file(FILES.backup)

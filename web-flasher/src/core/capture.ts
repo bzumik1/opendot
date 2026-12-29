@@ -20,6 +20,7 @@ export interface Vault {
   close(): Promise<void>
   size(): Promise<number>
   former(longerThan: number): Promise<Former | null>
+  epoch(): number
 }
 
 export interface Former {
@@ -69,6 +70,7 @@ const CHUNK = 'chunk'
 const BLOCK = 4194304
 const ROUNDS = 3
 const CHECK = 8
+const BOOT_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 
 const suffix = (body: Uint8Array): Bytes => utf8(` ${sha(body).slice(0, CHECK)}`)
 
@@ -104,23 +106,35 @@ const placed = (rules: Plan, { offset, length }: Wanted, ecc: unknown): boolean 
 
 const places = (ecc: number[]): number[] => [...new Set(ecc)].sort((a, b) => a - b)
 
+const usable = (rules: Plan, want: Wanted, held: Held | null | undefined): held is Held =>
+  typeof held?.boot === 'string' && BOOT_ID.test(held.boot) && placed(rules, want, held.ecc)
+
+const says = (note: Note | undefined, { sha256, ecc, boot }: Held): boolean =>
+  note?.sha256 === sha256 && note.boot === boot && JSON.stringify(note.ecc) === JSON.stringify(ecc)
+
 const owners = new WeakMap<Vault, object>()
 
 export const capture = async ({ rules, od, boot, vault, signed, open, progress }: Input): Promise<Reading> => {
-  const release = openRelease(rules, signed.json, signed.signature)
+  const taken: Signed = { json: new Uint8Array(signed.json), signature: new Uint8Array(signed.signature) }
+  const release = openRelease(rules, taken.json, taken.signature)
   const owner = {}
   owners.set(vault, owner)
-  const current = (): boolean => owners.get(vault) === owner
+  const epoch = vault.epoch()
+  const current = (): boolean => owners.get(vault) === owner && vault.epoch() === epoch
+  const sound = (): void => {
+    if (vault.epoch() !== epoch) throw new Stop('E_DISK', 'The storage of the browser was closed or has failed.')
+    if (!current()) throw new Stop('E_SESSION', 'A newer reading of the Echo has taken over.')
+  }
   const late = async <T>(answer: Promise<T>): Promise<T> => {
     const value = await answer
-    if (!current()) throw new Stop('E_SESSION', 'A newer reading of the Echo has taken over.')
+    sound()
     return value
   }
 
   const mtds = geometry(await late(od.mtds()), rules)
-  const fixed = layout(rules, mtds, release, signed.json.length, signed.signature.length)
+  const fixed = layout(rules, mtds, release, taken.json.length, taken.signature.length)
   const before = await late(vault.former(fixed.tail))
-  const former = before && JSON.stringify(before.manifest.mtds) === JSON.stringify(mtds) && equal(before.json, signed.json) ? before.unit : null
+  const former = before && JSON.stringify(before.manifest.mtds) === JSON.stringify(mtds) && equal(before.json, taken.json) ? before : null
   await late(vault.open())
   const entryOf = (name: string): Entry => fixed.entries.find((entry) => entry.name === name) as Entry
   const total = fixed.entries.reduce((sum, entry) => sum + entry.size, 0)
@@ -128,8 +142,12 @@ export const capture = async ({ rules, od, boot, vault, signed, open, progress }
   const report = (more = 0): void => {
     if (current()) progress?.(done + more, total)
   }
+  const arriving = (received: number): void => {
+    sound()
+    report(received)
+  }
 
-  const releaseSum = sha(signed.json)
+  const releaseSum = sha(taken.json)
   const journal = readJournal(await late(vault.journal()))
   const [head, ...rows] = journal.entries
   let reading = continued(head as Partial<Head> | null | undefined, mtds, releaseSum)
@@ -143,52 +161,57 @@ export const capture = async ({ rules, od, boot, vault, signed, open, progress }
     for (const row of rows as (Note | null)[]) notes.set(`${row?.mtd}/${row?.index}`, row as Note)
   }
 
-  const scanned = async (want: Wanted) => {
+  const scanned = async (want: Wanted, errors: number[]) => {
     const answer = await late(od.nand(want.mtd, want.offset, want.length))
     if (!placed(rules, want, answer.ecc)) throw new Stop('E_HASH', 'The Echo sent a damaged answer.')
+    errors.push(...answer.ecc)
     return answer
   }
 
-  const readTwice = async (want: Wanted, size: number): Promise<Pick<Part, 'sha256' | 'ecc'> & { data: Bytes }> => {
+  const readTwice = async (want: Wanted, size: number, errors: number[]): Promise<{ data: Bytes; sha256: string }> => {
     for (let round = 1; round <= ROUNDS; round++) {
-      const first = await scanned(want)
-      const data = await late(od.get(CHUNK, size, first.sha256, report))
-      const second = await scanned(want)
-      if (second.sha256 === first.sha256) return { data, sha256: first.sha256, ecc: places([...first.ecc, ...second.ecc]) }
+      const first = await scanned(want, errors)
+      const data = await late(od.get(CHUNK, size, first.sha256, arriving))
+      const second = await scanned(want, errors)
+      if (second.sha256 === first.sha256) return { data, sha256: first.sha256 }
     }
     throw new Stop('E_FLASHSTATE', 'The memory of the Echo does not read the same twice.')
   }
 
-  const usable = (want: Wanted, note: Note): boolean => typeof note.boot === 'string' && placed(rules, want, note.ecc)
+  const note = (want: Wanted, held: Held): Promise<void> =>
+    late(vault.append(journalLine({ mtd: want.mtd, index: want.index, ...held })))
 
-  const kept = async (entry: Entry, want: Wanted, note: Note): Promise<Held | null> => {
-    const { sha256 } = note
-    if (sha(await late(vault.read(entry.data, entry.size))) !== sha256) return null
-    const answer = await scanned(want)
-    if (answer.sha256 !== sha256) return null
+  const kept = async (entry: Entry, want: Wanted, sources: Held[], line: Note | undefined, errors: number[]): Promise<Held | null> => {
+    const sha256 = sha(await late(vault.read(entry.data, entry.size)))
+    const matching = sources.filter((source) => source.sha256 === sha256)
+    const [first] = matching
+    if (!first) return null
+    if ((await scanned(want, errors)).sha256 !== sha256) return null
     await late(vault.write(entry.header, frame(entry.name, entry.size).header))
     await late(vault.flush())
-    const noted = places(note.ecc)
-    const ecc = places([...noted, ...answer.ecc])
-    if (ecc.length > noted.length) await late(vault.append(journalLine({ mtd: want.mtd, index: want.index, sha256, ecc, boot: note.boot })))
-    return { sha256, ecc, boot: note.boot }
+    const held = { sha256, ecc: places([...matching.flatMap((source) => source.ecc), ...errors]), boot: first.boot }
+    if (!says(line, held)) await note(want, held)
+    return held
   }
 
-  const fresh = async (entry: Entry, want: Wanted): Promise<Held> => {
-    const { data, sha256, ecc } = await readTwice(want, entry.size)
+  const fresh = async (entry: Entry, want: Wanted, errors: number[]): Promise<Held> => {
+    const { data, sha256 } = await readTwice(want, entry.size, errors)
     const around = frame(entry.name, entry.size)
     await late(vault.write(entry.header, concat(around.header, data, around.padding)))
     await late(vault.flush())
-    await late(vault.append(journalLine({ mtd: want.mtd, index: want.index, sha256, ecc, boot })))
-    return { sha256, ecc, boot }
+    const held = { sha256, ecc: places(errors), boot }
+    await note(want, held)
+    return held
   }
 
   report()
   const parts: Part[] = []
   for (const [i, want] of expectedParts(mtds, rules).entries()) {
     const entry = fixed.entries[i] as Entry
-    const note = notes.get(`${want.mtd}/${want.index}`)
-    const held = (note && usable(want, note) ? await kept(entry, want, note) : null) ?? (await fresh(entry, want))
+    const line = notes.get(`${want.mtd}/${want.index}`)
+    const sources = [former?.manifest.parts[i], line].filter((source) => usable(rules, want, source))
+    const errors: number[] = []
+    const held = (sources.length > 0 ? await kept(entry, want, sources, line, errors) : null) ?? (await fresh(entry, want, errors))
     parts.push({ ...want, bytes: entry.size, ...held })
     done += entry.size
     report()
@@ -215,7 +238,7 @@ export const capture = async ({ rules, od, boot, vault, signed, open, progress }
     done += entry.size
     report()
   }
-  for (const [name, data] of [['release.json', signed.json], ['release.sig', signed.signature]] as const) {
+  for (const [name, data] of [['release.json', taken.json], ['release.sig', taken.signature]] as const) {
     const entry = entryOf(name)
     const around = frame(name, data.length)
     await late(vault.write(entry.header, concat(around.header, data, around.padding)))
@@ -230,11 +253,12 @@ export const capture = async ({ rules, od, boot, vault, signed, open, progress }
   let queue: Promise<unknown> = Promise.resolve()
   return {
     number,
-    former,
+    former: former && parts.every((part, i) => part.sha256 === former.manifest.parts[i]?.sha256) ? former.unit : null,
     seal: (unit) => {
       const turn = ++latest
+      const files = structuredClone(unit)
       const sealing = queue.then(async (): Promise<Sealed> => {
-        const expected: Expected = structuredClone({ manifest, signed, unit })
+        const expected: Expected = structuredClone({ manifest, signed: taken, unit: files })
         const tail = archiveTail(rules, expected.manifest, expected.signed, expected.unit)
         const size = fixed.tail + tail.length
         if ((await late(vault.size())) < fixed.tail) throw new Stop('E_DISK', 'The storage of the browser was lost.')

@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, test, vi } from 'vitest'
 import { sha, utf8 } from '../../src/core/bytes'
-import { keeper, privateShelf, serve, type Keeper, type Port, type Request } from '../../src/host/vault.worker'
+import { JOURNAL_LIMIT, keeper, privateShelf, serve, type Keeper, type Port, type Request } from '../../src/host/vault.worker'
 import { rules, writeArchive } from '../../testkit/archive'
+import type { Plan } from '../../src/core/plan'
 import { fakeShelf, type FakeShelf, type Operation } from '../../testkit/vault-shelf'
 
 const quiet = (): void => {}
@@ -133,6 +134,18 @@ describe('the worker that holds the two files', () => {
     expect(await ask(file.length)).not.toBeNull()
   })
 
+  test('gives a journal of the limit whole and a larger one as empty', async () => {
+    const shelf = fakeShelf()
+    const { ask } = await opened(shelf)
+    shelf.files.get('journal')!.data = new Uint8Array(0)
+    await ask({ op: 'resize', name: 'journal', length: JOURNAL_LIMIT })
+    expect(((await ask({ op: 'journal' })) as Uint8Array).length).toBe(JOURNAL_LIMIT)
+    await ask({ op: 'append', data: utf8('x') })
+    const from = shelf.log.length
+    expect(((await ask({ op: 'journal' })) as Uint8Array).length).toBe(0)
+    expect(shelf.log.slice(from).filter((operation) => operation.kind === 'read').map((operation) => operation.length)).toEqual([0])
+  })
+
   test('takes the hash of any file, with progress, and a file that cannot be read does not end it', async () => {
     const { keep, ask } = made()
     const data = utf8('a saved file')
@@ -142,6 +155,109 @@ describe('the worker that holds the two files', () => {
     const gone = { size: 4, slice: () => ({ arrayBuffer: () => Promise.reject(new DOMException('gone', 'NotReadableError')) }) }
     await expect(ask({ op: 'digest', file: gone as unknown as Blob })).rejects.toMatchObject({ code: 'E_FILE' })
     await ask({ op: 'open' })
+  })
+})
+
+describe('a finished file that the storage does not give', () => {
+  const stored = () => {
+    const shelf = fakeShelf()
+    const made = writeArchive()
+    shelf.files.set('backup.tar', { data: made.file.slice() })
+    return { shelf, view: shelf.view(), ...made }
+  }
+
+  const gone = () => Promise.reject(new DOMException('gone', 'NotReadableError'))
+
+  const counted = (file: Uint8Array, failing: number) => {
+    const reads = { count: 0 }
+    const blob = {
+      size: file.length,
+      slice: (from: number, to: number) => ({
+        arrayBuffer: () => (++reads.count === failing ? gone() : new Blob([new Uint8Array(file.subarray(from, to))]).arrayBuffer()),
+      }),
+    } as unknown as Blob
+    return { reads, blob }
+  }
+
+  test('is a failure of the storage when its look-up fails', async () => {
+    const { view } = stored()
+    const keep = keeper({ ...view, file: () => Promise.reject(new DOMException('no', 'SecurityError')) }, rules)
+    await expect(keep({ op: 'former', longerThan: 0 }, quiet)).rejects.toMatchObject(disk(/SecurityError/))
+    await expect(keep({ op: 'open' }, quiet)).rejects.toMatchObject(disk(/failed before/))
+  })
+
+  test('is a failure of the storage when any single read of it fails', async () => {
+    const { view, file } = stored()
+    const whole = counted(file, 0)
+    expect(await keeper({ ...view, file: async () => whole.blob }, rules)({ op: 'former', longerThan: 0 }, quiet)).not.toBeNull()
+    expect(whole.reads.count).toBeGreaterThan(8)
+    for (let failing = 1; failing <= whole.reads.count; failing++) {
+      const keep = keeper({ ...view, file: async () => counted(file, failing).blob }, rules)
+      await expect(keep({ op: 'former', longerThan: 0 }, quiet)).rejects.toMatchObject(disk(/NotReadableError/))
+    }
+  })
+
+  test('is not called refused when the check itself breaks', async () => {
+    const { view } = stored()
+    const keep = keeper(view, { ...rules, limits: undefined } as unknown as Plan)
+    await expect(keep({ op: 'former', longerThan: 0 }, quiet)).rejects.toMatchObject(disk(/TypeError/))
+  })
+})
+
+describe('closing', () => {
+  const once = (shelf: FakeShelf, kind: Operation['kind'], name: string, fault = 'InvalidStateError') => {
+    let done = false
+    shelf.fail = (operation) => {
+      if (done || operation.kind !== kind || operation.name !== name) return null
+      done = true
+      return fault
+    }
+  }
+
+  test.each<[string, Operation['kind'], string, string[]]>([
+    ['the look-up fails', 'find', 'backup.tar', ['backup.tar', 'journal']],
+    ['the first file does not close', 'close', 'backup.tar', ['backup.tar']],
+    ['the second file does not close', 'close', 'journal', ['journal']],
+  ])('keeps what is still open when %s, and a second close closes it', async (_, kind, name, held) => {
+    const { ask, shelf } = await opened()
+    once(shelf, kind, name)
+    await expect(ask({ op: 'close' })).rejects.toMatchObject(disk(/InvalidStateError/))
+    expect([...shelf.locked].sort()).toEqual(held)
+    await expect(ask({ op: 'close' })).resolves.toBeUndefined()
+    expect(shelf.locked.size).toBe(0)
+    await ask({ op: 'delete' })
+    expect(shelf.files.size).toBe(0)
+  })
+
+  test('that failed is tried again by the delete', async () => {
+    const { ask, shelf } = await opened()
+    once(shelf, 'close', 'backup.tar')
+    await expect(ask({ op: 'close' })).rejects.toMatchObject(disk(/InvalidStateError/))
+    await ask({ op: 'delete' })
+    expect(shelf.files.size).toBe(0)
+  })
+
+  test('after a failed opening is tried again for the file that stayed open', async () => {
+    const shelf = fakeShelf()
+    let closes = 0
+    shelf.fail = (operation) => {
+      if (operation.kind === 'open' && operation.name === 'journal') return 'QuotaExceededError'
+      return operation.kind === 'close' && closes++ === 0 ? 'InvalidStateError' : null
+    }
+    const { ask } = made(shelf)
+    await expect(ask({ op: 'open' })).rejects.toMatchObject(disk(/is full/))
+    expect([...shelf.locked]).toEqual(['backup.tar'])
+    await ask({ op: 'close' })
+    expect(shelf.locked.size).toBe(0)
+  })
+
+  test('gives up files that were deleted, and does not touch them again', async () => {
+    const { ask, shelf } = await opened()
+    shelf.files.clear()
+    await expect(ask({ op: 'close' })).rejects.toMatchObject(disk(/was deleted/))
+    const from = shelf.log.length
+    await ask({ op: 'close' })
+    expect(shelf.log.length).toBe(from)
   })
 })
 
@@ -237,12 +353,12 @@ describe('the worker refuses', () => {
     await expect(made(shelf).ask({ op: 'open' })).rejects.toMatchObject(disk(/is full/))
   })
 
-  test('nothing to the delete when closing fails', async () => {
-    const { ask, shelf, view } = await opened()
+  test('nothing to the delete when a file cannot be closed', async () => {
+    const { ask, shelf } = await opened()
     shelf.fail = failing('close', 'backup.tar', 'InvalidStateError')
     await expect(ask({ op: 'close' })).rejects.toMatchObject(disk(/InvalidStateError/))
     expect(shelf.locked.has('journal')).toBe(false)
-    view.release()
+    await expect(ask({ op: 'delete' })).rejects.toMatchObject(disk(/another window or tab/))
     shelf.fail = () => null
     await ask({ op: 'delete' })
     expect(shelf.files.size).toBe(0)

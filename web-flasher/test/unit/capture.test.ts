@@ -6,8 +6,8 @@ import { concat, sha, utf8, type Bytes } from '../../src/core/bytes'
 import { capture, journalLine, readJournal, type Head, type Note, type Sealed } from '../../src/core/capture'
 import { plan } from '../../src/core/plan'
 import { openVault, type PrivateVault } from '../../src/host/vault'
-import { keeper } from '../../src/host/vault.worker'
-import { backupOf, rules, signedRelease, table, unitFiles, writeArchive, type Backup, type Signature } from '../../testkit/archive'
+import { JOURNAL_LIMIT, keeper } from '../../src/host/vault.worker'
+import { backupOf, rules, signedRelease, table, unitFiles, wideRules, writeArchive, type Backup, type Signature } from '../../testkit/archive'
 import { BOOT, OTHER_BOOT, releaseFiles, smallBackup, softEcho, type SoftEcho } from '../../testkit/vault'
 import { channelTo, fakeShelf, type FakeShelf } from '../../testkit/vault-shelf'
 
@@ -31,10 +31,10 @@ beforeAll(() => {
 
 const fileOf = (of: Backup = backup, signed: Signature = signature, files: AccessFiles = unit): Bytes => writeArchive(of, signed, files).file
 
-const newVault = (shelf: FakeShelf): PrivateVault =>
+const newVault = (shelf: FakeShelf, chosen = rules): PrivateVault =>
   openVault(() => {
     const view = shelf.view()
-    return channelTo(keeper(view, rules), view.release)
+    return channelTo(keeper(view, chosen), view.release)
   })
 
 interface Options {
@@ -74,6 +74,12 @@ const complete = async (of: Backup = backup): Promise<FakeShelf> => {
   return shelf
 }
 
+const begun = async (): Promise<FakeShelf> => {
+  const shelf = await complete()
+  shelf.files.set('backup.tar', { data: file(shelf).slice(0, entries().tail) })
+  return shelf
+}
+
 const again = async (shelf: FakeShelf, of: Backup = backup, options: Options = {}): Promise<SoftEcho> => {
   const echo = softEcho(of)
   await run(shelf, { ...options, echo })
@@ -89,6 +95,34 @@ const setJournal = (shelf: FakeShelf, data: Bytes): void => {
 const rewrite = (shelf: FakeShelf, change: (rows: Record<string, unknown>[]) => unknown[]): void => {
   const rows = readJournal(shelf.bytes('journal')).entries as Record<string, unknown>[]
   setJournal(shelf, concat(...change(rows).map((row) => journalLine(row as unknown as Note))))
+}
+
+const lineOf = (shelf: FakeShelf, name: string): Note => {
+  const [, ...notes] = journalOf(shelf)
+  return notes.filter((note) => `backup/mtd${note.mtd}/${String(note.index).padStart(4, '0')}` === name).at(-1) as Note
+}
+
+const changed = (of: Backup, name: string, fields: Partial<Note>): Backup => {
+  const out = structuredClone(of)
+  Object.assign(out.manifest.parts.find((part) => partPath(part) === name)!, fields)
+  return out
+}
+
+const finished = async (files: AccessFiles = unit): Promise<FakeShelf> => {
+  const shelf = fakeShelf()
+  const vault = newVault(shelf)
+  await (await read(shelf, { vault })).seal(files)
+  vault.drop()
+  return shelf
+}
+
+const resume = async (shelf: FakeShelf, options: Options = {}) => {
+  const vault = newVault(shelf)
+  const echo = options.echo ?? softEcho(backup)
+  const reading = await read(shelf, { ...options, echo, vault })
+  const sealed = await reading.seal(reading.former ?? unitFiles(5))
+  vault.drop()
+  return { echo, former: reading.former, sealed }
 }
 
 const altered = (data: Bytes): Bytes => {
@@ -126,7 +160,7 @@ describe('an undisturbed reading', () => {
     expect(sealed).toMatchObject({ boot: BOOT, size: undisturbed.length })
     expect(sealed.expected).toEqual({ manifest: backup.manifest, signed: signature.signed, unit })
     expect(sealed.reading).toMatch(/^[0-9a-f]{16}$/)
-    expect(sealed.stale()).toBe(false)
+    expect(sealed.stale()).toBe(true)
     expect(echo.count('nand')).toBe(2 * PIECES)
     expect(echo.count('get')).toBe(PIECES)
     expect(echo.asked.at(-1)).toMatchObject({ name: 'rm', words: ['rm', 'chunk'] })
@@ -207,9 +241,8 @@ describe('after an interruption a second run ends with the file of an undisturbe
     for (const kind of ['find backup.tar', 'find journal', 'open journal', 'write backup.tar', 'write journal', 'flush backup.tar', 'flush journal', 'truncate backup.tar', 'getSize backup.tar', 'close backup.tar', 'close journal', 'file backup.tar']) {
       expect(kinds).toContain(kind)
     }
-    const lookup = log.findIndex((operation) => operation.kind === 'file')
-    expect(lookup).toBe(0)
-    for (let index = lookup + 1; index < log.length; index++) await interrupted(index, 'QuotaExceededError')
+    expect(log[0]).toMatchObject({ kind: 'file', name: 'backup.tar' })
+    for (let index = 0; index < log.length; index++) await interrupted(index, 'QuotaExceededError')
   }, 600000)
 
   test('when any single write is short', async () => {
@@ -252,17 +285,19 @@ describe('after an interruption a second run ends with the file of an undisturbe
 describe('going on', () => {
   test('keeps every piece of the same start after asking the Echo once for it', async () => {
     const shelf = await complete()
+    const journal = shelf.bytes('journal').slice()
     const seen: number[] = []
     const echo = await again(shelf, backup, { progress: (done) => seen.push(done) })
     expect(echo.count('nand')).toBe(PIECES)
     expect(echo.count('get')).toBe(0)
     let done = 0
     for (const entry of entries().entries) expect(seen).toContain((done += entry.size))
+    expect(shelf.bytes('journal')).toEqual(journal)
     same(shelf)
   })
 
   test('drops a cut last line and cuts the journal back to the sound ones', async () => {
-    const shelf = await complete()
+    const shelf = await begun()
     setJournal(shelf, shelf.bytes('journal').slice(0, -1))
     expect((await again(shelf)).count('get')).toBe(1)
     expect((await again(shelf)).count('get')).toBe(0)
@@ -270,7 +305,7 @@ describe('going on', () => {
   })
 
   test('trusts no line behind a damaged one', async () => {
-    const shelf = await complete()
+    const shelf = await begun()
     const journal = shelf.bytes('journal').slice()
     const lines: number[] = []
     journal.forEach((byte, at) => byte === 10 && lines.push(at))
@@ -288,7 +323,7 @@ describe('going on', () => {
     ['is not text', concat(Uint8Array.of(0xff), utf8(` ${sha(Uint8Array.of(0xff)).slice(0, 8)}\n`))],
     ['is shorter than a check', utf8('1\n')],
   ])('stops at a line that %s', async (_, line) => {
-    const shelf = await complete()
+    const shelf = await begun()
     const [head, ...rows] = journalOf(shelf)
     setJournal(shelf, concat(journalLine(head), journalLine(rows[0] as Note), line, ...rows.slice(1).map(journalLine)))
     expect((await again(shelf)).count('get')).toBe(PIECES - 1)
@@ -297,7 +332,7 @@ describe('going on', () => {
   })
 
   test('takes no harm from a line that says nothing', async () => {
-    const shelf = await complete()
+    const shelf = await begun()
     rewrite(shelf, (rows) => [...rows, null, 7, {}])
     expect((await again(shelf)).count('get')).toBe(0)
     same(shelf)
@@ -311,7 +346,7 @@ describe('going on', () => {
     ['something more', ([head, ...rows]) => [{ ...head, more: 1 }, ...rows]],
     ['nothing', ([, ...rows]) => [null, ...rows]],
   ])('begins from nothing when the first line holds %s', async (_, change) => {
-    const shelf = await complete()
+    const shelf = await begun()
     const reading = journalOf(shelf)[0].reading
     rewrite(shelf, change)
     expect((await again(shelf)).count('get')).toBe(PIECES)
@@ -321,7 +356,7 @@ describe('going on', () => {
   })
 
   test('begins from nothing when the first line is damaged', async () => {
-    const shelf = await complete()
+    const shelf = await begun()
     const journal = shelf.bytes('journal').slice()
     journal[3] = (journal[3] as number) ^ 1
     setJournal(shelf, journal)
@@ -347,8 +382,12 @@ describe('going on', () => {
     ['an error place behind its piece', { ecc: [rules.limits.nandChunk] }],
     ['no start of the flasher', { boot: undefined }],
     ['a start of the flasher that is no text', { boot: 7 }],
+    ['a start of the flasher in a list', { boot: [BOOT] }],
+    ['a start of the flasher that is no boot id', { boot: 'x'.repeat(36) }],
+    ['a boot id with something in front', { boot: `x${BOOT}` }],
+    ['a boot id with something behind', { boot: `${BOOT}x` }],
   ])('reads a piece again when its line has %s', async (_, change) => {
-    const shelf = await complete()
+    const shelf = await begun()
     rewrite(shelf, (rows) => rows.map((row, at) => (at === 1 ? { ...row, ...change } : row)))
     const echo = await again(shelf)
     expect(echo.count('get')).toBe(1)
@@ -409,6 +448,7 @@ describe('going on', () => {
     await run(shelf, { echo, boot: OTHER_BOOT })
     part.ecc = [added, ...part.ecc]
     same(shelf, fileOf(wanted))
+    expect(lineOf(shelf, UBI)).toMatchObject({ ecc: part.ecc, boot: BOOT })
     await again(shelf)
     same(shelf, fileOf(wanted))
   })
@@ -436,23 +476,6 @@ describe('going on', () => {
 })
 
 describe('a finished file', () => {
-  const finished = async (files: AccessFiles = unit): Promise<FakeShelf> => {
-    const shelf = fakeShelf()
-    const vault = newVault(shelf)
-    await (await read(shelf, { vault })).seal(files)
-    vault.drop()
-    return shelf
-  }
-
-  const resume = async (shelf: FakeShelf, options: Options = {}) => {
-    const vault = newVault(shelf)
-    const echo = options.echo ?? softEcho(backup)
-    const reading = await read(shelf, { ...options, echo, vault })
-    const sealed = await reading.seal(reading.former ?? unitFiles(5))
-    vault.drop()
-    return { echo, former: reading.former, sealed }
-  }
-
   test.each([['the same start', BOOT], ['another start', OTHER_BOOT]])('gives back its access files and ends as the same bytes after %s of the flasher', async (_, boot) => {
     const files = unitFiles(3)
     const shelf = await finished(files)
@@ -464,16 +487,75 @@ describe('a finished file', () => {
     same(shelf, fileOf(backup, signature, files))
   })
 
-  test('gives them back also when one piece has changed, and ends as another file', async () => {
+  test.each<[string, string]>([['first', FIRST], ['one in the middle', THIRD], ['last', UBI]])(
+    'gives nothing back when the %s piece is not on the Echo any more',
+    async (_, name) => {
+      const shelf = await finished()
+      const after = smallBackup()
+      const data = altered(after.pieces.get(name) as Bytes)
+      after.pieces.set(name, data)
+      const { former } = await resume(shelf, { echo: softEcho(after) })
+      expect(former).toBeNull()
+      same(shelf, fileOf(changed(after, name, { sha256: sha(data) }), signature, unitFiles(5)))
+    },
+  )
+
+  test('gives nothing back to another Echo with the same table and release', async () => {
+    const shelf = await finished(unitFiles(3))
+    const other = smallBackup(9000, OTHER_BOOT)
+    const { former, echo } = await resume(shelf, { boot: OTHER_BOOT, echo: softEcho(other) })
+    expect(former).toBeNull()
+    expect(echo.count('get')).toBe(PIECES)
+    same(shelf, fileOf(other, signature, unitFiles(5)))
+  })
+
+  test.each<[string, (journal: Bytes) => Bytes]>([
+    ['is gone', () => new Uint8Array(0)],
+    ['is damaged at its start', (journal) => journal.slice(1)],
+    ['has lost its last line', (journal) => journal.slice(0, -1)],
+  ])('ends as the same bytes when the journal %s, and notes its pieces anew', async (_, damage) => {
     const shelf = await finished()
-    const after = smallBackup()
-    const data = altered(after.pieces.get(THIRD) as Bytes)
-    after.pieces.set(THIRD, data)
-    Object.assign(after.manifest.parts.find((part) => partPath(part) === THIRD)!, { sha256: sha(data) })
-    const { former } = await resume(shelf, { echo: softEcho(after) })
+    setJournal(shelf, damage(shelf.bytes('journal').slice()))
+    const { former, echo, sealed } = await resume(shelf, { boot: OTHER_BOOT })
     expect(former).toEqual(unit)
-    expect(sha(file(shelf))).not.toBe(sha(undisturbed))
-    same(shelf, fileOf(after))
+    expect(echo.count('get')).toBe(0)
+    expect(sealed.expected.manifest).toEqual(backup.manifest)
+    same(shelf)
+    for (const part of backup.manifest.parts) expect(lineOf(shelf, partPath(part))).toMatchObject({ sha256: part.sha256, ecc: part.ecc, boot: part.boot })
+  })
+
+  test.each<[string, Partial<Note>]>([
+    ['another start of the flasher', { boot: OTHER_BOOT }],
+    ['another hash', { sha256: sha(utf8('other')) }],
+  ])('is believed before a journal line with %s, which is then put right', async (_, fields) => {
+    const shelf = await finished()
+    rewrite(shelf, (rows) => rows.map((row) => (row.mtd === 2 ? { ...row, ...fields } : row)))
+    const { echo } = await resume(shelf)
+    expect(echo.count('get')).toBe(0)
+    same(shelf)
+    expect(lineOf(shelf, THIRD)).toMatchObject({ sha256: backup.manifest.parts[2]!.sha256, boot: BOOT })
+  })
+
+  test.each<[string, Partial<Note>, number[]]>([
+    ['the same hash', {}, [page]],
+    ['another hash', { sha256: sha(utf8('other')) }, []],
+    ['no boot id', { boot: 'x' }, []],
+  ])('takes over the error places of a journal line with %s only when the line counts', async (_, fields, places) => {
+    const shelf = await finished()
+    rewrite(shelf, (rows) => rows.map((row) => (row.mtd === 2 ? { ...row, ecc: [page], ...fields } : row)))
+    await resume(shelf)
+    same(shelf, fileOf(changed(backup, THIRD, { ecc: places })))
+    expect(lineOf(shelf, THIRD)).toMatchObject({ ecc: places, boot: BOOT })
+  })
+
+  test('with a start of the flasher in another shape is not believed about that piece', async () => {
+    const shelf = fakeShelf()
+    shelf.files.set('backup.tar', { data: fileOf(changed(backup, THIRD, { boot: 'x' })).slice() })
+    const { echo, sealed } = await resume(shelf)
+    expect(echo.count('get')).toBe(1)
+    expect(echo.count('nand', THIRD)).toBe(2)
+    expect(echo.count('nand')).toBe(PIECES + 1)
+    expect(sealed.expected.manifest).toEqual(backup.manifest)
   })
 
   test.each<[string, () => number]>([
@@ -578,6 +660,35 @@ describe('the memory of the Echo', () => {
     same(shelf, fileOf(wanted))
   })
 
+  test('gives an error place in a round that is thrown away: it is kept', async () => {
+    const shelf = fakeShelf()
+    const echo = softEcho(backup)
+    const { offset } = backup.manifest.parts.find((entry) => partPath(entry) === UBI)!
+    let seen = 0
+    echo.reading = (command, data, ecc) => {
+      if (command.path !== UBI) return { data, ecc }
+      seen += 1
+      return { data: seen === 2 ? altered(data) : data, ecc: seen === 1 ? [offset + page] : [] }
+    }
+    const sealed = await run(shelf, { echo })
+    expect(echo.count('nand', UBI)).toBe(4)
+    expect(sealed.expected.manifest).toEqual(changed(backup, UBI, { ecc: [offset + page] }).manifest)
+  })
+
+  test('gives an error place when asked about a kept piece and then another hash: it is kept', async () => {
+    const shelf = await begun()
+    const echo = softEcho(backup)
+    let seen = 0
+    echo.reading = (command, data, ecc) => {
+      if (command.path !== THIRD) return { data, ecc }
+      seen += 1
+      return { data: seen === 1 ? altered(data) : data, ecc: seen === 1 ? [page] : [] }
+    }
+    const sealed = await run(shelf, { echo })
+    expect(echo.count('nand', THIRD)).toBe(3)
+    expect(sealed.expected.manifest).toEqual(changed(backup, THIRD, { ecc: [page] }).manifest)
+  })
+
   test.each<[string, number]>([
     ['inside a page', 1],
     ['behind the piece', rules.limits.nandChunk],
@@ -680,6 +791,51 @@ describe('the access files', () => {
   })
 })
 
+describe('what is handed in', () => {
+  test('as access files is copied at the call', async () => {
+    const shelf = fakeShelf()
+    const vault = newVault(shelf)
+    const reading = await read(shelf, { vault })
+    const given = unitFiles(3)
+    const sealing = reading.seal(given)
+    given.login.fill(0)
+    given['host.pub'] = utf8('x')
+    expect((await sealing).expected.unit).toEqual(unitFiles(3))
+    same(shelf, fileOf(backup, signature, unitFiles(3)))
+    vault.drop()
+  })
+
+  test('as the signed release is copied at the call', async () => {
+    const shelf = fakeShelf()
+    const vault = newVault(shelf)
+    const signed = { json: new Uint8Array(signature.signed.json), signature: new Uint8Array(signature.signed.signature) }
+    const reading = read(shelf, { vault, signed: { ...signature, signed } })
+    signed.json.fill(0)
+    signed.signature.fill(0)
+    signed.json = new Uint8Array(1)
+    signed.signature = new Uint8Array(1)
+    const sealed = await (await reading).seal(unit)
+    expect(sealed.expected.signed).toEqual(signature.signed)
+    same(shelf)
+    vault.drop()
+  })
+})
+
+describe('the journal that is larger than any reading writes', () => {
+  test('is not loaded: the reading begins from nothing', async () => {
+    const shelf = await begun()
+    const reading = journalOf(shelf)[0].reading
+    const journal = shelf.bytes('journal')
+    const large = new Uint8Array(JOURNAL_LIMIT + 1)
+    large.set(journal)
+    setJournal(shelf, large)
+    expect((await again(shelf)).count('get')).toBe(PIECES)
+    expect(journalOf(shelf)[0].reading).not.toBe(reading)
+    expect(shelf.bytes('journal').length).toBe(journal.length)
+    same(shelf)
+  })
+})
+
 describe('the storage that is lost or wrong', () => {
   test('stops the reading when it is deleted before the file is closed', async () => {
     const shelf = fakeShelf()
@@ -760,20 +916,91 @@ describe('late answers', () => {
     vault.drop()
   })
 
-  test('after the storage was closed change nothing', async () => {
+  test.each<[string, (vault: PrivateVault) => unknown]>([
+    ['closed', (vault) => vault.drop()],
+    ['deleted', (vault) => vault.remove().catch(() => {})],
+  ])('after the storage was %s change nothing and ask the Echo nothing more', async (_, end) => {
+    for (const [name, nth] of [['nand', 5], ['get', 2]] as const) {
+      const shelf = fakeShelf()
+      const vault = newVault(shelf)
+      const slow = softEcho(backup)
+      const hold = holdAt(slow, name, nth)
+      const counted: number[] = []
+      const old = read(shelf, { vault, echo: slow, progress: (done) => counted.push(done) })
+      old.catch(() => {})
+      await hold.reached
+      await end(vault)
+      const writes = shelf.log.length
+      const before = counted.length
+      const asked = slow.asked.length
+      hold.release()
+      await expect(old).rejects.toMatchObject({ code: 'E_DISK' })
+      expect(shelf.log.length).toBe(writes)
+      expect(counted.length).toBe(before)
+      expect(slow.asked.length).toBe(asked)
+      await run(shelf)
+      same(shelf)
+    }
+  })
+
+  test.each<[string, (shelf: FakeShelf, vault: PrivateVault) => unknown, string]>([
+    ['closed', (_, vault) => vault.drop(), 'E_DISK'],
+    ['replaced by a newer reading', (shelf, vault) => read(shelf, { vault, echo: softEcho(backup) }).catch(() => {}), 'E_SESSION'],
+  ])('stop the parts of a large piece when the reading is %s', async (_, end, code) => {
+    const large = backupOf(table(16), 7000, wideRules)
+    const shelf = fakeShelf()
+    const vault = newVault(shelf, wideRules)
+    const echo = softEcho(large)
+    const signed = signedRelease('0.0-test', 100, undefined, wideRules)
+    const counted: number[] = []
+    let reached = (): void => {}
+    const held = new Promise<void>((resolve) => {
+      reached = resolve
+    })
+    const hold = gate()
+    echo.before = (command) => {
+      if (command.name !== 'get' || command.words[2] !== String(plan.limits.getChunk)) return
+      reached()
+      return hold.closed
+    }
+    const old = capture({ rules: wideRules, od: echo.od, boot: BOOT, vault, signed: signed.signed, open: releaseFiles(signed), progress: (done) => counted.push(done) })
+    old.catch(() => {})
+    await held
+    await end(shelf, vault)
+    const before = counted.length
+    const gets = echo.count('get')
+    hold.open()
+    await expect(old).rejects.toMatchObject({ code })
+    expect(echo.count('get')).toBe(gets)
+    expect(counted.length).toBe(before)
+    vault.drop()
+  })
+})
+
+describe('a result', () => {
+  const sealedIn = async () => {
     const shelf = fakeShelf()
     const vault = newVault(shelf)
-    const slow = softEcho(backup)
-    const hold = holdAt(slow, 'nand', 5)
-    const old = read(shelf, { vault, echo: slow })
-    old.catch(() => {})
-    await hold.reached
+    const sealed = await (await read(shelf, { vault })).seal(unit)
+    return { shelf, vault, sealed }
+  }
+
+  test('stays good after the files are closed', async () => {
+    const { vault, sealed } = await sealedIn()
+    await vault.close()
+    expect(sealed.stale()).toBe(false)
     vault.drop()
-    const writes = shelf.log.length
-    hold.release()
-    await expect(old).rejects.toMatchObject({ code: 'E_DISK' })
-    expect(shelf.log.length).toBe(writes)
-    await run(shelf)
-    same(shelf)
+  })
+
+  test.each<[string, (vault: PrivateVault) => unknown]>([
+    ['closed', (vault) => vault.drop()],
+    ['deleted', (vault) => vault.remove()],
+    ['found to have failed', (vault) => vault.read(0, 1).catch(() => {})],
+  ])('is stale once the storage was %s', async (_, end) => {
+    const { vault, sealed } = await sealedIn()
+    expect(sealed.stale()).toBe(false)
+    await end(vault)
+    expect(sealed.stale()).toBe(true)
+    vault.drop()
   })
 })
