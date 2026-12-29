@@ -21,13 +21,18 @@ const LEVELS: [i32; 6] = [
     0x7d0b_bc00,
 ];
 const SLOTS: usize = 512;
-const HISTORY_BYTES: usize = 240 * size_of::<f64>();
-const QUEUE_BYTES: usize = CAPACITY * size_of::<i16>();
+const READ: usize = 160;
+const HISTORY: usize = 240;
+const FILTER_BUFFERS: [usize; 8] = [HISTORY, 241, 321, 801, 1920, 2160, 4800, 5040];
+const PERIOD_BUFFERS: [usize; 4] = [320, 800, 1920, 4800];
+const LARGEST_OTHER_BYTES: usize = 511;
 
 thread_local! {
     static TRACKING: Cell<bool> = const { Cell::new(false) };
-    static LIVE: [Cell<(usize, usize)>; SLOTS] = const { [const { Cell::new((0, 0)) }; SLOTS] };
+    static LINE: Cell<usize> = const { Cell::new(usize::MAX) };
+    static LIVE: [Cell<Buffer>; SLOTS] = const { [const { Cell::new(NOTHING) }; SLOTS] };
     static FREED: [Cell<usize>; SLOTS] = const { [const { Cell::new(0) }; SLOTS] };
+    static UNKNOWN: Cell<usize> = const { Cell::new(0) };
 }
 
 struct Scanning;
@@ -35,41 +40,62 @@ struct Scanning;
 #[global_allocator]
 static ALLOCATOR: Scanning = Scanning;
 
-fn is_sample(bytes: &[u8]) -> bool {
-    let near = |value: f64, level: i32, within: f64| {
-        let expected = f64::from(level) / 2_147_483_648.0;
-        ((value - expected) / expected).abs() < within
-    };
-    LEVELS.iter().any(|&level| match *bytes {
-        [a, b] => i32::from(i16::from_le_bytes([a, b])) == (level + 0x8000) >> 16,
-        [a, b, c, d] => {
-            let pcm = i32::from(i16::from_le_bytes([a, b]));
-            ([a, b] == [c, d] && pcm == (level + 0x8000) >> 16)
-                || i32::from_le_bytes([a, b, c, d]) == level
-                || near(f64::from(f32::from_le_bytes([a, b, c, d])), level, 1e-5)
-        }
-        [a, b, c, d, e, f, g, h] => near(f64::from_le_bytes([a, b, c, d, e, f, g, h]), level, 1e-6),
-        _ => false,
-    })
+#[derive(Clone, Copy)]
+struct Buffer {
+    start: usize,
+    width: usize,
+    len: usize,
 }
 
-unsafe fn marked(start: usize, size: usize) -> bool {
-    let bytes = |at: usize, out: &mut [u8]| {
-        for (k, byte) in out.iter_mut().enumerate() {
-            *byte = unsafe { std::ptr::read_volatile((start + at + k) as *const u8) };
-        }
-    };
-    let widths: &[usize] = if size == QUEUE_BYTES {
-        &[2, 4, 8]
-    } else {
-        &[4, 8]
-    };
-    widths.iter().any(|&width| {
-        (0..size / width).any(|word| {
-            let mut read = [0u8; 8];
-            bytes(word * width, &mut read[..width]);
-            is_sample(&read[..width])
-        })
+const NOTHING: Buffer = Buffer {
+    start: 0,
+    width: 0,
+    len: 0,
+};
+
+impl Buffer {
+    fn of_samples(start: usize, layout: Layout) -> Option<Buffer> {
+        let width = layout.align();
+        let len = layout.size() / width;
+        let samples = match width {
+            2 => len == CAPACITY,
+            4 => PERIOD_BUFFERS.contains(&len) || len.is_multiple_of(LINE.get()),
+            8 => FILTER_BUFFERS.contains(&len),
+            _ => false,
+        };
+        samples.then_some(Buffer { start, width, len })
+    }
+
+    unsafe fn count(self) -> usize {
+        (0..self.len)
+            .filter(|&at| match self.width {
+                2 => is_pcm(unsafe { std::ptr::read_volatile((self.start as *const i16).add(at)) }),
+                4 => {
+                    is_word(unsafe { std::ptr::read_volatile((self.start as *const u32).add(at)) })
+                }
+                _ => is_near(
+                    unsafe { std::ptr::read_volatile((self.start as *const f64).add(at)) },
+                    1e-6,
+                ),
+            })
+            .count()
+    }
+}
+
+fn is_pcm(value: i16) -> bool {
+    LEVELS
+        .iter()
+        .any(|&level| i32::from(value) == (level + 0x8000) >> 16)
+}
+
+fn is_word(bits: u32) -> bool {
+    LEVELS.contains(&bits.cast_signed()) || is_near(f64::from(f32::from_bits(bits)), 1e-5)
+}
+
+fn is_near(value: f64, within: f64) -> bool {
+    LEVELS.iter().any(|&level| {
+        let expected = f64::from(level) / 2_147_483_648.0;
+        ((value - expected) / expected).abs() < within
     })
 }
 
@@ -77,27 +103,35 @@ unsafe impl GlobalAlloc for Scanning {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         let pointer = unsafe { System.alloc_zeroed(layout) };
         if TRACKING.get() {
-            LIVE.with(|live| {
-                let Some(slot) = live.iter().find(|slot| slot.get().0 == 0) else {
-                    std::process::abort();
-                };
-                slot.set((pointer as usize, layout.size()));
-            });
+            if let Some(buffer) = Buffer::of_samples(pointer as usize, layout) {
+                LIVE.with(|live| {
+                    let Some(slot) = live.iter().find(|slot| slot.get().start == 0) else {
+                        std::process::abort();
+                    };
+                    slot.set(buffer);
+                });
+            } else if layout.size() > LARGEST_OTHER_BYTES {
+                UNKNOWN.set(layout.size());
+            }
         }
         pointer
     }
 
     unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
         LIVE.with(|live| {
-            if let Some(slot) = live.iter().find(|slot| slot.get().0 == pointer as usize) {
-                if unsafe { marked(pointer as usize, layout.size()) } {
+            if let Some(slot) = live
+                .iter()
+                .find(|slot| slot.get().start == pointer as usize)
+            {
+                let samples = unsafe { slot.get().count() };
+                if samples > 0 {
                     FREED.with(|freed| {
                         if let Some(entry) = freed.iter().find(|entry| entry.get() == 0) {
-                            entry.set(layout.size());
+                            entry.set(samples);
                         }
                     });
                 }
-                slot.set((0, 0));
+                slot.set(NOTHING);
             }
         });
         unsafe { System.dealloc(pointer, layout) }
@@ -111,14 +145,25 @@ fn tracked<T>(run: impl FnOnce() -> T) -> T {
     value
 }
 
-fn held() -> Vec<usize> {
+fn leak_and_count(rig: Rig) -> (Vec<usize>, Vec<usize>) {
+    std::mem::forget(rig);
+    let mut queued = Vec::new();
+    let mut others = Vec::new();
     LIVE.with(|live| {
-        live.iter()
-            .map(Cell::get)
-            .filter(|&(start, size)| start != 0 && unsafe { marked(start, size) })
-            .map(|(_, size)| size)
-            .collect()
-    })
+        for buffer in live.iter().map(|slot| slot.replace(NOTHING)) {
+            let samples = unsafe { buffer.count() };
+            if samples == 0 {
+                continue;
+            }
+            if buffer.width == size_of::<i16>() {
+                queued.push(samples);
+            } else {
+                others.push(samples);
+            }
+        }
+    });
+    others.sort_unstable();
+    (queued, others)
 }
 
 fn freed() -> Vec<usize> {
@@ -126,14 +171,9 @@ fn freed() -> Vec<usize> {
         freed
             .iter()
             .map(|entry| entry.replace(0))
-            .filter(|&size| size != 0)
+            .filter(|&samples| samples != 0)
             .collect()
     })
-}
-
-fn sorted(mut sizes: Vec<usize>) -> Vec<usize> {
-    sizes.sort_unstable();
-    sizes
 }
 
 struct Rig {
@@ -153,6 +193,7 @@ impl Rig {
         let microphones = Microphones::new(clock.clone(), 7);
         let switch = microphones.switch();
         let policy = synthetic(SYNTHETIC_LATENCY_MS);
+        LINE.set(policy.retention());
         let (input, tap) =
             tracked(|| Input::ul9(switch, POLARITY, 0, policy, clock)).expect("the input");
         Rig {
@@ -237,14 +278,15 @@ impl Rig {
         assert_ne!(self.give(&bytes, captured), State::Open);
     }
 
-    fn kept_while_open(&self, running: bool) -> Vec<usize> {
-        let line = self.delay_frames * size_of::<i32>();
-        let mut sizes = vec![line, line, line, HISTORY_BYTES];
-        if running {
-            sizes.push(QUEUE_BYTES);
+    fn read_all(&mut self) {
+        let session = self.session.as_mut().unwrap();
+        let mut out = [0; READ];
+        for _ in 0..=CAPACITY / READ {
+            if tracked(|| session.read(&mut out)) != Read::Samples {
+                return;
+            }
         }
-        sizes.sort_unstable();
-        sizes
+        panic!("never read to the end");
     }
 }
 
@@ -252,15 +294,9 @@ type Event = fn(&mut Rig);
 
 const EVENTS: [(&str, Event); 16] = [
     ("open between periods", |_| {}),
-    ("run being read", |r| {
-        let session = r.session.as_mut().unwrap();
-        let mut out = [0; 160];
-        tracked(|| while session.read(&mut out) == Read::Samples {});
-    }),
+    ("run being read", Rig::read_all),
     ("run read, then xrun", |r| {
-        let session = r.session.as_mut().unwrap();
-        let mut out = [0; 160];
-        tracked(|| while session.read(&mut out) == Read::Samples {});
+        r.read_all();
         let input = r.input();
         tracked(|| input.xrun());
     }),
@@ -313,50 +349,58 @@ const EVENTS: [(&str, Event); 16] = [
     }),
 ];
 
+fn rig_after(event: &str, apply: Event) -> Rig {
+    let mut rig = Rig::new();
+    rig.open();
+    if !matches!(event, "open between periods" | "input dropped while open") {
+        rig.listen();
+    }
+    assert_eq!(freed(), [0; 0], "{event}: freed before the event");
+    apply(&mut rig);
+    rig
+}
+
 #[test]
 fn a_close_leaves_no_sample_and_a_drop_only_the_filter_history() {
+    let mut wrong = Vec::new();
+    let mut expect = |event: &str, what: &str, found: &[usize], wanted: &[usize]| {
+        if found != wanted {
+            wrong.push(format!("{event}: {found:?} samples {what}, not {wanted:?}"));
+        }
+    };
     for (event, apply) in EVENTS {
-        freed();
-        let mut rig = Rig::new();
-        rig.open();
-        if !matches!(event, "open between periods" | "input dropped while open") {
-            rig.listen();
-        }
-        assert!(!held().is_empty(), "{event}: the scan sees nothing");
-        assert_eq!(freed(), [0; 0], "{event}: freed before the event");
-        apply(&mut rig);
-        let held = sorted(held());
-        let dropped = freed();
         let stays_open = matches!(event, "open between periods" | "run being read");
-        if stays_open {
-            assert_eq!(
-                held,
-                rig.kept_while_open(event == "run being read"),
-                "{event}"
-            );
+        let rig = rig_after(event, apply);
+        let lost: &[usize] = if event == "input dropped while open" {
+            &[HISTORY]
         } else {
-            assert_eq!(held, [0; 0], "{event}: held afterwards");
-        }
-        if event == "input dropped while open" {
-            assert_eq!(
-                dropped,
-                [HISTORY_BYTES],
-                "{event}: freed with samples in it"
-            );
-        } else {
-            assert_eq!(dropped, [0; 0], "{event}: freed with samples in it");
-        }
-        let session = rig.session.take();
-        let input = rig.input.take();
-        tracked(|| {
-            drop(session);
-            drop(input);
-        });
-        let history = if stays_open {
-            vec![HISTORY_BYTES]
-        } else {
-            vec![]
+            &[]
         };
-        assert_eq!(freed(), history, "{event}: freed by the final drop");
+        expect(event, "freed", &freed(), lost);
+        drop(rig);
+        let history: &[usize] = if stays_open { &[HISTORY] } else { &[] };
+        expect(event, "freed by the final drop", &freed(), history);
+
+        let rig = rig_after(event, apply);
+        let line = rig.delay_frames;
+        freed();
+        let (queued, others) = leak_and_count(rig);
+        if event == "run being read" {
+            assert!(queued.iter().sum::<usize>() < READ, "{event}: {queued:?}");
+        } else {
+            expect(event, "queued", &queued, &[]);
+        }
+        let kept: &[usize] = if stays_open {
+            &[HISTORY, line, line, line]
+        } else {
+            &[]
+        };
+        expect(event, "held", &others, kept);
+        assert_eq!(
+            UNKNOWN.get(),
+            0,
+            "{event}: bytes in a buffer the scan skips"
+        );
     }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

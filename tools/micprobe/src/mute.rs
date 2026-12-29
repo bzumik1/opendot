@@ -3,6 +3,7 @@ use crate::hardware::HardwareReading;
 use crate::mute_sensor::Polarity;
 use crate::timeline::{Anchor, AudioClock, FrameSpan, TimedReading};
 use std::num::{NonZeroU32, NonZeroUsize};
+use std::sync::atomic::{Ordering::SeqCst, compiler_fence};
 
 pub const SW_MUTE_DEVICE: usize = 0x0e;
 
@@ -515,9 +516,11 @@ impl Gate {
 
     fn wipe(&mut self) {
         for line in &mut self.delay {
-            line.fill(0);
-            std::hint::black_box(line);
+            for sample in line {
+                unsafe { std::ptr::write_volatile(sample, 0) };
+            }
         }
+        compiler_fence(SeqCst);
     }
 
     fn cut(&mut self) -> Option<Closed> {
@@ -636,7 +639,7 @@ impl Gate {
             self.clock.lose();
             self.interrupt(Closed::Unsynced);
         }
-        let retention = self.policy.retention();
+        let retention = self.delay.first().map_or(0, |line| line.len());
         for i in 0..n {
             self.track_levels(block, i);
             let state = self.decide();
