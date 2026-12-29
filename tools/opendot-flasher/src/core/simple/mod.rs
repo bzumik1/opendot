@@ -750,6 +750,7 @@ impl Core {
         let lasting = match problem.kind {
             ProblemKind::Restore => true,
             ProblemKind::Help => problem.code != "E_DEVICE" || !problem.checks.is_empty(),
+            ProblemKind::Retry => problem.code == "E_BACKUP" && !problem.checks.is_empty(),
             _ => false,
         };
         self.journal.problem = lasting.then(|| problem.clone());

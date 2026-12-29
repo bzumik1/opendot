@@ -8,6 +8,9 @@ const PAGES = PEB / PAGE
 export const RAW_PAGE = PAGE + OOB
 export const RAW_PEB = PAGES * RAW_PAGE
 const LAYOUT = 0x7fffefff
+const VID_AT = 2048
+const VID_MAGIC = '5542492101'
+const JUDGED = ['misc', 'idme_nand', 'uboot_a', 'uboot_b', 'tee1', 'tee2', 'scp_a', 'scp_b', 'mcupm_a', 'mcupm_b']
 
 export interface RawSource {
   pebs: number
@@ -39,8 +42,12 @@ const headerOk = (data: Uint8Array): boolean => crcRaw(data.subarray(0, 60)) ===
 const readLeb = async (source: RawSource, peb: number): Promise<Bytes> =>
   strip(await source.read(peb * RAW_PEB, RAW_PEB)).subarray(PEB - LEB)
 
-export const scanUbi = async (source: RawSource, eccOffsets: number[] = []): Promise<UbiMap> => {
-  const damaged = new Set(eccOffsets.map((offset) => Math.floor(offset / PEB)))
+const whole = (header: Uint8Array, data: Uint8Array): boolean => {
+  const size = view(header).getUint32(20)
+  return header[6] === 0 || (size <= data.length && crcRaw(data.subarray(0, size)) === view(header).getUint32(32))
+}
+
+export const chooseUbi = async (source: RawSource): Promise<UbiMap> => {
   const volumes = new Map<number, Map<number, Leb>>()
   let imageSeq: number | null = null
   let ignored = 0
@@ -61,7 +68,7 @@ export const scanUbi = async (source: RawSource, eccOffsets: number[] = []): Pro
     imageSeq = seq
     const vid = page.subarray(vidOffset, vidOffset + 64)
     if (vid.every((byte) => byte === 0xff)) continue
-    if (hex(vid.subarray(0, 5)) !== '5542492101' || !headerOk(vid)) {
+    if (hex(vid.subarray(0, 5)) !== VID_MAGIC || !headerOk(vid)) {
       ignored++
       continue
     }
@@ -81,24 +88,47 @@ export const scanUbi = async (source: RawSource, eccOffsets: number[] = []): Pro
       if (other.sqnum === sqnum) throw new Error('two blocks have the same sequence number')
       const candidate = other.sqnum > sqnum ? other.peb : peb
       const raw = strip(await source.read(candidate * RAW_PEB, RAW_PEB))
-      const header = view(raw.subarray(vidOffset, vidOffset + 64))
-      const size = header.getUint32(20)
-      const whole =
-        header.getUint8(6) === 0 ||
-        (size <= LEB && crcRaw(raw.subarray(PEB - LEB, PEB - LEB + size)) === header.getUint32(32))
-      if ((candidate === peb) !== whole) continue
+      if ((candidate === peb) !== whole(raw.subarray(vidOffset, vidOffset + 64), raw.subarray(PEB - LEB))) continue
     }
     lebs.set(lnum, { peb, sqnum })
   }
   if (imageSeq === null) throw new Error('the dump holds no UBI image')
-  for (const [id, lebs] of volumes) {
+  return { imageSeq, volumes, ignored }
+}
+
+export const checkUbi = async (source: RawSource, map: UbiMap, eccOffsets: number[] = []): Promise<void> => {
+  const damaged = new Set(eccOffsets.map((offset) => Math.floor(offset / PEB)))
+  for (const [id, lebs] of map.volumes) {
     for (const [lnum, leb] of lebs) {
       if (damaged.has(leb.peb)) throw new Error(`block ${lnum} of volume ${id} could not be read without errors`)
     }
   }
-  const map = { imageSeq, volumes, ignored }
   await checkVolumeTable(source, map)
+}
+
+export const scanUbi = async (source: RawSource, eccOffsets: number[] = []): Promise<UbiMap> => {
+  const map = await chooseUbi(source)
+  await checkUbi(source, map, eccOffsets)
   return map
+}
+
+export const contested = async (source: RawSource, map: UbiMap, saved: readonly string[]): Promise<string[]> => {
+  const copies = new Map<string, Leb & { whole: boolean }>()
+  for (let peb = 0; peb < source.pebs; peb++) {
+    const header = (await source.read(peb * RAW_PEB, PAGE)).subarray(VID_AT, VID_AT + 64)
+    if (hex(header.subarray(0, 5)) !== VID_MAGIC || !headerOk(header)) continue
+    const at = view(header)
+    const key = `${at.getUint32(8)}/${at.getUint32(12)}`
+    const copy = { peb, sqnum: at.getBigUint64(40), whole: header[6] === 0 || whole(header, await readLeb(source, peb)) }
+    const have = copies.get(key)
+    if (!have || (copy.whole === have.whole ? copy.sqnum > have.sqnum : copy.whole)) copies.set(key, copy)
+  }
+  const differs = (id: number, lebs: number): boolean =>
+    Array.from({ length: lebs }, (_, lnum) => lnum).some((lnum) => copies.get(`${id}/${lnum}`)?.peb !== map.volumes.get(id)?.get(lnum)?.peb)
+  const volumes = plan.volumes
+    .filter(({ id, name, lebs }) => (JUDGED.includes(name) || saved.includes(name)) && differs(id, lebs))
+    .map(({ name }) => name)
+  return differs(LAYOUT, 2) ? ['volume-table', ...volumes] : volumes
 }
 
 const RECORD = 172

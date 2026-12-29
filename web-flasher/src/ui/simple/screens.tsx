@@ -481,7 +481,7 @@ const Stopped = ({ simple, busy, send, reveal, openHelp }: Props): JSX.Element =
       <Echo powered light={view.light} />
       {view.action ? (
         <>
-          {view.cut ? null : <p>{t(KIND[view.action].next)}</p>}
+          {view.cut ? null : <p>{t(view.next ?? KIND[view.action].next)}</p>}
           <div class="act">
             <Primary disabled={busy && view.action !== 'help'} onClick={action[view.action]}>
               {t(KIND[view.action].button)}

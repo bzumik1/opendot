@@ -1,5 +1,5 @@
 import { expect, type Page, type WebSocketRoute } from '@playwright/test'
-import type { Action, Simple } from '../src/core/backend'
+import type { Action, Simple, Snapshot } from '../src/core/backend'
 
 const port = Number(process.env.OPENDOT_TEST_PORT ?? 4173) + 1
 const CODE = 'A'.repeat(43)
@@ -74,7 +74,7 @@ export interface Mock {
   show(simple: Simple): Promise<void>
   reply(handler: (action: Action) => Simple | null): void
   refuse(code: string): void
-  expert(): void
+  expert(error?: Snapshot['error']): void
   hold(): void
   answer(count?: number): void
   drop(code: number): Promise<void>
@@ -89,10 +89,11 @@ export const mockCompanion = async (page: Page, first: Simple, options: { demo?:
   let handler: (action: Action) => Simple | null = () => null
   const actions: Action[] = []
   let refused: string | null = null
+  let failure: Snapshot['error'] = null
   let nonce = present.nonce
   let held: string[] | null = null
   const demo = options.demo ? { scenario: 'ready', trouble: null, mac: '', published: { a: '', b: '' } } : null
-  const push = (): void => socket?.send(JSON.stringify({ type: 'snapshot', snapshot: { ...present, nonce, busy: null, link: 'none', demo, simple: current, language: null } }))
+  const push = (): void => socket?.send(JSON.stringify({ type: 'snapshot', snapshot: { ...present, nonce, busy: null, link: 'none', demo, simple: current, language: null, error: failure } }))
   const key = (simple: Simple | null): string => JSON.stringify([simple?.screen, simple?.plug?.why ?? null, simple?.problem ?? null])
   const set = (simple: Simple): void => {
     if (key(simple) !== key(current)) rev += 1
@@ -127,8 +128,9 @@ export const mockCompanion = async (page: Page, first: Simple, options: { demo?:
     reply: (next) => {
       handler = next
     },
-    expert: () => {
+    expert: (error = null) => {
       current = null
+      failure = error
       push()
     },
     refuse: (code) => {

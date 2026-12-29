@@ -1,10 +1,11 @@
 import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
-import { sha } from '../../src/core/bytes'
+import { crcRaw, sha } from '../../src/core/bytes'
 import type { Journal, Manifest } from '../../src/core/journal'
 import { bytesSource } from '../../src/core/store'
 import { plan } from '../../src/core/plan'
+import { RAW_PEB } from '../../src/core/ubi'
 import { Bench } from '../../testkit/node'
 import { stages } from './stages'
 
@@ -166,5 +167,103 @@ describe('the choice of BL2 before U-Boot is written', () => {
     await expect(engine.act({ type: 'step', at: 'forward/uboot-a', input: {} })).rejects.toThrow('No U-Boot was written')
     expect(engine.snapshot()).toMatchObject({ at: 'forward/uboot-a', started: false, canRollback: true })
     for (const name of ['uboot_a', 'uboot_b']) expect(bench.volume(name).equals(bench.original(name))).toBe(true)
+  })
+})
+
+const newerCopy = (flash: Buffer, name: string): void => {
+  const id = plan.volumes.find((volume) => volume.name === name)?.id ?? 0x7fffefff
+  const blocks = Array.from({ length: flash.length / RAW_PEB }, (_, peb) => flash.subarray(peb * RAW_PEB, (peb + 1) * RAW_PEB))
+  const held = blocks.find((block) => block.toString('latin1', 2048, 2052) === 'UBI!' && block.readUInt32BE(2056) === id && block.readUInt32BE(2060) === 0) as Buffer
+  const free = blocks.find((block) => block.every((byte) => byte === 0xff)) as Buffer
+  const page = plan.limits.page
+  const last = (plan.limits.peb / page - 1) * (page + plan.limits.oob) + page - 1
+  free.set(held)
+  free[60] = (free[60] as number) ^ 1
+  free.writeBigUInt64BE(1000000n, 2088)
+  free.writeUInt32BE(crcRaw(free.subarray(2048, 2108)) >>> 0, 2108)
+  free[last] = (free[last] as number) ^ 0xff
+}
+
+const refusal = (name: string) => ({ code: 'E_UNCERTAIN', message: expect.stringContaining(`what ${name} holds`) })
+
+describe('a backup that is not certain', () => {
+  for (const name of ['boot_a', 'misc', 'idme_nand', 'volume-table']) {
+    test(`a newer copy of ${name} with a damaged erase header stops before the attach`, async () => {
+      const bench = stages().make()
+      const path = join(bench.base, 'root/dev/mtd7')
+      const flash = readFileSync(path)
+      newerCopy(flash, name)
+      writeFileSync(path, flash)
+      const before = contents(bench)
+      bench.strike([])
+      const engine = await bench.engine()
+      await expect(bench.drive(engine)).rejects.toMatchObject(refusal(name))
+      expect(engine.snapshot()).toMatchObject({ at: 'forward/extract', canRollback: false })
+      expect(bench.struck('nand')).toBeGreaterThan(0)
+      expect(bench.struck('flash attach')).toBe(0)
+      expect(contents(bench)).toEqual(before)
+    })
+  }
+
+  const { from } = stages('attach-1', 'attach-4')
+
+  const savedBefore = (bench: Bench, name: string): void => {
+    const list = join(bench.store.root, 'backup/manifest.json')
+    const manifest = JSON.parse(readFileSync(list, 'utf8')) as Manifest
+    const parts = manifest.parts.filter(({ mtd }) => mtd === plan.device.ubiMtd)
+    const paths = parts.map((part) => join(bench.store.root, `backup/mtd${part.mtd}/${String(part.index).padStart(4, '0')}`))
+    const pieces = paths.map((path) => readFileSync(path))
+    const flash = Buffer.concat(pieces)
+    newerCopy(flash, name)
+    let start = 0
+    parts.forEach((part, i) => {
+      const data = flash.subarray(start, (start += (pieces[i] as Buffer).length))
+      writeFileSync(paths[i] as string, data)
+      part.sha256 = sha(new Uint8Array(data))
+    })
+    writeFileSync(list, JSON.stringify(manifest))
+  }
+
+  test('a session saved before this check does not attach, and can begin its backup again', async () => {
+    const bench = from('attach-1')
+    savedBefore(bench, 'boot_a')
+    const before = contents(bench)
+    bench.strike([])
+    const engine = await bench.engine()
+    for (let count = 0; count < 2; count++) await expect(bench.drive(engine)).rejects.toMatchObject(refusal('boot_a'))
+    expect(engine.snapshot()).toMatchObject({ at: 'forward/attach-1', canRollback: false })
+    expect(bench.struck('flash attach')).toBe(0)
+    expect(contents(bench)).toEqual(before)
+    bench.power()
+    const again = await bench.engine()
+    await expect(bench.drive(again)).rejects.toMatchObject({ code: 'E_AGAIN' })
+    await bench.drive(again, 'presave')
+    expect(bench.struck('flash attach')).toBeGreaterThan(0)
+  })
+
+  test('a session marked as attached is not judged again at the first attach', async () => {
+    const bench = from('attach-1')
+    savedBefore(bench, 'boot_a')
+    const file = join(bench.store.root, 'session.json')
+    writeFileSync(file, JSON.stringify({ ...(JSON.parse(readFileSync(file, 'utf8')) as Journal), attached: true }))
+    bench.strike([])
+    const engine = await bench.engine()
+    await bench.drive(engine, 'presave')
+    expect(bench.struck('flash attach')).toBeGreaterThan(0)
+    expect(engine.snapshot().canRollback).toBe(true)
+  })
+
+  test('a session that has attached goes on and can go back', async () => {
+    const bench = from('attach-4')
+    savedBefore(bench, 'boot_a')
+    bench.strike([])
+    const engine = await bench.engine()
+    await bench.drive(engine, 'leave-4')
+    expect(bench.struck('flash attach')).toBeGreaterThan(0)
+    bench.power()
+    const again = await bench.engine()
+    await bench.goBack(again)
+    expect(again.snapshot().rollback).toBe('done')
+    for (const name of plan.writable) expect(bench.volume(name).equals(bench.original(name)), name).toBe(true)
   })
 })

@@ -178,6 +178,19 @@ test('a stop shows one sentence and one next action', async ({ page }) => {
   await expect.poll(() => goes(mock.actions)).toEqual([{ go: 'retry' }, { go: 'unplugged' }, { go: 'restore-ask' }])
 })
 
+for (const [language, text] of [['en', en], ['cs', cs]] as const) {
+  test(`an uncertain backup says how to make a new one (${language})`, async ({ page }) => {
+    const mock = await mockCompanion(page, state({ screen: 'stopped', stage: 3, problem: stop('E_BACKUP', 'retry', ['boot_a']) }), { lang: language })
+    await mock.open()
+    await look(page, text.stopped.title, 1)
+    await expect(page.locator('main .notice')).toHaveText(`${text.stopped.uncertain.text} ${text.stopped.unchanged}`)
+    await expect(page.locator('main').getByText(text.stopped.uncertain.next)).toBeVisible()
+    await expect(page.getByText(text.stopped.retry.next)).toHaveCount(0)
+    await press(page, text.stopped.retry.button)
+    expect(goes(mock.actions)).toContainEqual({ go: 'retry' })
+  })
+}
+
 test('a result that was not verified leads to the help and hides the next steps', async ({ page }) => {
   const mock = await mockCompanion(page, state({ screen: 'done', stage: 4, result: { started: false, reserve: 'waiting', name: 'opendot-1a2b3c' } }))
   await mock.open()
@@ -563,6 +576,18 @@ test('expert mode can be left again when the page came from the steps', async ({
   await expect(page.locator('.stages')).toBeVisible()
   await press(page, 'Leave expert mode')
   await expect.poll(() => goes(mock.actions)).toEqual([{ go: 'expert' }, { go: 'home' }])
+})
+
+test('expert mode says what helps after a backup that is not certain', async ({ page }) => {
+  const mock = await mockCompanion(page, state({ screen: 'check', stage: 1 }))
+  await mock.open()
+  mock.expert({ code: 'E_UNCERTAIN', text: 'It is not certain what boot_a holds.' })
+  const box = page.locator('.error')
+  await expect(box.locator('code')).toHaveText('E_UNCERTAIN')
+  await expect(box).toContainText('let the Echo start normally once')
+  await expect(box).toContainText('a new session folder, with a new backup')
+  await expect(box).toContainText('Nothing was written')
+  await expect(box).not.toContainText('Do not go on')
 })
 
 test('a missing release cannot be started', async ({ page }) => {

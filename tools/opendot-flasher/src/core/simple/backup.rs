@@ -138,17 +138,27 @@ impl Core {
         )
     }
 
-    fn uncertain(&mut self, volumes: Vec<String>) -> Stop {
+    fn uncertain(&mut self, checks: Vec<String>) -> Stop {
+        if let Err(stop) = self.new_dump() {
+            return stop;
+        }
         self.view.problem = Some(SimpleProblem {
             code: "E_BACKUP".to_owned(),
-            kind: ProblemKind::Help,
-            checks: volumes,
+            kind: ProblemKind::Retry,
+            checks,
             interrupted: false,
         });
         Stop::new(
             "E_BACKUP",
             "A part of the flash in the backup has a damaged or doubled block and it is not certain what it holds. Nothing is written.",
         )
+    }
+
+    fn unsound(&mut self, stop: Stop) -> Stop {
+        if stop.code != "E_UNEXPECTED" {
+            return stop;
+        }
+        self.uncertain(vec!["flash".to_owned()])
     }
 
     fn same_unit(&mut self, identity: &Identity) -> Outcome<String> {
@@ -222,12 +232,12 @@ impl Core {
             .ok_or_else(|| Stop::new("E_BACKUP", "The backup is not complete."))?;
         let source = ubi_source(&plan, &dump, &manifest)?;
         let ecc = ecc_offsets(&plan, &manifest);
-        let map = choose_ubi(&plan, &source)?;
+        let map = choose_ubi(&plan, &source).map_err(|stop| self.unsound(stop))?;
         let volumes = contested(&plan, &source, &ecc, &map, &SAVED)?;
         if !volumes.is_empty() {
             return Err(self.uncertain(volumes));
         }
-        check_ubi(&plan, &source, &map, &ecc)?;
+        check_ubi(&plan, &source, &map, &ecc).map_err(|stop| self.unsound(stop))?;
         let mut list = String::new();
         for (index, name) in SAVED.into_iter().enumerate() {
             self.work(Part::Copying, index as u64, SAVED.len() as u64);

@@ -92,6 +92,7 @@ pub struct Wire {
     pub received: u64,
     pub flipped: u32,
     pub longest: usize,
+    pub log: Vec<u8>,
     column: usize,
 }
 
@@ -146,6 +147,7 @@ impl Port for PtyPort {
         let mut copy = data.to_vec();
         let drop_now = {
             let mut wire = self.wire.lock().unwrap();
+            wire.log.extend_from_slice(data);
             for byte in &copy {
                 wire.column = if *byte == b'\n' { 0 } else { wire.column + 1 };
                 wire.longest = wire.longest.max(wire.column);

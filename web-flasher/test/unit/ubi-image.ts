@@ -44,17 +44,18 @@ export const volumeTable = (overrides: { id: number; patch: (record: Uint8Array)
   return table
 }
 
-export const peb = (seq: number, block: Block | null, options: { badEc?: boolean } = {}): Uint8Array => {
+export const peb = (seq: number, block: Block | null, options: { badEc?: boolean; vidAt?: number } = {}): Uint8Array => {
+  const vidAt = options.vidAt ?? 64
   const out = padded(PEB)
   const ec = out.subarray(0, 64)
   ec.fill(0)
   ec.set([0x55, 0x42, 0x49, 0x23, 1])
-  put32(ec, 16, 64)
+  put32(ec, 16, vidAt)
   put32(ec, 20, PEB - LEB)
   put32(ec, 24, seq)
   put32(ec, 60, crcRaw(ec.subarray(0, 60)) ^ (options.badEc ? 1 : 0))
   if (block) {
-    const vid = out.subarray(64, 128)
+    const vid = out.subarray(vidAt, vidAt + 64)
     vid.fill(0)
     vid.set([0x55, 0x42, 0x49, 0x21, 1])
     vid[5] = 1

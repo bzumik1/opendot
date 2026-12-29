@@ -9,6 +9,7 @@ use crate::core::bl2::{First, first_copy};
 use crate::core::bytes::{clean, hex, is_hex, random, sha, text};
 use crate::core::fastboot::Fastboot;
 use crate::core::fdt::fdt_size;
+use crate::core::identify::contested;
 use crate::core::journal::{
     CopyState, FileEntry, Journal, KeysChoice, Manifest, PackageChoice, Presaved, Provision,
     ReportEntry, StageFile, new_journal, read_journal, write_journal,
@@ -28,7 +29,10 @@ use crate::core::report::{COPY_B, Known, Report, judge_report, parse_report};
 use crate::core::simple;
 use crate::core::stop::{is_link, plain};
 use crate::core::store::{Store, copy_file, digest_source, plain_digest};
-use crate::core::ubi::{IdmeCheck, image_length, peb_of, read_volume, scan_ubi};
+use crate::core::ubi::{
+    IdmeCheck, RawSource, UbiMap, check_ubi, choose_ubi, image_length, peb_of, read_volume,
+    scan_ubi,
+};
 use crate::core::uboot::{inspect_pair, inspect_single};
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -296,6 +300,21 @@ fn words(items: &[&str]) -> Vec<String> {
 }
 
 fn noop(_: u64) {}
+
+fn certain(plan: &Plan, source: &dyn RawSource, ecc: &[u64], map: &UbiMap) -> Outcome<()> {
+    let writable: Vec<&str> = plan.writable.iter().map(String::as_str).collect();
+    let volumes = contested(plan, source, ecc, map, &writable)?;
+    if volumes.is_empty() {
+        return Ok(());
+    }
+    Err(Stop::new(
+        "E_UNCERTAIN",
+        format!(
+            "It is not certain what {} holds: the backup has a damaged or doubled block there. Nothing is written. Letting the Echo start normally once may help. Then begin again in a new session folder.",
+            volumes.join(", ")
+        ),
+    ))
+}
 
 impl Engine {
     pub fn open(
@@ -1510,7 +1529,10 @@ impl Work {
         let mut volumes: BTreeMap<String, String> = BTreeMap::new();
         let mut first = First::Unclear;
         let scanned = (|| -> Outcome<()> {
-            let map = scan_ubi(&plan, &source, &ecc_offsets(&plan, &manifest))?;
+            let ecc = ecc_offsets(&plan, &manifest);
+            let map = choose_ubi(&plan, &source)?;
+            certain(&plan, &source, &ecc, &map)?;
+            check_ubi(&plan, &source, &map, &ecc)?;
             let mut shapes: BTreeMap<String, (Vec<u8>, usize)> = BTreeMap::new();
             for (index, volume) in plan.volumes.iter().enumerate() {
                 self.ui.working(
@@ -2116,6 +2138,16 @@ impl Work {
                     "The flasher was restarted since the backup, so the flash is compared with the backup once more. Your files stay.",
                 ));
             }
+        }
+        if untouched && !self.journal.attached {
+            let source = ubi_source(&self.plan, &self.store, &manifest)?;
+            let map = choose_ubi(&self.plan, &source)?;
+            certain(
+                &self.plan,
+                &source,
+                &ecc_offsets(&self.plan, &manifest),
+                &map,
+            )?;
         }
         self.same_flash(&manifest)?;
         if !self.journal.attached {

@@ -19,7 +19,7 @@ import { COPY_B, judgeReport, parseReport, type Report } from './report'
 import { OPTIONAL, PUBLIC, sized } from './roles'
 import { LinkLost, Stop } from './stop'
 import { copyFile, digestSource, load, save, type Source, type Store } from './store'
-import { compareIdme, imageLength, pebOf, RAW_PEB, readVolume, scanUbi } from './ubi'
+import { checkUbi, chooseUbi, compareIdme, contested, imageLength, pebOf, RAW_PEB, readVolume, scanUbi, type RawSource, type UbiMap } from './ubi'
 import { inspectPair, inspectSingle } from './uboot'
 
 const DEVICE_KINDS = ['attach', 'presave', 'provision', 'write', 'write-pair', 'verify-pair', 'leave']
@@ -40,6 +40,12 @@ const presaveStep = stepIndex('presave')
 const bare = (value: string): string => value.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, '')
 
 const hide = (line: string): string => line.replace(/\b(unit|fingerprint is|idme_nand \d+ bytes) [0-9a-f]{64}/g, '$1 (not shown)')
+
+const certain = async (source: RawSource, map: UbiMap): Promise<void> => {
+  const volumes = await contested(source, map, plan.writable)
+  if (volumes.length === 0) return
+  throw new Stop('E_UNCERTAIN', `It is not certain what ${volumes.join(', ')} holds: the backup has a damaged or doubled block there. Nothing is written. Letting the Echo start normally once may help. Then begin again in a new session folder.`)
+}
 
 export const helperLines = (tool: Uint8Array): string[] => {
   const file = '/tmp/opendot-reboot-arg'
@@ -720,7 +726,9 @@ export class Engine implements Backend {
     const volumes: Record<string, string> = {}
     let first: First = 'unclear'
     try {
-      const map = await scanUbi(source, eccOffsets(manifest))
+      const map = await chooseUbi(source)
+      await certain(source, map)
+      await checkUbi(source, map, eccOffsets(manifest))
       const shapes = new Map<string, { head: Bytes; used: number }>()
       for (const [i, { name }] of plan.volumes.entries()) {
         this.working(`Reading ${name} from the backup`, i, plan.volumes.length)
@@ -1043,6 +1051,10 @@ export class Engine implements Backend {
         await this.persist()
         throw new Stop('E_AGAIN', 'The flasher was restarted since the backup, so the flash is compared with the backup once more. Your files stay.')
       }
+    }
+    if (untouched && !journal.attached) {
+      const source = ubiSource(this.host.store, manifest)
+      await certain(source, await chooseUbi(source))
     }
     await this.sameFlash(od, manifest)
     if (!journal.attached) {

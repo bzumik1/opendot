@@ -241,6 +241,7 @@ pub struct Fast {
     pub close_at_replug: AtomicBool,
     pub pulls: Mutex<Vec<u64>>,
     pub plugs: Mutex<Vec<PlugPhase>>,
+    pub whys: Mutex<Vec<PlugWhy>>,
     pub revealed: Mutex<Option<Outcome<Option<String>>>>,
 }
 
@@ -264,6 +265,7 @@ impl Fast {
         }
         if let Some(plug) = simple.plug {
             self.plugs.lock().unwrap().push(plug.phase);
+            self.whys.lock().unwrap().push(plug.why);
         }
         if self.close_at_replug.load(Ordering::SeqCst)
             && simple
@@ -876,6 +878,10 @@ impl Bench {
 
     pub fn world(&self) -> MutexGuard<'_, World> {
         self.echo.world.lock().unwrap()
+    }
+
+    pub fn started_normally(&self) {
+        power(&self.base);
     }
 
     pub fn setup(&self) -> Setup {

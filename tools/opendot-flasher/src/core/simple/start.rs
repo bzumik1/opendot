@@ -397,6 +397,8 @@ impl Core {
     pub(super) fn again(&self) -> PlugWhy {
         if self.journal.restore.is_some() {
             PlugWhy::Restore
+        } else if self.journal.phase == Phase::Read {
+            PlugWhy::Connect
         } else {
             PlugWhy::Again
         }

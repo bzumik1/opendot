@@ -1,7 +1,9 @@
+mod copies;
 mod simple_common;
 
+use copies::{Change, Kind, RAW_PEB, TABLE, copy, position, stale_table};
 use opendot_flasher::core::backup::{ecc_offsets, read_manifest, ubi_source};
-use opendot_flasher::core::bytes::{be32, crc_raw};
+use opendot_flasher::core::bytes::{be32, sha};
 use opendot_flasher::core::identify::contested;
 use opendot_flasher::core::store::Store;
 use opendot_flasher::core::ubi::scan_ubi;
@@ -11,114 +13,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-const PAGE: usize = 4096;
-const RAW_PAGE: usize = PAGE + 256;
-const RAW_PEB: usize = 64 * RAW_PAGE;
-const LEB: usize = 63 * PAGE;
-const TABLE: u32 = 0x7fff_efff;
-const RECORD: usize = 172;
-const NEWER: u64 = 1_000_000;
-const OLDER: u64 = 1;
-
-#[derive(Clone, Copy)]
-enum Kind {
-    DamagedHeader,
-    Stale,
-    Moved,
-    Torn,
-}
-
-#[derive(Clone, Copy)]
-enum Change {
-    Nothing,
-    LastByte,
-    Address,
-}
-
 #[derive(Clone, Copy)]
 enum Plant {
     Copy(&'static str, Kind, Change),
     DamagedOnly(&'static str),
     Unreadable(&'static str),
     StaleTable,
-}
-
-fn data_of(block: &[u8]) -> Vec<u8> {
-    block
-        .chunks(RAW_PAGE)
-        .flat_map(|page| &page[..PAGE])
-        .copied()
-        .collect()
-}
-
-fn position(flash: &[u8], id: u32) -> usize {
-    flash
-        .chunks(RAW_PEB)
-        .position(|block| {
-            block[2048..2052] == *b"UBI!" && be32(block, 2056) == id && be32(block, 2060) == 0
-        })
-        .unwrap()
-}
-
-fn copy(flash: &mut [u8], id: u32, kind: Kind, change: Change) {
-    let source = flash
-        .chunks(RAW_PEB)
-        .nth(position(flash, id))
-        .unwrap()
-        .to_vec();
-    let free = flash
-        .chunks(RAW_PEB)
-        .position(|block| block.iter().all(|byte| *byte == 0xff))
-        .unwrap();
-    let mut data = data_of(&source);
-    let start = data.len() - LEB;
-    match change {
-        Change::Nothing => {}
-        Change::LastByte => data[start + LEB - 1] ^= 0xff,
-        Change::Address => {
-            let at = data
-                .windows(12)
-                .position(|window| window == b"020000000001")
-                .unwrap();
-            data[at + 11] = b'2';
-        }
-    }
-    let sqnum = if matches!(kind, Kind::Stale) {
-        OLDER
-    } else {
-        NEWER
-    };
-    data[2088..2096].copy_from_slice(&sqnum.to_be_bytes());
-    if matches!(kind, Kind::Moved | Kind::Torn) {
-        let torn = u32::from(matches!(kind, Kind::Torn));
-        let sum = crc_raw(&data[start..]) ^ torn;
-        data[2054] = 1;
-        data[2068..2072].copy_from_slice(&(LEB as u32).to_be_bytes());
-        data[2080..2084].copy_from_slice(&sum.to_be_bytes());
-    }
-    let sum = crc_raw(&data[2048..2108]);
-    data[2108..2112].copy_from_slice(&sum.to_be_bytes());
-    if matches!(kind, Kind::DamagedHeader) {
-        data[60] ^= 1;
-    }
-    let block = &mut flash[free * RAW_PEB..(free + 1) * RAW_PEB];
-    block.copy_from_slice(&source);
-    for (page, chunk) in data.chunks(PAGE).enumerate() {
-        block[page * RAW_PAGE..page * RAW_PAGE + PAGE].copy_from_slice(chunk);
-    }
-}
-
-fn stale_table(flash: &mut [u8]) {
-    let at = position(flash, TABLE);
-    copy(flash, TABLE, Kind::DamagedHeader, Change::Nothing);
-    let data = &mut flash[at * RAW_PEB + RAW_PAGE..at * RAW_PEB + RAW_PAGE + PAGE];
-    let record = data
-        .chunks_mut(RECORD)
-        .find(|record| be32(record, 0) != 0)
-        .unwrap();
-    record[13] = 1;
-    let sum = crc_raw(&record[..RECORD - 4]);
-    record[RECORD - 4..].copy_from_slice(&sum.to_be_bytes());
 }
 
 fn read_with(plants: &'static [Plant]) -> (Bench, Arc<SimpleEngine>, Outcome<Option<String>>) {
@@ -168,34 +68,71 @@ fn plan_peb(bench: &Bench) -> usize {
     bench.plan.limits.peb
 }
 
-fn refused(plants: &'static [Plant], volume: &str) -> Bench {
-    let (bench, engine, result) = read_with(plants);
-    assert_eq!(code(result), "E_BACKUP");
-    let stop = ("E_BACKUP".to_owned(), ProblemKind::Help);
-    assert_eq!(stopped(&engine), stop);
-    let now = view(&engine);
-    assert_eq!(now.problem.unwrap().checks, [volume]);
+fn plant_again(bench: &Bench, name: &str) {
+    let id = bench
+        .plan
+        .volumes
+        .iter()
+        .find(|volume| volume.name == name)
+        .unwrap()
+        .id;
+    let path = bench.base.join("root/dev/mtd7");
+    let mut flash = fs::read(&path).unwrap();
+    copy(&mut flash, id, Kind::DamagedHeader, Change::LastByte);
+    fs::write(&path, flash).unwrap();
+}
+
+fn waits_for_a_new_backup(bench: &Bench, engine: &SimpleEngine, check: &str) {
+    let stop = ("E_BACKUP".to_owned(), ProblemKind::Retry);
+    assert_eq!(stopped(engine), stop);
+    let now = view(engine);
+    assert_eq!(now.problem.unwrap().checks, [check]);
     assert!(now.untouched);
     let state = bench.journal();
-    assert_eq!(state.phase, Phase::Save);
-    assert_eq!(state.dump, 1);
+    assert_eq!(state.phase, Phase::Read);
+    assert!(state.dump >= 2);
     assert!(!state.attached && state.factory_list.is_none() && state.volumes.is_empty());
     assert!(!bench.session.join("factory").exists());
     assert!(!bench.sent().contains("flash attach"));
     bench.untouched();
-    assert_eq!(code(go(&engine, Go::Retry)), "E_STATE");
+}
+
+fn saved_from_a_new_dump(bench: &Bench, engine: &SimpleEngine) {
+    assert_eq!(view(engine).screen, Screen::Second);
+    let state = bench.journal();
+    assert!(state.dump >= 2);
+    let manifest = |dump: u32| {
+        sha(&fs::read(
+            bench
+                .session
+                .join(format!("dump-{dump}/backup/manifest.json")),
+        )
+        .unwrap())
+    };
+    assert_eq!(state.dump_sum, Some(manifest(state.dump)));
+    for name in VOLUMES {
+        let saved = fs::read(bench.session.join(format!("factory/{name}.bin"))).unwrap();
+        assert!(saved == bench.factory(name), "{name} differs");
+    }
+}
+
+fn refused(plants: &'static [Plant], check: &str) -> Bench {
+    let (bench, engine, result) = read_with(plants);
+    assert_eq!(code(result), "E_BACKUP");
+    waits_for_a_new_backup(&bench, &engine, check);
+    assert_eq!(bench.journal().dump, 2);
     drop(engine);
-    assert_eq!(stopped(&bench.engine()), stop);
+    waits_for_a_new_backup(&bench, &bench.engine(), check);
     bench
 }
 
-fn judged_alone(bench: &Bench) -> Vec<String> {
+fn contested_in_first_dump(bench: &Bench, saved: &[&str]) -> Vec<String> {
     let store = Store::open_session(&bench.session.join("dump-1")).unwrap();
     let manifest = read_manifest(&store).unwrap().unwrap();
     let source = ubi_source(&bench.plan, &store, &manifest).unwrap();
     let ecc = ecc_offsets(&bench.plan, &manifest);
     let map = scan_ubi(&bench.plan, &source, &ecc).unwrap();
-    contested(&bench.plan, &source, &ecc, &map, &[]).unwrap()
+    contested(&bench.plan, &source, &ecc, &map, saved).unwrap()
 }
 
 #[test]
@@ -248,7 +185,7 @@ fn two_loaders_to_choose_from_stop_before_the_save() {
         )],
         "uboot_a",
     );
-    assert_eq!(judged_alone(&bench), ["uboot_a"]);
+    assert_eq!(contested_in_first_dump(&bench, &[]), ["uboot_a"]);
 }
 
 #[test]
@@ -350,15 +287,110 @@ fn a_save_that_is_tried_again_verifies_the_backup_again() {
 
 #[test]
 fn an_unreadable_block_that_both_scans_choose_is_still_refused() {
-    let (bench, _engine, result) = read_with(&[Plant::Unreadable("boot_a")]);
-    assert_eq!(code(result), "E_UNEXPECTED");
-    assert_eq!(bench.journal().phase, Phase::Save);
-    assert!(!bench.session.join("factory").exists());
+    let bench = refused(&[Plant::Unreadable("boot_a")], "flash");
     let store = Store::open_session(&bench.session.join("dump-1")).unwrap();
     let manifest = read_manifest(&store).unwrap().unwrap();
     let source = ubi_source(&bench.plan, &store, &manifest).unwrap();
     let ecc = ecc_offsets(&bench.plan, &manifest);
     assert_eq!(code(scan_ubi(&bench.plan, &source, &ecc)), "E_UNEXPECTED");
+}
+
+#[test]
+fn two_blocks_with_the_same_number_end_in_the_same_stop() {
+    refused(
+        &[Plant::Copy("boot_a", Kind::Twin, Change::Nothing)],
+        "flash",
+    );
+}
+
+const NEWER_BOOT: &[Plant] = &[Plant::Copy("boot_a", Kind::DamagedHeader, Change::LastByte)];
+
+#[test]
+fn trying_again_after_a_normal_start_asks_for_the_power_and_reads_the_echo_again() {
+    let (bench, engine, result) = read_with(NEWER_BOOT);
+    assert_eq!(code(result), "E_BACKUP");
+    let cycles = bench.world().bl2_calls;
+    bench.started_normally();
+    bench.clock.plugs.lock().unwrap().clear();
+    bench.clock.whys.lock().unwrap().clear();
+    go(&engine, Go::Retry).unwrap();
+    let plugs = bench.clock.plugs.lock().unwrap().clone();
+    assert!(plugs.contains(&PlugPhase::Unplug));
+    let whys = bench.clock.whys.lock().unwrap().clone();
+    assert!(!whys.is_empty());
+    assert!(whys.iter().all(|why| *why == PlugWhy::Connect), "{whys:?}");
+    assert_eq!(bench.world().bl2_calls, cycles + 1);
+    saved_from_a_new_dump(&bench, &engine);
+    assert_eq!(contested_in_first_dump(&bench, &VOLUMES), ["boot_a"]);
+}
+
+#[test]
+fn a_second_reading_that_is_not_sound_stops_the_same_way() {
+    let (bench, engine, result) = read_with(NEWER_BOOT);
+    assert_eq!(code(result), "E_BACKUP");
+    bench.clock.plugs.lock().unwrap().clear();
+    assert_eq!(code(go(&engine, Go::Retry)), "E_BACKUP");
+    waits_for_a_new_backup(&bench, &engine, "boot_a");
+    assert_eq!(bench.journal().dump, 3);
+    assert!(bench.clock.plugs.lock().unwrap().is_empty());
+    bench.started_normally();
+    plant_again(&bench, "boot_a");
+    let cycles = bench.world().bl2_calls;
+    assert_eq!(code(go(&engine, Go::Retry)), "E_BACKUP");
+    waits_for_a_new_backup(&bench, &engine, "boot_a");
+    assert_eq!(bench.world().bl2_calls, cycles + 1);
+    assert!(bench.journal().dump > 3);
+}
+
+#[test]
+fn a_program_started_again_at_the_stop_reads_the_echo_again() {
+    let (bench, engine, result) = read_with(NEWER_BOOT);
+    assert_eq!(code(result), "E_BACKUP");
+    drop(engine);
+    bench.started_normally();
+    let engine = bench.engine();
+    waits_for_a_new_backup(&bench, &engine, "boot_a");
+    go(&engine, Go::Retry).unwrap();
+    saved_from_a_new_dump(&bench, &engine);
+}
+
+#[test]
+fn another_echo_is_still_refused_after_the_stop() {
+    let (bench, engine, result) = read_with(NEWER_BOOT);
+    assert_eq!(code(result), "E_BACKUP");
+    let unit = bench.journal().unit;
+    let mut identity = bench.factory("idme_nand");
+    let at = identity
+        .windows(12)
+        .position(|window| window == b"020000000001")
+        .unwrap();
+    identity[at + 11] = b'2';
+    bench.change_volume("idme_nand", &identity);
+    bench.started_normally();
+    assert_eq!(code(go(&engine, Go::Retry)), "E_DEVICE");
+    assert_eq!(bench.journal().unit, unit);
+    assert!(!bench.session.join("factory").exists());
+}
+
+#[test]
+fn a_backup_that_cannot_be_read_from_the_disk_keeps_its_own_code() {
+    let bench = Bench::new();
+    let part = bench.session.join("dump-1/backup/mtd7/0000");
+    let mut setup = bench.setup();
+    let inner = setup.observer.take().unwrap();
+    setup.observer = Some(Arc::new(move |store: &Store, phase| {
+        if phase == Phase::Save {
+            let _ = fs::remove_file(&part);
+        }
+        inner(store, phase);
+    }));
+    let engine = Arc::new(SimpleEngine::open(setup).unwrap());
+    *bench.clock.person.lock().unwrap() = Arc::downgrade(&engine);
+    to_backup(&engine);
+    assert_eq!(code(go(&engine, Go::Backup)), "E_FILE");
+    assert!(view(&engine).problem.unwrap().checks.is_empty());
+    let state = bench.journal();
+    assert_eq!((state.phase, state.dump), (Phase::Save, 1));
 }
 
 #[test]
