@@ -83,8 +83,8 @@ placed() {
 	[ -n "$staged" ] && [ "$(inode "$1")" = "$staged" ]
 }
 cleanup() {
+	trap '' HUP INT TERM
 	if [ "$complete" = no ]; then
-		! placed "$key" "$tmp/key" || rm -f "$key"
 		! placed "$crt" "$tmp/crt" || rm -f "$crt"
 	fi
 	rm -rf "$tmp"
@@ -106,8 +106,9 @@ chmod 0400 "$tmp/key"
 	-subj "/O=OpenDot/CN=$name" -out "$tmp/crt"
 chmod 0444 "$tmp/crt"
 sha=$(fingerprint "$tmp/crt")
-ln "$tmp/key" "$key"
 ln "$tmp/crt" "$crt"
+trap '' HUP INT TERM
+ln "$tmp/key" "$key"
 complete=yes
 echo "$key"
 echo "$crt"

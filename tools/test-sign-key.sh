@@ -272,6 +272,16 @@ printf '#!/bin/sh\ncase $2 in\n*.crt) echo "no link" >&2; exit 1 ;;\nesac\nexec 
 chmod +x "$private/fk/bin/ln"
 no_key "the certificate cannot be put into place" "no link" "$private/fk/req" env PATH="$private/fk/bin:$PATH" "$fit_key" new "$private/fk/req" "$name" --temporary
 is "no temporary directory is left after it" "" "$(ls -A "$private/fk/req")"
+printf '#!/bin/sh\nexit 1\n' >"$private/fk/bin/ls"
+chmod +x "$private/fk/bin/ls"
+no_key "the certificate cannot be put into place and ls fails" "no link" "$private/fk/req" env PATH="$private/fk/bin:$PATH" "$fit_key" new "$private/fk/req" "$name" --temporary
+rm "$private/fk/bin/ls"
+printf '#!/bin/sh\n"%s" "$@" || exit 1\ncase $2 in\n*.key) kill -TERM "$PPID" ;;\nesac\n' "$(command -v ln)" >"$private/fk/bin/ln"
+if PATH="$private/fk/bin:$PATH" "$fit_key" new "$private/fk/signal" "$name" --temporary >"$log" 2>&1; then
+	is "a signal while the key is put into place leaves the pair" "$name.crt $name.key" "$(ls -A "$private/fk/signal" | sort | tr '\n' ' ' | sed 's/ $//')"
+else
+	not_ok "a signal while the key is put into place leaves the pair" "$(tail -5 "$log")"
+fi
 printf '#!/bin/sh\ncase $2 in\n*.crt) echo other >"$2" ;;\nesac\nexec "%s" "$@"\n' "$(command -v ln)" >"$private/fk/bin/ln"
 if PATH="$private/fk/bin:$PATH" "$fit_key" new "$private/fk/race" "$name" --temporary >"$log" 2>&1; then
 	not_ok "a certificate that appears in between is refused" "accepted: $(cat "$log")"
