@@ -139,6 +139,8 @@ def check_pair(first, second):
     for (_, found), slot in zip(halves, "ab"):
         require(found, f"no slot stamp for slot {slot}")
         require(found[0] == slot, f"stamped for slot {found[0]}, not for slot {slot}")
+    for path in (first, second):
+        require(raw(path, KERNEL, "os") == b"linux\0", f"{path} names another os than linux")
     (one, (_, sequence, label, _, ranges)), (two, other) = halves
     require(other[1:3] == (sequence, label) and other[4] == ranges, "two different builds")
     require(masked(one, ranges) == masked(two, ranges), "the loaders differ in more than the slot, the id and the hashes")

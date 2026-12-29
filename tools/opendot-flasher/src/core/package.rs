@@ -4,7 +4,7 @@ use crate::core::fdt::{fdt_header, properties};
 use crate::core::plan::{Plan, Slot};
 use crate::core::record::squashfs_length;
 use crate::core::store::{Digest, Store, digest_source, read_all};
-use crate::core::uboot::{inspect_pair, inspect_single};
+use crate::core::uboot::{inspect_new_pair, inspect_single};
 use ed25519_dalek::{Signature, SigningKey, VerifyingKey};
 use std::collections::BTreeMap;
 
@@ -293,7 +293,7 @@ pub fn check_uboot(plan: &Plan, store: &Store, sums: &UbootSums) -> Outcome<Uboo
     }
     let (first, first_digest) = read_uboot(plan, store, "uboot_a", &sums.a)?;
     let (second, second_digest) = read_uboot(plan, store, "uboot_b", &sums.b)?;
-    let (a, b) = inspect_pair(plan, &first, &second)?;
+    let (a, b) = inspect_new_pair(plan, &first, &second)?;
     let half = |digest: Digest, id: String| Half {
         bytes: digest.bytes,
         sha256: digest.sha256,

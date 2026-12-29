@@ -11,7 +11,7 @@ use bootctl::control::Ledger;
 use bootctl::identity::hex;
 use bootctl::slot::Slot;
 use bootctl::uboot_bundle::{Manifest, sample};
-use bootctl::uboot_fit::sample::image;
+use bootctl::uboot_fit::sample::{image, with_os};
 use bootctl::uboot_ota::{Held, Status, Witness};
 
 use super::super::Settings;
@@ -40,12 +40,17 @@ struct Build {
     image: Vec<u8>,
 }
 
+const NAMES_U_BOOT: u8 = 4;
+
 fn build(n: usize) -> &'static Build {
     static BUILDS: OnceLock<Vec<Build>> = OnceLock::new();
     let builds = BUILDS.get_or_init(|| {
-        (1..=3)
+        (1..=5)
             .map(|n| {
-                let image = image(Slot::B, u32::from(n), "2026.10", n, b"key");
+                let mut image = image(Slot::B, u32::from(n), "2026.10", n, b"key");
+                if n == NAMES_U_BOOT {
+                    image = with_os(&image, b"u-boot\0");
+                }
                 let manifest = Manifest::describe(&image, vec![sample::bl2()]).unwrap();
                 Build {
                     signed: sample::sign(&approver(), &manifest),
@@ -484,6 +489,24 @@ fn from_slot_b_the_running_build_is_proven_in_a_before_the_new_one_is_written() 
     assert_eq!(unit.stable(), (Slot::B, Some(build(3).manifest.b.id)));
     assert_eq!(unit.board.borrow().held[0], held(2, Slot::A));
     assert_eq!((unit.stages.get(), unit.tries.get()), (1, 2));
+}
+
+#[test]
+fn an_existing_release_that_names_u_boot_is_offered_confirmed_and_copied() {
+    let mut bench = Bench::new(&[1, 4, 5]);
+    let old = build(usize::from(NAMES_U_BOOT));
+    assert!(bootctl::uboot_fit::require_linux(&old.image).is_err());
+    let bundles = &bench.service.loaders;
+    assert_eq!(bundles.names(), ["2026.10-1", "2026.10-4", "2026.10-5"]);
+    assert!(bundles.skipped().is_empty());
+    let unit = Fake::running(Slot::A, held(1, Slot::A), held(1, Slot::B));
+    bench.install("2026.10-4").unwrap();
+    assert_eq!(bench.finish(&unit), None);
+    assert_eq!(unit.stable(), (Slot::B, Some(old.manifest.b.id)));
+    bench.install("2026.10-5").unwrap();
+    assert_eq!(bench.finish(&unit), None);
+    assert_eq!(unit.board.borrow().held[0], held(4, Slot::A));
+    assert_eq!(unit.stable(), (Slot::B, Some(build(5).manifest.b.id)));
 }
 
 #[test]

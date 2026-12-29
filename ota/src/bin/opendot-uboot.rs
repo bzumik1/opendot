@@ -11,15 +11,16 @@ use bootctl::confirm::VerifyingKey;
 use bootctl::identity::{hex, unhex};
 use otactl::files;
 use otactl::loader::Bundle;
-use otactl::loader_tool as tool;
+use otactl::loader_tool::{self as tool, Release};
 
 const USAGE: &str = "usage: opendot-uboot pack U_BOOT_SIGNED_BIN LABEL SEQUENCE TIMESTAMP NEW_DIR
               (stamps the production u-boot-signed.bin and writes uboot_a.fit and uboot_b.fit)
        opendot-uboot describe IMAGE
        opendot-uboot bl2 COPY_0 COPY_1 COPY_2 COPY_3
               (prints the line of a supported BL2 for BL2_LIST)
-       opendot-uboot message UBOOT_B_FIT BL2_LIST NEW_MESSAGE
-       opendot-uboot seal UBOOT_B_FIT BL2_LIST SIGNATURE APPROVER_HEX NEW_BUNDLE
+       opendot-uboot message [--existing] UBOOT_B_FIT BL2_LIST NEW_MESSAGE
+       opendot-uboot seal [--existing] UBOOT_B_FIT BL2_LIST SIGNATURE APPROVER_HEX NEW_BUNDLE
+              (--existing signs a release that is already out again, its os may be u-boot)
        opendot-uboot verify APPROVER_HEX BUNDLE
        opendot-uboot status SOCKET
        opendot-uboot install SOCKET REQUEST DEVICE VERSION
@@ -64,6 +65,24 @@ fn pack(args: [&str; 5]) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+fn message(args: [&str; 3], kind: Release) -> Result<(), Box<dyn Error>> {
+    let [image, list, new] = args;
+    let message = tool::message(&read(image)?, bl2_list(list)?, kind)?;
+    Ok(files::create(Path::new(new), &message)?)
+}
+
+fn seal(args: [&str; 5], kind: Release) -> Result<(), Box<dyn Error>> {
+    let [image, list, signature, key, new] = args;
+    let bundle = tool::seal(
+        &read(image)?,
+        bl2_list(list)?,
+        &read(signature)?,
+        &approver(key)?,
+        kind,
+    )?;
+    Ok(files::create(Path::new(new), &bundle)?)
+}
+
 fn control(socket: &str, request: &[&str]) -> Result<(), Box<dyn Error>> {
     let answer = tool::ask(Path::new(socket), &request.join(" "))?;
     println!("{answer}");
@@ -88,18 +107,15 @@ fn run(args: &[&str]) -> Result<(), Box<dyn Error>> {
             println!("bl2 {} {}", build.bytes, hex(&build.sha256));
             Ok(())
         }
-        ["message", image, list, new] => {
-            let message = tool::message(&read(image)?, bl2_list(list)?)?;
-            Ok(files::create(Path::new(new), &message)?)
+        ["message", "--existing", image, list, new] => {
+            message([image, list, new], Release::Existing)
+        }
+        ["message", image, list, new] => message([image, list, new], Release::New),
+        ["seal", "--existing", image, list, signature, key, new] => {
+            seal([image, list, signature, key, new], Release::Existing)
         }
         ["seal", image, list, signature, key, new] => {
-            let bundle = tool::seal(
-                &read(image)?,
-                bl2_list(list)?,
-                &read(signature)?,
-                &approver(key)?,
-            )?;
-            Ok(files::create(Path::new(new), &bundle)?)
+            seal([image, list, signature, key, new], Release::New)
         }
         ["verify", key, bundle] => {
             let (found, image) = Bundle::open(Path::new(bundle), &approver(key)?)?;

@@ -323,7 +323,7 @@ BL2 loads `uboot_*` as a FIT [S]:
 - `tools/pack-uboot-fit.sh` runs only on the Mac. It reads the stock `uboot_a` FIT from the user's own backup under `~/.local/share/firebreak-backups/`, only to copy its structure: node and property names, hash algorithms, any signature or seal node. It never copies the vendor payload. The output stays outside the repository.
 - The repository holds only `its/opendot-uboot.its`, with no vendor data.
 - Whether BL2 on an unlocked `cannoli` accepts a FIT whose payload is not Amazon's, and under which seal, is the Phase 4 gate (Q2b). firebreak's rooted `uboot_a` runs on unlocked units, and the Phase 4b FIT of this script, with the stock structure and OpenDot's payload, started from `uboot_a` (section 3.12). The plain template of `opendot-uboot pack`, with one hash and no signature node, has not run on an Echo.
-- **The `os` value.** The stock `uboot_a` FIT names `linux`, read once from a local backup (`fdtget`, metadata only). `opendot-uboot pack` writes `linux` too. Its template named `u-boot` before; whether BL2 reads the property is not known. `Fit::open` does not look at it, so a loader that was installed with `u-boot` is still recognised and can be replaced.
+- **The `os` value.** The stock `uboot_a` FIT names `linux`, read once from a local backup (`fdtget`, metadata only). `opendot-uboot pack` writes `linux` too. Its template named `u-boot` before; whether BL2 reads the property is not known. `Fit::open` does not look at it, so a loader that was installed with `u-boot` is still recognised and can be replaced. New releases must name `linux`; [Updating U-Boot over Wi-Fi](uboot-wifi-ota.md#the-bundle) says where this is checked.
 
 ### 3.6 Phase 0 as implemented
 

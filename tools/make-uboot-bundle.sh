@@ -2,8 +2,9 @@
 set -eu
 
 usage() {
-	echo "usage: $0 OPENDOT_UBOOT_TOOL UBOOT_B_FIT BL2_LIST APPROVER_KEY.pem EXPECTED_APPROVER_PUBLIC_KEY NEW_BUNDLE" >&2
+	echo "usage: $0 [--existing] OPENDOT_UBOOT_TOOL UBOOT_B_FIT BL2_LIST APPROVER_KEY.pem EXPECTED_APPROVER_PUBLIC_KEY NEW_BUNDLE" >&2
 	echo "BL2_LIST holds the lines printed by '$(basename "$1") bl2'. PASS_FILE names the passphrase of an encrypted key." >&2
+	echo "--existing signs a release that is already out again, even if its image names u-boot as the os." >&2
 	exit 2
 }
 
@@ -12,6 +13,11 @@ fail() {
 	exit 1
 }
 
+existing=
+if [ "${1:-}" = --existing ]; then
+	existing=--existing
+	shift
+fi
 [ $# -eq 6 ] || usage "${1:-opendot-uboot}"
 tool=$(realpath "$1")
 fit=$(realpath "$2")
@@ -49,8 +55,8 @@ pass=pass:
 	fail "the approver's key cannot be read"
 [ "$(od -An -v -tx1 "$work/public.der" | tr -d ' \n')" = "302a300506032b6570032100$public" ] ||
 	fail "the approver's key is not the expected Ed25519 key"
-"$tool" message "$fit" "$list" "$work/message"
+"$tool" message ${existing:+"$existing"} "$fit" "$list" "$work/message"
 "$openssl" pkeyutl -sign -rawin -inkey "$approver" -passin "$pass" -in "$work/message" -out "$work/signature" ||
 	fail "the bundle was not signed"
-"$tool" seal "$fit" "$list" "$work/signature" "$public" "$out"
+"$tool" seal ${existing:+"$existing"} "$fit" "$list" "$work/signature" "$public" "$out"
 "$tool" verify "$public" "$out"

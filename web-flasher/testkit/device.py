@@ -116,9 +116,9 @@ def loader(seed, slot, sequence=7, label=b"1.0.0", change=b"", number=None, magi
     return bytes(data)
 
 
-def packed(data, image=(), nodes=(), hashes=("sha256",), spoilt=(), chosen=(), more=(), root=(), load=LOAD, version=2, title=b"fixture\0"):
+def packed(data, image=(), nodes=(), hashes=("sha256",), spoilt=(), chosen=(), more=(), root=(), load=LOAD, version=2, title=b"fixture\0", system=b"linux\0"):
     number = struct.pack(">I", load)
-    values = [("description", b"U-Boot\0"), ("data", data), ("type", b"kernel\0"), ("arch", b"arm64\0"), ("os", b"linux\0"),
+    values = [("description", b"U-Boot\0"), ("data", data), ("type", b"kernel\0"), ("arch", b"arm64\0"), ("os", system),
               ("compression", b"none\0"), ("load", number), ("entry", number), *image]
     checks = [(f"hash-{index + 1}", [("value", digest(kind, data + (b"x" if kind in spoilt else b""))), ("algo", kind.encode() + b"\0")], [])
               for index, kind in enumerate(hashes)]
@@ -169,6 +169,7 @@ def fixtures(target, kit=None):
         "pair-a": right, "pair-b": half("pair", b"b"),
         "three-a": half("three", b"a", 4, b"0123456789a", hashes=("sha256", "sha1", "crc32")),
         "three-b": half("three", b"b", 4, b"0123456789a", hashes=("sha256", "sha1", "crc32")),
+        "installed-a": half("installed", b"a", system=b"u-boot\0"), "installed-b": half("installed", b"b", system=b"u-boot\0"),
         "plain": packed(noise("plain", 700004), hashes=("sha256", "sha1", "md5", "crc32")),
         "plain-bare": packed(noise("plain", 700004), hashes=()),
         "other-b": half("other", b"b"), "later-b": half("pair", b"b", 8), "label-b": half("pair", b"b", label=b"1.0.1"),
@@ -210,7 +211,7 @@ def fixtures(target, kit=None):
         extra += [["kit-pair-a", f"kit-{name}", False] for name in ("pair-a", "older-b", "other-b", "later-b", "label-b", "new")]
     for name, data in (good | bad).items():
         (target / name).write_bytes(data)
-    pairs = [["pair-a", "pair-b", True], ["three-a", "three-b", True]]
+    pairs = [["pair-a", "pair-b", True], ["three-a", "three-b", True], ["installed-a", "installed-b", True]]
     pairs += [["pair-a", name, False] for name in ("pair-a", "three-b", "other-b", "later-b", "label-b", "hashes-b", "time-b", "plain")]
     pairs += [["pair-b", "pair-a", False], ["pair-b", "pair-b", False], ["plain", "pair-b", False], ["plain", "plain", False]]
     (target / "index.json").write_text(json.dumps({"good": sorted(good), "bad": reasons, "pairs": pairs + extra}))
@@ -795,6 +796,8 @@ esac
     (base / "uboot-fuse").write_bytes(container("fuse uboot", 3))
     for name, seed, slot in (("uboot_a", "new pair", b"a"), ("uboot_b", "new pair", b"b"), ("uboot_other", "other pair", b"b")):
         (base / f"{name}.fit").write_bytes(half(seed, slot))
+    for slot in "ab":
+        (base / f"installed_{slot}.fit").write_bytes(half("new pair", slot.encode(), system=b"u-boot\0"))
     flasher = fdt(noise("flasher", 300000))
     (base / "flasher.itb").write_bytes(flasher)
     plan["knownUboot"] = [sha(loader_before)]
@@ -808,7 +811,7 @@ esac
 def remake(base, kind):
     sim = Sim(base)
     changes = {
-        "stamped": {"uboot_a": half("present", b"a", 11, b"0.9.0"), "uboot_b": half("present", b"b", 11, b"0.9.0")},
+        "stamped": {f"uboot_{slot}": half("present", slot.encode(), 11, b"0.9.0", system=b"u-boot\0") for slot in "ab"},
         "copy-b": {"misc": choice(0x8E, 0x8F)},
         "no-choice": {"misc": choice(0x8F, 0x8E, b"\xff" * 4)},
     }[kind]

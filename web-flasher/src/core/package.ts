@@ -5,7 +5,7 @@ import { capacity, plan } from './plan'
 import { squashfsLength } from './record'
 import { digestSource, load, readAll, type Digest, type Store } from './store'
 import { Stop } from './stop'
-import { inspectPair, inspectSingle } from './uboot'
+import { inspectNewPair, inspectSingle } from './uboot'
 
 export const PACKAGE_FILES = [
   'ORIGIN',
@@ -142,7 +142,7 @@ export const checkUboot = async (store: Store, sums: UbootSums): Promise<Uboot> 
   if (!sums.a || !sums.b) refuse('A pair needs the SHA-256 of both U-Boot files.')
   const first = await readUboot(store, 'uboot_a', sums.a)
   const second = await readUboot(store, 'uboot_b', sums.b)
-  const { a, b } = inspectPair(first.data, second.data)
+  const { a, b } = inspectNewPair(first.data, second.data)
   return { uboot: null, pair: { a: { ...first.digest, id: a.id }, b: { ...second.digest, id: b.id } } }
 }
 
