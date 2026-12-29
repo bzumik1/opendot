@@ -691,11 +691,10 @@ fn an_alarm_older_than_30_s_rings_again_after_each_cut() {
     let source = hanging(false);
     let alarm = silent_alarm(&source);
     ring(&alarm.timers);
-    let mut heard = alarm.ear.melody(0);
+    alarm.ear.melody(0);
     pause(31_000);
     for cut in 0..3 {
-        let count = alarm.ear.melodies();
-        heard = alarm.ear.melody(count);
+        let heard = alarm.ear.melody(alarm.ear.melodies());
         pause(300);
         say(&alarm, source.addr);
         let due = due_pass(&alarm.timers, Some(heard));

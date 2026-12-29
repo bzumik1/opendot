@@ -1617,6 +1617,7 @@ pub(crate) mod tests {
         let timers = Timers::start(Parts {
             chimer: Some(Arc::clone(&chimer) as Arc<dyn Chimer>),
             busy: Box::new(move || assist.load(Ordering::SeqCst)),
+            command: Box::new(|| false),
             store: None,
             limit: LIMIT,
         })
