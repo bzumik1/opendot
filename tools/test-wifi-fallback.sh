@@ -89,9 +89,18 @@ if [ "\$1" = status ]; then
 		[ \${up%.*}\${up#*.} -lt \$((last - 80000)) ] || mv "$WORK/conf/later" "$WORK/conf/status"
 	fi
 	[ ! -e "$WORK/conf/then" ] || [ ! -s "$WORK/conf/times" ] || mv "$WORK/conf/then" "$WORK/conf/status"
-	while IFS= read -r line; do echo "\$line"; done < "$WORK/conf/status"
+	from="$WORK/conf/status"
+	[ ! -e "$WORK/conf/locked" ] || flock -n "$WORK/conf/run/recover.lock" true || from="$WORK/conf/locked"
+	while IFS= read -r line; do echo "\$line"; done < "\$from"
 else
 	echo "\$*" >> "$WORK/conf/cli"
+	if [ -e "$WORK/conf/holding" ]; then
+		if flock -n "$WORK/conf/run/recover.lock" true; then echo free; else echo held; fi >> "$WORK/conf/holding"
+	fi
+	if [ -e "$WORK/conf/hang" ]; then
+		: > "$WORK/conf/hanging"
+		exec /bin/sleep 5
+	fi
 	[ "\$1" != scan ] || cp "$WORK/conf/run/wpa_supplicant.conf" "$WORK/conf/at-scan"
 	cat "$WORK/conf/uptime" >> "$WORK/conf/times"
 	reply=OK
@@ -113,10 +122,29 @@ sleep() {
 	case \$1 in 0.1) up=\$((up + 10)) ;; *) up=\$((up + \$1 * 100)) ;; esac
 	echo "\$((up / 100)).\$((up / 10 % 10))\$((up % 10)) 0" > "$WORK/conf/uptime"
 	read -r last < "$WORK/conf/until"
+	if [ -e "$WORK/conf/holding" ]; then
+		if flock -n "$WORK/conf/run/recover.lock" true; then echo slept free; else echo slept held; fi >> "$WORK/conf/holding"
+	fi
+	[ ! -e "$WORK/conf/ends" ] || . "$WORK/conf/ends"
 	[ \$up -lt \$last ] || exit 0
 }
 kill() { echo "kill \$*" >> "$WORK/conf/cli"; }
 wpa_cli() { . "$WORK/conf/wpa-cli"; }
+EOF
+	command -v flock > /dev/null || cat > "$WORK/conf/bin/flock" << 'EOF'
+#!/usr/bin/perl
+use Fcntl qw(:flock);
+$^F = 255;
+my $mode = LOCK_EX;
+while (@ARGV && $ARGV[0] =~ /^-/) {
+	my $option = shift;
+	$mode |= LOCK_NB if $option eq "-n";
+	$mode = LOCK_UN if $option eq "-u";
+}
+my $target = shift;
+open(my $file, $target =~ /^\d+$/ ? ">>&=" : ">>", $target) or exit 1;
+flock($file, $mode) or exit 1;
+exec @ARGV if @ARGV;
 EOF
 	chmod 0755 "$WORK/conf/bin"/*
 	main=$WORK/conf/etc/wpa_supplicant.conf
@@ -639,6 +667,123 @@ EOF
 	check "$awk_name: the file with the names stays then" "$(grep -c '	scan_ssid=1' "$WORK/conf/run/wpa_supplicant.conf")" 2
 	rm -f "$WORK/conf/then"
 
+	lock_tests "$awk_dir" "$awk_name"
+}
+
+WAITER='. ./lib
+added="0 1" kept= own=2 link= heard= silent=0 deadline=0
+exec 8>> run/recover.lock
+[ ! -e held ] || flock -n 8
+build_conf "" all
+cp run/wpa_supplicant.conf named
+[ ! -e publish ] || mv publish armed
+forget_names
+[ ! -e armed ] || flock -n run/recover.lock cp published run/wpa_supplicant.conf'
+
+forgetting() {
+	(
+		cd "$WORK/conf" || exit 1
+		: > cli
+		rm -f at-end at-end.cli named
+		read -r up _ < uptime
+		up=${up%.*}${up#*.}
+		echo $((up + 100000)) > until
+		PATH="$1:$WORK/conf/bin:$PATH" $SHELL_UNDER_TEST -uc "$WAITER" > /dev/null 2>&1
+		cat cli
+	)
+}
+
+ending() {
+	read -r up _ < "$WORK/conf/uptime"
+	up=${up%.*}${up#*.}
+	cat > "$WORK/conf/ends" << EOF
+if [ \$up -ge $((up + 3000)) ]; then
+	rm "$WORK/conf/ends"
+	cp "$WORK/conf/cli" "$WORK/conf/at-end.cli"
+	cp "$WORK/conf/run/wpa_supplicant.conf" "$WORK/conf/at-end"
+	$1
+fi
+EOF
+}
+
+untouched() {
+	[ -f "$WORK/conf/at-end" ] && cmp -s "$WORK/conf/named" "$WORK/conf/at-end" && [ ! -s "$WORK/conf/at-end.cli" ] &&
+		echo untouched
+}
+
+lock_tests() {
+	wifi_case
+	printf 'network={\n\tssid="a"\n}\nnetwork={\n\tssid="b"\n}\n' > "$main"
+
+	printf 'id=2\nwpa_state=COMPLETED\n' > "$WORK/conf/status"
+	printf 'id=1\nwpa_state=COMPLETED\n' > "$WORK/conf/after"
+	: > "$WORK/conf/held"
+	: > "$WORK/conf/run/improv-restore"
+	ending "mv '$WORK/conf/after' '$WORK/conf/status'; rm '$WORK/conf/run/improv-restore'; flock -u 8"
+	sent=$(forgetting "$1")
+	check "$2: no name is taken back while an Improv trial network is joined" "$(untouched)" untouched
+	check "$2: after the failed trial the usual names are taken back" \
+		"$sent $(grep -c '	scan_ssid=1' "$WORK/conf/run/wpa_supplicant.conf")" "set_network 0 scan_ssid 0 1"
+	rm "$WORK/conf/held"
+
+	for marker in improv-restore improv-publish; do
+		: > "$WORK/conf/run/$marker"
+		ending "rm '$WORK/conf/run/$marker'"
+		sent=$(forgetting "$1")
+		check "$2: nothing changes while $marker is there" "$(untouched) $sent" "untouched set_network 0 scan_ssid 0"
+	done
+
+	: > "$WORK/conf/held"
+	ending "flock -u 8"
+	sent=$(forgetting "$1")
+	check "$2: nothing changes while the lock is busy, and it is tried again" "$(untouched) $sent" "untouched set_network 0 scan_ssid 0"
+	rm "$WORK/conf/held"
+
+	echo wpa_state=SCANNING > "$WORK/conf/locked"
+	ending "rm '$WORK/conf/locked'"
+	sent=$(forgetting "$1")
+	check "$2: the status read under the lock decides" "$(untouched) $sent" "untouched set_network 0 scan_ssid 0"
+
+	mkdir -p "$WORK/conf/race"
+	cat > "$WORK/conf/race/awk" << EOF
+#!/bin/sh
+[ ! -e "$WORK/conf/armed" ] || ! flock -n "$WORK/conf/run/recover.lock" cp "$WORK/conf/published" "$WORK/conf/run/wpa_supplicant.conf" ||
+	rm "$WORK/conf/armed"
+exec "$(PATH="$1:$PATH" command -v awk)" "\$@"
+EOF
+	chmod 0755 "$WORK/conf/race/awk"
+	printf 'network={\n\tssid="chosen"\n}\n# end\n' > "$WORK/conf/published"
+	: > "$WORK/conf/publish"
+	forgetting "$WORK/conf/race:$1" > /dev/null
+	check "$2: a file published by Improv is never overwritten" "$(cat "$WORK/conf/run/wpa_supplicant.conf")" "$(cat "$WORK/conf/published")"
+	rm -f "$WORK/conf/armed"
+
+	: > "$WORK/conf/holding"
+	forgetting "$1" > /dev/null
+	check "$2: the lock is held for the request and free in every pause" "$(sort -u "$WORK/conf/holding")" "held
+slept free"
+	check "$2: the lock is free after the step ends" \
+		"$(cd "$WORK/conf" && PATH="$WORK/conf/bin:$PATH" flock -n run/recover.lock echo free)" free
+	rm "$WORK/conf/holding"
+
+	: > "$WORK/conf/hang"
+	rm -f "$WORK/conf/hanging"
+	(
+		cd "$WORK/conf" || exit 1
+		PATH="$1:$WORK/conf/bin:$PATH"
+		$SHELL_UNDER_TEST -uc "$WAITER" > /dev/null 2>&1 &
+		pid=$!
+		tries=0
+		until [ -e hanging ] || [ "$tries" -ge 100 ]; do
+			tries=$((tries + 1))
+			/bin/sleep 0.1
+		done
+		kill "$pid"
+		wait "$pid"
+		echo "$([ -e hanging ] && echo hung) $(flock -n run/recover.lock echo free)" > ended
+	) 2> /dev/null
+	check "$2: a waiter killed during a request leaves the lock free" "$(cat "$WORK/conf/ended")" "hung free"
+	rm "$WORK/conf/hang"
 }
 
 improv() {
