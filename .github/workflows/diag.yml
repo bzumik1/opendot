@@ -1,20 +1,50 @@
-name: diag-dry
+name: diag-load
 on:
   push:
     branches: [t3-jakub-macbook-pro/v1-diag-r6-sound]
 permissions:
   contents: read
 jobs:
-  dry:
+  tests:
     runs-on: ubuntu-26.04
-    timeout-minutes: 30
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        load: [loaded]
+        variant: [control, head, mixed]
     steps:
       - uses: actions/checkout@v4
         with: {persist-credentials: false}
       - run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq libasound2-dev >/dev/null
+          if [ ${{ matrix.variant }} != head ]; then
+            git fetch -q origin t3-jakub-macbook-pro/10wh-slow-speech
+            if [ ${{ matrix.variant }} = control ]; then git checkout -q bfa7ca75 -- agent; else git checkout -q bfa7ca75 -- agent/src/announce/alarm_tests.rs; fi
+          fi
+          python3 -I lab/diag_load.py
+          sudo apt-get update -qq && sudo apt-get install -y -qq libasound2-dev flite sox >/dev/null
           rustup toolchain install 1.100.0 --profile minimal
           rustup default 1.100.0
-          python3 -I lab/dry.py head .
-          cargo test --locked -p opendot-agent --all-features --no-run > build.txt 2>&1 || { grep -E "^(error|warning)" -A12 build.txt | head -60; exit 1; }
-          cargo test --locked -p opendot-agent --all-features -- lab_dry --nocapture 2>&1 | grep -a "^DRY\|test result: .* 1 passed\|FAILED\|panicked" -A2 | grep -v "^--"
+          tools/wake-word-models.sh local/wake-word
+          flite -voice slt -t "okay nabu" -o /tmp/word.wav
+          sox -R /tmp/word.wav -r 16000 -c 1 -b 16 -t raw /tmp/word.pcm gain -n -6 silence 1 0.01 0.5% reverse silence 1 0.01 0.5% reverse
+          cargo test --locked -p opendot-agent --features announce-https,speaker-output --no-run > build.txt 2>&1 || { grep -E "^(error|warning)" -A12 build.txt | head -80; exit 1; }
+          cargo test --locked -p opendot-agent --all-features --no-run > build.txt 2>&1 || { grep -E "^(error|warning)" -A12 build.txt | head -80; exit 1; }
+          export OPENDOT_WAKE_WORD_MODEL=$PWD/local/wake-word/okay_nabu.tflite OPENDOT_WAKE_WORD_SPEECH=/tmp/word.pcm
+          bad=0
+          if [ ${{ matrix.load }} = loaded ]; then for n in $(seq $(nproc)); do yes > /dev/null 2>&1 & done; fi
+          nproc
+          run() { name=$1; shift
+            case "$*" in *" -- "*) "$@" --test-threads=4 > out.txt 2> err.txt || true;; *) "$@" -- --test-threads=4 > out.txt 2> err.txt || true;; esac
+            [ $name = all ] && grep -a -o -E "(ALARM |TABLE ).*" err.txt | sed "s/^/$turn /"
+            grep -a -h -B6 -A2 "did not get there" out.txt err.txt | head -40 | sed "s/^/STUCK $turn $name /"
+            echo "REPEAT $turn $name $(grep -a '^test result' out.txt | grep -v ' 0 passed; 0 failed' | head -3)"
+            grep -a -h "DIAG" out.txt err.txt | sed "s/^/$turn $name /"
+            grep -a -q '^test result: ok' out.txt && ! grep -a -q '^test result: FAILED' out.txt || { bad=1; grep -a -h -E "panicked at|failed: \[|^error" -A3 out.txt err.txt | head -80; grep -a -E "FAILED" out.txt | head; }
+          }
+          for turn in 1 2 3 4 5 6 7 8; do
+            run narrow cargo test --locked -p opendot-agent --features announce-https,speaker-output answers::waiting
+            run whole cargo test --locked -p opendot-agent --features announce-https,speaker-output
+            run all cargo test --locked -p opendot-agent --all-features -- --include-ignored --nocapture voice wake announce timers
+          done
+          exit $bad
