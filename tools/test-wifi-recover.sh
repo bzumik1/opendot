@@ -9,6 +9,8 @@ OTHER=Neighbour-Example
 ABSENT=opendot-absent-ap
 REAL_SLEEP=$(command -v sleep)
 REAL_MV=$(command -v mv)
+REAL_TR=$(command -v tr)
+REAL_AWK=$(command -v awk)
 FAILS=0
 TESTS=0
 CASES=0
@@ -2046,7 +2048,7 @@ done
 
 compared() {
 	PATH="$WORK/bin:$PATH" OPENDOT_WIFI_RUN="$T/run" OPENDOT_WIFI_CTRL=/run/wpa_supplicant OPENDOT_PROC="$T/proc" \
-		OPENDOT_SYSNET="$T/sys" OPENDOT_KMSG="$T/kmsg" $SHELL_UNDER_TEST "$SCRIPT" diag |
+		OPENDOT_SYSNET="$T/sys" OPENDOT_KMSG="$T/kmsg" timeout 20 $SHELL_UNDER_TEST "$SCRIPT" diag |
 		sed -n -e 's/^networks in memory match the runtime file$/match/p' \
 			-e 's/^networks in memory differ from the runtime file$/differ/p' \
 			-e 's/^the runtime file is not fully understood$/unreadable/p' \
@@ -2138,6 +2140,62 @@ damaged() {
 	printf "$3" > "$T/wpa/networks"
 	check "$1" "$(compared)" "$4"
 }
+
+stub() {
+	printf '#!/bin/sh\n%s\n' "$2" > "$T/bin/$1"
+	chmod +x "$T/bin/$1"
+}
+
+CASE=read-that-fails-after-the-first-network
+setup
+supervise
+stub tr "[ \"\$1\" = '\\000' ] && head -n 4 && exit 1; exec $REAL_TR \"\$@\""
+at 600
+scans_stuck
+printf "$CTRL_LINE\nnetwork={\n$mine\n}\nnetwork={\n$other\n}\n" > "$T/run/wpa_supplicant.conf"
+cfg_sum=$(cksum < "$T/run/wpa_supplicant.conf")
+run_until 615 3015 60
+check "nothing stopped or started" "$(count '^kill ') $(count '^wpa_supplicant ')" "0 0"
+check "reason logged" "$(($(logged 'the runtime file is not fully understood') >= 2))" 1
+common_checks
+
+CASE=reader-that-fails-while-the-list-answers
+setup
+supervise
+stub awk "[ -n \"\${LIST_HEADER:-}\${CTRL:-}\" ] && exit 2; exec $REAL_AWK \"\$@\""
+at 600
+scans_stuck
+touch "$T/wpa/status_silent"
+run_until 615 5415 60
+check "nothing stopped or started" "$(count '^kill ') $(count '^wpa_supplicant ')" "0 0"
+check "reason logged" "$(($(logged 'the runtime file is not fully understood') >= 4))" 1
+check "the exception is not used" "$(state_value silent_restart)" 0
+common_checks
+
+CASE=runtime-file-that-is-a-pipe
+setup
+at 600
+scans_stuck
+run_until 615 1185
+rm "$T/run/wpa_supplicant.conf"
+mkfifo "$T/run/wpa_supplicant.conf"
+echo "1215.42 9999.00" > "$T/proc/uptime"
+with_step_env "$WORK/bin" timeout 20 $SHELL_UNDER_TEST "$SINGLE"
+check "the check ends" "$?" 0
+check "reason logged" "$(logged 'not a readable regular file')" 1
+check "nothing stopped or started" "$(count '^kill ') $(count '^wpa_supplicant ')" "0 0"
+check "diag ends" "$(compared)" unreadable
+
+CASE=size-of-the-runtime-file
+setup
+for bytes in 65536 65537; do
+	[ "$bytes" = 65536 ] && expected=match || expected=unreadable
+	write_conf "$SSID"
+	left=$((bytes - $(wc -c < "$T/run/wpa_supplicant.conf")))
+	awk -v left="$left" 'BEGIN { while (left > 200) { printf "#%98s\n", ""; left -= 100 } printf "#%" left - 2 "s\n", "" }' >> "$T/run/wpa_supplicant.conf"
+	check "bytes written" "$(($(wc -c < "$T/run/wpa_supplicant.conf")))" "$bytes"
+	check "$bytes bytes" "$(compared)" "$expected"
+done
 
 CASE=damaged-files
 setup

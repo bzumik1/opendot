@@ -149,7 +149,7 @@ for value in 00 0x0 -0 '' ' 0'; do
 	number=$((number + 1))
 	printf 'ssid="a"\ndisabled=%s\n' "$value" | block "enabled-$number" unreadable +a
 done
-for value in 0 1 -1 10 -99999999 -100000000 2147483647 -2147483647; do
+for value in 0 1 -1 10 -99999999 -100000000 2147483647 -2147483648; do
 	number=$((number + 1))
 	printf 'ssid="a"\npriority=%s\n' "$value" | block "priority-$number" +a
 done

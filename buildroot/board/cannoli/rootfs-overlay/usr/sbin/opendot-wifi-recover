@@ -11,6 +11,8 @@ KILL=${OPENDOT_KILL:-kill}
 CALL_SECONDS=${OPENDOT_WIFI_CALL_SECONDS:-10}
 
 RUN_CONF=$RUN/wpa_supplicant.conf
+RUN_CONF_BYTES=65536
+LIST_HEADER="network id / ssid / bssid / flags"
 WPA_PID=$RUN/wpa_supplicant.pid
 DHCP_PID=$RUN/udhcpc.pid
 CONNECT_PID=$RUN/connect.pid
@@ -183,13 +185,17 @@ networks_all_disabled() {
 	wpa list_networks | awk -F '\t' 'NR > 1 && NF { n++; if ($4 ~ /\[DISABLED\]/) d++ } END { exit !(n > 0 && n == d) }'
 }
 
+runtime_file_readable() {
+	[ -r "$RUN_CONF" ] && [ -n "$(find "$RUN_CONF" -type f -size "-$((RUN_CONF_BYTES + 1))c")" ]
+}
+
 runtime_matches_file() {
-	[ -r "$RUN_CONF" ] || return 3
 	listed=$(wpa list_networks) || return 2
+	case "$listed" in *"$LIST_HEADER"*) ;; *) return 2 ;; esac
+	runtime_file_readable || return 3
 	{
-		tr '\000' '\001' < "$RUN_CONF"
-		printf '\n%s\n' "$listed"
-	} | CTRL="$CTRL" LC_ALL=C awk -F '\t' '
+		tr '\000' '\001' < "$RUN_CONF" && printf '\n%s\n' "$listed"
+	} | CTRL="$CTRL" LIST_HEADER="$LIST_HEADER" LC_ALL=C awk -F '\t' '
 		function quoted(s) {
 			return s ~ /^"[^"]*"$/ || (s ~ /^".*"$/ && s !~ /#/)
 		}
@@ -209,9 +215,10 @@ runtime_matches_file() {
 			return out
 		}
 		function valid(field,value) {
+			if (length(value) > 65) return 0
 			if (field == "ssid") return quoted(value) ? length(value) >= 3 && length(value) <= 34 : hexadecimal(value) && length(value) <= 64
 			if (field == "psk") return quoted(value) ? value !~ /\t/ && length(value) >= 10 && length(value) <= 65 : hexadecimal(value) && length(value) == 64
-			if (field == "priority") return value ~ /^(0|-?[1-9][0-9]*)$/ && length(value) <= 11 && value + 0 >= -2147483647 && value + 0 <= 2147483647
+			if (field == "priority") return value ~ /^(0|-?[1-9][0-9]*)$/ && length(value) <= 11 && value + 0 >= -2147483648 && value + 0 <= 2147483647
 			return field "=" value ~ /^(key_mgmt=(WPA-PSK|SAE|WPA-PSK SAE|SAE WPA-PSK|NONE)|proto=(RSN|WPA|RSN WPA|WPA RSN)|(pairwise|group)=(CCMP|TKIP|CCMP TKIP|TKIP CCMP)|(scan_ssid|disabled)=[01]|mode=0|ieee80211w=[0-2]|max_oper_chwidth=[0-3])$/
 		}
 		BEGIN {
@@ -220,7 +227,7 @@ runtime_matches_file() {
 			escape[34] = "\\\""; escape[92] = "\\\\"; escape[27] = "\\e"
 			escape[10] = "\\n"; escape[13] = "\\r"; escape[9] = "\\t"
 		}
-		$0 == "network id / ssid / bssid / flags" {
+		$0 == ENVIRON["LIST_HEADER"] {
 			if (listing++) bad = 1
 			bytes = length($0) + 1
 			next
@@ -247,6 +254,7 @@ runtime_matches_file() {
 			given[block,field] = value
 			next
 		}
+		bad { next }
 		{
 			bytes += length($0) + 1
 			row = ++rows
@@ -254,13 +262,15 @@ runtime_matches_file() {
 			if ((given[row,"disabled"] == "1") != ($4 ~ /\[DISABLED\]/)) differ = 1
 		}
 		END {
-			if (!listing) exit 2
-			if (bad || block || !total || !((0,"ctrl_interface") in given)) exit 3
+			if (!listing || bad || block || !total || !((0,"ctrl_interface") in given)) exit 3
 			cut = bytes >= 3886
 			if (differ || (rows < total && !cut)) exit 1
 			if (cut) exit 4
 		}
 	'
+	parsed=$?
+	case $parsed in 0 | 1 | 4) return $parsed ;; esac
+	return 3
 }
 
 load_state() {
@@ -534,6 +544,7 @@ restart_blocker() {
 	if [ "$1" = no-answer ] && [ -e "$IMPROV_RESTORE" ]; then
 		[ -r "$RUN_CONF" ] && [ -s "$RUN_CONF" ] || { blocker="no runtime configuration"; return 0; }
 	else
+		[ ! -e "$RUN_CONF" ] || runtime_file_readable || { blocker="the runtime file is not a readable regular file of at most $RUN_CONF_BYTES bytes"; return 0; }
 		grep -q '^[[:space:]]*network[[:space:]]*=' "$RUN_CONF" 2> /dev/null || { blocker="no network in the runtime configuration"; return 0; }
 		runtime_matches_file
 		matched=$?
