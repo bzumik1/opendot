@@ -408,7 +408,7 @@ if [ -n "$AGENT" ]; then
 		return 1
 	}
 
-	DESC="actual agent: the fixed arguments, the exe and the console through the supervisor's stdin"
+	DESC="actual agent: the fixed arguments, the name and the console through the supervisor's stdin"
 	mkfifo "$RUN/in"
 	(cd "$RUN" && exec "$FIXED" < "$RUN/in" > "$RUN/out" 2> "$RUN/err") &
 	sup=$!
@@ -417,14 +417,14 @@ if [ -n "$AGENT" ]; then
 	wait_child "$RUN/err"
 	pid=$(child_of "$RUN/err")
 	wait_listening
-	exe=$(readlink "/proc/$pid/exe")
+	name=$(cat "/proc/$pid/comm")
 	cmd=$(tr '\0' ' ' < "/proc/$pid/cmdline")
 	ppid=$(sed 's/^[^)]*) [A-Z] \([0-9]*\).*/\1/' "/proc/$pid/stat")
 	printf 'status\n' >&7
 	sleep 0.5
-	[ "$exe" = "$RUN/opendot-agent" ] &&
+	[ "$name" = opendot-agent ] &&
 		[ "$cmd" = "./opendot-agent serve --mac 02:00:00:00:00:01 --listen 127.0.0.1:26053 --voice synthetic --encryption-key-file ./key " ] &&
-		[ "$ppid" = "$sup" ] && listening && has "$RUN/err" "voice: mute unknown, client no" && pass "$DESC" || fail "$DESC (exe $exe, parent $ppid)"
+		[ "$ppid" = "$sup" ] && listening && has "$RUN/err" "voice: mute unknown, client no" && pass "$DESC" || fail "$DESC (name $name, parent $ppid)"
 
 	DESC="actual agent: TERM sent to the verified pid ends it in order and the supervisor reports it"
 	kill -TERM "$pid"

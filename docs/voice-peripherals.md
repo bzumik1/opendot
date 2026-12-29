@@ -202,8 +202,10 @@ A passive listing of one Echo (2026-12-19) has `gpio-keys` as `event0`, device 1
 ```sh
 cargo build --locked -p opendot-agent && cp target/debug/opendot-agent default-agent
 cargo build --locked -p opendot-agent --features simulated-peripherals
-python -I tools/ha-peripherals-check.py target/debug/opendot-agent --default-build ./default-agent
+unshare --map-root-user python -I tools/ha-peripherals-check.py target/debug/opendot-agent --default-build ./default-agent
 ```
+
+The check looks at the open files of the running agent, which [only root can see](voice-input.md#copies-in-the-agents-memory); `unshare --map-root-user` is enough.
 
 On 2026-12-20 the independent ring owner passed all 58 checks in `test-ring-owner.py` with the x86-64 debug agent. With the static all-features agent and aioesphomeapi 46.30.0, four isolated runs of `ha-peripherals-check.py` passed. Each chip had 279 successful checks with synthetic input and 263 with simulated UL9, including repeated setup checks across runs. Home Assistant Core 2026.12.2 passed 140 checks per chip. These are simulated peripherals. The separate [ARM64 Linux test](peripherals.md#tests) checks the indicator against kernel sysfs under failed transfers.
 

@@ -321,8 +321,10 @@ It needs aioesphomeapi (46.35.1 was used), listens on loopback only and speaks N
 ```sh
 cargo build --locked -p opendot-agent && cp target/debug/opendot-agent default-agent
 cargo build --locked -p opendot-agent --all-features
-python -I tools/ha-combined-check.py target/debug/opendot-agent --default-build ./default-agent
+unshare --map-root-user python -I tools/ha-combined-check.py target/debug/opendot-agent --default-build ./default-agent
 ```
+
+It needs root, or `unshare --map-root-user`, to see the [open files of the agent](voice-input.md#copies-in-the-agents-memory).
 
 The other checks cover one function each. This one runs one agent with the voice input, buttons, mute and ring, output volume, announcements, sensors and mDNS together, with the source `synthetic` and with the simulated microphone array, over files and loopback only. It needs aioesphomeapi; `--runner qemu-aarch64` runs an ARM build. It checks:
 - nothing turns itself on: with the options of the service both builds offer the uptime sensor only, each option turns on only its own function, the default build refuses the gated options, and the supervisor passes no such option. The [optional image profile](agent-image-https.md) compiles HTTPS support;

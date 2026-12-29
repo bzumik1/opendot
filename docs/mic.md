@@ -493,6 +493,24 @@ The Linux guest now runs 114 checks. Both models check metadata permissions, bus
 
 The UL9 reader and the agent's `ul9-*` features are not in this workflow. `voice-input.yml` builds them with `--cfg opendot_ul9`, runs Clippy and the `voice-input` tests against fake ALSA and the agent's `live_voice::` tests, and checks that the cfg cannot be combined with the simulation backend. It does not contact an Echo either.
 
+## The capture buffer of the driver
+
+The AFE driver asks for one DMA buffer of up to 256 KiB for each stream when the card is registered. If that succeeds, `hw_free` and closing the device only detach it. Otherwise ALSA allocates a buffer at `hw_params` and frees it at `hw_free`. `snd_pcm_hw_params()` clears the buffer for the next user, but only for drivers without a copy operation, and this driver has one. So the end of a recording stayed in the preallocated memory until the next capture overwrote it or the system restarted.
+
+Patch `0028` clears the buffer of a capture stream when `hw_free` releases it, also through the last close of the device. When the process that records is killed, the kernel closes its files. If another process still holds the same open file or a mapping of it, the release waits for that one. The clear covers the whole allocated buffer, which can be larger than the last configuration. A second `hw_params` that asks for more than the buffer holds makes ALSA release it, so the driver clears it before that too. A second release finds no buffer and clears nothing. Playback buffers are not cleared.
+
+- While a capture runs, or is stopped but not released, the buffer holds sound. Stopping alone clears nothing.
+- A power cut or a kernel crash runs no `hw_free`.
+- **AFE SRAM is not cleared.** The device tree describes an SRAM window, but a front end uses it only with a `mediatek,<name>-use-sram` property, and none has one. Before anybody adds one, the driver needs three things: a clear with `memset_io()`, because SRAM is mapped with `ioremap()`; a release of the DRAM buffer, cleared, when a second `hw_params` replaces it with SRAM; and a detach of the SRAM descriptor when a second `hw_params` goes the other way, because today ALSA would free it like an ordinary buffer. When SRAM replaces DRAM, the deep idle block (below) also stays until `hw_free`.
+
+`tools/afe-buffer-probe/run.sh /path/to/linux-6.12.120.tar.xz` needs GNU tar, xz, patch and a host C compiler. It checks the archive against the Buildroot hash, extracts the driver's allocation and release functions and those of the ALSA core, and runs them on the host with and without the patch. The unpatched functions must fail exactly the listed cases. The cases cover capture, playback, a second release, a smaller and a larger second configuration, a failed allocation, a buffer from the heap and SRAM. The test simulates the memory and the streams. It does not run ALSA, DMA or the real device.
+
+### The deep idle block
+
+While a stream has a DRAM buffer, the driver asks the kernel for a CPU wake-up latency of at most 1200 µs, meant to keep the SoC out of deep idle. All streams share that request: `hw_params` adds one to a count and `hw_free` takes one away. The calls are not always paired. After a failed `hw_params` ALSA calls `hw_free` also for a front end that holds nothing, which took away the block of another running stream. A program may also call `hw_params` twice before one `hw_free`, and then the count never returned to zero.
+
+Patch `0029` keeps in each front end whether it holds a block, so it adds one at most once and takes away only its own. The same test covers both cases, with another stream running. The error is in the count. It has no known effect today: OpenDot's kernel is built without CPU idle, and the device tree describes no deeper idle state. It could matter with CPU idle enabled and a deep enough idle state.
+
 ## Proposed tests, not implemented
 
 ### Echo cancellation and double talk

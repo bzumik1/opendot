@@ -44,6 +44,7 @@ mod console;
 mod diagnostics;
 #[cfg(feature = "announce")]
 mod dl2;
+mod dumps;
 #[cfg(all(test, feature = "announce", opendot_aloop))]
 #[path = "../../tools/player-loop/src/encrypted.rs"]
 mod encrypted_loop;
@@ -125,6 +126,8 @@ mod stop;
 ))]
 mod tap_voice;
 mod telemetry;
+#[cfg(test)]
+mod test_memory;
 mod timer_state;
 mod timers;
 mod voice;
@@ -139,6 +142,7 @@ mod wake;
 mod wav;
 #[cfg(feature = "weekly-lab")]
 mod weekly;
+mod wiped;
 
 #[cfg(feature = "simulated-peripherals")]
 use opendot_peripherals::health::Health;
@@ -1282,6 +1286,10 @@ fn serve(args: &[OsString]) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
+    if let Err(e) = dumps::disable() {
+        eprintln!("opendot-agent: cannot switch off core dumps: {e}");
+        return ExitCode::FAILURE;
+    }
     let args: Vec<_> = env::args_os().skip(1).collect();
     let help = |arg: &OsString| arg == "--help" || arg == "-h";
     match args.as_slice() {
