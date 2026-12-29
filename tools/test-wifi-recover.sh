@@ -25,6 +25,7 @@ done
 echo "wpa_cli \$*" >> "\$T/calls"
 [ -e "\$T/wpa/hang_forever" ] && exec $REAL_SLEEP 60
 [ -e "\$T/wpa/hung" ] && exit 1
+[ -e "\$T/wpa/status_silent" ] && [ "\$1" = status ] && exit 1
 case "\$1" in
 status) printf 'bssid=00:11:22:33:44:55\nssid=TestNet-Example\nwpa_state=%s\nip_address=192.0.2.10\naddress=02:00:00:00:00:01\n' "\$(cat "\$T/wpa/state")" ;;
 scan_results) printf 'bssid / frequency / signal level / flags / ssid\n'; cat "\$T/wpa/scan" 2> /dev/null ;;
@@ -71,6 +72,10 @@ EOF
 #!/bin/sh
 echo "wpa_supplicant $*" >> "$T/calls"
 [ -e "$T/wpa_start_fails" ] && exit 1
+if [ -e "$T/wpa/recovers_on_start" ]; then
+	rm -f "$T/wpa/hung"
+	echo COMPLETED > "$T/wpa/state"
+fi
 pid=$(( $(cat "$T/nextpid") + 1 ))
 echo "$pid" > "$T/nextpid"
 mkdir -p "$T/proc/$pid"
@@ -435,6 +440,43 @@ run_until 615 3600
 check "no restart over a runtime change" "$(count '^wpa_supplicant ')" 0
 check "reason logged" "$(logged 'networks in memory differ from the runtime file')" 3
 check_le "link cycles still run" 9 "$(count '^ip link set wlan0 down')"
+common_checks
+
+CASE=changed-network-then-unresponsive
+setup
+scans_stuck
+printf '0\t%s\tany\t\n' "$ABSENT" > "$T/wpa/networks"
+at 615
+touch "$T/wpa/hung"
+run_until 630 4500
+check "no restart after a known runtime change" "$(count '^kill 100$')" 0
+check "put off while memory cannot be read" "$(logged 'networks in memory cannot be read, put off')" 4
+common_checks
+
+two_networks() {
+	setup
+	echo ASSOCIATING > "$T/wpa/state"
+	printf "network={\n$1\n}\nnetwork={\nssid=\"%s\"\n}\n" "$OTHER" > "$T/run/wpa_supplicant.conf"
+	cfg_sum=$(cksum < "$T/run/wpa_supplicant.conf")
+	printf '0\t%s\tany\t%s\n1\t%s\tany\t%s\n' "$SSID" "$2" "$OTHER" "$3" > "$T/wpa/networks"
+	at 615
+	at 1215
+}
+
+CASE=swapped-disabled-flags
+two_networks "ssid=\"$SSID\"\ndisabled=1" "" "[DISABLED]"
+check "disabled flag must match each network" "$(count '^kill 100$')" 0
+check "reason logged" "$(logged 'networks in memory differ from the runtime file')" 1
+common_checks
+
+CASE=matching-disabled-flags
+two_networks "ssid=\"$SSID\"\ndisabled=1" "[DISABLED]" ""
+check "matching flags allow the restart" "$(count '^kill 100$')" 1
+common_checks
+
+CASE=disabled-flag-before-ssid
+two_networks "disabled=1\nssid=\"$SSID\"" "[DISABLED]" ""
+check "matching flags allow the restart" "$(count '^kill 100$')" 1
 common_checks
 
 CASE=file-swap-simulation-survives-restart
@@ -1016,10 +1058,34 @@ common_checks
 CASE=supplicant-not-answering
 setup
 at 600
-touch "$T/wpa/hung"
-run_until 615 1300
+touch "$T/wpa/hung" "$T/wpa/recovers_on_start"
+run_until 615 4500
+check "no start while silent for less than 3900 s" "$(count '^wpa_supplicant ')" 0
+check "no kill while silent for less than 3900 s" "$(count '^kill 100$')" 0
+check "put off logged" "$(logged 'networks in memory cannot be read, put off')" 4
+run_until 4530 6000
+check "exactly one restart afterwards" "$(count '^wpa_supplicant ')" 1
+restarted=$(logged_at 'restarted wpa_supplicant')
+check_le "not before 3900 s of silence" 4515 "${restarted:-0}"
+check "not offline for ever" "$(state_value cls)" associated
 check "no ctrl rungs" "$(grep -cE '^(ip link|wpa_cli (scan|reassociate)$)' "$T/calls")" 0
-check "restart after 600 s" "$(count '^wpa_supplicant ')" 1
+common_checks
+
+CASE=restart-waits-for-a-fresh-comparison
+setup
+at 600
+touch "$T/wpa/hung"
+run_until 615 1800
+check "put off while everything is silent" "$(logged 'networks in memory cannot be read, put off')" 1
+rm "$T/wpa/hung"
+touch "$T/wpa/status_silent"
+run_until 1815 2100
+check "none before the next due time" "$(count '^wpa_supplicant ')" 0
+at 2115
+check "restart at the next due time" "$(count '^wpa_supplicant ')" 1
+run_until 2130 3000
+check "exactly one restart" "$(count '^wpa_supplicant ')" 1
+check "class still no-answer" "$(state_value cls)" no-answer
 common_checks
 
 CASE=really-hanging-commands
@@ -1591,6 +1657,8 @@ check "hex profile with escaped characters matches" "$(hex_compare 'lab\"\\\xc3\
 check "another SSID with the same profile count refuses restart" "$(hex_compare other)" 0
 printf 'network={\nssid=616\n}\n' > "$T/run/wpa_supplicant.conf"
 check "odd hex length refuses restart" "$(hex_compare a)" 0
+printf 'network={\nssid=616263\n' > "$T/run/wpa_supplicant.conf"
+check "unclosed block refuses restart" "$(hex_compare abc)" 0
 
 echo "$TESTS checks, $FAILS failed ($SHELL_UNDER_TEST)"
 [ "$FAILS" = 0 ]

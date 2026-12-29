@@ -33,6 +33,7 @@ CYCLE_AFTER=300
 CYCLE_SPACING=300
 EPISODE_CYCLES=12
 RESTART_AFTER=600
+SILENT_RESTART_AFTER=3900
 RESTART_SPACING=900
 EPISODE_RESTARTS=3
 BOOT_RESTARTS=6
@@ -179,7 +180,7 @@ networks_all_disabled() {
 }
 
 runtime_matches_file() {
-	listed=$(wpa list_networks) || return 1
+	listed=$(wpa list_networks) || return 2
 	printf '%s\n' "$listed" | LC_ALL=C awk -F '\t' '
 		function decode(s,   i,n,h,out,digits) {
 			digits = "0123456789abcdef"
@@ -197,28 +198,35 @@ runtime_matches_file() {
 			return out
 		}
 		FILENAME != "-" {
-			if ($0 ~ /^[[:space:]]*network[[:space:]]*=/) blocks++
-			if ($0 ~ /^[[:space:]]*disabled=1/) disabled++
+			if ($0 ~ /^[[:space:]]*network[[:space:]]*=/) { blocks++; inside = 1; ssids = 0; flag = "s" }
+			if ($0 ~ /^[[:space:]]*disabled=1/) { if (!inside) bad = 1; flag = "d" }
 			if ($0 ~ /^[[:space:]]*ssid=/) {
 				s = $0
 				sub(/^[[:space:]]*ssid=/,"",s)
 				sub(/[[:space:]]*$/,"",s)
 				if (s ~ /^".*"$/) s = substr(s,2,length(s)-2)
 				else s = decode(tolower(s))
-				if (!length(s)) bad = 1
-				names["s" s]++
+				if (!inside || !length(s)) bad = 1
+				ssid = s
+				ssids++
+			}
+			if (inside && $0 ~ /^[[:space:]]*}[[:space:]]*$/) {
+				if (ssids != 1) bad = 1
+				names[flag ssid]++
 				total++
+				inside = 0
 			}
 			next
 		}
 		FNR == 1 { if ($0 != "network id / ssid / bssid / flags") bad = 1; next }
 		{
-			if (NF != 4 || --names["s" $2] < 0) bad = 1
-			if ($4 ~ /\[DISABLED\]/) off++
+			key = "s"
+			if ($4 ~ /\[DISABLED\]/) key = "d"
+			if (NF != 4 || --names[key $2] < 0) bad = 1
 			seen++
 		}
-		END { exit (bad || !blocks || blocks != total || seen != total || off+0 != disabled+0) }
-	' "$RUN_CONF" -
+		END { exit (bad || !blocks || blocks != total || seen != total) }
+	' "$RUN_CONF" - || return 1
 }
 
 load_state() {
@@ -484,7 +492,17 @@ resume_link_restore() {
 restart_blocker() {
 	command -v wpa_supplicant > /dev/null 2>&1 || { echo "no wpa_supplicant binary"; return 0; }
 	grep -q '^[[:space:]]*network[[:space:]]*=' "$RUN_CONF" 2> /dev/null || { echo "no network in the runtime configuration"; return 0; }
-	[ "$1" = no-answer ] || runtime_matches_file || { echo "networks in memory differ from the runtime file (changed at run time)"; return 0; }
+	if [ "$1" != no-answer ] || [ ! -e "$IMPROV_RESTORE" ]; then
+		runtime_matches_file
+		case $? in
+		0) ;;
+		2)
+			[ "$1" = no-answer ] && [ "$t" -ge "$SILENT_RESTART_AFTER" ] ||
+				{ echo "networks in memory cannot be read, put off until they can be compared"; return 0; }
+			;;
+		*) echo "networks in memory differ from the runtime file (changed at run time)"; return 0 ;;
+		esac
+	fi
 	pid_of "$WPA_PID" wpa_supplicant > /dev/null || { echo "wpa_supplicant is not running"; return 0; }
 	return 1
 }
