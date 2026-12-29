@@ -295,6 +295,29 @@ impl Default for Limits {
     }
 }
 
+pub(crate) fn persist(
+    limit: Duration,
+    cancel: &AtomicBool,
+    mut step: impl FnMut() -> io::Result<bool>,
+) -> io::Result<()> {
+    let deadline = Instant::now() + limit;
+    loop {
+        if cancel.load(Ordering::SeqCst) || Instant::now() >= deadline {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        match step() {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 enum Transport {
     Plain(TcpStream),
     #[cfg(feature = "announce-https")]
@@ -327,16 +350,26 @@ impl Transport {
         stream
             .set_nodelay(true)
             .and_then(|()| stream.set_read_timeout(Some(READ_SLICE)))
-            .and_then(|()| stream.set_write_timeout(Some(limits.connect)))
+            .and_then(|()| stream.set_write_timeout(Some(READ_SLICE)))
             .map_err(|_| Refusal::Io)?;
         Ok(Self::Plain(stream))
     }
 
-    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+    fn write_all(&mut self, bytes: &[u8], limit: Duration, cancel: &AtomicBool) -> io::Result<()> {
         match self {
-            Self::Plain(stream) => stream.write_all(bytes),
+            Self::Plain(stream) => {
+                let mut rest = bytes;
+                persist(limit, cancel, || {
+                    let written = stream.write(rest)?;
+                    if written == 0 {
+                        return Err(ErrorKind::WriteZero.into());
+                    }
+                    rest = &rest[written..];
+                    Ok(rest.is_empty())
+                })
+            }
             #[cfg(feature = "announce-https")]
-            Self::Tls(stream) => stream.write_all(bytes),
+            Self::Tls(stream) => stream.write_all(bytes, limit, cancel),
         }
     }
 
@@ -575,8 +608,14 @@ pub fn fetch(
         env!("CARGO_PKG_VERSION")
     );
     stream
-        .write_all(request.as_bytes())
-        .map_err(|_| Refusal::Io)?;
+        .write_all(request.as_bytes(), limits.connect, &cancel)
+        .map_err(|_| {
+            if cancel.load(Ordering::SeqCst) {
+                Refusal::Cancelled
+            } else {
+                Refusal::Io
+            }
+        })?;
     let mut wire = Wire {
         stream,
         cancel,
@@ -855,6 +894,52 @@ pub mod tests {
             head.push(byte[0]);
         }
         String::from_utf8(head).unwrap()
+    }
+
+    #[test]
+    fn a_stalled_request_write_ends_at_its_cancel_or_limit() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut stream = Transport::open(
+            &origin(listener.local_addr().unwrap()),
+            Limits::default(),
+            &cancel,
+            &Order::now(),
+        )
+        .unwrap();
+        let _held = listener.accept().unwrap();
+        let Transport::Plain(socket) = &mut stream else {
+            panic!("not plain");
+        };
+        socket.set_nonblocking(true).unwrap();
+        for _ in 0..3 {
+            while socket.write(&[0; 65_536]).is_ok() {}
+            thread::sleep(Duration::from_millis(100));
+        }
+        socket.set_nonblocking(false).unwrap();
+        let request = vec![0; 8 << 20];
+        let began = Instant::now();
+        let limit = Duration::from_millis(300);
+        assert!(stream.write_all(&request, limit, &cancel).is_err());
+        assert!(
+            began.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            began.elapsed()
+        );
+        let stop = Arc::clone(&cancel);
+        let stopper = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(200));
+            stop.store(true, Ordering::SeqCst);
+        });
+        let began = Instant::now();
+        let limit = Duration::from_secs(10);
+        assert!(stream.write_all(&request, limit, &cancel).is_err());
+        assert!(
+            began.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            began.elapsed()
+        );
+        stopper.join().unwrap();
     }
 
     pub fn origin(addr: SocketAddr) -> Origin {

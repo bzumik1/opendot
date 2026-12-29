@@ -1,5 +1,5 @@
 use crate::{
-    http_source::{Limits, Refusal, clean_path, connect, split_url},
+    http_source::{Limits, Refusal, clean_path, connect, persist, split_url},
     session_time::Sample,
 };
 use rustls::{
@@ -449,7 +449,7 @@ impl Stream {
         socket
             .set_nodelay(true)
             .and_then(|()| socket.set_read_timeout(Some(READ_SLICE)))
-            .and_then(|()| socket.set_write_timeout(Some(limits.connect)))
+            .and_then(|()| socket.set_write_timeout(Some(READ_SLICE)))
             .map_err(|_| Refusal::Io)?;
         let mut stream = Self { socket, session };
         let deadline = Instant::now() + limits.handshake;
@@ -460,7 +460,11 @@ impl Stream {
             if Instant::now() >= deadline {
                 return Err(Fault::HandshakeTimeout.into());
             }
-            stream.flush().map_err(|_| Fault::Handshake)?;
+            match stream.flush() {
+                Ok(()) => {}
+                Err(e) if passing(&e) => continue,
+                Err(_) => return Err(Fault::Handshake.into()),
+            }
             match stream.session.read_tls(&mut stream.socket) {
                 Ok(0) => return Err(Fault::Handshake.into()),
                 Ok(_) => {}
@@ -472,8 +476,10 @@ impl Stream {
                 return Err(Fault::from_tls(&error).into());
             }
         }
-        stream.flush().map_err(|_| Fault::Handshake)?;
-        Ok(stream)
+        match stream.flush() {
+            Err(e) if !passing(&e) => Err(Fault::Handshake.into()),
+            _ => Ok(stream),
+        }
     }
 
     pub fn socket(&self) -> &TcpStream {
@@ -487,9 +493,14 @@ impl Stream {
         Ok(())
     }
 
-    pub fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+    pub fn write_all(
+        &mut self,
+        bytes: &[u8],
+        limit: Duration,
+        cancel: &AtomicBool,
+    ) -> io::Result<()> {
         self.session.writer().write_all(bytes)?;
-        self.flush()
+        persist(limit, cancel, || self.flush().map(|()| true))
     }
 }
 
