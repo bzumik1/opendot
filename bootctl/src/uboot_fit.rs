@@ -474,7 +474,7 @@ pub fn plain_template() -> Vec<u8> {
             cells("data", b""),
             cells("type", b"kernel\0"),
             cells("arch", b"arm64\0"),
-            cells("os", b"u-boot\0"),
+            cells("os", b"linux\0"),
             cells("compression", b"none\0"),
             cells("load", &LOAD_BYTES),
             cells("entry", &LOAD_BYTES),
@@ -588,6 +588,13 @@ pub mod sample {
         stamp(&mut payload, slot, sequence, label).unwrap();
         pack(&plain_template(), &payload, 1_700_000_000).unwrap()
     }
+
+    pub fn with_os(image: &[u8], os: &[u8]) -> Vec<u8> {
+        let mut root = Tree::parse(image).unwrap().root;
+        let images = root.children.iter_mut().find(|n| n.name == "images");
+        assert!(set(&mut images.unwrap().children[0], "os", os));
+        padded(fdt::write(&root)).unwrap()
+    }
 }
 
 #[cfg(test)]
@@ -650,6 +657,19 @@ mod tests {
         assert_eq!(rebuilt(|_| ()).unwrap().stamp, fit.stamp);
         let packed = pack(&image, &image[fit.payload.clone()], 1_700_000_000).unwrap();
         assert_eq!(packed, image);
+    }
+
+    #[test]
+    fn a_packed_image_names_linux_and_one_that_names_u_boot_still_opens() {
+        let image = good();
+        let tree = Tree::parse(&image).unwrap();
+        let kernel = tree.root.child("images").unwrap().child("kernel-1");
+        assert_eq!(kernel.unwrap().text("os"), Some("linux"));
+        let installed = sample::with_os(&image, b"u-boot\0");
+        assert_ne!(installed, image);
+        let fit = Fit::open(&installed).unwrap();
+        assert_eq!(fit.stamp, Fit::open(&image).unwrap().stamp);
+        assert_eq!(sample::with_os(&installed, b"linux\0"), image);
     }
 
     #[test]

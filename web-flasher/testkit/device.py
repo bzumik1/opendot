@@ -118,7 +118,7 @@ def loader(seed, slot, sequence=7, label=b"1.0.0", change=b"", number=None, magi
 
 def packed(data, image=(), nodes=(), hashes=("sha256",), spoilt=(), chosen=(), more=(), root=(), load=LOAD, version=2, title=b"fixture\0"):
     number = struct.pack(">I", load)
-    values = [("description", b"U-Boot\0"), ("data", data), ("type", b"kernel\0"), ("arch", b"arm64\0"), ("os", b"u-boot\0"),
+    values = [("description", b"U-Boot\0"), ("data", data), ("type", b"kernel\0"), ("arch", b"arm64\0"), ("os", b"linux\0"),
               ("compression", b"none\0"), ("load", number), ("entry", number), *image]
     checks = [(f"hash-{index + 1}", [("value", digest(kind, data + (b"x" if kind in spoilt else b""))), ("algo", kind.encode() + b"\0")], [])
               for index, kind in enumerate(hashes)]

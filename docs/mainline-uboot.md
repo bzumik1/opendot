@@ -314,7 +314,7 @@ Steps:
 ### 3.5 The BL2 FIT container
 
 BL2 loads `uboot_*` as a FIT [S]:
-- `/images/kernel-1`: `arch = "arm64"`, `compression = "none"`, `load = entry = <0x44e00000>`;
+- `/images/kernel-1`: `type = "kernel"`, `arch = "arm64"`, `os = "linux"`, `compression = "none"`, `load = entry = <0x44e00000>`;
 - `/configurations/conf-1`: `anti-rollback-version = <2>`.
 
 **The eFuse rule.** Before it starts a TEE, U-Boot, SCP or MCUPM image, BL2 compares the FIT's `anti-rollback-version` with the eFuse. It refuses an image that declares less, and **burns the eFuse up to an image that declares more** ([S], firebreak changelog, read from the bootloader code on 2026-12-13). Every stock build declares U-Boot 2. Therefore:
@@ -323,6 +323,7 @@ BL2 loads `uboot_*` as a FIT [S]:
 - `tools/pack-uboot-fit.sh` runs only on the Mac. It reads the stock `uboot_a` FIT from the user's own backup under `~/.local/share/firebreak-backups/`, only to copy its structure: node and property names, hash algorithms, any signature or seal node. It never copies the vendor payload. The output stays outside the repository.
 - The repository holds only `its/opendot-uboot.its`, with no vendor data.
 - Whether BL2 on an unlocked `cannoli` accepts a FIT whose payload is not Amazon's, and under which seal, is the Phase 4 gate (Q2b). firebreak's rooted `uboot_a` runs on unlocked units, and the Phase 4b FIT of this script, with the stock structure and OpenDot's payload, started from `uboot_a` (section 3.12). The plain template of `opendot-uboot pack`, with one hash and no signature node, has not run on an Echo.
+- **The `os` value.** The stock `uboot_a` FIT names `linux`, read once from a local backup (`fdtget`, metadata only). `opendot-uboot pack` writes `linux` too. Its template named `u-boot` before; whether BL2 reads the property is not known. `Fit::open` does not look at it, so a loader that was installed with `u-boot` is still recognised and can be replaced.
 
 ### 3.6 Phase 0 as implemented
 

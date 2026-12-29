@@ -442,7 +442,7 @@ fn fit(size: usize, loader: &[u8], fault: Fault) -> Vec<u8> {
         Part::Value("data", loader),
         Part::Value("type", b"kernel\0"),
         Part::Value("arch", b"arm64\0"),
-        Part::Value("os", b"u-boot\0"),
+        Part::Value("os", b"linux\0"),
         Part::Value("compression", b"none\0"),
         Part::Value(
             "load",
