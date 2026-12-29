@@ -77,7 +77,7 @@ What happens when the output is in use:
 | Playing or active | Cue | Finished melody |
 |---|---|---|
 | media that sounds | dropped after 8 s (acknowledge: 2 s) | fades the media out and plays. The media goes on where it stopped when the timer is dismissed within four minutes. After that it ends and its queue is dropped, so nothing starts by itself when a timer that nobody dismisses stops after 5 minutes. Media that the user had paused stays paused and can still go on ([media-player.md](media-player.md)) |
-| a spoken answer, an announcement or an Assist run | waits as above | waits up to 30 s from the time the pass is due, then replaces the speech. Speech without sound gets 2 s ([speech and the alarm](#known-limit-speech-and-the-alarm)) |
+| a spoken answer, an announcement or an Assist run | waits for the whole run and for the sound, as above | waits up to 30 s from the time the pass is due, then replaces the speech. Speech without sound gets 2 s ([speech and the alarm](#known-limit-speech-and-the-alarm)) |
 | an open voice input | never | never, also after 30 s |
 
 ### Known limit: speech and the alarm
@@ -89,8 +89,10 @@ Two rules hold for a due alarm:
 
 In detail:
 
-- The alarm replaces silent speech at the first of: 2 s after that moment, 30 s after the time due, or the first try from the time due on at which this speech has been silent for 5 s without a break. Silence counts from when the speech was accepted or from the end of its last sound.
-- A live command is one that the agent is starting, streaming or waiting for the end of. A command that is being aborted or cleared away is not, and neither is a failed announcement that has not been reported yet.
+- The alarm replaces silent speech at the first of: 2 s after that moment, 30 s after the time due, or the first try from the time due on at which this speech has been silent for 5 s without a break. A try is made at the end of the 2 s and at the end of the 5 s. Silence counts from when the speech was accepted or from the end of its last sound.
+- From that same moment silent speech cannot begin to sound any more, even before the alarm has taken the output. It is then reported as not played.
+- The melody waits for a live command: one that the agent is starting, streaming or waiting for the end of. It can start while a command is being aborted or cleared away, when the microphone source is gone and a late answer is dropped, and while a failed announcement still waits to be reported. The short cues wait for those too.
+- The melody has one player worker of its own beside the two that speech, cues and media share, so speech that is still ending cannot keep it out.
 - A chime that Home Assistant sends ahead of a message is real speech and holds the alarm while it sounds. The message behind it is silent again once the chime has ended, and gets about 2 s.
 - The 30 s belong to each pass, not to the timer. New speech cuts the melody of an alarm that has rung for more than 30 s, and the next pass has its own time due and its own 30 s.
 - Muting and unmuting starts a new pass with a new time due. A second timer that ends changes nothing.
