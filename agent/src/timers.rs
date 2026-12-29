@@ -72,13 +72,13 @@ impl Pass {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Refusal {
+pub struct Declined {
     pub speech: Speech,
     pub reason: String,
 }
 
 pub trait Chimer: Send + Sync {
-    fn chime(&self, sound: Sound, insist: bool, busy: bool) -> Result<Started, Refusal>;
+    fn chime(&self, sound: Sound, insist: bool, busy: bool) -> Result<Started, Declined>;
     fn silence(&self, id: u64);
     fn arm(&self, _revision: u64, _pass: Option<Pass>) {}
 }
@@ -847,7 +847,7 @@ impl Timers {
         };
         match chimer.chime(call.sound, call.insist, !call.insist && busy()) {
             Ok(started) => (Ok(started), Speech::None, false),
-            Err(Refusal { speech, reason }) => {
+            Err(Declined { speech, reason }) => {
                 let held = match speech {
                     Speech::Sounding | Speech::Input => true,
                     Speech::Silent(_) => false,
@@ -1402,10 +1402,10 @@ pub(crate) mod tests {
     }
 
     impl Chimer for FakeChimer {
-        fn chime(&self, sound: Sound, insist: bool, busy: bool) -> Result<Started, Refusal> {
+        fn chime(&self, sound: Sound, insist: bool, busy: bool) -> Result<Started, Declined> {
             let saw = *self.saw.lock().unwrap();
             if busy || saw.is_some() || self.refuse.load(Ordering::SeqCst) {
-                return Err(Refusal {
+                return Err(Declined {
                     speech: saw.unwrap_or(Speech::None),
                     reason: "scripted".into(),
                 });

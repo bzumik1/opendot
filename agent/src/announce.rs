@@ -7,7 +7,7 @@ use crate::{
     output::{Activity, Order, Output, Playback, Transport},
     pcm::{Attenuated, Format, Sink},
     speech::{Completion, Speaker},
-    timers::{Chimer, Pass, Refusal, Sound, Speech, Started},
+    timers::{Chimer, Declined, Pass, Sound, Speech, Started},
     wav::{DecodeError, Decoder},
 };
 use std::{
@@ -661,8 +661,8 @@ impl Playback for Player {
 }
 
 impl Chimer for Player {
-    fn chime(&self, sound: Sound, insist: bool, busy: bool) -> Result<Started, Refusal> {
-        let refused = |speech, reason: &str| Refusal {
+    fn chime(&self, sound: Sound, insist: bool, busy: bool) -> Result<Started, Declined> {
+        let refused = |speech, reason: &str| Declined {
             speech,
             reason: reason.into(),
         };
