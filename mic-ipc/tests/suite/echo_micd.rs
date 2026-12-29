@@ -352,6 +352,7 @@ fn converse(request: &[u8]) -> Result<(Vec<u8>, Option<i32>), Box<dyn Error>> {
         match ours.read(&mut part) {
             Ok(0) => break,
             Ok(length) => reply.extend_from_slice(part.get(..length).unwrap_or_default()),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
             Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => break,
             Err(error) => {
                 child.kill()?;

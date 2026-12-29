@@ -465,12 +465,14 @@ mod tests {
                 std::env::temp_dir().join(format!("opendot-{name}-test-{}", std::process::id()));
             fs::create_dir(&dir).unwrap();
             fs::create_dir(dir.join("improv-wait")).unwrap();
+            let forking = super::super::FORK.write().unwrap();
             let process = Command::new(command[0])
                 .args(&command[1..])
                 .args(["-c", RECORDER])
                 .arg(&dir)
                 .spawn()
                 .unwrap();
+            drop(forking);
             let own = Self { dir, process };
             let pid = own.process.id();
             own.wait_for("udhcpc.pid", &format!("{pid}\n"));
@@ -573,6 +575,7 @@ mod tests {
     }
     #[test]
     fn refuses_held_or_unfinished_recovery() {
+        let _no_fork = super::super::FORK.read().unwrap();
         let dir = std::env::temp_dir().join(format!("opendot-lease-test-{}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         let lock = reserve(&dir).unwrap();

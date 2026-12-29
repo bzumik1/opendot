@@ -274,6 +274,7 @@ mod tests {
     }
 
     fn fixture(check: impl FnOnce(&Store, &Path, &Path)) {
+        let _no_fork = crate::improv::FORK.read().unwrap();
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let temp = std::env::temp_dir().join(format!(
             "opendot-publication-{}-{}",
