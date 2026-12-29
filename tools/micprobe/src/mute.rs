@@ -1,3 +1,5 @@
+use std::sync::atomic::{Ordering::SeqCst, compiler_fence};
+
 pub const SW_MUTE_DEVICE: usize = 0x0e;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,6 +98,33 @@ impl Policy {
 }
 
 #[derive(Clone, Debug)]
+struct DelayLine {
+    samples: Box<[i32]>,
+    oldest: usize,
+}
+
+impl DelayLine {
+    fn new(retention: usize) -> DelayLine {
+        DelayLine {
+            samples: vec![0; retention].into_boxed_slice(),
+            oldest: 0,
+        }
+    }
+
+    fn exchange(&mut self, input: i32) -> i32 {
+        let Some(slot) = self.samples.get_mut(self.oldest) else {
+            return input;
+        };
+        let delayed = std::mem::replace(slot, input);
+        self.oldest += 1;
+        if self.oldest == self.samples.len() {
+            self.oldest = 0;
+        }
+        delayed
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct Gate {
     policy: Policy,
     mics: Vec<usize>,
@@ -105,8 +134,7 @@ pub struct Gate {
     unmuted_since: Option<u64>,
     open: bool,
     state: Result<(), Closed>,
-    delay: Vec<Box<[i32]>>,
-    oldest: usize,
+    delay: Vec<DelayLine>,
     zero_run: usize,
     live_run: usize,
     suspect_reported: bool,
@@ -121,7 +149,7 @@ impl Gate {
     pub fn new(policy: Policy, mics: Vec<usize>) -> Gate {
         let delay = mics
             .iter()
-            .map(|_| vec![0; policy.retention()].into_boxed_slice())
+            .map(|_| DelayLine::new(policy.retention()))
             .collect();
         Gate {
             policy,
@@ -133,7 +161,6 @@ impl Gate {
             open: false,
             state: Err(Closed::NoReading),
             delay,
-            oldest: 0,
             zero_run: 0,
             live_run: 0,
             suspect_reported: false,
@@ -219,9 +246,11 @@ impl Gate {
 
     fn wipe(&mut self) {
         for line in &mut self.delay {
-            line.fill(0);
-            std::hint::black_box(line);
+            for sample in &mut line.samples {
+                unsafe { std::ptr::write_volatile(sample, 0) };
+            }
         }
+        compiler_fence(SeqCst);
     }
 
     fn decide(&mut self) -> Result<(), Closed> {
@@ -265,7 +294,6 @@ impl Gate {
     #[allow(clippy::needless_range_loop)]
     pub fn process(&mut self, block: &mut [Vec<i32>]) {
         let n = self.mics.first().map_or(0, |&m| block[m].len());
-        let retention = self.policy.retention();
         for i in 0..n {
             if self.mics.iter().all(|&m| block[m][i] == 0) {
                 self.zero_run += 1;
@@ -287,17 +315,9 @@ impl Gate {
             }
             self.open = open;
             self.state = state;
-            let oldest = self.oldest;
-            self.oldest = if oldest + 1 < retention {
-                oldest + 1
-            } else {
-                0
-            };
             for (line, &m) in self.delay.iter_mut().zip(&self.mics) {
                 let input = if open { block[m][i] } else { 0 };
-                let delayed = line
-                    .get_mut(oldest)
-                    .map_or(input, |slot| std::mem::replace(slot, input));
+                let delayed = line.exchange(input);
                 block[m][i] = if open { delayed } else { 0 };
             }
             if open {

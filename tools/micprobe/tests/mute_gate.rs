@@ -238,7 +238,7 @@ fn a_block_that_panics_does_not_shorten_the_delay() {
         gate.observe(MuteReading::Unmuted);
         let mut block = vec![vec![value], vec![value]];
         gate.process(&mut block);
-        block[0][0]
+        [block[0][0], block[1][0]]
     };
     for value in 1..=10 {
         next(&mut gate, value);
@@ -249,6 +249,18 @@ fn a_block_that_panics_does_not_shorten_the_delay() {
     assert!(panicked.is_err());
     assert_eq!(
         [11, 12, 13, 14].map(|v| next(&mut gate, v)),
-        [8, 9, 10, 777]
+        [[8, 7], [9, 8], [10, 9], [777, 10]]
     );
+}
+
+#[test]
+fn a_gate_without_microphones_never_works_out_its_delay() {
+    let policy = Policy {
+        max_reading_age: usize::MAX,
+        ..policy()
+    };
+    let mut gate = Gate::new(policy, Vec::new());
+    let mut block = vec![vec![7; 3]];
+    gate.process(&mut block);
+    assert_eq!(block, [[7; 3]]);
 }
