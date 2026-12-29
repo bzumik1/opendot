@@ -22,8 +22,13 @@ async def async_setup_entry(hass: HomeAssistant, entry: OtaConfigEntry) -> bool:
     reports.async_make_closable(hass)
     client = ControllerClient(hass.config.path(*SOCKET))
     entry.runtime_data = OtaCoordinator(hass, entry, client)
-    await entry.runtime_data.async_config_entry_first_refresh()
+    if entry.pref_disable_polling:
+        await entry.runtime_data.async_config_entry_first_refresh()
+    else:
+        await entry.runtime_data.async_refresh()
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+    if entry.pref_disable_polling and not entry.runtime_data.last_update_success:
+        hass.config_entries.async_schedule_reload(entry.entry_id)
     return True
 
 

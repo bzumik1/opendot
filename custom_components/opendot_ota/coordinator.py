@@ -44,6 +44,7 @@ class OtaCoordinator(DataUpdateCoordinator[dict[str, DeviceStatus]]):
             hass, _LOGGER, config_entry=entry, name=DOMAIN, update_interval=IDLE_INTERVAL
         )
         self.client = client
+        self.data = {}
         self.messages: dict[str, str] = {}
 
     @callback

@@ -1,3 +1,4 @@
+import type { First } from './bl2'
 import type { KeyMode } from './journal'
 import type { Port } from './od1'
 import type { UsbPipe } from './fastboot'
@@ -41,7 +42,86 @@ export interface Snapshot {
   unconfirmed: string[]
   mirror: 'none' | 'kept' | 'lost'
   kept: boolean
+  first: First | null
+  barred: boolean
+  stamped: { label: string; sequence: number } | 'reported' | null
+  seen: 'none' | 'fastboot' | 'serial' | null
+  demo: Demo | null
+  simple?: Simple | null
+  language?: string | null
 }
+
+export type Screen = 'check' | 'plug' | 'working' | 'backup' | 'second' | 'install' | 'done' | 'restore' | 'restored' | 'stopped'
+export type Stage = 1 | 2 | 3 | 4
+export type ReleaseState = 'none' | 'loading' | 'ready' | 'refused'
+export type PlugWhy = 'connect' | 'backed-up' | 'checked' | 'start' | 'again' | 'restore'
+export type PlugPhase = 'unplug' | 'wait' | 'replug' | 'found'
+export type WorkPart =
+  | 'loader'
+  | 'flasher'
+  | 'reading'
+  | 'reading-again'
+  | 'identify'
+  | 'way-back'
+  | 'copying'
+  | 'preparing'
+  | 'settings'
+  | 'system'
+  | 'verify'
+  | 'dry-run'
+  | 'boot-files'
+  | 'closing'
+  | 'starting'
+  | 'restoring'
+export type Copied = 'none' | 'done' | 'declined' | 'lost'
+export type ProblemKind = 'retry' | 'plug' | 'help' | 'restore'
+
+export interface Simple {
+  screen: Screen
+  stage: Stage
+  rev: number
+  release: { state: ReleaseState; name: string | null; done: number; total: number }
+  plug: null | { why: PlugWhy; phase: PlugPhase; seconds: number }
+  work: null | { part: WorkPart; done: number; total: number; overall: number; writing: boolean }
+  disks: { id: string; name: string; free: number }[]
+  copied: Copied
+  problem: null | { code: string; kind: ProblemKind; checks: string[]; interrupted: boolean }
+  result: null | { started: boolean; reserve: 'checked' | 'unknown' | 'waiting'; name: string }
+  canRestore: boolean
+  untouched: boolean
+  restoring: boolean
+  recovery: boolean
+  resumed: boolean
+  details: string[]
+}
+
+export type SimpleDo =
+  | { go: 'check'; confirm: string[] }
+  | { go: 'unplugged'; sure?: true }
+  | { go: 'backup' }
+  | { go: 'second'; disk: string }
+  | { go: 'second-skip' }
+  | { go: 'install'; ssid: string; password: string }
+  | { go: 'restore-ask' }
+  | { go: 'restore'; sure: true }
+  | { go: 'restore-cancel' }
+  | { go: 'retry' }
+  | { go: 'expert' }
+  | { go: 'home' }
+
+export type Scenario = 'ready' | 'stamped' | 'copy-b-first'
+export type Trouble = 'cut' | 'flip' | 'copy-b'
+
+export type Fault = 'none' | 'missed-window' | 'cable' | 'power-cut' | 'other-firmware' | 'no-start'
+
+export interface Demo {
+  scenario: Scenario
+  trouble: Trouble | null
+  mac: string
+  published: { a: string; b: string }
+}
+
+export type Play = { do: 'files' } | { do: 'answer' } | { do: 'trouble'; trouble: Trouble | null } | { do: 'restart'; scenario: Scenario; fault?: Fault; speed?: number }
 
 export interface StepInput {
   confirm?: string[]
@@ -68,6 +148,10 @@ export type Action =
   | { type: 'back'; at: string }
   | { type: 'rollback'; at: string; input: StepInput }
   | { type: 'reveal' }
+  | { type: 'decline'; at: string; phrase: string }
+  | { type: 'demo'; play: Play }
+  | { type: 'simple'; rev: number; do: SimpleDo }
+  | { type: 'language'; code: string }
 
 export interface Backend {
   snapshot(): Snapshot

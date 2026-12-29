@@ -388,6 +388,7 @@ pub struct Timing {
     pub frame: Duration,
     pub response: Duration,
     pub end: Duration,
+    pub retire: Duration,
     pub drain: Duration,
     pub lag: Duration,
     pub probe: Duration,
@@ -414,7 +415,8 @@ impl Default for Timing {
         Self {
             frame: Duration::from_micros((FRAME_SAMPLES * 1_000_000 / SAMPLE_RATE) as u64),
             response: Duration::from_secs(10),
-            end: Duration::from_secs(60),
+            end: Duration::from_secs(180),
+            retire: Duration::from_secs(60),
             drain: Duration::from_secs(2),
             lag: Duration::from_secs(1),
             probe: Duration::from_millis(500),
@@ -588,7 +590,7 @@ impl Inner {
         self.owner = Some(client);
         if let Some(owed) = self.owed.iter_mut().find(|owed| owed.link == id) {
             let wait = if owed.started {
-                timing.end
+                timing.retire
             } else {
                 timing.drain
             };
@@ -623,7 +625,7 @@ impl Inner {
         let owed = &mut self.owed[at];
         if kind == EVENT_RUN_START && !owed.started {
             owed.started = true;
-            owed.until = owed.until.map(|_| Instant::now() + timing.end);
+            owed.until = owed.until.map(|_| Instant::now() + timing.retire);
         }
         if kind == EVENT_TTS_START && !mem::replace(&mut owed.spoke, true) {
             self.cut_answer(id);
@@ -2667,7 +2669,7 @@ impl Voice {
                         ));
                     }
                     if inner.started {
-                        let deadline = now + self.timing.end;
+                        let deadline = now + self.timing.retire;
                         inner.phase = Phase::Retiring { deadline };
                         eprintln!(
                             "voice: run {} no end after the stop, the pipeline was started, waiting",
@@ -3123,6 +3125,7 @@ pub(crate) mod tests {
             frame: Duration::from_millis(5),
             response: Duration::from_secs(5),
             end: Duration::from_secs(5),
+            retire: Duration::from_secs(5),
             drain: Duration::from_secs(5),
             lag: Duration::from_secs(5),
             probe: Duration::from_millis(20),
@@ -3848,16 +3851,19 @@ pub(crate) mod tests {
     fn missing_end_of_a_started_pipeline_retires_the_connection() {
         let mut quick = timing();
         quick.drain = Duration::from_millis(100);
-        quick.end = Duration::from_millis(400);
+        quick.retire = Duration::from_millis(400);
         let (voice, addr, mut client) = ready(quick);
         voice.start(MAX_FRAMES).unwrap();
         accept(&mut client);
         client.expect(AUDIO);
         event(&mut client, 1);
+        let asked = Instant::now();
         voice.set_mute(Mute::On);
         while client.receive().unwrap().0 == AUDIO {}
         sync(&mut client);
         assert!(client.receive().is_none());
+        assert!(asked.elapsed() >= Duration::from_millis(500));
+        assert!(asked.elapsed() < voice.timing.end, "{:?}", asked.elapsed());
         wait_phase(&voice, "idle");
         voice.set_mute(Mute::Off);
         assert_eq!(voice.start(1), Err(Refused::NoClient));
@@ -3880,7 +3886,7 @@ pub(crate) mod tests {
         for (before_response, act) in cases {
             let mut quick = timing();
             quick.drain = Duration::from_millis(100);
-            quick.end = Duration::from_secs(30);
+            quick.retire = Duration::from_secs(30);
             let (voice, addr, mut client) = ready(quick);
             voice.start(MAX_FRAMES).unwrap();
             assert_eq!(client.expect(RUN_REQUEST), run_request(None));
@@ -3916,7 +3922,7 @@ pub(crate) mod tests {
     fn a_start_inside_the_drain_keeps_the_run_waiting_for_its_end() {
         let mut quick = timing();
         quick.drain = Duration::from_millis(300);
-        quick.end = Duration::from_secs(30);
+        quick.retire = Duration::from_secs(30);
         let (voice, _, mut client) = ready(quick);
         voice.start(MAX_FRAMES).unwrap();
         accept(&mut client);
@@ -3959,7 +3965,7 @@ pub(crate) mod tests {
     fn closing_while_retiring_does_not_wait_for_the_end() {
         let mut quick = timing();
         quick.drain = Duration::from_millis(100);
-        quick.end = Duration::from_secs(30);
+        quick.retire = Duration::from_secs(30);
         quick.close = Duration::from_secs(30);
         let (voice, _, mut client) = ready(quick);
         voice.start(MAX_FRAMES).unwrap();
@@ -4181,6 +4187,43 @@ pub(crate) mod tests {
             }
             wait_phase(&voice, "idle");
         }
+    }
+
+    #[test]
+    fn the_waits_for_the_end_of_a_run_by_default() {
+        assert_eq!(Timing::default().end, Duration::from_secs(180));
+        assert_eq!(Timing::default().retire, Duration::from_secs(60));
+    }
+
+    #[cfg(feature = "announce")]
+    #[test]
+    fn the_run_response_and_end_limits_fit_into_the_music_hold() {
+        let timing = Timing::default();
+        let held = timing.run + timing.response + timing.end;
+        assert!(held < crate::announce::Pace::default().hold, "{held:?}");
+    }
+
+    #[test]
+    fn an_answer_after_more_than_a_minute_is_still_taken() {
+        let mut patient = timing();
+        patient.end = Timing::default().end;
+        let (voice, _, mut client) = ready(patient);
+        voice.start(1).unwrap();
+        accept(&mut client);
+        client.expect(AUDIO);
+        client.expect(AUDIO);
+        event(&mut client, EVENT_STT_VAD_END);
+        sync(&mut client);
+        match &mut voice.lock().phase {
+            Phase::AwaitingEnd { deadline } => *deadline -= Duration::from_secs(61),
+            other => panic!("{}", other.name()),
+        }
+        sync(&mut client);
+        expect_silence(&mut client);
+        event(&mut client, EVENT_RUN_END);
+        wait_phase(&voice, "idle");
+        assert!(voice.status().subscribed);
+        full_run(&voice, &mut client, 5);
     }
 
     #[test]
@@ -6018,7 +6061,7 @@ pub(crate) mod tests {
                 for (started, later) in [(false, false), (true, false), (false, true)] {
                     let mut short = at_once();
                     short.drain = Duration::from_millis(200);
-                    short.end = Duration::from_millis(500);
+                    short.retire = Duration::from_millis(500);
                     let voice = Voice::with_timing(short.clone());
                     let link = unsubscribed(&voice, left, started);
                     let mut sent = Sent::default();
@@ -6034,7 +6077,7 @@ pub(crate) mod tests {
                         assert_eq!(voice.lock().owed[0].until, first);
                     }
                     let limit = if started || later {
-                        short.end
+                        short.retire
                     } else {
                         short.drain
                     };
@@ -6181,7 +6224,7 @@ pub(crate) mod tests {
         fn brief() -> Timing {
             Timing {
                 drain: Duration::from_millis(150),
-                end: Duration::from_millis(600),
+                retire: Duration::from_millis(600),
                 ..at_once()
             }
         }
@@ -6195,7 +6238,7 @@ pub(crate) mod tests {
                 pass(&voice);
                 assert!(voice.status().reconnecting);
                 if timed_out {
-                    thread::sleep(voice.timing.end);
+                    thread::sleep(voice.timing.retire);
                     voice.step(old.id, &mut Sent::default()).unwrap_err();
                 }
                 let gone = Instant::now();

@@ -2,7 +2,7 @@ import { expect, test, type Page } from '@playwright/test'
 import { mkdirSync, readdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { walk } from './flow'
-import { newRig, prepare, watch, type Rig } from './harness'
+import { expert, newRig, prepare, watch, type Rig } from './harness'
 
 test.setTimeout(420000)
 
@@ -29,6 +29,7 @@ test('without folder access the files are chosen again, and a lost page can stil
   await prepare(page, rig, { noPicker: true })
   const downloads = collect(page, rig)
   await page.goto('/')
+  await expert(page)
   await page.getByRole('button', { name: 'Use downloads' }).click()
   const seen: string[] = []
   const again = async (): Promise<void> => {
@@ -51,6 +52,7 @@ test('without folder access the files are chosen again, and a lost page can stil
   }))
   await page.goto('about:blank')
   await page.goto('/')
+  await expert(page)
   await page.getByLabel(/earlier session/i).setInputFiles(files)
   await page.getByRole('button', { name: 'Use downloads' }).click()
   await expect(page.locator('#stage-title')).toHaveText('Cold start into slot A')

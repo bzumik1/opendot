@@ -97,6 +97,7 @@ fn main() {
             root: base.join("root").to_string_lossy().into_owned(),
             idle: Duration::from_secs(15),
             poll: Duration::from_millis(50),
+            ..Tuning::default()
         },
     )
     .unwrap();

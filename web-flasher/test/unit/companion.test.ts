@@ -121,10 +121,10 @@ describe('companion client', () => {
   test('sends a file with the bearer token, the role and the right type', async () => {
     const calls: Call[] = []
     const { session } = await connect(environment({}, calls, 204))
-    await session.client.putFile('fit', bytesSource(new Uint8Array(10).fill(3)))
+    await session.client.putFile('flasher', bytesSource(new Uint8Array(10).fill(3)))
     const call = calls.find((entry) => entry.input.endsWith('/api/file'))
     expect(call?.input).toBe('http://127.0.0.1:8123/api/file')
-    expect(call?.init.headers).toEqual({ Authorization: `Bearer ${TOKEN}`, 'X-Opendot-Page': PAGE, 'X-Opendot-Role': 'fit', 'Content-Type': 'application/octet-stream' })
+    expect(call?.init.headers).toEqual({ Authorization: `Bearer ${TOKEN}`, 'X-Opendot-Page': PAGE, 'X-Opendot-Role': 'flasher', 'Content-Type': 'application/octet-stream' })
     expect((call?.init.body as Blob).size).toBe(10)
     await session.close()
   })
@@ -133,7 +133,7 @@ describe('companion client', () => {
     const calls: Call[] = []
     const { session, socket } = await connect(environment({}, calls, 204))
     socket.onclose?.({ code: 4409 })
-    await expect(session.client.putFile('fit', bytesSource(new Uint8Array(1)))).rejects.toBeInstanceOf(LinkLost)
+    await expect(session.client.putFile('flasher', bytesSource(new Uint8Array(1)))).rejects.toBeInstanceOf(LinkLost)
     expect(calls.some((entry) => entry.input.endsWith('/api/file'))).toBe(false)
     await session.close()
   })
@@ -152,7 +152,7 @@ describe('companion client', () => {
     const fetcher = env.fetch
     env.fetch = async (input, init) => (input.endsWith('/api/file') ? { ok: false, status: 409, json: async () => ({ error: { code: 'E_ORDER', text: 'wrong step' } }) } : fetcher(input, init))
     const { session } = await connect(env)
-    await expect(session.client.putFile('fit', bytesSource(new Uint8Array(1)))).rejects.toMatchObject({ code: 'E_ORDER' })
+    await expect(session.client.putFile('flasher', bytesSource(new Uint8Array(1)))).rejects.toMatchObject({ code: 'E_ORDER' })
     await session.close()
   })
 
@@ -163,6 +163,27 @@ describe('companion client', () => {
     FakeSocket.last.onclose?.({ code: 4401 })
     await expect(opening).rejects.toMatchObject({ code: 'E_CODE' })
     await expect(openCompanionSession(environment({}, [], 403), CODE)).rejects.toMatchObject({ code: 'E_CODE' })
+  })
+
+  test('a lost session frees the browser lock and says why', async () => {
+    for (const [code, reason] of [[4409, 'taken'], [1006, 'gone']] as const) {
+      let free = false
+      const locks: NonNullable<CompanionEnvironment['navigator']['locks']> = {
+        request: async (_name, _options, callback) => {
+          await callback({})
+          free = true
+        },
+      }
+      const { session, socket } = await connect(environment({ navigator: { locks } }))
+      const seen: string[] = []
+      session.lost?.((_, why) => seen.push(why))
+      expect(free).toBe(false)
+      socket.onclose?.({ code })
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      expect(free).toBe(true)
+      expect(seen).toEqual([reason])
+      await session.close()
+    }
   })
 
   test('a takeover and a lost connection end the session and fail pending calls', async () => {

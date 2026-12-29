@@ -398,6 +398,32 @@ fn a_second_folder_can_be_given_up_in_words() {
 }
 
 #[test]
+fn a_second_folder_can_be_given_up_without_a_connection_and_without_a_step() {
+    let (bench, second) = paired();
+    let before = revision(&second);
+    let engine = bench.engine().unwrap();
+    let decline = |at: &str, phrase: &str| {
+        engine.act(Action::Decline {
+            at: at.to_owned(),
+            phrase: phrase.to_owned(),
+        })
+    };
+    assert_eq!(code(decline("forward/attach-1", "one copy")), "E_CONFIRM");
+    assert_eq!(code(decline("forward/copy", "ONE COPY")), "E_STATE");
+    assert_eq!(engine.snapshot().mirror, Mirror::Lost);
+    decline("forward/attach-1", "ONE COPY").unwrap();
+    let shown = engine.snapshot();
+    assert_eq!(
+        (shown.at.as_str(), shown.mirror, shown.link),
+        ("forward/attach-1", Mirror::None, LinkKind::None)
+    );
+    assert!(!shown.can_rollback);
+    assert_eq!(code(decline("forward/attach-1", "ONE COPY")), "E_STATE");
+    assert_eq!(revision(&second), before);
+    assert!(!is_open(&bench));
+}
+
+#[test]
 fn a_second_folder_that_belongs_to_something_else_is_never_written() {
     let (mut bench, second) = paired();
     let file = second.join("session.json");

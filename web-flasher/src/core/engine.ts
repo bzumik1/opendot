@@ -2,6 +2,7 @@ import { ed25519 } from '@noble/curves/ed25519.js'
 import { clean, hex, random, sha, text, utf8, type Bytes } from './bytes'
 import type { Action, Backend, Busy, Host, Snapshot, StepInput } from './backend'
 import { eccOffsets, partPath, readManifest, runBackup, ubiSource, verifyBackup } from './backup'
+import { firstCopy, type First } from './bl2'
 import { Fastboot } from './fastboot'
 import { fdtSize } from './fdt'
 import { newJournal, readJournal, writeJournal, type FileEntry, type Journal, type KeyMode, type Manifest } from './journal'
@@ -10,11 +11,12 @@ import {
 } from './keys'
 import { Od1, type Hello, type Outcome, type Tuning } from './od1'
 import {
-  PACKAGE_FILES, FIT, SYSTEM, UBOOTS, bootFits, checkApproved, checkUboot, checkVersion, openApproved, parseSums, versionOk,
+  PACKAGE_FILES, FIT, SYSTEM, UBOOTS, bootFits, checkApproved, checkUboot, checkVersion, openApproved, parseSums,
 } from './package'
 import { capacity, expectedAt, handlesUboot, LEFT, plan, stepAt, stepIndex, writesOf, type Slot, type Step } from './plan'
 import { planRecord, readRecord, recordImage, type SlotRecord } from './record'
-import { judgeReport, parseReport, type Report } from './report'
+import { COPY_B, judgeReport, parseReport, type Report } from './report'
+import { OPTIONAL, PUBLIC, sized } from './roles'
 import { LinkLost, Stop } from './stop'
 import { copyFile, digestSource, load, save, type Source, type Store } from './store'
 import { compareIdme, imageLength, pebOf, RAW_PEB, readVolume, scanUbi } from './ubi'
@@ -23,10 +25,10 @@ import { inspectPair, inspectSingle } from './uboot'
 const DEVICE_KINDS = ['attach', 'presave', 'provision', 'write', 'write-pair', 'verify-pair', 'leave']
 const LOG_LINES = 300
 const OTA = ['approver.pub', 'control.pub', 'controller.pub', 'device.seed', 'install.pub']
-const PUBLIC = ['approver.pub', 'controller.pub', 'install.pub', 'control.pub'] as const
-const OPTIONAL: Record<string, number> = { 'ha-ca.pem': 65536, 'satellite.args': 4096 }
 const SETTINGS = 'keys/stage/satellite.args'
 const OTHER_ECHO = 'This is not the Echo of this session. This tool changed none of its volumes.'
+const BEGINS_WITH_B = 'The first start program of this Echo (BL2) is set to begin with copy B of U-Boot. The installation has to see copy A start, so it cannot be done safely on this Echo. Nothing was written.'
+const NOT_KEPT = 'This could not be saved in the session folder. Do not close the program: make the folder writable or free some space, then use the way back.'
 const FIRST = 'presave/first.tar'
 const DIFFERS = 'opendot-flash: REFUSED: userdata holds no first backup, and userdata/opendot differs from '
 const NO_FIRST_BACKUP = 'opendot-flash: REFUSED: userdata holds no first backup, provision has changed nothing'
@@ -62,6 +64,8 @@ export class Engine implements Backend {
   private error: Snapshot['error'] = null
   private log: string[] = []
   private kitChecked = false
+  private stamped: Snapshot['stamped'] = null
+  private barKept = true
   private mirrored = false
   private openBoot: string | null = null
   private unit: string | null = null
@@ -146,6 +150,11 @@ export class Engine implements Backend {
       unconfirmed: this.host.unconfirmed(),
       mirror: journal.copy !== 'done' || journal.mode === 'rollback' ? 'none' : this.mirrored ? 'kept' : 'lost',
       kept: this.host.kept?.() ?? true,
+      first: journal.first,
+      barred: journal.barred,
+      stamped: this.stamped,
+      seen: null,
+      demo: null,
     }
   }
 
@@ -273,6 +282,15 @@ export class Engine implements Backend {
       : 'The second folder of this session is not open. Choose it again, or type ONE COPY to go on without it.')
   }
 
+  private async decline(phrase: string): Promise<void> {
+    const { journal } = this
+    if (journal.mode !== 'forward' || journal.copy !== 'done' || journal.provision === 'done') throw new Stop('E_STATE', 'There is no second copy to give up at this point.')
+    if (phrase !== 'ONE COPY') throw new Stop('E_CONFIRM', 'Type ONE COPY to go on without the second copy.')
+    journal.copy = 'declined'
+    this.mirrored = false
+    await this.persist()
+  }
+
   async pair(): Promise<void> {
     const { second } = this.host
     this.mirrored = false
@@ -339,6 +357,7 @@ export class Engine implements Backend {
 
   async act(action: Action): Promise<string | null> {
     return this.exclusive('Working', async () => {
+      await this.keepBar()
       if ('at' in action && action.at !== this.at) throw new Stop('E_STATE', 'This page was out of date. Look at the present step and try again.')
       switch (action.type) {
         case 'link':
@@ -368,14 +387,21 @@ export class Engine implements Backend {
         case 'reveal':
           if (this.journal.provision !== 'done') throw new Stop('E_STATE', 'The key is not on the Echo yet.')
           return readApiKey(await load(this.host.store, 'keys/stage/api.key', 256)).key
+        case 'decline':
+          await this.decline(action.phrase)
+          return null
+        case 'demo':
+          throw new Stop('E_STATE', 'Only the demo can do this. Start the program with --demo.')
+        case 'simple':
+        case 'language':
+          throw new Stop('E_STATE', 'Only the OpenDot program can do this.')
       }
     })
   }
 
   async putFile(role: string, source: Source): Promise<void> {
     await this.exclusive('Reading a file', async () => {
-      const target = this.target(role)
-      if (source.size > target.limit || source.size === 0) throw new Stop('E_SIZE', `${role} has an unexpected size.`)
+      const target = sized(role, source.size)
       if (role !== 'flasher' && (this.journal.mode !== 'forward' || this.journal.position > keysStep)) {
         throw new Stop('E_STATE', 'Files cannot be changed any more at this point.')
       }
@@ -383,6 +409,9 @@ export class Engine implements Backend {
         throw new Stop('E_STATE', 'Go back to the release step to change the release.')
       }
       if (target.path === SETTINGS) checkSettings(await source.read(0, source.size))
+      if (role === 'flasher' && !plan.flasherFits.includes((await digestSource(source)).sha256)) {
+        throw new Stop('E_PACKAGE', 'This is not a flasher image that this version knows. The session keeps the image it has.')
+      }
       const writer = await this.host.store.create(target.path)
       for (let at = 0; at < source.size; at += plan.limits.nandChunk) {
         await writer.write(await source.read(at, Math.min(plan.limits.nandChunk, source.size - at)))
@@ -391,20 +420,6 @@ export class Engine implements Backend {
       await writer.close()
       await this.refresh()
     })
-  }
-
-  private target(role: string): { path: string; limit: number } {
-    if (role === 'flasher') return { path: 'flasher.itb', limit: plan.limits.maxFit }
-    if (UBOOTS.includes(role)) return { path: `package/${role}`, limit: capacity('uboot_a') }
-    if (role === 'approved') return { path: 'package/approved', limit: 16384 }
-    if (role === 'package/SHA256SUMS') return { path: role, limit: 1048576 }
-    const [kind, first, second, more] = role.split('/')
-    if (kind === 'package' && first && second && more === undefined && versionOk(first) && PACKAGE_FILES.includes(second)) {
-      return { path: role, limit: capacity('system_a') }
-    }
-    if (kind === 'public' && first && second === undefined && (PUBLIC as readonly string[]).includes(first)) return { path: `keys/${role}`, limit: 256 }
-    if (kind === 'stage' && first && second === undefined && Object.hasOwn(OPTIONAL, first)) return { path: `keys/${role}`, limit: OPTIONAL[first] as number }
-    throw new Stop('E_ARGS', 'This file has no place in a session.')
   }
 
   private async connect(kind: 'fastboot' | 'serial'): Promise<void> {
@@ -498,6 +513,7 @@ export class Engine implements Backend {
 
   private async runStep(input: StepInput): Promise<void> {
     if (this.journal.mode !== 'forward') throw new Stop('E_STATE', 'The way back has begun, so the installation cannot go on.')
+    if (this.journal.barred) throw this.refusal(COPY_B)
     for (;;) {
       const { step } = this
       this.working(step.title)
@@ -573,9 +589,37 @@ export class Engine implements Backend {
   }
 
   private async report(step: Step, input: StepInput): Promise<void> {
-    const { boot, slot, seq, fit, mac } = await this.judge(step, input)
+    const { boot, slot, seq, fit, mac, uboot } = await this.judge(step, input).catch(async (error: unknown) => {
+      throw error instanceof Stop && error.code === 'E_COPY_B' ? await this.bar(error.message) : error
+    })
+    if (step.id === 'baseline' && uboot !== null) {
+      this.stamped = 'reported'
+      this.note('This Echo already starts with a stamped OpenDot U-Boot')
+    }
     this.journal.reports.push({ step: step.id, boot, slot, seq, fit, mac })
     await this.advance(`Report accepted: ${step.title}`)
+  }
+
+  private async bar(text: string): Promise<Stop> {
+    this.journal.barred = true
+    this.saved.barred = true
+    this.barKept = false
+    await this.keepBar()
+    return this.refusal(text)
+  }
+
+  private async keepBar(): Promise<void> {
+    if (this.barKept) return
+    try {
+      await this.persist()
+      this.barKept = true
+    } catch (error) {
+      this.note(`The refusal could not be saved: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
+  private refusal(text: string): Stop {
+    return new Stop('E_COPY_B', this.barKept ? text : `${text} ${NOT_KEPT}`)
   }
 
   private async settle(od: Od1): Promise<Hello> {
@@ -674,6 +718,7 @@ export class Engine implements Backend {
     const manifest = await verifyBackup(store, (done, total) => this.working('Checking the backup on the disk', done, total))
     const source = ubiSource(store, manifest)
     const volumes: Record<string, string> = {}
+    let first: First = 'unclear'
     try {
       const map = await scanUbi(source, eccOffsets(manifest))
       const shapes = new Map<string, { head: Bytes; used: number }>()
@@ -686,6 +731,7 @@ export class Engine implements Backend {
         volumes[name] = sha256
         shapes.set(name, { head: head ?? new Uint8Array(0), used })
       }
+      first = firstCopy(shapes.get('misc')?.head ?? new Uint8Array(0))
       for (const name of plan.writable) {
         const shape = shapes.get(name) as { head: Bytes; used: number }
         const length = imageLength(name, shape.head, shape.used)
@@ -710,12 +756,23 @@ export class Engine implements Backend {
       throw new Stop('E_BASELINE', `${message} Nothing is written to an Echo that this kit cannot bring back.`)
     }
     if (journal.idmePeb === null) refuse('The identity volume is empty.')
+    this.stamped = await this.presentPair()
+    if (this.stamped) {
+      const { label, sequence } = this.stamped
+      throw new Stop('E_STAMPED', `Both U-Boot copies of this Echo already hold the stamped OpenDot build ${label}, sequence ${sequence}. This kit can only bring back the first U-Boot of a new unit, so it writes nothing here. The backup is complete and stays. Update this Echo over Wi-Fi.`)
+    }
     for (const slot of ['a', 'b']) {
       if (!plan.knownUboot.includes(this.file(`old/uboot_${slot}`).sha256)) refuse(`uboot_${slot} is not a U-Boot that this kit knows.`)
       for (const name of [`uboot_${slot}`, `boot_${slot}`]) {
         if (!(await this.bringsBack(name))) refuse(`The flasher would not take ${name} from the backup back.`)
       }
     }
+    if (first === 'b') {
+      throw new Stop('E_BL2', BEGINS_WITH_B)
+    }
+    this.note(first === 'a'
+      ? 'BL2 is set to begin with copy A of U-Boot'
+      : 'The backup does not show for certain which copy of U-Boot BL2 begins with. The first cold start with the new U-Boot proves it')
     const found = readRecord(await load(store, 'old/cache'))
     if (!found) return refuse('The slot record is missing or its two copies differ.')
     const builds = { a: this.file('old/system_a').sha256.slice(0, 16), b: this.file('old/system_b').sha256.slice(0, 16) }
@@ -729,6 +786,7 @@ export class Engine implements Backend {
     for (const slot of ['a', 'b']) await this.makeRecord(`back-${slot}`, { oldA: builds.a, oldB: builds.b, newA: '', newB: '' })
     const unchanged = journal.resume !== null
     journal.volumes = volumes
+    journal.first = first
     this.kitChecked = false
     if (unchanged) {
       const resume = journal.resume as number
@@ -736,6 +794,15 @@ export class Engine implements Backend {
       if (journal.copy !== null) journal.position = resume - 1
     }
     await this.advance('Way back prepared from the backup')
+  }
+
+  private async presentPair(): Promise<{ label: string; sequence: number } | null> {
+    try {
+      const { a } = inspectPair(await load(this.host.store, 'old/uboot_a'), await load(this.host.store, 'old/uboot_b'))
+      return { label: a.label, sequence: a.sequence }
+    } catch {
+      return null
+    }
   }
 
   private async bringsBack(name: string): Promise<boolean> {
@@ -939,8 +1006,26 @@ export class Engine implements Backend {
         throw new Stop('E_BACKUP', 'The saved settings of the Echo are missing or damaged. Nothing is written without a whole way back.')
       }
     }
+    await this.preference(manifest)
     this.kitChecked = true
     return manifest
+  }
+
+  private async preference(manifest: Manifest): Promise<void> {
+    const { journal } = this
+    if (journal.mode !== 'forward' || Object.keys(journal.volumes).length === 0) return
+    if (journal.first === null) {
+      const source = ubiSource(this.host.store, manifest)
+      let head: Bytes | null = null
+      await readVolume(source, await scanUbi(source, eccOffsets(manifest)), 'misc', async (data) => {
+        head ??= data.slice()
+      })
+      journal.first = firstCopy(head ?? new Uint8Array(0))
+      await this.persist()
+    }
+    if (journal.first !== 'b') return
+    if (!journal.attached) throw new Stop('E_BL2', BEGINS_WITH_B)
+    throw await this.bar('The backup shows that this Echo begins with copy B of U-Boot. An earlier version of this program did not look at that. The installation cannot go on from here. Use the way back.')
   }
 
   private async attach(od: Od1, hello: Hello, input: StepInput): Promise<Outcome> {
@@ -1125,6 +1210,7 @@ export class Engine implements Backend {
     if (volume.startsWith('uboot_')) inspectSingle(await this.whole(step.file as string))
     const done = this.proof(volume, entry.bytes, entry.sha256)
     if (!(journal.started && (await this.holds(volume, entry.full)))) {
+      if (volume.startsWith('uboot_')) await this.sameChoice()
       const { file } = await this.send(od, step.file as string, `Copying the file for ${volume} to the memory of the Echo`)
       journal.started = true
       await this.persist()
@@ -1132,6 +1218,13 @@ export class Engine implements Backend {
     }
     await od.remove('image')
     await this.advance(done)
+  }
+
+  private async sameChoice(): Promise<void> {
+    const { started, volumes } = this.journal
+    if (await this.holds('misc', volumes.misc ?? '')) return
+    const now = started ? 'An earlier write of U-Boot may be cut off, so keep the power on.' : 'No U-Boot was written.'
+    throw new Stop('E_FLASHSTATE', `misc, which tells BL2 the copy of U-Boot to begin with, is not the one of the backup any more. ${now} Use the way back.`)
   }
 
   private async whole(path: string): Promise<Bytes> {
@@ -1152,6 +1245,7 @@ export class Engine implements Backend {
     const both = `VERIFIED PAIR uboot_a ${a.sum} uboot_b ${b.sum}, one build for both slots`
     const writing = command === 'write-pair'
     if (writing) {
+      await this.sameChoice()
       journal.started = true
       await this.persist()
     }

@@ -167,8 +167,8 @@ export const Checks = (props: {
 
 export const Steps = (props: { children: ComponentChildren }): JSX.Element => <ol class="steps">{props.children}</ol>
 
-export const Heading = (props: { children: string }): JSX.Element => (
-  <h2 id="stage-title" tabIndex={-1}>
+export const Heading = (props: { children: string; id?: string }): JSX.Element => (
+  <h2 id={props.id ?? 'stage-title'} tabIndex={-1}>
     {props.children}
   </h2>
 )

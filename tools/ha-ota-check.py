@@ -1417,16 +1417,16 @@ async def after_restart(home, target, before, stored):
     lab = home.lab
     lost = ("outcome_unknown", f"install {target}")
     entry = home.hass.config_entries.async_entries("opendot_ota")[0]
-    check(entry.state.value == "setup_retry" and home.state().state == "unavailable",
+    check(entry.state.value == "loaded" and home.state().state == "unavailable",
           "Home Assistant restarts without a controller: the entity is there and unavailable")
     await upgraded(home, stored)
     check(home.issues() == [lost], "the unknown result is still reported after the restart")
     await home.refused("request_not_sent", "rollback")
     await home.call("install", version="1.0")
     check(home.issues() == [lost, ("request_not_sent", "install 1.0")],
-          "a skipped install is reported before the integration is loaded")
+          "a skipped install is reported before the controller has answered")
     await lab.start("controller")
-    await home.until(lambda: home.state().state != "unavailable", "the controller returns and the entry loads", 120)
+    await home.until(lambda: home.state().state != "unavailable", "the controller returns and the entities follow", 120)
     attributes = home.state().attributes
     check(attributes["in_progress"] and attributes["job_version"] == target, "it shows the job that is still open")
     home.reports("request_not_sent", ("request_not_sent", "install 1.0"))

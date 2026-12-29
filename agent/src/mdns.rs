@@ -31,7 +31,8 @@ const HOST_TTL: u32 = 120;
 const SERVICE_TTL: u32 = 4500;
 const LEGACY_TTL: u32 = 10;
 
-const MAX_QUESTIONS: usize = 32;
+const MAX_QUESTIONS: usize = 256;
+const MAX_LEGACY_QUESTIONS: usize = 32;
 const MAX_POINTERS: usize = 16;
 const MAX_NAME: usize = 255;
 const ANNOUNCEMENT_GAPS: [Duration; 3] = [
@@ -247,14 +248,19 @@ fn read_name(packet: &[u8], start: usize) -> Option<(String, usize)> {
     Some((name, end.unwrap_or(at + 1)))
 }
 
-fn parse_query(packet: &[u8]) -> Option<Query> {
+fn parse_query(packet: &[u8], legacy: bool) -> Option<Query> {
     let id = read_u16(packet, 0)?;
     let flags = read_u16(packet, 2)?;
     if flags & 0x8000 != 0 || (flags >> 11) & 0x0f != 0 {
         return None;
     }
     let count = read_u16(packet, 4)? as usize;
-    if count == 0 || count > MAX_QUESTIONS {
+    let limit = if legacy {
+        MAX_LEGACY_QUESTIONS
+    } else {
+        MAX_QUESTIONS
+    };
+    if count == 0 || count > limit {
         return None;
     }
     let mut at = 12;
@@ -648,14 +654,14 @@ impl Responder {
             if !network.contains(*source.ip()) {
                 continue;
             }
-            let Some(query) = parse_query(&buffer[..len]) else {
+            let legacy = source.port() != self.port;
+            let Some(query) = parse_query(&buffer[..len], legacy) else {
                 continue;
             };
             let (answers, additionals) = select(&self.advert, network.address, &query);
             if answers.is_empty() {
                 continue;
             }
-            let legacy = source.port() != self.port;
             if legacy || query.questions.iter().any(|q| q.unicast) {
                 let questions = if legacy { &query.questions[..] } else { &[] };
                 let id = if legacy { query.id } else { 0 };
@@ -771,7 +777,13 @@ mod tests {
     #[test]
     fn browse_answers_with_every_record() {
         let packet = query(7, &[(SERVICE, TYPE_PTR, CLASS_IN)]);
-        let reply = answer(&advert(), ADDRESS, &parse_query(&packet).unwrap(), false).unwrap();
+        let reply = answer(
+            &advert(),
+            ADDRESS,
+            &parse_query(&packet, false).unwrap(),
+            false,
+        )
+        .unwrap();
         let parsed = parse_response(&reply);
         assert_eq!((parsed.id, parsed.flags, parsed.questions), (0, 0x8400, 0));
         assert_eq!(parsed.additional, 3);
@@ -799,7 +811,13 @@ mod tests {
         let advert = advert();
         let ask = |name: &str, kind| {
             let packet = query(1, &[(name, kind, CLASS_IN)]);
-            answer(&advert, ADDRESS, &parse_query(&packet).unwrap(), false).map(|r| {
+            answer(
+                &advert,
+                ADDRESS,
+                &parse_query(&packet, false).unwrap(),
+                false,
+            )
+            .map(|r| {
                 parse_response(&r)
                     .records
                     .iter()
@@ -825,7 +843,13 @@ mod tests {
     #[test]
     fn legacy_unicast_echoes_the_question() {
         let packet = query(0x1234, &[("opendot-abcdef.local", TYPE_A, CLASS_IN)]);
-        let reply = answer(&advert(), ADDRESS, &parse_query(&packet).unwrap(), true).unwrap();
+        let reply = answer(
+            &advert(),
+            ADDRESS,
+            &parse_query(&packet, true).unwrap(),
+            true,
+        )
+        .unwrap();
         let parsed = parse_response(&reply);
         assert_eq!((parsed.id, parsed.questions), (0x1234, 1));
         assert_eq!(parsed.records[0].2, CLASS_IN);
@@ -838,7 +862,13 @@ mod tests {
         let mut packet = query(7, &[("opendot-abcdef.local", TYPE_A, CLASS_IN)]);
         packet[5] = 2;
         packet.extend([0, 0, 2, 0, 1]);
-        let reply = answer(&advert(), ADDRESS, &parse_query(&packet).unwrap(), true).unwrap();
+        let reply = answer(
+            &advert(),
+            ADDRESS,
+            &parse_query(&packet, true).unwrap(),
+            true,
+        )
+        .unwrap();
         let parsed = parse_response(&reply);
         assert_eq!((parsed.questions, parsed.records.len()), (2, 1));
         assert_eq!(parsed.records[0].4, ADDRESS.octets());
@@ -847,27 +877,124 @@ mod tests {
     #[test]
     fn malformed_queries_are_ignored() {
         let good = query(1, &[(SERVICE, TYPE_PTR, CLASS_IN)]);
-        assert!(parse_query(&good).is_some());
+        assert!(parse_query(&good, false).is_some());
         let mut response = good.clone();
         response[2] = 0x84;
-        assert!(parse_query(&response).is_none());
+        assert!(parse_query(&response, false).is_none());
         let mut opcode = good.clone();
         opcode[2] = 0x28;
-        assert!(parse_query(&opcode).is_none());
+        assert!(parse_query(&opcode, false).is_none());
         for cut in 0..good.len() {
-            assert!(parse_query(&good[..cut]).is_none(), "{cut}");
+            assert!(parse_query(&good[..cut], false).is_none(), "{cut}");
         }
         let mut looped = query(1, &[]);
         looped[5] = 1;
         looped.extend([0xc0, 12, 0, 1, 0, 1]);
-        assert!(parse_query(&looped).is_none());
+        assert!(parse_query(&looped, false).is_none());
         let mut too_many = good.clone();
         too_many[5] = 200;
-        assert!(parse_query(&too_many).is_none());
+        assert!(parse_query(&too_many, false).is_none());
         let mut dotted = query(1, &[]);
         dotted[5] = 1;
         dotted.extend([3, b'a', b'.', b'b', 0, 0, 1, 0, 1]);
-        assert!(parse_query(&dotted).is_none());
+        assert!(parse_query(&dotted, false).is_none());
+    }
+
+    const BROWSED: [&str; 47] = [
+        "_airplay._tcp",
+        "_raop._tcp",
+        "_googlecast._tcp",
+        "_hap._tcp",
+        "_hap._udp",
+        "_homekit._tcp",
+        "_ipp._tcp",
+        "_ipps._tcp",
+        "_printer._tcp",
+        "_pdl-datastream._tcp",
+        "_http._tcp",
+        "_https._tcp",
+        "_ssh._tcp",
+        "_sftp-ssh._tcp",
+        "_smb._tcp",
+        "_afpovertcp._tcp",
+        "_nfs._tcp",
+        "_ftp._tcp",
+        "_webdav._tcp",
+        "_daap._tcp",
+        "_dacp._tcp",
+        "_touch-able._tcp",
+        "_appletv-v2._tcp",
+        "_companion-link._tcp",
+        "_sleep-proxy._udp",
+        "_spotify-connect._tcp",
+        "_sonos._tcp",
+        "_soundtouch._tcp",
+        "_amzn-wplay._tcp",
+        "_androidtvremote2._tcp",
+        "_bluesound._tcp",
+        "_elg._tcp",
+        "_hue._tcp",
+        "_coap._udp",
+        "_matter._tcp",
+        "_matterc._udp",
+        "_meshcop._udp",
+        "_miio._udp",
+        "_mqtt._tcp",
+        "_nut._tcp",
+        "_octoprint._tcp",
+        "_plexmediasvr._tcp",
+        "_shelly._tcp",
+        "_uscan._tcp",
+        "_uscans._tcp",
+        "_workstation._tcp",
+        "_zwave-js-server._tcp",
+    ];
+
+    fn browse(services: &[&str]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for value in [0, 0, services.len() as u16, 0, 0, 0] {
+            out.extend_from_slice(&value.to_be_bytes());
+        }
+        let mut suffixes: Vec<(&str, usize)> = Vec::new();
+        for service in services {
+            let (label, protocol) = service.split_once('.').unwrap();
+            out.push(label.len() as u8);
+            out.extend_from_slice(label.as_bytes());
+            match suffixes.iter().find(|(known, _)| *known == protocol) {
+                Some((_, at)) => out.extend((0xc000 | *at as u16).to_be_bytes()),
+                None => {
+                    suffixes.push((protocol, out.len()));
+                    out.extend(name_bytes(&format!("{protocol}.local")));
+                }
+            }
+            out.extend_from_slice(&TYPE_PTR.to_be_bytes());
+            out.extend_from_slice(&CLASS_IN.to_be_bytes());
+        }
+        out
+    }
+
+    #[test]
+    fn a_search_for_many_service_types_at_once_is_answered() {
+        let mut services = BROWSED.to_vec();
+        services.insert(45, "_esphomelib._tcp");
+        assert_eq!(services.len(), 48);
+        let query = parse_query(&browse(&services), false).unwrap();
+        assert_eq!(query.questions[45].name, SERVICE);
+        let reply = answer(&advert(), ADDRESS, &query, false).unwrap();
+        let parsed = parse_response(&reply);
+        assert_eq!((parsed.records.len(), parsed.additional), (4, 3));
+    }
+
+    #[test]
+    fn the_question_limit_is_lower_for_a_legacy_query() {
+        let ask = |count, legacy| {
+            let packet = browse(&vec!["_esphomelib._tcp"; count]);
+            parse_query(&packet, legacy).map(|query| query.questions.len())
+        };
+        assert_eq!(ask(256, false), Some(256));
+        assert_eq!(ask(257, false), None);
+        assert_eq!(ask(32, true), Some(32));
+        assert_eq!(ask(33, true), None);
     }
 
     #[test]
@@ -875,7 +1002,7 @@ mod tests {
         let mut packet = query(1, &[(SERVICE, TYPE_PTR, CLASS_IN)]);
         packet[5] = 2;
         packet.extend([0xc0, 12, 0, TYPE_SRV as u8, 0x80, 1]);
-        let parsed = parse_query(&packet).unwrap();
+        let parsed = parse_query(&packet, false).unwrap();
         assert_eq!(parsed.questions[1].name, SERVICE);
         assert!(parsed.questions[1].unicast);
         assert!(!parsed.questions[0].unicast);
@@ -1036,6 +1163,44 @@ mod tests {
         let ask = query(9, &[("opendot-abcdef.local", TYPE_A, CLASS_IN)]);
         client.send_to(&ask, responder_addr).unwrap();
         assert!(receive(&client).is_none());
+    }
+
+    #[test]
+    fn only_a_query_from_port_5353_may_ask_more_than_32_questions() {
+        let loopback = Network {
+            address: Ipv4Addr::LOCALHOST,
+            netmask: Ipv4Addr::new(255, 0, 0, 0),
+        };
+        let mut responder = Responder::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            advert(),
+            Box::new(move || Some(loopback)),
+        )
+        .unwrap();
+        let listener = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let legacy = UdpSocket::bind("127.0.0.1:0").unwrap();
+        for socket in [&peer, &legacy] {
+            socket
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+        }
+        responder.group = listener.local_addr().unwrap();
+        responder.port = peer.local_addr().unwrap().port();
+        let responder_addr = responder.local_addr().unwrap();
+        thread::spawn(move || responder.run());
+        thread::sleep(Duration::from_millis(200));
+
+        let ask = |socket: &UdpSocket, count: usize| {
+            let mut packet = browse(&vec!["_esphomelib._tcp"; count]);
+            let unicast = packet.len() - 2;
+            packet[unicast] |= 0x80;
+            socket.send_to(&packet, responder_addr).unwrap();
+            receive(socket).map(|reply| reply.questions)
+        };
+        assert_eq!(ask(&peer, 48), Some(0));
+        assert_eq!(ask(&legacy, 32), Some(32));
+        assert_eq!(ask(&legacy, 33), None);
     }
 
     #[test]

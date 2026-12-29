@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -25,7 +26,9 @@ const REPORT: &str = include_str!(concat!(
 pub const HELP: &str = "OpenDot flasher
 
 Usage:
-  opendot-flasher [serve] [--port N] [--session DIR] [--copy-to DIR]
+  opendot-flasher [serve] [--port N] [--no-open] [--session DIR] [--copy-to DIR]
+  opendot-flasher --demo [--port N] [--no-open]
+  opendot-flasher --app [--port N] [--session DIR] [--lang cs|en]
   opendot-flasher --cli [options]
   opendot-flasher status --session DIR
   opendot-flasher verify-backup --session DIR
@@ -33,7 +36,14 @@ Usage:
   opendot-flasher wifi
   opendot-flasher rollback [options]
 
+With no arguments the page opens in your browser. It is served only to this computer.
+
 Options:
+  --demo           try the page with a simulated Echo: no USB, serial port or Bluetooth
+                   is used, and the files of the demo are removed when it ends
+  --no-open        print the link instead of opening the browser
+  --lang cs|en     language of the page and of the first lines in the terminal
+  --app            macOS only: run without a terminal, as OpenDot.app does
   --session DIR    folder that holds the backup and the state of this install
   --copy-to DIR    second folder for a copy of the backup
   --flasher FILE   flasher image
@@ -47,6 +57,47 @@ Options:
   --help           this text
 ";
 
+const START: &str = include_str!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../web-flasher/shared/start.json"
+));
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct StartTexts {
+    pub opened: String,
+    pub not_opened: String,
+    pub open_link: String,
+    pub new_link: String,
+    pub keep_open: String,
+    pub demo: String,
+}
+
+pub fn start_texts(language: Option<&str>) -> &'static StartTexts {
+    static TEXTS: LazyLock<BTreeMap<String, StartTexts>> =
+        LazyLock::new(|| serde_json::from_str(START).expect("the shipped start lines are valid"));
+    &TEXTS[match language {
+        Some("cs") => "cs",
+        _ => "en",
+    }]
+}
+
+const NOT_FOR_DEMO: [&str; 13] = [
+    "--session",
+    "--copy-to",
+    "--flasher",
+    "--package",
+    "--approved",
+    "--uboot",
+    "--uboot-a",
+    "--uboot-b",
+    "--keys",
+    "--seq",
+    "--active",
+    "--system-a",
+    "--system-b",
+];
+
 #[derive(Debug, Default, Clone)]
 pub struct Options {
     pub session: Option<PathBuf>,
@@ -59,6 +110,8 @@ pub struct Options {
     pub uboot_b: Option<PathBuf>,
     pub keys: Option<PathBuf>,
     pub port: u16,
+    pub no_open: bool,
+    pub lang: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,6 +126,9 @@ pub struct RecordArgs {
 #[derive(Debug, Clone)]
 pub enum Command {
     Serve(Options),
+    Demo(Options),
+    App(Options),
+    AppRun(Options),
     Guided(Options),
     Rollback(Options),
     Status(Options),
@@ -99,6 +155,9 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         }
     }
     let mut options = Options::default();
+    let mut demo = false;
+    let mut app = None;
+    let mut files = false;
     let mut seq = None;
     let mut active = None;
     let mut system_a = None;
@@ -107,12 +166,23 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
     while let Some(word) = words.next() {
         let mut value = |label: &str| -> Result<String, String> {
             words
-                .next()
+                .next_if(|next| !next.starts_with("--"))
                 .cloned()
                 .ok_or_else(|| format!("{label} needs a value"))
         };
+        files |= NOT_FOR_DEMO.contains(&word.as_str());
         match word.as_str() {
             "--help" | "-h" => return Ok(Command::Help),
+            "--demo" => demo = true,
+            "--app" | "--app-run" => app = Some(word == "--app-run"),
+            "--lang" => {
+                let language = value("--lang")?;
+                if language != "cs" && language != "en" {
+                    return Err("--lang takes cs or en".to_owned());
+                }
+                options.lang = Some(language);
+            }
+            "--no-open" => options.no_open = true,
             "--session" => options.session = Some(PathBuf::from(value("--session")?)),
             "--copy-to" => options.copy_to = Some(PathBuf::from(value("--copy-to")?)),
             "--flasher" => options.flasher = Some(PathBuf::from(value("--flasher")?)),
@@ -147,10 +217,29 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             None => Ok(()),
         }
     };
+    if demo && (name != "serve" || files) {
+        return Err(
+            "--demo runs on its own with the page. It goes only with --port and --no-open."
+                .to_owned(),
+        );
+    }
+    if options.no_open && name != "serve" {
+        return Err("--no-open is only for the page".to_owned());
+    }
+    if app.is_some() && (demo || options.no_open || name != "serve") {
+        return Err(
+            "--app runs on its own, not with --demo, --no-open or another command".to_owned(),
+        );
+    }
     match name {
         "serve" => {
             plain(&rest)?;
-            Ok(Command::Serve(options))
+            Ok(match app {
+                Some(true) => Command::AppRun(options),
+                Some(false) => Command::App(options),
+                None if demo => Command::Demo(options),
+                None => Command::Serve(options),
+            })
         }
         "cli" => {
             plain(&rest)?;
@@ -253,7 +342,7 @@ fn sentence(id: &str) -> &'static str {
         "cable" => "I use the power supply of the Echo and a USB cable that carries data.",
         "power" => "The laptop is on mains power and sleep is switched off.",
         "unlocked" => {
-            "The Echo is unlocked and I can start the U-Boot of OpenDot from RAM with my own method."
+            "The OpenDot U-Boot can already run from the memory of this Echo, and I can start it myself."
         }
         "computer" => "I will stay at the Echo and will not unplug anything while the tool writes.",
         _ => "This is true.",
@@ -557,6 +646,16 @@ fn confirm_input(def: &StepDef, io: &mut Io) -> Result<StepInput, Stop> {
     })
 }
 
+fn trial_time(io: &mut Io) {
+    for line in [
+        "Get the answer from the Echo within four minutes after the restart. Nothing has to be confirmed on the Echo.",
+        "About five and a half minutes after the restart, the Echo goes back to the other slot by itself. This is part of the test.",
+        "An answer that you already have stays valid, even if you paste it later. No answer in time? Nothing is broken. Wait until the Echo has restarted by itself, then start this trial again from the first step.",
+    ] {
+        say(io, line);
+    }
+}
+
 fn report_input(def: &StepDef, snap: &Snapshot, io: &mut Io) -> Result<StepInput, Stop> {
     if let Some(expect) = &def.expect {
         let trial = if expect.trial > 0 { " in a trial" } else { "" };
@@ -573,10 +672,10 @@ fn report_input(def: &StepDef, snap: &Snapshot, io: &mut Io) -> Result<StepInput
             io,
             "Cut the power of the Echo for 10 seconds. Then connect it again and wait about two minutes for it to start.",
         );
-    } else {
+    } else if def.after_trial {
         say(
             io,
-            "Wait until the Echo has restarted by itself, about two minutes.",
+            "Wait until the Echo has restarted by itself. This takes about five and a half minutes from the restart into the trial.",
         );
     }
     if def.command.as_deref() == Some("try-b-helper") && snap.helper.is_empty() {
@@ -597,15 +696,7 @@ fn report_input(def: &StepDef, snap: &Snapshot, io: &mut Io) -> Result<StepInput
                 "Start the trial with this command, then wait for the restart and open a new SSH session:",
             );
             say(io, "  /usr/sbin/opendot-ota-restart try-a");
-            say(
-                io,
-                "Within 300 seconds, run this command, or the trial ends at once:",
-            );
-            say(io, "  touch /run/opendot/reachable");
-            say(
-                io,
-                "A trial never lasts longer than 900 seconds. Then the Echo goes back to the other slot by itself.",
-            );
+            trial_time(io);
         }
         Some("try-b-helper") => {
             say(
@@ -619,15 +710,8 @@ fn report_input(def: &StepDef, snap: &Snapshot, io: &mut Io) -> Result<StepInput
             for line in &snap.helper {
                 say(io, &format!("  {line}"));
             }
-            say(
-                io,
-                "Then wait for the restart and open a new SSH session. Within 300 seconds, run:",
-            );
-            say(io, "  touch /run/opendot/reachable");
-            say(
-                io,
-                "A trial never lasts longer than 900 seconds. Then the Echo goes back to the other slot by itself.",
-            );
+            say(io, "Then wait for the restart and open a new SSH session.");
+            trial_time(io);
         }
         _ => {}
     }
@@ -814,6 +898,18 @@ fn keys_input(
         );
         say(io, &format!("  {device}"));
     }
+    if snap
+        .keys
+        .as_ref()
+        .is_some_and(|keys| keys.mode == KeyMode::Generate)
+    {
+        say(
+            io,
+            "Sign the list of builds with tools/approve-package.sh and the new key keys/private/approver.pem in the session folder. The list you gave with the package is signed by another key.",
+        );
+        let list = ask(io, "Newly signed list of approved builds:")?;
+        upload(backend, "approved", Path::new(&list))?;
+    }
     say(
         io,
         "Twelve digits from 0-9 and A-F, as in the report of the Echo. Colons are fine.",
@@ -915,6 +1011,7 @@ fn run_step(
 }
 
 const ONE_COPY: &str = "ONE COPY";
+const BARRED: &str = "The installation ends here, because this Echo begins with copy B of U-Boot or has started it. Only the way back is left. Keep the service USB connection until it is done.";
 const PAIR_WARNING: &str = "The Echo does not start between the two copies, so this step is not tried out before both are written. Keep the service USB connection and the power connected. If the new U-Boot does not start, only that connection can repair the Echo.";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1036,6 +1133,10 @@ pub fn guided(
         if snap.mode == Mode::Rollback {
             return rollback(backend, opts, io);
         }
+        if snap.barred {
+            say(io, BARRED);
+            return rollback(backend, opts, io);
+        }
         let Some(def) = steps.get(snap.position) else {
             return Ok(());
         };
@@ -1056,7 +1157,13 @@ pub fn guided(
             if stop.code == "E_INPUT" {
                 return Err(stop);
             }
-            choice = retry(io, &stop, &backend.snapshot(), def.kind == "leave")?;
+            let now = backend.snapshot();
+            if now.barred {
+                show_error(io, &stop);
+                choice = Choice::Again;
+                continue;
+            }
+            choice = retry(io, &stop, &now, def.kind == "leave")?;
         } else {
             choice = Choice::Again;
         }
@@ -1124,8 +1231,27 @@ pub fn rollback(backend: &dyn Backend, opts: &Options, io: &mut Io) -> Result<()
                         "Open an SSH session to the Echo and paste this one line:",
                     );
                     say(io, &format!("  {}", report_command(&snap.nonce)));
-                    let answer = ask(io, "Type yes if you cut the power for 10 seconds:")?;
-                    if !answer.eq_ignore_ascii_case("yes") {
+                    say(
+                        io,
+                        "If the old software does not start, type GO BACK to write it again.",
+                    );
+                    let answer = ask(
+                        io,
+                        "Type yes if you cut the power for 10 seconds, or GO BACK:",
+                    )?;
+                    if answer == "GO BACK" {
+                        act(
+                            backend,
+                            io,
+                            Action::Rollback {
+                                at,
+                                input: StepInput {
+                                    phrase: Some(answer),
+                                    ..StepInput::default()
+                                },
+                            },
+                        )
+                    } else if !answer.eq_ignore_ascii_case("yes") {
                         Err(Stop::new("E_CONFIRM", "This step needs a real power cut."))
                     } else {
                         let report = ask(io, "Paste the answer here:")?;

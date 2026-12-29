@@ -16,5 +16,9 @@ micprobe = { path = "../tools/micprobe" }
 name = "input"
 required-features = ["simulation"]
 
+[[test]]
+name = "wipe"
+required-features = ["simulation"]
+
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(opendot_aloop)', 'cfg(opendot_ul9)'] }

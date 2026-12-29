@@ -6,7 +6,7 @@ pub mod security;
 pub mod signal;
 pub mod ws;
 
-use crate::api::{Action, Backend, Outcome, Stop};
+use crate::api::{Action, Backend, Go, Outcome, PlugPhase, Screen, Snapshot, Stop};
 use assets::Assets;
 use http::{ReadError, Reply, Request};
 use security::{Reject, Rules, constant_eq, random_secret};
@@ -14,7 +14,7 @@ use std::io::{self, Read};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -105,11 +105,19 @@ pub(crate) struct Shared {
     pub stop: AtomicBool,
     pub connections: AtomicUsize,
     pub running: AtomicBool,
+    pub queued: AtomicUsize,
     pub wifi_busy: AtomicBool,
+    pub uploading: AtomicUsize,
+    pub admission: Mutex<bool>,
+    pub views: Mutex<()>,
     pub client: Mutex<Option<Arc<Slot>>>,
     pub jobs: Mutex<Option<Sender<Job>>>,
     pub on_redeem: Mutex<Option<Box<dyn FnMut() + Send>>>,
+    pub on_quit: Mutex<Option<QuitHook>>,
+    pub language: Mutex<Option<String>>,
 }
+
+pub type QuitHook = Box<dyn Fn(bool) -> bool + Send>;
 
 pub struct Server {
     shared: Arc<Shared>,
@@ -137,10 +145,16 @@ impl Server {
             stop: AtomicBool::new(false),
             connections: AtomicUsize::new(0),
             running: AtomicBool::new(false),
+            queued: AtomicUsize::new(0),
             wifi_busy: AtomicBool::new(false),
+            uploading: AtomicUsize::new(0),
+            admission: Mutex::new(false),
+            views: Mutex::new(()),
             client: Mutex::new(None),
             jobs: Mutex::new(Some(jobs)),
             on_redeem: Mutex::new(None),
+            on_quit: Mutex::new(None),
+            language: Mutex::new(None),
         });
         let mut threads = Vec::new();
         let worker = Arc::clone(&shared);
@@ -151,6 +165,7 @@ impl Server {
                     for job in queue {
                         if worker.stop.load(Ordering::SeqCst) {
                             let stop = Stop::new("E_STATE", "The program is stopping.");
+                            worker.queued.fetch_sub(1, Ordering::SeqCst);
                             let _ = job.reply.send(ws::Out::Result {
                                 id: job.id,
                                 outcome: Err(stop),
@@ -158,8 +173,9 @@ impl Server {
                             continue;
                         }
                         worker.running.store(true, Ordering::SeqCst);
-                        let outcome = worker.backend.act(job.action);
+                        let outcome = act(&worker, job.action);
                         worker.running.store(false, Ordering::SeqCst);
+                        worker.queued.fetch_sub(1, Ordering::SeqCst);
                         let _ = job.reply.send(ws::Out::Result {
                             id: job.id,
                             outcome,
@@ -230,11 +246,47 @@ impl Server {
     }
 
     pub fn busy(&self) -> bool {
-        self.shared.running.load(Ordering::SeqCst) || self.shared.backend.snapshot().busy.is_some()
+        working(&self.shared)
+    }
+
+    pub fn connected(&self) -> bool {
+        self.shared
+            .client
+            .lock()
+            .is_ok_and(|client| client.as_ref().is_some_and(|slot| !slot.ended()))
+    }
+
+    pub fn set_on_quit(&self, hook: QuitHook) {
+        if let Ok(mut slot) = self.shared.on_quit.lock() {
+            *slot = Some(hook);
+        }
+    }
+
+    pub fn set_language(&self, language: Option<&str>) {
+        if let Ok(mut slot) = self.shared.language.lock() {
+            *slot = language.map(str::to_owned);
+        }
+    }
+
+    pub fn language(&self) -> Option<String> {
+        self.shared
+            .language
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone())
+    }
+
+    pub fn stop_waiting_for_person(&self) -> bool {
+        let waiting = waits_for_person(&self.shared.backend.snapshot());
+        if waiting {
+            self.shared.backend.stop_waiting();
+        }
+        waiting
     }
 
     pub fn stop(&mut self) {
         self.shared.stop.store(true, Ordering::SeqCst);
+        self.shared.backend.stop_waiting();
         if let Ok(mut jobs) = self.shared.jobs.lock() {
             jobs.take();
         }
@@ -251,6 +303,54 @@ impl Drop for Server {
             self.stop();
         }
     }
+}
+
+pub fn waits_for_person(snapshot: &Snapshot) -> bool {
+    snapshot.simple.as_ref().is_some_and(|simple| {
+        simple.screen == Screen::Plug
+            && simple.plug.is_some_and(|plug| {
+                matches!(
+                    plug.phase,
+                    PlugPhase::Unplug | PlugPhase::Wait | PlugPhase::Replug
+                )
+            })
+    })
+}
+
+fn act(shared: &Shared, action: Action) -> Outcome<Option<String>> {
+    if !matches!(
+        action,
+        Action::Simple {
+            run: Go::Expert | Go::Home,
+            ..
+        }
+    ) {
+        return shared.backend.act(action);
+    }
+    let _views = shared.views.lock().unwrap_or_else(PoisonError::into_inner);
+    if shared.wifi_busy.load(Ordering::SeqCst) {
+        return Err(Stop::new(
+            "E_BUSY",
+            "The Wi-Fi setup is running. Wait until it is done.",
+        ));
+    }
+    shared.backend.act(action)
+}
+
+pub(crate) fn admit(shared: &Shared) -> Option<MutexGuard<'_, bool>> {
+    let closed = shared
+        .admission
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    (!*closed).then_some(closed)
+}
+
+fn working(shared: &Shared) -> bool {
+    shared.running.load(Ordering::SeqCst)
+        || shared.queued.load(Ordering::SeqCst) > 0
+        || shared.uploading.load(Ordering::SeqCst) > 0
+        || shared.wifi_busy.load(Ordering::SeqCst)
+        || shared.backend.snapshot().busy.is_some()
 }
 
 struct Counted(Arc<Shared>);
@@ -332,8 +432,12 @@ fn connection(shared: &Arc<Shared>, mut stream: TcpStream) {
         ("POST", "/api/token") => token_route(shared, &mut stream, &request, rest),
         ("POST", "/api/file") => file_route(shared, &mut stream, &request, rest),
         ("GET", "/api/session") => session_route(shared, stream, &request),
+        ("POST", "/api/quit") => quit_route(shared, &mut stream, &request),
         (_, path) if path == "/api" || path.starts_with("/api/") => {
-            let known = matches!(path, "/api/token" | "/api/file" | "/api/session");
+            let known = matches!(
+                path,
+                "/api/token" | "/api/file" | "/api/session" | "/api/quit"
+            );
             if known {
                 fail(
                     shared,
@@ -354,6 +458,55 @@ fn connection(shared: &Arc<Shared>, mut stream: TcpStream) {
             "E_REQUEST",
             "This path does not take this method.",
         ),
+    }
+}
+
+fn quit_route(shared: &Shared, stream: &mut TcpStream, request: &Request) {
+    if let Err((status, text)) = authorized(shared, request) {
+        return fail(shared, stream, status, "E_AUTH", text);
+    }
+    if !matches!(request.content_length(), Ok(Some(0))) {
+        return fail(
+            shared,
+            stream,
+            400,
+            "E_REQUEST",
+            "This request has no body.",
+        );
+    }
+    if holder(shared, request).is_none() {
+        return fail(
+            shared,
+            stream,
+            409,
+            "E_STATE",
+            "This page does not hold the session any more.",
+        );
+    }
+    let mut closed = shared
+        .admission
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let working = working(shared);
+    let answer = shared
+        .on_quit
+        .lock()
+        .ok()
+        .and_then(|hook| hook.as_ref().map(|hook| hook(working)));
+    if answer == Some(true) {
+        *closed = true;
+    }
+    drop(closed);
+    match answer {
+        Some(true) => send(shared, stream, &Reply::empty(204)),
+        Some(false) => fail(
+            shared,
+            stream,
+            409,
+            "E_BUSY",
+            "The Echo is being worked on. Quit when it is done.",
+        ),
+        None => fail(shared, stream, 404, "E_REQUEST", "Not found."),
     }
 }
 
@@ -665,7 +818,16 @@ fn file_route(shared: &Shared, stream: &mut TcpStream, request: &Request, rest: 
                 idle: shared.limits.body_idle,
                 page: Some((slot, shared.limits.poll)),
             };
-            shared.backend.put_file(&role, length, &mut body)
+            match admit(shared) {
+                Some(open) => {
+                    shared.uploading.fetch_add(1, Ordering::SeqCst);
+                    drop(open);
+                    let outcome = shared.backend.put_file(&role, length, &mut body);
+                    shared.uploading.fetch_sub(1, Ordering::SeqCst);
+                    outcome
+                }
+                None => Err(Stop::new("E_STATE", "The program is stopping.")),
+            }
         }
         _ => Err(Stop::new(
             "E_STATE",
