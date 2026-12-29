@@ -268,6 +268,17 @@ There is no NTP, Bluetooth stack or audio daemon. The update programs are in the
 
 `S41wifi` measures its waits for `wlan0` and for the association on `/proc/uptime` and looks every 100 ms for the first 20 s, then once a second. `tools/test-wifi-start.sh` measures them with stubbed Wi-Fi tools.
 
+**Hidden networks.** A hidden access point is found only by a search that carries the name of its network (`scan_ssid=1`), and every such search tells whoever listens which network the Echo looks for. `S41wifi` therefore starts `wpa_supplicant` with the configuration as it is. If nothing is associated after 8 s, it sets `scan_ssid=1` on every network block that has no `scan_ssid` of its own, in the running `wpa_supplicant` and in `/run/wifi/wpa_supplicant.conf`, and asks for one scan.
+
+The Echo sends the name of a network:
+
+- from the first search, if its block says `scan_ssid=1`, which also saves the 8 s on a hidden network;
+- from 8 s after the start, if no network was found by then. This also happens to a visible network when the router is off or out of range at the start. It stays so until Wi-Fi is restarted or the Echo reboots, and a `wpa_supplicant` restarted by the [recovery service](wifi-recovery.md) reads the same file;
+- once, 8 s after the address, if the Echo is then connected only to a network of `fallback.conf`, so that a hidden network of the configuration is not left behind a visible one. The working connection stays unless a network with a higher priority answers;
+- never for a block with `scan_ssid=0`, and never because of a loss after a normal connection.
+
+The stored profiles are not changed. One scan carries few names (MT7663 takes four, one of them the empty one), so more than three networks are asked for in turns.
+
 ## Sizes
 
 Historical measurements recorded at `b446564` without local settings. For the later build at `04a71a7`, see [integration checks](cannoli-integration-20261219.md).

@@ -54,7 +54,25 @@ EOF
 		printf '#!/bin/sh\nexit 0\n' > "$WORK/conf/bin/$name"
 	done
 	printf '#!/bin/sh\necho udhcpc >> "%s"\n' "$WORK/conf/calls" > "$WORK/conf/bin/udhcpc"
-	printf '#!/bin/sh\necho wpa_state=COMPLETED\n' > "$WORK/conf/bin/wpa_cli"
+	cat > "$WORK/conf/bin/wpa_cli" << EOF
+#!/bin/sh
+shift 4
+if [ "\$1" = status ]; then
+	cat "$WORK/conf/status"
+else
+	echo "\$*" >> "$WORK/conf/cli"
+	echo OK
+fi
+EOF
+	printf 'id=0\nwpa_state=COMPLETED\n' > "$WORK/conf/status"
+	cat >> "$WORK/conf/lib" << EOF
+sleep() {
+	read -r up _ < "$WORK/conf/uptime"
+	up=\${up%.*}\${up#*.}
+	case \$1 in 0.1) up=\$((up + 10)) ;; *) up=\$((up + \$1 * 100)) ;; esac
+	echo "\$((up / 100)).\$((up / 10 % 10))\$((up % 10)) 0" > "$WORK/conf/uptime"
+}
+EOF
 	chmod 0755 "$WORK/conf/bin"/*
 	main=$WORK/conf/etc/wpa_supplicant.conf
 	kept=$WORK/conf/etc/fallback.conf
@@ -218,6 +236,68 @@ wpa_supplicant"
 wpa_supplicant"
 }
 
+asked() {
+	: > "$WORK/conf/cli"
+	connected "$1" > /dev/null
+	cat "$WORK/conf/cli"
+}
+
+probe_tests() {
+	awk_dir=$1
+	awk_name=$2
+	wifi_case
+
+	printf 'network={\n\tssid="new"\n}\nnetwork={\n\tssid="open"\n\tscan_ssid=0\n}\nnetwork={\n\tssid="quiet"\n\t scan_ssid = 1\n}\n' > "$main"
+	check "$awk_name: nothing is asked for by name while a network connects" "$(asked "$awk_dir")" ""
+
+	echo wpa_state=SCANNING > "$WORK/conf/status"
+	check "$awk_name: without a network every block that does not say is asked for by name" "$(asked "$awk_dir")" "set_network 0 scan_ssid 1
+scan"
+	check "$awk_name: the runtime file says the same and keeps explicit choices" "$(cat "$WORK/conf/run/wpa_supplicant.conf")" "$HEAD
+network={
+	ssid=\"new\"
+	scan_ssid=1
+}
+network={
+	ssid=\"open\"
+	scan_ssid=0
+}
+network={
+	ssid=\"quiet\"
+	 scan_ssid = 1
+}"
+	check "$awk_name: the first start of wpa_supplicant asks for no name" "$(grep -c '	scan_ssid=1' "$WORK/conf/seen")" 0
+	check "$awk_name: the log says when names are asked for" \
+		"$(grep -c 'no configured network after 8 s; searching for hidden ones by name' "$WORK/conf/run/wifi.log")" 1
+
+	printf 'network={\n\tssid="quiet"\n\tscan_ssid=1\n}\n' > "$main"
+	check "$awk_name: nothing is changed when every block already says" "$(asked "$awk_dir")" ""
+
+	printf 'network={\n\tssid="new"\n}\n' > "$main"
+	printf 'network={\n\tssid="adhoc"\n\tmode=1\n}\nnetwork={\n\tssid="old"\n}\n' > "$kept"
+	check "$awk_name: fallback networks are asked for by their number in the runtime file" "$(asked "$awk_dir")" "set_network 0 scan_ssid 1
+set_network 1 scan_ssid 1
+scan"
+	check "$awk_name: a fallback network gets the name search and keeps its priority" "$(cat "$WORK/conf/run/wpa_supplicant.conf")" "$HEAD
+network={
+	ssid=\"new\"
+	scan_ssid=1
+}
+network={
+	ssid=\"old\"
+	priority=-1
+	scan_ssid=1
+}"
+
+	printf 'id=1\nwpa_state=COMPLETED\n' > "$WORK/conf/status"
+	check "$awk_name: on a fallback network only, the configured one is asked for once" "$(asked "$awk_dir")" "set_network 0 scan_ssid 1
+set_network 1 scan_ssid 1
+scan"
+
+	printf 'id=0\nwpa_state=COMPLETED\n' > "$WORK/conf/status"
+	check "$awk_name: on the configured network, a fallback file changes nothing" "$(asked "$awk_dir")" ""
+}
+
 improv() {
 	(
 		cd "$WORK/improv" || exit 1
@@ -286,10 +366,12 @@ improv_tests() {
 
 mkdir -p "$WORK/host"
 conf_tests "$WORK/host" "the host awk"
+probe_tests "$WORK/host" "the host awk"
 if command -v busybox > /dev/null 2>&1; then
 	mkdir -p "$WORK/busybox"
 	ln -s "$(command -v busybox)" "$WORK/busybox/awk"
 	conf_tests "$WORK/busybox" "busybox awk"
+	probe_tests "$WORK/busybox" "busybox awk"
 fi
 improv_tests
 

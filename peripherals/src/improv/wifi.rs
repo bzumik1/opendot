@@ -327,6 +327,42 @@ impl Handshake {
     }
 }
 
+const UNSEEN: Duration = Duration::from_secs(8);
+
+#[derive(Default)]
+struct NameSearch {
+    settled: bool,
+}
+
+impl NameSearch {
+    fn observe(
+        &mut self,
+        control: &mut impl Control,
+        id: u32,
+        status: &str,
+        waited: Duration,
+    ) -> io::Result<()> {
+        let found = status.lines().any(|line| {
+            matches!(
+                line,
+                "wpa_state=AUTHENTICATING"
+                    | "wpa_state=ASSOCIATING"
+                    | "wpa_state=ASSOCIATED"
+                    | "wpa_state=4WAY_HANDSHAKE"
+                    | "wpa_state=GROUP_HANDSHAKE"
+            )
+        });
+        if found {
+            self.settled = true;
+        } else if !self.settled && waited >= UNSEEN {
+            self.settled = true;
+            control.ok(&format!("SET_NETWORK {id} scan_ssid 1"))?;
+            control.ok(&format!("SELECT_NETWORK {id}"))?;
+        }
+        Ok(())
+    }
+}
+
 struct Candidate {
     selection: Selection<Wpa>,
     lease: Lease,
@@ -352,6 +388,7 @@ impl Candidate {
         let id = candidate.selection.select(&candidate.credentials, cancel)?;
         let mut associated = false;
         let mut handshake = Handshake::default();
+        let mut search = NameSearch::default();
         while start.elapsed() < super::CONNECTION {
             check(cancel)?;
             let status = candidate.status()?;
@@ -364,6 +401,7 @@ impl Candidate {
                 associated = true;
             } else {
                 let waited = start.elapsed();
+                search.observe(&mut candidate.selection.control, id, &status, waited)?;
                 handshake.observe(&mut candidate.selection.control, id, &status, waited)?;
             }
             thread::sleep(Duration::from_millis(100));
