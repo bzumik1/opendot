@@ -280,23 +280,32 @@ impl Unit {
 }
 
 fn controller(dir: &Path) -> Controller {
-    Controller::new(
-        controller_key(),
-        Ledger::create(&dir.join("ledger")).unwrap(),
-    )
+    let path = dir.join("ledger");
+    let ledger = match Ledger::create(&path) {
+        Err(ControlError::Busy) => open_released(&path),
+        created => created,
+    };
+    Controller::new(controller_key(), ledger.unwrap())
+}
+
+fn open_released(path: &Path) -> Result<Ledger, ControlError> {
+    let end = Instant::now() + Duration::from_secs(2);
+    loop {
+        match Ledger::open(path) {
+            Err(ControlError::Busy) if Instant::now() < end => {
+                std::thread::sleep(Duration::from_millis(5))
+            }
+            result => return result,
+        }
+    }
 }
 
 fn reopened(dir: &Path, old: Controller) -> Controller {
     drop(old);
-    let end = Instant::now() + Duration::from_secs(2);
-    loop {
-        match Ledger::open(&dir.join("ledger")) {
-            Err(ControlError::Busy) if Instant::now() < end => {
-                std::thread::sleep(Duration::from_millis(5))
-            }
-            result => return Controller::new(controller_key(), result.unwrap()),
-        }
-    }
+    Controller::new(
+        controller_key(),
+        open_released(&dir.join("ledger")).unwrap(),
+    )
 }
 
 fn trial(name: &str, active: Slot) -> (PathBuf, Unit, Controller, Order) {
@@ -996,7 +1005,7 @@ fn a_damaged_missing_or_shared_ledger_stops_the_controller() {
     drop(control);
     let good = fs::read_to_string(&path).unwrap();
     let line = good.lines().nth(1).unwrap();
-    assert!(Ledger::open(&path).is_ok());
+    assert!(open_released(&path).is_ok());
     for bad in [
         String::new(),
         "opendot-trial-ledger 2\n".into(),
@@ -1010,11 +1019,11 @@ fn a_damaged_missing_or_shared_ledger_stops_the_controller() {
     ] {
         assert_ne!(bad, good);
         fs::write(&path, bad).unwrap();
-        assert!(matches!(Ledger::open(&path), Err(ControlError::Corrupt)));
+        assert!(matches!(open_released(&path), Err(ControlError::Corrupt)));
         assert!(matches!(Ledger::create(&path), Err(ControlError::Io(_))));
     }
     fs::remove_file(&path).unwrap();
-    assert!(matches!(Ledger::open(&path), Err(ControlError::Io(_))));
+    assert!(matches!(open_released(&path), Err(ControlError::Io(_))));
 
     let mut control = controller(&dir);
     fs::create_dir(dir.join("ledger.new")).unwrap();
@@ -2175,6 +2184,6 @@ fn refusal_diagnostics_are_bounded_and_only_valid_on_not_started_entries() {
     ] {
         assert_ne!(bad, good);
         fs::write(&path, bad).unwrap();
-        assert!(matches!(Ledger::open(&path), Err(ControlError::Corrupt)));
+        assert!(matches!(open_released(&path), Err(ControlError::Corrupt)));
     }
 }
