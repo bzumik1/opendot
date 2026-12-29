@@ -52,6 +52,25 @@ while [ "$index" -lt "$count" ]; do
         exit 1
     fi
 done
+marker=$(grep 'ALOOP-CLOSED' "$dir/init")
+index=0
+while [ "$index" -lt "$count" ]; do
+    index=$((index + 1))
+    while IFS= read -r line; do
+        case $line in
+            "ALOOP-CLOSED "*)
+                export test="${line#ALOOP-CLOSED }"
+                printf '127.0.0.1:'
+                eval "$marker"
+                ;;
+            *) printf '%s\n' "$line" ;;
+        esac
+    done <"$tmp/orig.$index" >"$tmp/work"
+    if ! accepts "$index"; then
+        echo "marker of the guest after an unfinished line rejected in report $index" >&2
+        exit 1
+    fi
+done
 rejected=0
 for change in \
     '/^ALOOP-CLOSED .*missing_mute_evidence_never_opens_alsa$/d' \
@@ -66,6 +85,7 @@ for change in \
     '/^ALOOP-CLOSED .*agent_cli_voice_answer$/d' \
     '/^ALOOP-CLOSED .*agent_cli_voice_reconnect$/d' \
     '/^ALOOP-CLOSED .*timed_mute$/p' \
+    's/^ALOOP-CLOSED .*timed_mute$/127.0.0.1:&/' \
     's/six_channel_order/other/' \
     '/^ALOOP-PASS$/d' \
     '/^ALOOP-PASS$/p' \
@@ -120,7 +140,7 @@ for kind in inject drop; do
     done
 done
 if [ -n "$mode" ]; then
-    expected=29
+    expected=30
     rejects "$tmp/orig.2" "$tmp/orig.1" "$tmp/orig.3"
     rejects "$tmp/orig.1" "$tmp/orig.3" "$tmp/orig.2"
     rejects "$tmp/orig.3" "$tmp/orig.2" "$tmp/orig.1"
@@ -131,7 +151,7 @@ if [ -n "$mode" ]; then
     rejects "$tmp/orig.2" "$tmp/orig.3"
     rejects "$tmp/orig.1" "$tmp/orig.2" "$tmp/orig.3" "$tmp/orig.3"
 else
-    expected=17
+    expected=18
     rejects
     rejects "$tmp/orig.1" "$tmp/orig.1"
 fi
@@ -142,5 +162,5 @@ fi
 if [ -n "$mode" ]; then
     echo "Rejected $rejected altered and $structural structurally altered ALSA split reports"
 else
-    echo "Rejected seventeen altered ALSA reports"
+    echo "Rejected eighteen altered ALSA reports"
 fi
