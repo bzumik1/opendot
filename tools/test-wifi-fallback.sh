@@ -607,6 +607,16 @@ set_network 0 scan_ssid 0"
 		"$(grep -c 'did not answer OK for' "$WORK/conf/run/wifi.log") $(grep -c 'did not answer OK for 1$' "$WORK/conf/run/wifi.log")" "1 1"
 	rm -f "$WORK/conf/silence"
 
+	mkdir -p "$WORK/conf/conf-proc"
+	echo 'sh /etc/init.d/S41wifi start' > "$WORK/conf/conf-proc/4343"
+	printf '#!/bin/sh\nexit 0\n' > "$WORK/conf/bin/start-stop-daemon"
+	chmod 0755 "$WORK/conf/bin/start-stop-daemon"
+	echo 4343 > "$WORK/conf/run/names.pid"
+	: > "$WORK/conf/cli"
+	(cd "$WORK/conf" && PATH="$WORK/conf/bin:$PATH" $SHELL_UNDER_TEST -uc '. ./lib; stop' > /dev/null 2>&1)
+	check "$awk_name: stop ends the process that waits for a connection" \
+		"$(cat "$WORK/conf/cli") $([ -e "$WORK/conf/run/names.pid" ] && echo left)" "kill 4343 "
+
 	mkdir -p "$WORK/conf/fail"
 	cat > "$WORK/conf/fail/mv" << EOF
 #!/bin/sh
