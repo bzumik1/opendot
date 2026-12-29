@@ -597,6 +597,33 @@ set_network 0 scan_ssid 0"
 	ssid=\"stored\"
 }"
 
+	mkdir -p "$WORK/conf/fail"
+	cat > "$WORK/conf/fail/mv" << EOF
+#!/bin/sh
+case \$2 in */wpa_supplicant.conf) ;; *) exec /bin/mv "\$@" ;; esac
+echo >> "$WORK/conf/published"
+[ \$(wc -l < "$WORK/conf/published") -gt \$(cat "$WORK/conf/publishes") ] || exec /bin/mv "\$@"
+exit 1
+EOF
+	chmod 0755 "$WORK/conf/fail/mv"
+	printf 'network={\n\tssid="a"\n}\nnetwork={\n\tssid="b"\n}\n' > "$main"
+	rm -f "$kept" "$WORK/conf/published"
+	echo 1 > "$WORK/conf/publishes"
+	echo wpa_state=SCANNING > "$WORK/conf/status"
+	printf 'id=1\nwpa_state=COMPLETED\n' > "$WORK/conf/later"
+	check "$awk_name: when the file with the names cannot be published, no name is asked for" "$(told "$WORK/conf/fail:$awk_dir")" ""
+	check "$awk_name: the file written at the start stays and DHCP starts" \
+		"$(grep -c scan_ssid "$WORK/conf/run/wpa_supplicant.conf") $(grep -cx udhcpc "$WORK/conf/calls") $(find "$WORK/conf/run" -name 'wpa_supplicant.conf.*' | wc -l | tr -d ' ')" "0 1 0"
+
+	rm -f "$WORK/conf/published" "$WORK/conf/later"
+	echo 2 > "$WORK/conf/publishes"
+	echo wpa_state=SCANNING > "$WORK/conf/status"
+	printf 'id=1\nwpa_state=COMPLETED\n' > "$WORK/conf/then"
+	: > "$WORK/conf/times"
+	check "$awk_name: when the file without them cannot be published, the names stay in memory too" "$(told "$WORK/conf/fail:$awk_dir")" "set_network 0 scan_ssid 1"
+	check "$awk_name: the file with the names stays then" "$(grep -c '	scan_ssid=1' "$WORK/conf/run/wpa_supplicant.conf")" 2
+	rm -f "$WORK/conf/then"
+
 }
 
 improv() {
