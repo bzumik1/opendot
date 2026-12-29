@@ -25,7 +25,7 @@ These are the default build's service options.
 | `--mdns` | none | advertise the API over mDNS with the IPv4 address of this interface ([mDNS](#mdns)); needs `--encryption-key-file` and a `--listen` address others can reach |
 | `--mdns-listen` | `0.0.0.0:5353` | UDP address of the mDNS responder (tests put it on loopback) |
 | `--voice` | off | `synthetic` turns on the voice satellite with generated test audio; needs `--encryption-key-file` ([voice-satellite.md](voice-satellite.md)) |
-| `--timers` | off | `memory` or a state file: keeps the timers of Assist; needs `--voice` ([timers-alarms.md](timers-alarms.md)) |
+| `--timers` | off | `memory` or a state file: keeps the timers of Assist; needs `--voice`. Read the known limit in [timers-alarms.md](timers-alarms.md) before switching it on |
 | `--sensors` | off | sysfs root to read the CPU temperature, the light channels, the thermistors and the accelerometer from, `/sys` on an Echo ([Sensors](#sensors)); sets the accelerometer to 100 Hz |
 | `--room-temperature` | none | calibration of the room temperature for this unit ([sensors-ha-entities.md](sensors-ha-entities.md#options)); needs `--sensors` |
 | `--proc` | `/proc` | where the room temperature gets the uptime and the playback state from, and `--diagnostics` the memory and the Wi-Fi signal (tests); needs `--sensors` or `--diagnostics` |

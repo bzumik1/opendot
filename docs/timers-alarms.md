@@ -15,7 +15,9 @@ opendot-agent serve --encryption-key-file KEY --voice ul9 --timers /data/opendot
 | `--timers FILE` | also saves them in this file ([State file](#state-file)); an unusable path is logged and the timers work in memory. A value without a file name, such as `/`, is an error and the agent does not start |
 | `--playback-disabled` | takes no value and wins over `--announce-source`: no player is built, so there is no sound of any kind, and timers still count, light the ring and can be dismissed |
 
-`--timers` needs `--voice`. Sounds need a build with an output (`announce`) and `--announce-source`. Without them the agent logs `without sounds` and a finished timer shows on the ring only. The service of the image, which runs `serve` with the `satellite` feature, does not pass `--timers`, and `serve-ul9` has no timers.
+`--timers` needs `--voice`. Sounds need a build with an output (`announce`) and `--announce-source`. Without them the agent logs `without sounds` and a finished timer shows on the ring only. The service of the image, which runs `serve` with the `satellite` feature, does not pass `--timers` by itself, but the optional `/etc/opendot/satellite.args` ([satellite.md](satellite.md#extra-arguments)) can add it. `serve-ul9` has no timers.
+
+**Before any image switches timers on,** two changes have to be merged: speech is fetched first and takes the output only with its first sound, so that no alarm is delayed and no speech is lost; and a wake word no longer dismisses a timer that nobody has noticed. Until then see the [known limits](#known-limit-speech-and-the-alarm).
 
 There are no wall-clock alarms ("wake me at seven"). Home Assistant 2026.12.2 has no such message for a satellite. In this document an alarm is the ringing of a finished timer.
 
@@ -75,8 +77,14 @@ What happens when the output is in use:
 | Playing or active | Cue | Finished melody |
 |---|---|---|
 | media that sounds | dropped after 8 s (acknowledge: 2 s) | fades the media out and plays. The media goes on where it stopped when the timer is dismissed within four minutes. After that it ends and its queue is dropped, so nothing starts by itself when a timer that nobody dismisses stops after 5 minutes. Media that the user had paused stays paused and can still go on ([media-player.md](media-player.md)) |
-| a spoken answer, an announcement or an Assist run | waits as above | waits up to 30 s from the time the pass is due, then replaces the speech; speech that still has no sound after 5 s is replaced at once |
+| a spoken answer, an announcement or an Assist run | waits as above | waits up to 30 s from the time the pass is due, then replaces the speech. Speech that has no sound yet is replaced once the pass has been due for 2 s, also speech that arrived a moment before |
 | an open voice input | never | never, also after 30 s |
+
+### Known limit: speech and the alarm
+
+An alarm that is due while speech has no sound yet waits 2 s for that sound. Its melody can therefore start up to 2.5 s after the timer ends. The price is that speech which needs more than 2 s for its first sound loses to a timer that ends in that time: it is not heard, and an announcement or answer is reported as not played. The 2 s count from the time the alarm is due, so a series of messages does not add to them.
+
+While speech waits for its first sound, the wake word can also dismiss a timer that has ended and not sounded yet. Then no command starts and the speech goes on waiting.
 
 ## Mute
 
@@ -91,7 +99,7 @@ One dismissal silences every timer that rings and leaves the running ones alone.
 | Way | Works |
 |---|---|
 | Action button | with the mute off. The press only silences and starts no Assist run. If a run is active, the first press ends that run |
-| wake word | with the mute off and Home Assistant connected, in the pauses of the melody, because the input is closed while the output plays |
+| wake word | with the mute off and Home Assistant connected, in the pauses of the melody, because the input is closed while the output plays, and while speech has no sound yet ([known limit](#known-limit-speech-and-the-alarm)) |
 | console `dismiss` or `stop` | always |
 | the button **Dismiss ringing timers and alarms** in Home Assistant | always, also while the microphones are muted, without a sound. It does nothing if nothing rings. This version has no wall-clock alarms, so what it silences are finished timers |
 | cancelling the timer in Home Assistant | for this one timer |
@@ -176,6 +184,6 @@ With the wake word model and a speech sample, one of the ignored tests, `the_wak
 
 Each of these needs its own review.
 
-1. **The service.** The launcher does not pass `--timers`. It may pass `--timers /data/opendot/timers.json` only when `$RUN/data-state` is `persistent`, otherwise `--timers memory`, and the agent must be able to write in that 0700 directory. `opendot-data-save` does not fit, because it accepts a fixed list of names.
+1. **The service.** The launcher does not pass `--timers` by itself. It may pass `--timers /data/opendot/timers.json` only when `$RUN/data-state` is `persistent`, otherwise `--timers memory`, and the agent must be able to write in that 0700 directory. `opendot-data-save` does not fit, because it accepts a fixed list of names.
 2. **Top tap.** The [accelerometer](accelerometer.md) detects taps. A new `Dismissal` for it is treated like the Action button (`needs_notice`), and a tap that silences does nothing else.
 3. **The speaker.** With `--output speaker` the sounds pass through its `Sink` and ceiling. `--playback-disabled` builds no player, and without the device tree property `opendot,playback-enabled` the kernel refuses every speaker PCM, so each of them forbids the sounds by itself. No timer sound has been played on an Echo.
