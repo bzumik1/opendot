@@ -198,7 +198,7 @@ The listener is fed next to the wake word's from the same input period, works wi
 - **One device at a time** at the same marked place, in alternating random blocks, because two ringing devices would cover each other. The other one is unplugged.
 - **Equal levels.** Word and alarm are set with a sound level meter at the microphones and written down. The OpenDot speaker is limited to −31 dBFS today, which is a whisper, so a valid comparison needs Jakub's separate approval of a louder ceiling. Without it the tool labels the result "not comparable".
 - **Cases:** bare "stop" and "Alexa, stop" for stock, bare "stop" for OpenDot, over an alarm, music, an answer and an announcement; 1 m and 3 m; three levels.
-- **Pairs:** the same recording at the same level and place on both devices. 200 pairs per case are needed for a margin of 5 points if about one pair in ten differs. The tool computes the interval and answers "shown", "not shown" or "worse", never "passed" from too few trials.
+- **Pairs:** the same recording at the same level and place on both devices. 200 pairs per case are needed for a margin of 5 points if about one pair in ten differs. The tool computes the interval and answers "shown", "not shown" or "worse", never "passed" from too few trials. Where the target allows no event at all, a single one is "target missed".
 - **False stops:** hours of speech and music as in the targets, for both devices.
 - **Wi-Fi off:** the alarm and the word again.
 
