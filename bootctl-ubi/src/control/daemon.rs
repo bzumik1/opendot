@@ -180,8 +180,8 @@ impl<W: World> Daemon<W> {
         };
         match result {
             Ok(_) => {
-                self.settled = true;
                 let snap = Snapshot::load(store);
+                self.settled = snap.fully_readable();
                 self.committed =
                     snap.consistent() && snap.newest().is_some_and(|r| r.active == boot.slot);
             }
@@ -1143,6 +1143,26 @@ mod tests {
             b.tick_at(15, Some(lnum as u64));
             assert!(!b.daemon.pending());
             assert_eq!(b.store.borrow().lebs, [record(), record()]);
+        }
+    }
+
+    #[test]
+    fn a_failed_read_after_the_repair_does_not_hide_a_commit() {
+        for lnum in 0..2 {
+            let name = format!("hidden-commit-{lnum}");
+            let mut b = bench(&name, "trial", Some(list(5, &[1, 2])));
+            let mut raw = record();
+            raw[8..12].copy_from_slice(&6u32.to_le_bytes());
+            let crc = bootctl::crc::crc32(&raw[..60]);
+            raw[60..64].copy_from_slice(&crc.to_le_bytes());
+            b.store.borrow_mut().lebs = [raw.clone(), raw.clone()];
+            b.daemon.world.link.settles = true;
+            b.tick_at(0, Some(2 + lnum));
+            assert!(b.daemon.pending());
+            b.tick_at(5, None);
+            assert!(b.daemon.trial_settled);
+            assert!(!b.daemon.pending());
+            assert_eq!(b.changes(), 0);
         }
     }
 

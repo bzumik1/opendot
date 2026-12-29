@@ -502,8 +502,8 @@ impl Device {
         self.auto_repair = auto_repair;
         match result {
             Ok(_) => {
-                self.settled = true;
                 let snap = Snapshot::load(&mut self.store);
+                self.settled = snap.fully_readable();
                 self.committed =
                     snap.consistent() && snap.newest().is_some_and(|r| r.active == self.boot.slot);
             }
