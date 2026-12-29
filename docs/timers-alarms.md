@@ -15,7 +15,9 @@ opendot-agent serve --encryption-key-file KEY --voice ul9 --timers /data/opendot
 | `--timers FILE` | also saves them in this file ([State file](#state-file)); an unusable path is logged and the timers work in memory. A value without a file name, such as `/`, is an error and the agent does not start |
 | `--playback-disabled` | takes no value and wins over `--announce-source`: no player is built, so there is no sound of any kind, and timers still count, light the ring and can be dismissed |
 
-`--timers` needs `--voice`. Sounds need a build with an output (`announce`) and `--announce-source`. Without them the agent logs `without sounds` and a finished timer shows on the ring only. The service of the image, which runs `serve` with the `satellite` feature, does not pass `--timers`, and `serve-ul9` has no timers.
+`--timers` needs `--voice`. Sounds need a build with an output (`announce`) and `--announce-source`. Without them the agent logs `without sounds` and a finished timer shows on the ring only. The service of the image, which runs `serve` with the `satellite` feature, does not pass `--timers` by itself, but the optional `/etc/opendot/satellite.args` ([satellite.md](satellite.md#extra-arguments)) can add it. `serve-ul9` has no timers.
+
+**Before any image switches timers on,** two changes have to be merged: speech is fetched first and takes the output only with its first sound, so that no alarm is delayed and no speech is lost; and a wake word no longer dismisses a timer that nobody has noticed. Until then see the [known limits](#known-limit-speech-and-the-alarm).
 
 There are no wall-clock alarms ("wake me at seven"). Home Assistant 2026.12.2 has no such message for a satellite. In this document an alarm is the ringing of a finished timer.
 
@@ -75,8 +77,38 @@ What happens when the output is in use:
 | Playing or active | Cue | Finished melody |
 |---|---|---|
 | media that sounds | dropped after 8 s (acknowledge: 2 s) | fades the media out and plays. The media goes on where it stopped when the timer is dismissed within four minutes. After that it ends and its queue is dropped, so nothing starts by itself when a timer that nobody dismisses stops after 5 minutes. Media that the user had paused stays paused and can still go on ([media-player.md](media-player.md)) |
-| a spoken answer, an announcement or an Assist run | waits as above | waits up to 30 s from the time the pass is due, then replaces the speech |
+| a spoken answer, an announcement or an Assist run | waits for the whole run and for the sound, as above | waits up to 30 s from the time the pass is due, then replaces the speech. Speech without sound gets 2 s ([speech and the alarm](#known-limit-speech-and-the-alarm)) |
 | an open voice input | never | never, also after 30 s |
+
+### Known limit: speech and the alarm
+
+Two rules hold for a due alarm:
+
+1. A due alarm waits at most 2 s for speech without sound, counted from the later of the time it is due and the last moment a live command without speech, an open microphone or sounding speech held it back. It then starts within 2.5 s of that moment. Silent messages and the agent's own cue never move that moment. After 30 s from the time due, only an open microphone holds the alarm.
+2. New speech cuts a melody that can be heard. The next pass follows rule 1.
+
+In detail:
+
+- The alarm replaces silent speech at the first of: 2 s after that moment, 30 s after the time due, or the first try from the time due on at which this speech has been silent for 5 s without a break. A try is made at the end of the 2 s and at the end of the 5 s. Silence counts from when the speech was accepted or from the end of its last sound.
+- From that same moment silent speech cannot begin to sound any more, even before the alarm has taken the output. It is then reported as not played.
+- The melody waits for a live command: one that the agent is starting, streaming or waiting for the end of. It can start while a command is being aborted or cleared away, when the microphone source is gone and a late answer is dropped, and while a failed announcement still waits to be reported. The short cues wait for those too.
+- The melody has one player worker of its own beside the two that speech, cues and media share, so speech that is still ending cannot keep it out.
+- A chime that Home Assistant sends ahead of a message is real speech and holds the alarm while it sounds. The message behind it is silent again once the chime has ended, and gets about 2 s.
+- The 30 s belong to each pass, not to the timer. New speech cuts the melody of an alarm that has rung for more than 30 s, and the next pass has its own time due and its own 30 s.
+- Muting and unmuting starts a new pass with a new time due. A second timer that ends changes nothing.
+- A pass counts only once the output plays it. The hardware output starts after about 80 ms of sound, and everything written before that is dropped unheard when something else takes the output.
+- A message that replaces a melody nobody has heard does not move the pass: the same melody is tried again, with the same time due.
+- From the deadline of the pass until the melody plays, a new message is refused and cuts nothing. A melody that starts because of 5 s of silence or because 30 s have passed refuses messages from its acceptance.
+
+Known limits:
+
+- Speech that needs more than about 2 s for its first sound loses to a due alarm: it is not heard, and an announcement or answer is reported as not played.
+- After a command the alarm can start up to 2.5 s after the command's last step.
+- A message, also a very short one, that is still silent when an overdue alarm starts, or that arrives before that alarm is heard, is not played. Home Assistant gets "not played" for an announcement or an answer.
+- A melody that is cut right after its start counts as rung.
+- The 2.5 s assume an output that works.
+- Speech whose first sound comes after more than 5 s sounds. An alarm that becomes due while it sounds waits for it as for any other speech, up to 30 s from the time due.
+- While speech waits for its first sound, the wake word can also dismiss a timer that has ended and not sounded yet. Then no command starts and the speech goes on waiting.
 
 ## Mute
 
@@ -91,7 +123,7 @@ One dismissal silences every timer that rings and leaves the running ones alone.
 | Way | Works |
 |---|---|
 | Action button | with the mute off. The press only silences and starts no Assist run. If a run is active, the first press ends that run |
-| wake word | with the mute off and Home Assistant connected, in the pauses of the melody, because the input is closed while the output plays |
+| wake word | with the mute off and Home Assistant connected, in the pauses of the melody, because the input is closed while the output plays, and while speech has no sound yet ([known limit](#known-limit-speech-and-the-alarm)) |
 | console `dismiss` or `stop` | always |
 | the button **Dismiss ringing timers and alarms** in Home Assistant | always, also while the microphones are muted, without a sound. It does nothing if nothing rings. This version has no wall-clock alarms, so what it silences are finished timers |
 | cancelling the timer in Home Assistant | for this one timer |
@@ -176,6 +208,6 @@ With the wake word model and a speech sample, one of the ignored tests, `the_wak
 
 Each of these needs its own review.
 
-1. **The service.** The launcher does not pass `--timers`. It may pass `--timers /data/opendot/timers.json` only when `$RUN/data-state` is `persistent`, otherwise `--timers memory`, and the agent must be able to write in that 0700 directory. `opendot-data-save` does not fit, because it accepts a fixed list of names.
+1. **The service.** The launcher does not pass `--timers` by itself. It may pass `--timers /data/opendot/timers.json` only when `$RUN/data-state` is `persistent`, otherwise `--timers memory`, and the agent must be able to write in that 0700 directory. `opendot-data-save` does not fit, because it accepts a fixed list of names.
 2. **Top tap.** The [accelerometer](accelerometer.md) detects taps. A new `Dismissal` for it is treated like the Action button (`needs_notice`), and a tap that silences does nothing else.
 3. **The speaker.** With `--output speaker` the sounds pass through its `Sink` and ceiling. `--playback-disabled` builds no player, and without the device tree property `opendot,playback-enabled` the kernel refuses every speaker PCM, so each of them forbids the sounds by itself. No timer sound has been played on an Echo.

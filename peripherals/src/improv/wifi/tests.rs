@@ -446,6 +446,52 @@ fn networks_are_not_listed_without_an_observed_handshake() {
     .unwrap();
 }
 
+fn search(script: &mut Script, statuses: &[(u64, &str)]) -> io::Result<()> {
+    let mut names = NameSearch::default();
+    let mut control = script;
+    for &(seconds, status) in statuses {
+        names.observe(&mut control, 3, status, Duration::from_secs(seconds))?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_network_not_seen_for_eight_seconds_is_asked_for_by_name_once() {
+    let mut early = Script(VecDeque::new());
+    search(
+        &mut early,
+        &[(0, DISCONNECTED), (7, "wpa_state=SCANNING\n")],
+    )
+    .unwrap();
+    let mut script = Script(VecDeque::from([
+        ("SET_NETWORK 3 scan_ssid 1", Some(OK.to_vec())),
+        ("SELECT_NETWORK 3", Some(OK.to_vec())),
+    ]));
+    search(
+        &mut script,
+        &[
+            (0, DISCONNECTED),
+            (7, "wpa_state=SCANNING\n"),
+            (8, "wpa_state=SCANNING\n"),
+            (20, DISCONNECTED),
+        ],
+    )
+    .unwrap();
+    assert!(script.0.is_empty());
+}
+
+#[test]
+fn a_network_that_was_seen_is_never_asked_for_by_name() {
+    for seen in [HANDSHAKE, "wpa_state=ASSOCIATING\n"] {
+        let mut script = Script(VecDeque::new());
+        search(
+            &mut script,
+            &[(4, seen), (9, DISCONNECTED), (30, DISCONNECTED)],
+        )
+        .unwrap();
+    }
+}
+
 #[test]
 fn only_a_disabled_candidate_counts_as_rejected() {
     for (row, expected) in [
@@ -459,5 +505,21 @@ fn only_a_disabled_candidate_counts_as_rejected() {
     ] {
         let mut script = Script(VecDeque::from([listed(row)]));
         assert_eq!(disabled(&mut &mut script, 3).unwrap(), expected, "{row:?}");
+    }
+}
+
+#[test]
+fn a_rejected_request_for_the_name_search_ends_the_trial() {
+    for replies in [
+        vec![("SET_NETWORK 3 scan_ssid 1", Some(b"FAIL\n".to_vec()))],
+        vec![
+            ("SET_NETWORK 3 scan_ssid 1", Some(OK.to_vec())),
+            ("SELECT_NETWORK 3", Some(b"FAIL\n".to_vec())),
+        ],
+    ] {
+        let mut script = Script(VecDeque::from(replies));
+        let error = search(&mut script, &[(8, DISCONNECTED)]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(script.0.is_empty());
     }
 }
