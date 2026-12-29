@@ -15,7 +15,6 @@ WPA_PID=$RUN/wpa_supplicant.pid
 DHCP_PID=$RUN/udhcpc.pid
 CONNECT_PID=$RUN/connect.pid
 STATE=$RUN/recover.state
-RUNNING=$RUN/recover.run
 LOG=$RUN/recover.log
 BEAT=$RUN/recover.beat
 HOLD=$RUN/recover-hold
@@ -83,7 +82,7 @@ bounded() {
 		echo $! > "$base.pid"
 		wait $!
 		result=$?
-		[ -e "$base.pid" ] && echo "$result" > "$base.rc") 8>&- 9>&- > /dev/null 2>&1 &
+		[ -e "$base.pid" ] && echo "$result" > "$base.rc") 9>&- > /dev/null 2>&1 &
 	runner=$!
 	started=$(date +%s)
 	while [ ! -s "$base.rc" ]; do
@@ -880,40 +879,19 @@ beat() {
 	echo "$$ $(uptime_now)" > "$BEAT.new" && mv "$BEAT.new" "$BEAT"
 }
 
-check_and_wait() {
-	step
-	beat
-	sleep "$CHECK_SECONDS" 8>&-
-}
-
-keep_checking() {
-	while :; do
-		flock -n 8
-		check_and_wait
-	done
-}
-
 run() {
 	while :; do
-		keep_checking 8>> "$RUNNING"
-		check_and_wait
+		step
+		beat
+		sleep "$CHECK_SECONDS"
 	done
-}
-
-single_step() {
-	if ! flock -n 8; then
-		echo "The supervisor or another single step is running; nothing was checked or changed" >&2
-		return 1
-	fi
-	step
 }
 
 umask 077
 [ -d "$RUN" ] || mkdir -m 0700 "$RUN"
 case "$1" in
 run) run ;;
-step) single_step 8>> "$RUNNING" ;;
 diag) calls=0; diag ;;
 redact) redact ;;
-*) echo "Usage: $0 {run|step|diag|redact}"; exit 1 ;;
+*) echo "Usage: $0 {run|diag|redact}"; exit 1 ;;
 esac

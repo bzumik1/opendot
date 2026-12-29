@@ -24,11 +24,13 @@ make -s -j4 wpa_supplicant wpa_cli > /build/log || { tail /build/log; exit 1; }
 cp wpa_cli /build/
 cp wpa_supplicant /build/wpa'
 printf 'improv\n' >"$work/marker"
+sed 's/^run) run ;;$/*) step ;;/' buildroot/board/cannoli/rootfs-overlay/usr/sbin/opendot-wifi-recover >"$work/check"
+grep -qxF '*) step ;;' "$work/check"
 docker run --rm --network none --cap-drop ALL --cap-add NET_RAW --read-only --tmpfs /run --tmpfs /tmp \
     --tmpfs /data --tmpfs /etc/wpa_supplicant -v "$agent:/usr/bin/opendot-agent:ro" \
     --security-opt=no-new-privileges -v "$work/wpa:/wpa:ro" -v "$testbin:/test:ro" \
     -v "$work/wpa_cli:/usr/bin/wpa_cli:ro" \
-    -v "$PWD/buildroot/board/cannoli/rootfs-overlay/usr/sbin/opendot-wifi-recover:/recover:ro" \
+    -v "$work/check:/check:ro" \
     -v "$work/marker:/lab-marker:ro" "$image" sh -euc '
 mkdir -m 700 /run/client
 echo "ctrl_interface=/run/ctrl
@@ -66,14 +68,14 @@ for i in $(seq 1 100); do
     sleep 0.05
 done
 test -f /run/selected
-sh /recover step
+sh /check
 test -f /run/client/improv-restore
 kill -KILL "$trial"
 status=0
 wait "$trial" || status=$?
 test "$status" = 137
 wpa_cli -p /run/ctrl -i lo list_networks | grep -q "lab.*CURRENT"
-sh /recover step
+sh /check
 test ! -e /run/client/improv-restore
 test -f /run/client/improv-renew
 wpa_cli -p /run/ctrl -i lo list_networks > /run/restored
@@ -182,7 +184,7 @@ for EMPTY_PUBLICATION in 0 1; do
             [ ! -S /run/wpa_supplicant/lo ] || break
             sleep 0.05
         done
-        sh /recover step >/run/publication-recovery 2>&1 || { cat /run/publication-recovery; exit 1; }
+        sh /check >/run/publication-recovery 2>&1 || { cat /run/publication-recovery; exit 1; }
         test ! -e /run/wifi/improv-publish
         test ! -e /run/wifi/improv-restore
         test -f /run/wifi/improv-renew

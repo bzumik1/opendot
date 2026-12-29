@@ -209,7 +209,7 @@ with_step_env() {
 }
 
 run_step() {
-	with_step_env "$1" $SHELL_UNDER_TEST "$SCRIPT" step
+	with_step_env "$1" $SHELL_UNDER_TEST "$SINGLE"
 }
 
 supervise() {
@@ -229,38 +229,6 @@ supervised_check() {
 		echo $! > "$T/supervisor"
 	fi
 	timeout 60 cat "$T/checked" > /dev/null || check "the supervisor finishes its check" no yes
-}
-
-supervisor_pid() {
-	cut -d' ' -f1 "$T/run/recover.beat"
-}
-
-kill_supervisor() {
-	kill -9 "$(supervisor_pid)"
-	wait "$(cat "$T/supervisor")" 2> /dev/null
-	rm "$T/supervisor"
-}
-
-release_orphaned_sleep() {
-	tell_supervisor check
-}
-
-step_beside() {
-	echo "$1.42 9999.00" > "$T/proc/uptime"
-	run_step "$WORK/bin" 2> "$T/said"
-	step_rc=$?
-}
-
-seen_by_step() {
-	cat "$T/calls" "$T/run/recover.state" "$T/run/recover.log" | cksum
-}
-
-lock_state() {
-	if flock -n "$T/run/recover.run" true; then echo free; else echo held; fi
-}
-
-lock_files_of() {
-	find "/proc/$1/fd" -type l -exec readlink {} + 2> /dev/null | grep -cE '/run/recover\.(lock|run)$'
 }
 
 stop_supervisor() {
@@ -306,7 +274,7 @@ hold_at_gate() {
 }
 
 kill_step_at_handshake() {
-	with_step_env "$1" $SHELL_UNDER_TEST -c 'echo $$ > "$T/step.pid"; exec "$@"' sh $SHELL_UNDER_TEST "$SCRIPT" step 2> /dev/null &
+	with_step_env "$1" $SHELL_UNDER_TEST -c 'echo $$ > "$T/step.pid"; exec "$@"' sh $SHELL_UNDER_TEST "$SINGLE" 2> /dev/null &
 	launcher=$!
 	waited=0
 	while [ ! -e "$T/at_decision" ] && [ "$waited" -lt 100 ]; do
@@ -425,6 +393,9 @@ common_checks() {
 }
 
 stubs
+SINGLE=$WORK/opendot-wifi-recover
+sed 's/^run) run ;;$/*) step ;;/' "$SCRIPT" > "$SINGLE"
+grep -qxF '*) step ;;' "$SINGLE" || exit 1
 
 CASE=healthy
 setup
@@ -1223,139 +1194,47 @@ run_until 8215 9145
 check "one restart after 3900 s with the new supervisor" "$(count '^wpa_supplicant ') $(count '^kill ')" "1 1"
 common_checks
 
-CASE=single-step-beside-the-supervisor
-setup
-supervise
-at 100
-touch "$T/wpa/hung"
-run_until 115 4270
-check "nothing stopped yet" "$(count '^wpa_supplicant ') $(count '^kill ')" "0 0"
-rm "$T/wpa/hung"
-echo SCANNING > "$T/wpa/state"
-before=$(seen_by_step)
-step_beside 4285
-check "the step is refused" "$step_rc" 1
-check "the step says why" "$(grep -c '^The supervisor .* is running; nothing was checked or changed$' "$T/said")" 1
-check "the step asks nothing and changes nothing" "$(seen_by_step)" "$before"
-at 4300
-check "the supervisor gets the answer itself" "$(logged 'state no-association')" 1
-touch "$T/wpa/hung"
-run_until 4315 8185
-check "nothing before 3900 s of new silence" "$(count '^wpa_supplicant ') $(count '^kill ')" "0 0"
-run_until 8215 9145
-check "one restart after them" "$(count '^wpa_supplicant ') $(count '^kill ')" "1 1"
-common_checks
-
-CASE=single-steps-during-a-silence
-setup
-supervise
-at 100
-touch "$T/wpa/hung"
-for part in 0 1 2; do
-	run_until $((115 + part * 3000)) $((3055 + part * 3000)) 60
-	step_beside $((3085 + part * 3000))
-	check "step $part is refused" "$step_rc" 1
-	[ "$part" = 0 ] && check "nothing stopped before 3900 s" "$(count '^wpa_supplicant ') $(count '^kill ')" "0 0"
-done
-check "one restart in spite of the steps" "$(count '^wpa_supplicant ') $(count '^kill ')" "1 1"
-check_le "at the first due time after 3900 s" "$(logged_at 'restarted wpa_supplicant')" 4915
-common_checks
-
-for unusable in recover.run recover.single; do
-	CASE=supervisor-with-unusable-$unusable
+for held in 45 300; do
+	CASE=improv-holds-the-lock-for-$held-s
 	setup
 	supervise
-	: > "$T/run/$unusable"
-	chmod 000 "$T/run/$unusable"
-	at 100 2> /dev/null
-	check "the supervisor checks" "$(cut -d' ' -f2 "$T/run/recover.beat")" 100
+	at 100
 	touch "$T/wpa/hung"
-	run_until 115 9115 60
-	check "one restart" "$(count '^wpa_supplicant ') $(count '^kill ')" "1 1"
-	before=$(seen_by_step)
-	step_beside 9130
-	check "a step does not run beside it" "$((step_rc != 0)) $(seen_by_step)" "1 $before"
-	check "the step says why" "$(($(wc -c < "$T/said") > 0))" 1
-	chmod 600 "$T/run/$unusable"
-	at 9145
-	check "the supervisor holds the lock once it can" "$(lock_state)" held
+	run_until 115 1990
+	exec 8>> "$T/run/recover.lock"
+	flock -n 8
+	calls_before=$(grep -vc "^sleep " "$T/calls")
+	run_until 2005 $((2005 + held)) 15
+	check "nothing is asked meanwhile" "$(grep -vc "^sleep " "$T/calls")" "$calls_before"
+	flock -u 8
+	exec 8>&-
+	run_until $((2020 + held)) 9100 15
+	check "one restart in spite of it" "$(count '^wpa_supplicant ') $(count '^kill ')" "1 1"
+	[ "$held" = 45 ] && latest=4330 || latest=7030
+	check_le "at the first due time after 3900 s of silence" "$(logged_at 'restarted wpa_supplicant')" "$latest"
 	common_checks
 done
 
-CASE=children-hold-no-lock
+CASE=no-single-check-in-the-installed-script
 setup
-supervise
-for program in start down; do
-	hook $program "'$REAL_SLEEP' 300 > /dev/null 2>&1 & echo \$! >> '$T/children'"
-done
-echo '. "$T/../link_down"' >> "$T/hook_down"
-at 600
-scans_stuck
-run_until 615 1500
-leftovers=$(cat "$T/children")
-check "wpa_supplicant and ip left processes behind" "$(count '^wpa_supplicant ') $(($(count '^ip link set wlan0 down') > 0))" "1 1"
-check "the supervisor holds the lock" "$(lock_state) $(lock_files_of "$(supervisor_pid)")" "held 1"
-for child in $leftovers; do
-	check "a process left behind runs without the locks" "$(kill -0 "$child" && lock_files_of "$child")" 0
-done
-first_pid=$(supervisor_pid)
-kill_supervisor
-check "the lock is free at once" "$(lock_state)" free
-release_orphaned_sleep
-at 1515
-check "a new supervisor checks at once" "$(cut -d' ' -f2 "$T/run/recover.beat") $([ "$(supervisor_pid)" != "$first_pid" ] && echo new)" "1515 new"
-check "it holds the lock" "$(lock_state) $(lock_files_of "$(supervisor_pid)")" "held 1"
-for child in $leftovers; do kill "$child"; done
-common_checks
-
-CASE=supervisor-started-while-the-lock-is-held
-setup
-supervise
-exec 8>> "$T/run/recover.run"
-flock -n 8
-at 100
-touch "$T/wpa/hung"
-run_until 115 6115 60
-check "it checks and restarts without the lock" "$(cut -d' ' -f2 "$T/run/recover.beat") $(count '^wpa_supplicant ')" "6115 1"
-check "it does not hold the lock" "$(flock -u 8; lock_state)" free
-at 6130
-check "it takes the lock once that is free" "$(lock_state)" held
-exec 8>&-
-common_checks
-
-CASE=single-step-without-the-supervisor
-setup
-exec 8>> "$T/run/recover.run"
-flock -n 8
-step_beside 100
-check "refused beside another single step" "$step_rc $(cat "$T/calls" | wc -l | tr -d ' ')" "1 0"
-flock -u 8
-exec 8>&-
-step_beside 115
-check "it runs alone" "$step_rc $(($(count '^wpa_cli') > 0)) $(wc -c < "$T/said" | tr -d ' ')" "0 1 0"
-check "it leaves the lock free" "$(lock_state)" free
-common_checks
-
-CASE=single-steps-know-no-silence
-setup
-at 100
-touch "$T/wpa/hung"
-run_until 115 6000 60
-check "no restart without the comparison" "$(count '^wpa_supplicant ') $(count '^kill ')" "0 0"
-common_checks
+at_start=$(find "$T/run" | sort)
+with_step_env "$WORK/bin" $SHELL_UNDER_TEST "$SCRIPT" step > "$T/said"
+check "refused" "$?" 1
+check "the usage names no such command" "$(grep -c 'step' "$T/said") $(grep -c '^Usage: ' "$T/said")" "0 1"
+check "nothing asked, nothing written" "$(wc -c < "$T/calls" | tr -d ' ') $(find "$T/run" | sort)" "0 $at_start"
 
 CASE=half-written-state
 setup
 at 600
 scans_stuck
 run_until 615 1185
-good=$SCRIPT
-SCRIPT=$T/faulty
+good=$SINGLE
+SINGLE=$T/faulty
 {
 	head -n 1 "$good"
 	printf 'echo() {\n\tcase "$1" in boot_restarts=*) [ ! -e "$T/echo_fails" ] || return 1 ;; esac\n\tcommand echo "$@"\n}\n'
 	tail -n +2 "$good"
-} > "$SCRIPT"
+} > "$SINGLE"
 touch "$T/echo_fails"
 state_sum=$(cksum < "$T/run/recover.state")
 at 1215
@@ -1365,7 +1244,7 @@ check "the last complete state stays" "$(cksum < "$T/run/recover.state")" "$stat
 rm "$T/echo_fails"
 at 1245
 check "restart once every line can be written" "$(count '^wpa_supplicant ')" 1
-SCRIPT=$good
+SINGLE=$good
 common_checks
 
 for used in 0 1; do
