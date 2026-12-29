@@ -12,6 +12,7 @@ export interface KnownEcho extends Backup {
   rules: Plan
   wire: Backup
   volumes: Record<string, string>
+  loaders: Record<'uboot_a' | 'uboot_b', Bytes>
   fingerprint: string
 }
 
@@ -40,6 +41,8 @@ const fixed = (value: string): Bytes => {
   return out
 }
 
+const lebsOf = (name: string): number => plan.volumes.find((volume) => volume.name === name)?.lebs as number
+
 const identityOf = (address: string): Bytes => {
   const length = new Uint8Array(4)
   view(length).setUint32(0, address.length, true)
@@ -66,21 +69,22 @@ const flashBlock = ({ volume, lnum, data, sqnum, torn }: Copy): Uint8Array => {
   return out
 }
 
-const volumeSha = (copies: Copy[], name: string): string => {
-  const lebs = plan.volumes.find((volume) => volume.name === name)?.lebs as number
-  return sha(concat(...Array.from({ length: lebs }, (_, lnum) => {
+const volumeData = (copies: Copy[], name: string): Bytes => {
+  return concat(...Array.from({ length: lebsOf(name) }, (_, lnum) => {
     const data = padded(LEB)
     const held = copies.find((copy) => copy.volume === name && copy.lnum === lnum)
     if (held) data.set(held.data)
     return data
-  })))
+  }))
 }
+
+const volumeSha = (copies: Copy[], name: string): string => sha(volumeData(copies, name))
 
 export const knownEcho = ({ address = '020000000001', system = 0x63, second = false }: Options = {}): KnownEcho => {
   const copies: Copy[] = [
     { volume: 'layout', lnum: 0, data: volumeTable(), sqnum: 1n },
     { volume: 'layout', lnum: 1, data: volumeTable(), sqnum: 2n },
-    ...content(address, system).map(([volume, lnum, data], i) => ({ volume, lnum, data, sqnum: BigInt(100 + i) })),
+    ...content(address, system).map(([volume, lnum, data], i) => ({ volume, lnum: Math.min(lnum, lebsOf(volume) - 1), data, sqnum: BigInt(100 + i) })),
   ]
   const blocks = second
     ? [...copies, { ...(copies.find((copy) => copy.volume === 'boot_a') as Copy), sqnum: 1000n, torn: true }]
@@ -114,19 +118,216 @@ export const knownEcho = ({ address = '020000000001', system = 0x63, second = fa
       },
     },
     volumes: Object.fromEntries(plan.writable.map((name) => [name, volumeSha(copies, name)])),
+    loaders: { uboot_a: volumeData(copies, 'uboot_a'), uboot_b: volumeData(copies, 'uboot_b') },
     fingerprint: volumeSha(copies, 'idme_nand'),
   }
 }
 
+export const SAYS = 'opendot-flash: '
+
+const FACTORY_SYSTEMS = ['system_b', 'boot_b', 'system_a', 'boot_a', 'cache']
+const LIST_NAMES = [...FACTORY_SYSTEMS, 'uboot_a', 'uboot_b']
+
+export interface Job {
+  code: number | null
+  lines: string[]
+}
+
+export interface EchoState {
+  boot: string
+  code: number
+  attached: boolean
+  confirmed: string | null
+  rolling: string | null
+  job: 'none' | 'running'
+  unit: string
+  volumes: Record<string, string>
+  marks: Record<string, [number, number]>
+  record: string
+  sound: { uboot_a: boolean; uboot_b: boolean }
+  files: Map<string, Bytes>
+  wrong: (job: Job, args: string[]) => Job
+}
+
+class Refused extends Error {
+  readonly kind: 'REFUSED' | 'FAILED'
+  constructor(kind: 'REFUSED' | 'FAILED', message: string) {
+    super(message)
+    this.kind = kind
+  }
+}
+
+const die = (message: string): never => {
+  throw new Refused('REFUSED', message)
+}
+
+const broken = (message: string): never => {
+  throw new Refused('FAILED', message)
+}
+
+const unitLine = (unit: string): string => sha(utf8(`${sha(utf8(`opendot-save ${unit}`))}\n`))
+
 export const knownSoft = (echo: KnownEcho) => {
   const soft = softEcho(echo.wire)
-  const state = { boot: BOOT, code: 0 }
+  const state: EchoState = {
+    boot: BOOT,
+    code: 0,
+    attached: false,
+    confirmed: null,
+    rolling: null,
+    job: 'none',
+    unit: echo.fingerprint,
+    volumes: { ...echo.volumes },
+    marks: {},
+    record: 'cache: no valid record, U-Boot starts slot a',
+    sound: { uboot_a: true, uboot_b: true },
+    files: new Map(),
+    wrong: (job) => job,
+  }
+
+  const capacity = (name: string): number => (plan.volumes.find((volume) => volume.name === name) ?? die(`there is no volume ${name}`)).lebs * LEB
+
+  const attached = (): void => {
+    if (!state.attached) die('ubi0 is not attached, run: opendot-flash attach')
+  }
+
+  const confirmed = (): void => {
+    if (state.confirmed === null) die('the unit is not confirmed, detach and run: opendot-flash attach UNIT_SHA256')
+    if (state.confirmed !== state.unit) die('this is not the unit that was confirmed at attach')
+  }
+
+  const status = (): string[] => [
+    'MTD flags 0x0 for mtd0 to mtd6 and 0x400 for mtd7, no write guard',
+    'ubi0: 2027 blocks, 0 bad, ro_mode 0',
+    ...plan.volumes.map(({ id, name }) => `volume ${id} ${name} upd_marker ${state.marks[name]?.[0] ?? 0} corrupted ${state.marks[name]?.[1] ?? 0}`),
+    `unit ${state.unit}`,
+    state.record,
+  ]
+
+  const clean = (name: string): boolean => !state.marks[name]?.some((mark) => mark !== 0)
+
+  const written = (name: string, sum: string): string => {
+    state.volumes[name] = sum
+    return `VERIFIED ${name} ${capacity(name)} bytes ${sum}, upd_marker 0, corrupted 0`
+  }
+
+  const factory = (path: string, sum: string): string[] => {
+    if (state.rolling !== null) die(`a rollback is already in progress, the next step is ${state.rolling}`)
+    attached()
+    confirmed()
+    const file = state.files.get(path) ?? die(`${path} is not a regular file`)
+    if (sha(file) !== sum) die(`${path} does not have the expected SHA-256`)
+    const rows = new TextDecoder().decode(file).split('\n').slice(0, -1)
+    if (rows.length !== 8) die(`${path} is not the list of a whole save, save again without naming volumes`)
+    const listed = (name: string): string => {
+      const found = rows.filter((row) => row.slice(64) === `  ${name}` && /^[0-9a-f]{64}$/.test(row.slice(0, 64)))
+      if (found.length !== 1) die(`${path} has no single line for ${name}`)
+      return (found[0] as string).slice(0, 64)
+    }
+    for (const name of LIST_NAMES) listed(`${name}.bin`)
+    if (listed('unit') !== unitLine(state.unit)) die(`${path} was saved on another unit`)
+    const beside = path.slice(0, path.lastIndexOf('/'))
+    for (const name of ['uboot_a', 'uboot_b']) {
+      const data = state.files.get(`${beside}/${name}.bin`) ?? die(`${beside}/${name}.bin is not a regular file`)
+      if (data.length !== capacity(name) || sha(data) !== listed(`${name}.bin`)) die(`${beside}/${name}.bin does not have the SHA-256 that the list has for ${name}`)
+    }
+    const order = !state.sound.uboot_a && state.sound.uboot_b ? ['uboot_a', 'uboot_b'] : ['uboot_b', 'uboot_a']
+    const unsound = !state.sound.uboot_a && !state.sound.uboot_b
+      ? ['neither uboot_a nor uboot_b is known to be sound, do not start from the NAND before the loader steps']
+      : []
+    state.rolling = 'system_b factory'
+    return [
+      ...unsound,
+      `factory rollback order: system_b, boot_b, system_a, boot_a, the saved cache, ${order.join(', ')}, userdata`,
+      'every volume gets its saved content back as it is, no slot has to stay bootable',
+    ]
+  }
+
+  const flash = ([command = '', ...args]: string[]): string[] => {
+    const [first = '', second = '', third = '', fourth = ''] = args
+    if (command === 'attach') {
+      const was = state.attached
+      state.attached = true
+      state.confirmed = null
+      if (first !== '' && first !== state.unit) {
+        state.attached = was
+        broken(`this is another unit, its fingerprint is ${state.unit}; ${was ? 'UBI stays attached' : 'UBI was attached for this check, which may move or erase blocks, and is detached again'}`)
+      }
+      state.confirmed = first === '' ? null : first
+      return [...status(), ...(state.confirmed === null ? ['the unit is not confirmed, nothing can be written'] : [])]
+    }
+    if (command === 'status') {
+      attached()
+      return status()
+    }
+    if (command === 'verify') {
+      attached()
+      if (Number(second) > capacity(first)) die(`${first} has only ${capacity(first)} bytes`)
+      if (Number(second) !== capacity(first) || !clean(first) || state.volumes[first] !== third) broken(`${first} does not hold this content, or its upd_marker is not 0`)
+      return [`VERIFIED ${first} ${second} bytes ${third}, upd_marker 0, corrupted 0`]
+    }
+    if (command === 'rollback' && first === 'factory') return factory(second, third)
+    if (command === 'detach') {
+      state.attached = false
+      state.confirmed = null
+      return ['ubi0 is detached; go on with block status for a bench check, or end the session with: reboot -f, then cut the power for 10 s']
+    }
+    if (command === 'write') {
+      attached()
+      confirmed()
+      return [written(first, third)]
+    }
+    if (command === 'provision') {
+      attached()
+      confirmed()
+      return ['VERIFIED userdata/opendot restored, techo5-linux unchanged']
+    }
+    if (command === 'write-pair') {
+      attached()
+      confirmed()
+      written('uboot_a', second)
+      written('uboot_b', fourth)
+      return [`VERIFIED PAIR uboot_a ${second} uboot_b ${fourth}, one build for both slots`]
+    }
+    return die(`unknown command ${command}`)
+  }
+
+  const run = (args: string[]): Job => {
+    try {
+      return { code: state.code, lines: flash(args).map((line) => `${SAYS}${line}`) }
+    } catch (error) {
+      if (!(error instanceof Refused)) throw error
+      return { code: 1, lines: [`${SAYS}${error.kind}: ${error.message}`] }
+    }
+  }
+
+  let done: Job = { code: 0, lines: [] }
   soft.answer = (command, lines) => {
-    if (command.name === 'hello') return [`OK boot=${state.boot} mem=100000 flash=x attached=0 rolling=none job=none`]
-    if (command.name === 'flash') return ['OK']
-    if (command.name === 'poll') return [`OK done ${state.code} 0`]
-    if (command.name === 'log') return [`OK 0 ${sha(new Uint8Array(0))}`]
+    if (command.name === 'hello') {
+      const rolling = state.rolling === null ? 'none' : state.rolling.replaceAll(' ', '+')
+      return [`OK boot=${state.boot} mem=100000 flash=x attached=${state.attached ? 1 : 0} rolling=${rolling} job=${state.job}`]
+    }
+    if (command.name === 'flash') {
+      const args = command.words.slice(1)
+      done = state.wrong(run(args), args)
+      soft.log = utf8(done.lines.map((line) => `${line}\n`).join(''))
+      return ['OK']
+    }
+    if (command.name === 'poll') return [`OK done ${done.code ?? '-'} ${soft.log.length}`]
+    if (command.name === 'log') return [`OK ${soft.log.length} ${sha(soft.log)}`]
     return lines
   }
-  return { soft, state }
+
+  const restart = (boot: string): void => {
+    Object.assign(state, { boot, attached: false, confirmed: null, rolling: null })
+    state.files.clear()
+  }
+
+  const upload = async (list: Bytes): Promise<string> => {
+    state.files.set('/run/od1/files/factory/sums', list)
+    for (const name of ['uboot_a', 'uboot_b'] as const) state.files.set(`/run/od1/files/factory/${name}.bin`, echo.loaders[name])
+    return '/run/od1/files/factory/sums'
+  }
+
+  return { soft, state, restart, upload }
 }

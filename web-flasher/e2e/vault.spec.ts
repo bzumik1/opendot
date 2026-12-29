@@ -190,6 +190,7 @@ test.describe('the gate', () => {
   const saving = async (page: Page, path: string): Promise<Buffer> => {
     const download = page.waitForEvent('download')
     await passed(page, 'prepare')
+    expect((await download).suggestedFilename()).toMatch(/^opendot-zaloha-\d{4}-\d{2}-\d{2}\.tar$/)
     await (await download).saveAs(path)
     return readFileSync(path)
   }

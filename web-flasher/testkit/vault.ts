@@ -16,12 +16,14 @@ export interface Command {
 
 export interface SoftEcho {
   od: Od1
+  port: Port
   mtds: Manifest['mtds']
   asked: Command[]
   count(name: string, path?: string): number
   before: (command: Command) => unknown
   answer: (command: Command, lines: string[]) => string[]
   reading: (command: Command, data: Bytes, ecc: number[]) => { data: Bytes; ecc: number[] }
+  log: Bytes
   unplug(): void
 }
 
@@ -44,22 +46,28 @@ export const softEcho = (backup: Backup = backupOf(), mtds = backup.manifest.mtd
       return [...mtds.map((mtd) => `MTD ${mtd.index} ${mtd.size} ${mtd.erase} ${mtd.write} ${mtd.oob} ${flags(mtd.index)} ${mtd.name}`), 'OK']
     }
     if (name === 'nand') {
-      const part = backup.manifest.parts.find((entry) => partPath(entry) === command.path)
+      const [, mtd, offset, length] = words.map(Number) as [number, number, number, number]
+      const part = backup.manifest.parts.find((entry) => entry.mtd === mtd && offset >= entry.offset && offset + length <= entry.offset + entry.length)
       if (!part) return ['ERR E_ARGS mtd']
-      const read = echo.reading(command, backup.pieces.get(command.path) as Bytes, part.ecc)
+      const scale = part.bytes / part.length
+      const from = (offset - part.offset) * scale
+      const whole = backup.pieces.get(partPath(part)) as Bytes
+      const data = length === part.length ? whole : whole.subarray(from, from + length * scale)
+      const read = echo.reading(command, data, part.ecc.filter((at) => at >= offset && at < offset + length))
       chunk = read.data
       return [...read.ecc.map((at) => `ECC 0x${at.toString(16).padStart(8, '0')}`), `OK ${chunk.length} ${sha(chunk)}`]
     }
     if (name === 'get') {
       const [, , offset, length] = words
-      const data = chunk.subarray(Number(offset), Number(offset) + Number(length))
+      const data = (words[1] === 'log' ? echo.log : chunk).subarray(Number(offset), Number(offset) + Number(length))
       return [`DATA ${data.length} ${sha(data)}`, ...(base64(data).match(/.{1,4096}/g) ?? []).map((line) => `:${line}`), 'OK']
     }
     return ['OK']
   }
 
   const port: Port = {
-    send: async (data) => {
+    send: async (data, ready) => {
+      ready?.()
       for (const line of new TextDecoder().decode(data).split('\n')) {
         const sync = /echo OD1B''([0-9a-f]+)$/.exec(line)
         if (sync) queueMicrotask(() => say(`OD1B${sync[1]}`))
@@ -89,12 +97,14 @@ export const softEcho = (backup: Backup = backupOf(), mtds = backup.manifest.mtd
 
   const echo: SoftEcho = {
     od: new Od1(port, { idle: 30000 }),
+    port,
     mtds,
     asked,
     count: (name, path) => asked.filter((command) => command.name === name && (path === undefined || command.path === path)).length,
     before: () => {},
     answer: (_, lines) => lines,
     reading: (_, data, ecc) => ({ data, ecc }),
+    log: new Uint8Array(0),
     unplug: () => {
       dead = true
       lost()

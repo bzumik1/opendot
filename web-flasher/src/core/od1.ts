@@ -5,7 +5,7 @@ import { prefixDigest, READ_LIMIT, type Source } from './store'
 import { LinkLost, Stop } from './stop'
 
 export interface Port {
-  send(data: Uint8Array): Promise<void>
+  send(data: Uint8Array, ready?: () => void): Promise<void>
   onData(listener: (data: Uint8Array) => void): void
   onLost(listener: () => void): void
   close(): Promise<void>
@@ -130,21 +130,31 @@ export class Od1 {
     }
   }
 
-  private async send(data: Uint8Array): Promise<void> {
+  private async send(data: Uint8Array, ready?: () => void): Promise<void> {
     if (this.lost) throw new LinkLost()
+    let refused = false
+    const check = ready && ((): void => {
+      try {
+        ready()
+      } catch (error) {
+        refused = true
+        throw error
+      }
+    })
     try {
-      await this.port.send(data)
-    } catch {
+      await this.port.send(data, check)
+    } catch (error) {
+      if (refused) throw error
       this.lost = true
       throw new LinkLost()
     }
   }
 
-  private async type(command: string): Promise<void> {
+  private async type(command: string, ready?: () => void): Promise<void> {
     if (command.length >= LINE || /[^\x20-\x7e]/.test(command)) {
       throw new Stop('E_LINE', `A command line for the Echo has ${command.length + 1} bytes, the limit is ${LINE}.`)
     }
-    await this.send(utf8(`${command}\n`))
+    await this.send(utf8(`${command}\n`), ready)
   }
 
   private async until(marker: string, idle?: number): Promise<string> {
@@ -204,12 +214,12 @@ export class Od1 {
     return hello
   }
 
-  private async request(words: (string | number)[], idle?: number): Promise<{ mark: string; next: () => Promise<string[]> }> {
+  private async request(words: (string | number)[], idle?: number, ready?: () => void): Promise<{ mark: string; next: () => Promise<string[]> }> {
     const mark = nonce()
     const args = words.map(String)
     if (args.some((word) => !/^[A-Za-z0-9_./-]+$/.test(word))) throw new Stop('E_ARGS', 'A command holds an unexpected character.')
     const joined = args.join(' ')
-    await this.type(`sh ${this.dir}/od1.sh ${mark} ${sha(utf8(joined)).slice(0, 8)} ${joined}`)
+    await this.type(`sh ${this.dir}/od1.sh ${mark} ${sha(utf8(joined)).slice(0, 8)} ${joined}`, ready)
     return {
       mark,
       next: async () => {
@@ -431,11 +441,11 @@ export class Od1 {
     return { code, lines }
   }
 
-  async flash(args: string[], onLine?: (line: string) => void, ready: () => void = () => {}): Promise<Outcome> {
-    if ((await this.hello()).job !== 'none') throw new Stop('E_BUSY', 'The Echo still works on the last command.')
-    ready()
+  async flash(args: string[], onLine?: (line: string) => void, ready?: (boot: string) => void): Promise<Outcome> {
+    const { job, boot } = await this.hello()
+    if (job !== 'none') throw new Stop('E_BUSY', 'The Echo still works on the last command.')
     try {
-      await (await this.request(['flash', ...args])).next()
+      await (await this.request(['flash', ...args], undefined, ready && (() => ready(boot)))).next()
     } catch (error) {
       if (!(error instanceof Failed) || error.code !== 'E_TIMEOUT') throw error
       await this.sync()

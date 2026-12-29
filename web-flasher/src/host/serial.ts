@@ -71,19 +71,21 @@ export const openPort = async (serial: Serial, port: SerialPort): Promise<Port> 
     markLost()
   })()
   return {
-    send: async (data) => {
+    send: async (data, ready) => {
       if (lost || closing) throw new Stop('E_LINK', 'The serial connection to the Echo was lost.')
       if (!port.writable) throw new Stop('E_LINK', 'The serial connection to the Echo was lost.')
-      writer ??= port.writable.getWriter()
+      const out = (writer ??= port.writable.getWriter())
+      const broke = (): never => {
+        markLost()
+        throw new Stop('E_LINK', 'The serial connection to the Echo was lost.')
+      }
       sending += 1
       try {
         for (let at = 0; at < data.length; at += CHUNK) {
-          await writer.ready
-          await writer.write(data.subarray(at, at + CHUNK))
+          await out.ready.catch(broke)
+          ready?.()
+          await out.write(data.subarray(at, at + CHUNK)).catch(broke)
         }
-      } catch {
-        markLost()
-        throw new Stop('E_LINK', 'The serial connection to the Echo was lost.')
       } finally {
         sending -= 1
       }

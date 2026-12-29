@@ -1,9 +1,10 @@
-import type { Accepted, Phase, Recognised } from '../../src/core/gate'
+import type { Accepted, Chosen, Phase, Recognised } from '../../src/core/gate'
+import { chosenFile } from '../../src/host/chosen'
 import type { LockEnvironment } from '../../src/host/guard'
 import { openSession, type Session } from '../../src/host/session'
 import { signedRelease, unitFiles } from '../../testkit/archive'
 import { knownEcho, knownSoft } from '../../testkit/known-echo'
-import { BOOT, OTHER_BOOT, releaseFiles } from '../../testkit/vault'
+import { OTHER_BOOT, releaseFiles } from '../../testkit/vault'
 
 export type Outcome = { ok: true } | { ok: false; code: string; message: string }
 
@@ -18,16 +19,26 @@ export interface Lab {
   flashed(): string[]
 }
 
-const ORDER = 'opendot-flash: factory rollback order: system_b, boot_b, system_a, boot_a, the saved cache, uboot_b, uboot_a, userdata'
-
 const echo = knownEcho()
 const signature = signedRelease()
-const { soft, state } = knownSoft(echo)
+const { soft, restart, upload } = knownSoft(echo)
 let session: Session
 let recognised: Recognised
 let accepted: Accepted
+let picked: Chosen
 
 const element = <T extends Element>(id: string): T => document.querySelector(id) as T
+
+const download = (file: Blob, name: string): void => {
+  const link = element<HTMLAnchorElement>('#save')
+  link.href = URL.createObjectURL(file)
+  link.download = name
+  link.click()
+}
+
+element<HTMLInputElement>('#chosen').addEventListener('change', (event) => {
+  picked = chosenFile(event)
+})
 
 const tried = async (work: () => Promise<unknown>): Promise<Outcome> => {
   try {
@@ -43,30 +54,24 @@ const read = () => session.read({ signed: signature.signed, open: releaseFiles(s
 
 const lab: Lab = {
   open: () => tried(async () => {
-    session = await openSession(window as unknown as LockEnvironment, { rules: echo.rules })
+    session = await openSession(window as unknown as LockEnvironment, { rules: echo.rules, download })
     await session.connect(soft.od)
   }),
   read: () => tried(read),
   prepare: () => tried(async () => {
     recognised = await session.recognise(await session.check(await read()))
-    const link = element<HTMLAnchorElement>('#save')
-    link.href = URL.createObjectURL(await session.saved(recognised))
-    link.download = 'backup.tar'
-    link.click()
+    await session.save(recognised)
   }),
   choose: () => tried(async () => {
-    accepted = await session.accept(recognised, element<HTMLInputElement>('#chosen').files?.[0] as File)
+    accepted = await session.accept(recognised, picked)
   }),
   attach: () => tried(() => session.echo.attach(accepted)),
   write: () => tried(async () => {
-    state.boot = OTHER_BOOT
+    await session.acceptWayBack(accepted, upload)
+    restart(OTHER_BOOT)
     await session.connect(soft.od)
-    const permit = await session.permit(accepted, async () => ({
-      attach: { unit: echo.fingerprint, boot: BOOT },
-      volumes: echo.volumes,
-      acceptance: { code: 0, lines: [ORDER] },
-      restart: { boot: OTHER_BOOT, fromFlash: false },
-    }))
+    await session.echo.attach(accepted)
+    const permit = await session.permit(accepted, false)
     await session.echo.write(permit, 'system_b', 'image', 'a'.repeat(64))
   }),
   phase: () => session.phase(),
