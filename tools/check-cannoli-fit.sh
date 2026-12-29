@@ -124,6 +124,7 @@ total=$((0x$(hex -j4 -N4 "$fit")))
 children / "configurations images"
 properties / "$(words timestamp description '#address-cells')"
 cell / '#address-cells' 00000001
+[ "$(prop / timestamp | wc -c | tr -d ' ')" = 4 ] || fail "/ timestamp is not one cell"
 properties /images ""
 children /images "fdt-1 kernel-1"
 properties /images/kernel-1 "$(words description data type arch os compression load entry)"

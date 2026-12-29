@@ -215,6 +215,44 @@ refused() {
 	rm -f "$o/boot.itb"
 }
 
+echo "# fit-key.sh"
+fit_key="$repo/tools/fit-key.sh"
+no_key() {
+	what=$1
+	expect=$2
+	dir=$3
+	shift 3
+	if "$@" >"$log" 2>&1; then
+		not_ok "$what" "accepted: $(cat "$log")"
+	elif ! grep -q "$expect" "$log"; then
+		not_ok "$what" "$(tail -5 "$log")"
+	else
+		is "$what; nothing is written" "" "$(find "$dir" ! -type d ! -type l)"
+	fi
+}
+modulus=$(openssl rsa -noout -modulus -in "$private/plain/$name.key" | sed 's/^Modulus=//' | tr 'A-F' 'a-f')
+is "the fingerprint is the SHA-256 of the key's modulus" "$(printf '%s' "$modulus" | sha256sum | cut -d' ' -f1)" \
+	"$("$fit_key" fingerprint "$private/plain/$name.crt")"
+is "only the pair is left" "$name.crt $name.key" "$(ls -A "$private/plain" | sort | tr '\n' ' ' | sed 's/ $//')"
+mkdir "$private/fk" "$private/fk/none" "$private/fk/link" "$private/fk/req" "$private/fk/repo" "$private/fk/repo/tools" "$private/fk/repo/keys"
+echo damaged >"$private/fk/damaged.crt"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -days 1 -subj /CN=ec -keyout "$private/fk/ec.key" -out "$private/fk/ec.crt" 2>"$log"
+no_key "no fingerprint of a damaged certificate" "cannot read the certificate" "$private/fk/none" "$fit_key" fingerprint "$private/fk/damaged.crt"
+no_key "no fingerprint of an EC key" "no RSA key" "$private/fk/none" "$fit_key" fingerprint "$private/fk/ec.crt"
+no_key "no fingerprint of an RSA-2048 key" "no RSA-4096 key" "$private/fk/none" "$fit_key" fingerprint "$private/small/$name.crt"
+ln -s "$private/fk/none/elsewhere" "$private/fk/link/$name.key"
+no_key "a key name that is a dangling link" "exists, not overwriting" "$private/fk/link" "$fit_key" new "$private/fk/link" "$name" --temporary
+is "nothing is written through the link" "" "$(ls -A "$private/fk/none")"
+cp "$fit_key" "$private/fk/repo/tools/"
+ln -s "$private/fk/repo/keys" "$private/fk/keys"
+no_key "a link into the repository" "is inside the repository" "$private/fk/repo/keys" \
+	"$private/fk/repo/tools/fit-key.sh" new "$private/fk/keys" "$name" --temporary
+printf '#!/bin/sh\n[ "$1" != req ] || { echo "no certificate" >&2; exit 1; }\nexec openssl "$@"\n' >"$wrappers/no-req"
+chmod +x "$wrappers/no-req"
+no_key "openssl makes no certificate" "no certificate" "$private/fk/req" env OPENSSL="$wrappers/no-req" "$fit_key" new "$private/fk/req" "$name" --temporary
+is "no temporary directory is left" "" "$(ls -A "$private/fk/req")"
+rm -r "$private/fk"
+
 echo "# the checks of this test see a key"
 cp "$private/plain/$name.key" "$tmp/copy"
 is "a key in a file is found" "$tmp/copy" "$(on_disk)"
