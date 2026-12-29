@@ -161,12 +161,19 @@ def open_files(process):
     raise SystemExit(f"FAIL: the open files of {process.name} never stayed the same during a look")
 
 
+def owns_ring(process):
+    for _ in range(100):
+        if b"simulated-ring-owner" in (process / "cmdline").read_bytes().split(b"\0"):
+            return True
+        time.sleep(0.01)
+    return False
+
+
 def no_hardware(agent):
     parent = pathlib.Path(f"/proc/{agent.process.process.pid}")
     children = [pathlib.Path("/proc") / pid for path in (parent / "task").glob("*/children")
                 for pid in path.read_text().split()]
-    check(len(children) == 1 and b"simulated-ring-owner" in (children[0] / "cmdline").read_bytes().split(b"\0"),
-          "the panel has an independent ring owner")
+    check(len(children) == 1 and owns_ring(children[0]), "the panel has an independent ring owner")
     for process in [parent, *children]:
         files = open_files(process)
         check(files and not any(name.startswith(HARDWARE) for name in files),
