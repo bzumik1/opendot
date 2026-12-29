@@ -1190,7 +1190,7 @@ pub mod tests {
         assert_eq!(speech.played(), None, "{stage}");
         ring(&alarm.timers);
         let due = due_pass(&alarm.timers, None);
-        alarm.pass_after_due(due, stage);
+        alarm.pass_after_due(0, due, stage);
         assert_eq!(speech.played(), Some(false), "{stage}");
     }
 

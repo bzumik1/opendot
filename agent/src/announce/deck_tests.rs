@@ -637,14 +637,18 @@ fn only_a_finished_timer_interrupts_media_and_the_media_goes_on_after_it() {
     rig.sounds(9_600);
     for sound in [Sound::Ack, Sound::Started, Sound::Cancelled] {
         assert_eq!(
-            rig.player.chime(sound, false, false),
+            rig.player
+                .chime(sound, false, false)
+                .map_err(|refusal| refusal.reason),
             Err("the output is in use".into())
         );
     }
     rig.player.chime(Sound::Finished(0), false, false).unwrap();
     assert_eq!(rig.activity(), Activity::Playing);
     assert_eq!(
-        rig.player.chime(Sound::Finished(0), true, false),
+        rig.player
+            .chime(Sound::Finished(0), true, false)
+            .map_err(|refusal| refusal.reason),
         Err("another sound is playing".into())
     );
     rig.idle();

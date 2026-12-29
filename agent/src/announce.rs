@@ -7,7 +7,7 @@ use crate::{
     output::{Activity, Order, Output, Playback, Transport},
     pcm::{Attenuated, Format, Sink},
     speech::{Completion, Speaker},
-    timers::{Chimer, SILENCE_LIMIT, Sound, Speech, Started},
+    timers::{Chimer, Pass, Refusal, Sound, Speech, Started},
     wav::{DecodeError, Decoder},
 };
 use std::{
@@ -281,6 +281,7 @@ struct State {
     drained: Option<u64>,
     audible: Option<u64>,
     hushed: Option<Instant>,
+    armed: (u64, Option<Pass>),
     deck: deck::Deck,
     closed: bool,
     #[cfg(test)]
@@ -296,6 +297,13 @@ impl State {
                 .current
                 .as_ref()
                 .is_some_and(|job| self.drained == Some(job.id))
+    }
+
+    fn overdue(&self, now: Instant) -> bool {
+        match (self.speech(), self.armed.1) {
+            (Speech::Silent(quiet), Some(pass)) => pass.overdue(quiet, now),
+            _ => false,
+        }
     }
 
     fn speech(&self) -> Speech {
@@ -387,6 +395,10 @@ impl Shared {
     fn sounding(&self, id: u64) -> bool {
         let mut state = self.lock();
         if state.current.as_ref().is_none_or(|job| job.id != id) {
+            return false;
+        }
+        if state.overdue(Instant::now()) {
+            self.take(&mut state, |_| true, Outcome::Replaced);
             return false;
         }
         state.drained = None;
@@ -501,8 +513,8 @@ impl Player {
         }
     }
 
-    fn worker(&self) -> Result<Worker, String> {
-        if self.shared.workers.fetch_add(1, Ordering::SeqCst) >= MAX_WORKERS {
+    fn worker(&self, slots: usize) -> Result<Worker, String> {
+        if self.shared.workers.fetch_add(1, Ordering::SeqCst) >= slots {
             self.shared.workers.fetch_sub(1, Ordering::SeqCst);
             return Err("busy with earlier announcements".into());
         }
@@ -604,7 +616,7 @@ impl Player {
     fn begin(&self, url: &str, order: Order) -> Result<(), String> {
         self.refuse_broken()?;
         let target = self.admit(url)?;
-        let worker = self.worker()?;
+        let worker = self.worker(MAX_WORKERS)?;
         let job = self.replace(Part::Speech).ok_or(STOPPING)?;
         if (self.listening)() {
             self.interrupt();
@@ -649,36 +661,46 @@ impl Playback for Player {
 }
 
 impl Chimer for Player {
-    fn chime(&self, sound: Sound, insist: bool, late: bool) -> Result<Started, String> {
-        self.refuse_broken()?;
-        if (self.listening)() {
-            return Err("the voice input is open".into());
+    fn chime(&self, sound: Sound, insist: bool, busy: bool) -> Result<Started, Refusal> {
+        let refused = |speech, reason: &str| Refusal {
+            speech,
+            reason: reason.into(),
+        };
+        let input = || refused(Speech::Input, "the voice input is open");
+        if !self.shared.healthy() {
+            return Err(refused(Speech::None, &output_failed()));
         }
-        let worker = self.worker()?;
-        let job = {
+        if (self.listening)() {
+            return Err(input());
+        }
+        let (worker, job) = {
             let mut state = self.shared.lock();
+            let speech = state.speech();
+            let refused = |reason: &str| refused(speech, reason);
             let alarm = matches!(sound, Sound::Finished(_));
-            let over_silence = matches!(
-                state.speech(),
-                Speech::Silent(quiet) if late || quiet >= SILENCE_LIMIT
-            );
+            let overdue = alarm && state.overdue(Instant::now());
+            if busy && !overdue {
+                return Err(refused("Assist is active"));
+            }
             match state.current.as_ref().map(|job| job.part) {
                 None if alarm || !state.deck.sounding => {}
-                Some(Part::Chime) => return Err("another sound is playing".into()),
-                Some(Part::Speech) if alarm && (insist || over_silence) => {}
-                _ => return Err("the output is in use".into()),
+                Some(Part::Chime) => return Err(refused("another sound is playing")),
+                Some(Part::Speech) if alarm && (insist || overdue) => {}
+                _ => return Err(refused("the output is in use")),
             }
+            let slots = MAX_WORKERS + usize::from(alarm);
+            let worker = self.worker(slots).map_err(|reason| refused(&reason))?;
             let job = self
                 .replace_locked(&mut state, Part::Chime)
-                .ok_or(STOPPING)?;
+                .ok_or_else(|| refused(STOPPING))?;
             state.speaking = false;
             self.shared.publish(&state);
-            job
+            (worker, job)
         };
         let id = job.id;
         if (self.listening)() {
             self.shared.end_job(id, Outcome::Interrupted);
-            return Err("the voice input is open".into());
+            return Err(input());
         }
         let task = Task {
             sound: Some(sound),
@@ -688,7 +710,8 @@ impl Chimer for Player {
             order: Order::now(),
             job,
         };
-        self.spawn(worker, task, None)?;
+        self.spawn(worker, task, None)
+            .map_err(|reason| refused(Speech::None, &reason))?;
         Ok(Started {
             id,
             length: chime::length(sound),
@@ -699,8 +722,11 @@ impl Chimer for Player {
         self.shared.end_job(id, Outcome::Stopped);
     }
 
-    fn speech(&self) -> Speech {
-        self.shared.lock().speech()
+    fn arm(&self, revision: u64, pass: Option<Pass>) {
+        let mut state = self.shared.lock();
+        if revision > state.armed.0 {
+            state.armed = (revision, pass);
+        }
     }
 }
 
@@ -711,7 +737,7 @@ impl Speaker for Player {
             .iter()
             .map(|url| self.admit(url))
             .collect::<Result<Vec<_>, _>>()?;
-        let worker = self.worker()?;
+        let worker = self.worker(MAX_WORKERS)?;
         let job = self.replace(Part::Speech).ok_or(STOPPING)?;
         let id = job.id;
         let task = Task {
@@ -1689,7 +1715,7 @@ pub(crate) mod tests {
         let h = harness(listener.local_addr().unwrap());
         let busy = Err("busy with earlier announcements".into());
         let held: Vec<_> = (0..MAX_WORKERS)
-            .map(|_| h.player.worker().unwrap())
+            .map(|_| h.player.worker(MAX_WORKERS).unwrap())
             .collect();
         let refused = ticket();
         assert_eq!(h.player.announce(&source, Order::now()), busy);
@@ -2468,7 +2494,9 @@ pub(crate) mod tests {
         h.listening.store(true, Ordering::SeqCst);
         for insist in [false, true] {
             assert_eq!(
-                h.player.chime(Sound::Finished(0), insist, false),
+                h.player
+                    .chime(Sound::Finished(0), insist, false)
+                    .map_err(|refusal| refusal.reason),
                 Err("the voice input is open".into())
             );
         }
@@ -2487,7 +2515,9 @@ pub(crate) mod tests {
             .unwrap();
         h.first_block.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(
-            h.player.chime(Sound::Finished(0), false, false),
+            h.player
+                .chime(Sound::Finished(0), false, false)
+                .map_err(|refusal| refusal.reason),
             Err("the output is in use".into())
         );
         assert_eq!(spoken.played(), None);
@@ -2605,7 +2635,7 @@ pub(crate) mod tests {
         let h = harness(script.addr);
         h.plain();
         let held: Vec<_> = (0..MAX_WORKERS)
-            .map(|_| h.player.worker().unwrap())
+            .map(|_| h.player.worker(MAX_WORKERS).unwrap())
             .collect();
         h.player.play(&url(script.addr), Order::now()).unwrap();
         thread::sleep(Duration::from_millis(250));
