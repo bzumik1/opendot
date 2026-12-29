@@ -2116,6 +2116,17 @@ check_le "the first after 600 s" 1200 "$(logged_at 'restarted wpa_supplicant')"
 check_le "and not much later" "$(logged_at 'restarted wpa_supplicant')" 1275
 common_checks
 
+CASE="end-comment-and-changed-scan-ssid"
+from_file "network={\n\t$mine\n\tkey_mgmt=NONE\n}\n# end\n" "$only"
+check "restarts" "$(count '^wpa_supplicant ')" 3
+common_checks
+for scan in "" "\tscan_ssid=0\n" "\tscan_ssid=1\n"; do
+	for end in "# end" "# end\n"; do
+		printf "$CTRL_LINE\nupdate_config=0\nnetwork={\n\t$mine\n\tkey_mgmt=NONE\n$scan}\n$end" > "$T/run/wpa_supplicant.conf"
+		check "scan_ssid '$scan' and '$end'" "$(compared)" match
+	done
+done
+
 not_understood fire-os-style-file-with-an-unlisted-field "$fire_os\tbssid=02:00:00:00:00:01\n}\n" "$only"
 not_understood comment-after-a-brace "network={\n$mine\n} # end\n" "$only"
 not_understood repeated-name "network={\n$mine\n$other\nkey_mgmt=NONE\n}\n" "${only}1\t$OTHER\tany\t\n"

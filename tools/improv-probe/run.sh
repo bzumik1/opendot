@@ -44,7 +44,8 @@ ln -s busybox "$root/bin/sh"
 for name in init managed default.script udhcpc; do
     install -m 755 "tools/improv-probe/$name" "$root/$name"
 done
-for name in cat dd rm mv awk chmod dirname grep cmp flock usleep readlink mkdir sha256sum; do
+install -m 755 tools/improv-probe/wpa_cli "$root/bin/wpa_cli"
+for name in cat date dd find rm mv awk chmod dirname grep cmp flock sleep tr usleep readlink mkdir sha256sum; do
     ln -s busybox "$root/bin/$name"
 done
 cargo build --locked --target "$target" --release -p opendot-agent
@@ -58,8 +59,10 @@ board=buildroot/board/cannoli
 sed "s|/sys/firmware/devicetree/base/chosen|/run/chosen|" "$board/S43opendot-improv" >"$root/service"
 chmod 755 "$root/service"
 sed -n '/^BLOCK_BYTES=/p; /^COPY_BLOCKS=/p; /^inside_data() {$/,/^}$/p; /^take_copy() {$/,/^}$/p; /^take() {$/,/^}$/p; /^take_wifi() {$/,/^}$/p' "$board/stage1/init" >"$root/boot-functions"
-sed -n '/^build_conf() {$/,/^}$/p; /^empty_config() {$/,/^}$/p' "$board/rootfs-overlay/etc/init.d/S41wifi" >>"$root/boot-functions"
-sed -n '/^runtime_matches_file() {$/,/^}$/p' "$board/rootfs-overlay/usr/sbin/opendot-wifi-recover" >>"$root/boot-functions"
+sed -n '/^[A-Z_]*=/p; /^build_conf() {$/,/^}$/p; /^empty_config() {$/,/^}$/p' "$board/rootfs-overlay/etc/init.d/S41wifi" >>"$root/boot-functions"
+sed 's/^run) run ;;$/*) runtime_matches_file ;;/' "$board/rootfs-overlay/usr/sbin/opendot-wifi-recover" >"$root/compare"
+grep -qxF '*) runtime_matches_file ;;' "$root/compare"
+chmod 755 "$root/compare"
 install -m 755 buildroot/board/cannoli/rootfs-overlay/usr/share/udhcpc/default.script.d/90-opendot-improv "$root/lease-hook"
 aarch64-linux-gnu-gcc -static -O2 -Wall -Wextra -Werror tools/improv-probe/buttons.c -o "$root/buttons"
 aarch64-linux-gnu-gcc -static -O2 -Wall -Wextra -Werror tools/improv-probe/volume.c -o "$root/volume"
