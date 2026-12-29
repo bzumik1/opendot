@@ -344,7 +344,7 @@ async def unusual(bench):
     soon = int(time.time()) + 240
     phone(PHONE, soon)
     await bench.armed("automation.plain", soon, "the entity is back")
-    states.async_set(PHONE, "unavailable", timestamp=time.time() - 590)
+    states.async_set(PHONE, "unavailable", timestamp=time.time() - 599.2)
     await asyncio.sleep(2)
     await bench.armed("automation.plain", soon, "unavailable for less than ten minutes")
     phone(PHONE, soon)
