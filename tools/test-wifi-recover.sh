@@ -11,6 +11,7 @@ REAL_SLEEP=$(command -v sleep)
 REAL_MV=$(command -v mv)
 REAL_TR=$(command -v tr)
 REAL_AWK=$(command -v awk)
+REAL_GREP=$(command -v grep)
 FAILS=0
 TESTS=0
 CASES=0
@@ -2159,6 +2160,22 @@ check "nothing stopped or started" "$(count '^kill ') $(count '^wpa_supplicant '
 check "reason logged" "$(($(logged 'the runtime file is not fully understood') >= 2))" 1
 common_checks
 
+for ending in 'exit 1' 'kill -9 $$'; do
+	CASE="read-that-ends-with-${ending%% *}-behind-a-list-in-the-file"
+	setup
+	supervise
+	stub tr "[ \"\$1\" = '\\000' ] && head -n 7 && $ending; exec $REAL_TR \"\$@\""
+	at 600
+	scans_stuck
+	printf "$CTRL_LINE\nnetwork={\nssid=\"a\"\nkey_mgmt=NONE\n}\nnetwork id / ssid / bssid / flags\n0\ta\tany\t\nnetwork={\nssid=\"b\"\nkey_mgmt=NONE\n}\n" > "$T/run/wpa_supplicant.conf"
+	cfg_sum=$(cksum < "$T/run/wpa_supplicant.conf")
+	printf '0\tb\tany\t\n' > "$T/wpa/networks"
+	run_until 615 3015 60
+	check "nothing stopped or started" "$(count '^kill ') $(count '^wpa_supplicant ')" "0 0"
+	check "reason logged" "$(($(logged 'the runtime file is not fully understood') >= 2))" 1
+	common_checks
+done
+
 CASE=reader-that-fails-while-the-list-answers
 setup
 supervise
@@ -2195,6 +2212,47 @@ for bytes in 65536 65537; do
 	awk -v left="$left" 'BEGIN { while (left > 200) { printf "#%98s\n", ""; left -= 100 } printf "#%" left - 2 "s\n", "" }' >> "$T/run/wpa_supplicant.conf"
 	check "bytes written" "$(($(wc -c < "$T/run/wpa_supplicant.conf")))" "$bytes"
 	check "$bytes bytes" "$(compared)" "$expected"
+done
+
+CASE=directory-in-place-of-the-runtime-file
+setup
+at 600
+scans_stuck
+run_until 615 1185
+rm "$T/run/wpa_supplicant.conf"
+mkdir "$T/run/wpa_supplicant.conf"
+echo a > "$T/run/wpa_supplicant.conf/small"
+at 1215
+check "reason logged" "$(logged 'not a readable regular file')" 1
+check "nothing stopped or started" "$(count '^kill ') $(count '^wpa_supplicant ')" "0 0"
+
+for failure in too-large grep-fails restoration-without-a-file; do
+	CASE=file-failure-is-not-silence-$failure
+	setup
+	supervise
+	stub grep "case \"\$*\" in *network*wpa_supplicant.conf) [ ! -e \"\$T/grep_fails\" ] || exit 2 ;; esac; exec $REAL_GREP \"\$@\""
+	at 600
+	touch "$T/wpa/status_silent"
+	printf '2\tadded\tany\t\n' >> "$T/wpa/networks"
+	cp "$T/run/wpa_supplicant.conf" "$T/small"
+	case $failure in
+	too-large) awk 'BEGIN { for (i = 0; i < 700; i++) printf "#%98s\n", "" }' >> "$T/run/wpa_supplicant.conf" ;;
+	grep-fails) touch "$T/grep_fails" ;;
+	restoration-without-a-file)
+		echo FAIL > "$T/wpa/reconfigure_reply"
+		: > "$T/run/improv-restore"
+		rm "$T/run/wpa_supplicant.conf"
+		;;
+	esac
+	run_until 615 4785 30
+	check "four attempts refused" "$(logged 'not restarting wpa_supplicant')" 4
+	cp "$T/small" "$T/run/wpa_supplicant.conf"
+	rm -f "$T/run/improv-restore" "$T/grep_fails"
+	touch "$T/wpa/list_fails"
+	run_until 4815 6615 30
+	check "nothing stopped or started" "$(count '^kill ') $(count '^wpa_supplicant ')" "0 0"
+	check "the exception is not used" "$(state_value silent_restart)" 0
+	common_checks "$(count '^wpa_cli reconfigure$')"
 done
 
 CASE=damaged-files

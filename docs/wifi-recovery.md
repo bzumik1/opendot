@@ -49,7 +49,7 @@ So in this run, without recovery, the unit was unreachable for about an hour and
 
 The supervisor checks every 15 s. It acts only when `S41wifi`'s connect step has finished, PR #22's watchdog is running, and `/run/wifi/recover-hold` does not exist. While `wlan0` is associated, it only sends DHCP signals.
 
-**Every external command is bounded.** BusyBox in the current images has no `timeout`, so `bounded` runs the command in the background, writes its output and exit code to files under `/run/wifi`, polls with `sleep 0.1` (or `sleep 1` where BusyBox has no fractional sleep) against `date +%s`, and on the limit kills it with `SIGKILL` and abandons it. A command stuck in the kernel cannot block the supervisor, because nothing waits on a pipe from it. The file tools (`find`, `grep`, `tr`, `awk` and the like) run without a limit, so the runtime file is read only if it is a regular file of at most 65536 bytes. Limits: 10 s for `wpa_cli`, `ip` and the like, 6 s for `arping`, 5 s for each `wpa_supplicant -B` start. A timeout is logged (`timeout after 10 s: wpa_cli …`).
+**Every command that talks to a daemon or the network is bounded.** BusyBox in the current images has no `timeout`, so `bounded` runs the command in the background, writes its output and exit code to files under `/run/wifi`, polls with `sleep 0.1` (or `sleep 1` where BusyBox has no fractional sleep) against `date +%s`, and on the limit kills it with `SIGKILL` and abandons it. A command stuck in the kernel cannot block the supervisor, because nothing waits on a pipe from it. The file tools (`find`, `grep`, `tr`, `awk` and the like) run without a limit, so ordinary recovery reads the runtime file only if `find` has just seen a regular file of at most 65536 bytes. If a pipe takes its place between this check and the read, the read can still block the supervisor. This was so in `v1.0-candidate` too, which had no such check. Limits: 10 s for `wpa_cli`, `ip` and the like, 6 s for `arping`, 5 s for each `wpa_supplicant -B` start. A timeout is logged (`timeout after 10 s: wpa_cli …`).
 
 **Classes** (from `wpa_cli status`, `list_networks`, `scan_results` and the replies to the supervisor's own scan requests):
 
@@ -99,7 +99,7 @@ What remains open:
 
 **Restarts.** A restart is skipped, and logged with its reason, when:
 - `wpa_supplicant` is not installed;
-- the runtime file is not a readable regular file of at most 65536 bytes, such as a pipe or a link. It is not opened then. `find` checks this from the file's metadata, and the stored files are at most 64 KiB each;
+- the runtime file is not a readable regular file of at most 65536 bytes, such as a pipe or a link. It is not opened then; `find` checks this from the file's metadata. The limit applies to the file that `S41wifi` writes, the stored networks together with the fallback of the earlier system, so a very large fallback is refused although each stored file is at most 64 KiB. This check belongs to ordinary recovery, not to a pending Improv restoration (below);
 - the runtime file has no `network` block;
 - `wpa_supplicant` is not running;
 - the networks in memory differ from `/run/wifi/wpa_supplicant.conf`, compared as below;
@@ -117,9 +117,11 @@ What remains open:
 - in a `network` block: exactly one `ssid`, as `"text"` or hexadecimal with 1 to 32 bytes, and at most one of each of these: `psk` as `"text"` or 64 hexadecimal digits; `key_mgmt` with `NONE`, `WPA-PSK`, `SAE` or the last two together; `proto` with `RSN` and `WPA`; `pairwise` and `group` with `CCMP` and `TKIP`; `scan_ssid` and `disabled` with `0` or `1`; `mode=0`; `ieee80211w` with `0` to `2`; `max_oper_chwidth` with `0` to `3`; `priority` as a decimal number without a leading zero or a plus sign, from -2147483648 to 2147483647;
 - no name twice, neither in a block nor outside the blocks.
 
-The whole file has to be read. The list goes to the comparison only after the reader has ended without an error, so the list is also the end mark: without it, or if the comparison itself fails, the file counts as not understood. Whether `list_networks` answered is decided before the file is opened, so no failure in reading the file can count as silence of `wpa_supplicant`.
+The whole file has to be read. The exit status of the reader is checked before anything is compared, and a reader that ends with an error or by a signal makes the file count as not understood, as does a comparison that fails itself. The file and the list then reach `awk` as two separate environment variables, not as one stream, so nothing in the file can pass for the list or for an end mark, and there is no pipe that could break off.
 
-`S41wifi` gives the fallback networks a priority one below the lowest of the others. Only a stored priority of -2147483648 would lead to a number that is not understood.
+No failure on the side of the file counts as silence of `wpa_supplicant`. At a due restart `list_networks` is asked before the file is looked at, and if it answers, the silence starts again, whatever is wrong with the file. A pending Improv restoration does not ask the list; if the runtime file is then missing, unreadable or empty, the silence starts again as well.
+
+`S41wifi` gives the fallback networks a priority one below the lowest of the others. With a stored priority of -2147483648 the result depends on the `awk`: GNU awk writes -2147483649, which is not understood, and BusyBox awk 1.37.0, as in the image, writes -2147483648, which is.
 
 Quotes inside a quoted value are understood only if the value has no `#`. `max_oper_chwidth` is on the list because the stored configuration can come from Fire OS, whose blocks carry it. SSIDs are compared in the escaped form that `list_networks` prints.
 
@@ -298,7 +300,8 @@ The cases:
 - 128 runtime files, 91 that `wpa_supplicant` loads and 37 that it refuses, each through the comparison: 27 of the loaded ones can match, the others are not understood; and a network added at run time to each;
 - a file in the style of Fire OS, with invented names, that gets its restarts, and seven files that get none in more than 4200 s of outage while scan requests, reassociations and link cycles go on: the same file with `bssid`, a comment after a brace, two names in one block, a comment beside `priority=08`, a NUL after a name, a second name behind an over-long comment with a NUL, and an unlisted field beside a network that was disabled at run time;
 - a `list_networks` that replies `FAIL`;
-- a reader that fails after the first of two networks, a comparison that fails with status 2 while `status` is silent and the list answers, a pipe in place of the runtime file, and a file of 65536 and one of 65537 bytes;
+- a reader that fails after the first of two networks, and one that ends with status 1 or by a signal behind a copy of the list in the file itself, a comparison that fails with status 2 while `status` is silent and the list answers, a pipe and a directory in place of the runtime file, and a file of 65536 and one of 65537 bytes;
+- a silent `status` with a list that answers, while the file is too large, cannot be read by `grep`, or is missing with an Improv restoration pending: when the file is whole again and the list fails, the restart without the comparison does not come;
 - damaged files with a matching and with a different list, such as an open `cred` block before a network, a wrong line after a good name, and a NUL byte;
 - hexadecimal SSIDs, an unclosed `network` block and a redacted `diag`.
 
