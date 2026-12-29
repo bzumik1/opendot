@@ -565,10 +565,12 @@ impl Player {
     }
 
     fn worker(&self, slots: usize) -> Result<Worker, String> {
-        if self.shared.workers.fetch_add(1, Ordering::SeqCst) >= slots {
-            self.shared.workers.fetch_sub(1, Ordering::SeqCst);
-            return Err("busy with earlier announcements".into());
-        }
+        self.shared
+            .workers
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |workers| {
+                (workers < slots).then_some(workers + 1)
+            })
+            .map_err(|_| "busy with earlier announcements")?;
         Ok(Worker(Arc::clone(&self.shared)))
     }
 
@@ -1788,6 +1790,31 @@ pub(crate) mod tests {
         assert!(listener.accept().is_err());
         assert!(!h.output.playing());
         assert!(h.player.shared.lock().last.is_none());
+    }
+
+    #[test]
+    fn a_refused_message_never_takes_the_place_of_the_alarm() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let h = harness(listener.local_addr().unwrap());
+        let held: Vec<_> = (0..MAX_WORKERS)
+            .map(|_| h.player.worker(MAX_WORKERS).unwrap())
+            .collect();
+        let over = AtomicBool::new(false);
+        thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| {
+                    while !over.load(Ordering::SeqCst) {
+                        drop(h.player.worker(MAX_WORKERS));
+                    }
+                });
+            }
+            let refused = (0..200_000)
+                .filter(|_| h.player.worker(MAX_WORKERS + 1).is_err())
+                .count();
+            over.store(true, Ordering::SeqCst);
+            assert_eq!(refused, 0, "the alarm got no worker");
+        });
+        drop(held);
     }
 
     #[test]
