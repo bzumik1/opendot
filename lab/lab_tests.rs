@@ -83,7 +83,7 @@ fn lab_a_message_before_the_first_block() {
             vec![origin(addr)],
             Limits {
                 response: Duration::from_secs(30),
-                ..Limits::speech()
+                ..Limits::default()
             },
             Box::new(Mouth(Arc::clone(&gate))),
             output,

@@ -11,7 +11,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        side: [base, head]
+        side: [base]
     steps:
       - uses: actions/checkout@v4
         with: {persist-credentials: false}
@@ -32,7 +32,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        load: [group, group-and-busy]
+        load: [group-and-busy]
         shard: [1, 2, 3, 4]
     steps:
       - uses: actions/checkout@v4
@@ -45,5 +45,5 @@ jobs:
           python3 -I lab/load.py
           cargo test --locked -p opendot-agent --features announce-https,speaker-output --no-run > build.txt 2>&1 || { grep -E "^(error|warning)" -A14 build.txt | head -80; exit 1; }
           if [ ${{ matrix.load }} = group-and-busy ]; then for n in $(seq $(nproc)); do yes > /dev/null & done; fi
-          cargo test --locked -p opendot-agent --features announce-https,speaker-output lab_row_under_load -- --ignored --nocapture > out.txt 2>&1 || { grep -E "^test result|FAILED" -A3 out.txt | tail -20; }
-          grep -E "^LAB" out.txt
+          cargo test --locked -p opendot-agent --features announce-https,speaker-output lab_row_under_load -- --ignored --nocapture > out.txt 2>&1 || { grep -a -E "panicked" -A4 out.txt | head -80; grep -a "^test result" out.txt; }
+          grep -a -E "LAB " out.txt || true
