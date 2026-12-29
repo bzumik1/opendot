@@ -2,22 +2,30 @@
 set -u
 
 SHELL_UNDER_TEST=${SHELL_UNDER_TEST:-sh}
+PARTS=$(sed -n 's/^if part \([1-9][0-9]*\); then$/\1/p' "$0" | sort -nu | tr '\n' ' ')
+PART=
+SUM=
 
-all_parts() {
+usage() {
+	echo "usage: $0 [--part N], N is one of: $PARTS" >&2
+	exit 2
+}
+
+run_parts() {
+	chosen=$*
 	OUT=$(mktemp -d "${TMPDIR:-/tmp}/wifi-recover-parts.XXXXXX") || exit 1
 	trap 'rm -rf "$OUT"' EXIT
 	trap 'kill $pids 2> /dev/null; wait; exit 1' HUP INT TERM
 	pids=
-	PARTS=$(sed -n 's/^if part \([1-9][0-9]*\); then$/\1/p' "$0" | sort -nu | tr '\n' ' ')
-	export PARTS SHELL_UNDER_TEST
-	for part in $PARTS; do
+	export SHELL_UNDER_TEST
+	for part in $chosen; do
 		mkdir "$OUT/$part" || exit 1
-		PART=$part SUM=$OUT/$part.sum TMPDIR=$OUT/$part sh "$0" > "$OUT/$part.log" 2>&1 &
+		TMPDIR=$OUT/$part sh "$0" --run-part "$part" "$OUT/$part.sum" > "$OUT/$part.log" 2>&1 &
 		pids="$pids $!"
 	done
 	cases=0 tests=0 fails=0 broken=
 	set -- $pids
-	for part in $PARTS; do
+	for part in $chosen; do
 		wait "$1"
 		rc=$?
 		shift
@@ -35,11 +43,19 @@ all_parts() {
 		fails=$((fails + part_fails))
 	done
 	echo "$tests checks in $cases cases, $fails failed${broken:+, unfinished parts:$broken} ($SHELL_UNDER_TEST)"
-	[ -n "$PARTS" ] && [ "$fails" = 0 ] && [ -z "$broken" ]
+	[ -n "$chosen" ] && [ "$fails" = 0 ] && [ -z "$broken" ]
 	exit
 }
 
-[ -n "${PART:-}" ] || all_parts
+case "$#:${1:-}" in
+0:) run_parts $PARTS ;;
+2:--part)
+	case "$2" in '' | *[!0-9]*) usage ;; esac
+	case " $PARTS" in *" $2 "*) run_parts "$2" ;; *) usage ;; esac
+	;;
+3:--run-part) PART=$2 SUM=$3 ;;
+*) usage ;;
+esac
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 SCRIPT=$ROOT/buildroot/board/cannoli/rootfs-overlay/usr/sbin/opendot-wifi-recover
@@ -201,7 +217,7 @@ EOF
 
 part() {
 	IN_PART=$1
-	case " ${PARTS:-$1} " in
+	case " $PARTS" in
 	*" $1 "*) ;;
 	*) no_part "part $1 is not started" ;;
 	esac
@@ -2627,5 +2643,5 @@ done
 fi
 
 echo "$TESTS checks in $CASES cases, $FAILS failed ($SHELL_UNDER_TEST, part $PART)"
-[ -z "${SUM:-}" ] || echo "$CASES $TESTS $FAILS end" > "$SUM"
+echo "$CASES $TESTS $FAILS end" > "$SUM"
 [ "$FAILS" = 0 ] && [ "$CASES" -gt 0 ]
