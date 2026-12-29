@@ -333,6 +333,15 @@ network={
 	printf 'id=1\nwpa_state=COMPLETED\n' > "$WORK/conf/status"
 	check "$awk_name: on a fallback network, only the configured one is asked for and one search is sent" "$(asked "$awk_dir")" "set_network 0 scan_ssid 1
 scan"
+	check "$awk_name: there the runtime file asks for the configured network only" "$(runtime)" "$HEAD
+network={
+	ssid=\"new\"
+	scan_ssid=1
+}
+network={
+	ssid=\"old\"
+	priority=-1
+}"
 
 	printf 'FAIL-BUSY\nFAIL-BUSY\n' > "$WORK/conf/reply.scan"
 	check "$awk_name: a refused search is sent again until it is taken" "$(asked "$awk_dir")" "set_network 0 scan_ssid 1
@@ -411,6 +420,12 @@ set_network 0 scan_ssid 1"
 	check "$awk_name: on a fallback network, no name is asked for after 30 s" "$(asked "$awk_dir")" "set_network 0 scan_ssid 1"
 	check "$awk_name: the name given up there is logged" \
 		"$(grep -c 'did not answer OK for 1$' "$WORK/conf/run/wifi.log")" 1
+
+	printf 'TIMEOUT\nTIMEOUT\nTIMEOUT\n' > "$WORK/conf/silence"
+	: > "$WORK/conf/run/wifi.log"
+	check "$awk_name: on a fallback network, no name is asked for when the status stays silent" "$(asked "$awk_dir")" "set_network 0 scan_ssid 1"
+	check "$awk_name: the name left over there is logged once" \
+		"$(grep -c 'did not answer OK for' "$WORK/conf/run/wifi.log") $(grep -c 'did not answer OK for 1$' "$WORK/conf/run/wifi.log")" "1 1"
 
 	printf 'network={\n\tssid="a"\n}\n' > "$main"
 	printf 'id=1\nwpa_state=COMPLETED\n' > "$WORK/conf/status"

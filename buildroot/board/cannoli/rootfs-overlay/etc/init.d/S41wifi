@@ -196,9 +196,16 @@ name_next() {
 	if [ "$tries" -lt 3 ]; then
 		tries=$((tries + 1))
 		todo=$failed
+		failed=
 	else
-		log "could not ask for every network by name; wpa_supplicant did not answer OK for$failed"
+		give_up
 	fi
+}
+
+give_up() {
+	set -- $failed $todo
+	[ $# -eq 0 ] || log "could not ask for every network by name; wpa_supplicant did not answer OK for $*"
+	todo=
 	failed=
 }
 
@@ -275,8 +282,8 @@ connect() {
 	udhcpc -b -A 3 -i "$IFACE" -p "$DHCP_PID" -x "hostname:$(hostname)" >> "$RUN/udhcpc.log" 2>&1
 	[ -z "$kept" ] || [ -n "$probed" ] || [ "$own" -eq 0 ] || wait_for "$PROBE_SECONDS" own_joined || {
 		case $link in
-		fallback) probe own && wait_for "$MOVE_SECONDS" search_own && new_lease ;;
-		none) probe all && wait_for "$MOVE_SECONDS" search_own ;;
+		fallback) probe own && if wait_for "$MOVE_SECONDS" search_own; then new_lease; else give_up; fi ;;
+		none) probe all && { wait_for "$MOVE_SECONDS" search_own || give_up; } ;;
 		esac
 	}
 }
