@@ -121,6 +121,11 @@ jobs:
           cargo build --locked -p opendot-agent
           sh tools/test-bench-supervise.sh "$PWD/target/debug/opendot-agent"
   wifi-recover:
+    name: wifi-recover (${{ matrix.shell }})
+    strategy:
+      fail-fast: false
+      matrix:
+        shell: [dash, busybox ash, bash]
     runs-on: ubuntu-26.04
     timeout-minutes: 30
     steps:
@@ -130,7 +135,9 @@ jobs:
       - run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends busybox shellcheck
-      - run: |
+      - env:
+          SHELL_UNDER_TEST: ${{ matrix.shell }}
+        run: |
           set -e
           overlay=buildroot/board/cannoli/rootfs-overlay
           for f in $overlay/usr/sbin/opendot-wifi-recover $overlay/etc/init.d/S42wifirecover tools/test-wifi-recover.sh tools/wifi-config-cases.sh; do
@@ -138,27 +145,15 @@ jobs:
             busybox ash -n "$f"
           done
           shellcheck -S warning $overlay/usr/sbin/opendot-wifi-recover $overlay/etc/init.d/S42wifirecover tools/test-wifi-recover.sh tools/wifi-config-cases.sh
-          SHELL_UNDER_TEST=dash sh tools/test-wifi-recover.sh > "$RUNNER_TEMP/dash" 2>&1 & dash=$!
-          SHELL_UNDER_TEST="busybox ash" sh tools/test-wifi-recover.sh > "$RUNNER_TEMP/ash" 2>&1 & ash=$!
-          SHELL_UNDER_TEST=bash sh tools/test-wifi-recover.sh > "$RUNNER_TEMP/bash" 2>&1 & bash=$!
-          failed=
-          wait "$dash" || failed="$failed dash"
-          wait "$ash" || failed="$failed ash"
-          wait "$bash" || failed="$failed bash"
-          cat "$RUNNER_TEMP/dash" "$RUNNER_TEMP/ash" "$RUNNER_TEMP/bash"
-          [ -z "$failed" ] || { echo "failed in:$failed"; exit 1; }
+          sh tools/test-wifi-recover.sh
           sh -n tools/test-wifi-fallback.sh
           busybox ash -n tools/test-wifi-fallback.sh
           shellcheck -S warning tools/test-wifi-fallback.sh buildroot/board/cannoli/S43opendot-improv
-          SHELL_UNDER_TEST=dash sh tools/test-wifi-fallback.sh
-          SHELL_UNDER_TEST="busybox ash" sh tools/test-wifi-fallback.sh
-          SHELL_UNDER_TEST=bash sh tools/test-wifi-fallback.sh
+          sh tools/test-wifi-fallback.sh
           sh -n tools/test-wifi-mac.sh
           busybox ash -n tools/test-wifi-mac.sh
           shellcheck -S warning tools/test-wifi-mac.sh
-          SHELL_UNDER_TEST=dash sh tools/test-wifi-mac.sh
-          SHELL_UNDER_TEST="busybox ash" sh tools/test-wifi-mac.sh
-          SHELL_UNDER_TEST=bash sh tools/test-wifi-mac.sh
+          sh tools/test-wifi-mac.sh
   rootfs-binding:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
