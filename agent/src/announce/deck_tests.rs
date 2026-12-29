@@ -680,7 +680,7 @@ fn a_pause_that_gets_too_long_during_an_announcement_ends_after_it() {
         }
     });
     let pace = Pace {
-        hold: Duration::from_millis(250),
+        pause: Duration::from_millis(250),
         ..short_pace()
     };
     let rig = Rig::paced(&shop, pace);
@@ -951,14 +951,111 @@ fn a_hold_does_not_count_as_a_stall() {
 }
 
 #[test]
-fn a_pause_is_held_for_an_hour() {
-    assert_eq!(Pace::default().hold, Duration::from_secs(60 * 60));
+fn a_pause_may_last_an_hour_and_an_automatic_hold_four_minutes() {
+    assert_eq!(Pace::default().pause, Duration::from_secs(60 * 60));
+    assert_eq!(Pace::default().hold, Duration::from_secs(240));
+}
+
+#[test]
+fn a_hold_within_a_pause_neither_shortens_it_nor_starts_it_again() {
+    let shop = Shop::new(|_, stream| endless(stream));
+    let pace = Pace {
+        pause: Duration::from_millis(2_000),
+        hold: Duration::from_millis(200),
+        ..short_pace()
+    };
+    let rig = Rig::paced(&shop, pace);
+    rig.play(&shop.url("a.wav"));
+    rig.sounds(2_400);
+    let paused = Instant::now();
+    rig.player.transport(Transport::Pause);
+    thread::sleep(Duration::from_millis(500));
+    rig.listen();
+    thread::sleep(Duration::from_millis(700));
+    assert_eq!(rig.activity(), Activity::Paused);
+    let released = Instant::now();
+    rig.release();
+    rig.idle();
+    assert!(paused.elapsed() >= pace.pause);
+    assert!(released.elapsed() < pace.pause);
+}
+
+#[test]
+fn a_pause_during_a_hold_and_play_during_it_each_start_their_own_limit() {
+    let shop = Shop::new(|_, stream| endless(stream));
+    let pace = Pace {
+        hold: Duration::from_millis(600),
+        ..short_pace()
+    };
+    let rig = Rig::paced(&shop, pace);
+    rig.play(&shop.url("a.wav"));
+    rig.sounds(2_400);
+    rig.listen();
+    rig.player.transport(Transport::Pause);
+    thread::sleep(pace.hold * 2);
+    assert_eq!(rig.activity(), Activity::Paused);
+    let played = Instant::now();
+    rig.player.transport(Transport::Play);
+    rig.idle();
+    assert!(played.elapsed() >= pace.hold);
+    assert!(rig.engaged.load(Ordering::SeqCst));
+}
+
+#[test]
+fn an_alarm_that_nobody_dismisses_ends_playing_music_and_keeps_paused_music() {
+    let pace = Pace {
+        hold: Duration::from_millis(600),
+        ..short_pace()
+    };
+    for paused in [false, true] {
+        let shop = Shop::new(|_, stream| endless(stream));
+        let ringing = Arc::new(AtomicBool::new(false));
+        let rings = Arc::clone(&ringing);
+        let asks = Box::new(move || rings.load(Ordering::SeqCst));
+        let rig = Rig::with(&shop, pace, Arc::default(), asks);
+        rig.play(&shop.url("a.wav"));
+        rig.enqueue(&shop.url("b.wav"));
+        rig.sounds(2_400);
+        if paused {
+            rig.player.transport(Transport::Pause);
+            rig.wait("quiet", |rig| rig.player.quiet());
+        }
+        let count = rig.booth.takes().len();
+        let started = Instant::now();
+        ringing.store(true, Ordering::SeqCst);
+        while started.elapsed() < pace.hold * 2 {
+            rig.player.chime(Sound::Finished(0), false).unwrap();
+            rig.wait("the end of a ring", |rig| {
+                rig.player.shared.lock().current.is_none() && !rig.player.shared.busy()
+            });
+            thread::sleep(Duration::from_millis(100));
+        }
+        ringing.store(false, Ordering::SeqCst);
+        let melody = crate::chime::samples(Sound::Finished(0));
+        assert!(
+            rig.booth.takes()[count..]
+                .iter()
+                .all(|take| take.samples == melody)
+        );
+        rig.silent(Duration::from_millis(200));
+        assert_eq!(shop.paths(), ["a.wav"]);
+        if paused {
+            assert_eq!(rig.activity(), Activity::Paused);
+            rig.player.transport(Transport::Play);
+            rig.sounds(2_400);
+        } else {
+            rig.idle();
+            rig.player.transport(Transport::Play);
+            rig.silent(Duration::from_millis(200));
+        }
+    }
 }
 
 #[test]
 fn a_long_pause_ends_the_media_and_closes_the_stream() {
     let shop = Shop::new(|_, stream| endless(stream));
     let pace = Pace {
+        pause: Duration::from_millis(150),
         hold: Duration::from_millis(150),
         ..short_pace()
     };

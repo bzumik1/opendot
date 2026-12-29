@@ -32,6 +32,7 @@ type Engaged = Box<dyn Fn() -> bool + Send + Sync>;
 #[derive(Debug, Clone, Copy)]
 pub struct Pace {
     pub settle: Duration,
+    pub pause: Duration,
     pub hold: Duration,
     pub retry: Duration,
     pub repeat: Duration,
@@ -43,7 +44,8 @@ impl Default for Pace {
     fn default() -> Self {
         Self {
             settle: Duration::from_millis(500),
-            hold: Duration::from_secs(60 * 60),
+            pause: Duration::from_secs(60 * 60),
+            hold: Duration::from_secs(240),
             retry: Duration::from_secs(1),
             repeat: Duration::from_secs(1),
             preroll: Duration::from_millis(1500),
@@ -586,7 +588,7 @@ impl Runner {
 
     fn turn(&self, cancel: &AtomicBool, claims: bool, mut held: bool) -> Result<(), Ending> {
         let pace = self.desk.pace;
-        let mut since = None;
+        let mut since: Option<(bool, Instant)> = None;
         let mut calm: Option<(Instant, u64)> = None;
         loop {
             let engaged = (self.desk.engaged)();
@@ -624,8 +626,14 @@ impl Runner {
                 calm = None;
                 continue;
             }
-            let from = *since.get_or_insert(now);
-            if now - from >= pace.hold && !speech {
+            let paused = state.deck.paused();
+            let from = match since {
+                Some((before, from)) if before == paused => from,
+                _ => now,
+            };
+            since = Some((paused, from));
+            let limit = if paused { pace.pause } else { pace.hold };
+            if now - from >= limit && !speech {
                 eprintln!("media: ended (paused for too long)");
                 state.deck.end();
                 self.shared.publish(&state);
