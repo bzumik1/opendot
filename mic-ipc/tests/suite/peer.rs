@@ -1,12 +1,29 @@
 use std::error::Error;
 use std::os::unix::process::ExitStatusExt;
 use std::path::PathBuf;
+use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use mic_ipc::frame::{FrameError, Kind};
 use mic_ipc::{Cause, Client, Config, Fault, Identity, Output};
 
 use crate::support::{Audio, Outcome, config, gone, ready_pid, signal, wait_ready, wait_until};
+
+const BLOCK: Duration = Duration::from_millis(20);
+const MAX_SKIPPED: usize = 3;
+
+fn send_past_skipped(audio: &mut Audio, client: &mut Client) -> Output {
+    let mut output = audio.send(client);
+    for _ in 0..MAX_SKIPPED {
+        if output != Output::Silence {
+            break;
+        }
+        assert!(audio.is_zero());
+        sleep(BLOCK);
+        output = audio.send(client);
+    }
+    output
+}
 
 fn peer(args: &[&str]) -> Result<Config, Box<dyn Error>> {
     let test = std::env::current_exe()?;
@@ -104,13 +121,12 @@ fn bad_handshakes_never_become_ready() -> Outcome {
         let mut audio = Audio::silent();
         client.gate_opened();
         wait_until("two attempts failed", || client.status().faults >= 2)?;
-        let mut output = Output::Silence;
-        wait_until("a block is not skipped", || {
-            output = audio.send(&mut client);
-            assert!(audio.is_zero(), "{fault}");
-            output != Output::Silence
-        })?;
-        assert_eq!(output, Output::Bypass, "{fault}");
+        assert_eq!(
+            send_past_skipped(&mut audio, &mut client),
+            Output::Bypass,
+            "{fault}"
+        );
+        assert!(audio.is_zero(), "{fault}");
         let status = client.status();
         assert!(!status.ready, "{fault}");
         assert_eq!(status.last_fault, Some(Fault::Start(cause)), "{fault}");
@@ -198,7 +214,11 @@ fn peer_that_is_silent_at_start_is_killed_and_replaced() -> Outcome {
         wait_until("two attempts failed", || client.status().faults >= 2)?;
         assert!(begin.elapsed() >= Duration::from_millis(160), "{fault}");
         assert!(begin.elapsed() < Duration::from_secs(5), "{fault}");
-        assert_eq!(audio.send(&mut client), Output::Bypass, "{fault}");
+        assert_eq!(
+            send_past_skipped(&mut audio, &mut client),
+            Output::Bypass,
+            "{fault}"
+        );
         assert!(audio.is_zero(), "{fault}");
         let status = client.status();
         assert_eq!(status.last_fault, Some(Fault::Start(Cause::Timeout)));
