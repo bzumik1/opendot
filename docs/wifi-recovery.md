@@ -109,8 +109,9 @@ What remains open:
 
 *The exception.* While `wpa_supplicant` does not answer, the restart is put off and each due attempt is logged. After 3900 s of silence, one due restart goes ahead without the comparison, under the usual spacing and budgets. It is allowed once per episode, which ends when `wlan0` associates. The reason is that the watchdog's network-loss restart after 3600 s would have discarded an in-memory change too, and that restart does not come when the network flag was never true in this boot or is still true.
 - The silence has its own timer, apart from the age of the outage. It counts only checks in class `no-answer` that follow each other within 120 s. An answer to `status`, a `list_networks` that can be read, a check in any other class or a longer gap without checks starts it again. A `wpa_supplicant` that fails one check late in a long outage is therefore not restarted.
+- The silence is kept in its own file, `recover.silence` (the uptime at which it began and that of the last silent check). Every check removes the file before it asks `wpa_supplicant` anything, or empties it when it cannot be removed, and writes it again only at its end, if the silence goes on. A check that is killed or cannot write the file therefore starts the silence again, and an end of the silence cannot be lost with a failed write of `recover.state`. While the file cannot be written at all, this restart does not come.
 - Attempts are 900 s apart, so in practice this restart comes after about 4200 s when the silence began with the episode, and at most about 4800 s after the last answer.
-- The spent exception, the counters and the time of the next attempt are saved before the old process is stopped. A supervisor that is killed in between has spent the attempt and does not repeat it.
+- The spent exception, the counters and the time of the next attempt are saved before the old process is stopped. A supervisor that is killed in between has spent the attempt and does not repeat it. A state in which any line could not be written is not used, and the old process then keeps running. A state file without the record of the exception, left by an earlier version of the script, counts the exception as spent if it records a restart in the episode.
 
 So a difference that the comparison sees is never undone while memory can be read. With `improv-restore` pending after an interrupted Improv trial, class `no-answer` skips the comparison and keeps the 600 s threshold, since the file is what must be restored. The file then needs no `network` block, because an interrupted first setup has none, but it must exist and not be empty.
 
@@ -120,7 +121,7 @@ So a difference that the comparison sees is never undone while memory can be rea
 - `wpa_supplicant` is silent again after the exception was used in the same episode;
 - the restart budgets of the episode or of the boot are used up;
 - `wpa_supplicant` ignores the termination signal; each attempt is then spent without a restart;
-- the state file cannot be written.
+- the state file cannot be written, or `wpa_supplicant` is silent and `recover.silence` cannot be written.
 
 The watchdog's restart does not come if the network flag was never true in this boot or is still true. The exception does not check the file beyond the presence of a `network` block, so a file that `wpa_supplicant` cannot load leads to three failed starts, described below.
 
@@ -237,6 +238,7 @@ The cases:
 - a stale lease;
 - `S41wifi` still connecting, the hold, a missing daemon, a `wpa_supplicant` that does not answer (put off, then one restart), and one that answers `list_networks` again but not `status`;
 - a silence that begins late in a long outage, one interrupted by a readable list or by a gap without checks, a second one after the exception was used, and a restart that cannot be recorded;
+- injected write errors: a silence that ends while the state cannot be written or files cannot be removed, a silence that cannot be saved and a state with one line missing; and a state file from before the exception was recorded;
 - really hanging `wpa_cli` and `ip`, in real time;
 - the per-boot cap;
 - an `up` that fails once, twice, five times and always, hangs, or stays stuck in the kernel (simulated with a stopped parent process);

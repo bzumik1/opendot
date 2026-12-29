@@ -1160,6 +1160,96 @@ at 1245
 check "restart once the state can be saved" "$(count '^wpa_supplicant ')" 1
 common_checks
 
+CASE=silence-ended-while-the-state-cannot-be-saved
+setup
+at 100
+touch "$T/wpa/hung"
+printf '2\tadded\tany\t\n' >> "$T/wpa/networks"
+run_until 115 4285
+check "no restart yet" "$(count '^wpa_supplicant ') $(count '^kill ')" "0 0"
+rm "$T/wpa/hung"
+touch "$T/wpa/status_silent"
+echo next_restart=4300 >> "$T/run/recover.state"
+mkdir "$T/run/recover.state.new"
+at 4300 2> /dev/null
+check "the difference is seen" "$(logged 'networks in memory differ')" 1
+rmdir "$T/run/recover.state.new"
+touch "$T/wpa/hung"
+at 4315
+check "one missed check stops nothing" "$(count '^wpa_supplicant ') $(count '^kill ')" "0 0"
+run_until 4345 8185
+check "nothing before 3900 s of new silence" "$(count '^wpa_supplicant ') $(count '^kill ')" "0 0"
+run_until 8215 9145
+check "one restart after them" "$(count '^wpa_supplicant ') $(count '^kill ')" "1 1"
+common_checks
+
+CASE=silence-ended-while-files-cannot-be-removed
+setup
+at 600
+touch "$T/wpa/hung"
+run_until 615 4785
+rm "$T/wpa/hung"
+printf '#!/bin/sh\ncase "$*" in *recover.silence*) exit 1 ;; esac\nexec %s "$@"\n' "$(command -v rm)" > "$T/rm"
+chmod +x "$T/rm"
+echo "4800.42 9999.00" > "$T/proc/uptime"
+mkdir "$T/bin"
+mv "$T/rm" "$T/bin/rm"
+run_step "$T/bin:$WORK/bin"
+check "associated in between" "$(state_value cls)" associated
+restarts=$(count '^wpa_supplicant ')
+touch "$T/wpa/hung"
+sed -i 's/^act_since=.*/act_since=600/' "$T/run/recover.state"
+at 4815
+check "no restart on the old silence" "$(count '^wpa_supplicant ')" "$restarts"
+common_checks
+
+CASE=silence-that-cannot-be-saved
+setup
+at 600
+touch "$T/wpa/hung"
+mkdir "$T/run/recover.silence.new"
+run_until 615 6000 60 2> /dev/null
+check "no restart without saved evidence" "$(count '^wpa_supplicant ') $(count '^kill ')" "0 0"
+common_checks
+
+CASE=half-written-state
+setup
+at 600
+scans_stuck
+run_until 615 1185
+good=$SCRIPT
+SCRIPT=$T/faulty
+{
+	head -n 1 "$good"
+	printf 'echo() {\n\tcase "$1" in boot_restarts=*) [ ! -e "$T/echo_fails" ] || return 1 ;; esac\n\tcommand echo "$@"\n}\n'
+	tail -n +2 "$good"
+} > "$SCRIPT"
+touch "$T/echo_fails"
+state_sum=$(cksum < "$T/run/recover.state")
+at 1215
+check "nothing stopped or started" "$(count '^kill ') $(count '^wpa_supplicant ')" "0 0"
+check "reason logged" "$(logged 'the restart cannot be recorded')" 1
+check "the last complete state stays" "$(cksum < "$T/run/recover.state")" "$state_sum"
+rm "$T/echo_fails"
+at 1245
+check "restart once every line can be written" "$(count '^wpa_supplicant ')" 1
+SCRIPT=$good
+common_checks
+
+for used in 0 1; do
+	CASE=state-from-before-the-exception-$used
+	setup
+	at 600
+	touch "$T/wpa/hung"
+	at 615
+	sed -i -e '/^silent_/d' -e "s/^episode_restarts=.*/episode_restarts=$used/" "$T/run/recover.state"
+	check "the old state has no flag" "$(grep -c '^silent_' "$T/run/recover.state")" 0
+	run_until 645 8800
+	check "restarts without the comparison" "$(count '^wpa_supplicant ')" $((1 - used))
+	check "refused as used" "$(($(logged 'the one restart without the comparison is used') > 0))" "$used"
+	common_checks
+done
+
 for order in same swapped; do
 	CASE=duplicate-ssid-$order-order
 	setup
