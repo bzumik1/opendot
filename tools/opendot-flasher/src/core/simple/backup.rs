@@ -6,7 +6,7 @@ use crate::core::backup::{
     ecc_offsets, part_path, read_manifest, run_backup, ubi_source, verify_backup,
 };
 use crate::core::bytes::{nonce, sha};
-use crate::core::identify::{Check, Identity, identify};
+use crate::core::identify::{Check, Identity, contested, identify};
 use crate::core::store::{Store, copy_file, plain_digest};
 use crate::core::ubi::{peb_of, read_volume, scan_ubi};
 use std::collections::BTreeSet;
@@ -138,6 +138,19 @@ impl Core {
         )
     }
 
+    fn uncertain(&mut self, volumes: Vec<String>) -> Stop {
+        self.view.problem = Some(SimpleProblem {
+            code: "E_BACKUP".to_owned(),
+            kind: ProblemKind::Help,
+            checks: volumes,
+            interrupted: false,
+        });
+        Stop::new(
+            "E_BACKUP",
+            "A part of the flash in the backup has a damaged or doubled block and it is not certain what it holds. Nothing is written.",
+        )
+    }
+
     fn same_unit(&mut self, identity: &Identity) -> Outcome<String> {
         let Some(found) = identity.fingerprint.clone() else {
             return Err(self.differs(vec!["volume-table".to_owned()]));
@@ -203,7 +216,12 @@ impl Core {
             .filter(|manifest| manifest.complete)
             .ok_or_else(|| Stop::new("E_BACKUP", "The backup is not complete."))?;
         let source = ubi_source(&plan, &dump, &manifest)?;
-        let map = scan_ubi(&plan, &source, &ecc_offsets(&plan, &manifest))?;
+        let ecc = ecc_offsets(&plan, &manifest);
+        let map = scan_ubi(&plan, &source, &ecc)?;
+        let volumes = contested(&plan, &source, &ecc, &map, &SAVED)?;
+        if !volumes.is_empty() {
+            return Err(self.uncertain(volumes));
+        }
         let mut list = String::new();
         for (index, name) in SAVED.into_iter().enumerate() {
             self.work(Part::Copying, index as u64, SAVED.len() as u64);

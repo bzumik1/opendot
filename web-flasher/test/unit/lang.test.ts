@@ -139,6 +139,11 @@ describe('stops and results', () => {
     expect(stopView(problem('E_DEVICE'))).toMatchObject({ text: 'stopped.codes.E_DEVICE', entry: 'stop' })
   })
 
+  test('an uncertain part of the backup has its own sentence and offers no retry', () => {
+    expect(stopView(problem('E_BACKUP', ['boot_a']))).toEqual({ title: 'stopped.title', text: 'stopped.uncertain', action: 'help', entry: 'stop', light: 'alarm', key: false, cut: false })
+    expect(stopView(problem('E_BACKUP'))).toMatchObject({ text: 'stopped.codes.E_BACKUP', entry: 'stop' })
+  })
+
   test('a missing address opens its help, keeps the key and offers no retry', () => {
     expect(stopView({ ...problem('E_ADDRESS'), kind: 'retry' })).toEqual({
       title: 'stopped.address.title',
