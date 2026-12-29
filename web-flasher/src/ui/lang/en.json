@@ -365,8 +365,8 @@
   },
   "expert": {
     "title": "Open expert mode?",
-    "text": "This mode can write to a real Echo, and a mistake can leave the Echo unable to start. It shows every single step, is in English and is meant for people who know the details.",
-    "demo": "In this demo the Echo stays simulated. Outside the demo this mode can write to a real Echo. It shows every single step, is in English and is meant for people who know the details.",
+    "text": "This mode can write to a real Echo, and a mistake can leave the Echo unable to start. It was never tried on a real Echo. It shows every single step, is in English and is meant for people who know the details.",
+    "demo": "In this demo the Echo stays simulated. Outside the demo this mode can write to a real Echo, though it was never tried on one. It shows every single step, is in English and is meant for people who know the details.",
     "confirm": "Open expert mode",
     "cancel": "Stay here"
   },

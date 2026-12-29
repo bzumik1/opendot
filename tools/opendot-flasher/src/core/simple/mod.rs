@@ -139,7 +139,7 @@ fn guard(plan: &Plan) -> Outcome<()> {
     if plan.release_keys.is_empty() {
         return Err(Stop::new(
             "E_RELEASE",
-            "There is no official OpenDot release for this installer yet. Nothing can be installed.",
+            "There is no official OpenDot release for this installer yet, so the simple installation cannot install anything.",
         ));
     }
     Ok(())
