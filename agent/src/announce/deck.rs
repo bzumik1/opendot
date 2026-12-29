@@ -79,6 +79,7 @@ pub(super) struct Deck {
     session: Option<Session>,
     sessions: u64,
     pub(super) sounding: bool,
+    sounds: Option<u64>,
     yields: bool,
     repeats: bool,
     running: bool,
@@ -107,7 +108,7 @@ impl Deck {
 
     pub(super) fn audible(&self) -> Option<u64> {
         let session = self.session.as_ref().filter(|session| !session.paused)?;
-        (self.sounding && !self.yields).then_some(session.id)
+        (self.sounding && self.sounds == Some(session.id) && !self.yields).then_some(session.id)
     }
 
     pub(super) fn pause(&mut self, id: u64) -> bool {
@@ -118,6 +119,14 @@ impl Deck {
             session.paused = true;
         }
         true
+    }
+
+    #[cfg(test)]
+    pub(super) fn replaced(&mut self) {
+        self.sessions += 1;
+        if let Some(session) = &mut self.session {
+            session.id = self.sessions;
+        }
     }
 
     fn paused(&self) -> bool {
@@ -633,6 +642,7 @@ impl Runner {
                 }
                 state.next_id += 1;
                 state.deck.sounding = true;
+                state.deck.sounds = state.deck.session.as_ref().map(|session| session.id);
                 state.deck.yields = false;
                 drop(state);
                 if !(self.desk.engaged)() {

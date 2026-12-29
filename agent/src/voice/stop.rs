@@ -82,7 +82,12 @@ impl Voice {
         self.with_stop_target(|token| token)
     }
 
-    pub fn stop_word(&self, token: StopToken, spoken: Instant) -> bool {
+    pub fn unannounced(&self) -> bool {
+        self.muting.load(Ordering::SeqCst) == 0
+    }
+
+    pub fn stop_word(&self, token: StopToken, spoken: Instant, fresh: &dyn Fn() -> bool) -> bool {
+        let still = || fresh() && self.unannounced();
         let mut inner = self.lock();
         if self.permitted(&inner) != Some(token) {
             return false;
@@ -91,36 +96,40 @@ impl Voice {
             Target::Ringing => self
                 .timers
                 .get()
-                .is_some_and(|timers| timers.dismiss_before(Dismissal::StopWord, spoken)),
-            Target::Speech(job) => self.stop_speech(&mut inner, job),
-            Target::Media(session) => self.pause_media(session),
+                .is_some_and(|timers| timers.dismiss_before(Dismissal::StopWord, spoken, &still)),
+            Target::Speech(job) => self.stop_speech(&mut inner, job, &still),
+            Target::Media(session) => self.pause_media(session, &still),
         }
     }
 
     #[cfg_attr(not(all(test, feature = "announce")), allow(dead_code))]
     pub fn dismiss_tap(&self, impact: Instant) -> bool {
         let inner = self.lock();
-        let allowed = self.unmuted(&inner) && impact.elapsed() <= TAP_AGE;
-        allowed
-            && self
-                .timers
-                .get()
-                .is_some_and(|timers| timers.dismiss_before(Dismissal::TopTap, impact))
+        let recent = Instant::now()
+            .checked_duration_since(impact)
+            .is_some_and(|age| age <= TAP_AGE);
+        self.unmuted(&inner)
+            && recent
+            && self.timers.get().is_some_and(|timers| {
+                timers.dismiss_before(Dismissal::TopTap, impact, &|| self.unannounced())
+            })
     }
 
     fn unmuted(&self, inner: &Inner) -> bool {
-        self.muting.load(Ordering::SeqCst) == 0 && inner.mute() == Mute::Off
+        self.unannounced() && inner.mute() == Mute::Off
     }
 
     fn permitted(&self, inner: &Inner) -> Option<StopToken> {
-        let allowed = self.unmuted(inner)
-            && inner.ring_ready()
+        if !self.unmuted(inner) {
+            return None;
+        }
+        let allowed = inner.ring_ready()
             && self.closing().is_none()
             && self.healthy()
             && !inner.reserved()
             && inner.source.is_none();
         let target = allowed.then(|| self.target()).flatten()?;
-        Some(StopToken {
+        self.unmuted(inner).then_some(StopToken {
             epoch: inner.epoch,
             target,
         })
@@ -155,11 +164,11 @@ impl Voice {
     }
 
     #[cfg(feature = "announce")]
-    fn stop_speech(&self, inner: &mut Inner, job: u64) -> bool {
+    fn stop_speech(&self, inner: &mut Inner, job: u64, still: &dyn Fn() -> bool) -> bool {
         let Some(speaker) = self.speaker.get() else {
             return false;
         };
-        if !speaker.hush_speech(job) {
+        if !speaker.hush_speech(job, still) {
             return false;
         }
         let answers = inner
@@ -174,19 +183,19 @@ impl Voice {
     }
 
     #[cfg(not(feature = "announce"))]
-    fn stop_speech(&self, _: &mut Inner, _: u64) -> bool {
+    fn stop_speech(&self, _: &mut Inner, _: u64, _: &dyn Fn() -> bool) -> bool {
         false
     }
 
     #[cfg(feature = "announce")]
-    fn pause_media(&self, session: u64) -> bool {
+    fn pause_media(&self, session: u64, still: &dyn Fn() -> bool) -> bool {
         self.speaker
             .get()
-            .is_some_and(|speaker| speaker.pause_session(session))
+            .is_some_and(|speaker| speaker.pause_session(session, still))
     }
 
     #[cfg(not(feature = "announce"))]
-    fn pause_media(&self, _: u64) -> bool {
+    fn pause_media(&self, _: u64, _: &dyn Fn() -> bool) -> bool {
         false
     }
 }
@@ -201,13 +210,17 @@ pub(crate) mod tests {
         timers::{Event, Kind, Timers, tests::service},
         voice::{Link, SUBSCRIBE_REQUEST},
     };
-    use std::{mem, sync::Mutex, sync::atomic::AtomicBool, thread};
+    use std::{mem, sync::Mutex, sync::atomic::AtomicBool, sync::atomic::AtomicUsize, thread};
 
     #[derive(Default)]
     pub struct Fake {
         sounding: Mutex<Option<Sounding>>,
         broken: AtomicBool,
         calls: Mutex<Vec<String>>,
+        pub look: Mutex<()>,
+        pub looks: AtomicUsize,
+        commit: Mutex<()>,
+        commits: AtomicUsize,
     }
 
     impl Fake {
@@ -219,9 +232,11 @@ pub(crate) mod tests {
             mem::take(&mut self.calls.lock().unwrap())
         }
 
-        fn end(&self, wanted: Sounding, call: String) -> bool {
+        fn end(&self, wanted: Sounding, call: String, still: &dyn Fn() -> bool) -> bool {
+            self.commits.fetch_add(1, Ordering::SeqCst);
+            let _commit = self.commit.lock().unwrap();
             let mut sounding = self.sounding.lock().unwrap();
-            if *sounding != Some(wanted) {
+            if *sounding != Some(wanted) || !still() {
                 return false;
             }
             *sounding = None;
@@ -232,15 +247,17 @@ pub(crate) mod tests {
 
     impl Speaker for Fake {
         fn sounding(&self) -> Option<Sounding> {
+            self.looks.fetch_add(1, Ordering::SeqCst);
+            let _look = self.look.lock().unwrap();
             *self.sounding.lock().unwrap()
         }
 
-        fn hush_speech(&self, job: u64) -> bool {
-            self.end(Sounding::Speech(job), format!("speech {job}"))
+        fn hush_speech(&self, job: u64, still: &dyn Fn() -> bool) -> bool {
+            self.end(Sounding::Speech(job), format!("speech {job}"), still)
         }
 
-        fn pause_session(&self, session: u64) -> bool {
-            self.end(Sounding::Media(session), format!("media {session}"))
+        fn pause_session(&self, session: u64, still: &dyn Fn() -> bool) -> bool {
+            self.end(Sounding::Media(session), format!("media {session}"), still)
         }
 
         fn speak(&self, _: &[&str], _: Order, _: Completion) -> Result<u64, String> {
@@ -388,14 +405,14 @@ pub(crate) mod tests {
         ] {
             rig.speaker.sound(Some(sounding));
             let token = rig.token().unwrap();
-            assert!(rig.voice.stop_word(token, Instant::now()));
+            assert!(rig.voice.stop_word(token, Instant::now(), &|| true));
             assert_eq!(rig.speaker.calls(), [call]);
-            assert!(!rig.voice.stop_word(token, Instant::now()));
+            assert!(!rig.voice.stop_word(token, Instant::now(), &|| true));
         }
         rig.ring("a");
         pause();
         let token = rig.token().unwrap();
-        assert!(rig.voice.stop_word(token, Instant::now()));
+        assert!(rig.voice.stop_word(token, Instant::now(), &|| true));
         assert!(!rig.rings());
     }
 
@@ -421,7 +438,10 @@ pub(crate) mod tests {
             rig.speaker.sound(Some(sounding));
             let token = rig.token().unwrap();
             change(&rig);
-            assert!(!rig.voice.stop_word(token, Instant::now()), "{index}");
+            assert!(
+                !rig.voice.stop_word(token, Instant::now(), &|| true),
+                "{index}"
+            );
             assert!(rig.speaker.calls().is_empty(), "{index}");
         }
         assert!(rig.rings());
@@ -436,9 +456,9 @@ pub(crate) mod tests {
         pause();
         rig.ring("b");
         let token = rig.token().unwrap();
-        assert!(rig.voice.stop_word(token, spoken));
+        assert!(rig.voice.stop_word(token, spoken, &|| true));
         assert!(rig.rings());
-        assert!(!rig.voice.stop_word(token, spoken));
+        assert!(!rig.voice.stop_word(token, spoken, &|| true));
     }
 
     #[test]
@@ -457,10 +477,69 @@ pub(crate) mod tests {
                 token
             })
             .unwrap();
-        assert!(!rig.voice.stop_word(token, Instant::now()));
+        assert!(!rig.voice.stop_word(token, Instant::now(), &|| true));
         waiting.unwrap().join().unwrap();
         assert!(rig.speaker.calls().is_empty());
         assert_eq!(rig.voice.muting.load(Ordering::SeqCst), 0);
+    }
+
+    fn waits_for(what: impl Fn() -> bool) {
+        let started = Instant::now();
+        while !what() {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn a_mute_announced_while_the_target_is_looked_up_permits_nothing() {
+        let rig = Rig::new();
+        rig.speaker.sound(Some(Sounding::Media(1)));
+        thread::scope(|scope| {
+            let held = rig.speaker.look.lock().unwrap();
+            let step = scope.spawn(|| rig.voice.with_stop_target(|token| token));
+            waits_for(|| rig.speaker.looks.load(Ordering::SeqCst) > 0);
+            scope.spawn(|| rig.voice.set_mute(Mute::On));
+            waits_for(|| !rig.voice.unannounced());
+            drop(held);
+            assert_eq!(step.join().unwrap(), None);
+        });
+    }
+
+    #[test]
+    fn a_mute_announced_while_the_owner_waits_beats_the_action() {
+        for sounding in [Sounding::Speech(1), Sounding::Media(1)] {
+            let rig = Rig::new();
+            rig.speaker.sound(Some(sounding));
+            let token = rig.token().unwrap();
+            thread::scope(|scope| {
+                let held = rig.speaker.commit.lock().unwrap();
+                let action = scope.spawn(|| rig.voice.stop_word(token, Instant::now(), &|| true));
+                waits_for(|| rig.speaker.commits.load(Ordering::SeqCst) > 0);
+                scope.spawn(|| rig.voice.set_mute(Mute::On));
+                waits_for(|| !rig.voice.unannounced());
+                drop(held);
+                assert!(!action.join().unwrap());
+            });
+            assert!(rig.speaker.calls().is_empty());
+        }
+    }
+
+    #[test]
+    fn freshness_lost_or_a_mute_at_the_commitment_point_dismisses_nothing() {
+        let rig = Rig::new();
+        rig.ring("a");
+        pause();
+        let token = rig.token().unwrap();
+        assert!(!rig.voice.stop_word(token, Instant::now(), &|| false));
+        let muting = || {
+            rig.voice.muting.fetch_add(1, Ordering::SeqCst);
+            true
+        };
+        assert!(!rig.voice.stop_word(token, Instant::now(), &muting));
+        rig.voice.muting.fetch_sub(1, Ordering::SeqCst);
+        assert!(rig.rings());
+        assert!(rig.voice.stop_word(token, Instant::now(), &|| true));
     }
 
     #[cfg(feature = "simulated-peripherals")]
@@ -471,7 +550,7 @@ pub(crate) mod tests {
         let token = rig.token().unwrap();
         rig.voice.set_ring(false);
         assert!(rig.token().is_none());
-        assert!(!rig.voice.stop_word(token, Instant::now()));
+        assert!(!rig.voice.stop_word(token, Instant::now(), &|| true));
         assert!(rig.rings());
         rig.voice.set_ring(true);
         assert!(rig.token().is_some());
@@ -495,6 +574,10 @@ pub(crate) mod tests {
             assert!(!rig.voice.dismiss_tap(Instant::now()));
         }
         rig.voice.set_mute(Mute::Off);
+        assert!(
+            !rig.voice
+                .dismiss_tap(Instant::now() + Duration::from_secs(1))
+        );
         assert!(rig.rings());
         assert!(rig.voice.dismiss_tap(Instant::now()));
         assert!(!rig.rings());
@@ -531,7 +614,7 @@ pub(crate) mod tests {
                 _ => {
                     let Some(token) = held else { continue };
                     let permitted = rig.token() == Some(token);
-                    let did = rig.voice.stop_word(token, Instant::now());
+                    let did = rig.voice.stop_word(token, Instant::now(), &|| true);
                     assert_eq!(did, permitted, "{round}");
                     assert!(!did || (mute == Mute::Off && !announced), "{round}");
                     acted += u32::from(did);

@@ -409,8 +409,8 @@ fn serve(
             return Err("invalid wake listener clock".into());
         }
         tap_voice::update(voice, ears.wake.as_mut(), last, state);
-        if let Some((stop, _)) = &mut ears.stop {
-            stop.after(state);
+        if let Some((stop, tap)) = &mut ears.stop {
+            stop.after(state, tap);
         }
         last = state;
         if input.suspended() {

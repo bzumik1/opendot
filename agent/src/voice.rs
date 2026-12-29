@@ -5119,7 +5119,10 @@ pub(crate) mod tests {
                     .then_some(Sounding::Speech(0))
             }
 
-            fn hush_speech(&self, job: u64) -> bool {
+            fn hush_speech(&self, job: u64, still: &dyn Fn() -> bool) -> bool {
+                if !still() {
+                    return false;
+                }
                 self.calls.lock().unwrap().push(format!("speech {job}"));
                 self.sounding.swap(false, Ordering::SeqCst)
             }
@@ -5245,7 +5248,7 @@ pub(crate) mod tests {
             assert_eq!(fake.calls(), ["interrupt", URL]);
             fake.sounding.store(true, Ordering::SeqCst);
             let token = voice.stop_target().unwrap();
-            assert!(voice.stop_word(token, Instant::now()));
+            assert!(voice.stop_word(token, Instant::now(), &|| true));
             assert!(fake.calls().contains(&"speech 0".to_string()));
             assert!(client.expect(RUN_REQUEST).is_empty());
             tts_end(&mut client, "url", URL.as_bytes());

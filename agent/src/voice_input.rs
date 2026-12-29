@@ -382,7 +382,7 @@ impl Capture {
     fn follow(&mut self, state: State) {
         crate::tap_voice::update(&self.voice, self.listener.as_mut(), self.seen, state);
         if let Some(stop) = &mut self.stop {
-            stop.after(state);
+            stop.after(state, &self.tap);
         }
         if state != self.seen {
             let frame = self.microphones.frame();
@@ -492,7 +492,7 @@ fn console(
             _ => break,
         }
         let text = String::from_utf8_lossy(&line);
-        if matches!(text.trim(), "timers" | "dismiss") {
+        if matches!(text.trim(), "timers" | "dismiss" | "stop-word") {
             voice.run_line(&text);
             continue;
         }
@@ -675,6 +675,31 @@ mod tests {
             }
         }
         merged
+    }
+
+    #[test]
+    fn the_console_keeps_the_voice_commands_from_the_simulation() {
+        let Built {
+            voice,
+            timebase,
+            clock,
+            ..
+        } = build(stepped(), &options(None)).unwrap();
+        let (actions, _queue) = channel();
+        let mut passed = Vec::new();
+        let mut input = "timers\ndismiss\nstop-word\nother\n".as_bytes();
+        console(
+            &voice,
+            &clock,
+            &timebase,
+            &actions,
+            &mut input,
+            &mut |line| {
+                passed.push(line.trim().to_string());
+                true
+            },
+        );
+        assert_eq!(passed, ["other"]);
     }
 
     #[test]

@@ -1028,16 +1028,21 @@ impl Timers {
     }
 
     pub fn dismiss(&self, by: Dismissal) -> bool {
-        self.dismiss_if(by, None)
+        self.dismiss_if(by, None, &|| true)
     }
 
-    pub fn dismiss_before(&self, by: Dismissal, instant: Instant) -> bool {
-        self.dismiss_if(by, Some(instant))
+    pub fn dismiss_before(
+        &self,
+        by: Dismissal,
+        instant: Instant,
+        still: &dyn Fn() -> bool,
+    ) -> bool {
+        self.dismiss_if(by, Some(instant), still)
     }
 
-    fn dismiss_if(&self, by: Dismissal, before: Option<Instant>) -> bool {
+    fn dismiss_if(&self, by: Dismissal, before: Option<Instant>, still: &dyn Fn() -> bool) -> bool {
         let mut state = self.lock();
-        if state.closed || (by.needs_notice() && !state.open) {
+        if state.closed || (by.needs_notice() && !state.open) || !still() {
             return false;
         }
         let timers = match before {
@@ -1693,12 +1698,17 @@ pub(crate) mod tests {
         thread::sleep(Duration::from_millis(5));
         timers.receive(event(Kind::Finished, "b", 0));
         assert_eq!(ringing(&timers), 2);
-        assert!(timers.dismiss_before(Dismissal::StopWord, between));
+        assert!(timers.dismiss_before(Dismissal::StopWord, between, &|| true));
         assert_eq!(ringing(&timers), 1);
         assert!(matches!(timers.light(Instant::now()), Light::Ringing(_)));
-        assert!(!timers.dismiss_before(Dismissal::TopTap, between));
+        assert!(!timers.dismiss_before(Dismissal::TopTap, between, &|| true));
+        let refused = || {
+            assert!(timers.state.try_lock().is_err());
+            false
+        };
+        assert!(!timers.dismiss_before(Dismissal::StopWord, Instant::now(), &refused));
         assert!(!chimer.sounds().contains(&Sound::Ack));
-        assert!(timers.dismiss_before(Dismissal::StopWord, Instant::now()));
+        assert!(timers.dismiss_before(Dismissal::StopWord, Instant::now(), &|| true));
         wait("the acknowledgement", || {
             chimer.sounds().contains(&Sound::Ack)
         });
@@ -1714,11 +1724,11 @@ pub(crate) mod tests {
         let spoken = Instant::now();
         thread::sleep(Duration::from_millis(5));
         timers.receive(event(Kind::Finished, "a", 0));
-        assert!(!timers.dismiss_before(Dismissal::StopWord, spoken));
+        assert!(!timers.dismiss_before(Dismissal::StopWord, spoken, &|| true));
         assert_eq!(ringing(&timers), 1);
         assert_eq!(timers.lock().book.counts().0, 1);
         timers.gate(false);
-        assert!(!timers.dismiss_before(Dismissal::StopWord, Instant::now()));
+        assert!(!timers.dismiss_before(Dismissal::StopWord, Instant::now(), &|| true));
         end(&timers);
     }
 

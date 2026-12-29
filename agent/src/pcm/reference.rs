@@ -117,7 +117,18 @@ pub struct Reader {
 
 impl Reader {
     pub fn take_gap(&mut self) -> bool {
-        self.ring.gap.swap(false, Ordering::AcqRel)
+        if !self.ring.gap.swap(false, Ordering::AcqRel) {
+            return false;
+        }
+        let head = self.ring.head.load(Ordering::Acquire);
+        let mut at = self.ring.tail.load(Ordering::Relaxed);
+        while at != head {
+            self.ring.cell(at).store(0, Ordering::Relaxed);
+            at = at.wrapping_add(1);
+        }
+        self.ring.tail.store(head, Ordering::Release);
+        self.resampler = Resampler::default();
+        true
     }
 
     pub fn gapped(&self) -> bool {
@@ -344,7 +355,14 @@ mod tests {
         assert_eq!(sink.sink.0, 3 * 1920);
         assert!(reader.take_gap());
         assert!(!reader.take_gap());
-        assert_eq!(drain(&mut reader, Duration::from_secs(1)).len(), 320);
+        assert!(!reader.pending());
+        assert!(
+            reader
+                .ring
+                .cells
+                .iter()
+                .all(|c| c.load(Ordering::Relaxed) == 0)
+        );
         assert!(sink.write(&pcm(&[7; 960]), &cancel));
         assert_eq!(drain(&mut reader, Duration::from_secs(1)).len(), 160);
     }

@@ -25,6 +25,8 @@ const DEAF: usize = SECOND;
 #[cfg_attr(not(feature = "announce"), allow(dead_code))]
 const VETO: usize = 2 * SECOND;
 const SPOKEN_BEFORE: Duration = Duration::from_millis(500);
+const STALE: Duration = Duration::from_secs(2);
+const SAMPLE_NS: u64 = 1_000_000_000 / SECOND as u64;
 #[cfg(feature = "announce")]
 const KNOWN_AFTER: usize = 2 * SECOND;
 #[cfg(feature = "announce")]
@@ -56,12 +58,17 @@ impl Word for Detector {
 
 pub trait Reading: Send {
     fn fresh(&self) -> bool;
+    fn delay_samples(&self) -> usize;
     fn drop_leading(&self, heard: &mut Heard, samples: usize, end_ns: u64) -> usize;
 }
 
 impl Reading for Tap {
     fn fresh(&self) -> bool {
         Tap::fresh(self)
+    }
+
+    fn delay_samples(&self) -> usize {
+        Tap::skipped_samples(self)
     }
 
     fn drop_leading(&self, heard: &mut Heard, samples: usize, end_ns: u64) -> usize {
@@ -161,7 +168,7 @@ impl Listener {
         reading: &dyn Reading,
         samples: &[f32],
         end_ns: u64,
-        now: impl FnOnce() -> u64,
+        mut now: impl FnMut() -> u64,
     ) {
         self.clear_hit();
         self.veto = self.veto.saturating_sub(samples.len());
@@ -175,20 +182,22 @@ impl Listener {
         }
         let (_, heard) = self
             .heard
-            .get_or_insert_with(|| (token, Heard::begin(0, now)));
+            .get_or_insert_with(|| (token, Heard::begin(0, &mut now)));
         let skipped = reading.drop_leading(heard, samples.len(), end_ns);
         let cutoff = match token.target {
             Target::Ringing => RINGING_CUTOFF,
             Target::Speech(_) | Target::Media(_) => PLAYING_CUTOFF,
         };
         let mut chunk = [0i16; CHUNK];
+        let mut taken = skipped;
         for part in samples[skipped..].chunks(CHUNK) {
+            taken += part.len();
             for (out, sample) in chunk.iter_mut().zip(part) {
                 *out = pcm(*sample);
             }
             let word = &mut self.parts.word;
             let hit = self.voice.with_stop_target(|current| {
-                (current == Some(token) && reading.fresh())
+                (current == Some(token) && self.voice.unannounced() && reading.fresh())
                     .then(|| word.hit(&chunk[..part.len()], cutoff))
             });
             let deaf = self.deaf > 0;
@@ -199,7 +208,9 @@ impl Listener {
                     break;
                 }
                 Some(true) if !deaf => {
-                    self.judge(token, scored);
+                    let behind = samples.len() - taken + reading.delay_samples();
+                    let captured = end_ns.checked_sub(behind as u64 * SAMPLE_NS);
+                    self.judge(token, scored, captured, now());
                     break;
                 }
                 Some(_) => {}
@@ -215,7 +226,7 @@ impl Listener {
         }
     }
 
-    fn judge(&mut self, token: StopToken, scored: bool) {
+    fn judge(&mut self, token: StopToken, scored: bool, captured: Option<u64>, clock: u64) {
         self.deaf = DEAF;
         if let Some((refused, why)) = self.refusal(token.target, scored) {
             count(refused);
@@ -225,11 +236,27 @@ impl Listener {
             );
             return;
         }
-        let now = Instant::now();
-        self.pending = Some(Hit {
-            token,
-            spoken: now.checked_sub(SPOKEN_BEFORE).unwrap_or(now),
-        });
+        let age = captured
+            .filter(|_| clock != 0 && clock != u64::MAX)
+            .map(|captured| Duration::from_nanos(clock.saturating_sub(captured)));
+        if age.is_some_and(|age| age > STALE) {
+            count(&self.counters.outdated);
+            eprintln!(
+                "stop word: heard for {}, the word is too old",
+                token.target.name()
+            );
+            return;
+        }
+        let Some(spoken) = age.and_then(|age| Instant::now().checked_sub(age + SPOKEN_BEFORE))
+        else {
+            count(&self.counters.dropped);
+            eprintln!(
+                "stop word: heard for {}, its time is unknown",
+                token.target.name()
+            );
+            return;
+        };
+        self.pending = Some(Hit { token, spoken });
     }
 
     #[cfg(feature = "announce")]
@@ -278,19 +305,21 @@ impl Listener {
         true
     }
 
-    pub fn after(&mut self, state: State) {
+    pub fn after(&mut self, state: State, reading: &dyn Reading) {
         if state == State::Open {
-            self.act();
+            self.act(reading);
         } else {
             self.clear();
         }
     }
 
-    fn act(&mut self) {
+    fn act(&mut self, reading: &dyn Reading) {
         let Some(hit) = self.pending.take() else {
             return;
         };
-        let acted = self.voice.stop_word(hit.token, hit.spoken);
+        let acted = self
+            .voice
+            .stop_word(hit.token, hit.spoken, &|| reading.fresh());
         let (counter, result) = if acted {
             (&self.counters.acted, "stopped")
         } else {
@@ -328,6 +357,7 @@ mod tests {
     struct Heard10 {
         say: bool,
         steps: usize,
+        scored: usize,
         resets: usize,
         cutoff: u8,
     }
@@ -344,6 +374,7 @@ mod tests {
         }
 
         fn reaches(&mut self, samples: &[i16], cutoff: u8) -> bool {
+            self.0.lock().unwrap().scored += 1;
             samples.contains(&MARK) || samples.contains(&FAINT) && cutoff <= FAINT_SCORE
         }
 
@@ -352,11 +383,20 @@ mod tests {
         }
     }
 
-    struct Input(Arc<AtomicBool>);
+    const END: u64 = 1 << 40;
+
+    struct Input {
+        fresh: Arc<AtomicBool>,
+        delay: usize,
+    }
 
     impl Reading for Input {
         fn fresh(&self) -> bool {
-            self.0.load(Ordering::SeqCst)
+            self.fresh.load(Ordering::SeqCst)
+        }
+
+        fn delay_samples(&self) -> usize {
+            self.delay
         }
 
         fn drop_leading(&self, _: &mut Heard, _: usize, _: u64) -> usize {
@@ -382,12 +422,14 @@ mod tests {
         model: Model,
         fresh: Arc<AtomicBool>,
         output: Tapped<Null>,
+        delay: usize,
+        late: Duration,
     }
 
     impl Bench {
         fn new() -> Self {
             let model = Model::default();
-            Self::with(model.clone(), Box::new(model), Box::new(Model::default()))
+            Self::with(model.clone(), Box::new(model.clone()), Box::new(model))
         }
 
         fn with(model: Model, word: Box<dyn Word>, heard: Box<dyn Word>) -> Self {
@@ -409,7 +451,28 @@ mod tests {
                 model,
                 fresh: Arc::new(AtomicBool::new(true)),
                 output,
+                delay: 0,
+                late: Duration::ZERO,
             }
+        }
+
+        fn output_reader(&self) -> &crate::pcm::reference::Reader {
+            &self.listener.parts.output.as_ref().unwrap().reader
+        }
+
+        fn input(&self) -> Input {
+            Input {
+                fresh: Arc::clone(&self.fresh),
+                delay: self.delay,
+            }
+        }
+
+        fn deliver(&mut self, samples: usize) {
+            let input = self.input();
+            let clock = END + self.late.as_nanos() as u64;
+            self.listener
+                .hear(&input, &vec![0.0; samples], END, || clock);
+            self.listener.after(State::Open, &input);
         }
 
         fn write(&mut self, value: i16, chunks: usize) {
@@ -427,10 +490,8 @@ mod tests {
         }
 
         fn hear(&mut self, chunks: usize) {
-            let input = Input(Arc::clone(&self.fresh));
             for _ in 0..chunks {
-                self.listener.hear(&input, &[0.0; CHUNK], 1, || 1);
-                self.listener.after(State::Open);
+                self.deliver(CHUNK);
             }
         }
 
@@ -448,6 +509,10 @@ mod tests {
 
         fn steps(&self) -> usize {
             self.model.0.lock().unwrap().steps
+        }
+
+        fn scored(&self) -> usize {
+            self.model.0.lock().unwrap().scored
         }
 
         fn counts(&self) -> [u64; 6] {
@@ -468,7 +533,14 @@ mod tests {
     fn without_a_target_the_model_is_never_run() {
         let mut bench = Bench::new();
         bench.say();
-        bench.hear(50);
+        bench.hear(1_000);
+        assert_eq!(bench.steps(), 0);
+        assert_eq!(bench.scored(), 0);
+        bench.play(0, 3);
+        let scored = bench.scored();
+        assert!(scored > 0);
+        bench.hear(1_000);
+        assert_eq!(bench.scored(), scored);
         assert_eq!(bench.steps(), 0);
         bench.ring("a");
         bench.rig.voice.set_mute(Mute::On);
@@ -481,9 +553,9 @@ mod tests {
         let mut bench = Bench::new();
         bench.ring("a");
         bench.model.0.lock().unwrap().say = true;
-        let input = Input(Arc::clone(&bench.fresh));
-        bench.listener.hear(&input, &[0.0; CHUNK], 1, || 1);
-        bench.listener.after(State::Rearming);
+        let input = bench.input();
+        bench.listener.hear(&input, &[0.0; CHUNK], END, || END);
+        bench.listener.after(State::Rearming, &input);
         assert!(bench.rig.rings());
         assert_eq!(bench.counts(), [0, 0, 1, 0, 0, 0]);
         bench.fresh.store(false, Ordering::SeqCst);
@@ -658,13 +730,13 @@ mod tests {
             } else {
                 bench.rig.speaker.sound(Some(Sounding::Media(1)));
             }
-            let input = Input(Arc::clone(&bench.fresh));
+            let input = bench.input();
             for (heard, out) in mix.chunks(CHUNK).zip(played.chunks(CHUNK)) {
                 let pcm: Vec<u8> = out.iter().flat_map(|s| s.to_le_bytes()).collect();
                 bench.output.write(&pcm, &AtomicBool::new(false));
                 let samples: Vec<f32> = heard.iter().map(|&s| f32::from(s) / 32_768.0).collect();
-                bench.listener.hear(&input, &samples, 1, || 1);
-                bench.listener.after(State::Open);
+                bench.listener.hear(&input, &samples, END, || END);
+                bench.listener.after(State::Open, &input);
             }
             let case = format!("{target}, {stopped}, {:?}", bench.counts());
             if target == "ring" {
@@ -691,5 +763,125 @@ mod tests {
         bench.say();
         assert!(bench.rig.rings());
         assert_eq!(bench.counts()[3], 1);
+    }
+
+    fn waits_for(what: impl Fn() -> bool) {
+        let started = Instant::now();
+        while !what() {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            std::thread::yield_now();
+        }
+    }
+
+    #[test]
+    fn a_mute_or_a_stale_input_while_the_step_waits_runs_no_inference() {
+        for muted in [true, false] {
+            let mut bench = Bench::new();
+            let speaker = Arc::clone(&bench.rig.speaker);
+            let voice = Arc::clone(&bench.rig.voice);
+            let fresh = Arc::clone(&bench.fresh);
+            speaker.sound(Some(Sounding::Media(1)));
+            std::thread::scope(|scope| {
+                let held = speaker.look.lock().unwrap();
+                scope.spawn(|| bench.hear(1));
+                waits_for(|| speaker.looks.load(Ordering::SeqCst) > 0);
+                if muted {
+                    scope.spawn(|| voice.set_mute(Mute::On));
+                    waits_for(|| !voice.unannounced());
+                } else {
+                    fresh.store(false, Ordering::SeqCst);
+                }
+                drop(held);
+            });
+            assert_eq!(bench.steps(), 0, "{muted}");
+        }
+    }
+
+    #[test]
+    fn an_input_that_goes_stale_after_the_hit_stops_nothing() {
+        let mut bench = Bench::new();
+        bench.ring("a");
+        bench.model.0.lock().unwrap().say = true;
+        let input = bench.input();
+        bench.listener.hear(&input, &[0.0; CHUNK], END, || END);
+        bench.fresh.store(false, Ordering::SeqCst);
+        bench.listener.after(State::Open, &input);
+        assert!(bench.rig.rings());
+        assert_eq!(bench.counts(), [0, 1, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn what_began_to_ring_after_the_word_was_captured_goes_on() {
+        let second = Duration::from_secs(1);
+        for (late, delay, samples) in [
+            (Duration::ZERO, 0, CHUNK),
+            (second, 0, CHUNK),
+            (Duration::ZERO, SECOND, CHUNK),
+            (Duration::ZERO, 0, SECOND + CHUNK),
+        ] {
+            let mut bench = Bench::new();
+            bench.ring("a");
+            std::thread::sleep(Duration::from_millis(1_100));
+            bench.ring("b");
+            std::thread::sleep(Duration::from_millis(100));
+            bench.late = late;
+            bench.delay = delay;
+            bench.model.0.lock().unwrap().say = true;
+            bench.deliver(samples);
+            let older = late.is_zero() && delay == 0 && samples == CHUNK;
+            assert_eq!(bench.counts()[0], 1);
+            assert_eq!(bench.rig.rings(), !older, "{late:?} {delay} {samples}");
+        }
+    }
+
+    #[test]
+    fn a_word_that_is_old_or_without_a_time_stops_nothing() {
+        let mut bench = Bench::new();
+        bench.ring("a");
+        bench.late = STALE + Duration::from_millis(1);
+        bench.say();
+        assert!(bench.rig.rings());
+        assert_eq!(bench.counts(), [0, 1, 0, 0, 0, 0]);
+        bench.hear(DEAF / CHUNK);
+        let input = bench.input();
+        for (end, clock) in [(END, u64::MAX), (END, 0), (0, END)] {
+            bench.model.0.lock().unwrap().say = true;
+            let samples = vec![0.0; 2 * CHUNK];
+            bench.listener.hear(&input, &samples, end, || clock);
+            bench.listener.after(State::Open, &input);
+            assert!(bench.rig.rings());
+            bench.late = Duration::ZERO;
+            bench.hear(DEAF / CHUNK);
+        }
+        assert_eq!(bench.counts(), [0, 1, 3, 0, 0, 0]);
+        bench.say();
+        assert!(!bench.rig.rings());
+    }
+
+    #[test]
+    fn after_a_gap_only_two_seconds_that_followed_it_make_the_output_known() {
+        for (chunks, known) in [(WARM - 1, false), (WARM, true)] {
+            let mut bench = Bench::new();
+            bench.ring("a");
+            bench.output.begin(Format {
+                rate: 96_000,
+                channels: 2,
+            });
+            let block = vec![0; 96_000 / 100 * 4];
+            for _ in 0..300 {
+                bench.output.write(&block, &AtomicBool::new(false));
+            }
+            assert!(bench.output_reader().gapped());
+            bench.hear(1);
+            assert!(!bench.output_reader().pending());
+            bench.output.begin(Format {
+                rate: 16_000,
+                channels: 1,
+            });
+            bench.play(0, chunks);
+            bench.say();
+            assert_eq!(!bench.rig.rings(), known, "{chunks}");
+            assert_eq!(bench.counts()[4], u64::from(!known), "{chunks}");
+        }
     }
 }

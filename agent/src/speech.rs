@@ -15,10 +15,10 @@ pub trait Speaker: Send + Sync {
     fn sounding(&self) -> Option<Sounding> {
         None
     }
-    fn hush_speech(&self, _job: u64) -> bool {
+    fn hush_speech(&self, _job: u64, _still: &dyn Fn() -> bool) -> bool {
         false
     }
-    fn pause_session(&self, _session: u64) -> bool {
+    fn pause_session(&self, _session: u64, _still: &dyn Fn() -> bool) -> bool {
         false
     }
     fn speak(&self, urls: &[&str], order: Order, done: Completion) -> Result<u64, String>;

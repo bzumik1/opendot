@@ -8,6 +8,13 @@ Saying "Stop", without a wake word, silences a ringing timer or alarm and stops 
 opendot-agent serve --encryption-key-file KEY --voice ul9 --timers memory --local-stop stop.tflite
 ```
 
+The command alone does not give an audible device or, on an Echo, a listening one:
+
+- the speaker starts at volume 0, and there is no sound while the mute is on;
+- sounds and media need a player, so a build with an output and `--announce-source`;
+- the evidence that the mute switch of the hardware is read correctly is absent, so on an Echo the production path refuses to open the microphone and nothing listens `[S]`;
+- `serve-ul9` has no `--local-stop`.
+
 **Status: built, off by default, not tested on hardware. The open model misses targets 1, 2, 3, 6 and 8, so the option must stay off.** Labels: `[P]` proven on hardware, `[S]` shown by reading code or files, `[M]` measured on a computer with simulated or recorded input, `[U]` untested, `[A]` assumed. `[M]` is never proof for the Echo. Nothing here is `[P]` today.
 
 ## Targets
@@ -68,7 +75,7 @@ All of this is read under the lock of `Voice`. If one item fails there is no per
 
 `Ringing` wins over the others. No client is needed for any of them.
 
-**The mute wins over a running step.** The model runs on steps of 10 ms, and each step runs while the lock of `Voice` is held, after the permission was read under the same hold. A mute change that is not `Off` first sets an atomic flag and then takes the same lock. Before each step the listener checks that flag and that the reading of the switch is still fresh; if either fails it stops and clears. So once a mute is announced no further step starts, and the change waits for one step at most. No other lock is held during a step. A step is 10 ms of audio, not 10 ms of work: how long it takes on the A55, and how long mute, API and playback wait for it, is measured on the Echo and is part of target 12.
+**The mute wins over a running step.** The model runs on steps of 10 ms, and each step runs while the lock of `Voice` is held, after the permission was read under the same hold. A mute change that is not `Off` first sets an atomic flag and then takes the same lock. The permission reads that flag last, after it has asked the timers and the player, which have locks of their own and can make it wait. Before each step the listener reads the flag and the freshness of the switch reading again, after the target; if either fails it stops and clears. So once a mute is announced no further step starts, and the change waits for one step at most. No other lock is held during a step. A step is 10 ms of audio, not 10 ms of work: how long it takes on the A55, and how long mute, API and playback wait for it, is measured on the Echo and is part of target 12.
 
 **A hit is not acted on inside the capture callback.** The input checks once more after the callback that the reading of the switch is still fresh (`finish_release`). Only when it says `Open` does the listener act on the hit; otherwise the hit is dropped with everything else.
 
@@ -82,11 +89,17 @@ A detector needs 1 s of input before it can hit. A sound shorter than that canno
 
 | Target | Action | Guard under the owner's lock |
 |---|---|---|
-| `Ringing` | `Timers::dismiss_before(Dismissal::StopWord, spoken)`: silences what rings, running timers stay, the acknowledge sound plays, waiting media goes on | only what began to ring before `spoken`, which is the hit minus 500 ms. One that starts to ring during the word goes on |
+| `Ringing` | `Timers::dismiss_before(Dismissal::StopWord, spoken)`: silences what rings, running timers stay, the acknowledge sound plays, waiting media goes on | only what began to ring before `spoken`. One that starts to ring during or after the word goes on |
 | `Speech` | the job ends (`hush(job)`). If it is the speech of an Assist run or an announcement that `Voice` tracks, that run ends as with `stop`: no new run, no follow-up input, no second start from `TTS_END`. Another run is not touched, and completion is reported as always | the job identifier |
 | `Media` | pause. A wrong hit costs one "play", not the queue, and it is what a tap does | the session identifier |
 
 If the guard fails nothing happens; there is no second choice.
+
+**Where a mute and an action are ordered.** The owner of the target reads the mute flag and the freshness of the switch reading once more, under the lock under which it makes the change and immediately before the change. That read is the commitment point. A mute announced before it wins and nothing is changed. A mute announced after it is ordered after the action: the ring is already dismissed, the speech ended or the media paused, and the mute then takes effect as usual. A tap reads the flag at the same point.
+
+**When the word was spoken** is taken from the audio, not from the clock at the hit. `spoken` is 500 ms before the capture time of the 10 ms step that hit. That time is counted back from the capture time of the last sample of the delivery, by the samples that follow the step and by those that the privacy gate and the decimator hold back, about 100 to 350 ms. A hit older than 2 s counts as outdated, and one without a usable time is dropped.
+
+**The capture thread can wait** for the locks of `Voice`, of the timers, of the player and of the input's reading. No file is read or written while the lock of the timers is held on these paths. The longest wait on the Echo is not measured (target 12, `[U]`). A refused hit writes one log line, at most once a second of audio, and a log line never waits for a full pipe.
 
 After a hit the detector is reset and is deaf for 1 s.
 
@@ -98,14 +111,18 @@ The dismissal does not wait for the network. If a client is connected, Home Assi
 
 **Speech and media** can contain the word, and they can sound while a timer rings: an announcement replaces the melody, or the melody waits for it. So the veto depends on what was played, not on the target. A second instance of the same model listens to the reference: what the agent writes to the output, as 16 kHz mono.
 
-- A wrapper around the player's `Sink` copies each accepted block into preallocated storage for more than 1 s, with the job's kind. The storage is a lock-free ring with one writer and one reader, so the wrapper never waits; if it cannot store a block it marks a gap. It is built only with `--local-stop`.
+- A wrapper around the player's `Sink` copies each block that the agent writes into preallocated storage for more than 1 s, with the job's kind. The storage is a lock-free ring with one writer and one reader, so the wrapper never waits; if it cannot store a block it marks a gap. It is built only with `--local-stop`.
+- The copy is made before the sink accepts the block, and on the hardware output before the real speaker volume, limiter and DSP. What sounds can differ from what is scored, so the veto on that path is `[U]`.
+- After a gap the reader discards everything that is queued, resets the detector and the resampler, and counts only what follows.
 - The capture thread converts and scores the reference of speech and media, at most 40 ms of it per 10 ms of input. Blocks of the melody are not scored.
 - A reference score at or above 0.5, the model's own cutoff, refuses hits of the microphone for the next 2 s. It is lower than the cutoff for the microphone on purpose, because the room can raise the score of a word a little. Playing speech or music, that refuses hits 0.3 to 0.5 % of the time `[M]`. A block is written at most the 160 ms of the output buffer before it sounds, also after an underrun, and a hit comes within about 0.3 s of the word; the rest is room for reverberation.
 - A hit is also refused while the reference is not known: after a gap or a start, until that detector has passed its warm-up of 1 s, **and for 1 s more**. A word played at the end of the warm-up is suppressed in the reference but reaches the microphone's detector later, by at most the 160 ms of the buffer and the 0.3 s of a hit.
 - The reference must have been scored up to the time of the hit. Blocks that wait to be scored refuse it.
 - For `Ringing` both rules apply only if speech or media was written in the last 2 s. With the melody alone nothing can refuse the word.
 
-The storage overflows only if the capture thread stands still for more than a second, which the capture reports as an overrun of its own. The time in which hits were refused, and why, is counted and printed by the console command `stop-word`. Refusing is the safe side: button, tap and app still work.
+The storage overflows only if the capture thread stands still for more than a second, which the capture reports as an overrun of its own. The refused hits, not the time in which they would be refused, are counted by reason and printed by the console command `stop-word`. Refusing is the safe side: button, tap and app still work.
+
+**When the second detector runs.** Its only input is the storage of what the agent wrote: no microphone sample reaches it, and it never acts, it only refuses. It runs in the capture thread with each delivery of the input, with or without a permission to listen, on blocks of speech and media, until the storage is empty. Without written output it runs no inference. It does not depend on the permission, because then the first two seconds of every answer could not be stopped. After the end of playback it runs for at most 12.5 s of delivered input: the storage holds 400,000 samples, which at the lowest format, 8 kHz mono, are 50 s, and it is read four times as fast as the input arrives. While the input delivers nothing, what waits stays and is scored afterwards.
 
 The price: who says "stop" within 2 s of a played "stop" must repeat it, and a recording that says it all the time cannot be stopped by voice.
 
@@ -144,7 +161,7 @@ Two constants, one for `Ringing` and one for `Speech` and `Media`. The rule was 
 |---|---|
 | Pin, load, changeable cutoff | `wake-word/src/detector.rs` |
 | Listener, veto, reference | `agent/src/stop_word.rs` |
-| Permission and action | `agent/src/voice.rs` |
+| Permission and action | `agent/src/voice/stop.rs` |
 | `dismiss_before`, `Dismissal::StopWord`, `Dismissal::TopTap` | `agent/src/timers.rs` |
 | Reference wrapper, job and session identifiers, `pause_session` | `agent/src/announce.rs`, `agent/src/announce/deck.rs` |
 | Option | `--local-stop FILE`, needs `--voice` with a microphone |
@@ -160,14 +177,17 @@ The listener is fed next to the wake word's from the same input period, works wi
 | Output fails | no permission for speech and media; the ringing light has no sound and is dismissed by button |
 | Model file wrong or missing | feature off, agent runs |
 | Detector slower than real time | the capture has its own overrun handling; the listener is cleared after a gap |
-| Agent crashes with the option | the supervisor drops the extra options after three quick failures ([timers-alarms.md](timers-alarms.md#service)) |
+| Agent crashes with the option | the supervisor drops the extra options after three quick failures ([timers-alarms.md](timers-alarms.md#service)). A crash later than five seconds after the start is not a quick one and does not count |
 | False dismissal of an alarm | the worst case, because someone sleeps on. Targets 5 and 6 bound it. An alarm is not snoozed or rung again |
 
 ## Tests
 
-- Unit and property tests: permission table over all combinations of mute, ring, input, client and target; token outdated by mute, new job, new session; a timer that starts to ring during the word; a mute from another thread during a step, and one announced between the last step and the action; a hit dropped by a failed freshness check; a played word at every offset around the end of the reference's warm-up; an announcement with the word while a timer rings; random event sequences where no action may happen without a permission at that time; veto window, gap, start and full queue; reset and zeroing; both pins refuse each other's files.
-- Simulated satellite with the real model and synthetic speech (ignored without the files, as for the wake word): dismissal over the melody and in the pause, muted, unknown, without a client.
-- Home Assistant Core check `local-stop` with `--network none`: a timer rings, the word is played into the simulated input over the melody, the output falls silent; the same with the connection cut and after a restart; the mute refuses it; music and speech without the word keep playing; without the option the word does nothing.
+| Kind | What it covers | What it does not show |
+|---|---|---|
+| Unit and property tests with a fake model and fake input | the permission table over mute, ring, input, client and target; a token outdated by mute, new job, new session; a timer that starts to ring during or after the word, with held-back and late audio; a mute announced while a step or an owner waits, and at the commitment point; a word that is too old or has no time; a played word at offsets around the end of the reference's warm-up; a gap in the reference; an announcement with the word while a timer rings; random event sequences without an action that was not permitted; no inference of either detector while idle | anything about the model or the audio |
+| Listener with fake input and the real model (`the_real_model_hears_the_word_over_the_melody_and_not_in_the_output`, ignored without the files) | one synthetic word mixed over the melody silences a ring and pauses media, and the same audio played as media does not | recall, false hits, any hardware |
+| Home Assistant Core check `local-stop` with `--network none` ([timers-alarms.md](timers-alarms.md#verification)) | the path with the real model and synthetic speech in the simulated input: a ringing timer, the connection cut, a restart, the mute, speech without the word, music, no option | how often the word is heard; any hardware |
+| Hardware | none | everything |
 
 ## Comparison with a stock Echo
 
