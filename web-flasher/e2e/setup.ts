@@ -19,4 +19,8 @@ export default async (): Promise<void> => {
   const plan = fileURLToPath(new URL('../node_modules/.testkit/web-plan.json', import.meta.url))
   writeFileSync(plan, JSON.stringify({ ...JSON.parse(readFileSync(`${template}/plan.json`, 'utf8')), releaseKeys: [TEST_KEY] }))
   await build(makeConfig({ target: 'hosted', outDir: fileURLToPath(new URL('../dist-test/hosted/web', import.meta.url)), plan, release: release() }))
+  const vaultPlan = fileURLToPath(new URL('../node_modules/.testkit/vault-plan.json', import.meta.url))
+  const small = JSON.parse(readFileSync(`${template}/plan.json`, 'utf8'))
+  writeFileSync(vaultPlan, JSON.stringify({ ...small, releaseKeys: [TEST_KEY], limits: { ...small.limits, nandChunk: 2 * small.limits.peb } }))
+  await build(makeConfig({ target: 'hosted', root: fileURLToPath(new URL('vault', import.meta.url)), outDir: fileURLToPath(new URL('../dist-test/hosted/vault', import.meta.url)), plan: vaultPlan }))
 }
