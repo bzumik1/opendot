@@ -15,6 +15,7 @@ WPA_PID=$RUN/wpa_supplicant.pid
 DHCP_PID=$RUN/udhcpc.pid
 CONNECT_PID=$RUN/connect.pid
 STATE=$RUN/recover.state
+SINGLE=$RUN/recover.single
 LOG=$RUN/recover.log
 BEAT=$RUN/recover.beat
 HOLD=$RUN/recover-hold
@@ -57,6 +58,8 @@ pending=
 settle=0
 silent_since=-1
 silent_seen=-1
+single=
+single_seen=
 
 if sleep 0.1 2> /dev/null; then
 	TICK=0.1
@@ -796,10 +799,25 @@ step() {
 	locked_step 9>> "$RUN/recover.lock"
 }
 
+note_single_step() {
+	if [ -n "$single" ]; then
+		echo "$$ $now" 2> /dev/null > "$SINGLE" && return
+		log "a single check cannot be recorded in $SINGLE; it ends"
+		return 1
+	fi
+	last_single=
+	if [ -e "$SINGLE" ] && ! { read -r last_single || true; } 2> /dev/null < "$SINGLE"; then
+		silent_since=-1
+	fi
+	[ "$last_single" = "$single_seen" ] || silent_since=-1
+	single_seen=$last_single
+}
+
 locked_step() {
 	flock -n 9 || return 0
 	now=$(uptime_now)
 	load_state
+	note_single_step || return 1
 	silent_before=$silent_since
 	silent_since=-1
 	if [ -z "$watchdog" ]; then
@@ -912,7 +930,7 @@ umask 077
 [ -d "$RUN" ] || mkdir -m 0700 "$RUN"
 case "$1" in
 run) run ;;
-step) step ;;
+step) single=1; step ;;
 diag) calls=0; diag ;;
 redact) redact ;;
 *) echo "Usage: $0 {run|step|diag|redact}"; exit 1 ;;

@@ -1266,6 +1266,46 @@ run_until 8215 9145
 check "one restart after 3900 s with the new supervisor" "$(count '^wpa_supplicant ') $(count '^kill ')" "1 1"
 common_checks
 
+CASE=silence-ended-by-a-separate-single-step
+setup
+supervise
+at 100
+touch "$T/wpa/hung"
+run_until 115 4270
+check "nothing stopped yet" "$(count '^wpa_supplicant ') $(count '^kill ')" "0 0"
+rm "$T/wpa/hung"
+echo SCANNING > "$T/wpa/state"
+echo "4285.42 9999.00" > "$T/proc/uptime"
+run_step "$WORK/bin"
+check "the single step gets the answer" "$(logged 'state no-association')" 1
+touch "$T/wpa/hung"
+at 4300
+check "one missed check stops nothing" "$(count '^wpa_supplicant ') $(count '^kill ')" "0 0"
+run_until 4330 8170
+check "nothing before 3900 s of new silence" "$(count '^wpa_supplicant ') $(count '^kill ')" "0 0"
+run_until 8200 9130
+check "one restart after them" "$(count '^wpa_supplicant ') $(count '^kill ')" "1 1"
+common_checks
+
+CASE=single-step-that-cannot-be-recorded
+setup
+at 100
+mkdir "$T/run/recover.single.d"
+rm "$T/run/recover.single"
+mv "$T/run/recover.single.d" "$T/run/recover.single"
+asked=$(wc -l < "$T/calls")
+state_sum=$(cksum < "$T/run/recover.state")
+echo "115.42 9999.00" > "$T/proc/uptime"
+run_step "$WORK/bin"
+check "the step reports it" "$?" 1
+check "nothing asked or done" "$(wc -l < "$T/calls")" "$asked"
+check "the state stays" "$(cksum < "$T/run/recover.state")" "$state_sum"
+check "reason logged" "$(logged 'a single check cannot be recorded')" 1
+rmdir "$T/run/recover.single"
+at 130
+check "the next one runs again" "$([ "$(wc -l < "$T/calls")" -gt "$asked" ] && echo yes)" yes
+common_checks
+
 CASE=single-steps-know-no-silence
 setup
 at 100
