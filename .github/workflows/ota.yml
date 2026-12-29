@@ -46,8 +46,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [all, real, real-rounds]
-    name: ${{ matrix.mode == 'all' && 'Home Assistant and two simulators' || matrix.mode == 'real' && 'Full-size simulated transfer failures' || 'Home Assistant and ARM64 synthetic NAND' }}
+        mode: [all, real, real-rounds, real-lab]
+    name: ${{ matrix.mode == 'all' && 'Home Assistant and two simulators' || matrix.mode == 'real' && 'Full-size simulated transfer failures' || matrix.mode == 'real-rounds' && 'Home Assistant and ARM64 synthetic NAND' || 'ARM64 synthetic NAND resets and health' }}
     env:
       MODE: ${{ matrix.mode }}
     steps:
@@ -87,6 +87,7 @@ jobs:
         if: matrix.mode != 'all'
         run: cargo run --locked -p opendot-ota-sim --example ci_pairs -- target/ci-fixture
       - name: Run isolated Home Assistant Core
+        if: matrix.mode != 'real-lab'
         shell: bash
         run: |
           set -o pipefail
@@ -96,7 +97,7 @@ jobs:
           fi
           tools/ha-ota-check.sh "$BIN/opendot-ota-controller" "$BIN/opendot-ota-sim" "$BIN/ota-sim-supervisor" "$MODE" "${args[@]}" 2>&1 | tee target/home-assistant.log
       - name: Prepare the loopback-only kernel and ARM64 toolchain
-        if: matrix.mode == 'real-rounds'
+        if: matrix.mode == 'real-rounds' || matrix.mode == 'real-lab'
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross jq
@@ -106,13 +107,16 @@ jobs:
           docker build --iidfile target/ci-ota-tools.id - <bootctl-ubi/lab/ci.Dockerfile
           curl --fail --location --retry 3 --proto '=https' -o target/linux.tar.xz https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.120.tar.xz
           sh bootctl-ubi/lab/prepare-kernel-net.sh target/linux.tar.xz
-          LAB_KERNEL_TREE=$PWD/out/ubi-lab-net/linux LAB_KERNEL_IMAGE=$(cat target/ci-ota-tools.id) sh bootctl-ubi/lab/build-kernel-net.sh
-      - name: Run the updater on Linux UBI and compare all 75 trials
-        if: matrix.mode == 'real-rounds'
+          LAB_KERNEL_JOBS=$(nproc) LAB_KERNEL_TREE=$PWD/out/ubi-lab-net/linux LAB_KERNEL_IMAGE=$(cat target/ci-ota-tools.id) sh bootctl-ubi/lab/build-kernel-net.sh
+      - name: Build the ARM64 pair guest
+        if: matrix.mode == 'real-rounds' || matrix.mode == 'real-lab'
         run: |
           sh bootctl-ubi/lab/extract-transfer.sh . --head
           cp -R target/ci-fixture/pairs out/ubi-lab/pairs
           sh bootctl-ubi/lab/build-pair-guest.sh
+      - name: Run the updater on Linux UBI and compare all 75 trials
+        if: matrix.mode == 'real-rounds'
+        run: |
           LAB_QEMU_IMAGE=$(cat target/ci-ota-tools.id)
           export LAB_QEMU_IMAGE LAB_TIMEOUT=1500
           LAB_LOG=base.log sh bootctl-ubi/lab/run-net.sh watch,compare,bounds,errors,kill,real
@@ -129,24 +133,24 @@ jobs:
           python3 -I tools/compare-ota-rounds.py target/ci-fixture/approvals/second "$work/root-pair/inputs" target/home-assistant.log "$work/rounds.log"
 
       - name: Install and roll back on ARM64 UBI from Home Assistant Core
-        if: matrix.mode == 'real-rounds'
+        if: matrix.mode == 'real-lab'
         run: |
           LAB_QEMU_IMAGE=$(cat target/ci-ota-tools.id) sh bootctl-ubi/lab/run-ha-boot.sh "$BIN" ubi-update
 
       - name: Reset the ARM64 receiver during installation on both slots
-        if: matrix.mode == 'real-rounds'
+        if: matrix.mode == 'real-lab'
         run: |
           LAB_QEMU_IMAGE=$(cat target/ci-ota-tools.id) LAB_LOG=install-reset.log LAB_TIMEOUT=600 sh bootctl-ubi/lab/run-net.sh installreset
           grep '^LAB installreset' out/ubi-lab-net/install-reset.log
 
       - name: Reset during signed trial commits on both slots
-        if: matrix.mode == 'real-rounds'
+        if: matrix.mode == 'real-lab'
         run: |
           LAB_QEMU_IMAGE=$(cat target/ci-ota-tools.id) LAB_LOG=commit-reset.log LAB_TIMEOUT=600 sh bootctl-ubi/lab/run-net.sh commitreset
           grep '^LAB commitreset' out/ubi-lab-net/commit-reset.log
 
       - name: Check weekly FIT reads, ECC relocation and time across restarts
-        if: matrix.mode == 'real-rounds'
+        if: matrix.mode == 'real-lab'
         env:
           CC_aarch64_unknown_linux_musl: aarch64-linux-gnu-gcc
           AR_aarch64_unknown_linux_musl: aarch64-linux-gnu-ar
@@ -161,13 +165,13 @@ jobs:
           grep -E '^LAB weeklyreset|^UBIFS .*: recovery ' out/ubi-lab-net/weekly-reset.log
 
       - name: Interrupt the weekly UBIFS checkpoint writes on synthetic NAND
-        if: matrix.mode == 'real-rounds'
+        if: matrix.mode == 'real-lab'
         run: |
           LAB_QEMU_IMAGE=$(cat target/ci-ota-tools.id) LAB_LOG=weekly-write.log LAB_TIMEOUT=600 sh bootctl-ubi/lab/run-net.sh weeklywrite
           grep '^LAB weeklywrite' out/ubi-lab-net/weekly-write.log
 
       - name: Check agent health, interrupted commits and manual recovery under ARM64
-        if: matrix.mode == 'real-rounds'
+        if: matrix.mode == 'real-lab'
         run: |
           busybox=busybox:1.37.0-musl@sha256:ab3c17bffe320906cb217e1ef8d840a2c188a4a133b53216f6f10acb6360981d
           docker pull --platform=linux/arm64 "$busybox"
@@ -179,6 +183,6 @@ jobs:
           LAB_QEMU_IMAGE=$(cat target/ci-ota-tools.id) LAB_ROOT=root-health LAB_LOG=health.log LAB_TIMEOUT=600 sh bootctl-ubi/lab/run-net.sh health
 
       - name: Observe both interrupted ARM64 commits from Home Assistant Core
-        if: matrix.mode == 'real-rounds'
+        if: matrix.mode == 'real-lab'
         run: |
           LAB_QEMU_IMAGE=$(cat target/ci-ota-tools.id) sh bootctl-ubi/lab/run-ha-boot.sh "$BIN"

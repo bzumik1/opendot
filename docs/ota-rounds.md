@@ -4,17 +4,18 @@ The [linked run](#home-assistant-controlling-the-ubi-guest) uses Home Assistant 
 
 ## Automated coverage
 
-[OTA lab](../.github/workflows/ota.yml) defines three jobs on GitHub-hosted Linux runners for relevant pushes and pull requests. It also supports manual dispatch. The jobs fetch public dependencies before starting the isolated tests. No runner needs an Echo, access to a household network or a production signing key.
+[OTA lab](../.github/workflows/ota.yml) defines four jobs on GitHub-hosted Linux runners for relevant pushes and pull requests. It also supports manual dispatch. The jobs fetch public dependencies before starting the isolated tests. No runner needs an Echo, access to a household network or a production signing key.
 
 | Mode | Checks |
 | --- | --- |
 | `all` | Home Assistant Core with two simulated devices, late fallback, shared blocking, trial failures, outages, service restarts and repeated updates |
 | `real` | Full-size transfers through Home Assistant, damaged running files, signed approval changes, process kills, damaged transfers and lost confirmations |
-| `real-rounds` | The 50 installs and 25 rollbacks through Home Assistant and ARM64 Linux UBI, with a comparison of both logs, followed by the same series with Core controlling the guest. Separate guest runs cover transfer boundaries, errors, 56 simulated interruptions, agent health, [16 resets during signed commits](#resets-during-signed-commits), manual recovery and [weekly FIT reads](weekly-boot-reads.md#automated-maintenance-checks). |
+| `real-rounds` | The 50 installs and 25 rollbacks through Home Assistant and ARM64 Linux UBI, with a comparison of both logs. Separate guest runs cover transfer boundaries, errors and 56 simulated interruptions. |
+| `real-lab` | The same series with Core controlling the guest. Separate guest runs cover agent health, [16 resets during signed commits](#resets-during-signed-commits), manual recovery and [weekly FIT reads](weekly-boot-reads.md#automated-maintenance-checks). |
 
-The mode names predate CI. **Both full-size CI jobs use generated data.** The `ci_pairs` example fills files to the byte lengths below and signs approval lists with disposable keys held in memory. The guest uses its own test trust fixtures. The data are neither bootable images nor evidence of FIT validation. The separate replay below uses actual Buildroot outputs. It requires the packaging inputs and is outside this workflow.
+The mode names predate CI. **The three full-size CI jobs use generated data.** The `ci_pairs` example fills files to the byte lengths below and signs approval lists with disposable keys held in memory. The guest uses its own test trust fixtures. The data are neither bootable images nor evidence of FIT validation. The separate replay below uses actual Buildroot outputs. It requires the packaging inputs and is outside this workflow.
 
-The ARM64 job verifies the Linux archive against the Buildroot hash and adds the lab NAND driver to a fresh source tree. It builds the loopback kernel with the network disabled and runs QEMU with no external interfaces. The health guest uses a static ARM64 BusyBox from a digest-pinned container instead of the Buildroot userspace. The test scripts, supervisor, default agent and U-Boot selection code come from the checkout. The workflow never publishes an image or deploys to a device.
+`real-rounds` and `real-lab` are two halves of one ARM64 series that run at the same time, so that each stays well inside its time limit. Each verifies the Linux archive against the Buildroot hash and adds the lab NAND driver to a fresh source tree. It builds the loopback kernel with the network disabled and runs QEMU with no external interfaces. The health guest uses a static ARM64 BusyBox from a digest-pinned container instead of the Buildroot userspace. The test scripts, supervisor, default agent and U-Boot selection code come from the checkout. The workflow never publishes an image or deploys to a device.
 
 ## Home Assistant controlling the UBI guest
 
