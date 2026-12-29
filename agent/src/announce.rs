@@ -1163,6 +1163,7 @@ pub(crate) mod tests {
     pub(crate) fn short_pace() -> Pace {
         Pace {
             settle: Duration::from_millis(40),
+            pause: Duration::from_secs(5),
             hold: Duration::from_secs(5),
             retry: Duration::from_millis(20),
             repeat: Duration::from_secs(1),
