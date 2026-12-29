@@ -100,10 +100,6 @@ impl Sink for Earpiece {
         if let Some(taken) = self.melody {
             let after = taken + pcm.len();
             self.melody = Some(after);
-            if taken < PLAYING_BYTES && after >= PLAYING_BYTES {
-                self.ear.starts.lock().unwrap().push(Instant::now());
-                self.ear.changed.notify_all();
-            }
         }
         if pcm.starts_with(&1000i16.to_le_bytes().repeat(2)) {
             *self.ear.speech.lock().unwrap() = Some(Instant::now());
@@ -124,7 +120,12 @@ impl Sink for Earpiece {
     }
 
     fn started(&mut self) -> bool {
-        self.melody.is_none_or(|taken| taken >= PLAYING_BYTES)
+        let playing = self.melody.is_none_or(|taken| taken >= PLAYING_BYTES);
+        if playing && self.melody.is_some() {
+            self.ear.starts.lock().unwrap().push(Instant::now());
+            self.ear.changed.notify_all();
+        }
+        playing
     }
 }
 
@@ -1130,7 +1131,6 @@ fn an_open_microphone_keeps_the_unheard_pass_due_and_its_answer_is_heard() {
     alarm.door(false);
     ring(&alarm.timers);
     alarm.at_door(1);
-    alarm.command(true);
     alarm.microphone(true);
     alarm.door(true);
     pause(1000);
