@@ -92,7 +92,7 @@ pub fn pem(data: &[u8]) {
         text = String::from_utf8_lossy(source.rest()).into_owned();
     }
     if let Ok(trust) = Trust::parse(text.as_bytes()) {
-        assert!((1..=MAX_AUTHORITIES).contains(&trust.0.len()));
+        assert!((1..=MAX_AUTHORITIES).contains(&trust.chosen.len()));
         let _ = trust.roots(0);
         let _ = trust.roots(u64::MAX);
     }
@@ -130,7 +130,10 @@ const WORDS: [&str; 27] = [
 
 pub fn site(data: &[u8]) {
     let mut source = Source::new(data);
-    let trust = Arc::new(Trust(Vec::new()));
+    let trust = Arc::new(Trust {
+        chosen: Vec::new(),
+        public: true,
+    });
     let pins = ["ha.example=192.0.2.1", "example=192.0.2.2", "a.b=2001:db8::2"]
         .map(|text| Pin::parse(text).expect("a valid pin"));
     let text = if source.bool() {

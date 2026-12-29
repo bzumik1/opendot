@@ -1,7 +1,7 @@
 use super::*;
 use crate::{
     source::Source,
-    speech::Completion,
+    speech::{Completion, Feed},
 };
 use std::sync::{
     Mutex as StdMutex,
@@ -22,9 +22,9 @@ struct Room {
 }
 
 impl Room {
-    fn settle(&self, played: bool) {
+    fn settle(&self, end: End) {
         for done in self.pending.lock().unwrap().drain(..) {
-            done.finish(played);
+            done.finish(end);
         }
         self.busy.store(false, Ordering::Relaxed);
     }
@@ -44,6 +44,20 @@ impl Speaker for Room {
             .fetch_max(pending.len() as u64, Ordering::Relaxed);
         self.busy.store(true, Ordering::Relaxed);
         Ok(self.serial.fetch_add(1, Ordering::Relaxed) + 1)
+    }
+
+    fn stream(&self, _: Order, done: Completion) -> Result<(u64, Box<dyn Feed>), String> {
+        if self.refuses.load(Ordering::Relaxed) {
+            return Err("refused".into());
+        }
+        let mut pending = self.pending.lock().unwrap();
+        pending.clear();
+        pending.push(done);
+        self.busy.store(true, Ordering::Relaxed);
+        Ok((
+            self.serial.fetch_add(1, Ordering::Relaxed) + 1,
+            Box::new(Tap),
+        ))
     }
 
     fn hush(&self, _: u64) {}
@@ -67,6 +81,18 @@ impl Speaker for Room {
     fn healthy(&self) -> bool {
         !self.broken.load(Ordering::Relaxed)
     }
+}
+
+struct Tap;
+
+impl Feed for Tap {
+    fn push(&self, pcm: &[u8]) -> bool {
+        assert!(!pcm.is_empty() && pcm.len().is_multiple_of(2));
+        assert!(pcm.len() <= stream::HELD_BYTES);
+        true
+    }
+
+    fn end(self: Box<Self>) {}
 }
 
 #[derive(Default)]
@@ -110,12 +136,16 @@ fn check(voice: &Voice) {
     if inner.mute() != Mute::Off || inner.owner.is_none() || voice.closing().is_some() {
         assert!(!inner.reserved());
         assert!(inner.source.is_none());
+        assert!(inner.follow.armed.is_none());
     }
+    assert!(inner.follow.chain <= follow_up::LIMIT);
     if inner.owner.is_none() {
         assert!(inner.phase == Phase::Idle);
         assert!(inner.waiting.is_none());
         assert!(!inner.responding);
         assert!(inner.speech.is_none());
+        assert!(inner.stream.is_none());
+        assert!(inner.held.is_none());
     }
     if let (Some(owner), Some(waiting)) = (&inner.owner, &inner.waiting) {
         assert_ne!(owner.id, waiting.client.id);
@@ -148,26 +178,40 @@ fn timing(source: &mut Source) -> Timing {
         signal: choose(9),
         fresh: choose(10),
         verdict: choose(11),
+        hold: choose(12),
+        early: choose(13),
+        speech: choose(14),
+        unreported: choose(15),
     }
 }
 
 fn event(source: &mut Source) -> Vec<u8> {
     let kind = match source.byte() {
         raw @ 0..=99 => u64::from(raw % 14),
+        raw @ 100..=115 => u64::from(raw % 2) + stream::EVENT_STREAM_START,
         _ => source.number(),
     };
     let mut message = Message::default().uint(1, kind);
-    if source.bool() {
-        let data = Message::default()
+    let data = match source.byte() % 4 {
+        0 => return message.into_bytes(),
+        2 => Message::default()
+            .string(1, "continue_conversation")
+            .string(2, "1"),
+        _ => Message::default()
             .string(1, source.pick(&["url", "text"]))
-            .string(2, source.pick(&URLS));
-        message = message.bytes(2, &data.into_bytes());
-    }
+            .string(2, source.pick(&URLS)),
+    };
+    message = message.bytes(2, &data.into_bytes());
     message.into_bytes()
 }
 
 fn message(source: &mut Source) -> (u32, Vec<u8>) {
-    match source.byte() % 12 {
+    let choice = source.byte();
+    if choice >= 240 {
+        let sound = vec![1; source.below(2 * stream::PIECE_BYTES)];
+        return (AUDIO, Message::default().bytes(1, &sound).into_bytes());
+    }
+    match choice % 12 {
         0 | 1 => (
             SUBSCRIBE_REQUEST,
             Message::default().uint(1, 1).uint(2, 1).into_bytes(),
@@ -229,7 +273,10 @@ impl<'a> Seat<'a> {
         let before = self.wire.audio;
         let open = {
             let inner = voice.guard();
-            inner.owned_by(self.link.id) && inner.mute() == Mute::Off && voice.closing().is_none()
+            inner.owned_by(self.link.id)
+                && inner.mute() == Mute::Off
+                && inner.held.is_none()
+                && voice.closing().is_none()
         };
         let result = voice.step(self.link.id, &mut self.wire);
         if !open {
@@ -321,7 +368,13 @@ pub fn machine(data: &[u8]) {
                     assert!(voice.attention().is_none());
                 }
             }
-            17 => voice.set_ring(source.bool()),
+            17 => {
+                let choice = source.byte();
+                voice.set_ring(choice & 1 == 1);
+                if choice & 2 == 2 {
+                    let _ = voice.offer_follow_up();
+                }
+            }
             18 => {
                 let run = voice.status().run;
                 voice.confirm(run.wrapping_sub(u32::from(source.byte() % 2)), Instant::now());
@@ -340,7 +393,12 @@ pub fn machine(data: &[u8]) {
                 let choice = source.byte();
                 room.broken.store(choice & 3 == 3, Ordering::Relaxed);
                 room.refuses.store(choice & 12 == 12, Ordering::Relaxed);
-                room.settle(choice & 16 == 0);
+                room.settle(match (choice & 16, choice & 1) {
+                    (0, _) => End::Played,
+                    (_, 0) => End::Broken,
+                    _ => End::Unheard,
+                });
+                voice.stream_answers(choice & 128 != 0);
                 seats[index].wire.blocked = choice & 96 == 96;
             }
             _ => match source.byte() {

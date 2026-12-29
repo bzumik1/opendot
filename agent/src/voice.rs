@@ -8,8 +8,10 @@ use crate::{
 };
 #[cfg(feature = "announce-https")]
 use crate::{session_time::Clock, way::Chooser};
+#[path = "voice/follow_up.rs"]
 mod follow_up;
 #[cfg(feature = "announce")]
+#[path = "voice/stream.rs"]
 mod stream;
 
 #[cfg(feature = "announce")]
