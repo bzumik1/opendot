@@ -7,7 +7,7 @@ use crate::{
     output::{Activity, Order, Output, Playback, Transport},
     pcm::{Attenuated, Format, Sink},
     speech::{Completion, Speaker},
-    timers::{Chimer, Sound, Started},
+    timers::{Chimer, SILENCE_LIMIT, Sound, Speech, Started},
     wav::{DecodeError, Decoder},
 };
 use std::{
@@ -280,6 +280,7 @@ struct State {
     speaking: bool,
     drained: Option<u64>,
     audible: Option<u64>,
+    hushed: Option<Instant>,
     deck: deck::Deck,
     closed: bool,
     #[cfg(test)]
@@ -297,10 +298,16 @@ impl State {
                 .is_some_and(|job| self.drained == Some(job.id))
     }
 
-    fn silent(&self) -> bool {
-        self.current
-            .as_ref()
-            .is_some_and(|job| job.part == Part::Speech && self.audible != Some(job.id))
+    fn speech(&self) -> Speech {
+        match &self.current {
+            Some(job) if job.part == Part::Speech && self.audible == Some(job.id) => {
+                Speech::Sounding
+            }
+            Some(job) if job.part == Part::Speech => {
+                Speech::Silent(self.hushed.map_or(Duration::ZERO, |since| since.elapsed()))
+            }
+            _ => Speech::None,
+        }
     }
 }
 
@@ -370,7 +377,9 @@ impl Shared {
         let mut state = self.lock();
         if state.current.as_ref().is_some_and(|job| job.id == id) {
             state.drained = Some(id);
-            state.audible = None;
+            if state.audible.take() == Some(id) {
+                state.hushed = Some(Instant::now());
+            }
             self.changed.notify_all();
         }
     }
@@ -577,6 +586,7 @@ impl Player {
             fetch: Arc::default(),
             why: Arc::default(),
         };
+        state.hushed = Some(Instant::now());
         if let Some(previous) = state.current.replace(job.clone()) {
             previous.end(Outcome::Replaced);
         }
@@ -648,11 +658,14 @@ impl Chimer for Player {
         let job = {
             let mut state = self.shared.lock();
             let alarm = matches!(sound, Sound::Finished(_));
-            let silent = state.silent();
+            let over_silence = matches!(
+                state.speech(),
+                Speech::Silent(quiet) if late || quiet >= SILENCE_LIMIT
+            );
             match state.current.as_ref().map(|job| job.part) {
                 None if alarm || !state.deck.sounding => {}
                 Some(Part::Chime) => return Err("another sound is playing".into()),
-                Some(Part::Speech) if alarm && (insist || (late && silent)) => {}
+                Some(Part::Speech) if alarm && (insist || over_silence) => {}
                 _ => return Err("the output is in use".into()),
             }
             let job = self
@@ -686,8 +699,8 @@ impl Chimer for Player {
         self.shared.end_job(id, Outcome::Stopped);
     }
 
-    fn silent(&self) -> bool {
-        self.shared.lock().silent()
+    fn speech(&self) -> Speech {
+        self.shared.lock().speech()
     }
 }
 

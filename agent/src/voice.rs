@@ -945,6 +945,11 @@ impl Voice {
         inner.phase != Phase::Idle || inner.responding
     }
 
+    pub fn commanding(&self) -> bool {
+        let inner = self.lock();
+        inner.reserved() || matches!(inner.phase, Phase::AwaitingEnd { .. })
+    }
+
     fn dismiss(&self, by: Dismissal) -> bool {
         self.timers.get().is_some_and(|timers| timers.dismiss(by))
     }
@@ -2732,6 +2737,47 @@ pub(crate) mod tests {
         while voice.status().phase != phase {
             assert!(Instant::now() < deadline, "{} != {phase}", voice.status());
             thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn a_live_command_is_one_of_five_phases_and_never_responding_alone() {
+        let (voice, _) = serve(timing());
+        let deadline = Instant::now() + Duration::from_secs(60);
+        for (phase, live) in [
+            (Phase::Idle, false),
+            (
+                Phase::Quieting {
+                    deadline,
+                    frames: 1,
+                },
+                true,
+            ),
+            (Phase::Starting { deadline }, true),
+            (Phase::Requested { deadline }, true),
+            (
+                Phase::Streaming {
+                    started: Instant::now(),
+                },
+                true,
+            ),
+            (Phase::AwaitingEnd { deadline }, true),
+            (Phase::Aborting, false),
+            (
+                Phase::Draining {
+                    deadline,
+                    heard: false,
+                },
+                false,
+            ),
+            (Phase::Retiring { deadline }, false),
+        ] {
+            let mut inner = voice.lock();
+            inner.phase = phase;
+            inner.responding = true;
+            drop(inner);
+            assert_eq!(voice.commanding(), live, "{}", phase.name());
+            assert!(voice.occupied());
         }
     }
 

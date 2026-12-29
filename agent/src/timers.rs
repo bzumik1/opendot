@@ -29,6 +29,7 @@ const GAP: Duration = Duration::from_millis(3500);
 const RETRY: Duration = Duration::from_millis(250);
 const INSIST: Duration = Duration::from_secs(30);
 pub(crate) const ALARM_WAIT: Duration = Duration::from_secs(2);
+pub(crate) const SILENCE_LIMIT: Duration = Duration::from_secs(5);
 const REFRESH: Duration = Duration::from_secs(60);
 const CUE_LIFE: Duration = Duration::from_secs(8);
 const ACK_LIFE: Duration = Duration::from_secs(2);
@@ -47,11 +48,18 @@ pub struct Started {
     pub length: Duration,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Speech {
+    None,
+    Sounding,
+    Silent(Duration),
+}
+
 pub trait Chimer: Send + Sync {
     fn chime(&self, sound: Sound, insist: bool, late: bool) -> Result<Started, String>;
     fn silence(&self, id: u64);
-    fn silent(&self) -> bool {
-        false
+    fn speech(&self) -> Speech {
+        Speech::None
     }
 }
 
@@ -504,6 +512,7 @@ impl Dismissal {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Melody {
     since: Instant,
+    held: Instant,
     pass: u32,
     next: Instant,
 }
@@ -567,6 +576,7 @@ impl State {
             self.refused = false;
             self.melody = Some(Melody {
                 since: now,
+                held: now,
                 pass: 0,
                 next: now,
             });
@@ -579,18 +589,19 @@ impl State {
     }
 
     fn wanted(&self, now: Instant) -> Option<Call> {
-        let (sound, due) = match (&self.melody, &self.cue) {
+        let (sound, due, held) = match (&self.melody, &self.cue) {
             (Some(melody), _) if melody.next <= now => (
                 Sound::Finished(melody.pass),
                 now.saturating_duration_since(melody.since),
+                now.saturating_duration_since(melody.held),
             ),
-            (None, Some(cue)) if cue.next <= now => (cue.sound, Duration::ZERO),
+            (None, Some(cue)) if cue.next <= now => (cue.sound, Duration::ZERO, Duration::ZERO),
             _ => return None,
         };
         Some(Call {
             sound,
             insist: due >= INSIST,
-            late: due >= ALARM_WAIT,
+            late: held >= ALARM_WAIT,
             turn: self.turn,
         })
     }
@@ -599,7 +610,13 @@ impl State {
         self.turn == call.turn && !std::mem::replace(&mut self.refused, true)
     }
 
-    fn sounded(&mut self, call: Call, started: Option<Started>, now: Instant) -> Option<u64> {
+    fn sounded(
+        &mut self,
+        call: Call,
+        started: Option<Started>,
+        held: bool,
+        now: Instant,
+    ) -> Option<u64> {
         if self.turn != call.turn {
             return started.map(|started| started.id);
         }
@@ -609,12 +626,16 @@ impl State {
                     melody.pass = pass.saturating_add(1);
                     melody.next = now + started.length + GAP;
                     melody.since = melody.next;
+                    melody.held = melody.next;
                 }
             }
             (Sound::Finished(_), None) => {
                 if let Some(melody) = &mut self.melody {
+                    if held {
+                        melody.held = now;
+                    }
                     melody.next = now + RETRY;
-                    let late = melody.since + ALARM_WAIT;
+                    let late = melody.held + ALARM_WAIT;
                     if late > now {
                         melody.next = melody.next.min(late);
                     }
@@ -645,6 +666,7 @@ impl State {
 pub struct Parts {
     pub chimer: Option<Arc<dyn Chimer>>,
     pub busy: Busy,
+    pub command: Busy,
     pub store: Option<Store>,
     pub limit: Duration,
 }
@@ -654,6 +676,7 @@ pub struct Timers {
     changed: Condvar,
     chimer: Option<Arc<dyn Chimer>>,
     busy: Busy,
+    command: Busy,
     store: Option<Store>,
 }
 
@@ -691,6 +714,7 @@ impl Timers {
             changed: Condvar::new(),
             chimer: parts.chimer,
             busy: parts.busy,
+            command: parts.command,
             store: parts.store,
         });
         let worker = Arc::clone(&timers);
@@ -720,13 +744,14 @@ impl Timers {
             let wanted = state.wanted(now).filter(|_| self.chimer.is_some());
             if let Some(call) = wanted {
                 drop(state);
-                let started = self.sound(call);
+                let (started, held) = self.sound(call);
                 state = self.lock();
                 let first = started.is_err() && state.first_refusal(call);
                 if started.is_ok() {
                     state.refused = false;
                 }
-                let stale = state.sounded(call, started.as_ref().ok().copied(), Instant::now());
+                let stale =
+                    state.sounded(call, started.as_ref().ok().copied(), held, Instant::now());
                 if first || stale.is_some() {
                     drop(state);
                     if let (true, Err(reason)) = (first, &started) {
@@ -756,13 +781,25 @@ impl Timers {
         self.changed.notify_all();
     }
 
-    fn sound(&self, call: Call) -> Result<Started, String> {
-        let chimer = self.chimer.as_ref().ok_or("there is no output")?;
-        let over_silence = call.late && chimer.silent();
-        if !call.insist && !over_silence && (self.busy)() {
-            return Err("Assist is active".into());
-        }
-        chimer.chime(call.sound, call.insist, call.late)
+    fn sound(&self, call: Call) -> (Result<Started, String>, bool) {
+        let Some(chimer) = self.chimer.as_ref() else {
+            return (Err("there is no output".into()), false);
+        };
+        let speech = chimer.speech();
+        let over_silence =
+            matches!(speech, Speech::Silent(quiet) if call.late || quiet >= SILENCE_LIMIT);
+        let started = if !call.insist && !over_silence && (self.busy)() {
+            Err("Assist is active".into())
+        } else {
+            chimer.chime(call.sound, call.insist, call.late)
+        };
+        let held = started.is_err()
+            && match speech {
+                Speech::Sounding => true,
+                Speech::Silent(_) => false,
+                Speech::None => (self.command)(),
+            };
+        (started, held)
     }
 
     fn save(&self, state: &mut State, now: Instant, last: bool) {
@@ -1329,6 +1366,7 @@ pub(crate) mod tests {
         let timers = Timers::start(Parts {
             chimer: Some(Arc::clone(&chimer) as Arc<dyn Chimer>),
             busy: Box::new(|| false),
+            command: Box::new(|| false),
             store: None,
             limit,
         })
@@ -1467,7 +1505,7 @@ pub(crate) mod tests {
             id: 1,
             length: secs(3),
         };
-        assert_eq!(calm.sounded(first, Some(started), now), None);
+        assert_eq!(calm.sounded(first, Some(started), false, now), None);
         assert_eq!(calm.wanted(now + secs(6)), None);
         let second = calm.wanted(now + secs(3) + GAP).unwrap();
         assert_eq!(second.sound, Sound::Finished(1));
@@ -1477,7 +1515,7 @@ pub(crate) mod tests {
         while at < now + INSIST {
             if let Some(call) = blocked.wanted(at) {
                 assert!(!call.insist);
-                blocked.sounded(call, None, at);
+                blocked.sounded(call, None, false, at);
                 calls += 1;
             }
             at += Duration::from_millis(50);
@@ -1513,13 +1551,13 @@ pub(crate) mod tests {
         for id in 0..9 {
             let call = state.wanted(at).unwrap();
             assert!(!call.insist);
-            state.sounded(call, Some(Started { id, length }), at);
+            state.sounded(call, Some(Started { id, length }), false, at);
             at += length + GAP;
         }
         assert!(at > now + INSIST);
         let blocked = state.wanted(at).unwrap();
         assert!(!blocked.insist);
-        state.sounded(blocked, None, at);
+        state.sounded(blocked, None, false, at);
         assert!(!state.wanted(at + INSIST - RETRY).unwrap().insist);
         assert!(state.wanted(at + INSIST).unwrap().insist);
     }
@@ -1546,7 +1584,7 @@ pub(crate) mod tests {
             id: 9,
             length: secs(3),
         };
-        assert_eq!(state.sounded(call, Some(started), now), Some(9));
+        assert_eq!(state.sounded(call, Some(started), false, now), Some(9));
         assert_eq!(state.chiming, None);
         state.advance(now);
         assert_eq!(state.wanted(now + secs(60)), None);
@@ -1560,7 +1598,7 @@ pub(crate) mod tests {
         state.mute();
         state.cue(Sound::Started, CUE_LIFE, now);
         let call = state.wanted(now).unwrap();
-        state.sounded(call, None, now);
+        state.sounded(call, None, false, now);
         assert_eq!(state.next(true), Some(now + RETRY));
         assert_eq!(state.next(false), None);
         state.advance(now + CUE_LIFE);
@@ -1608,6 +1646,7 @@ pub(crate) mod tests {
         let timers = Timers::start(Parts {
             chimer: None,
             busy: Box::new(|| false),
+            command: Box::new(|| false),
             store: None,
             limit: LIMIT,
         })

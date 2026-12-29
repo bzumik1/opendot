@@ -807,9 +807,11 @@ fn keep_timers(
     let kept = if store.is_some() { "a file" } else { "memory" };
     let sound = if chimer.is_some() { "with" } else { "without" };
     let assist = Arc::clone(voice);
+    let commands = Arc::clone(voice);
     let timers = timers::Timers::start(timers::Parts {
         chimer,
         busy: Box::new(move || assist.occupied()),
+        command: Box::new(move || commands.commanding()),
         store,
         limit: timers::RING_LIMIT,
     })?;

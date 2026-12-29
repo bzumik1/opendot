@@ -859,6 +859,7 @@ mod tests {
         Timers::start(Parts {
             chimer: None,
             busy: Box::new(|| false),
+            command: Box::new(|| false),
             store: Some(Store::open(path).unwrap()),
             limit: RING_LIMIT,
         })

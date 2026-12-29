@@ -1550,6 +1550,7 @@ impl Alarm {
         let timers = Timers::start(Parts {
             chimer: Some(chimer),
             busy: Box::new(|| false),
+            command: Box::new(|| false),
             store: None,
             limit: RING_LIMIT,
         })

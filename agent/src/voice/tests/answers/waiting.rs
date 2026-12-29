@@ -508,9 +508,11 @@ fn idle(source: &Source) -> Ringing {
         Arc::new(Speakers::default()),
     );
     let assist = Arc::clone(&rig.voice);
+    let commands = Arc::clone(&rig.voice);
     let timers = Timers::start(Parts {
         chimer: Some(Arc::clone(&rig.player) as Arc<dyn Chimer>),
         busy: Box::new(move || assist.occupied()),
+        command: Box::new(move || commands.commanding()),
         store: None,
         limit: RING_LIMIT,
     })
@@ -555,6 +557,59 @@ impl Ringing {
         assert_eq!(self.ear.melodies(), heard, "a further pass");
         assert_eq!(self.speech.played(), None, "the speech did not go on");
     }
+}
+
+#[test]
+fn an_alarm_waits_for_a_command_and_then_at_most_2_s_for_its_answer() {
+    for delay in [Some(300), Some(3000), None] {
+        let source = silent();
+        let mut ringing = idle(&source);
+        asked(&ringing.rig.voice, &mut ringing.rig.client);
+        ring(&ringing.timers);
+        due_pass(&ringing.timers, None);
+        thread::sleep(Duration::from_secs(3));
+        assert_eq!(ringing.ear.melodies(), 0, "{delay:?}");
+        let answered = Instant::now();
+        tts_end(&mut ringing.rig.client, "url", source.url().as_bytes());
+        event(&mut ringing.rig.client, EVENT_RUN_END);
+        source.asked();
+        if let Some(delay) = delay {
+            thread::sleep(Duration::from_millis(delay));
+            source.sound();
+        }
+        let report = ringing.rig.client.expect(RESPONSE_FINISHED);
+        if delay == Some(300) {
+            assert_eq!(report, [8, 1]);
+            continue;
+        }
+        assert!(report.is_empty(), "{delay:?}");
+        let waited = ringing.ear.melody(0) - answered;
+        eprintln!(
+            "ALARM real voice, answer {delay:?}: {} ms",
+            waited.as_millis()
+        );
+        assert!(
+            waited >= Duration::from_millis(1700) && waited <= Duration::from_millis(2500),
+            "{delay:?}: {waited:?}"
+        );
+    }
+}
+
+#[test]
+fn a_command_dismisses_the_alarm_while_it_waits_for_the_answer() {
+    let source = silent();
+    let mut ringing = idle(&source);
+    asked(&ringing.rig.voice, &mut ringing.rig.client);
+    ring(&ringing.timers);
+    tts_end(&mut ringing.rig.client, "url", source.url().as_bytes());
+    event(&mut ringing.rig.client, EVENT_RUN_END);
+    source.asked();
+    due_pass(&ringing.timers, None);
+    assert!(ringing.timers.dismiss(Dismissal::Console));
+    thread::sleep(Duration::from_secs(3));
+    assert_eq!(ringing.ear.melodies(), 0);
+    source.sound();
+    assert_eq!(ringing.rig.client.expect(RESPONSE_FINISHED), [8, 1]);
 }
 
 #[test]
