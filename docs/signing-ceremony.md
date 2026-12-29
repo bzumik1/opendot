@@ -178,7 +178,7 @@ opendot-uboot describe uboot_a.fit
 opendot-uboot describe uboot_b.fit
 ```
 
-- `check_uboot.py` must report `anti-rollback-version 2 in every configuration` twice and `one build 1.0 with sequence 1 for both slots`. It needs `fdtget`, which is in the images `odfit-ci` and `opendot-usb-flasher`. BL2 burns the eFuse up to a higher number, so never flash a container that this check refuses.
+- `check_uboot.py` must report `anti-rollback-version 2 in every configuration` twice and `one build 1.0 with sequence 1 for both slots`. It refuses a pair whose `os` is not `linux`. It needs `fdtget`, which is in the images `odfit-ci` and `opendot-usb-flasher`. BL2 burns the eFuse up to a higher number, so never flash a container that this check refuses.
 - `describe` prints `keys`, a hash of the keys in the loader. It must be the same for both files. Note it: a pair with the release key has another value.
 
 `tools/usb-flasher/check_fit.py` belongs to another file: it checks the FIT of the RAM flasher, not a signed release FIT. The release FIT is checked by `tools/approve-package.sh` in step 6 and by the loop above.

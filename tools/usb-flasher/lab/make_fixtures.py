@@ -64,10 +64,10 @@ def digest(kind, data):
     return hashlib.new(kind, data).digest()
 
 
-def container(name, configurations=(("conf-1", 2),), image=(), length=4, extra=(), data=None, hashes=("sha256",), spoilt=0):
+def container(name, configurations=(("conf-1", 2),), image=(), length=4, extra=(), data=None, hashes=("sha256",), spoilt=0, system=b"linux\0"):
     data = noise(name, 700001) if data is None else data
     values = [bytes([value[0] ^ spoilt]) + value[1:] for value in (digest(kind, data) for kind in hashes)]
-    kernel = [("description", b"fixture\0"), ("data", data), ("arch", b"arm64\0"),
+    kernel = [("description", b"fixture\0"), ("data", data), ("arch", b"arm64\0"), ("os", system),
               ("compression", b"none\0"), ("load", u32(LOAD)), ("entry", u32(LOAD)), *image,
               *((f"hash-{number}", [("value", value), ("algo", kind.encode() + b"\0")])
                 for number, (kind, value) in enumerate(zip(hashes, values), 1))]
@@ -94,8 +94,8 @@ def loader(build, slot, sequence=5, label=b"0.5.0", change=b"", number=None, mag
     return bytes(data)
 
 
-def half(build, slot, configurations=(("conf-1", 2),), image=(), extra=(), hashes=("sha256",), spoilt=0, **stamp):
-    return packed(container(build, configurations, image, extra=extra, hashes=hashes, spoilt=spoilt,
+def half(build, slot, configurations=(("conf-1", 2),), image=(), extra=(), hashes=("sha256",), spoilt=0, system=b"linux\0", **stamp):
+    return packed(container(build, configurations, image, extra=extra, hashes=hashes, spoilt=spoilt, system=system,
                             data=loader(build, slot, **stamp)))
 
 
@@ -111,6 +111,7 @@ def pairs():
         "pair-a": half("pair", b"a"), "pair-b": half("pair", b"b"),
         "older-a": half("older", b"a", sequence=4, label=b"0123456789a", hashes=three),
         "older-b": half("older", b"b", sequence=4, label=b"0123456789a", hashes=three),
+        "installed-a": half("pair", b"a", system=b"u-boot\0"), "installed-b": half("pair", b"b", system=b"u-boot\0"),
         "other-b": half("other", b"b"), "later-b": half("pair", b"b", sequence=6), "label-b": half("pair", b"b", label=b"0.5.1"),
     }
 

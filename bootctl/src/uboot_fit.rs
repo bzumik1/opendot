@@ -34,6 +34,7 @@ pub enum FitError {
     AntiRollbackMisplaced,
     AntiRollback(u32),
     Arch,
+    Os,
     Compression,
     Load(Option<u32>),
     Entry(Option<u32>),
@@ -66,6 +67,7 @@ impl fmt::Display for FitError {
                 )
             }
             FitError::Arch => f.write_str("the image is not arm64"),
+            FitError::Os => f.write_str("the os of the image is not linux"),
             FitError::Compression => f.write_str("the image is compressed"),
             FitError::Load(found) => write!(f, "wrong load address {found:x?}"),
             FitError::Entry(found) => write!(f, "wrong entry address {found:x?}"),
@@ -318,6 +320,18 @@ fn verification_keys(payload: &[u8]) -> Result<[u8; 32], FitError> {
     found.ok_or(FitError::Keys("no control device tree with /signature"))
 }
 
+pub fn require_linux(image: &[u8]) -> Result<(), FitError> {
+    let tree = Tree::parse(image)?;
+    let images = tree.root.child("images");
+    let os = images
+        .and_then(|i| i.child("kernel-1"))
+        .and_then(|k| k.text("os"));
+    match os {
+        Some("linux") => Ok(()),
+        _ => Err(FitError::Os),
+    }
+}
+
 impl Fit {
     pub fn open(image: &[u8]) -> Result<Fit, FitError> {
         if image.len() != SIZE {
@@ -474,7 +488,7 @@ pub fn plain_template() -> Vec<u8> {
             cells("data", b""),
             cells("type", b"kernel\0"),
             cells("arch", b"arm64\0"),
-            cells("os", b"u-boot\0"),
+            cells("os", b"linux\0"),
             cells("compression", b"none\0"),
             cells("load", &LOAD_BYTES),
             cells("entry", &LOAD_BYTES),
@@ -588,6 +602,13 @@ pub mod sample {
         stamp(&mut payload, slot, sequence, label).unwrap();
         pack(&plain_template(), &payload, 1_700_000_000).unwrap()
     }
+
+    pub fn with_os(image: &[u8], os: &[u8]) -> Vec<u8> {
+        let mut root = Tree::parse(image).unwrap().root;
+        let images = root.children.iter_mut().find(|n| n.name == "images");
+        assert!(set(&mut images.unwrap().children[0], "os", os));
+        padded(fdt::write(&root)).unwrap()
+    }
 }
 
 #[cfg(test)]
@@ -650,6 +671,42 @@ mod tests {
         assert_eq!(rebuilt(|_| ()).unwrap().stamp, fit.stamp);
         let packed = pack(&image, &image[fit.payload.clone()], 1_700_000_000).unwrap();
         assert_eq!(packed, image);
+    }
+
+    #[test]
+    fn a_packed_image_names_linux_and_one_that_names_u_boot_still_opens() {
+        let image = good();
+        let tree = Tree::parse(&image).unwrap();
+        let kernel = tree.root.child("images").unwrap().child("kernel-1");
+        assert_eq!(kernel.unwrap().text("os"), Some("linux"));
+        let installed = sample::with_os(&image, b"u-boot\0");
+        assert_ne!(installed, image);
+        let fit = Fit::open(&installed).unwrap();
+        assert_eq!(fit.stamp, Fit::open(&image).unwrap().stamp);
+        assert_eq!(sample::with_os(&installed, b"linux\0"), image);
+    }
+
+    #[test]
+    fn only_linux_is_the_os_of_a_new_image() {
+        let image = good();
+        assert_eq!(require_linux(&image), Ok(()));
+        for os in [
+            &b"u-boot\0"[..],
+            b"linux",
+            b"Linux\0",
+            b"linux\0\0",
+            b"\0",
+            b"",
+        ] {
+            let other = sample::with_os(&image, os);
+            assert_eq!(require_linux(&other), Err(FitError::Os), "{os:?}");
+        }
+        let mut root = Tree::parse(&image).unwrap().root;
+        let images = root.children.iter_mut().find(|n| n.name == "images");
+        let kernel = &mut images.unwrap().children[0];
+        kernel.properties.retain(|p| p.name != "os");
+        assert_eq!(require_linux(&fdt::write(&root)), Err(FitError::Os));
+        assert!(require_linux(&image[4..]).is_err());
     }
 
     #[test]

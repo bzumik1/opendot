@@ -48,6 +48,35 @@ def loader(fill, key=b"k" * 256):
     return bytes(code) + tree(key)
 
 
+def with_os(image, name):
+    head = list(struct.unpack(">10I", image[:40]))
+    total, struct_at, strings_at, reserve_at = head[1:5]
+    body, strings = image[struct_at:struct_at + head[9]], image[strings_at:strings_at + head[8]]
+    old = struct.pack(">III", 3, 6, strings.index(b"\0os\0") + 1) + b"linux\0\0\0"
+    new = old[:4] + struct.pack(">I", len(name)) + old[8:12] + name + bytes(-len(name) % 4)
+    assert body.count(old) == 1
+    body = body.replace(old, new)
+    grown = len(new) - len(old)
+    assert struct_at < strings_at and total + grown <= SIZE
+    head[1], head[3], head[9] = total + grown, strings_at + grown, len(body)
+    changed = struct.pack(">10I", *head) + image[40:struct_at] + body + strings
+    return changed + bytes(SIZE - len(changed))
+
+
+OLDER = """#!/bin/sh
+case ${{1:-}}:$# in
+message:4 | seal:6)
+	command=$1
+	shift
+	exec '{tool}' "$command" --existing "$@"
+	;;
+verify:3) exec '{tool}' "$@" ;;
+esac
+echo "usage: message UBOOT_B_FIT BL2_LIST NEW_MESSAGE" >&2
+exit 1
+"""
+
+
 def main():
     tool = Path(sys.argv[1]).resolve()
     script = Path(__file__).resolve().parent / "make-uboot-bundle.sh"
@@ -89,6 +118,28 @@ def main():
         key.chmod(0o644)
         refused("an open key file is refused", run("sh", script, tool, b, listed, key, public, dir / "x"), "open to others")
         key.chmod(0o600)
+        old = dir / "old.fit"
+        old.write_bytes(with_os(b.read_bytes(), b"u-boot\0"))
+        found = run(tool, "describe", old)
+        check("an image that names u-boot is still read", found.returncode == 0 and f"build {facts[1]['build']}\n" in found.stdout, found.stderr)
+        refused("a new release that names u-boot is refused", run("sh", script, tool, old, listed, key, public, dir / "x"), "not linux")
+        refused("the seal alone refuses it too", run(tool, "seal", old, listed, bundle, public, dir / "x"), "not linux")
+        again = dir / "again.bundle"
+        done = run("sh", script, "--existing", tool, old, listed, key, public, again)
+        check("an existing release that names u-boot is signed again", done.returncode == 0 and "version 2026.10-3\n" in done.stdout, done.stderr)
+        check("its bundle holds the same image", again.read_bytes().endswith(old.read_bytes()))
+        older = dir / "older-tool"
+        older.write_text(OLDER.format(tool=tool))
+        older.chmod(0o755)
+        refused("an older tool signs no new release", run("sh", script, older, old, listed, key, public, dir / "x"), "older than this script")
+        refused("not even one that names linux", run("sh", script, older, b, listed, key, public, dir / "x"), "older than this script")
+        older.write_text(OLDER.format(tool=tool).replace("usage: message", "usage: message --new"))
+        refused("the rule does not rest on the usage text", run("sh", script, older, old, listed, key, public, dir / "x"), "usage")
+        older.write_text(OLDER.format(tool=tool))
+        same = dir / "same.bundle"
+        done = run("sh", script, "--existing", older, old, listed, key, public, same)
+        check("the tool of its own commit signs an existing release again", done.returncode == 0 and same.read_bytes() == again.read_bytes(), done.stderr)
+        refused("another option is refused", run("sh", script, "--old", tool, old, listed, key, public, dir / "x"), "usage")
         damaged = bytearray(bundle.read_bytes())
         damaged[-SIZE + 5000] ^= 1
         (dir / "damaged").write_bytes(damaged)

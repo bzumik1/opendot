@@ -179,7 +179,7 @@ fn container(data: Vec<u8>) -> Vec<u8> {
             ("data", data),
             ("type", b"kernel\0".to_vec()),
             ("arch", b"arm64\0".to_vec()),
-            ("os", b"u-boot\0".to_vec()),
+            ("os", b"linux\0".to_vec()),
             ("compression", b"none\0".to_vec()),
             ("load", number.clone()),
             ("entry", number),

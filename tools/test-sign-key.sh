@@ -215,6 +215,109 @@ refused() {
 	rm -f "$o/boot.itb"
 }
 
+echo "# fit-key.sh"
+fit_key="$repo/tools/fit-key.sh"
+no_key() {
+	what=$1
+	expect=$2
+	dir=$3
+	shift 3
+	if "$@" >"$log" 2>&1; then
+		not_ok "$what" "accepted: $(cat "$log")"
+	elif ! grep -q "$expect" "$log"; then
+		not_ok "$what" "$(tail -5 "$log")"
+	else
+		is "$what; nothing is written" "" "$(find "$dir" ! -type d ! -type l)"
+	fi
+}
+modulus=$(openssl rsa -noout -modulus -in "$private/plain/$name.key" | sed 's/^Modulus=//' | tr 'A-F' 'a-f')
+is "the fingerprint is the SHA-256 of the key's modulus" "$(printf '%s' "$modulus" | sha256sum | cut -d' ' -f1)" \
+	"$("$fit_key" fingerprint "$private/plain/$name.crt")"
+is "only the pair is left" "$name.crt $name.key" "$(ls -A "$private/plain" | sort | tr '\n' ' ' | sed 's/ $//')"
+mkdir "$private/fk" "$private/fk/none" "$private/fk/link" "$private/fk/req" "$private/fk/repo" "$private/fk/repo/tools" "$private/fk/repo/keys"
+echo damaged >"$private/fk/damaged.crt"
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -days 1 -subj /CN=ec -keyout "$private/fk/ec.key" -out "$private/fk/ec.crt" 2>"$log"
+no_key "no fingerprint of a damaged certificate" "cannot read the certificate" "$private/fk/none" "$fit_key" fingerprint "$private/fk/damaged.crt"
+no_key "no fingerprint of an EC key" "no RSA key" "$private/fk/none" "$fit_key" fingerprint "$private/fk/ec.crt"
+no_key "no fingerprint of an RSA-2048 key" "no RSA-4096 key" "$private/fk/none" "$fit_key" fingerprint "$private/small/$name.crt"
+openssl req -x509 -newkey rsa:4094 -noenc -days 1 -subj /CN=short -keyout "$private/fk/short.key" -out "$private/fk/short.crt" 2>"$log"
+no_key "no fingerprint of an RSA-4094 key" "no RSA-4096 key" "$private/fk/none" "$fit_key" fingerprint "$private/fk/short.crt"
+printf '#!/bin/sh\n[ "$1" = x509 ] || exec openssl "$@"\necho "Modulus=$MODULUS"\n' >"$wrappers/modulus"
+chmod +x "$wrappers/modulus"
+no_key "no fingerprint of a 407-bit modulus" "no RSA-4096 key" "$private/fk/none" \
+	env OPENSSL="$wrappers/modulus" MODULUS="4$(printf '%0101d' 0 | tr 0 8)" "$fit_key" fingerprint "$private/plain/$name.crt"
+no_key "no fingerprint of a 40992-bit modulus" "no RSA-4096 key" "$private/fk/none" \
+	env OPENSSL="$wrappers/modulus" MODULUS="$(printf '%010248d' 0 | tr 0 8)" "$fit_key" fingerprint "$private/plain/$name.crt"
+mkdir "$private/fk/no-tr"
+printf '#!/bin/sh\nexit 1\n' >"$private/fk/no-tr/tr"
+chmod +x "$private/fk/no-tr/tr"
+no_key "no fingerprint without tr" "cannot hash the modulus" "$private/fk/none" env PATH="$private/fk/no-tr:$PATH" "$fit_key" fingerprint "$private/plain/$name.crt"
+printf '#!/bin/sh\n[ "$1" != dgst ] || exit 1\nexec openssl "$@"\n' >"$wrappers/no-dgst"
+chmod +x "$wrappers/no-dgst"
+no_key "no fingerprint without a digest" "cannot hash the modulus" "$private/fk/none" env OPENSSL="$wrappers/no-dgst" "$fit_key" fingerprint "$private/plain/$name.crt"
+no_key "no new key without its fingerprint" "cannot hash the modulus" "$private/fk/none" env OPENSSL="$wrappers/no-dgst" "$fit_key" new "$private/fk/none" "$name" --temporary
+ln -s "$private/fk/none/elsewhere" "$private/fk/link/$name.key"
+no_key "a key name that is a dangling link" "exists, not overwriting" "$private/fk/link" "$fit_key" new "$private/fk/link" "$name" --temporary
+is "nothing is written through the link" "" "$(ls -A "$private/fk/none")"
+cp "$fit_key" "$private/fk/repo/tools/"
+ln -s "$private/fk/repo/keys" "$private/fk/keys"
+no_key "a link into the repository" "is inside the repository" "$private/fk/repo/keys" \
+	"$private/fk/repo/tools/fit-key.sh" new "$private/fk/keys" "$name" --temporary
+printf '#!/bin/sh\n[ "$1" != req ] || { echo "no certificate" >&2; exit 1; }\nexec openssl "$@"\n' >"$wrappers/no-req"
+chmod +x "$wrappers/no-req"
+no_key "openssl makes no certificate" "no certificate" "$private/fk/req" env OPENSSL="$wrappers/no-req" "$fit_key" new "$private/fk/req" "$name" --temporary
+is "no temporary directory is left" "" "$(ls -A "$private/fk/req")"
+mkdir "$private/fk/bin" "$private/fk/race" "$private/fk/linked" "$private/fk/twice"
+printf '#!/bin/sh\ncase $2 in\n*.crt) echo "no link" >&2; exit 1 ;;\nesac\nexec "%s" "$@"\n' "$(command -v ln)" >"$private/fk/bin/ln"
+chmod +x "$private/fk/bin/ln"
+no_key "the certificate cannot be put into place" "no link" "$private/fk/req" env PATH="$private/fk/bin:$PATH" "$fit_key" new "$private/fk/req" "$name" --temporary
+is "no temporary directory is left after it" "" "$(ls -A "$private/fk/req")"
+printf '#!/bin/sh\nexit 1\n' >"$private/fk/bin/ls"
+chmod +x "$private/fk/bin/ls"
+no_key "the certificate cannot be put into place and ls fails" "no link" "$private/fk/req" env PATH="$private/fk/bin:$PATH" "$fit_key" new "$private/fk/req" "$name" --temporary
+rm "$private/fk/bin/ls"
+printf '#!/bin/sh\n"%s" "$@" || exit 1\ncase $2 in\n*.key) kill -TERM "$PPID" ;;\nesac\n' "$(command -v ln)" >"$private/fk/bin/ln"
+if PATH="$private/fk/bin:$PATH" "$fit_key" new "$private/fk/signal" "$name" --temporary >"$log" 2>&1; then
+	is "a signal while the key is put into place leaves the pair" "$name.crt $name.key" "$(ls -A "$private/fk/signal" | sort | tr '\n' ' ' | sed 's/ $//')"
+else
+	not_ok "a signal while the key is put into place leaves the pair" "$(tail -5 "$log")"
+fi
+printf '#!/bin/sh\ncase $2 in\n*.crt) echo other >"$2" ;;\nesac\nexec "%s" "$@"\n' "$(command -v ln)" >"$private/fk/bin/ln"
+if PATH="$private/fk/bin:$PATH" "$fit_key" new "$private/fk/race" "$name" --temporary >"$log" 2>&1; then
+	not_ok "a certificate that appears in between is refused" "accepted: $(cat "$log")"
+else
+	is "a certificate that appears in between is refused and kept" "$name.crt other" "$(ls -A "$private/fk/race") $(cat "$private/fk/race/$name.crt")"
+fi
+printf '#!/bin/sh\ncase $2 in\n*.key) "%s" -s "$1" "$2" ;;\nesac\nexec "%s" "$@"\n' "$(command -v ln)" "$(command -v ln)" >"$private/fk/bin/ln"
+if PATH="$private/fk/bin:$PATH" "$fit_key" new "$private/fk/linked" "$name" --temporary >"$log" 2>&1; then
+	not_ok "a link to the staged key that appears in between is refused" "accepted: $(cat "$log")"
+elif [ -L "$private/fk/linked/$name.key" ]; then
+	is "a link to the staged key that appears in between is refused and kept" "$name.key" "$(ls -A "$private/fk/linked")"
+else
+	not_ok "a link to the staged key that appears in between is refused and kept" "it was removed"
+fi
+cat >"$wrappers/second-run" <<EOF
+#!/bin/sh
+if [ "\$1" = req ]; then
+	OPENSSL=openssl "$fit_key" new "$private/fk/twice" "$name" --temporary >"$private/fk/second.log" 2>&1 || exit 1
+	cp -p "$private/fk/twice/$name.key" "$private/fk/twice/$name.crt" "$private/fk/none/"
+fi
+exec openssl "\$@"
+EOF
+chmod +x "$wrappers/second-run"
+if OPENSSL="$wrappers/second-run" "$fit_key" new "$private/fk/twice" "$name" --temporary >"$log" 2>&1; then
+	not_ok "of two runs with one name only one succeeds" "both did"
+else
+	is "of two runs with one name only one succeeds" "modulus SHA-256 $("$fit_key" fingerprint "$private/fk/none/$name.crt")" "$(tail -1 "$private/fk/second.log")"
+fi
+is "the failing run leaves the other pair" "$name.crt $name.key" "$(ls -A "$private/fk/twice" | sort | tr '\n' ' ' | sed 's/ $//')"
+if cmp -s "$private/fk/twice/$name.key" "$private/fk/none/$name.key" && cmp -s "$private/fk/twice/$name.crt" "$private/fk/none/$name.crt"; then
+	ok "and does not change it"
+else
+	not_ok "and does not change it"
+fi
+rm -r "$private/fk"
+
 echo "# the checks of this test see a key"
 cp "$private/plain/$name.key" "$tmp/copy"
 is "a key in a file is found" "$tmp/copy" "$(on_disk)"
