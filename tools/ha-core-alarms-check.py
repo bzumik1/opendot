@@ -341,6 +341,16 @@ async def unusual(bench):
     await bench.armed("automation.plain", due, "without the optional switch")
     states.async_remove(PHONE)
     await bench.armed("automation.plain", None, "the entity is removed")
+    soon = int(time.time()) + 240
+    phone(PHONE, soon)
+    await bench.armed("automation.plain", soon, "the entity is back")
+    states.async_set(PHONE, "unavailable", timestamp=time.time() - 590)
+    await asyncio.sleep(2)
+    await bench.armed("automation.plain", soon, "unavailable for less than ten minutes")
+    phone(PHONE, soon)
+    await asyncio.sleep(1 + (0.5 - time.time()) % 1)
+    states.async_set(PHONE, "unavailable", timestamp=time.time() - 600.01)
+    await bench.armed("automation.plain", None, "unavailable for ten minutes, asked in the middle of a second")
     ids = [hashlib.md5(f"automation.{name}".encode()).hexdigest() for name in LONG]
     for offset, name in enumerate(LONG):
         phone(f"sensor.{name}", due + offset * 60)

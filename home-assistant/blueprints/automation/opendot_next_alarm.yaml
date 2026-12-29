@@ -94,7 +94,7 @@ actions:
       due: "{{ upcoming - current >= 1 and upcoming - current <= 604800 }}"
       known: "{{ upcoming > 0 }}"
       switched_off: "{{ switch is string and is_state(switch, 'off') }}"
-      gone: "{{ states[source] is none or current - states[source].last_changed.timestamp() >= 600 }}"
+      gone: "{{ states[source] is none or now().timestamp() - states[source].last_changed.timestamp() >= 599 }}"
   - choose:
       - conditions: "{{ switched_off or (known and not due) or (not known and gone) }}"
         sequence:
