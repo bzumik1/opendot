@@ -71,6 +71,16 @@ if [ "\$1" = status ]; then
 		rm "$WORK/conf/slow"
 		exec timeout-of STATUS
 	fi
+	if [ -e "$WORK/conf/after-dhcp" ] && grep -qsx udhcpc "$WORK/conf/calls"; then
+		mv "$WORK/conf/after-dhcp" "$WORK/conf/status"
+	fi
+	if [ -s "$WORK/conf/silence" ] && [ -s "$WORK/conf/cli" ]; then
+		gap=\$(head -n 1 "$WORK/conf/silence")
+		sed 1d "$WORK/conf/silence" > "$WORK/conf/silence.rest"
+		cat "$WORK/conf/silence.rest" > "$WORK/conf/silence"
+		[ "\$gap" = LATE ] || exec timeout-of STATUS
+		timeout-of STATUS > /dev/null
+	fi
 	[ ! -e "$WORK/conf/then" ] || [ ! -s "$WORK/conf/times" ] || mv "$WORK/conf/then" "$WORK/conf/status"
 	cat "$WORK/conf/status"
 else
@@ -392,6 +402,53 @@ set_network 0 scan_ssid 1"
 	check "$awk_name: all names together are given 30 s" "$(asked "$awk_dir" | grep -c set_network)" 3
 	check "$awk_name: DHCP starts although no name was taken" "$(grep -cx udhcpc "$WORK/conf/calls")" 1
 	rm -f "$WORK/conf/reply.set_network" "$WORK/conf/reply.rest"
+
+	printf 'network={\n\tssid="a"\n}\nnetwork={\n\tssid="b"\n}\n' > "$main"
+	printf 'network={\n\tssid="old"\n}\n' > "$kept"
+	printf 'id=2\nwpa_state=COMPLETED\n' > "$WORK/conf/status"
+	printf 'TIMEOUT\nTIMEOUT\nLATE\n' > "$WORK/conf/silence"
+	: > "$WORK/conf/run/wifi.log"
+	check "$awk_name: on a fallback network, no name is asked for after 30 s" "$(asked "$awk_dir")" "set_network 0 scan_ssid 1"
+	check "$awk_name: the name given up there is logged" \
+		"$(grep -c 'did not answer OK for 1$' "$WORK/conf/run/wifi.log")" 1
+
+	printf 'network={\n\tssid="a"\n}\n' > "$main"
+	printf 'id=1\nwpa_state=COMPLETED\n' > "$WORK/conf/status"
+	printf 'TIMEOUT\nTIMEOUT\nLATE\n' > "$WORK/conf/silence"
+	echo FAIL-BUSY > "$WORK/conf/reply.scan"
+	check "$awk_name: on a fallback network, no search is sent after 30 s" "$(asked "$awk_dir")" "set_network 0 scan_ssid 1
+scan"
+	rm -f "$WORK/conf/reply.scan"
+
+	printf 'network={\n\tssid="a"\n}\nnetwork={\n\tssid="b"\n}\n' > "$main"
+	rm "$kept"
+	echo wpa_state=SCANNING > "$WORK/conf/status"
+	printf 'TIMEOUT\nTIMEOUT\nTIMEOUT\nLATE\n' > "$WORK/conf/silence"
+	check "$awk_name: with nothing connected, a name is still asked for after 30 s without answers" "$(asked "$awk_dir")" "set_network 0 scan_ssid 1
+set_network 1 scan_ssid 1"
+	rm -f "$WORK/conf/silence"
+
+	printf 'network={\n\tssid="new"\n}\n' > "$main"
+	printf 'network={\n\tssid="old"\n}\n' > "$kept"
+	printf 'id=0\nwpa_state=COMPLETED\n' > "$WORK/conf/status"
+	echo wpa_state=SCANNING > "$WORK/conf/after-dhcp"
+	printf 'id=1\nwpa_state=COMPLETED\n' > "$WORK/conf/then"
+	: > "$WORK/conf/times"
+	echo FAIL > "$WORK/conf/reply.set_network"
+	check "$awk_name: once a fallback network is joined, only the configured name is asked for again" "$(asked "$awk_dir")" "set_network 0 scan_ssid 1
+set_network 0 scan_ssid 1
+scan"
+	printf 'network={\n\tssid="new"\n}\nnetwork={\n\tssid="next"\n}\n' > "$main"
+	printf 'id=0\nwpa_state=COMPLETED\n' > "$WORK/conf/status"
+	echo wpa_state=SCANNING > "$WORK/conf/after-dhcp"
+	printf 'id=2\nwpa_state=COMPLETED\n' > "$WORK/conf/then"
+	: > "$WORK/conf/times"
+	echo FAIL > "$WORK/conf/reply.set_network"
+	check "$awk_name: configured names still waiting are not dropped with the fallback ones" "$(asked "$awk_dir")" "set_network 0 scan_ssid 1
+set_network 1 scan_ssid 1
+set_network 0 scan_ssid 1
+scan"
+	rm -f "$WORK/conf/reply.set_network" "$WORK/conf/reply.rest" "$WORK/conf/then" "$WORK/conf/after-dhcp"
 
 	printf 'network={\n\tssid="new"\n}\n' > "$main"
 	printf 'network={\n\tssid="old"\n}\n' > "$kept"
