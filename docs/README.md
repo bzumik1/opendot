@@ -21,3 +21,7 @@
 - [Astra study](research/echo1-no-usb-astra.md) reviews an early revision of PR #4 and proposes recovery tests.
 - [Neon findings](research/echo1-no-usb-neon.md) summarize the vendor read limit and trial requirements.
 - [Original boot plan](research/echo1-boot-plan.md) records the storage observations and why the USB plan was withdrawn.
+
+## Future hardware research
+
+- [Echo Dot Max](research/echo-dot-max/README.md) records the hardware, test pads and USB tests of `macaroon`. OpenDot does not run on it.
