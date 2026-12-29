@@ -589,6 +589,8 @@ struct Inner {
     #[cfg(feature = "announce")]
     early: bool,
     #[cfg(feature = "announce")]
+    replied: bool,
+    #[cfg(feature = "announce")]
     stream: Option<stream::Stream>,
     #[cfg(feature = "announce")]
     discarded: u32,
@@ -878,6 +880,7 @@ impl Inner {
         {
             self.url = None;
             self.early = false;
+            self.replied = false;
             self.drop_stream();
         }
     }
@@ -1108,6 +1111,16 @@ impl Inner {
     }
 
     #[cfg(feature = "announce")]
+    fn spoke(&self) -> bool {
+        self.tts != Tts::Waiting || self.replied
+    }
+
+    #[cfg(not(feature = "announce"))]
+    fn spoke(&self) -> bool {
+        self.tts != Tts::Waiting
+    }
+
+    #[cfg(feature = "announce")]
     fn announcing(&self) -> bool {
         self.speech
             .as_ref()
@@ -1307,6 +1320,8 @@ impl Voice {
                 url: None,
                 #[cfg(feature = "announce")]
                 early: false,
+                #[cfg(feature = "announce")]
+                replied: false,
                 #[cfg(feature = "announce")]
                 stream: None,
                 #[cfg(feature = "announce")]
@@ -1634,6 +1649,7 @@ impl Voice {
         match speaker.answer(url, early, order, ticket.completion()) {
             Ok(id) => {
                 inner.responding = true;
+                inner.replied = true;
                 inner.speech = Some(Speech {
                     id,
                     announcement: false,
@@ -1722,7 +1738,8 @@ impl Voice {
 
     #[cfg(feature = "announce")]
     fn hush(&self, inner: &mut Inner) {
-        if let (Some(speaker), Some(speech)) = (self.speaker.get(), &inner.speech) {
+        if let (Some(speaker), Some(speech)) = (self.speaker.get(), &mut inner.speech) {
+            speech.finished = None;
             speaker.hush(speech.id);
         }
         inner.drop_stream();
@@ -2534,8 +2551,7 @@ impl Voice {
         }
         if unended && stays {
             let started = inner.started;
-            let answering = inner.responding && !inner.announcing();
-            let spoke = inner.tts != Tts::Waiting || answering;
+            let spoke = inner.spoke();
             inner.owed.push(Owed {
                 link: id,
                 started,
@@ -2557,6 +2573,10 @@ impl Voice {
         {
             self.hush(inner);
             inner.speech = None;
+        }
+        #[cfg(feature = "announce-https")]
+        if let Some(chooser) = self.chooser.get() {
+            chooser.leave();
         }
         inner.probe = None;
         eprintln!("voice: client gone, {why}");
@@ -9489,15 +9509,23 @@ pub(crate) mod tests {
                 expect_silence(&mut client);
                 assert!(fake.calls().is_empty());
             }
-            streaming_answer(&voice, &fake, &mut client);
-            event(&mut client, EVENT_TTS_START);
-            tts_end(&mut client, "url", URL.as_bytes());
-            sync(&mut client);
-            voice.stop();
-            fake.end(End::Unheard);
-            stopped(&voice, &mut client);
-            assert!(client.expect(RESPONSE_FINISHED).is_empty());
-            assert_eq!(fake.calls(), ["hush 8"]);
+            for (ends_first, hushed) in [(false, "hush 8"), (true, "hush 9")] {
+                streaming_answer(&voice, &fake, &mut client);
+                event(&mut client, EVENT_TTS_START);
+                tts_end(&mut client, "url", URL.as_bytes());
+                if ends_first {
+                    event(&mut client, EVENT_RUN_END);
+                    wait_phase(&voice, "idle");
+                }
+                sync(&mut client);
+                voice.stop();
+                fake.end(End::Unheard);
+                if !ends_first {
+                    stopped(&voice, &mut client);
+                }
+                assert!(client.expect(RESPONSE_FINISHED).is_empty());
+                assert_eq!(fake.calls(), [hushed]);
+            }
             streaming_answer(&voice, &fake, &mut client);
             fake.end(End::Unheard);
             event(&mut client, EVENT_RUN_END);
@@ -10271,18 +10299,30 @@ pub(crate) mod tests {
 
         #[test]
         fn an_early_answer_replaced_after_a_new_subscription_is_reported_once() {
-            let (voice, fake, _, mut client) = speaking_with(brief_hold());
-            streaming_answer(&voice, &fake, &mut client);
-            client.send(SUBSCRIBE_REQUEST as u16, &[]);
-            assert!(client.expect(RUN_REQUEST).is_empty());
-            subscribe(&mut client, 4);
-            announce(&mut client, "", "", false);
-            assert!(client.expect(RESPONSE_FINISHED).is_empty());
-            event(&mut client, EVENT_TTS_START);
-            expect_silence(&mut client);
-            assert!(voice.lock().unreported.is_empty());
-            event(&mut client, EVENT_RUN_END);
-            expect_silence(&mut client);
+            for announced_first in [false, true] {
+                let (voice, fake, _, mut client) = speaking_with(brief_hold());
+                streaming_answer(&voice, &fake, &mut client);
+                if announced_first {
+                    announce(&mut client, OTHER_URL, "", false);
+                    assert!(client.expect(RUN_REQUEST).is_empty());
+                    fake.finish(true);
+                    assert_eq!(client.expect(RESPONSE_FINISHED), [8, 1]);
+                }
+                client.send(SUBSCRIBE_REQUEST as u16, &[]);
+                if !announced_first {
+                    assert!(client.expect(RUN_REQUEST).is_empty());
+                }
+                subscribe(&mut client, 4);
+                if !announced_first {
+                    announce(&mut client, "", "", false);
+                    assert!(client.expect(RESPONSE_FINISHED).is_empty());
+                }
+                event(&mut client, EVENT_TTS_START);
+                expect_silence(&mut client);
+                assert!(voice.lock().unreported.is_empty(), "{announced_first}");
+                event(&mut client, EVENT_RUN_END);
+                expect_silence(&mut client);
+            }
         }
 
         #[test]

@@ -7,6 +7,7 @@ use crate::{
 };
 use std::{
     io::{self, Write},
+    mem,
     net::{IpAddr, SocketAddr, ToSocketAddrs},
     os::unix::net::UnixStream,
     sync::{
@@ -163,6 +164,7 @@ struct State {
     used: Option<Way>,
     due: bool,
     clock: Option<Arc<Clock>>,
+    attended: bool,
 }
 
 impl State {
@@ -182,6 +184,7 @@ impl State {
             used: None,
             due: false,
             clock: None,
+            attended: false,
         }
     }
 
@@ -266,7 +269,9 @@ impl State {
     }
 
     fn open_clock(&self) -> Option<&Arc<Clock>> {
-        self.clock.as_ref().filter(|clock| !clock.is_closed())
+        self.clock
+            .as_ref()
+            .filter(|clock| self.attended && !clock.is_closed())
     }
 
     fn delivered(&mut self, generation: u64, speech: bool) {
@@ -609,11 +614,15 @@ impl Chooser {
 
     pub fn attend(&self, clock: &Arc<Clock>) {
         let mut state = self.lock();
+        let attended = mem::replace(&mut state.attended, true);
         if state
             .clock
             .as_ref()
             .is_some_and(|known| Arc::ptr_eq(known, clock))
         {
+            if !attended {
+                self.changed.notify_all();
+            }
             return;
         }
         state.clock = Some(Arc::clone(clock));
@@ -625,6 +634,11 @@ impl Chooser {
         } else {
             self.changed.notify_all();
         }
+    }
+
+    pub fn leave(&self) {
+        self.lock().attended = false;
+        self.changed.notify_all();
     }
 
     pub fn origins(&self) -> Vec<Origin> {
@@ -682,8 +696,8 @@ impl Chooser {
         let mut state = self.lock();
         let now = Instant::now();
         let periodic = last.is_some_and(|last| now >= last + self.interval);
-        let job = match (&state.named, &state.clock) {
-            (Named::Secure(site), Some(clock)) if (state.due || periodic) && !clock.is_closed() => {
+        let job = match (&state.named, state.open_clock()) {
+            (Named::Secure(site), Some(clock)) if state.due || periodic => {
                 Some((state.generation, site.clone(), Arc::clone(clock)))
             }
             _ => None,
@@ -862,7 +876,7 @@ mod tests {
         session_time::tests::{NOW, answering},
         speech::{Completion, Speaker},
         voice::{
-            ANNOUNCE_REQUEST, Mute, RESPONSE_FINISHED, Refused, Voice,
+            ANNOUNCE_REQUEST, Mute, RESPONSE_FINISHED, Refused, SUBSCRIBE_REQUEST, Voice,
             tests::{subscribe, sync},
         },
     };
@@ -1344,13 +1358,13 @@ mod tests {
         thread::sleep(SETTLE + Duration::from_millis(700));
         sync(&mut client);
         assert!(voice.status().subscribed);
-        assert!(chooser.lock().open_clock().is_some());
+        let clock = chooser.lock().open_clock().cloned().unwrap();
 
         voice.set_mute(Mute::Off);
         output.set_activity(Activity::Paused);
         assert!(client.receive().is_none());
         assert!(!voice.status().subscribed);
-        assert!(chooser.lock().open_clock().is_none());
+        assert!(clock.is_closed());
         assert!(matches!(voice.start(20), Err(Refused::NoClient)));
         assert_eq!(output.activity(), Activity::Paused);
         let (_client, speaker) = satellite(addr);
@@ -1689,7 +1703,10 @@ mod tests {
         let clock = answering(NOW);
         chooser.attend(&clock);
         chooser.learn(PLAIN);
+        chooser.leave();
+        assert!(chooser.lock().open_clock().is_none());
         chooser.attend(&clock);
+        assert!(chooser.lock().open_clock().is_some());
         chooser.hint(MEDIA);
         assert!(!chooser.awaits(MEDIA));
         chooser.attend(&answering(NOW));
@@ -1698,6 +1715,22 @@ mod tests {
         assert!(chooser.awaits(MEDIA));
         chooser.attend(&answering(NOW));
         assert!(chooser.awaits(MEDIA));
+    }
+
+    #[test]
+    fn a_client_that_leaves_the_voice_no_longer_gives_the_time() {
+        let (voice, chooser, _output, addr) = served();
+        let (mut client, _) = satellite(addr);
+        let attended = |client: &mut NoiseClient, wanted: bool| {
+            sync(client);
+            assert_eq!(voice.status().subscribed, wanted);
+            assert_eq!(chooser.lock().open_clock().is_some(), wanted);
+        };
+        attended(&mut client, true);
+        client.send(SUBSCRIBE_REQUEST as u16, &[]);
+        attended(&mut client, false);
+        subscribe(&mut client, 1);
+        attended(&mut client, true);
     }
 
     #[test]

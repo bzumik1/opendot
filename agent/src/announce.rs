@@ -4057,17 +4057,22 @@ pub(crate) mod tests {
 
         #[test]
         fn the_time_comes_from_the_voice_client_and_not_from_whoever_asks() {
-            let set = Set::new();
-            set.chooser.finish_check(Some(set.home.addr));
-            set.chooser.attend(&answering(NOW));
-            let order = Order {
-                clock: Some(answering(0)),
-                ..Order::now()
-            };
-            set.h.player.play(&set.url(MEDIA, "a"), order).unwrap();
-            wait_media_idle(&set.h.player);
-            assert_eq!(set.home.requests().len(), 1);
-            assert_eq!(set.chooser.failures(), 0);
+            for (left, voice, asking) in [(false, NOW, 0), (true, 0, NOW)] {
+                let set = Set::new();
+                set.chooser.finish_check(Some(set.home.addr));
+                set.chooser.attend(&answering(voice));
+                if left {
+                    set.chooser.leave();
+                }
+                let order = Order {
+                    clock: Some(answering(asking)),
+                    ..Order::now()
+                };
+                set.h.player.play(&set.url(MEDIA, "a"), order).unwrap();
+                wait_media_idle(&set.h.player);
+                assert_eq!(set.home.requests().len(), 1, "{left}");
+                assert_eq!(set.chooser.failures(), 0, "{left}");
+            }
         }
 
         #[test]
