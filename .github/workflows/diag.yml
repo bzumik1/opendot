@@ -145,6 +145,7 @@ jobs:
           run() { name=$1; shift
             case "$*" in *" -- "*) "$@" --test-threads=4 > out.txt 2> err.txt || true;; *) "$@" -- --test-threads=4 > out.txt 2> err.txt || true;; esac
             [ $name = all ] && grep -a -o -E "(ALARM |TABLE ).*" err.txt | sed "s/^/$turn /"
+            grep -a -h -B6 -A2 "did not get there" out.txt err.txt | head -40 | sed "s/^/STUCK $turn $name /"
             echo "REPEAT $turn $name $(grep -a '^test result' out.txt | grep -v ' 0 passed; 0 failed' | head -3)"
             grep -a -q '^test result: ok' out.txt && ! grep -a -q '^test result: FAILED' out.txt || { bad=1; grep -a -h -E "panicked at|failed: \[|^error" -A3 out.txt err.txt | head -80; grep -a -E "FAILED" out.txt | head; }
           }
