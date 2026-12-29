@@ -426,36 +426,8 @@ impl Endpoint {
             return Err(invalid());
         }
         let (stream, peer) = UnixStream::pair()?;
-        let mut child = Command::new("/usr/bin/ssh")
-            .env_clear()
-            .current_dir(&self.dir)
-            .args([
-                "-F",
-                "/dev/null",
-                "-T",
-                "-oBatchMode=yes",
-                "-oStrictHostKeyChecking=yes",
-                "-oHostKeyAlias=opendot",
-                "-oUserKnownHostsFile=known_hosts",
-                "-oGlobalKnownHostsFile=/dev/null",
-                "-oUpdateHostKeys=no",
-                "-oCheckHostIP=no",
-                "-oHostKeyAlgorithms=ssh-ed25519",
-                "-oIdentitiesOnly=yes",
-                "-oIdentityAgent=none",
-                "-oClearAllForwardings=yes",
-                "-oConnectTimeout=5",
-                "-oConnectionAttempts=1",
-                "-oPreferredAuthentications=publickey",
-                "-i",
-                "identity",
-                "-l",
-                &self.user,
-                "-p",
-                &self.port.to_string(),
-                &self.host.to_string(),
-            ])
-            .arg(command)
+        let mut child = self
+            .ssh(command)
             .stdin(OwnedFd::from(peer.try_clone()?))
             .stdout(OwnedFd::from(peer))
             .stderr(if heard.is_some() {
@@ -493,6 +465,42 @@ impl Endpoint {
             }
         }
         result
+    }
+
+    fn ssh(&self, command: &str) -> Command {
+        let mut ssh = Command::new("/usr/bin/ssh");
+        ssh.env_clear()
+            .current_dir(&self.dir)
+            .args([
+                "-F",
+                "/dev/null",
+                "-T",
+                "-oBatchMode=yes",
+                "-oStrictHostKeyChecking=yes",
+                "-oHostKeyAlias=opendot",
+                "-oUserKnownHostsFile=known_hosts",
+                "-oGlobalKnownHostsFile=/dev/null",
+                "-oUpdateHostKeys=no",
+                "-oCheckHostIP=no",
+                "-oHostKeyAlgorithms=ssh-ed25519",
+                "-oIdentitiesOnly=yes",
+                "-oIdentityAgent=none",
+                "-oClearAllForwardings=yes",
+                "-oConnectTimeout=5",
+                "-oConnectionAttempts=1",
+                "-oServerAliveInterval=15",
+                "-oServerAliveCountMax=19",
+                "-oPreferredAuthentications=publickey",
+                "-i",
+                "identity",
+                "-l",
+                &self.user,
+                "-p",
+                &self.port.to_string(),
+                &self.host.to_string(),
+            ])
+            .arg(command);
+        ssh
     }
 }
 
@@ -660,6 +668,25 @@ mod tests {
                 .control_exchange(request.as_bytes(), Duration::from_secs(1))
                 .is_err()
         );
+        fs::remove_dir_all(&remote.dir).unwrap();
+    }
+
+    #[test]
+    fn a_silent_device_is_given_up_after_300_seconds() {
+        let remote = endpoint("silent");
+        let args: Vec<_> = remote
+            .ssh("true")
+            .get_args()
+            .map(|arg| arg.to_string_lossy().into_owned())
+            .take_while(|arg| arg != "192.0.2.7")
+            .collect();
+        let option = |name: &str| {
+            args.iter()
+                .find_map(|arg| arg.strip_prefix(name)?.parse::<u64>().ok())
+                .unwrap()
+        };
+        let interval = option("-oServerAliveInterval=");
+        assert_eq!(interval * (option("-oServerAliveCountMax=") + 1), 300);
         fs::remove_dir_all(&remote.dir).unwrap();
     }
 
