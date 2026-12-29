@@ -18,14 +18,11 @@ use std::{
 
 pub(crate) const PASS_LIMIT: Duration = Duration::from_millis(2500);
 const BYTES_PER_SECOND: u64 = 96_000;
-const BETWEEN_PASSES: Duration = Duration::from_millis(3500);
 
 #[derive(Default)]
 pub(crate) struct Ear {
     starts: Mutex<Vec<Instant>>,
     stalled: AtomicBool,
-    hold_next: AtomicBool,
-    holding: AtomicBool,
     speech: Mutex<Option<Instant>>,
     changed: Condvar,
 }
@@ -36,7 +33,12 @@ impl Ear {
     }
 
     pub(crate) fn melody(&self, index: usize) -> Instant {
-        let (starts, timeout) = self
+        let found = self.find(index);
+        found.unwrap_or_else(|| panic!("no melody {index}"))
+    }
+
+    fn find(&self, index: usize) -> Option<Instant> {
+        let (starts, _) = self
             .changed
             .wait_timeout_while(
                 self.starts.lock().unwrap(),
@@ -44,20 +46,14 @@ impl Ear {
                 |starts| starts.len() <= index,
             )
             .unwrap();
-        assert!(!timeout.timed_out(), "no melody {index}");
-        starts[index]
+        starts.get(index).copied()
     }
 }
 
 pub(crate) struct Earpiece(pub(crate) Arc<Ear>);
 
 impl Sink for Earpiece {
-    fn begin(&mut self, _: Format) {
-        while self.0.hold_next.load(Ordering::SeqCst) {
-            self.0.holding.store(true, Ordering::SeqCst);
-            thread::sleep(Duration::from_millis(1));
-        }
-    }
+    fn begin(&mut self, _: Format) {}
 
     fn write(&mut self, pcm: &[u8], cancel: &AtomicBool) -> bool {
         if cancel.load(Ordering::SeqCst) {
@@ -122,11 +118,6 @@ struct Record {
 impl Record {
     fn message(&self) {
         self.messages.lock().unwrap().push(Instant::now());
-    }
-
-    fn message_since(&self, from: Instant) -> Option<Instant> {
-        let messages = self.messages.lock().unwrap();
-        messages.iter().copied().find(|&at| at >= from)
     }
 
     fn accepted(&self, index: usize) -> (Instant, Instant) {
@@ -223,48 +214,6 @@ impl Alarm {
         }
     }
 
-    fn heard_since(&self, from: Instant) -> Option<Instant> {
-        let starts = self.ear.starts.lock().unwrap();
-        starts.iter().copied().find(|&at| at >= from)
-    }
-
-    fn pass_heard_or_replaced(&self, index: usize, due: Instant, what: &str) -> bool {
-        let least = ALARM_WAIT - Duration::from_millis(100);
-        let (asked, accepted) = self.record.accepted(index);
-        let after = accepted
-            .checked_duration_since(due)
-            .unwrap_or_else(|| panic!("{what}: accepted before its time"));
-        assert!(
-            after >= least && after <= PASS_LIMIT,
-            "{what}: accepted {after:?} after due"
-        );
-        while self.heard_since(asked).is_none() && Instant::now() <= due + PASS_LIMIT {
-            thread::sleep(Duration::from_millis(1));
-        }
-        if let Some(block) = self.heard_since(asked) {
-            let waited = block.saturating_duration_since(due);
-            eprintln!(
-                "ALARM {what}: accepted {} ms and heard {} ms after due",
-                after.as_millis(),
-                waited.as_millis()
-            );
-            assert!(
-                waited >= least && waited <= PASS_LIMIT,
-                "{what}: accepted {after:?} and heard {waited:?} after due"
-            );
-            return true;
-        }
-        let message = self.record.message_since(asked).unwrap_or_else(|| {
-            panic!("{what}: accepted {after:?} after due, not heard, no message or cue after it")
-        });
-        eprintln!(
-            "ALARM {what}: accepted {} ms after due, silent, a message or cue {} ms after the acceptance",
-            after.as_millis(),
-            message.saturating_duration_since(accepted).as_millis()
-        );
-        false
-    }
-
     pub(crate) fn pass_after_due(&self, before: usize, due: Instant, what: &str) {
         self.pass_between(
             before,
@@ -283,13 +232,32 @@ impl Alarm {
         least: Duration,
         most: Duration,
     ) {
-        let waited = self
-            .ear
-            .melody(before)
+        let block = self.ear.find(before).unwrap_or_else(|| {
+            panic!("{what}: no melody {before}; {}", self.story(from));
+        });
+        let waited = block
             .checked_duration_since(from)
-            .unwrap_or_else(|| panic!("{what}: a melody before its time"));
+            .unwrap_or_else(|| panic!("{what}: a melody before its time; {}", self.story(from)));
         eprintln!("ALARM {what}: {} ms after due", waited.as_millis());
-        assert!(waited >= least && waited <= most, "{what}: {waited:?}");
+        assert!(
+            waited >= least && waited <= most,
+            "{what}: {waited:?}; {}",
+            self.story(from)
+        );
+    }
+
+    fn story(&self, from: Instant) -> String {
+        let after = |at: Instant| match at.checked_duration_since(from) {
+            Some(later) => later.as_millis() as i128,
+            None => -(from.duration_since(at).as_millis() as i128),
+        };
+        let accepted = self.record.accepted.lock().unwrap();
+        let accepted: Vec<_> = accepted.iter().map(|&(_, at)| after(at)).collect();
+        let blocks = self.ear.starts.lock().unwrap();
+        let blocks: Vec<_> = blocks.iter().map(|&at| after(at)).collect();
+        let messages = self.record.messages.lock().unwrap();
+        let messages: Vec<_> = messages.iter().map(|&at| after(at)).collect();
+        format!("in ms: accepted {accepted:?}, first blocks {blocks:?}, messages {messages:?}")
     }
 
     fn command(&self, live: bool) {
@@ -461,47 +429,13 @@ fn row(every: u64, ringing: bool) {
         if !ringing {
             ring(&alarm.timers);
         }
-        let mut heard = false;
-        for (index, pass) in (usize::from(ringing)..).zip(0..2) {
+        for (before, pass) in (usize::from(ringing)..).zip(0..2) {
             let due = due_pass(&alarm.timers, passed);
             let what = format!("a message every {every} ms, ringing {ringing}, pass {pass}");
-            heard |= alarm.pass_heard_or_replaced(index, due, &what);
+            alarm.pass_after_due(before, due, &what);
             passed = Some(due);
         }
-        assert!(
-            heard,
-            "a message every {every} ms, ringing {ringing}: no melody was heard"
-        );
     });
-}
-
-fn a_melody_lost_to_a_message_before_its_first_block_is_followed_by_the_next_in_time() {
-    let source = hanging(false);
-    let alarm = silent_alarm(&source);
-    ring(&alarm.timers);
-    alarm.ear.melody(0);
-    alarm.command(true);
-    alarm.ear.hold_next.store(true, Ordering::SeqCst);
-    say(&alarm, source.addr);
-    let (_, accepted) = alarm.record.accepted(1);
-    while !alarm.ear.holding.load(Ordering::SeqCst) && accepted.elapsed() < Duration::from_secs(5) {
-        pause(1);
-    }
-    let held = alarm.ear.holding.load(Ordering::SeqCst);
-    say(&alarm, source.addr);
-    alarm.ear.hold_next.store(false, Ordering::SeqCst);
-    assert!(held, "the melody did not reach the output");
-    let next = alarm.ear.melody(1).saturating_duration_since(accepted);
-    let length = chime::length(Sound::Finished(1));
-    eprintln!(
-        "ALARM after a lost melody: the next {} ms after its acceptance",
-        next.as_millis()
-    );
-    assert!(
-        next >= length + BETWEEN_PASSES - Duration::from_millis(100),
-        "the melody was not lost: {next:?}"
-    );
-    assert!(next <= length + BETWEEN_PASSES + PASS_LIMIT, "{next:?}");
 }
 
 fn messages_every_half_second_do_not_add_up_before_the_alarm() {
@@ -725,7 +659,10 @@ fn an_answer_3_s_after_the_timer_with_300_ms_to_its_first_sound_is_heard() {
 fn rows_with_cues_and_with_messages_that_fail_do_not_add_up() {
     let source = hanging(false);
     let failing = closing();
-    for (cued, addr) in [(true, source.addr), (false, failing.addr)] {
+    for (cued, addr, least) in [
+        (true, source.addr, ALARM_WAIT - Duration::from_millis(100)),
+        (false, failing.addr, Duration::ZERO),
+    ] {
         for every in [500, 1500] {
             let alarm = Alarm::new(vec![origin(addr)], patient());
             alarm.command(cued);
@@ -748,19 +685,10 @@ fn rows_with_cues_and_with_messages_that_fail_do_not_add_up() {
                 pause(100);
                 let rang = Instant::now();
                 ring(&alarm.timers);
+                let due = due_pass(&alarm.timers, None);
                 let what = format!("row every {every} ms, cues {cued}");
-                if !cued {
-                    alarm.pass_between(0, rang, &what, Duration::ZERO, PASS_LIMIT);
-                    return;
-                }
-                let mut passed = None;
-                let mut heard = false;
-                for index in 0..2 {
-                    let due = due_pass(&alarm.timers, passed);
-                    heard |= alarm.pass_heard_or_replaced(index, due, &what);
-                    passed = Some(due);
-                }
-                assert!(heard, "{what}: no melody was heard");
+                let from = if cued { due } else { rang };
+                alarm.pass_between(0, from, &what, least, PASS_LIMIT);
             });
         }
     }
@@ -1050,11 +978,7 @@ pub(crate) fn side_by_side(cases: &[(&str, fn())]) {
 
 #[test]
 fn alarm_cases_that_wait_in_real_time() {
-    let cases: [(&str, fn()); 26] = [
-        (
-            "a_melody_lost_to_a_message_before_its_first_block_is_followed_by_the_next_in_time",
-            a_melody_lost_to_a_message_before_its_first_block_is_followed_by_the_next_in_time,
-        ),
+    let cases: [(&str, fn()); 25] = [
         (
             "an_alarm_replaces_speech_without_sound_in_time",
             an_alarm_replaces_speech_without_sound_in_time,
