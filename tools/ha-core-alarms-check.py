@@ -2,6 +2,7 @@ import argparse
 import asyncio
 import concurrent.futures
 import datetime
+import hashlib
 import importlib.util
 import json
 import pathlib
@@ -35,6 +36,8 @@ ALARMS = re.compile(r".*; alarms: (\d+) armed, (\d+) ringing")
 BLUEPRINT = pathlib.Path("/home-assistant/blueprints/automation/opendot_next_alarm.yaml")
 DATED, DAILY = "input_datetime.wake", "input_datetime.daily"
 DATED_SWITCH, DAILY_SWITCH = "input_boolean.wake", "input_boolean.daily"
+PHONE = "sensor.phone"
+LONG = ("a" * 60 + "_one", "a" * 60 + "_two")
 NO_BOOT = "00000000-0000-4000-8000-000000000000"
 HELPERS = """\
 input_datetime:
@@ -217,6 +220,8 @@ async def add_blueprint(bench):
     target.mkdir(parents=True, exist_ok=True)
     shutil.copy(BLUEPRINT, target / BLUEPRINT.name)
     [satellite] = home.hass.states.async_entity_ids("assist_satellite")
+    users = [("wake", DATED, DATED_SWITCH), ("daily", DAILY, DAILY_SWITCH), ("plain", PHONE, None)]
+    users += [(name, f"sensor.{name}", None) for name in LONG]
     automations = [
         {
             "id": name,
@@ -227,18 +232,18 @@ async def add_blueprint(bench):
                     "alarm_time": source,
                     "device_name": bench.device,
                     "device_entity": satellite,
-                    "enabled": switch,
                     "alarm_name": LABEL,
-                },
+                }
+                | ({"enabled": switch} if switch else {}),
             },
         }
-        for name, source, switch in (("wake", DATED, DATED_SWITCH), ("daily", DAILY, DAILY_SWITCH))
+        for name, source, switch in users
     ]
     with (home.config / "configuration.yaml").open("a") as file:
         file.write(HELPERS)
         file.write(f"automation: {json.dumps(automations)}\n")
     await restart_home(bench, "with the blueprint")
-    for name in ("wake", "daily"):
+    for name, _, _ in users:
         state = bench.home.hass.states.get(f"automation.{name}")
         check(state is not None and state.state == "on", f"the automation {name} of the blueprint is on")
 
@@ -317,6 +322,41 @@ async def blueprint(bench):
     await bench.home.hass.services.async_call("automation", "trigger", {"entity_id": "automation.wake"}, blocking=True)
     await bench.silence("after the same sync again", 3)
     await bench.alarms(0, 0, "the served time does not ring again")
+
+
+async def unusual(bench):
+    say("-- no switch, a removed entity, long names, an unavailable switch")
+    states = bench.home.hass.states
+    due = int(time.time()) + 1800
+
+    def phone(entity, at):
+        value = datetime.datetime.fromtimestamp(at, datetime.UTC).isoformat()
+        states.async_set(entity, value, {"device_class": "timestamp"})
+
+    phone(PHONE, due)
+    await bench.armed("automation.plain", due, "without the optional switch")
+    states.async_remove(PHONE)
+    await bench.armed("automation.plain", None, "the entity is removed")
+    ids = [hashlib.md5(f"automation.{name}".encode()).hexdigest() for name in LONG]
+    for offset, name in enumerate(LONG):
+        phone(f"sensor.{name}", due + offset * 60)
+    for offset, alarm_id in enumerate(ids):
+        await bench.armed(alarm_id, due + offset * 60, "a long name")
+    await bench.alarms(2, 0, "two long names with the same start")
+    for name in LONG:
+        states.async_remove(f"sensor.{name}")
+    await bench.alarms(0, 0, "both removed")
+    later = await bench.at(2400, "before the switch is unavailable")
+    states.async_set(DATED_SWITCH, "unavailable")
+    await asyncio.sleep(2)
+    await bench.armed("automation.wake", later, "an unavailable switch counts as on")
+    moved = await bench.at(2700, "moved while the switch is unavailable")
+    await bench.helper(DATED_SWITCH, service="turn_off")
+    await bench.armed("automation.wake", None, "only off clears")
+    await bench.helper(DATED_SWITCH, service="turn_on")
+    await bench.armed("automation.wake", moved, "on again")
+    await bench.helper(DATED, timestamp=int(time.time()) - 3600)
+    await bench.armed("automation.wake", None, "a time in the past")
 
 
 async def cut(bench):
@@ -405,6 +445,7 @@ async def main(binary, config, key_file, key, wrong_key, history):
         await add_blueprint(bench)
         await direct(bench)
         await blueprint(bench)
+        await unusual(bench)
         await cut(bench)
         await killed(bench)
         await no_clock(bench)
