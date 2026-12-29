@@ -1,12 +1,16 @@
 use super::*;
 use crate::{
-    announce::tests::patient_player,
+    announce::{
+        alarm_tests::{Ear, Earpiece, due_pass, ring},
+        tests::patient_player,
+    },
     http_source::{
         Limits,
         tests::{Script, serve},
     },
     output::{Order, Playback},
     pcm::{Format, Sink},
+    timers::{self, Chimer, Light, Parts, RING_LIMIT, Timers},
     wav::tests::header,
 };
 use std::sync::Condvar;
@@ -117,12 +121,12 @@ struct Rig {
 
 fn rig(sources: &[&Source]) -> Rig {
     let speakers = Arc::new(Speakers::default());
+    rig_with(sources, Box::new(Stepped(Arc::clone(&speakers))), speakers)
+}
+
+fn rig_with(sources: &[&Source], sink: Box<dyn Sink + Send>, speakers: Arc<Speakers>) -> Rig {
     let origins: Vec<_> = sources.iter().map(|source| source.script.addr).collect();
-    let player = Arc::new(patient_player(
-        &origins,
-        Box::new(Stepped(Arc::clone(&speakers))),
-        Limits::speech(),
-    ));
+    let player = Arc::new(patient_player(&origins, sink, Limits::speech()));
     let (voice, _, client) = counting(timing(), true, Arc::clone(&player) as Arc<dyn Speaker>);
     Rig {
         voice,
@@ -362,4 +366,187 @@ fn the_button_ends_a_silent_answer() {
     assert!(rig.client.expect(RESPONSE_FINISHED).is_empty());
     assert_eq!(rig.client.expect(RUN_REQUEST), run_request(None));
     assert_eq!(rig.speakers.writes(), 0);
+}
+
+struct Ringing {
+    rig: Rig,
+    ear: Arc<Ear>,
+    timers: Arc<Timers>,
+    speech: Arc<Ticket>,
+}
+
+impl Drop for Ringing {
+    fn drop(&mut self) {
+        self.timers.close();
+        self.rig.player.close();
+    }
+}
+
+fn idle(source: &Source) -> Ringing {
+    let ear = Arc::new(Ear::default());
+    let rig = rig_with(
+        &[source],
+        Box::new(Earpiece(Arc::clone(&ear))),
+        Arc::new(Speakers::default()),
+    );
+    let assist = Arc::clone(&rig.voice);
+    let timers = Timers::start(Parts {
+        chimer: Some(Arc::clone(&rig.player) as Arc<dyn Chimer>),
+        busy: Box::new(move || assist.occupied()),
+        store: None,
+        limit: RING_LIMIT,
+    })
+    .unwrap();
+    assert!(rig.voice.set_timers(Arc::clone(&timers)));
+    Ringing {
+        rig,
+        ear,
+        timers,
+        speech: ticket(),
+    }
+}
+
+fn ringing(source: &Source, cut: bool) -> Ringing {
+    let ringing = idle(source);
+    if cut {
+        ring(&ringing.timers);
+        ringing.ear.melody(0);
+    }
+    ringing.speak(source);
+    if !cut {
+        ring(&ringing.timers);
+        due_pass(&ringing.timers, None);
+    }
+    ringing
+}
+
+impl Ringing {
+    fn speak(&self, source: &Source) {
+        self.rig
+            .player
+            .speak(&[&source.url()], Order::now(), self.speech.completion())
+            .unwrap();
+        source.asked();
+    }
+
+    fn stays_off(&self) {
+        assert_eq!(self.timers.pass_due(), None);
+        assert_eq!(self.timers.light(Instant::now()), Light::None);
+        let heard = self.ear.melodies();
+        thread::sleep(Duration::from_secs(6));
+        assert_eq!(self.ear.melodies(), heard, "a further pass");
+        assert_eq!(self.speech.played(), None, "the speech did not go on");
+    }
+}
+
+#[test]
+fn a_first_wake_word_dismisses_the_alarm_and_a_second_one_cancels_the_speech() {
+    let source = silent();
+    let mut ringing = ringing(&source, true);
+    let heard = ringing.rig.listens();
+    assert_eq!(
+        ringing.rig.voice.wake(heard, PHRASE),
+        Err(Refused::Dismissed)
+    );
+    ringing.stays_off();
+    let heard = ringing.rig.listens();
+    assert_eq!(ringing.rig.voice.wake(heard, PHRASE), Ok(()));
+    ringing.rig.run_requested();
+    assert_eq!(ringing.speech.played(), Some(false));
+}
+
+#[test]
+fn the_dismiss_button_of_home_assistant_stops_the_alarm_and_not_the_speech() {
+    for (cut, muted) in [(false, false), (true, false), (false, true), (true, true)] {
+        let source = silent();
+        let ringing = ringing(&source, cut);
+        if muted {
+            ringing.rig.voice.set_mute(Mute::On);
+        }
+        let key = crate::api::fnv1_hash(timers::BUTTON_OBJECT_ID);
+        let press = Message::default().fixed32(1, key).uint(2, 0).into_bytes();
+        ringing.rig.voice.press(key, &press).unwrap();
+        ringing.rig.voice.set_mute(Mute::Off);
+        ringing.stays_off();
+    }
+}
+
+#[cfg(any(
+    feature = "simulated-peripherals",
+    feature = "simulated-voice-input",
+    all(feature = "ul9-button", opendot_ul9)
+))]
+mod action {
+    use super::*;
+
+    #[test]
+    fn the_button_stops_the_alarm_and_not_the_speech() {
+        for cut in [false, true] {
+            let source = silent();
+            let ringing = ringing(&source, cut);
+            let press = ringing.rig.voice.action_press();
+            assert_eq!(
+                ringing.rig.voice.action_release(&press),
+                Err(Refused::Dismissed),
+                "{cut}"
+            );
+            ringing.stays_off();
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Muted {
+        Before,
+        Waiting,
+        Cut,
+        Sounding,
+    }
+
+    #[test]
+    fn a_muted_press_is_refused_and_the_alarm_is_silent_until_the_mute_ends() {
+        for case in [Muted::Before, Muted::Waiting, Muted::Cut, Muted::Sounding] {
+            let source = silent();
+            let ringing = match case {
+                Muted::Before => {
+                    let ringing = idle(&source);
+                    ringing.rig.voice.set_mute(Mute::On);
+                    ringing.speak(&source);
+                    ring(&ringing.timers);
+                    ringing
+                }
+                Muted::Waiting | Muted::Cut => {
+                    let ringing = ringing(&source, matches!(case, Muted::Cut));
+                    ringing.rig.voice.set_mute(Mute::On);
+                    ringing
+                }
+                Muted::Sounding => {
+                    let ringing = idle(&source);
+                    ring(&ringing.timers);
+                    ringing.ear.melody(0);
+                    ringing.rig.voice.set_mute(Mute::On);
+                    ringing.speak(&source);
+                    ringing
+                }
+            };
+            assert_eq!(ringing.timers.pass_due(), None, "{case:?}");
+            assert_eq!(ringing.timers.light(Instant::now()), Light::None);
+            let press = ringing.rig.voice.action_press();
+            assert_eq!(
+                ringing.rig.voice.action_release(&press),
+                Err(Refused::Muted),
+                "{case:?}"
+            );
+            assert_eq!(ringing.speech.played(), None);
+            let heard = ringing.ear.melodies();
+            thread::sleep(Duration::from_secs(3));
+            assert_eq!(ringing.ear.melodies(), heard, "{case:?}");
+            ringing.rig.voice.set_mute(Mute::Off);
+            let due = due_pass(&ringing.timers, None);
+            assert!(ringing.ear.melody(heard) - due <= Duration::from_millis(2500));
+            assert!(matches!(
+                ringing.timers.light(Instant::now()),
+                Light::Ringing(_)
+            ));
+        }
+    }
 }

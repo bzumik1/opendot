@@ -522,7 +522,11 @@ fn passing(error: &io::Error) -> bool {
 pub mod tests {
     use super::*;
     use crate::{
-        announce::{Player, SoftwareSink, tests::ticket},
+        announce::{
+            Player, SoftwareSink,
+            alarm_tests::{Alarm, due_pass, ring},
+            tests::ticket,
+        },
         api::tests::{KEY, NoiseClient, noise_config, start},
         http_source::{Origin, fetch},
         output::{Order, Output},
@@ -1166,6 +1170,74 @@ pub mod tests {
             cancelled(&home.origin(&trust), answering(NOW), wait);
             assert_eq!(home.connections(), 1);
         }
+    }
+
+    fn alarm_over(origin: Origin, url: String, clock: Arc<Clock>, stage: &str) {
+        let limits = Limits {
+            connect: Duration::from_secs(10),
+            handshake: Duration::from_secs(10),
+            response: Duration::from_secs(30),
+            ..Limits::speech()
+        };
+        let alarm = Alarm::new(vec![origin], limits);
+        alarm.engaged.store(true, Ordering::SeqCst);
+        let speech = ticket();
+        alarm
+            .player
+            .speak(&[&url], at(Some(clock)), speech.completion())
+            .unwrap();
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(speech.played(), None, "{stage}");
+        ring(&alarm.timers);
+        let due = due_pass(&alarm.timers, None);
+        alarm.pass_after_due(due, stage);
+        assert_eq!(speech.played(), Some(false), "{stage}");
+    }
+
+    #[test]
+    fn an_alarm_is_in_time_over_a_clock_that_does_not_answer() {
+        let home = Home::sending(address_leaf(AROUND_NOW), OK);
+        let unanswered = Arc::new(Clock::pair(Duration::from_secs(10)).unwrap().0);
+        let origin = home.origin(&usual_trust());
+        alarm_over(origin, home.url("a.wav"), unanswered, "https clock");
+        assert_eq!(home.connections(), 0);
+    }
+
+    #[test]
+    fn an_alarm_is_in_time_over_a_connect_that_hangs() {
+        let (listener, held) = full();
+        let url = format!("https://{}/api/", listener.local_addr().unwrap());
+        let origin = Origin::secure(&Site::parse(&url).unwrap(), &[], &usual_trust()).unwrap();
+        alarm_over(
+            origin,
+            format!("{url}a.wav"),
+            answering(NOW),
+            "https connect",
+        );
+        drop((listener, held));
+    }
+
+    #[test]
+    fn an_alarm_is_in_time_over_a_handshake_that_hangs() {
+        for (home, stage) in [
+            (silent(), "https handshake"),
+            (dripping(), "https dripping"),
+        ] {
+            let origin = home.origin(&usual_trust());
+            alarm_over(origin, home.url("a.wav"), answering(NOW), stage);
+            assert_eq!(home.connections(), 1);
+        }
+    }
+
+    #[test]
+    fn an_alarm_is_in_time_over_a_head_that_does_not_come() {
+        let home = Home::serving(address_leaf(AROUND_NOW), |tls, _| {
+            while tls.sock.read(&mut [0; 64]).is_ok_and(|read| read > 0) {}
+            true
+        });
+        let origin = home.origin(&usual_trust());
+        alarm_over(origin, home.url("a.wav"), answering(NOW), "https head");
+        assert_eq!(home.requests().len(), 1);
     }
 
     #[test]

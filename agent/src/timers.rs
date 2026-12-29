@@ -28,6 +28,7 @@ const MAX_GONE: usize = 64;
 const GAP: Duration = Duration::from_millis(3500);
 const RETRY: Duration = Duration::from_millis(250);
 const INSIST: Duration = Duration::from_secs(30);
+pub(crate) const ALARM_WAIT: Duration = Duration::from_secs(2);
 const REFRESH: Duration = Duration::from_secs(60);
 const CUE_LIFE: Duration = Duration::from_secs(8);
 const ACK_LIFE: Duration = Duration::from_secs(2);
@@ -47,9 +48,9 @@ pub struct Started {
 }
 
 pub trait Chimer: Send + Sync {
-    fn chime(&self, sound: Sound, insist: bool) -> Result<Started, String>;
+    fn chime(&self, sound: Sound, insist: bool, late: bool) -> Result<Started, String>;
     fn silence(&self, id: u64);
-    fn overdue(&self) -> bool {
+    fn silent(&self) -> bool {
         false
     }
 }
@@ -518,6 +519,7 @@ struct Cue {
 struct Call {
     sound: Sound,
     insist: bool,
+    late: bool,
     turn: u64,
 }
 
@@ -577,17 +579,18 @@ impl State {
     }
 
     fn wanted(&self, now: Instant) -> Option<Call> {
-        let (sound, insist) = match (&self.melody, &self.cue) {
+        let (sound, due) = match (&self.melody, &self.cue) {
             (Some(melody), _) if melody.next <= now => (
                 Sound::Finished(melody.pass),
-                now.saturating_duration_since(melody.since) >= INSIST,
+                now.saturating_duration_since(melody.since),
             ),
-            (None, Some(cue)) if cue.next <= now => (cue.sound, false),
+            (None, Some(cue)) if cue.next <= now => (cue.sound, Duration::ZERO),
             _ => return None,
         };
         Some(Call {
             sound,
-            insist,
+            insist: due >= INSIST,
+            late: due >= ALARM_WAIT,
             turn: self.turn,
         })
     }
@@ -611,6 +614,10 @@ impl State {
             (Sound::Finished(_), None) => {
                 if let Some(melody) = &mut self.melody {
                     melody.next = now + RETRY;
+                    let late = melody.since + ALARM_WAIT;
+                    if late > now {
+                        melody.next = melody.next.min(late);
+                    }
                 }
             }
             (_, Some(_)) => self.cue = None,
@@ -751,11 +758,11 @@ impl Timers {
 
     fn sound(&self, call: Call) -> Result<Started, String> {
         let chimer = self.chimer.as_ref().ok_or("there is no output")?;
-        let overdue = matches!(call.sound, Sound::Finished(_)) && chimer.overdue();
-        if !call.insist && !overdue && (self.busy)() {
+        let over_silence = call.late && chimer.silent();
+        if !call.insist && !over_silence && (self.busy)() {
             return Err("Assist is active".into());
         }
-        chimer.chime(call.sound, call.insist)
+        chimer.chime(call.sound, call.insist, call.late)
     }
 
     fn save(&self, state: &mut State, now: Instant, last: bool) {
@@ -845,6 +852,11 @@ impl Timers {
         self.hush(hushed);
         eprintln!("timers: {count} dismissed by {}", by.name());
         true
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pass_due(&self) -> Option<Instant> {
+        self.lock().melody.map(|melody| melody.since)
     }
 
     pub fn light(&self, now: Instant) -> Light {
@@ -1281,7 +1293,7 @@ pub(crate) mod tests {
     }
 
     impl Chimer for FakeChimer {
-        fn chime(&self, sound: Sound, insist: bool) -> Result<Started, String> {
+        fn chime(&self, sound: Sound, insist: bool, _: bool) -> Result<Started, String> {
             if self.refuse.load(Ordering::SeqCst) {
                 return Err("scripted".into());
             }
