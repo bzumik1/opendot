@@ -188,7 +188,7 @@ name_next() {
 		todo="$*"
 	fi
 	in_time || {
-		failed="$failed${todo:+ $todo}"
+		failed="$failed${todo:+ ${todo# }}"
 		todo=
 		tries=3
 	}
