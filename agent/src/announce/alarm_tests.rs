@@ -7,7 +7,7 @@ use crate::{
     },
     proto::Message,
     speech::Ticket,
-    timers::{self, ALARM_WAIT, Parts, Pass, RING_LIMIT, Sound, Timers, tests::message},
+    timers::{self, ALARM_WAIT, Listener, Parts, Pass, RING_LIMIT, Sound, Timers, tests::message},
     wav::tests::header,
 };
 use std::{
@@ -201,6 +201,10 @@ impl Chimer for Recording {
 
     fn arm(&self, revision: u64, pass: Option<Pass>) {
         self.0.arm(revision, pass);
+    }
+
+    fn listen(&self, listener: Listener) {
+        self.0.listen(listener);
     }
 }
 
@@ -1267,6 +1271,7 @@ fn a_message_right_after_the_melody_has_started_is_heard() {
     protected(&alarm, true, Duration::from_secs(3), Duration::from_secs(3));
     alarm.door(true);
     alarm.ear.melody(0);
+    pause(50);
     let done = say(&alarm, audible.addr);
     let started = Instant::now();
     while done.played().is_none() {
