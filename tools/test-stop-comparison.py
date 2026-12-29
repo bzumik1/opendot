@@ -179,6 +179,30 @@ class Plan(unittest.TestCase):
         rows = tool.read_block(self.plan, self.identity, block, recording)
         self.assertEqual({row["status"] for row in rows}, {"silent_before"})
 
+    def test_the_results_of_read_are_accepted_by_compare(self):
+        recordings = self.work / "recordings"
+        recordings.mkdir()
+        misses = "alarm-0002"
+        for block in self.plan["blocks"]:
+            _, track = tool.read_wav(self.work / "plan" / block["file"])
+
+            def delay(_, trial, device=block["device"]):
+                missed = device == "opendot" and trial["pair"] == misses
+                return None if trial["control"] or missed else (0, EARLY)
+
+            tool.write_wav(recordings / block["file"], RATE, record(block, track, delay))
+        results = self.work / "results.csv"
+        call("read", "--plan", str(self.path), "--recordings", str(recordings), "--out", str(results))
+        levels = self.work / "levels.json"
+        levels.write_text(json.dumps(Verdicts.levels), encoding="utf-8")
+        text = call("compare", "--plan", str(self.path), "--results", str(results), "--levels", str(levels))
+        lines = [line for line in text.splitlines() if line.startswith("| alarm")]
+        self.assertEqual(len(lines), 4)
+        self.assertIn("5/6 | 6/6", lines[0])
+        for line in lines:
+            self.assertIn(tool.OPEN, line)
+            self.assertNotIn("missing or invalid", line)
+
     def test_missing_data_never_passes(self):
         text = tool.report(self.plan, self.identity, [], {}, None)
         self.assertNotIn(tool.GOOD, text)
