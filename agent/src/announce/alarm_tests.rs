@@ -282,11 +282,20 @@ fn a_ringing_alarm_comes_back_in_time_over_speech_without_sound() {
     }
 }
 
+struct Stop<'a>(&'a AtomicBool);
+
+impl Drop for Stop<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
 fn row(every: u64, ringing: bool) {
     let source = hanging(false);
     let alarm = silent_alarm(&source);
     let over = AtomicBool::new(false);
     thread::scope(|scope| {
+        let _stop = Stop(&over);
         let mut passed = None;
         if ringing {
             ring(&alarm.timers);
@@ -309,7 +318,6 @@ fn row(every: u64, ringing: bool) {
             alarm.pass_after_due(due, &what);
             passed = Some(due);
         }
-        over.store(true, Ordering::SeqCst);
     });
 }
 
@@ -534,6 +542,7 @@ fn rows_with_cues_and_with_messages_that_fail_do_not_add_up() {
             alarm.command(cued);
             let over = AtomicBool::new(false);
             thread::scope(|scope| {
+                let _stop = Stop(&over);
                 scope.spawn(|| {
                     while !over.load(Ordering::SeqCst) {
                         if cued {
@@ -549,7 +558,6 @@ fn rows_with_cues_and_with_messages_that_fail_do_not_add_up() {
                 let due = due_pass(&alarm.timers, None);
                 let what = format!("row every {every} ms, cues {cued}");
                 alarm.pass_between(due, &what, least, PASS_LIMIT);
-                over.store(true, Ordering::SeqCst);
             });
         }
     }
@@ -562,6 +570,7 @@ fn sounding_and_silent_messages_in_turn_hold_the_alarm_for_30_s_and_no_longer() 
     let alarm = Alarm::new(vec![origin(audible.addr), origin(source.addr)], patient());
     let over = AtomicBool::new(false);
     thread::scope(|scope| {
+        let _stop = Stop(&over);
         scope.spawn(|| {
             for addr in [audible.addr, source.addr].into_iter().cycle() {
                 if over.load(Ordering::SeqCst) {
@@ -583,7 +592,6 @@ fn sounding_and_silent_messages_in_turn_hold_the_alarm_for_30_s_and_no_longer() 
             Duration::from_secs(30),
             Duration::from_millis(30_500),
         );
-        over.store(true, Ordering::SeqCst);
     });
 }
 
