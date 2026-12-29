@@ -91,6 +91,7 @@ if [ "\$1" = status ]; then
 	while IFS= read -r line; do echo "\$line"; done < "\$from"
 else
 	echo "\$*" >> "$WORK/conf/cli"
+	[ ! -e "$WORK/conf/swap" ] || mv "$WORK/conf/swap" "$WORK/conf/run/wpa_supplicant.conf"
 	if [ -e "$WORK/conf/holding" ]; then
 		if flock -n "$WORK/conf/run/recover.lock" true; then echo free; else echo held; fi >> "$WORK/conf/holding"
 	fi
@@ -126,7 +127,10 @@ sleep() {
 	[ \$up -lt \$last ] || exit 0
 }
 [ ! -e "$WORK/conf/held" ] || { exec 8>> "$WORK/conf/run/recover.lock"; flock -n 8; }
-kill() { echo "kill \$*" >> "$WORK/conf/cli"; }
+kill() {
+	echo "kill \$*" >> "$WORK/conf/cli"
+	[ ! -e "$WORK/conf/holding" ] || if flock -n "$WORK/conf/run/recover.lock" true; then echo killed free; else echo killed held; fi >> "$WORK/conf/holding"
+}
 wpa_cli() { . "$WORK/conf/wpa-cli"; }
 EOF
 	command -v flock > /dev/null || cat > "$WORK/conf/bin/flock" << 'EOF'
@@ -581,6 +585,7 @@ EOF
 		"$(grep -c scan_ssid "$WORK/conf/run/wpa_supplicant.conf") $(grep -cx udhcpc "$WORK/conf/calls") $(find "$WORK/conf/run" -name 'wpa_supplicant.conf.*' | wc -l | tr -d ' ')" "0 1 0"
 
 	record_tests "$awk_dir" "$awk_name"
+	search_tests "$awk_dir" "$awk_name"
 }
 
 recorded() {
@@ -611,6 +616,90 @@ later_asked() {
 	sent=$(asked "$1")
 	[ -f "$WORK/conf/at-end.cli" ] && [ ! -s "$WORK/conf/at-end.cli" ] && ! grep -q scan_ssid "$WORK/conf/at-end.conf" &&
 		echo "later $sent"
+}
+
+search_tests() {
+	wifi_case
+	printf 'network={\n\tssid="new"\n}\n' > "$main"
+	printf 'network={\n\tssid="old"\n}\n' > "$kept"
+	all="set_network 0 scan_ssid 1
+set_network 1 scan_ssid 1"
+	configured="set_network 0 scan_ssid 1
+scan"
+
+	printf 'id=1\nwpa_state=COMPLETED\n' > "$WORK/conf/status"
+	echo wpa_state=SCANNING > "$WORK/conf/locked"
+	check "$2: nothing joined under the lock asks for every name" "$(asked "$1")" "$all"
+
+	echo wpa_state=SCANNING > "$WORK/conf/after-dhcp"
+	printf 'id=1\nwpa_state=COMPLETED\n' > "$WORK/conf/locked"
+	check "$2: a fallback network under the lock asks for the configured names" "$(asked "$1")" "$configured"
+
+	printf 'id=1\nwpa_state=COMPLETED\n' > "$WORK/conf/status"
+	echo > "$WORK/conf/locked"
+	ending 1500 "rm '$WORK/conf/locked'"
+	check "$2: a silent status under the lock is asked again" "$(later_asked "$1")" "later $configured"
+	rm -f "$WORK/conf/locked" "$WORK/conf/ends"
+
+	mkdir -p "$WORK/conf/late"
+	cat > "$WORK/conf/late/sha256sum" << EOF
+#!/bin/sh
+"$(PATH="$1:$PATH" command -v sha256sum)" "\$@"
+[ ! -e "$WORK/conf/published" ] || ! grep -qsx udhcpc "$WORK/conf/calls" || mv "$WORK/conf/published" "$WORK/conf/run/wpa_supplicant.conf"
+EOF
+	chmod 0755 "$WORK/conf/late/sha256sum"
+	echo wpa_state=SCANNING > "$WORK/conf/status"
+	printf 'network={\n\tssid="chosen"\n}\n# end\n' > "$WORK/conf/published"
+	asked "$WORK/conf/late:$1" > /dev/null
+	check "$2: a record never describes a file published after it was compared" "$(recorded)" none
+	rm -f "$WORK/conf/published"
+
+	printf 'network={\n\tssid="new"\n}\nnetwork={\n\tssid="new2"\n}\n' > "$main"
+	printf 'id=2\nwpa_state=COMPLETED\n' > "$WORK/conf/status"
+	printf 'network={\n\tssid="chosen"\n}\n# end\n' > "$WORK/conf/swap"
+	check "$2: the search ends once the runtime file is someone else's" "$(asked "$1")" "set_network 0 scan_ssid 1"
+	rm -f "$WORK/conf/swap"
+
+	printf 'network={\n\tssid="new"\n}\n' > "$main"
+	printf 'id=1\nwpa_state=COMPLETED\n' > "$WORK/conf/status"
+	mkdir -p "$WORK/conf/count"
+	cat > "$WORK/conf/count/flock" << EOF
+#!/bin/sh
+echo "\$*" >> "$WORK/conf/flocks"
+exec "$(PATH="$WORK/conf/bin:$1:$PATH" command -v flock)" "\$@"
+EOF
+	chmod 0755 "$WORK/conf/count/flock"
+	rm -f "$WORK/conf/flocks"
+	asked "$WORK/conf/count:$1" > /dev/null
+	check "$2: waiting for the own network takes no lock" "$(grep -cx -- '-n 9' "$WORK/conf/flocks")" 2
+
+	mkdir -p "$WORK/conf/conf-proc"
+	echo udhcpc > "$WORK/conf/conf-proc/4242"
+	echo 4242 > "$WORK/conf/run/udhcpc.pid"
+	printf 'id=0\nwpa_state=COMPLETED\n' > "$WORK/conf/next"
+	: > "$WORK/conf/holding"
+	asked "$1" > /dev/null
+	check "$2: the new address is asked for under the lock" "$(grep '^killed' "$WORK/conf/holding")" "killed held"
+	rm "$WORK/conf/holding"
+
+	printf 'id=0\nwpa_state=COMPLETED\n' > "$WORK/conf/locked"
+	check "$2: a move to the configured network first seen under the lock asks for a new address" "$(asked "$1")" "kill -USR1 4242"
+	rm -f "$WORK/conf/locked"
+
+	mkdir -p "$WORK/conf/nosum"
+	printf '#!/bin/sh\nexit 1\n' > "$WORK/conf/nosum/sha256sum"
+	chmod 0755 "$WORK/conf/nosum/sha256sum"
+	printf 'id=1\nwpa_state=COMPLETED\n' > "$WORK/conf/status"
+	check "$2: without a checksum the runtime file is not rewritten after DHCP" "$(asked "$WORK/conf/nosum:$1")" ""
+	echo wpa_state=SCANNING > "$WORK/conf/status"
+	asked "$WORK/conf/nosum:$1" > /dev/null
+	check "$2: without a checksum there is no record" "$(find "$WORK/conf/run" -name 'names*' | wc -l | tr -d ' ')" 0
+
+	printf 'id=1\nwpa_state=COMPLETED\n' > "$WORK/conf/status"
+	printf 'id=0\nwpa_state=COMPLETED\n' > "$WORK/conf/own-status"
+	ending 1500 ": > '$WORK/conf/run/improv-restore'; cp '$WORK/conf/own-status' '$WORK/conf/status'"
+	check "$2: no new address is asked for beside Improv" "$(asked "$1" | grep -c kill)" 0
+	rm -f "$WORK/conf/ends" "$WORK/conf/run/improv-restore" "$WORK/conf/run/udhcpc.pid"
 }
 
 record_tests() {

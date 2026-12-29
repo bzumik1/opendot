@@ -87,12 +87,12 @@ echo "wpa_cli \$*" >> "\$T/calls"
 [ -e "\$T/wpa/hung" ] && exit 1
 [ -e "\$T/wpa/status_silent" ] && [ "\$1" = status ] && exit 1
 case "\$1" in
-status) printf 'bssid=00:11:22:33:44:55\nssid=TestNet-Example\nwpa_state=%s\nip_address=192.0.2.10\naddress=02:00:00:00:00:01\n' "\$(cat "\$T/wpa/state")"; [ ! -e "\$T/wpa/id" ] || echo "id=\$(cat "\$T/wpa/id")" ;;
-set_network) case "\$(cat "\$T/wpa/set_\$2" 2> /dev/null)" in FAIL) echo FAIL ;; SILENT) exit 1 ;; *) echo OK ;; esac ;;
+status) ssid=TestNet-Example; [ ! -e "\$T/wpa/ssid" ] || ssid=\$(cat "\$T/wpa/ssid"); printf 'bssid=00:11:22:33:44:55\nssid=%s\nwpa_state=%s\nip_address=192.0.2.10\naddress=02:00:00:00:00:01\n' "\$ssid" "\$(cat "\$T/wpa/state")"; [ ! -e "\$T/wpa/id" ] || echo "id=\$(cat "\$T/wpa/id")" ;;
+set_network) [ ! -e "\$T/wpa/slow_set" ] || { read -r up idle < "\$T/proc/uptime"; echo "\$((\${up%.*} + 3)).42 \$idle" > "\$T/proc/uptime"; }; [ ! -e "\$T/wpa/watch" ] || sed -n 's/^names_for=//p' "\$T/run/recover.state" >> "\$T/wpa/seen_for"; case "\$(cat "\$T/wpa/set_\$2" 2> /dev/null)" in FAIL) echo FAIL ;; SILENT) exit 1 ;; *) echo OK ;; esac ;;
 scan_results) printf 'bssid / frequency / signal level / flags / ssid\n'; cat "\$T/wpa/scan" 2> /dev/null ;;
 list_networks) [ -e "\$T/wpa/list_fails" ] && echo FAIL && exit 0; printf 'network id / ssid / bssid / flags\n'; cat "\$T/wpa/networks" ;;
 scan) cat "\$T/wpa/scan_reply" 2> /dev/null || echo OK ;;
-reconfigure) cat "\$T/wpa/reconfigure_reply" 2> /dev/null || echo OK ;;
+reconfigure) [ ! -e "\$T/wpa/renumbered" ] || { mv "\$T/wpa/renumbered" "\$T/wpa/networks"; echo 3 > "\$T/wpa/id"; }; cat "\$T/wpa/reconfigure_reply" 2> /dev/null || echo OK ;;
 *) echo OK ;;
 esac
 EOF
@@ -2682,6 +2682,7 @@ write_record() {
 		own=$1
 		shift
 		added="$*"
+		written=$(sha256sum < "$RUN_CONF")
 		eval "$(sed -n '/^write_names() {$/,/^}$/p' "$ROOT/buildroot/board/cannoli/rootfs-overlay/etc/init.d/S41wifi")"
 		write_names
 	) 2> /dev/null
@@ -2744,11 +2745,50 @@ common_checks
 names_case names-fallback-then-own 2 "0 1 2 3" 4
 join 2
 at 600
-check "on a fallback network the own names stay" "$(sent)" "3:0"
+check "on a fallback network the own names stay" "$(sent)" "0:1 1:1 3:0"
 forget_calls
 join 1
 at 615
 check "the move to an own network turns off the rest" "$(sent)" "0:0 2:0 3:0"
+common_checks
+
+names_case names-own-to-fallback 2 "0 1 2 3" 4
+at 600
+check "on an own network the others are turned off" "$(sent)" "1:0 2:0 3:0"
+forget_calls
+join 2
+at 615
+check "a move to a fallback network turns the own names on again" "$(sent)" "0:1 1:1 3:0"
+common_checks
+
+names_case names-slow-off 3 "0 1 2 3" 4
+touch "$T/wpa/slow_set"
+at 600
+check "a step ends when its time is used up" "$(sent)" "1:0 2:0"
+forget_calls
+at 630
+check "the next check sends the rest" "$(sent)" "3:0"
+forget_calls
+run_until 645 675 15
+check "then nothing more is sent" "$(sent)" ""
+common_checks
+
+names_case names-slow-return 3 "0 1 2 3" 4
+off_then_lost
+touch "$T/wpa/slow_set"
+run_until 615 735 15
+check "a slow return ends when its time is used up" "$(sent)" "0:1 1:1"
+forget_calls
+at 750
+check "the next check returns the rest" "$(sent)" "2:1 3:1"
+common_checks
+
+names_case names-no-checksum 3 "0 1 2"
+supervise
+printf 'sum=\nown=3\nids=0 1 2\n' > "$T/run/names"
+stub sha256sum "exit 1"
+run_until 600 660 15
+check "without a checksum no record is used" "$(sent)" ""
 common_checks
 
 names_case names-return-after-the-loss 3 "0 1 2"
@@ -2858,6 +2898,30 @@ run_until 615 735 15
 check "names turned off only in part are turned on again" "$(sent)" "0:1 1:1 2:1"
 common_checks
 
+names_case names-return-half-done 3 "0 1 2"
+off_then_lost
+echo FAIL > "$T/wpa/set_2"
+run_until 615 735 15
+forget_calls
+rm "$T/wpa/set_2"
+join 0
+at 750
+check "names turned on only in part are turned off again on the same network" "$(sent)" "1:0 2:0"
+common_checks
+
+names_case names-return-saved-first 3 "0 1 2"
+off_then_lost
+: > "$T/wpa/watch"
+run_until 615 735 15
+check "the unfinished return is saved before the first request" "$(head -n 1 "$T/wpa/seen_for")" unsure
+common_checks
+
+names_case names-ssid-backslash 3 "0 1 2"
+printf '%s\n' 'x\nid=9' > "$T/wpa/ssid"
+at 600
+check "a backslash in the network name does not change the id" "$(sent)" "1:0 2:0"
+common_checks
+
 names_case names-refused-on-return 3 "0 1 2"
 off_then_lost
 echo FAIL > "$T/wpa/set_1"
@@ -2908,23 +2972,34 @@ at 615
 check "a restarted wpa_supplicant gets the names off again" "$(sent)" "1:0 2:0"
 common_checks
 
+names_renumbered() {
+	printf '3\tnet0\tany\t\n4\tnet1\tany\t\n5\tnet2\tany\t\n' > "$T/wpa/$1"
+}
+
 names_case names-own-reconfigure 3 "0 1 2"
 at 600
 forget_calls
+names_renumbered renumbered
 : > "$T/run/improv-restore"
 at 615
-check "nothing is sent beside the Improv restoration" "$(sent)" ""
-rm -f "$T/run/improv-renew"
-at 630
-check "after its own RECONFIGURE the names are turned off again" "$(sent)" "1:0 2:0"
+run_until 630 660 15
+check "after its own RECONFIGURE nothing is sent for renumbered networks" "$(sent)" ""
+lose
+run_until 675 900 15
+check "nothing is sent to an old id after its own RECONFIGURE and a loss" "$(sent)" ""
 common_checks 1
 
 names_case names-improv-reconfigure 3 "0 1 2"
 at 600
 forget_calls
+names_renumbered networks
+echo 3 > "$T/wpa/id"
 : > "$T/run/improv-renew"
-at 615
-check "after the RECONFIGURE of a failed trial the names are turned off again" "$(sent)" "1:0 2:0"
+run_until 615 660 15
+check "after the RECONFIGURE of a failed trial nothing is sent for renumbered networks" "$(sent)" ""
+lose
+run_until 675 900 15
+check "nothing is sent to an old id after a failed trial and a loss" "$(sent)" ""
 common_checks
 
 names_case names-during-a-trial 3 "0 1 2" 4
