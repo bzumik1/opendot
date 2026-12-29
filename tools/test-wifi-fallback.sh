@@ -54,7 +54,7 @@ EOF
 	for name in ip hostname; do
 		printf '#!/bin/sh\nexit 0\n' > "$WORK/conf/bin/$name"
 	done
-	printf '#!/bin/sh\necho udhcpc >> "%s"\n' "$WORK/conf/calls" > "$WORK/conf/bin/udhcpc"
+	printf '#!/bin/sh\necho udhcpc >> "%s"\n[ ! -e publish ] || mv publish armed\n' "$WORK/conf/calls" > "$WORK/conf/bin/udhcpc"
 	cat > "$WORK/conf/bin/timeout-of" << EOF
 #!/bin/sh
 read -r up _ < "$WORK/conf/uptime"
@@ -128,6 +128,7 @@ sleep() {
 	[ ! -e "$WORK/conf/ends" ] || . "$WORK/conf/ends"
 	[ \$up -lt \$last ] || exit 0
 }
+[ ! -e "$WORK/conf/held" ] || { exec 8>> "$WORK/conf/run/recover.lock"; flock -n 8; }
 kill() { echo "kill \$*" >> "$WORK/conf/cli"; }
 wpa_cli() { . "$WORK/conf/wpa-cli"; }
 EOF
@@ -154,7 +155,7 @@ EOF
 connected() {
 	(
 		cd "$WORK/conf" || exit 1
-		rm -f calls seen
+		rm -f calls seen run/names
 		read -r up _ < uptime
 		up=${up%.*}${up#*.}
 		echo $((up + 100000)) > until
@@ -316,14 +317,10 @@ wpa_supplicant"
 wpa_supplicant"
 }
 
-told() {
+asked() {
 	: > "$WORK/conf/cli"
 	connected "$1" > /dev/null
 	cat "$WORK/conf/cli"
-}
-
-asked() {
-	told "$1" | grep -v ' scan_ssid 0$'
 }
 
 probe_tests() {
@@ -554,79 +551,7 @@ network={
 	printf 'network={\n\tssid="new"\n}\n' > "$main"
 	booted=$(cd "$WORK/conf" && env -i PATH="$awk_dir:$PATH" $SHELL_UNDER_TEST -uc '. ./boot; CONF='"$main"'; CTRL=ctrl; RUN_CONF=run/boot.conf; PROBE_IDS=run/boot.ids; build_conf && echo ok' 2>&1)
 	check "$awk_name: build_conf runs alone with what the Improv probe sets" "$booted" ok
-	printf 'network={\n\tssid="a"\n}\nnetwork={\n\tssid="b"\n}\nnetwork={\n\tssid="named"\n\tscan_ssid=1\n}\nnetwork={\n\tssid="shy"\n\tscan_ssid=0\n}\n' > "$main"
-	printf 'network={\n\tssid="old"\n}\n' > "$kept"
-	echo wpa_state=SCANNING > "$WORK/conf/status"
-	printf 'id=1\nwpa_state=COMPLETED\n' > "$WORK/conf/then"
-	: > "$WORK/conf/times"
-	echo 4242 > "$WORK/conf/run/connect.pid"
-	check "$awk_name: once connected, only the other names that were added are taken back" "$(told "$awk_dir")" "set_network 0 scan_ssid 1
-set_network 0 scan_ssid 0
-set_network 4 scan_ssid 0"
-	check "$awk_name: the runtime file then asks for the connected network and keeps the choices of the user" "$(runtime)" "$HEAD
-network={
-	ssid=\"a\"
-}
-network={
-	ssid=\"b\"
-	scan_ssid=1
-}
-network={
-	ssid=\"named\"
-	scan_ssid=1
-}
-network={
-	ssid=\"shy\"
-	scan_ssid=0
-}
-network={
-	ssid=\"old\"
-	priority=-1
-}"
-	check "$awk_name: the wait for it does not count as connecting" \
-		"$(cat "$WORK/conf/run/names.pid") $([ -e "$WORK/conf/run/connect.pid" ] && echo connecting)" "4242 "
-	rm -f "$WORK/conf/then" "$WORK/conf/run/names.pid"
-
-	printf 'id=2\nwpa_state=COMPLETED\n' > "$WORK/conf/then"
-	echo wpa_state=SCANNING > "$WORK/conf/status"
-	: > "$WORK/conf/times"
-	check "$awk_name: on a network the user named, every added name is taken back" "$(told "$awk_dir" | grep ' 0$')" "set_network 0 scan_ssid 0
-set_network 1 scan_ssid 0
-set_network 4 scan_ssid 0"
-	rm -f "$WORK/conf/then"
-
-	echo wpa_state=SCANNING > "$WORK/conf/status"
-	printf 'id=1\nwpa_state=COMPLETED\n' > "$WORK/conf/later"
-	check "$awk_name: a connection that comes after DHCP takes the names back" "$(told "$awk_dir" | grep ' 0$')" "set_network 0 scan_ssid 0
-set_network 4 scan_ssid 0"
-
-	echo wpa_state=SCANNING > "$WORK/conf/status"
-	check "$awk_name: without a connection no name is taken back" "$(told "$awk_dir" | grep -c ' 0$')" 0
-
-	echo wpa_state=SCANNING > "$WORK/conf/status"
-	echo "'STATUS' command timed out." > "$WORK/conf/after-dhcp"
-	check "$awk_name: without an answer to status no name is taken back" \
-		"$(told "$awk_dir" | grep -c ' 0$') $(grep -c '	scan_ssid=1' "$WORK/conf/run/wpa_supplicant.conf")" "0 4"
-
-	echo wpa_state=SCANNING > "$WORK/conf/status"
-	printf 'id=1\nwpa_state=COMPLETED\n' > "$WORK/conf/then"
-	: > "$WORK/conf/times"
-	printf 'OK\nFAIL\n' > "$WORK/conf/reply.set_network"
-	check "$awk_name: a name that is not taken back is tried again" "$(told "$awk_dir" | grep ' 0$')" "set_network 0 scan_ssid 0
-set_network 4 scan_ssid 0
-set_network 0 scan_ssid 0"
-	rm -f "$WORK/conf/then" "$WORK/conf/reply.set_network" "$WORK/conf/reply.rest"
-
-	echo wpa_state=SCANNING > "$WORK/conf/status"
-	printf 'id=1\nwpa_state=COMPLETED\n' > "$WORK/conf/later"
-	printf 'network={\n\tssid="stored"\n}\n' > "$WORK/conf/replaced"
-	check "$awk_name: a runtime file replaced by someone else is left alone" \
-		"$(told "$awk_dir" | grep -c ' 0$') $(cat "$WORK/conf/run/wpa_supplicant.conf")" "0 network={
-	ssid=\"stored\"
-}"
-
 	printf 'network={\n\tssid="a"\n}\nnetwork={\n\tssid="b"\n}\n' > "$main"
-	rm -f "$WORK/conf/later"
 	for spare in "" old; do
 		rm -f "$kept"
 		[ -z "$spare" ] || printf 'network={\n\tssid="old"\n}\n' > "$kept"
@@ -634,7 +559,7 @@ set_network 0 scan_ssid 0"
 		printf 'TIMEOUT\nTIMEOUT\nTIMEOUT\nTIMEOUT\nTIMEOUT\nTIMEOUT\nTIMEOUT\nTIMEOUT\nTIMEOUT\nTIMEOUT\nTIMEOUT\nTIMEOUT\nTIMEOUT\nTIMEOUT\n' > "$WORK/conf/silence"
 		: > "$WORK/conf/run/wifi.log"
 		check "$awk_name: when the status stays silent until DHCP, one name is asked for and nothing else is sent${spare:+, also with fallback.conf}" \
-			"$(told "$awk_dir")" "set_network 0 scan_ssid 1"
+			"$(asked "$awk_dir")" "set_network 0 scan_ssid 1"
 		check "$awk_name: the names left over then are logged once${spare:+, also with fallback.conf}" \
 			"$(grep -c 'did not answer OK for' "$WORK/conf/run/wifi.log") $(grep -c "did not answer OK for 1${spare:+ 2}\$" "$WORK/conf/run/wifi.log")" "1 1"
 	done
@@ -654,42 +579,19 @@ EOF
 	echo 1 > "$WORK/conf/publishes"
 	echo wpa_state=SCANNING > "$WORK/conf/status"
 	printf 'id=1\nwpa_state=COMPLETED\n' > "$WORK/conf/later"
-	check "$awk_name: when the file with the names cannot be published, no name is asked for" "$(told "$WORK/conf/fail:$awk_dir")" ""
+	check "$awk_name: when the file with the names cannot be published, no name is asked for" "$(asked "$WORK/conf/fail:$awk_dir")" ""
 	check "$awk_name: the file written at the start stays and DHCP starts" \
 		"$(grep -c scan_ssid "$WORK/conf/run/wpa_supplicant.conf") $(grep -cx udhcpc "$WORK/conf/calls") $(find "$WORK/conf/run" -name 'wpa_supplicant.conf.*' | wc -l | tr -d ' ')" "0 1 0"
 
-	rm -f "$WORK/conf/published" "$WORK/conf/later"
-	echo 2 > "$WORK/conf/publishes"
-	echo wpa_state=SCANNING > "$WORK/conf/status"
-	printf 'id=1\nwpa_state=COMPLETED\n' > "$WORK/conf/then"
-	: > "$WORK/conf/times"
-	check "$awk_name: when the file without them cannot be published, the names stay in memory too" "$(told "$WORK/conf/fail:$awk_dir")" "set_network 0 scan_ssid 1"
-	check "$awk_name: the file with the names stays then" "$(grep -c '	scan_ssid=1' "$WORK/conf/run/wpa_supplicant.conf")" 2
-	rm -f "$WORK/conf/then"
-
-	lock_tests "$awk_dir" "$awk_name"
+	record_tests "$awk_dir" "$awk_name"
 }
 
-WAITER='. ./lib
-added="0 1" kept= own=2 link= heard= silent=0 deadline=0
-exec 8>> run/recover.lock
-[ ! -e held ] || flock -n 8
-build_conf "" all
-cp run/wpa_supplicant.conf named
-[ ! -e publish ] || mv publish armed
-forget_names
-[ ! -e armed ] || flock -n run/recover.lock cp published run/wpa_supplicant.conf'
-
-forgetting() {
+recorded() {
 	(
 		cd "$WORK/conf" || exit 1
-		: > cli
-		rm -f at-end at-end.cli named
-		read -r up _ < uptime
-		up=${up%.*}${up#*.}
-		echo $((up + 100000)) > until
-		PATH="$1:$WORK/conf/bin:$PATH" $SHELL_UNDER_TEST -uc "$WAITER" > /dev/null 2>&1
-		cat cli
+		$SHELL_UNDER_TEST -c 'eval "$(sed -n "/^read_names() {$/,/^}$/p; /^runtime_file_readable() {$/,/^}$/p" "$0")"
+			NAMES=run/names RUN_CONF=run/wpa_supplicant.conf RUN_CONF_BYTES=65536
+			read_names && echo "$names_own/$names_ids" || echo none' "$BOARD/rootfs-overlay/usr/sbin/opendot-wifi-recover" 2> /dev/null
 	)
 }
 
@@ -697,52 +599,92 @@ ending() {
 	read -r up _ < "$WORK/conf/uptime"
 	up=${up%.*}${up#*.}
 	cat > "$WORK/conf/ends" << EOF
-if [ \$up -ge $((up + 3000)) ]; then
+if [ \$up -ge $((up + $1)) ] && grep -qsx udhcpc "$WORK/conf/calls"; then
 	rm "$WORK/conf/ends"
 	cp "$WORK/conf/cli" "$WORK/conf/at-end.cli"
-	cp "$WORK/conf/run/wpa_supplicant.conf" "$WORK/conf/at-end"
-	$1
+	$2
 fi
 EOF
 }
 
-untouched() {
-	[ -f "$WORK/conf/at-end" ] && cmp -s "$WORK/conf/named" "$WORK/conf/at-end" && [ ! -s "$WORK/conf/at-end.cli" ] &&
-		echo untouched
+later_asked() {
+	rm -f "$WORK/conf/at-end.cli"
+	sent=$(asked "$1")
+	[ -f "$WORK/conf/at-end.cli" ] && [ ! -s "$WORK/conf/at-end.cli" ] && echo "later $sent"
 }
 
-lock_tests() {
+record_tests() {
 	wifi_case
-	printf 'network={\n\tssid="a"\n}\nnetwork={\n\tssid="b"\n}\n' > "$main"
+	printf 'network={\n\tssid="new"\n}\n' > "$main"
+	printf 'network={\n\tssid="old"\n}\n' > "$kept"
 
-	printf 'id=2\nwpa_state=COMPLETED\n' > "$WORK/conf/status"
-	printf 'id=1\nwpa_state=COMPLETED\n' > "$WORK/conf/after"
+	printf 'id=1\nwpa_state=COMPLETED\n' > "$WORK/conf/status"
+	asked "$1" > /dev/null
+	check "$2: the names turned on after DHCP are recorded" "$(recorded)" "1/0"
+
+	echo wpa_state=SCANNING > "$WORK/conf/status"
+	asked "$1" > /dev/null
+	check "$2: the names turned on before DHCP are recorded" "$(recorded)" "1/0 1"
+
+	printf 'network={\n\tssid="a"\n}\nnetwork={\n\tssid="named"\n\tscan_ssid=1\n}\nnetwork={\n\tssid="shy"\n\tscan_ssid=0\n}\n' > "$main"
+	rm "$kept"
+	asked "$1" > /dev/null
+	check "$2: a network with its own scan_ssid is not recorded" "$(recorded)" "3/0"
+
+	printf 'network={\n\tssid="shown"\n}\nnetwork={\n\tssid="hidden"\n}\n' > "$main"
+	printf 'id=0\nwpa_state=COMPLETED\n' > "$WORK/conf/status"
+	check "$2: known limit: joined within 8 s, no hidden network is ever asked for by name" \
+		"$(asked "$1")$(grep -c scan_ssid "$WORK/conf/run/wpa_supplicant.conf") $(recorded)" "0 none"
+
+	echo wpa_state=SCANNING > "$WORK/conf/status"
+	printf 'network={\n\tssid="stored"\n}\n' > "$WORK/conf/replaced"
+	asked "$1" > /dev/null
+	check "$2: no record of a runtime file that someone else replaced" "$(recorded) $(ls "$WORK/conf/run" | grep -c '^names')" "none 0"
+
+	mkdir -p "$WORK/conf/norecord"
+	printf '#!/bin/sh\ncase $2 in */names) exit 1 ;; esac\nexec /bin/mv "$@"\n' > "$WORK/conf/norecord/mv"
+	chmod 0755 "$WORK/conf/norecord/mv"
+	echo wpa_state=SCANNING > "$WORK/conf/status"
+	asked "$WORK/conf/norecord:$1" > /dev/null
+	check "$2: a record that cannot be published leaves nothing behind" "$(ls "$WORK/conf/run" | grep -c '^names')" 0
+
+	printf 'id=1\nwpa_state=COMPLETED\n' > "$WORK/conf/status"
+	printf 'network={\n\tssid="old"\n}\n' > "$kept"
+	printf 'network={\n\tssid="new"\n}\n' > "$main"
+	echo '! grep -qsx udhcpc calls || exit 0' > "$WORK/conf/ends"
+	asked "$1" > /dev/null
+	check "$2: a start that is cut short leaves no record" "$(recorded)" none
+	rm "$WORK/conf/ends"
+
+	mkdir -p "$WORK/conf/conf-proc"
+	printf '#!/bin/sh\nexit 0\n' > "$WORK/conf/bin/start-stop-daemon"
+	chmod 0755 "$WORK/conf/bin/start-stop-daemon"
+	for verb in start stop; do
+		asked "$1" > /dev/null
+		(cd "$WORK/conf" && PATH="$WORK/conf/bin:$PATH" $SHELL_UNDER_TEST -uc ". ./lib; connect() { :; }; $verb; wait" > /dev/null 2>&1)
+		check "$2: $verb removes the record" "$(recorded)" none
+	done
+
+	asked_after="set_network 0 scan_ssid 1
+scan"
+	printf 'id=1\nwpa_state=COMPLETED\n' > "$WORK/conf/status"
+
 	: > "$WORK/conf/held"
-	: > "$WORK/conf/run/improv-restore"
-	ending "mv '$WORK/conf/after' '$WORK/conf/status'; rm '$WORK/conf/run/improv-restore'; flock -u 8"
-	sent=$(forgetting "$1")
-	check "$2: no name is taken back while an Improv trial network is joined" "$(untouched)" untouched
-	check "$2: after the failed trial the usual names are taken back" \
-		"$sent $(grep -c '	scan_ssid=1' "$WORK/conf/run/wpa_supplicant.conf")" "set_network 0 scan_ssid 0 1"
+	ending 1500 "flock -u 8"
+	check "$2: after DHCP nothing changes while the lock is busy, and it is tried again" "$(later_asked "$1")" "later $asked_after"
 	rm "$WORK/conf/held"
 
 	for marker in improv-restore improv-publish; do
 		: > "$WORK/conf/run/$marker"
-		ending "rm '$WORK/conf/run/$marker'"
-		sent=$(forgetting "$1")
-		check "$2: nothing changes while $marker is there" "$(untouched) $sent" "untouched set_network 0 scan_ssid 0"
+		ending 1500 "rm '$WORK/conf/run/$marker'"
+		check "$2: after DHCP nothing changes while $marker is there" "$(later_asked "$1")" "later $asked_after"
 	done
 
-	: > "$WORK/conf/held"
-	ending "flock -u 8"
-	sent=$(forgetting "$1")
-	check "$2: nothing changes while the lock is busy, and it is tried again" "$(untouched) $sent" "untouched set_network 0 scan_ssid 0"
-	rm "$WORK/conf/held"
-
-	echo wpa_state=SCANNING > "$WORK/conf/locked"
-	ending "rm '$WORK/conf/locked'"
-	sent=$(forgetting "$1")
-	check "$2: the status read under the lock decides" "$(untouched) $sent" "untouched set_network 0 scan_ssid 0"
+	printf 'id=0\nwpa_state=COMPLETED\n' > "$WORK/conf/locked"
+	ending 1500 "rm '$WORK/conf/locked'"
+	asked "$1" > "$WORK/conf/sent"
+	check "$2: after DHCP the status read under the lock decides" "$(cat "$WORK/conf/sent")" ""
+	rm -f "$WORK/conf/locked" "$WORK/conf/ends"
 
 	mkdir -p "$WORK/conf/race"
 	cat > "$WORK/conf/race/awk" << EOF
@@ -754,15 +696,17 @@ EOF
 	chmod 0755 "$WORK/conf/race/awk"
 	printf 'network={\n\tssid="chosen"\n}\n# end\n' > "$WORK/conf/published"
 	: > "$WORK/conf/publish"
-	forgetting "$WORK/conf/race:$1" > /dev/null
-	check "$2: a file published by Improv is never overwritten" "$(cat "$WORK/conf/run/wpa_supplicant.conf")" "$(cat "$WORK/conf/published")"
+	asked "$WORK/conf/race:$1" > /dev/null
+	[ ! -e "$WORK/conf/armed" ] || cp "$WORK/conf/published" "$WORK/conf/run/wpa_supplicant.conf"
+	check "$2: a file published by Improv is never replaced" \
+		"$(cat "$WORK/conf/run/wpa_supplicant.conf")" "$(cat "$WORK/conf/published")"
 	rm -f "$WORK/conf/armed"
 
 	: > "$WORK/conf/holding"
-	forgetting "$1" > /dev/null
-	check "$2: the lock is held for the request and free in every pause" "$(sort -u "$WORK/conf/holding")" "held
+	asked "$1" > /dev/null
+	check "$2: the lock is held for each request and free in every pause" "$(sort -u "$WORK/conf/holding")" "held
 slept free"
-	check "$2: the lock is free after the step ends" \
+	check "$2: the lock is free afterwards" \
 		"$(cd "$WORK/conf" && PATH="$WORK/conf/bin:$PATH" flock -n run/recover.lock echo free)" free
 	rm "$WORK/conf/holding"
 
@@ -770,8 +714,12 @@ slept free"
 	rm -f "$WORK/conf/hanging"
 	(
 		cd "$WORK/conf" || exit 1
+		rm -f calls
+		read -r up _ < uptime
+		up=${up%.*}${up#*.}
+		echo $((up + 100000)) > until
 		PATH="$1:$WORK/conf/bin:$PATH"
-		$SHELL_UNDER_TEST -uc "$WAITER" > /dev/null 2>&1 &
+		$SHELL_UNDER_TEST -uc '. ./lib; connect' > /dev/null 2>&1 &
 		pid=$!
 		tries=0
 		until [ -e hanging ] || [ "$tries" -ge 100 ]; do
@@ -782,7 +730,7 @@ slept free"
 		wait "$pid"
 		echo "$([ -e hanging ] && echo hung) $(flock -n run/recover.lock echo free)" > ended
 	) 2> /dev/null
-	check "$2: a waiter killed during a request leaves the lock free" "$(cat "$WORK/conf/ended")" "hung free"
+	check "$2: a start killed during a request leaves the lock free" "$(cat "$WORK/conf/ended")" "hung free"
 	rm "$WORK/conf/hang"
 }
 

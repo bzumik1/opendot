@@ -47,19 +47,6 @@ write_stubs() {
 	chmod +x /stub/*
 }
 
-wait_for_connect() {
-	read -r connect < /run/wifi/connect.pid
-	mkfifo /t/tick
-	exec 8<> /t/tick
-	while [ ! -e /run/wifi/names.pid ]; do
-		state=Z
-		read -r _ _ state _ < "/proc/$connect/stat" 2> /dev/null || :
-		[ "$state" != Z ] || break
-		# shellcheck disable=SC3045
-		read -r -t 0.1 _ <&8 || :
-	done
-}
-
 inside() {
 	write_stubs
 	export PATH="/stub:$PATH"
@@ -88,8 +75,7 @@ inside() {
 	fi
 	last_pid
 	first=$pid
-	sh /etc/init.d/S41wifi start > /dev/null
-	wait_for_connect
+	sh /etc/init.d/S41wifi start 9>&1 > /dev/null | cat > /dev/null
 	last_pid
 	procs=$((pid - first - 2))
 	uptime_cs
