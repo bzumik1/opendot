@@ -44,7 +44,7 @@ With `--timers` the agent also lists a button, `Dismiss ringing timers and alarm
 | cancelled | removes the timer with a falling cue, or silences it if it already rings |
 | finished | rings, also for a timer the agent did not know. One that already rang here does not ring twice |
 
-At most 32 timers count and 32 ring. The last 64 ended identifiers are remembered, which is how a late *finished* is recognised.
+At most 32 timers count and 32 ring. The last 64 ended identifiers are remembered while the agent runs, which is how a late *finished* is recognised. They are not in the state file: if the agent restarts between the dismissal of a timer and a late *finished* for it, the timer rings once more. Home Assistant sends *finished* only at the end of its own countdown, so this needs a restart within the few seconds in which both ends differ, or a timer that was paused or extended in Home Assistant while the device was away. An alarm has no such gap, its served times are saved.
 
 **Without Home Assistant.** Each timer has a deadline on the monotonic clock (`Instant`), so a change of the wall clock, a lost Wi-Fi or a restart of Home Assistant does not move it, and the agent rings on its own at the deadline. Home Assistant sends no events while the device is away and does not repeat them later. A timer paused, extended or cancelled in Home Assistant during that time keeps its old deadline on the device. This cannot be repaired on this side of the protocol. `CLOCK_MONOTONIC` stands still in system suspend, which OpenDot does not use.
 
@@ -181,7 +181,7 @@ With the wake word model and a speech sample, one of the ignored tests, `the_wak
 HA_PULL=never sh tools/ha-core-check.sh STATIC_X86_64_AGENT alarms
 ```
 
-The unit and property tests hold the sync rules against a simple model with random calls, restarts, clock offsets and dismissals, feed the state file truncated and altered input, and cover calls from old connections, failed writes and every way of dismissal. `tools/ha-core-alarms-check.py` runs a stock Home Assistant Core and the static agent in one container with `--network none`: the three actions, the refusals with their texts, the blueprint, also without a switch, with a removed entity, two long names with the same start and an unavailable switch, an alarm that rings with the connection cut and after the agent was killed, a restart without a clock and a restart of both sides. The unchanged `timers` check runs beside it. The service tests cover each data state, a link and a wrong mode for `auto`.
+The unit and property tests hold the sync rules against a simple model with random calls, restarts, clock offsets and dismissals, feed the state file truncated and altered input, and cover calls from old connections, failed writes and every way of dismissal. `tools/ha-core-alarms-check.py` runs a stock Home Assistant Core and the static agent in one container with `--network none`: the three actions, the refusals with their texts, the blueprint, also without a switch, with a removed entity, two long names with the same start and an unavailable switch, an entity that is unavailable for just under and just over ten minutes, an alarm that rings with the connection cut and after the agent was killed, a restart without a clock and a restart of both sides. The unchanged `timers` check runs beside it. The service tests cover each data state, a link and a wrong mode for `auto`.
 
 `tools/ha-core-local-stop-check.py` rings a timer in the same kind of container, with a simulated microphone, and plays recordings of "stop" into it: connected, with the connection cut, after a restart of the agent, against the mute, speech without the word, music, and without `--local-stop`. It needs the model and the recordings, and neither is in the repository:
 
@@ -214,7 +214,7 @@ Results of 29 December 2026 on an x86-64 machine `[M]`, everything simulated, no
 
 Nothing is enabled by the image: without these lines the agent starts as before. The supervisor creates no directory and changes no mode. The resolved options are extras like every line of the file: after three quick failures the agent starts without them. A crash later than five seconds after the start is not a quick one and does not count. `persistent` is written only after the read-write mount and the owner, mode and link checks of `opendot-data-save --prepare`.
 
-The model is part of an image only with `OPENDOT_LOCAL_STOP=1` (default 0, needs `OPENDOT_SATELLITE=1`).
+The model is part of an image only with `OPENDOT_LOCAL_STOP=1` (default 0, needs `OPENDOT_SATELLITE=1`). The eighth argument of `tools/check-observer-image.sh` is that switch, 0 without it. With 0 the check refuses an image that has the model or its provenance file; with 1 it compares the digest of the model and the whole provenance file with what `tools/wake-word-models.sh` pins.
 
 ## Top tap
 
@@ -232,7 +232,7 @@ opendot-agent serve --encryption-key-file KEY --voice ul9 --timers memory --alar
 
 One Home Assistant with alarms per speaker is supported. Two would refuse and close each other's connection with their calls.
 
-`--alarms memory` keeps alarms in memory, `--alarms FILE` also saves them in this [file](#alarm-state-file). It is off by default and needs `--timers`; the file may not be the timer file. Home Assistant 2026.12.2 has no alarm for a satellite. Two ways were compared:
+`--alarms memory` keeps alarms in memory, `--alarms FILE` also saves them in this [file](#alarm-state-file). It is off by default and needs `--timers`. Neither file may be the other one or the `.NAME.new` that the other one is written through, also not by way of a linked directory; the agent then refuses to start. Home Assistant 2026.12.2 has no alarm for a satellite. Two ways were compared:
 
 | Way | For | Against |
 |---|---|---|
@@ -313,7 +313,7 @@ A **timer** after a power cut needs no correction of its own: Home Assistant kee
 Alarms must not be called reliable before these are settled. The first three are for Jakub to decide:
 
 1. **Volume.** The speaker output starts at volume 0, so after a restart a timer or an alarm is silent until someone sets a volume, and with Home Assistant away nobody can except at the buttons. An audible alarm needs an approved stored volume, or a minimum volume for alarms, on this speaker.
-2. **Mute.** OpenDot makes no sound while the microphones are muted. A stock Echo rings `[A]`. Someone who mutes at night is not woken.
+2. **Mute.** Timers and alarms make no sound while the microphones are muted; the light still shows them. Ordinary music is not affected by the mute switch ([media-player.md](media-player.md)). A stock Echo rings `[A]`. Someone who mutes at night is not woken.
 3. **Snooze.** Stock has nine minutes `[A]`. Here every dismissal ends the alarm.
 4. **Setting an alarm by voice** needs an intent in Home Assistant.
 

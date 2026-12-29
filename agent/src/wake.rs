@@ -43,6 +43,10 @@ impl Heard {
     }
 }
 
+fn permits(voice: &Voice, tap: &Tap, epoch: u64) -> bool {
+    voice.listening() == Some(epoch) && tap.fresh() && voice.unannounced()
+}
+
 impl Listener {
     pub fn new(voice: Arc<Voice>, detector: Detector, tap: Tap) -> Self {
         Self {
@@ -92,6 +96,10 @@ impl Listener {
         let mut chunk = [0i16; CHUNK];
         let mut detection = None;
         for part in samples[skipped..].chunks(CHUNK) {
+            if !permits(&self.voice, &self.tap, epoch) {
+                self.clear();
+                break;
+            }
             for (out, sample) in chunk.iter_mut().zip(part) {
                 *out = pcm(*sample);
             }
@@ -111,7 +119,7 @@ impl Listener {
         };
         self.clear();
         let phrase = self.phrase();
-        let started = self.voice.wake(epoch, phrase);
+        let started = self.voice.wake_while(epoch, phrase, &|| self.tap.fresh());
         let result = match &started {
             Ok(()) => "started".into(),
             Err(reason) => format!("refused, {reason}"),
@@ -146,13 +154,17 @@ mod tests {
     const BASE_NS: u64 = 1_000_000_000_000;
 
     fn tap() -> Tap {
+        tap_at(1)
+    }
+
+    fn tap_at(now_ns: u64) -> Tap {
         let microphones = Microphones::new(Arc::new(|| START_NS), 1);
         let (_, tap) = Input::ul9(
             microphones.switch(),
             POLARITY,
             0,
             policy(SYNTHETIC_LATENCY_MS),
-            Arc::new(|| START_NS),
+            Arc::new(move || now_ns),
         )
         .unwrap();
         tap
@@ -268,6 +280,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(feature = "announce")]
+    #[test]
+    fn a_step_needs_the_epoch_a_fresh_reading_and_no_announced_mute() {
+        let voice = Voice::synthetic();
+        voice.set_mute(Mute::Off);
+        let link = voice.attach().unwrap();
+        subscribe(&link);
+        let epoch = voice.listening().unwrap();
+        assert!(permits(&voice, &tap(), epoch));
+        assert!(!permits(&voice, &tap(), epoch + 1));
+        assert!(!permits(&voice, &tap_at(START_NS), epoch));
+        voice.announce_mute();
+        assert!(!permits(&voice, &tap(), epoch));
     }
 
     #[test]

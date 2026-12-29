@@ -208,7 +208,7 @@ pub(crate) mod tests {
         proto::Message,
         speech::{Completion, Sounding, Speaker},
         timers::{Event, Kind, Timers, tests::service},
-        voice::{Link, SUBSCRIBE_REQUEST},
+        voice::{Link, Refused, SUBSCRIBE_REQUEST},
     };
     use std::{mem, sync::Mutex, sync::atomic::AtomicBool, sync::atomic::AtomicUsize, thread};
 
@@ -282,6 +282,12 @@ pub(crate) mod tests {
 
         fn healthy(&self) -> bool {
             !self.broken.load(Ordering::SeqCst)
+        }
+    }
+
+    impl Voice {
+        pub(crate) fn announce_mute(&self) {
+            self.muting.fetch_add(1, Ordering::SeqCst);
         }
     }
 
@@ -540,6 +546,36 @@ pub(crate) mod tests {
         rig.voice.muting.fetch_sub(1, Ordering::SeqCst);
         assert!(rig.rings());
         assert!(rig.voice.stop_word(token, Instant::now(), &|| true));
+    }
+
+    #[test]
+    fn a_wake_word_dismisses_and_starts_nothing_stale_or_under_an_announced_mute() {
+        const PHRASE: &str = "Okay Nabu";
+        for ringing in [true, false] {
+            let rig = Rig::new();
+            let _link = subscribed(&rig.voice);
+            if ringing {
+                rig.ring("a");
+            }
+            let heard = rig.voice.listening().unwrap();
+            let muting = || {
+                rig.voice.muting.fetch_add(1, Ordering::SeqCst);
+                true
+            };
+            let wake = |fresh: &dyn Fn() -> bool| rig.voice.wake_while(heard, PHRASE, fresh);
+            assert_eq!(wake(&|| false), Err(Refused::Outdated));
+            assert_eq!(wake(&muting), Err(Refused::Outdated));
+            rig.voice.muting.store(0, Ordering::SeqCst);
+            assert_eq!(rig.rings(), ringing);
+            assert_eq!(rig.voice.status().run, 0);
+            let expected = if ringing {
+                Err(Refused::Dismissed)
+            } else {
+                Ok(())
+            };
+            assert_eq!(wake(&|| true), expected);
+            assert!(!rig.rings());
+        }
     }
 
     #[cfg(feature = "simulated-peripherals")]

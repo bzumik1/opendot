@@ -27,7 +27,7 @@ use wake_word::{Detector, MAX_MODEL};
 mod satellite;
 pub use satellite::simulated_satellite;
 
-const COMMANDS: &str = "start FRAMES, stop, status, press LATENCY_MS, release, pulse MS, xrun, gap, clock, drift PPM, events, unplug, stall, say RECORDING, timers, dismiss";
+const COMMANDS: &str = "start FRAMES, stop, status, press LATENCY_MS, release, pulse MS, xrun, gap, clock, drift PPM, events, unplug, stall, say RECORDING, timers, dismiss, stop-word";
 const MAX_LINE: u64 = 64;
 const SEED: u64 = 0x9E37_79B9;
 const FRAMES_PER_MS: u64 = 96;
@@ -59,7 +59,6 @@ enum Action {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Command {
     Start(u32),
-    Stop,
     Simulate(Action),
 }
 
@@ -455,7 +454,6 @@ fn parse(line: &str) -> Option<Command> {
     let words: Vec<_> = line.split_whitespace().collect();
     let action = match words[..] {
         ["start", frames] => return frames.parse().ok().map(Command::Start),
-        ["stop"] => return Some(Command::Stop),
         ["press", latency] => Action::Press(ms(latency)?),
         ["release"] => Action::Release,
         ["pulse", length] => Action::Pulse(ms(length)?),
@@ -492,7 +490,7 @@ fn console(
             _ => break,
         }
         let text = String::from_utf8_lossy(&line);
-        if matches!(text.trim(), "timers" | "dismiss" | "stop-word") {
+        if matches!(text.trim(), "stop" | "timers" | "dismiss" | "stop-word") {
             voice.run_line(&text);
             continue;
         }
@@ -511,7 +509,6 @@ fn console(
                     }
                 }
             }
-            Some(Command::Stop) => voice.stop(),
             Some(Command::Simulate(action)) => {
                 if actions.send(action).is_err() {
                     break;
@@ -687,7 +684,7 @@ mod tests {
         } = build(stepped(), &options(None)).unwrap();
         let (actions, _queue) = channel();
         let mut passed = Vec::new();
-        let mut input = "timers\ndismiss\nstop-word\nother\n".as_bytes();
+        let mut input = "stop\ntimers\ndismiss\nstop-word\nother\n".as_bytes();
         console(
             &voice,
             &clock,
@@ -700,6 +697,31 @@ mod tests {
             },
         );
         assert_eq!(passed, ["other"]);
+    }
+
+    #[cfg(feature = "announce")]
+    #[test]
+    fn stop_and_dismiss_on_the_console_both_silence_a_timer() {
+        let Built {
+            voice,
+            timebase,
+            clock,
+            ..
+        } = build(stepped(), &options(None)).unwrap();
+        let (timers, _) = crate::timers::tests::service(crate::timers::RING_LIMIT);
+        assert!(voice.set_timers(Arc::clone(&timers)));
+        let (actions, _queue) = channel();
+        for line in ["stop\n", "dismiss\n"] {
+            let payload = crate::timers::tests::message(3, line.trim(), "", 0, 0, false);
+            timers.receive(crate::timers::decode(&payload).unwrap().unwrap());
+            assert!(timers.describe().contains("1 ringing"));
+            let mut input = line.as_bytes();
+            console(&voice, &clock, &timebase, &actions, &mut input, &mut |_| {
+                false
+            });
+            assert!(timers.describe().contains("0 ringing"), "{line}");
+        }
+        timers.close();
     }
 
     #[test]

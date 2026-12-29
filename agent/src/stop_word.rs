@@ -197,7 +197,7 @@ impl Listener {
             }
             let word = &mut self.parts.word;
             let hit = self.voice.with_stop_target(|current| {
-                (current == Some(token) && self.voice.unannounced() && reading.fresh())
+                (current == Some(token) && reading.fresh() && self.voice.unannounced())
                     .then(|| word.hit(&chunk[..part.len()], cutoff))
             });
             let deaf = self.deaf > 0;
@@ -387,11 +387,15 @@ mod tests {
 
     struct Input {
         fresh: Arc<AtomicBool>,
+        muted_when_asked: Option<Arc<Voice>>,
         delay: usize,
     }
 
     impl Reading for Input {
         fn fresh(&self) -> bool {
+            if let Some(voice) = &self.muted_when_asked {
+                voice.announce_mute();
+            }
             self.fresh.load(Ordering::SeqCst)
         }
 
@@ -463,6 +467,7 @@ mod tests {
         fn input(&self) -> Input {
             Input {
                 fresh: Arc::clone(&self.fresh),
+                muted_when_asked: None,
                 delay: self.delay,
             }
         }
@@ -568,6 +573,20 @@ mod tests {
         assert!(!bench.rig.rings());
         assert_eq!(bench.counts(), [1, 0, 1, 0, 0, 0]);
         assert_eq!(bench.model.0.lock().unwrap().cutoff, RINGING_CUTOFF);
+    }
+
+    #[test]
+    fn a_mute_announced_while_the_freshness_is_asked_keeps_the_model_still() {
+        let mut bench = Bench::new();
+        bench.ring("a");
+        bench.hear(1);
+        let steps = bench.steps();
+        assert!(steps > 0);
+        let mut input = bench.input();
+        input.muted_when_asked = Some(Arc::clone(&bench.rig.voice));
+        bench.listener.hear(&input, &[0.0; CHUNK], END, || END);
+        assert_eq!(bench.steps(), steps);
+        assert!(bench.rig.rings());
     }
 
     #[test]

@@ -828,19 +828,6 @@ type Sounder = announce::Player;
 #[cfg(not(feature = "announce"))]
 enum Sounder {}
 
-fn same_file(one: &Path, other: &Path) -> bool {
-    let resolved = |path: &Path| {
-        let name = path.file_name()?;
-        let parent = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let parent = parent.canonicalize().ok()?;
-        Some(parent.join(name))
-    };
-    one == other || resolved(one).is_some_and(|one| resolved(other) == Some(one))
-}
-
 fn keep_alarms(place: &str, timers: &timers::Timers) -> Result<(), String> {
     let store = match place {
         "memory" => None,
@@ -1181,7 +1168,7 @@ fn serve(args: &[OsString]) -> Result<(), String> {
     if let (Some(alarms), Some(timers)) = (&alarms, &timers)
         && alarms != "memory"
         && timers != "memory"
-        && same_file(Path::new(alarms), Path::new(timers))
+        && timer_state::collide(Path::new(alarms), Path::new(timers))
     {
         return Err("--alarms needs a file of its own".into());
     }
@@ -1802,6 +1789,8 @@ mod tests {
             at("state/./kept.json"),
             at("state/sub/../kept.json"),
             at("link/kept.json"),
+            at("state/.kept.json.new"),
+            at("link/.kept.json.new"),
         ] {
             let options = [
                 "--timers",
@@ -1811,19 +1800,34 @@ mod tests {
                 "--voice",
                 "synthetic",
             ];
-            let same = [&device[..], &options].concat();
-            assert_eq!(
-                refusal(&same),
-                "--alarms needs a file of its own",
-                "{alarms}"
-            );
+            let mut turned = options;
+            turned.swap(1, 3);
+            for options in [options, turned] {
+                let same = [&device[..], &options].concat();
+                assert_eq!(
+                    refusal(&same),
+                    "--alarms needs a file of its own",
+                    "{alarms}"
+                );
+            }
         }
-        assert!(same_file(Path::new("kept.json"), Path::new("./kept.json")));
-        assert!(!same_file(
+        assert!(timer_state::collide(
+            Path::new("kept.json"),
+            Path::new("./kept.json")
+        ));
+        assert!(!timer_state::collide(
             Path::new(&kept),
             Path::new(&at("state/sub/kept.json"))
         ));
-        assert!(!same_file(
+        assert!(timer_state::collide(
+            Path::new(&at("no/kept.json")),
+            Path::new(&at("no/.kept.json.new"))
+        ));
+        assert!(!timer_state::collide(
+            Path::new(&kept),
+            Path::new(&at("state/sub/.kept.json.new"))
+        ));
+        assert!(!timer_state::collide(
             Path::new(&at("no/a.json")),
             Path::new(&at("no/b.json"))
         ));

@@ -2,7 +2,7 @@ pub mod actions;
 
 use crate::{
     timer_state::{
-        Json, Keeper, Stamp, Words, header, label, list, number, parse, quote, stamp_of,
+        Age, Json, Keeper, Stamp, Words, header, label, list, number, parse, quote, stamp_of,
     },
     timers::{clean_name, valid_id},
 };
@@ -530,14 +530,14 @@ impl Store {
         Keeper::open(path, WORDS, Duration::ZERO).map(|keeper| Self { keeper })
     }
 
-    pub fn load(&self) -> Option<(Saved, Option<Duration>)> {
+    pub fn load(&self) -> Option<(Saved, Age)> {
         let decoded = match self.keeper.read(MAX_BYTES) {
             Ok(None) => return None,
             Ok(Some(bytes)) => decode(&bytes).map_err(str::to_string),
             Err(reason) => Err(reason),
         };
         match decoded {
-            Ok((stamp, saved)) => Some((saved, Stamp::now().since(&stamp))),
+            Ok((stamp, saved)) => Some((saved, Age::of(&stamp))),
             Err(reason) => {
                 eprintln!("alarms: the saved state is ignored, {reason}");
                 None

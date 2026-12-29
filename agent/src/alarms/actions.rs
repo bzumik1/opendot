@@ -116,7 +116,9 @@ fn request(payload: &[u8]) -> Result<Request, FrameError> {
                     request.surplus = true;
                 }
             }
-            (3, Value::Varint(id)) => request.id = id as u32,
+            (3, Value::Varint(id)) => {
+                request.id = u32::try_from(id).map_err(|_| FrameError::Varint)?;
+            }
             (1..=3, _) => return Err(FrameError::WireType),
             _ => {}
         }

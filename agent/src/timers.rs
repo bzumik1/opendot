@@ -719,17 +719,16 @@ pub struct Timers {
 
 impl Timers {
     pub fn start(parts: Parts) -> Result<Arc<Self>, String> {
-        let now = Instant::now();
-        let book = parts.store.as_ref().and_then(Store::load).map(|(saved, elapsed)| {
+        let book = parts.store.as_ref().and_then(Store::load).map(|(saved, age)| {
             let before = saved.timers.len() + saved.ringing.len();
-            let known = elapsed.unwrap_or_default();
-            let book = Book::restore(parts.limit, saved, known, now);
+            let known = age.elapsed.unwrap_or_default();
+            let book = Book::restore(parts.limit, saved, known, age.at);
             let (running, paused, ringing) = book.counts();
             let missed = before.saturating_sub(running + paused + ringing);
             eprintln!(
                 "timers: restored {running} running, {paused} paused and {ringing} ringing timers, {missed} ended too long ago"
             );
-            if elapsed.is_none() && running + ringing > 0 {
+            if age.elapsed.is_none() && running + ringing > 0 {
                 eprintln!("timers: no clock tells how long the device was off, the timers may end late");
             }
             book
@@ -768,19 +767,18 @@ impl Timers {
     }
 
     pub fn enable_alarms(&self, store: Option<alarms::Store>, limit: Duration) {
-        let now = Instant::now();
         let loaded = store.as_ref().and_then(alarms::Store::load);
         let restored = loaded.is_some();
         let book = match loaded {
-            Some((saved, elapsed)) => {
-                let (book, ticked) =
-                    alarms::Book::restore(limit, saved, elapsed.unwrap_or_default(), now);
+            Some((saved, age)) => {
+                let known = age.elapsed.unwrap_or_default();
+                let (book, ticked) = alarms::Book::restore(limit, saved, known, age.at);
                 let (armed, ringing) = book.counts();
                 eprintln!(
                     "alarms: restored {armed} armed and {ringing} ringing alarms, {} ended too long ago",
                     ticked.dropped
                 );
-                if elapsed.is_none() && armed > 0 {
+                if age.elapsed.is_none() && armed > 0 {
                     eprintln!(
                         "alarms: no clock tells how long the device was off, the alarms may ring late until the next sync"
                     );
@@ -1053,6 +1051,11 @@ impl Timers {
 
     pub fn dismiss(&self, by: Dismissal) -> bool {
         self.dismiss_if(by, None, &|| true)
+    }
+
+    #[cfg_attr(not(feature = "simulated-voice-input"), allow(dead_code))]
+    pub fn dismiss_while(&self, by: Dismissal, still: &dyn Fn() -> bool) -> bool {
+        self.dismiss_if(by, None, still)
     }
 
     pub fn dismiss_before(

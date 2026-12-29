@@ -1,5 +1,6 @@
 use crate::timers::{MAX_RINGING, MAX_TIMERS, clean_name, valid_id};
 use std::{
+    ffi::{OsStr, OsString},
     fs::{self, File, OpenOptions},
     io::{self, ErrorKind, Read, Write},
     os::unix::fs::OpenOptionsExt,
@@ -96,6 +97,21 @@ impl Stamp {
         self.wall_ms?
             .checked_sub(saved.wall_ms?)
             .map(Duration::from_millis)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Age {
+    pub elapsed: Option<Duration>,
+    pub at: Instant,
+}
+
+impl Age {
+    pub(crate) fn of(saved: &Stamp) -> Self {
+        Self {
+            elapsed: Stamp::now().since(saved),
+            at: Instant::now(),
+        }
     }
 }
 
@@ -483,19 +499,43 @@ fn read(path: &Path, max: usize) -> Result<Option<Vec<u8>>, String> {
     Ok(Some(bytes))
 }
 
-fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let (Some(directory), Some(name)) = (path.parent(), path.file_name()) else {
-        return Err(io::Error::from(ErrorKind::InvalidInput));
-    };
-    let directory = if directory.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        directory
-    };
-    let mut fresh = std::ffi::OsString::from(".");
+fn directory(path: &Path) -> Option<&Path> {
+    path.parent().map(|parent| {
+        if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        }
+    })
+}
+
+fn scratch(directory: &Path, name: &OsStr) -> PathBuf {
+    let mut fresh = OsString::from(".");
     fresh.push(name);
     fresh.push(".new");
-    let fresh = directory.join(fresh);
+    directory.join(fresh)
+}
+
+fn places(path: &Path) -> Option<[PathBuf; 2]> {
+    let (parent, name) = (directory(path)?, path.file_name()?);
+    let parent = parent
+        .canonicalize()
+        .unwrap_or_else(|_| parent.to_path_buf());
+    Some([parent.join(name), scratch(&parent, name)])
+}
+
+pub fn collide(one: &Path, other: &Path) -> bool {
+    let (Some(one), Some(other)) = (places(one), places(other)) else {
+        return one == other;
+    };
+    one.iter().any(|place| other.contains(place))
+}
+
+fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let (Some(directory), Some(name)) = (directory(path), path.file_name()) else {
+        return Err(io::Error::from(ErrorKind::InvalidInput));
+    };
+    let fresh = scratch(directory, name);
     match fs::remove_file(&fresh) {
         Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
         _ => {}
@@ -615,6 +655,8 @@ impl Keeper {
     }
 
     pub fn read(&self, max: usize) -> Result<Option<Vec<u8>>, String> {
+        #[cfg(test)]
+        thread::sleep(tests::READ_TAKES.get());
         read(&self.path, max)
     }
 
@@ -692,14 +734,14 @@ impl Store {
         Keeper::open(path, WORDS, PAUSE).map(|keeper| Self { keeper })
     }
 
-    pub fn load(&self) -> Option<(Snapshot, Option<Duration>)> {
+    pub fn load(&self) -> Option<(Snapshot, Age)> {
         let decoded = match self.keeper.read(MAX_BYTES) {
             Ok(None) => return None,
             Ok(Some(bytes)) => decode(&bytes).map_err(str::to_string),
             Err(reason) => Err(reason),
         };
         match decoded {
-            Ok((stamp, snapshot)) => Some((snapshot, Stamp::now().since(&stamp))),
+            Ok((stamp, snapshot)) => Some((snapshot, Age::of(&stamp))),
             Err(reason) => {
                 eprintln!("timers: the saved state is ignored, {reason}");
                 None
@@ -727,9 +769,14 @@ pub(crate) mod tests {
     use super::*;
     use crate::timers::{Book, Parts, RING_LIMIT, Timers, tests as timers_tests};
     use std::{
+        cell::Cell,
         os::unix::fs::{PermissionsExt, symlink},
         sync::atomic::{AtomicU32, Ordering},
     };
+
+    thread_local! {
+        pub(crate) static READ_TAKES: Cell<Duration> = const { Cell::new(Duration::ZERO) };
+    }
 
     pub(crate) struct Directory(pub(crate) PathBuf);
 
@@ -946,9 +993,9 @@ pub(crate) mod tests {
         let mode = fs::metadata(directory.file()).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
         assert_eq!(fs::read_dir(&directory.0).unwrap().count(), 1);
-        let (snapshot, elapsed) = Store::open(directory.file()).unwrap().load().unwrap();
+        let (snapshot, age) = Store::open(directory.file()).unwrap().load().unwrap();
         assert_eq!(snapshot, sample());
-        assert!(elapsed.unwrap() < Duration::from_secs(5));
+        assert!(age.elapsed.unwrap() < Duration::from_secs(5));
     }
 
     #[test]
@@ -1002,6 +1049,26 @@ pub(crate) mod tests {
         assert!(kept.timers[0].remaining_ms > 590_000);
         let book = Book::restore(RING_LIMIT, kept, Duration::ZERO, Instant::now());
         assert_eq!(book.counts(), (2, 0, 0));
+    }
+
+    #[test]
+    fn a_slow_read_does_not_bring_the_end_forward() {
+        let directory = Directory::new();
+        let ends = || {
+            let (stamp, kept) = decode(&fs::read(directory.file()).unwrap()).unwrap();
+            stamp.clock_ms + kept.timers[0].remaining_ms
+        };
+        let first = timers(directory.file());
+        started(&first, "a", 600);
+        first.close();
+        assert!(first.wait_closed(soon()));
+        let before = ends();
+        READ_TAKES.set(Duration::from_secs(1));
+        let second = timers(directory.file());
+        READ_TAKES.set(Duration::ZERO);
+        second.close();
+        assert!(second.wait_closed(soon()));
+        assert!(ends().abs_diff(before) < 100, "{} {before}", ends());
     }
 
     #[test]

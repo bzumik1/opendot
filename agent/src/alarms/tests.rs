@@ -2,7 +2,7 @@ use super::{actions, *};
 use crate::{
     proto::{Fields, Message, Value},
     timer_state::MAX_WAITING,
-    timer_state::tests::Directory,
+    timer_state::tests::{Directory, READ_TAKES},
     timers::{Answer, Dismissal, Sound, Stale, Timers, tests as timers_tests},
 };
 use std::{
@@ -743,6 +743,29 @@ fn a_restart_keeps_what_was_answered_and_a_dismissal() {
 }
 
 #[test]
+fn a_slow_read_does_not_move_the_time_of_an_alarm() {
+    let directory = Directory::new();
+    let file = directory.0.join("alarms.json");
+    let left = || {
+        let (stamp, saved) = decode(&fs::read(&file).unwrap()).unwrap();
+        u128::from(stamp.clock_ms) + saved.alarms[0].armed.unwrap().1.as_millis()
+    };
+    let (first, _) = service(Some(Store::open(file.clone()).unwrap()));
+    call(&first, 1, set("a", WALL + 600, WALL))
+        .unwrap()
+        .unwrap();
+    first.close();
+    assert!(first.wait_closed(Instant::now() + secs(5)));
+    let before = left();
+    READ_TAKES.set(secs(1));
+    let (second, _) = service(Some(Store::open(file.clone()).unwrap()));
+    READ_TAKES.set(Duration::ZERO);
+    second.close();
+    assert!(second.wait_closed(Instant::now() + secs(5)));
+    assert!(left().abs_diff(before) < 100, "{} {before}", left());
+}
+
+#[test]
 fn the_file_is_private_and_a_link_is_not_followed() {
     let directory = Directory::new();
     let file = directory.0.join("alarms.json");
@@ -852,6 +875,10 @@ fn a_call_is_answered_and_a_malformed_one_is_refused_without_a_panic() {
         link.next(),
         Some(Message::default().uint(1, 7).bool(2, true).into_bytes())
     );
+    for id in [1 << 32, (1 << 32) + 7, u64::MAX] {
+        assert!(send(request("alarm_time", id, &[integer(WALL)])).is_err());
+        assert_eq!(link.next(), None);
+    }
     refused(request("alarm_snooze", 8, &[]), "unknown action");
     refused(
         [request("alarm_time", 8, &[]), vec![0x12, 0x00]].concat(),

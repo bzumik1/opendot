@@ -1293,8 +1293,19 @@ impl Voice {
         ready.then_some(inner.epoch.wrapping_add(generation))
     }
 
-    #[cfg_attr(not(feature = "simulated-voice-input"), allow(dead_code))]
+    #[cfg(test)]
     pub fn wake(&self, epoch: u64, phrase: &'static str) -> Result<(), Refused> {
+        self.wake_while(epoch, phrase, &|| true)
+    }
+
+    #[cfg_attr(not(feature = "simulated-voice-input"), allow(dead_code))]
+    pub fn wake_while(
+        &self,
+        epoch: u64,
+        phrase: &'static str,
+        fresh: &dyn Fn() -> bool,
+    ) -> Result<(), Refused> {
+        let still = || fresh() && self.unannounced();
         let inner = self.lock();
         if inner.waiting.is_some()
             || inner.responding
@@ -1305,8 +1316,13 @@ impl Voice {
         {
             return Err(Refused::Outdated);
         }
-        if self.dismiss(Dismissal::WakeWord) {
+        if let Some(timers) = self.timers.get()
+            && timers.dismiss_while(Dismissal::WakeWord, &still)
+        {
             return Err(Refused::Dismissed);
+        }
+        if !still() {
+            return Err(Refused::Outdated);
         }
         self.begin(inner, MAX_FRAMES, Some(phrase))
     }
