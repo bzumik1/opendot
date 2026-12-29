@@ -1061,23 +1061,27 @@ impl Voice {
     }
 
     #[cfg(feature = "announce")]
-    fn playing(&self) -> bool {
-        self.speaker.get().is_some_and(|speaker| speaker.playing())
+    fn hearing(&self) -> Option<(u64, bool)> {
+        self.speaker
+            .get()
+            .map_or(Some((0, false)), |speaker| speaker.hearing())
     }
 
     #[cfg(not(feature = "announce"))]
-    fn playing(&self) -> bool {
-        false
+    fn hearing(&self) -> Option<(u64, bool)> {
+        Some((0, false))
     }
 
     #[cfg(feature = "announce")]
-    fn generation(&self) -> u64 {
-        self.speaker.get().map_or(0, |speaker| speaker.generation())
+    fn claim_speech(&self, generation: u64) -> bool {
+        self.speaker
+            .get()
+            .is_some_and(|speaker| speaker.claim(generation))
     }
 
     #[cfg(not(feature = "announce"))]
-    fn generation(&self) -> u64 {
-        0
+    fn claim_speech(&self, _generation: u64) -> bool {
+        false
     }
 
     #[cfg(feature = "announce")]
@@ -1252,35 +1256,42 @@ impl Voice {
     #[cfg_attr(not(feature = "simulated-voice-input"), allow(dead_code))]
     pub fn listening(&self) -> Option<u64> {
         let inner = self.lock();
-        let generation = self.generation();
         let ready = inner.mute() == Mute::Off
             && inner.ring_ready()
             && inner.owner.is_some()
             && inner.waiting.is_none()
             && inner.phase == Phase::Idle
             && !inner.reconnecting()
-            && !inner.responding
             && self.closing().is_none()
-            && !self.playing()
-            && self.quiet()
             && self.healthy();
-        ready.then_some(inner.epoch.wrapping_add(generation))
+        let (generation, _) = self
+            .hearing()
+            .filter(|&(_, waiting)| ready && (waiting || !inner.responding))?;
+        Some(inner.epoch.wrapping_add(generation))
     }
 
     #[cfg_attr(not(feature = "simulated-voice-input"), allow(dead_code))]
     pub fn wake(&self, epoch: u64, phrase: &'static str) -> Result<(), Refused> {
         let inner = self.lock();
-        if inner.waiting.is_some()
-            || inner.responding
-            || self.playing()
-            || !self.quiet()
-            || !self.healthy()
-            || inner.epoch.wrapping_add(self.generation()) != epoch
-        {
+        let Some((generation, waiting)) = self.hearing().filter(|&(generation, waiting)| {
+            inner.waiting.is_none()
+                && (waiting || !inner.responding)
+                && self.healthy()
+                && inner.epoch.wrapping_add(generation) == epoch
+        }) else {
             return Err(Refused::Outdated);
-        }
+        };
         if self.dismiss(Dismissal::WakeWord) {
             return Err(Refused::Dismissed);
+        }
+        if waiting {
+            self.admit(&inner, MAX_FRAMES)?;
+            if inner.phase != Phase::Idle {
+                return Err(Refused::Busy);
+            }
+            if !self.claim_speech(generation) {
+                return Err(Refused::Outdated);
+            }
         }
         self.begin(inner, MAX_FRAMES, Some(phrase))
     }
@@ -5183,6 +5194,8 @@ pub(crate) mod tests {
             atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
             mpsc,
         };
+
+        mod waiting;
 
         const URL: &str = "http://127.0.0.1:8123/api/tts_proxy/token.wav";
 

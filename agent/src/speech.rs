@@ -15,6 +15,13 @@ pub trait Speaker: Send + Sync {
     fn healthy(&self) -> bool {
         true
     }
+    fn hearing(&self) -> Option<(u64, bool)> {
+        let generation = self.generation();
+        (!self.playing() && self.quiet()).then_some((generation, false))
+    }
+    fn claim(&self, _generation: u64) -> bool {
+        false
+    }
 }
 
 pub struct Ticket {

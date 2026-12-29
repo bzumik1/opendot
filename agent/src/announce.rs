@@ -288,6 +288,7 @@ struct State {
     next_id: u64,
     current: Option<Job>,
     speaking: bool,
+    drained: Option<u64>,
     deck: deck::Deck,
     closed: bool,
     #[cfg(test)]
@@ -297,6 +298,14 @@ struct State {
 }
 
 impl State {
+    fn waiting(&self) -> bool {
+        !self.deck.sounding
+            && self
+                .current
+                .as_ref()
+                .is_some_and(|job| self.drained == Some(job.id))
+    }
+
     fn overdue(&self, limit: Duration) -> bool {
         self.current
             .as_ref()
@@ -364,6 +373,26 @@ impl Shared {
             state.speaking = true;
             self.publish(&state);
         }
+    }
+
+    fn drained(&self, id: u64) {
+        let mut state = self.lock();
+        if state.current.as_ref().is_some_and(|job| job.id == id) {
+            state.drained = Some(id);
+            self.changed.notify_all();
+        }
+    }
+
+    fn sounding(&self, id: u64) -> bool {
+        let mut state = self.lock();
+        if state.current.as_ref().is_none_or(|job| job.id != id) {
+            return false;
+        }
+        state.drained = None;
+        state.next_id += 1;
+        state.speaking = true;
+        self.publish(&state);
+        true
     }
 
     fn finished(&self, id: u64) {
@@ -719,6 +748,24 @@ impl Speaker for Player {
     fn healthy(&self) -> bool {
         self.shared.healthy()
     }
+
+    fn hearing(&self) -> Option<(u64, bool)> {
+        let state = self.shared.lock();
+        let waiting = state.waiting();
+        let quiet = state.current.is_none()
+            && !state.deck.sounding
+            && self.shared.workers.load(Ordering::SeqCst) == 0;
+        (waiting || quiet).then_some((state.next_id, waiting))
+    }
+
+    fn claim(&self, generation: u64) -> bool {
+        let mut state = self.shared.lock();
+        let claimed = state.next_id == generation && state.waiting();
+        if claimed {
+            self.shared.take(&mut state, |_| true, Outcome::Interrupted);
+        }
+        claimed
+    }
 }
 
 #[derive(Clone)]
@@ -825,8 +872,9 @@ impl Task {
                 return Ok(());
             }
             let opened = if *pending {
-                self.drained(sink, report, target, pending)?
+                self.drained(shared, sink, report, target, pending)?
             } else {
+                shared.drained(self.job.id);
                 self.open(report, target)?
             };
             *pending = true;
@@ -875,12 +923,17 @@ impl Task {
         self.alongside(report, target, || {
             let written = sink.write(cue(), cancel);
             *pending = !written;
-            written && sink.drain(cancel)
+            let drained = written && sink.drain(cancel);
+            if drained {
+                shared.drained(self.job.id);
+            }
+            drained
         })
     }
 
     fn drained(
         &self,
+        shared: &Shared,
         sink: &mut (dyn Sink + Send),
         report: &mut Report,
         target: &Target,
@@ -890,6 +943,9 @@ impl Task {
         self.alongside(report, target, || {
             let drained = sink.drain(cancel);
             *pending = false;
+            if drained {
+                shared.drained(self.job.id);
+            }
             drained
         })
     }
@@ -939,8 +995,10 @@ impl Task {
     ) -> Result<(), String> {
         let cancel = &*self.job.cancel;
         let format = decoder.format();
+        if !shared.sounding(self.job.id) {
+            return Ok(());
+        }
         sink.begin(format);
-        shared.started(self.job.id);
         let mut write = |block: &[u8]| {
             let frames = block.len() / format.frame_bytes();
             report.frames += frames as u64;
@@ -2181,7 +2239,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_generation_counts_accepted_playback_and_keeps_it_after_the_playback_has_ended() {
+    fn the_generation_counts_accepted_playback_and_first_blocks_and_keeps_it() {
         let addr = serve_all(pcm(4800));
         let h = harness(addr);
         let source = url(addr);
@@ -2202,17 +2260,17 @@ pub(crate) mod tests {
         assert!(played(&spoken));
         wait_quiet(&h.player);
         assert!(!h.player.playing() && h.player.quiet());
-        assert_eq!(h.player.generation(), before + 1);
+        assert_eq!(h.player.generation(), before + 2);
         h.player.play(&source, Order::now()).unwrap();
         wait_media_idle(&h.player);
         assert!(!h.player.playing());
-        assert_eq!(h.player.generation(), before + 2);
+        assert_eq!(h.player.generation(), before + 3);
         h.player.announce(&source, Order::now()).unwrap();
         wait_quiet(&h.player);
-        assert_eq!(h.player.generation(), before + 3);
+        assert_eq!(h.player.generation(), before + 5);
         h.player.interrupt();
         h.player.hush(0);
-        assert_eq!(h.player.generation(), before + 3);
+        assert_eq!(h.player.generation(), before + 5);
     }
 
     #[test]
@@ -2222,12 +2280,12 @@ pub(crate) mod tests {
         let before = h.player.generation();
         h.player.announce(&url(script.addr), Order::now()).unwrap();
         h.first_block.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert_eq!(h.player.generation(), before + 1);
+        assert_eq!(h.player.generation(), before + 2);
         h.player.stop();
-        assert_eq!(h.player.generation(), before + 1);
+        assert_eq!(h.player.generation(), before + 2);
         assert_eq!(settle(&h.player).outcome, Outcome::Stopped);
         h.player.announce(&url(script.addr), Order::now()).unwrap();
-        assert_eq!(h.player.generation(), before + 2);
+        assert_eq!(h.player.generation(), before + 3);
         drop(hold);
     }
 
@@ -3017,7 +3075,7 @@ pub(crate) mod tests {
         patient_player(origins, sink, quick())
     }
 
-    fn patient_player(origins: &[SocketAddr], sink: Device, limits: Limits) -> Player {
+    pub(crate) fn patient_player(origins: &[SocketAddr], sink: Device, limits: Limits) -> Player {
         let output = Arc::new(Output::default());
         output.set_percent(100, "test");
         Player::new(
