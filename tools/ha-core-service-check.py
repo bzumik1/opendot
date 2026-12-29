@@ -226,7 +226,7 @@ async def only_uptime(hass, echo, entry, key, host):
 async def no_devices(echo):
     agent = await echo.agent()
     links = (await echo.ok(f"for fd in /proc/{agent}/fd/*; do readlink $fd; done")).splitlines()
-    check(all(link in ("/dev/null", "/dev/urandom") or link.startswith(("socket:", "pipe:")) for link in links),
+    check(links and all(link in ("/dev/null", "/dev/urandom") or link.startswith(("socket:", "pipe:")) for link in links),
           f"the agent has no hardware device open ({', '.join(sorted({link.split(':')[0] for link in links}))})")
 
 

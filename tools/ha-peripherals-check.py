@@ -149,6 +149,9 @@ def open_files(process):
             return [os.readlink(entry) for entry in (process / "fd").iterdir()]
         except FileNotFoundError:
             time.sleep(0.01)
+        except PermissionError:
+            raise SystemExit("FAIL: only root sees the open files of an agent; "
+                             "run this check as root or under unshare --map-root-user") from None
     raise SystemExit(f"FAIL: the open files of {process.name} never stayed the same during a look")
 
 

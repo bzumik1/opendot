@@ -170,6 +170,8 @@ On its way to the socket a frame is copied several times: from the input, into t
 
 The cipher library keeps blocks of the plain audio on the stack while it encrypts. The agent therefore also clears the 8 KiB of stack below the call. This is best effort: what stays on the stack, and how deep, depends on the compiler, the target, the build options and the stack layout. The tests check it in their own release builds, which differ from the installed agent in the allocator, the test code and the handling of panics.
 
+The agent starts with both core limits at 0 and `PR_SET_DUMPABLE` at 0 and does not start if the kernel refuses either. A crash then writes no core dump.
+
 What this does not cover:
 
 - The kernel's socket buffers, and copies outside the agent.
@@ -178,7 +180,9 @@ What this does not cover:
 - CPU registers, and an agent killed by a signal: its memory goes back to the kernel without being wiped.
 - The tests find every run of 64 bytes of a frame. They can miss shorter remains.
 
-The tests are `agent/src/api_wipe.rs` and `test_memory.rs`. The allocator of the test build searches every block that is freed, and the test then searches the stack of the finished thread. The tests in `voice-input/src/tap.rs` look at the slots of the queue after a read and after a discard. `voice-input.yml` repeats these memory tests in the release build with musl, for ARM64 under QEMU and for x86-64, because an optimized build leaves other remains than a debug build.
+**For checks and tools:** with `PR_SET_DUMPABLE` at 0, `/proc/PID/fd`, `exe`, `maps` and `wchan` of the agent are closed to its own user. Root with `CAP_SYS_PTRACE` still sees them, as on the device; `cmdline`, `comm`, `stat`, `status` and `limits` stay readable. `tools/ha-peripherals-check.py` and `tools/ha-combined-check.py` look at the open files and therefore need root or `unshare --map-root-user`.
+
+The tests are `agent/src/api_wipe.rs`, `test_memory.rs` and `agent/tests/dumps.rs`. The allocator of the test build searches every block that is freed, and the test then searches the stack of the finished thread. The tests in `voice-input/src/tap.rs` look at the slots of the queue after a read and after a discard. `voice-input.yml` repeats these memory tests in the release build with musl, for ARM64 under QEMU and for x86-64, because an optimized build leaves other remains than a debug build. It runs `dumps.rs` with musl only on x86-64, because QEMU's user mode does not show the limits and the dump flag of a real ARM64 process.
 
 ## Verification
 

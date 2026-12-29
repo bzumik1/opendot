@@ -154,7 +154,7 @@ jobs:
         run: |
           cargo build --locked -p opendot-agent --target-dir target/default
           cargo build --locked -p opendot-agent --target-dir target/all --all-features
-          python -I tools/ha-combined-check.py target/all/debug/opendot-agent --default-build target/default/debug/opendot-agent
+          sudo "$(command -v python)" -I tools/ha-combined-check.py target/all/debug/opendot-agent --default-build target/default/debug/opendot-agent
       - name: Wake word against the reference implementation
         run: |
           pip install ai-edge-litert==2.5.0 pymicro-features==2.0.2 numpy
@@ -234,6 +234,12 @@ jobs:
             grep -Fx 'test tap::tests::discarded_samples_are_wiped_in_the_queue ... ok' target/tap.log
             grep -Fx 'test tap::tests::read_samples_are_wiped_in_the_queue ... ok' target/tap.log
           done
+        shell: bash
+      - name: Write no core dumps with musl
+        run: |
+          cargo test --locked --release --target x86_64-unknown-linux-musl -p opendot-agent --test dumps | tee target/dumps.log
+          grep -Fx 'test a_running_agent_can_leave_no_core_dump ... ok' target/dumps.log
+          grep -Fx 'test an_agent_that_cannot_refuse_core_dumps_does_not_start ... ok' target/dumps.log
         shell: bash
       - name: Whole chain under QEMU, simulated time
         run: python -I tools/ha-voice-input-check.py target/aarch64-unknown-linux-musl/release/opendot-agent --runner qemu-aarch64 --part simulated-time
