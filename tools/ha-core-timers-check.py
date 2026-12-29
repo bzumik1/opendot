@@ -457,6 +457,7 @@ async def prepare(bench, proxy, key, wrong_key):
     entry = await core.add_device(hass, proxy.port, key, wrong_key)
     core.ENTITIES = core.ENTITIES | core.PLAYER_ENTITIES | {
         "0/binary_sensor/Ring problem", "0/text_sensor/Voice control", "timer_list",
+        "0/button/Dismiss ringing timers and alarms",
     }
     registry = entity_registry.async_get(hass)
     await until(

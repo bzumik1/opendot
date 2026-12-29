@@ -11,9 +11,10 @@ use crate::{
     wav::tests::header,
 };
 use std::{
+    cell::Cell,
     io::Write,
     net::{SocketAddr, TcpListener, TcpStream},
-    sync::{Mutex, atomic::AtomicUsize},
+    sync::{Mutex, OnceLock, atomic::AtomicUsize},
 };
 
 const RATE: usize = 48_000;
@@ -1532,6 +1533,7 @@ impl Alarm {
     fn paced(shop: &Shop, pace: Pace) -> Self {
         let engaged = Arc::new(AtomicBool::new(false));
         let input = Arc::clone(&engaged);
+        Self::melody_of_each_pass();
         let voice = Arc::new(Voice::synthetic());
         let assist = Arc::downgrade(&voice);
         let asks = move || {
@@ -1566,14 +1568,22 @@ impl Alarm {
         self.timers.describe().contains("1 ringing")
     }
 
+    fn melody_of_each_pass() -> &'static [Vec<i16>] {
+        static MELODIES: OnceLock<Vec<Vec<i16>>> = OnceLock::new();
+        MELODIES.get_or_init(|| {
+            (0..8)
+                .map(|pass| crate::chime::samples(Sound::Finished(pass)))
+                .collect()
+        })
+    }
+
     fn whole(take: &Take) -> bool {
-        (0..64).any(|pass| take.samples == crate::chime::samples(Sound::Finished(pass)))
+        Self::melody_of_each_pass().contains(&take.samples)
     }
 
     fn partial(take: &Take) -> bool {
         take.samples.len() > 100
-            && (0..8).any(|pass| {
-                let melody = crate::chime::samples(Sound::Finished(pass));
+            && Self::melody_of_each_pass().iter().any(|melody| {
                 melody.len() > take.samples.len() && melody.starts_with(&take.samples)
             })
     }
@@ -1584,15 +1594,12 @@ impl Alarm {
     }
 
     fn sounding(&self) -> usize {
+        let found = Cell::new(None);
         self.rig.wait("the melody", |rig| {
-            rig.booth.takes().iter().any(Self::partial)
+            found.set(rig.booth.takes().iter().rposition(Self::partial));
+            found.get().is_some()
         });
-        self.rig
-            .booth
-            .takes()
-            .iter()
-            .rposition(Self::partial)
-            .unwrap()
+        found.get().unwrap()
     }
 
     fn rings_on(&self, sounding: usize) {
@@ -1722,8 +1729,8 @@ fn a_media_stop_after_held_media_ended_by_itself_lets_the_alarm_ring_on() {
     let alarm = Alarm::paced(&shop, pace);
     alarm.rig.play(&shop.url("a.wav"));
     alarm.rig.sounds(2_400);
-    alarm.ring();
     let rang = Instant::now();
+    alarm.ring();
     alarm.sounding();
     assert_eq!(alarm.rig.activity(), Activity::Playing);
     while alarm.rig.activity() != Activity::Idle {
