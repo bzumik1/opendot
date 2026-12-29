@@ -5,14 +5,13 @@ on:
 permissions:
   contents: read
 jobs:
-  load:
+  next:
     runs-on: ubuntu-26.04
-    timeout-minutes: 60
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        load: [group, group-and-busy]
-        shard: [1, 2, 3, 4]
+        side: [base, head]
     steps:
       - uses: actions/checkout@v4
         with: {persist-credentials: false}
@@ -20,10 +19,37 @@ jobs:
           sudo apt-get update -qq && sudo apt-get install -y -qq libasound2-dev >/dev/null
           rustup toolchain install 1.100.0 --profile minimal
           rustup default 1.100.0
-          git apply lab/fix.patch
-          python3 -I lab/load.py
+          if [ ${{ matrix.side }} = head ]; then git apply lab/fix.patch; fi
+          python3 -I lab/next.py ${{ matrix.side }}
           cargo test --locked -p opendot-agent --features announce-https,speaker-output --no-run > build.txt 2>&1 || { grep -E "^(error|warning)" -A14 build.txt | head -80; exit 1; }
-          if [ ${{ matrix.load }} = group-and-busy ]; then for n in $(seq $(nproc)); do yes > /dev/null & done; fi
-          cargo test --locked -p opendot-agent --features announce-https,speaker-output lab_row_under_load -- --ignored --nocapture > out.txt 2>&1 || { grep -a -E "panicked" -A4 out.txt | head -80; grep -a "^test result" out.txt; }
-          grep -a -E -A1 "panicked at" out.txt | grep -a -v "^announce" || true
-          grep -a -E "LAB " out.txt || true
+          for turn in 1 2 3; do
+            cargo test --locked -p opendot-agent --features announce-https,speaker-output lab_next_melody -- --ignored --nocapture > out.txt 2> err.txt || { grep -a -h -E "panicked|FAILED" -A3 out.txt err.txt | head -20; }
+            grep -a -o "NEXT .*" out.txt | sed "s/^/${{ matrix.side }} $turn /"
+          done
+  window:
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-26.04, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq libasound2-dev >/dev/null
+          rustup toolchain install 1.100.0 --profile minimal
+          rustup default 1.100.0
+          uname -m; nproc; lscpu | grep -a "Model name"
+          git apply lab/fix.patch
+          python3 -I lab/window.py
+          cargo test --locked --release -p opendot-agent --features announce-https,speaker-output --no-run > build.txt 2>&1 || { grep -E "^(error|warning)" -A14 build.txt | head -80; exit 1; }
+          sudo iptables -I INPUT -p tcp -d 127.0.0.2 --dport 9999 -j DROP
+          cargo test --locked --release -p opendot-agent --features announce-https,speaker-output lab_window -- --ignored --nocapture > out.txt 2> err.txt || { grep -a -h -E "panicked|FAILED" -A3 out.txt err.txt | head -20; }
+          grep -a -E -o "(SIM|WINDOW) .*" out.txt
+          if sudo modprobe snd-aloop 2>/dev/null || { sudo apt-get install -y -qq linux-modules-extra-$(uname -r) >/dev/null 2>&1; sudo modprobe snd-aloop; }; then
+            sleep 2
+            sudo python3 -I lab/aloop.py out.txt || echo "ALOOP failed"
+          else
+            echo "ALOOP no snd-aloop on this runner"
+          fi

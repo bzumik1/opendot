@@ -1,5 +1,5 @@
 diff --git a/agent/src/announce.rs b/agent/src/announce.rs
-index 83c6632..efd484f 100644
+index 83c66323..efd484f6 100644
 --- a/agent/src/announce.rs
 +++ b/agent/src/announce.rs
 @@ -7,7 +7,7 @@ use crate::{
@@ -516,10 +516,10 @@ index 83c6632..efd484f 100644
          Player::new(
 diff --git a/agent/src/announce/alarm_tests.rs b/agent/src/announce/alarm_tests.rs
 new file mode 100644
-index 0000000..2e7f20d
+index 00000000..1d89d815
 --- /dev/null
 +++ b/agent/src/announce/alarm_tests.rs
-@@ -0,0 +1,958 @@
+@@ -0,0 +1,1084 @@
 +use super::{tests::ticket, *};
 +use crate::{
 +    chime,
@@ -555,7 +555,12 @@ index 0000000..2e7f20d
 +    }
 +
 +    pub(crate) fn melody(&self, index: usize) -> Instant {
-+        let (starts, timeout) = self
++        let found = self.find(index);
++        found.unwrap_or_else(|| panic!("no melody {index}"))
++    }
++
++    fn find(&self, index: usize) -> Option<Instant> {
++        let (starts, _) = self
 +            .changed
 +            .wait_timeout_while(
 +                self.starts.lock().unwrap(),
@@ -563,8 +568,7 @@ index 0000000..2e7f20d
 +                |starts| starts.len() <= index,
 +            )
 +            .unwrap();
-+        assert!(!timeout.timed_out(), "no melody {index}");
-+        starts[index]
++        starts.get(index).copied()
 +    }
 +}
 +
@@ -574,6 +578,9 @@ index 0000000..2e7f20d
 +    fn begin(&mut self, _: Format) {}
 +
 +    fn write(&mut self, pcm: &[u8], cancel: &AtomicBool) -> bool {
++        if cancel.load(Ordering::SeqCst) {
++            return false;
++        }
 +        static MELODIES: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
 +        let melodies = MELODIES.get_or_init(|| {
 +            (0..8)
@@ -623,6 +630,60 @@ index 0000000..2e7f20d
 +    }
 +}
 +
++#[derive(Default)]
++struct Record {
++    accepted: Mutex<Vec<(Instant, Instant)>>,
++    messages: Mutex<Vec<Instant>>,
++    changed: Condvar,
++}
++
++impl Record {
++    fn message(&self) {
++        self.messages.lock().unwrap().push(Instant::now());
++    }
++
++    fn accepted(&self, index: usize) -> (Instant, Instant) {
++        let found = self
++            .changed
++            .wait_timeout_while(
++                self.accepted.lock().unwrap(),
++                Duration::from_secs(12),
++                |accepted| accepted.len() <= index,
++            )
++            .unwrap()
++            .0
++            .get(index)
++            .copied();
++        found.unwrap_or_else(|| panic!("no acceptance {index}"))
++    }
++}
++
++struct Recording(Arc<Player>, Arc<Record>);
++
++impl Chimer for Recording {
++    fn chime(&self, sound: Sound, insist: bool, busy: bool) -> Result<Started, Declined> {
++        let asked = Instant::now();
++        let done = self.0.chime(sound, insist, busy);
++        if done.is_ok() && matches!(sound, Sound::Finished(_)) {
++            self.1
++                .accepted
++                .lock()
++                .unwrap()
++                .push((asked, Instant::now()));
++            self.1.changed.notify_all();
++        }
++        done
++    }
++
++    fn silence(&self, id: u64) {
++        self.0.silence(id);
++    }
++
++    fn arm(&self, revision: u64, pass: Option<Pass>) {
++        self.0.arm(revision, pass);
++    }
++}
++
 +pub(crate) struct Alarm {
 +    pub(crate) player: Arc<Player>,
 +    pub(crate) timers: Arc<Timers>,
@@ -631,6 +692,7 @@ index 0000000..2e7f20d
 +    commanded: Arc<AtomicBool>,
 +    microphone: Arc<AtomicBool>,
 +    output: Arc<Output>,
++    record: Arc<Record>,
 +}
 +
 +impl Alarm {
@@ -651,8 +713,10 @@ index 0000000..2e7f20d
 +        let busy = Arc::clone(&engaged);
 +        let commanded = Arc::new(AtomicBool::new(false));
 +        let command = Arc::clone(&commanded);
++        let record = Arc::<Record>::default();
++        let recording = Recording(Arc::clone(&player), Arc::clone(&record));
 +        let timers = Timers::start(Parts {
-+            chimer: Some(Arc::clone(&player) as Arc<dyn Chimer>),
++            chimer: Some(Arc::new(recording)),
 +            busy: Box::new(move || busy.load(Ordering::SeqCst)),
 +            command: Box::new(move || command.load(Ordering::SeqCst)),
 +            store: None,
@@ -668,6 +732,7 @@ index 0000000..2e7f20d
 +            commanded,
 +            microphone,
 +            output,
++            record,
 +        }
 +    }
 +
@@ -689,13 +754,32 @@ index 0000000..2e7f20d
 +        least: Duration,
 +        most: Duration,
 +    ) {
-+        let waited = self
-+            .ear
-+            .melody(before)
++        let block = self.ear.find(before).unwrap_or_else(|| {
++            panic!("{what}: no melody {before}; {}", self.story(from));
++        });
++        let waited = block
 +            .checked_duration_since(from)
-+            .unwrap_or_else(|| panic!("{what}: a melody before its time"));
++            .unwrap_or_else(|| panic!("{what}: a melody before its time; {}", self.story(from)));
 +        eprintln!("ALARM {what}: {} ms after due", waited.as_millis());
-+        assert!(waited >= least && waited <= most, "{what}: {waited:?}");
++        assert!(
++            waited >= least && waited <= most,
++            "{what}: {waited:?}; {}",
++            self.story(from)
++        );
++    }
++
++    fn story(&self, from: Instant) -> String {
++        let after = |at: Instant| match at.checked_duration_since(from) {
++            Some(later) => later.as_millis() as i128,
++            None => -(from.duration_since(at).as_millis() as i128),
++        };
++        let accepted = self.record.accepted.lock().unwrap();
++        let accepted: Vec<_> = accepted.iter().map(|&(_, at)| after(at)).collect();
++        let blocks = self.ear.starts.lock().unwrap();
++        let blocks: Vec<_> = blocks.iter().map(|&at| after(at)).collect();
++        let messages = self.record.messages.lock().unwrap();
++        let messages: Vec<_> = messages.iter().map(|&at| after(at)).collect();
++        format!("in ms: accepted {accepted:?}, first blocks {blocks:?}, messages {messages:?}")
 +    }
 +
 +    fn command(&self, live: bool) {
@@ -759,6 +843,22 @@ index 0000000..2e7f20d
 +    Hanging { addr, done }
 +}
 +
++fn closing() -> Hanging {
++    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
++    listener.set_nonblocking(true).unwrap();
++    let addr = listener.local_addr().unwrap();
++    let done = Arc::new(AtomicBool::new(false));
++    let over = Arc::clone(&done);
++    thread::spawn(move || {
++        while !over.load(Ordering::SeqCst) {
++            if listener.accept().is_err() {
++                thread::sleep(Duration::from_millis(2));
++            }
++        }
++    });
++    Hanging { addr, done }
++}
++
 +fn patient() -> Limits {
 +    Limits {
 +        response: Duration::from_secs(30),
@@ -772,11 +872,14 @@ index 0000000..2e7f20d
 +
 +fn say(alarm: &Alarm, addr: SocketAddr) -> Arc<Ticket> {
 +    let ticket = ticket();
-+    let _ = alarm.player.speak(
++    let spoken = alarm.player.speak(
 +        &[&format!("http://{addr}/announce/x.wav?token=t")],
 +        Order::now(),
 +        ticket.completion(),
 +    );
++    if spoken.is_ok() {
++        alarm.record.message();
++    }
 +    ticket
 +}
 +
@@ -923,7 +1026,14 @@ index 0000000..2e7f20d
 +    let heard = alarm.ear.melody(0);
 +    assert!(heard - stopped < Duration::from_secs(1));
 +    assert!(heard - due <= PASS_LIMIT);
-+    assert_eq!(speech.played(), Some(false));
++    while speech.played().is_none() && stopped.elapsed() < Duration::from_secs(5) {
++        pause(5);
++    }
++    assert_eq!(
++        speech.played(),
++        Some(false),
++        "the report of the stopped speech"
++    );
 +    assert!(alarm.timers.pass_due().is_some());
 +}
 +
@@ -968,7 +1078,7 @@ index 0000000..2e7f20d
 +    Chimed,
 +}
 +
-+fn trial(case: Case, delay: u64, shift: u64) -> (bool, Duration) {
++fn trial(case: Case, delay: u64, shift: u64) -> (bool, Duration, Duration) {
 +    let speech = engine(Duration::from_millis(delay), 300);
 +    let chime = engine(Duration::ZERO, 2500);
 +    let alarm = Alarm::new(vec![origin(speech.addr), origin(chime.addr)], patient());
@@ -1003,14 +1113,19 @@ index 0000000..2e7f20d
 +        pause(5);
 +    }
 +    if done.played() == Some(true) {
-+        return (true, Duration::ZERO);
++        return (true, Duration::ZERO, Duration::ZERO);
 +    }
 +    let heard = alarm.ear.melody(0);
 +    let held = match case {
 +        Case::After(_) => asked,
 +        Case::Chimed => alarm.ear.speech.lock().unwrap().expect("no chime"),
 +    };
-+    (false, heard.saturating_duration_since(held))
++    let (_, accepted) = alarm.record.accepted(0);
++    (
++        false,
++        heard.saturating_duration_since(held),
++        accepted.saturating_duration_since(held),
++    )
 +}
 +
 +fn table(name: &str, case: Case) {
@@ -1024,15 +1139,25 @@ index 0000000..2e7f20d
 +            .collect();
 +        let heard = results.iter().filter(|result| result.0).count();
 +        let latest = results.iter().map(|result| result.1).max().unwrap();
++        let accepted = results.iter().map(|result| result.2).max().unwrap();
++        let slowest = results.iter().max_by_key(|result| result.1).unwrap().2;
 +        eprintln!(
-+            "TABLE {name} | {delay} ms | heard {heard}/20 | alarm at most {} ms after H",
-+            latest.as_millis()
++            "TABLE {name} | {delay} ms | heard {heard}/20 | alarm at most {} ms after H, accepted at most {} ms after H",
++            latest.as_millis(),
++            accepted.as_millis()
 +        );
 +        if delay <= 1500 {
 +            assert_eq!(heard, 20, "{name} {delay}");
 +        } else {
 +            assert_eq!(heard, 0, "{name} {delay}");
-+            assert!(latest <= PASS_LIMIT, "{name}: {latest:?}");
++            assert!(
++                accepted <= PASS_LIMIT,
++                "{name}: accepted {accepted:?} after H"
++            );
++            assert!(
++                latest <= PASS_LIMIT,
++                "{name}: first block {latest:?} after H, its acceptance {slowest:?} after H"
++            );
 +        }
 +    }
 +}
@@ -1055,12 +1180,10 @@ index 0000000..2e7f20d
 +
 +fn rows_with_cues_and_with_messages_that_fail_do_not_add_up() {
 +    let source = hanging(false);
-+    let closed = TcpListener::bind("127.0.0.1:0").unwrap();
-+    let refused = closed.local_addr().unwrap();
-+    drop(closed);
++    let failing = closing();
 +    for (cued, addr, least) in [
 +        (true, source.addr, ALARM_WAIT - Duration::from_millis(100)),
-+        (false, refused, Duration::ZERO),
++        (false, failing.addr, Duration::ZERO),
 +    ] {
 +        for every in [500, 1500] {
 +            let alarm = Alarm::new(vec![origin(addr)], patient());
@@ -1071,7 +1194,10 @@ index 0000000..2e7f20d
 +                scope.spawn(|| {
 +                    while !over.load(Ordering::SeqCst) {
 +                        if cued {
-+                            let _ = Playback::announce(&*alarm.player, &url_of(addr), Order::now());
++                            let url = url_of(addr);
++                            if Playback::announce(&*alarm.player, &url, Order::now()).is_ok() {
++                                alarm.record.message();
++                            }
 +                        } else {
 +                            say(&alarm, addr);
 +                        }
@@ -1479,7 +1605,7 @@ index 0000000..2e7f20d
 +    side_by_side(&cases);
 +}
 diff --git a/agent/src/announce/deck.rs b/agent/src/announce/deck.rs
-index cd86b9e..49ee319 100644
+index cd86b9e0..49ee319d 100644
 --- a/agent/src/announce/deck.rs
 +++ b/agent/src/announce/deck.rs
 @@ -281,6 +281,7 @@ impl Reader {
@@ -1491,7 +1617,7 @@ index cd86b9e..49ee319 100644
              &self.entry.order,
          )
 diff --git a/agent/src/announce/deck_tests.rs b/agent/src/announce/deck_tests.rs
-index 244ec47..55323cc 100644
+index 244ec47f..55323ccb 100644
 --- a/agent/src/announce/deck_tests.rs
 +++ b/agent/src/announce/deck_tests.rs
 @@ -637,14 +637,18 @@ fn only_a_finished_timer_interrupts_media_and_the_media_goes_on_after_it() {
@@ -1543,7 +1669,7 @@ index 244ec47..55323cc 100644
              limit: RING_LIMIT,
          })
 diff --git a/agent/src/http_source.rs b/agent/src/http_source.rs
-index 64fb335..a619f34 100644
+index 64fb335c..a619f34b 100644
 --- a/agent/src/http_source.rs
 +++ b/agent/src/http_source.rs
 @@ -273,6 +273,13 @@ impl Limits {
@@ -1682,7 +1808,7 @@ index 64fb335..a619f34 100644
              &Order::now(),
          )
 diff --git a/agent/src/https_source.rs b/agent/src/https_source.rs
-index 3595053..b8cff08 100644
+index 35950535..b8cff088 100644
 --- a/agent/src/https_source.rs
 +++ b/agent/src/https_source.rs
 @@ -522,6 +522,11 @@ fn passing(error: &io::Error) -> bool {
@@ -1904,7 +2030,7 @@ index 3595053..b8cff08 100644
      fn a_ca_file_holds_readable_certificates_only() {
          let ca = authority(CA, AROUND_NOW);
 diff --git a/agent/src/main.rs b/agent/src/main.rs
-index 0cc571e..18b25f8 100644
+index 0cc571e4..18b25f80 100644
 --- a/agent/src/main.rs
 +++ b/agent/src/main.rs
 @@ -576,7 +576,7 @@ pub(crate) fn player_with_sink(
@@ -1951,7 +2077,7 @@ index 0cc571e..18b25f8 100644
      fn linux_snapshot() {
          let mem = "MemFree:  12 kB\nMemTotal:  512000 kB\nMemAvailable:  123456 kB\n";
 diff --git a/agent/src/speech.rs b/agent/src/speech.rs
-index 5c72ffb..9607a3e 100644
+index 5c72ffb6..9607a3e3 100644
 --- a/agent/src/speech.rs
 +++ b/agent/src/speech.rs
 @@ -15,6 +15,13 @@ pub trait Speaker: Send + Sync {
@@ -1969,7 +2095,7 @@ index 5c72ffb..9607a3e 100644
  
  pub struct Ticket {
 diff --git a/agent/src/timer_state.rs b/agent/src/timer_state.rs
-index 719c0ee..277505c 100644
+index 719c0ee3..277505c2 100644
 --- a/agent/src/timer_state.rs
 +++ b/agent/src/timer_state.rs
 @@ -859,6 +859,7 @@ mod tests {
@@ -1981,7 +2107,7 @@ index 719c0ee..277505c 100644
              limit: RING_LIMIT,
          })
 diff --git a/agent/src/timers.rs b/agent/src/timers.rs
-index 8dbca44..f153e8e 100644
+index 8dbca44f..f153e8e6 100644
 --- a/agent/src/timers.rs
 +++ b/agent/src/timers.rs
 @@ -28,6 +28,8 @@ const MAX_GONE: usize = 64;
@@ -2513,7 +2639,7 @@ index 8dbca44..f153e8e 100644
              limit: LIMIT,
          })
 diff --git a/agent/src/voice.rs b/agent/src/voice.rs
-index 83f8c79..6d1b913 100644
+index 83f8c79d..6d1b9131 100644
 --- a/agent/src/voice.rs
 +++ b/agent/src/voice.rs
 @@ -945,6 +945,11 @@ impl Voice {
@@ -2680,7 +2806,7 @@ index 83f8c79..6d1b913 100644
          #[derive(Default)]
 diff --git a/agent/src/voice/tests/answers/waiting.rs b/agent/src/voice/tests/answers/waiting.rs
 new file mode 100644
-index 0000000..526c48f
+index 00000000..526c48f1
 --- /dev/null
 +++ b/agent/src/voice/tests/answers/waiting.rs
 @@ -0,0 +1,810 @@
@@ -3495,7 +3621,7 @@ index 0000000..526c48f
 +    }
 +}
 diff --git a/docs/announcements.md b/docs/announcements.md
-index f3e4204..a53beb3 100644
+index f3e42040..a53beb3f 100644
 --- a/docs/announcements.md
 +++ b/docs/announcements.md
 @@ -79,7 +79,7 @@ The voice input has priority, so that the agent never plays into a listening mic
@@ -3542,7 +3668,7 @@ index f3e4204..a53beb3 100644
  - Ducking and a second stream at the same time. Plain media [pauses and continues](media-player.md) instead.
  - The `core` job in `voice-input.yml` runs `synthetic`, `announcements` and a separate `output-failure` build. The Core checks for spoken answers, DL2 conversion, media and HTTPS remain manual.
 diff --git a/docs/home-assistant.md b/docs/home-assistant.md
-index 9eabd67..aebb70a 100644
+index 9eabd672..aebb70a6 100644
 --- a/docs/home-assistant.md
 +++ b/docs/home-assistant.md
 @@ -25,7 +25,7 @@ These are the default build's service options.
@@ -3555,7 +3681,7 @@ index 9eabd67..aebb70a 100644
  | `--room-temperature` | none | calibration of the room temperature for this unit ([sensors-ha-entities.md](sensors-ha-entities.md#options)); needs `--sensors` |
  | `--proc` | `/proc` | where the room temperature gets the uptime and the playback state from, and `--diagnostics` the memory and the Wi-Fi signal (tests); needs `--sensors` or `--diagnostics` |
 diff --git a/docs/satellite.md b/docs/satellite.md
-index 5e9d762..f33261d 100644
+index 5e9d7628..f33261d4 100644
 --- a/docs/satellite.md
 +++ b/docs/satellite.md
 @@ -59,7 +59,7 @@ The feature `satellite-ring` (it implies `satellite` and the ring writer, not `u
@@ -3568,7 +3694,7 @@ index 5e9d762..f33261d 100644
  Nothing waits for the ring: audio and the mute path never depend on a transfer.
  
 diff --git a/docs/timers-alarms.md b/docs/timers-alarms.md
-index cb53a05..e790be6 100644
+index cb53a05a..e790be6d 100644
 --- a/docs/timers-alarms.md
 +++ b/docs/timers-alarms.md
 @@ -15,7 +15,9 @@ opendot-agent serve --encryption-key-file KEY --voice ul9 --timers /data/opendot
