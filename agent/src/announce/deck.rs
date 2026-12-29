@@ -9,7 +9,7 @@ use std::{
     collections::VecDeque,
     io::Read,
     sync::{
-        Arc, MutexGuard, OnceLock, PoisonError, TryLockError,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
     },
@@ -64,7 +64,15 @@ struct Entry {
     target: Target,
     order: Order,
     repeatable: bool,
-    unreached: Arc<AtomicBool>,
+    unreached: Arc<Mutex<Option<Notice>>>,
+}
+
+impl Entry {
+    fn noticed(&self) -> MutexGuard<'_, Option<Notice>> {
+        self.unreached
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 struct Session {
@@ -273,9 +281,9 @@ impl Reader {
         let _ = self.sender.send(last);
     }
 
-    fn unreached(&self) {
+    fn unreached(&self, notice: Option<Notice>) {
         if !self.cancel.load(Ordering::SeqCst) {
-            self.entry.unreached.store(true, Ordering::SeqCst);
+            *self.entry.noticed() = notice;
         }
     }
 
@@ -284,7 +292,7 @@ impl Reader {
             .entry
             .target
             .resolve(&self.cancel, &OnceLock::new())
-            .inspect_err(|_| self.unreached())?;
+            .inspect_err(|_| self.unreached(self.entry.target.missing()))?;
         let started = Instant::now();
         let limits = self.desk.limits;
         let late = started + limits.response;
@@ -297,7 +305,7 @@ impl Reader {
         )
         .map_err(|refusal| {
             if address.lost(refusal) {
-                self.unreached();
+                self.unreached(Some(Notice::NoHttps));
             }
             refusal.describe()
         })?;
@@ -329,6 +337,9 @@ impl Reader {
                 return Ok(());
             }
             if let Some(last) = last {
+                if last.is_ok() {
+                    decoder.source().delivered();
+                }
                 return last;
             }
             if started.elapsed() >= self.desk.pace.lifetime {
@@ -547,8 +558,8 @@ impl Runner {
                 }
                 Ending::Failed(reason) => {
                     eprintln!("media: ended (failed: {reason})");
-                    if entry.unreached.swap(false, Ordering::SeqCst) {
-                        self.shared.no_https();
+                    if let Some(notice) = entry.noticed().take() {
+                        self.shared.unplayed(notice);
                     }
                     self.failed(state, &cancel);
                 }

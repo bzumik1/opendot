@@ -59,7 +59,9 @@ FAILED = f"{CONNECTION}; HTTPS failed: "
 STILL = "; answers still work"
 NOTICE = "Not played: Home Assistant has no working HTTPS address"
 SAYS_WHY = "announce: not played, there is no working HTTPS address for it"
-TONE_SECONDS, MUSIC_SECONDS = 1.0, 60
+TONE_SECONDS, SONG_SECONDS, MUSIC_SECONDS = 1.0, 4.0, 60
+TONE_HERTZ, SONG_HERTZ = 440, 330
+SILENT_SECONDS = 14
 
 
 def usage(**flags):
@@ -199,8 +201,8 @@ class Front:
                             left -= len(data)
 
 
-def tone(seconds):
-    samples = (round(12_000 * math.sin(2 * math.pi * 440 * n / 16_000 + 0.5)) for n in range(int(seconds * 16_000)))
+def tone(seconds, hertz=TONE_HERTZ):
+    samples = (round(12_000 * math.sin(2 * math.pi * hertz * n / 16_000 + 0.5)) for n in range(int(seconds * 16_000)))
     body = io.BytesIO()
     with wave.open(body, "wb") as file:
         file.setnchannels(1)
@@ -212,7 +214,11 @@ def tone(seconds):
 
 class Sounds:
     def __init__(self):
-        files = {"/tone.wav": tone(TONE_SECONDS), "/music.wav": tone(MUSIC_SECONDS)}
+        files = {
+            "/tone.wav": tone(TONE_SECONDS),
+            "/song.wav": tone(SONG_SECONDS, SONG_HERTZ),
+            "/music.wav": tone(MUSIC_SECONDS),
+        }
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
@@ -303,10 +309,10 @@ class Bench:
             raise SystemExit(f"FAIL: {label}: Spoken answers is {expected!r} ({self.state(self.sensor)!r})") from None
         check(True, f"{label}: Spoken answers is {self.state(self.sensor)!r}")
 
-    async def ask(self):
+    async def ask(self, **plan):
         state = self.state(self.sensor)
         rate = RATES["https" if state == HTTPS else "connection"]
-        plan = early.Plan(script=early.SHORT, seconds=2, rate=rate)
+        plan = early.Plan(script=early.SHORT, seconds=2, rate=rate, **plan)
         await self.hass.services.async_call("tts", "clear_cache", {}, blocking=True)
         turn = self.model.turn = self.speech.turn = self.whole_speech.turn = await asyncio.to_thread(early.Turn, plan)
         await until(lambda: self.satellite.state == "idle", "the satellite is idle before the run", 10)
@@ -330,8 +336,8 @@ class Bench:
         )
         return result
 
-    async def not_played(self, label):
-        result = await self.ask()
+    async def not_played(self, label, **plan):
+        result = await self.ask(**plan)
         check(
             result.reports == [False] and not any(result.heard),
             f"{label}: exactly one finished message, not played and no sound ({result.reports}, {result.segments})",
@@ -373,6 +379,20 @@ class Bench:
             len(segments) == 1 + cue and abs(length - TONE_SECONDS) < 0.05,
             f"{label}: {'the cue, then ' if cue else ''}one sound, whole ({len(segments)} segments, {length:.3f} s of {TONE_SECONDS} s)",
         )
+
+    async def ends_with_the_tone(self, mark, label):
+        begin, rate, channels = audio.segments(self.agent.lines[:mark])[-1]
+        begin = max(begin, self.player.capture.size - 6 * rate * channels * 2)
+        samples = (await self.player.capture.aread(begin - begin % (2 * channels)))[::channels]
+        last = next((index for index in range(len(samples) - 1, -1, -1) if samples[index]), 0)
+        size, pieces = rate // 20, 0
+        while (last + 1) >= size * (pieces + 1):
+            piece = samples[last + 1 - size * (pieces + 1) : last + 1 - size * pieces]
+            crossings = sum((left < 0) != (right < 0) for left, right in zip(piece, piece[1:]))
+            if abs(crossings - TONE_HERTZ / 10) > 2:
+                break
+            pieces += 1
+        check(abs(pieces / 20 - TONE_SECONDS) <= 0.1, f"{label}: whole ({pieces / 20:.2f} s of {TONE_SECONDS} s)")
 
     async def agent_timers(self):
         mark = self.agent.mark()
@@ -596,6 +616,51 @@ async def backoff(bench, good):
     await bench.played("after the three failures")
 
 
+async def slow_or_broken_speech(bench, good):
+    outages = len(bench.outages)
+    for label, plan in (
+        ("a speech engine that fails", {"fails_after": 0}),
+        ("a speech engine that stays silent", {"first": SILENT_SECONDS}),
+    ):
+        await bench.shows(HTTPS, f"{label}: before")
+        requests = good.requests
+        await bench.not_played(label, **plan)
+        check(good.requests > requests, f"{label}: the answer was asked for over HTTPS")
+        await asyncio.sleep(3)
+        check(bench.state(bench.sensor) == HTTPS, f"{label}: the answers stay over HTTPS")
+        check(len(bench.outages) == outages, f"{label}: no reconnection")
+        await bench.played(f"{label}: the next answer")
+
+
+async def queued_media(bench, good, sounds):
+    label = "media that waits in the queue while HTTPS breaks"
+    mark, size = bench.agent.mark(), bench.player.capture.size
+    await bench.player.play(sounds.url("song.wav"), announce=None)
+    await bench.player.call(
+        "play_media", media_content_id=sounds.url("tone.wav"), media_content_type="music", enqueue="add"
+    )
+    await bench.agent.wait_for(mark, "media: first block", 30)
+    await until(lambda: bench.player.capture.size > size + 50_000, f"{label}: the first one sounds", 20)
+    await bench.player.call("media_pause")
+    await until(lambda: bench.state(bench.player.entity_id) == "paused", f"{label}: paused", 10)
+    outages = len(bench.outages)
+    good.mode = "break-before"
+    result = await bench.ask()
+    good.mode = "ok"
+    check(result.reports == [False], f"{label}: the answer is not played ({result.reports})")
+    await bench.shows(FAILED, f"{label}: HTTPS is left", prefix=True)
+    check(len(bench.outages) == outages + 1, f"{label}: one reconnection ({len(bench.outages) - outages})")
+    again, requests = bench.agent.mark(), good.requests
+    await bench.player.call("media_play")
+    await until(
+        lambda: len(bench.agent.since(again, "media: ended (finished)")) == 2, f"{label}: both play to their end", 40
+    )
+    await asyncio.sleep(0.5)
+    check(good.requests == requests + 1, f"{label}: the second one is asked for after the reconnection")
+    await bench.ends_with_the_tone(bench.agent.mark(), f"{label}: the second one")
+    await bench.notice_is("none", label)
+
+
 async def paused_media(bench, good, sounds):
     label = "HTTPS that breaks while media is paused"
     await bench.played(f"{label}: before")
@@ -687,7 +752,10 @@ async def scenario(hass, binary, key_file, key, wrong_key, repeat):
         else:
             await choice(bench, fronts, key, wrong_key)
             await announcements(bench, fronts, sounds)
+            await slow_or_broken_speech(bench, fronts[0])
             await backoff(bench, fronts[0])
+            await queued_media(bench, fronts[0], sounds)
+            await bench.shows(HTTPS, "after the queued media", seconds=PAUSE_SECONDS * 2 + 30)
             await paused_media(bench, fronts[0], sounds)
     finally:
         await asyncio.sleep(1)

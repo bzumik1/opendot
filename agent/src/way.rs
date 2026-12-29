@@ -1,6 +1,7 @@
 use crate::{
     http_source::{Limits, MAX_URL_BYTES, Origin, Refusal, clean_path, under},
     https_source::{Fault, Site, Stream, Trust},
+    output::Notice,
     proto::Message,
     session_time::Clock,
 };
@@ -213,7 +214,11 @@ impl State {
     }
 
     fn hint(&mut self, url: &str) -> bool {
-        let open = self.named == Named::Nothing || matches!(self.check, Check::Refused(_));
+        let open = match self.check {
+            Check::Refused(Reason::NoHttps) | Check::Passed => false,
+            Check::Refused(_) => self.origins.is_empty(),
+            Check::Pending => self.named == Named::Nothing,
+        };
         match named_under(url, &PROXY_PATHS) {
             Some(named @ Named::Secure(_)) if open => self.adopt(named),
             _ => false,
@@ -247,8 +252,13 @@ impl State {
         }
     }
 
-    fn delivered(&mut self, generation: u64) {
-        if generation == self.generation {
+    fn open_clock(&self) -> Option<&Arc<Clock>> {
+        self.clock.as_ref().filter(|clock| !clock.is_closed())
+    }
+
+    fn delivered(&mut self, generation: u64, speech: bool) {
+        let proves = speech || self.failed != Some(Reason::NotDelivered);
+        if generation == self.generation && proves {
             self.failures = 0;
         }
     }
@@ -326,23 +336,29 @@ pub struct Watch {
 impl Watch {
     pub fn report(&self, refusal: Refusal, reading: bool) {
         let counts = match refusal {
-            Refusal::Cancelled | Refusal::NotApproved => false,
+            Refusal::Cancelled | Refusal::NotApproved | Refusal::Disconnected => false,
             Refusal::Connect | Refusal::Tls(_) => true,
             Refusal::Io => self.speech || !reading,
             Refusal::ResponseTimeout | Refusal::Stalled | Refusal::Status(500) => false,
             Refusal::BadResponse | Refusal::Redirect | Refusal::Status(_) => self.speech,
         };
+        let reason = match refusal {
+            Refusal::Io if self.speech => Reason::NotDelivered,
+            _ => refusal.into(),
+        };
         if counts && let Some(chooser) = self.chooser.upgrade() {
-            chooser.lost(self.generation, refusal.into());
+            chooser.lost(self.generation, reason);
         }
     }
 
     pub fn delivered(&self) {
-        if self.speech
-            && let Some(chooser) = self.chooser.upgrade()
-        {
-            chooser.lock().delivered(self.generation);
+        if let Some(chooser) = self.chooser.upgrade() {
+            chooser.lock().delivered(self.generation, self.speech);
         }
+    }
+
+    pub fn clock(&self) -> Option<Arc<Clock>> {
+        self.chooser.upgrade()?.lock().open_clock().cloned()
     }
 }
 
@@ -539,6 +555,15 @@ impl Chooser {
         self.lock().awaits(url)
     }
 
+    pub fn missing(&self, url: &str) -> Option<Notice> {
+        let state = self.lock();
+        if state.awaits(url) {
+            Some(Notice::Checking)
+        } else {
+            state.origins.is_empty().then_some(Notice::NoHttps)
+        }
+    }
+
     pub fn settled(
         &self,
         url: &str,
@@ -548,7 +573,8 @@ impl Chooser {
         let mut state = self.lock();
         while state.awaits(url) {
             let left = until.saturating_duration_since(Instant::now());
-            if left.is_zero() || cancel.load(Ordering::SeqCst) {
+            let over = left.is_zero() || state.open_clock().is_none();
+            if over || cancel.load(Ordering::SeqCst) {
                 break;
             }
             state = self
@@ -771,8 +797,20 @@ impl Chooser {
     pub(crate) fn unchecked(url: &str) -> Arc<Self> {
         let trust = crate::https_source::tests::usual_trust();
         let chooser = Self::new(false, trust, CHECK_INTERVAL, PAUSE);
+        chooser.attend(&crate::session_time::tests::answering(
+            crate::session_time::tests::NOW,
+        ));
         chooser.learn(url);
         chooser
+    }
+
+    pub(crate) fn fail(&self, reason: Reason) {
+        let generation = self.lock().generation;
+        self.lost(generation, reason);
+    }
+
+    pub(crate) fn failures(&self) -> u32 {
+        self.lock().failures
     }
 
     pub(crate) fn finish_check(self: &Arc<Self>, addr: Option<SocketAddr>) {
@@ -801,7 +839,7 @@ mod tests {
         session_time::tests::{NOW, answering},
         speech::{Completion, Speaker},
         voice::{
-            ANNOUNCE_REQUEST, RESPONSE_FINISHED, Voice,
+            ANNOUNCE_REQUEST, Mute, RESPONSE_FINISHED, Refused, Voice,
             tests::{subscribe, sync},
         },
     };
@@ -1269,9 +1307,11 @@ mod tests {
         sync(&mut client);
         assert!(voice.status().subscribed);
 
+        voice.set_mute(Mute::Off);
         output.set_activity(Activity::Paused);
         assert!(client.receive().is_none());
         assert!(!voice.status().subscribed);
+        assert!(matches!(voice.start(20), Err(Refused::NoClient)));
         assert_eq!(output.activity(), Activity::Paused);
         let (_client, speaker) = satellite(addr);
         assert!(speaker);
@@ -1472,6 +1512,7 @@ mod tests {
         for (refusal, reading, speech, media) in [
             (Refusal::Cancelled, false, false, false),
             (Refusal::NotApproved, false, false, false),
+            (Refusal::Disconnected, false, false, false),
             (Refusal::Connect, false, true, true),
             (Refusal::Tls(Fault::Expired), false, true, true),
             (Refusal::Tls(Fault::Handshake), true, true, true),
@@ -1530,10 +1571,10 @@ mod tests {
         lost(&mut state, 2000);
         back(&mut state, 2000 + 2400);
         let generation = state.generation;
-        state.delivered(generation.wrapping_sub(1));
+        state.delivered(generation.wrapping_sub(1), true);
         lost(&mut state, 5000);
         back(&mut state, 5000 + 4800);
-        state.delivered(generation);
+        state.delivered(generation, true);
         lost(&mut state, 10_000);
         back(&mut state, 10_000 + 600);
         lost(&mut state, 11_000);
@@ -1542,6 +1583,50 @@ mod tests {
         passes(&mut state);
         lost(&mut state, 20_000);
         back(&mut state, 20_000 + 600);
+    }
+
+    #[test]
+    fn media_that_plays_does_not_prove_that_answers_arrive() {
+        for (reason, speech, left) in [
+            (Reason::Unreachable, false, 0),
+            (Reason::Unreachable, true, 0),
+            (Reason::NotDelivered, false, 1),
+            (Reason::NotDelivered, true, 0),
+        ] {
+            let mut state = State::new(false, PAUSE);
+            state.learn(FIRST);
+            passes(&mut state);
+            let generation = state.generation;
+            assert!(state.lost(generation, reason, Instant::now()));
+            state.delivered(generation, speech);
+            assert_eq!(state.failures, left, "{reason:?} {speech}");
+        }
+        for (speech, reason) in [(true, Reason::NotDelivered), (false, Reason::Unreachable)] {
+            let chooser = chooser(false);
+            chooser.learn(FIRST);
+            let watch = Watch {
+                chooser: Arc::downgrade(&chooser),
+                generation: chooser.lock().generation,
+                speech,
+            };
+            watch.report(Refusal::Io, false);
+            assert_eq!(chooser.lock().failed, Some(reason));
+        }
+    }
+
+    #[test]
+    fn what_is_missing_has_a_name() {
+        const MEDIA: &str = "https://ha.example:8123/api/esphome/ffmpeg_proxy/a/b.wav?token=t";
+        let chooser = chooser(false);
+        assert_eq!(chooser.missing(MEDIA), Some(Notice::NoHttps));
+        chooser.learn(FIRST);
+        assert_eq!(chooser.missing(MEDIA), Some(Notice::Checking));
+        assert_eq!(chooser.missing(OTHER), Some(Notice::NoHttps));
+        let generation = chooser.lock().generation;
+        chooser.checked(generation, Err(Reason::Untrusted));
+        assert_eq!(chooser.missing(MEDIA), Some(Notice::NoHttps));
+        chooser.checked(generation, Ok(SocketAddr::from(([192, 0, 2, 7], 8123))));
+        assert_eq!(chooser.missing(OTHER), None);
     }
 
     #[test]
@@ -1588,8 +1673,18 @@ mod tests {
 
         let mut state = State::new(false, PAUSE);
         assert!(state.learn(PLAIN));
-        assert!(state.hint(FIRST));
-        assert!(state.check == Check::Pending);
+        assert!(!state.hint(MEDIA));
+        assert!(state.check == Check::Refused(Reason::NoHttps));
+
+        let chooser = chooser(false);
+        chooser.learn(FIRST);
+        let generation = chooser.lock().generation;
+        chooser.checked(generation, Ok(SocketAddr::from(([192, 0, 2, 7], 8123))));
+        chooser.lock().serving(Way::Https, Instant::now());
+        chooser.checked(generation, Err(Reason::Unreachable));
+        assert!(!chooser.lock().hint(AWAY));
+        chooser.lock().serving(Way::Connection, Instant::now());
+        assert!(chooser.lock().hint(AWAY));
     }
 
     #[test]
@@ -1632,6 +1727,18 @@ mod tests {
         }
         let soon = |millis| Instant::now() + Duration::from_millis(millis);
         let running = AtomicBool::new(false);
+        let started = Instant::now();
+        assert!(chooser.settled(FIRST, &running, soon(30_000)).is_none());
+        let clock = answering(NOW);
+        chooser.attend(&clock);
+        let closer = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(50));
+            clock.close();
+        });
+        assert!(chooser.settled(FIRST, &running, soon(30_000)).is_none());
+        assert!(started.elapsed() < Duration::from_secs(2));
+        closer.join().unwrap();
+        chooser.attend(&answering(NOW));
 
         let started = Instant::now();
         assert!(chooser.settled(FIRST, &running, soon(150)).is_none());

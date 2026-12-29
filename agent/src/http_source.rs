@@ -254,6 +254,8 @@ pub enum Refusal {
     Cancelled,
     Io,
     #[cfg(feature = "announce-https")]
+    Disconnected,
+    #[cfg(feature = "announce-https")]
     Tls(Fault),
 }
 
@@ -269,6 +271,8 @@ impl Refusal {
             Self::Status(code) => format!("HTTP status {code}"),
             Self::Cancelled => "cancelled".into(),
             Self::Io => "connection failed".into(),
+            #[cfg(feature = "announce-https")]
+            Self::Disconnected => "Home Assistant is not connected".into(),
             #[cfg(feature = "announce-https")]
             Self::Tls(fault) => fault.describe().into(),
         }
@@ -351,9 +355,15 @@ impl Transport {
     ) -> Result<Self, Refusal> {
         #[cfg(feature = "announce-https")]
         if let Some(identity) = &origin.identity {
-            let clock = order.clock.as_ref().ok_or(Fault::NoTime)?;
+            let attended = || origin.watch.as_ref().and_then(Watch::clock);
+            let clock = order.clock.clone().filter(|clock| !clock.is_closed());
+            let clock = clock
+                .or_else(attended)
+                .or_else(|| order.clock.clone())
+                .ok_or(Fault::NoTime)?;
             let sample = clock.sample(cancel).map_err(|missing| match missing {
                 Missing::Cancelled => Refusal::Cancelled,
+                Missing::Unanswered if clock.is_closed() => Refusal::Disconnected,
                 Missing::Unanswered => Fault::NoTime.into(),
                 Missing::Invalid => Fault::BadTime.into(),
             })?;
@@ -516,8 +526,8 @@ impl Body {
         self.wire.deadline_kind = late;
     }
 
-    #[cfg(feature = "announce-https")]
     pub fn delivered(&self) {
+        #[cfg(feature = "announce-https")]
         if let Some(watch) = &self.watch {
             watch.delivered();
         }

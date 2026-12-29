@@ -1040,7 +1040,7 @@ impl<'a> Connection<'a> {
                 if let Some(link) = &self.voice {
                     let key = fnv1_hash(output::OBJECT_ID);
                     if let Some(url) = output::commanded_url(key, &frame.payload) {
-                        link.voice.hint(link.id, &url);
+                        link.voice.hint(link.id, &url, link.clock.as_ref());
                     }
                 }
                 if let Some(link) = &mut self.output {

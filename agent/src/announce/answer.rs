@@ -247,7 +247,6 @@ impl Reader {
             }
         }
         if heard {
-            #[cfg(feature = "announce-https")]
             decoder.source().delivered();
             Ok(())
         } else {

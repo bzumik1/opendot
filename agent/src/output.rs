@@ -170,6 +170,8 @@ pub enum Notice {
     #[default]
     None,
     NoHttps,
+    #[cfg(feature = "announce-https")]
+    Checking,
     NotWav,
 }
 
@@ -178,6 +180,10 @@ impl Notice {
         match self {
             Self::None => "none",
             Self::NoHttps => "Not played: Home Assistant has no working HTTPS address",
+            #[cfg(feature = "announce-https")]
+            Self::Checking => {
+                "Not played: the HTTPS address of Home Assistant was still being checked, try again"
+            }
             Self::NotWav => {
                 "Not played: the announcement was not WAV audio, talk to the speaker once and try again"
             }

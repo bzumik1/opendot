@@ -1385,8 +1385,11 @@ impl Voice {
     }
 
     #[cfg(feature = "announce-https")]
-    pub fn hint(&self, id: u64, url: &str) {
+    pub fn hint(&self, id: u64, url: &str, clock: Option<&Arc<Clock>>) {
         if let Some(chooser) = self.chooser.get().filter(|_| self.owns(id)) {
+            if let Some(clock) = clock {
+                chooser.attend(clock);
+            }
             chooser.hint(url);
         }
     }
@@ -1660,7 +1663,7 @@ impl Voice {
         let (urls, conversation) = announcement(payload)?;
         #[cfg(feature = "announce-https")]
         for url in &urls {
-            self.hint(id, url);
+            self.hint(id, url, order.clock.as_ref());
         }
         let Some(speaker) = self.speaker.get() else {
             return Ok(None);
