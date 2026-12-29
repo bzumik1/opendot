@@ -17,7 +17,7 @@ Would noise reduction or automatic gain control in front of the wake word model 
 ## Short answer
 
 - **Wake word:** several noise reductions find more wake words in noise. Lowering the model's threshold also finds more, and costs nothing to run. Which of the two is better at the same number of false alarms is open, because false alarms were not measured.
-- **Commands:** none of the 13 settings scored reaches the goal of 10 % fewer word errors in noise. All 13 make more errors when the recogniser hears a fixed window.
+- **Commands:** none of the 13 settings with complete results reaches the goal of 10 % fewer word errors in noise. All 13 make more errors when the recogniser hears a fixed window.
 - **Choice:** both stay off.
 
 ## Method
@@ -44,7 +44,7 @@ Compared were a high-pass, a fixed gain, a classical noise reduction and gain co
 | [RNNoise](https://gitlab.xiph.org/xiph/rnnoise) | commit `70f1d256` | BSD-3-Clause |
 | [GTCRN](https://github.com/Xiaobin-Rong/gtcrn), streaming | commit `502ebfab` | MIT |
 
-A figure in dB after a name is the strongest reduction that setting allows.
+For noise reduction, the figure in dB gives the maximum attenuation. For fixed gain, it gives the amplification.
 
 ## Wake words
 
@@ -84,7 +84,7 @@ The next table is a selection. SpeexDSP at −6 dB with gain control and WebRTC 
 - **SpeexDSP, WebRTC and GTCRN find more wake words in noise**, and at their stronger settings more than the own stage does.
 - **The threshold matters as much.** Raw at 0.83 finds 66.2 % in noise, more than every setting at 0.97. At the same threshold of 0.83, WebRTC high finds 72.7 %, more than raw. Both a lower threshold and a noise reduction may cost false alarms, and neither cost was measured, so the comparison at equal false alarms is open.
 - **Much of the gain overlaps.** SpeexDSP at −18 dB finds 69 words at 0.97 that raw misses there; raw finds 59 of them at 0.83. For WebRTC high it is 49 of 59.
-- **A fixed gain does not help.** That holds for a fixed gain only. SpeexDSP's own gain control raises the words found in quiet at 0.97 from 63.5 to 74.5 % at −12 dB and from 64.0 to 71.5 % at −18 dB.
+- **Fixed gain did not improve wake word detection across the three noise classes at either threshold.** SpeexDSP's own gain control raises the words found in quiet at 0.97 from 63.5 to 74.5 % at −12 dB and from 64.0 to 71.5 % at −18 dB.
 - **Speech below the noise stays lost.** In the 253 scenes with a signal-to-noise ratio below 0 dB raw finds 3.2 % at 0.97, and no method finds more than 7.9 %.
 - **RNNoise loses words** in quiet, beside a television and beside a second voice. GTCRN loses 5.0 points in quiet and 9.0 beside a second voice at 0.83.
 
@@ -154,12 +154,12 @@ A comparison beside a stock Echo Dot 5 was planned and has not been run. This pa
 
 ## Later screening
 
-Two independent reviews of these results settled what may follow. Nothing of it has started.
+Two independent reviews of these results decided on 29 December 2026 what may follow. The screening has not started.
 
-- **One limit changes, for one signal.** The limit on lost speech no longer applies to a signal that only the wake word model hears. It stays wherever a recogniser or a person hears the sound. This was decided after the results were known, so the choice above stands as made under the old limits, and only new sound can answer the new question.
+- **One limit is dropped, for one signal.** The limit on lost speech no longer applies to a signal heard by the wake word model alone. It still applies wherever a recogniser or a person hears the sound. This was decided after the results on this page were known. The verdict "off" from this simulation therefore stands, and only new sound can answer the new question.
 - **When:** after the echo canceller is merged.
 - **What:** a short screening of WebRTC high and SpeexDSP at −18 dB against only lowering the threshold, all at equal false alarms. The own stage is not developed further.
-- **How much sound:** a limit of 0.10 false alarms per hour cannot be shown with 24 h. For a one-sided 95 % bound at that limit, no false alarm at all needs about 30 h and three need about 78 h. 24 h without any gives a bound of 0.125 per hour.
+- **How much sound:** Even with no false alarms in 24 h, the one-sided 95 % Poisson upper bound is 0.125 per hour. This cannot establish a limit of 0.10 per hour.
 - **End:** without a gain over the lower threshold the question is closed.
 
 ## What is not shown
