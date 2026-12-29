@@ -976,6 +976,7 @@ impl Task {
             &target.origin,
             &target.path,
             self.limits,
+            Some(late),
             cancel,
             &self.order,
         )
@@ -989,6 +990,9 @@ impl Task {
             .map_err(|e| failed(DecodeError::Io(e)))?
             .ok_or("no audio in the stream")?
             .to_vec();
+        if Instant::now() >= late {
+            return Err(Refusal::ResponseTimeout.describe());
+        }
         decoder.source().stalls_after(self.limits.stall);
         self.job.silent_since(None);
         report.first_block = Some(self.order.received.elapsed());

@@ -560,6 +560,7 @@ pub fn fetch(
     origin: &Origin,
     target: &str,
     limits: Limits,
+    late: Option<Instant>,
     cancel: Arc<AtomicBool>,
     order: &Order,
 ) -> Result<Body, Refusal> {
@@ -580,7 +581,7 @@ pub fn fetch(
         stream,
         cancel,
         stall: limits.response,
-        deadline: Some(started + limits.response),
+        deadline: Some(late.unwrap_or(started + limits.response)),
         deadline_kind: Refusal::ResponseTimeout,
         buffer: Box::new([0; 1024]),
         start: 0,
@@ -869,6 +870,7 @@ pub mod tests {
             &origin(addr),
             "/announce/a.wav",
             limits,
+            None,
             Arc::new(AtomicBool::new(false)),
             &Order::now(),
         )?;
@@ -1080,6 +1082,7 @@ pub mod tests {
             &origin(script.addr),
             "/announce/a.wav",
             limits,
+            None,
             Arc::clone(&cancel),
             &Order::now(),
         )
@@ -1130,6 +1133,7 @@ pub mod tests {
                 &origin(addr),
                 "/announce/a.wav",
                 patient,
+                None,
                 stop,
                 &Order::now(),
             )
@@ -1297,6 +1301,7 @@ pub mod tests {
             &origin(addr),
             "/announce/a.wav",
             limits,
+            None,
             Arc::new(AtomicBool::new(false)),
             &Order::now(),
         )
@@ -1519,6 +1524,7 @@ pub mod tests {
             &foreign,
             "/announce/a.wav",
             quick(),
+            None,
             Arc::new(AtomicBool::new(false)),
             &Order::now(),
         )
@@ -1547,6 +1553,7 @@ pub mod tests {
             &foreign,
             "/announce/a.wav",
             quick(),
+            None,
             Arc::new(AtomicBool::new(false)),
             &Order::now(),
         )
@@ -1570,6 +1577,7 @@ pub mod tests {
             &origin(listener.local_addr().unwrap()),
             "/announce/a.wav",
             quick(),
+            None,
             Arc::new(AtomicBool::new(true)),
             &Order::now(),
         )
