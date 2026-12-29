@@ -268,14 +268,17 @@ There is no NTP, Bluetooth stack or audio daemon. The update programs are in the
 
 `S41wifi` measures its waits for `wlan0` and for the association on `/proc/uptime` and looks every 100 ms for the first 20 s, then once a second. `tools/test-wifi-start.sh` measures them with stubbed Wi-Fi tools.
 
-**Hidden networks.** A hidden access point is found only by a search that carries the name of its network (`scan_ssid=1`), and every such search tells whoever listens which network the Echo looks for. `S41wifi` therefore starts `wpa_supplicant` with the configuration as it is. If nothing is associated after 8 s, it sets `scan_ssid=1` on every network block that has no `scan_ssid` of its own, in the running `wpa_supplicant` and in `/run/wifi/wpa_supplicant.conf`, and asks for one scan.
+**Hidden networks.** A hidden access point is found only by a search that carries the name of its network (`scan_ssid=1`), and every such search tells whoever listens which network the Echo looks for. `S41wifi` therefore starts `wpa_supplicant` with the configuration as it is. If nothing is associated after 8 s, it sets `scan_ssid=1` on every network block that has no `scan_ssid` of its own, in the running `wpa_supplicant` and in `/run/wifi/wpa_supplicant.conf`, and sends nothing else: the next periodic search carries the names, up to one period later. A `scan` command here would replace the timer of that search, and `wpa_supplicant` does not repeat a refused `scan`, so one refusal by the driver would end all searching.
 
-The Echo sends the name of a network:
+If the Echo is connected only to a network of `fallback.conf` 8 s after the address, so that a hidden network of the configuration could be left behind a visible one, the same is set and one `scan` is sent. The connection stays unless a network with a higher priority answers. If one does and the Echo moves to it within 30 s, `S41wifi` releases the DHCP lease and asks for a new one. A later move gets its new address from the [recovery service](wifi-recovery.md).
+
+What this costs in privacy. The Echo sends the name of a network:
 
 - from the first search, if its block says `scan_ssid=1`, which also saves the 8 s on a hidden network;
-- from 8 s after the start, if no network was found by then. This also happens to a visible network when the router is off or out of range at the start. It stays so until Wi-Fi is restarted or the Echo reboots, and a `wpa_supplicant` restarted by the [recovery service](wifi-recovery.md) reads the same file;
-- once, 8 s after the address, if the Echo is then connected only to a network of `fallback.conf`, so that a hidden network of the configuration is not left behind a visible one. The working connection stays unless a network with a higher priority answers;
-- never for a block with `scan_ssid=0`, and never because of a loss after a normal connection.
+- from 8 s after the start, if nothing is associated by then: the router is off or out of range, the key is wrong, or the join is slow and fails. The names of visible networks are sent too, those of `fallback.conf` included;
+- from the move of a fallback-only start described above.
+
+In the last two cases `scan_ssid=1` stays set until Wi-Fi is restarted or the Echo reboots. Every later search, also the searches after a loss of the connection, sends the names, and a `wpa_supplicant` restarted by the recovery service reads the same file. A block with `scan_ssid=0` is never asked for by name. An Echo that associates within 8 s and is not on a fallback network sends no name it was not told to send.
 
 The stored profiles are not changed. One scan carries few names (MT7663 takes four, one of them the empty one), so more than three networks are asked for in turns.
 

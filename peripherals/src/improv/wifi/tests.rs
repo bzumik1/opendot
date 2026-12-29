@@ -457,6 +457,12 @@ fn search(script: &mut Script, statuses: &[(u64, &str)]) -> io::Result<()> {
 
 #[test]
 fn a_network_not_seen_for_eight_seconds_is_asked_for_by_name_once() {
+    let mut early = Script(VecDeque::new());
+    search(
+        &mut early,
+        &[(0, DISCONNECTED), (7, "wpa_state=SCANNING\n")],
+    )
+    .unwrap();
     let mut script = Script(VecDeque::from([
         ("SET_NETWORK 3 scan_ssid 1", Some(OK.to_vec())),
         ("SELECT_NETWORK 3", Some(OK.to_vec())),

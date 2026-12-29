@@ -37,6 +37,7 @@ wifi_case() {
 		-e "s|/proc/idme|$WORK/conf/none|g" \
 		-e "s|/sys/firmware/devicetree|$WORK/conf/none|g" \
 		-e "s|/proc/uptime|$WORK/conf/uptime|g" \
+		-e 's|"/proc/$pid/cmdline"|"conf-proc/$pid"|g' \
 		-e "s|/dev/kmsg|/dev/null|g" "$BOARD/rootfs-overlay/etc/init.d/S41wifi" > "$WORK/conf/lib"
 	echo "100.00 100.00" > "$WORK/conf/uptime"
 	cat > "$WORK/conf/bin/wpa_supplicant" << EOF
@@ -61,6 +62,8 @@ if [ "\$1" = status ]; then
 	cat "$WORK/conf/status"
 else
 	echo "\$*" >> "$WORK/conf/cli"
+	cat "$WORK/conf/uptime" >> "$WORK/conf/times"
+	[ "\$1" = set_network ] || [ ! -e "$WORK/conf/next" ] || mv "$WORK/conf/next" "$WORK/conf/status"
 	echo OK
 fi
 EOF
@@ -72,6 +75,7 @@ sleep() {
 	case \$1 in 0.1) up=\$((up + 10)) ;; *) up=\$((up + \$1 * 100)) ;; esac
 	echo "\$((up / 100)).\$((up / 10 % 10))\$((up % 10)) 0" > "$WORK/conf/uptime"
 }
+kill() { echo "kill \$*" >> "$WORK/conf/cli"; }
 EOF
 	chmod 0755 "$WORK/conf/bin"/*
 	main=$WORK/conf/etc/wpa_supplicant.conf
@@ -251,8 +255,12 @@ probe_tests() {
 	check "$awk_name: nothing is asked for by name while a network connects" "$(asked "$awk_dir")" ""
 
 	echo wpa_state=SCANNING > "$WORK/conf/status"
-	check "$awk_name: without a network every block that does not say is asked for by name" "$(asked "$awk_dir")" "set_network 0 scan_ssid 1
-scan"
+	: > "$WORK/conf/times"
+	echo "100.00 100.00" > "$WORK/conf/uptime"
+	check "$awk_name: without a network every block that does not say is asked for by name, and no search is forced" "$(asked "$awk_dir")" "set_network 0 scan_ssid 1"
+	check "$awk_name: the name is not asked for before 8 s" "$(head -n 1 "$WORK/conf/times" | cut -d. -f1)" 108
+	check "$awk_name: the runtime file is replaced and stays private" \
+		"$(ls -l "$WORK/conf/run/wpa_supplicant.conf" | cut -c1-10) $(find "$WORK/conf/run" -name '*.new' | wc -l | tr -d ' ')" "-rw------- 0"
 	check "$awk_name: the runtime file says the same and keeps explicit choices" "$(cat "$WORK/conf/run/wpa_supplicant.conf")" "$HEAD
 network={
 	ssid=\"new\"
@@ -276,8 +284,7 @@ network={
 	printf 'network={\n\tssid="new"\n}\n' > "$main"
 	printf 'network={\n\tssid="adhoc"\n\tmode=1\n}\nnetwork={\n\tssid="old"\n}\n' > "$kept"
 	check "$awk_name: fallback networks are asked for by their number in the runtime file" "$(asked "$awk_dir")" "set_network 0 scan_ssid 1
-set_network 1 scan_ssid 1
-scan"
+set_network 1 scan_ssid 1"
 	check "$awk_name: a fallback network gets the name search and keeps its priority" "$(cat "$WORK/conf/run/wpa_supplicant.conf")" "$HEAD
 network={
 	ssid=\"new\"
@@ -290,9 +297,25 @@ network={
 }"
 
 	printf 'id=1\nwpa_state=COMPLETED\n' > "$WORK/conf/status"
-	check "$awk_name: on a fallback network only, the configured one is asked for once" "$(asked "$awk_dir")" "set_network 0 scan_ssid 1
+	check "$awk_name: on a fallback network, the configured one is asked for and one search is sent" "$(asked "$awk_dir")" "set_network 0 scan_ssid 1
 set_network 1 scan_ssid 1
 scan"
+
+	mkdir -p "$WORK/conf/conf-proc"
+	echo udhcpc > "$WORK/conf/conf-proc/4242"
+	echo 4242 > "$WORK/conf/run/udhcpc.pid"
+	printf 'id=0\nwpa_state=COMPLETED\n' > "$WORK/conf/next"
+	check "$awk_name: a move to the configured network asks for a new address" "$(asked "$awk_dir")" "set_network 0 scan_ssid 1
+set_network 1 scan_ssid 1
+scan
+kill -USR2 4242
+kill -USR1 4242"
+	rm -f "$WORK/conf/run/udhcpc.pid"
+
+	echo wpa_state=SCANNING > "$WORK/conf/status"
+	echo 'ssid="old"' > "$WORK/conf/reject"
+	check "$awk_name: refused fallback networks are not asked for" "$(asked "$awk_dir")" "set_network 0 scan_ssid 1"
+	rm -f "$WORK/conf/reject"
 
 	printf 'id=0\nwpa_state=COMPLETED\n' > "$WORK/conf/status"
 	check "$awk_name: on the configured network, a fallback file changes nothing" "$(asked "$awk_dir")" ""
