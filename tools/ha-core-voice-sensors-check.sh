@@ -30,7 +30,7 @@ name=opendot-ha-voice-sensors-$$
 trap 'exit 130' INT TERM
 
 docker run --rm --init --pull never --name "$name" \
-	--network none --read-only --cap-drop ALL --security-opt no-new-privileges \
+	--network none --read-only --cap-drop ALL --cap-add SYS_PTRACE --security-opt no-new-privileges \
 	--tmpfs /tmp:mode=1777,size=256m --tmpfs /sys:ro,size=4k \
 	--mount "type=bind,src=$agent,dst=/agent,readonly" \
 	--mount "type=bind,src=$tools,dst=/tools,readonly" \

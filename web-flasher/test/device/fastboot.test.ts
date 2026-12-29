@@ -1,4 +1,4 @@
-import { readFileSync, readdirSync } from 'node:fs'
+import { readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, test } from 'vitest'
 import { bytesSource } from '../../src/core/store'
@@ -26,7 +26,9 @@ describe('the second copy and fastboot', () => {
     const image = readFileSync(join(bench.base, 'flasher.itb'))
     const wrong = new Uint8Array(image)
     wrong[9000] = (wrong[9000] as number) ^ 1
-    await engine.putFile('flasher', bytesSource(wrong))
+    await expect(engine.putFile('flasher', bytesSource(wrong))).rejects.toMatchObject({ code: 'E_PACKAGE' })
+    expect(engine.snapshot().flasher).toBe(false)
+    writeFileSync(join(bench.store.root, 'flasher.itb'), wrong)
     await expect(engine.act({ type: 'boot' })).rejects.toMatchObject({ code: 'E_PACKAGE' })
     expect(bench.usb.image).toEqual([])
     await engine.putFile('flasher', bytesSource(new Uint8Array(image)))

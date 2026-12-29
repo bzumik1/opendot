@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
 import { walk } from './flow'
-import { cspViolations, newRig, watch, type Rig } from './harness'
+import { cspViolations, expert, newRig, watch, type Rig } from './harness'
 
 const here = fileURLToPath(new URL('..', import.meta.url))
 const program = process.env.OPENDOT_SIMULATED_ECHO ?? join(here, '../tools/opendot-flasher/target/debug/examples/simulated_echo')
@@ -67,6 +67,7 @@ const test = base.extend<{ companion: Companion }>({
 const visit = async (page: Page, link: string): Promise<void> => {
   await page.goto('about:blank')
   await page.goto(link)
+  await expert(page)
   await expect(page.locator('#stage-title')).toBeVisible()
   await expect(page.locator('.stages')).toBeVisible()
 }
@@ -125,7 +126,7 @@ test('the way back runs, and a link works once', async ({ page, browser, compani
   const fresh = await browser.newContext()
   const other = await fresh.newPage()
   await other.goto(link)
-  await expect(other.locator('.error code')).toHaveText('E_CODE')
+  await expect(other.locator('.technical pre')).toContainText('E_CODE')
   await other.close()
   await page.getByRole('button', { name: /Open the way back/ }).click()
   await walk(page, companion.rig, { until: (heading) => heading === 'The old software runs again' })

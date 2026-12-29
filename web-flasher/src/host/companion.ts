@@ -1,8 +1,9 @@
 import type { Action, Client, Snapshot } from '../core/backend'
+import { sized } from '../core/roles'
 import { LinkLost, Stop } from '../core/stop'
 import type { Source } from '../core/store'
 import { hold, type LockEnvironment } from './guard'
-import type { Session } from './types'
+import type { LostReason, Session } from './types'
 
 export interface SocketLike {
   readyState: number
@@ -73,7 +74,7 @@ export const openCompanionSession = async (env: CompanionEnvironment, code: stri
     token = null
 
     const listeners = new Set<() => void>()
-    const gone = new Set<(text: string) => void>()
+    const gone = new Set<(text: string, reason: LostReason) => void>()
     const pending = new Map<number, Pending>()
     let current: Snapshot | null = null
     let page: string | null = null
@@ -82,12 +83,13 @@ export const openCompanionSession = async (env: CompanionEnvironment, code: stri
     const sock = new env.WebSocket(`ws://127.0.0.1:${env.location.port}/api/session`)
     socket = sock
 
-    const lose = (text: string): void => {
+    const lose = (text: string, reason: LostReason = 'gone'): void => {
       if (ended) return
       ended = true
+      release()
       for (const entry of pending.values()) entry.reject(new LinkLost(text))
       pending.clear()
-      for (const listener of gone) listener(text)
+      for (const listener of gone) listener(text, reason)
     }
 
     const first = new Promise<void>((resolve, reject) => {
@@ -101,7 +103,7 @@ export const openCompanionSession = async (env: CompanionEnvironment, code: stri
       sock.onclose = (event) => {
         const text = closeText(event.code)
         done(() => reject(new Stop(event.code === 4401 ? 'E_CODE' : 'E_COMPANION', text)))
-        lose(text)
+        lose(text, closeReason(event.code))
       }
       sock.onmessage = (event) => {
         const message = parse(event.data)
@@ -116,7 +118,7 @@ export const openCompanionSession = async (env: CompanionEnvironment, code: stri
     await first
 
     sock.onerror = () => lose('The connection to the companion was lost.')
-    sock.onclose = (event) => lose(closeText(event.code))
+    sock.onclose = (event) => lose(closeText(event.code), closeReason(event.code))
     sock.onmessage = (event) => {
       const message = parse(event.data)
       if (!message) return
@@ -162,6 +164,7 @@ export const openCompanionSession = async (env: CompanionEnvironment, code: stri
       },
       act: (action: Action) => call({ type: 'act', action }),
       putFile: async (role: string, source: Source) => {
+        sized(role, source.size)
         const parts: Uint8Array[] = []
         for (let at = 0; at < source.size; at += BLOCK) parts.push(await source.read(at, Math.min(BLOCK, source.size - at)))
         const body = new Blob(parts as BlobPart[])
@@ -234,6 +237,8 @@ const closeText = (code: number): string => {
   if (code === 4409) return 'Another browser tab took over this session.'
   return 'The connection to the companion was lost.'
 }
+
+const closeReason = (code: number): LostReason => (code === 4409 ? 'taken' : 'gone')
 
 const parse = (data: unknown): { type?: string; [key: string]: unknown } | null => {
   if (typeof data !== 'string') return null

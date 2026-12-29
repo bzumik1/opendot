@@ -152,6 +152,18 @@ pub fn pkcs8(seed: &Seed) -> String {
     out
 }
 
+pub fn pkcs8_seed(text: &str) -> Outcome<[u8; 32]> {
+    let body: String = text
+        .lines()
+        .filter(|line| !line.starts_with("-----"))
+        .collect();
+    let der = STANDARD.decode(body).unwrap_or_default();
+    match der.last_chunk::<32>() {
+        Some(seed) if der.len() == 48 => Ok(*seed),
+        _ => refuse("The key file is damaged."),
+    }
+}
+
 pub fn ssh_private(seed: &Seed) -> String {
     let key = seed.public();
     let check = random(4);

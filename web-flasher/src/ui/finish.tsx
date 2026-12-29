@@ -51,7 +51,7 @@ const Reveal = (): JSX.Element => {
 }
 
 const Wifi = (): JSX.Element => {
-  const { session, busy } = useApp()
+  const { session, busy, snap } = useApp()
   const [ssid, setSsid] = useState('')
   const [password, setPassword] = useState('')
   const [state, setState] = useState('')
@@ -76,6 +76,7 @@ const Wifi = (): JSX.Element => {
   }
   return (
     <div>
+      {snap.demo ? <p class="demo-help">{t.demo.wifi}</p> : null}
       <p>{t.finish.wifiWarn}</p>
       <p>{t.finish.wifiPlain}</p>
       <p>{t.finish.wifiButton}</p>
@@ -103,6 +104,7 @@ const Wifi = (): JSX.Element => {
 export const Finish = (): JSX.Element => (
   <section class="panel" aria-labelledby="stage-title">
     <Heading>{t.finish.title}</Heading>
+    <p class="ok">{t.finish.ready}</p>
     <p>{t.finish.intro}</p>
     <h3>{t.finish.wifiTitle}</h3>
     <Wifi />
@@ -113,6 +115,5 @@ export const Finish = (): JSX.Element => (
         <li key={line}>{line}</li>
       ))}
     </ol>
-    <p class="ok">{t.finish.ready}</p>
   </section>
 )

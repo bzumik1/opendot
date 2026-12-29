@@ -13,6 +13,14 @@ pub trait Launcher: Send + Sync {
     fn close(&self) {}
 }
 
+pub struct NoBrowser;
+
+impl Launcher for NoBrowser {
+    fn open(&self, _url: &str) -> io::Result<()> {
+        Err(io::Error::other("the browser is not wanted"))
+    }
+}
+
 #[derive(Default)]
 pub struct SystemBrowser {
     opened: Mutex<Vec<Redirect>>,

@@ -17,7 +17,7 @@ fetch_url() {
         return
     fi
     rm -f "$3"
-    curl -fsSL --proto =https --proto-redir =https --max-time 60 --max-filesize "$4" -o "$scratch/$3" "$1"
+    curl -fsSL --retry 3 --proto =https --proto-redir =https --max-time 60 --max-filesize "$4" -o "$scratch/$3" "$1"
     if [ "$(wc -c < "$scratch/$3")" -gt "$4" ] || ! echo "$2  $scratch/$3" | sha256sum -c > /dev/null; then
         echo "$0: $3 does not have the pinned SHA-256 $2" >&2
         exit 1

@@ -1,4 +1,5 @@
 use crate::api::{Back, KeyMode, Mode, Outcome, Stop};
+use crate::core::bl2::First;
 use crate::core::bytes::{is_hex, nonce, text};
 use crate::core::package::{Build, Halves, Uboot};
 use crate::core::plan::{Plan, Slot, StepKind};
@@ -157,6 +158,8 @@ pub struct Journal {
     pub keys: Option<KeysChoice>,
     pub presave: Option<Presaved>,
     pub provision: Provision,
+    pub first: Option<First>,
+    pub barred: bool,
 }
 
 pub fn new_journal() -> Journal {
@@ -182,6 +185,8 @@ pub fn new_journal() -> Journal {
         keys: None,
         presave: None,
         provision: Provision::No,
+        first: None,
+        barred: false,
     }
 }
 
@@ -297,10 +302,12 @@ mod tests {
             "keys",
             "presave",
             "provision",
+            "first",
+            "barred",
         ];
         assert_eq!(keys, order);
         keys.sort_unstable();
-        assert_eq!(keys.len(), 21);
+        assert_eq!(keys.len(), 23);
     }
 
     #[test]

@@ -36,7 +36,7 @@ Music Assistant plays through Home Assistant's entity (its provider for Home Ass
 1. Add the Echo to Home Assistant and check that `play_media` works on it.
 2. In Music Assistant, add the Home Assistant connection and its media player provider, and select the entity.
 3. Set the *publish IP address* in Music Assistant's stream settings to one fixed address, and give exactly that address and port to the agent. A URL with another address is refused as `source not approved`.
-4. Keep the pause timeout of the queue below 240 s, the agent's own limit (Music Assistant 2.11.1 uses 30 s by default).
+4. Music Assistant stops a paused queue after its pause timeout, 30 s by default and at most 240 s in version 2.11.1, so the 1 h for which the agent holds a pause is not reached. The queue keeps its place: play in Music Assistant goes on from there (a radio station or live source starts live again), while play on the Home Assistant entity does nothing.
 
 `/flow/` carries queues, `/single/` radio stations and queues without flow mode, `/source/` live inputs. These paths were read in Music Assistant 2.11.1 and may change in another version. Leave out `/announcement/`: announcements of Music Assistant arrive as Home Assistant announcements and must not come through this option.
 
@@ -62,7 +62,7 @@ The object id, name and key are those of the volume-only entity ([voice-peripher
 | a media URL | replaces the playing item and the queue |
 | a media URL with `ENQUEUE` | goes to the end of the queue; starts when nothing plays; stays paused when paused |
 | `PLAY`, `PAUSE`, `TOGGLE` | change what the user wants. During a voice run or an announcement they decide what happens afterwards |
-| `STOP` | ends the media, the queue and a sounding answer or announcement. It does not end a recording |
+| `STOP` | ends the media, the queue and a sounding answer or announcement. It does not end a recording, and it never dismisses a timer or an alarm: a ringing timer keeps ringing ([timers-alarms.md](timers-alarms.md#dismissal)) |
 | `MUTE`, `UNMUTE`, volume | as before, at once |
 | `REPEAT_ONE`, `REPEAT_OFF` | repeat the current item; kept until changed, also across `STOP` |
 | `CLEAR_PLAYLIST` | drops what waits, not what plays |
@@ -103,8 +103,13 @@ The agent has no echo cancellation, so it never plays into an open microphone. I
 
 - **While media sounds, the wake word is not listened for.** The agent would hear itself. Use the button, or pause first: with paused media the wake word works.
 - The fade takes the full 20 ms: when less audio is at hand, the media thread waits up to 20 ms for the next block. When the source stalls there is nothing to fade and the output is released after that wait, so a dead stream cannot delay the microphone further. The start of a run waits for the release as [described for announcements](announcements.md#together-with-assist).
-- **One limit of 240 s** covers user pauses and holds, counted from the moment the media stopped. After it the item ends, the queue is dropped and the state is `IDLE`; during an announcement this follows its end.
-- A paused stream keeps its connection and stops reading. If the server has closed it meanwhile, the rest in the buffer still plays. Nothing is fetched again.
+- **A pause by the user may last 1 h, a hold by the agent 240 s.** A hold is the time that a voice command, an announcement or a ringing timer keeps the media quiet. After the limit the item ends, the queue is dropped and the state is `IDLE`; during an announcement this follows its end.
+  - The pause counts from the moment the user pauses, or from the moment the sound stops for it. A hold that begins or ends during the pause neither shortens it nor starts it again.
+  - The hold counts from the moment the media stopped. If the user pauses during a hold, the hour of the pause starts there. If the user then presses play while the hold is still on, 240 s start there. Play on media that is only held changes nothing.
+  - For a voice command the 240 s include the wait for Home Assistant's answer, up to 180 s, and the spoken answer itself. A very slow and long answer is played to its end, and then the music ends instead of going on.
+  - A timer that nobody dismisses rings for 5 minutes. Music that was playing has ended by then and does not come back; music that the user had paused before can still go on.
+  - Items added to the queue of a paused player wait with it and do not end the pause.
+- A paused stream keeps its connection and stops reading. If the server has closed it meanwhile, the rest in the buffer still plays. Nothing is fetched again. Home Assistant's own proxy keeps the connection, so a file goes on where it stopped if the server it comes from waits as well. A live radio does not wait: after a pause of some minutes, about one to two minutes of old sound follow and the item ends. A reverse proxy with its default send timeout (nginx: 60 s) closes a paused stream, and after `play` only the buffered seconds are heard.
 - **The hardware mute switch has nothing to do with the player.** No playback, decoder, stall or time-out path reads or writes the microphone's mute state. Muting the microphone does not stop music, and muting the output does not open the microphone. The unit tests and the checks below compare both states before and after failing, stalled and stopped media.
 
 Media goes on when the API client disconnects, as before. One limit applies to `https` URLs in an `announce-https` build: the clock that checks the certificate comes from the API connection that sent the command and closes with it. The item that is playing goes on, but items it left in the queue, and a repeat, fail with a time error once that connection has closed; Home Assistant or Music Assistant has to send them again. Plain `http` items are not affected.
@@ -133,7 +138,8 @@ The agent decodes WAV only: 16-bit PCM, one or two channels, 8 to 96 kHz. MP3, F
 | response head | 8 KiB, status 200 only, no redirect |
 | stall | 15 s for each block of at least 4 KiB, also when data drips in, counted only while reading; what arrived of the last block is still played |
 | length of one stream | 24 h, then a normal end |
-| pause or hold | 240 s |
+| pause by the user | 1 h |
+| hold by a voice command, an announcement or a timer | 240 s |
 | media streams | one open; the queue holds URLs, not data |
 
 Music Assistant answers before it opens its source and gives itself up to 20 s, hence the 25 s.
@@ -144,9 +150,10 @@ Music Assistant answers before it opens its source and gives itself up to 20 s, 
 | audio in the agent | the decoder's 4 KiB, one block being collected, one in the channel, and at most two in the media thread; a block is 4 KiB plus at most one read, never more than 8 KiB |
 | response head and WAV header | 8 KiB; other chunks before the audio are skipped up to 64 KiB without being kept |
 | queue | 16 × 2 KiB |
+| [conversion to 96000 Hz](announcements.md#the-dl2-format) | one table of filter weights, at most 282 KB (22050 Hz), one shared 55 KB filter kernel and per stream a few thousand input samples |
 | threads | two for media, two at most for speech |
 
-The design budget for all of it is 1 MiB. The checks measured 184 to 200 KiB more peak resident memory in the agent over a run with aioesphomeapi and 516 to 592 KiB over the longer run with Home Assistant, both with an endless stream, and no thread left over. The receive buffer is kernel memory and not in that number. An endless, fast source cannot raise it: the reader takes a block only when the previous one was taken for playback.
+The design budget for all of it is 1 MiB. The checks ran before the converter kept a table, so their numbers do not include it; they measured 184 to 200 KiB more peak resident memory in the agent over a run with aioesphomeapi and 516 to 592 KiB over the longer run with Home Assistant, both with an endless stream, and no thread left over. The receive buffer is kernel memory and not in that number. An endless, fast source cannot raise it: the reader takes a block only when the previous one was taken for playback.
 
 ### Logs
 

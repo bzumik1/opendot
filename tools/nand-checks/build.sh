@@ -12,9 +12,11 @@ out=$(cd "$1" && pwd)
 image=${NAND_CHECK_IMAGE:-opendot-usb-flasher-tools}
 name=nand-check-build-$$
 trap 'docker rm -f "$name" > /dev/null 2>&1 || :' EXIT INT TERM HUP
+user=$(id -u):$(id -g)
+if docker info --format '{{json .SecurityOptions}}' | grep -q rootless; then user=0:0; fi
 
 docker run --rm --init --name "$name" --pull=never --network=none --cap-drop ALL \
-	--security-opt no-new-privileges --user 0 -v "$here:/src:ro" -v "$out:/out" "$image" sh -euc '
+	--security-opt no-new-privileges --user "$user" -v "$here:/src:ro" -v "$out:/out" "$image" sh -euc '
 	cross=aarch64-linux-gnu-
 	build() {
 		"${cross}gcc" -std=gnu11 -Os -Wall -Wextra -Werror -fno-pie -static -no-pie \
@@ -33,6 +35,5 @@ docker run --rm --init --name "$name" --pull=never --network=none --cap-drop ALL
 		echo "nand-check is not a plain static program" >&2
 		exit 1
 	fi
-	chown "$(stat -c %u:%g /out)" /out/nand-check
 '
 sha256sum "$out/nand-check"

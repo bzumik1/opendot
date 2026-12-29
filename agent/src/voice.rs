@@ -2,6 +2,7 @@ use crate::proto::{Fields, FrameError, Message, Value};
 #[cfg(feature = "announce-https")]
 use crate::session_time::Clock;
 use crate::timers::{self, Dismissal, Timers};
+use crate::wiped::Wiped;
 #[cfg(feature = "announce")]
 use crate::{
     output::Order,
@@ -368,6 +369,7 @@ pub struct Timing {
     pub frame: Duration,
     pub response: Duration,
     pub end: Duration,
+    pub retire: Duration,
     pub drain: Duration,
     pub lag: Duration,
     pub probe: Duration,
@@ -393,7 +395,8 @@ impl Default for Timing {
         Self {
             frame: Duration::from_micros((FRAME_SAMPLES * 1_000_000 / SAMPLE_RATE) as u64),
             response: Duration::from_secs(10),
-            end: Duration::from_secs(60),
+            end: Duration::from_secs(180),
+            retire: Duration::from_secs(60),
             drain: Duration::from_secs(2),
             lag: Duration::from_secs(1),
             probe: Duration::from_millis(500),
@@ -969,6 +972,19 @@ impl Voice {
 
     fn dismiss(&self, by: Dismissal) -> bool {
         self.timers.get().is_some_and(|timers| timers.dismiss(by))
+    }
+
+    pub fn has_timers(&self) -> bool {
+        self.timers.get().is_some()
+    }
+
+    pub fn press(&self, key: u32, payload: &[u8]) -> io::Result<()> {
+        if timers::decode_press(payload).map_err(malformed)? != (key, 0) {
+            eprintln!("timers: command for another entity ignored");
+            return Ok(());
+        }
+        self.dismiss(Dismissal::Button);
+        Ok(())
     }
 
     fn timer(&self, id: u64, payload: &[u8]) -> io::Result<()> {
@@ -2093,20 +2109,20 @@ impl Voice {
                     if !outlet.writable()? {
                         return Ok(Wait::writable(due + self.timing.lag));
                     }
-                    let mut frame = [0u8; FRAME_BYTES];
+                    let mut frame = Wiped::new([0u8; FRAME_BYTES]);
                     let read = inner
                         .source
                         .as_mut()
                         .map_or(Supply::End, |source| source.read(&mut frame));
-                    let message = match read {
-                        Supply::Frame => Message::default().bytes(1, &frame).into_bytes(),
+                    let message = Wiped::new(match read {
+                        Supply::Frame => Message::default().bytes(1, &*frame).into_bytes(),
                         Supply::Pending => return Ok(Wait::until(now + PENDING_RETRY)),
                         Supply::Lost => {
                             inner.abort("the input closed");
                             continue;
                         }
                         Supply::End => Message::default().bool(2, true).into_bytes(),
-                    };
+                    });
                     if inner
                         .source
                         .as_ref()
@@ -2174,7 +2190,7 @@ impl Voice {
                         ));
                     }
                     if inner.started {
-                        let deadline = now + self.timing.end;
+                        let deadline = now + self.timing.retire;
                         inner.phase = Phase::Retiring { deadline };
                         eprintln!(
                             "voice: run {} no end after the stop, the pipeline was started, waiting",
@@ -2630,12 +2646,15 @@ pub(crate) mod tests {
     const PING: u16 = 7;
     const PONG: u32 = 8;
     const DEVICE_INFO: u16 = 9;
+    const LIST_ENTITIES: u16 = 11;
+    const LIST_ENTITIES_DONE: u32 = 19;
 
     fn timing() -> Timing {
         Timing {
             frame: Duration::from_millis(5),
             response: Duration::from_secs(5),
             end: Duration::from_secs(5),
+            retire: Duration::from_secs(5),
             drain: Duration::from_secs(5),
             lag: Duration::from_secs(5),
             probe: Duration::from_millis(20),
@@ -3198,6 +3217,105 @@ pub(crate) mod tests {
         (timers, chimer)
     }
 
+    fn buttons(client: &mut NoiseClient) -> Vec<Vec<u8>> {
+        client.send(LIST_ENTITIES, &[]);
+        let mut buttons = Vec::new();
+        let mut keys = HashSet::new();
+        loop {
+            let (kind, payload) = client.receive().unwrap();
+            if kind == LIST_ENTITIES_DONE {
+                return buttons;
+            }
+            let key = Fields::new(&payload).find_map(|field| match field.unwrap() {
+                (2, Value::Fixed32(key)) => Some(key),
+                _ => None,
+            });
+            assert!(keys.insert(key.unwrap()), "two entities share a key");
+            if kind == crate::timers::LIST_BUTTON_RESPONSE {
+                buttons.push(payload);
+            }
+        }
+    }
+
+    fn button_key() -> u32 {
+        crate::api::fnv1_hash(crate::timers::BUTTON_OBJECT_ID)
+    }
+
+    fn press(client: &mut NoiseClient, key: u32, device: u64) {
+        let command = Message::default().fixed32(1, key).uint(2, device);
+        client.send(
+            crate::timers::BUTTON_COMMAND_REQUEST as u16,
+            &command.into_bytes(),
+        );
+        sync(client);
+    }
+
+    #[test]
+    fn the_dismiss_button_is_listed_only_with_timers() {
+        let (voice, _, mut client) = ready(timing());
+        assert_eq!(buttons(&mut client), Vec::<Vec<u8>>::new());
+        press(&mut client, button_key(), 0);
+        timed(&voice);
+        assert_eq!(
+            buttons(&mut client),
+            [crate::timers::button_entity(button_key())]
+        );
+    }
+
+    #[test]
+    fn the_dismiss_button_ends_every_ringing_timer_and_no_running_one() {
+        let (voice, _, mut client) = ready(timing());
+        let (timers, chimer) = timed(&voice);
+        timer_event(&mut client, 0, "runs", 600);
+        timer_event(&mut client, 3, "a", 0);
+        timer_event(&mut client, 3, "b", 0);
+        press(&mut client, button_key(), 0);
+        assert!(
+            timers
+                .describe()
+                .starts_with("1 running, 0 paused, 0 ringing")
+        );
+        press(&mut client, button_key(), 0);
+        assert!(
+            timers
+                .describe()
+                .starts_with("1 running, 0 paused, 0 ringing")
+        );
+        thread::sleep(Duration::from_millis(100));
+        assert!(!chimer.sounds().contains(&crate::timers::Sound::Ack));
+    }
+
+    #[test]
+    fn the_dismiss_button_works_while_the_microphone_is_muted() {
+        let (voice, _, mut client) = ready(timing());
+        let (timers, _) = timed(&voice);
+        voice.set_mute(Mute::On);
+        timer_event(&mut client, 3, "a", 0);
+        assert!(timers.describe().contains("1 ringing"));
+        press(&mut client, button_key(), 0);
+        assert!(timers.describe().contains("0 ringing"));
+    }
+
+    #[test]
+    fn a_press_for_another_entity_is_ignored() {
+        let (voice, _, mut client) = ready(timing());
+        let (timers, _) = timed(&voice);
+        timer_event(&mut client, 3, "a", 0);
+        press(&mut client, button_key() ^ 1, 0);
+        press(&mut client, button_key(), 1);
+        assert!(timers.describe().contains("1 ringing"));
+    }
+
+    #[test]
+    fn a_malformed_press_closes_the_connection() {
+        let (voice, _, mut client) = ready(timing());
+        let (timers, _) = timed(&voice);
+        timer_event(&mut client, 3, "a", 0);
+        client.send(crate::timers::BUTTON_COMMAND_REQUEST as u16, &[0x08, 1]);
+        while client.receive().is_some() {}
+        assert!(timers.describe().contains("1 ringing"));
+    }
+
     fn timer_event(client: &mut NoiseClient, kind: u64, id: &str, left: u64) {
         let payload = crate::timers::tests::message(kind, id, "", left, left, kind < 2);
         client.send(crate::timers::EVENT as u16, &payload);
@@ -3360,16 +3478,19 @@ pub(crate) mod tests {
     fn missing_end_of_a_started_pipeline_retires_the_connection() {
         let mut quick = timing();
         quick.drain = Duration::from_millis(100);
-        quick.end = Duration::from_millis(400);
+        quick.retire = Duration::from_millis(400);
         let (voice, addr, mut client) = ready(quick);
         voice.start(MAX_FRAMES).unwrap();
         accept(&mut client);
         client.expect(AUDIO);
         event(&mut client, 1);
+        let asked = Instant::now();
         voice.set_mute(Mute::On);
         while client.receive().unwrap().0 == AUDIO {}
         sync(&mut client);
         assert!(client.receive().is_none());
+        assert!(asked.elapsed() >= Duration::from_millis(500));
+        assert!(asked.elapsed() < voice.timing.end, "{:?}", asked.elapsed());
         wait_phase(&voice, "idle");
         voice.set_mute(Mute::Off);
         assert_eq!(voice.start(1), Err(Refused::NoClient));
@@ -3392,7 +3513,7 @@ pub(crate) mod tests {
         for (before_response, act) in cases {
             let mut quick = timing();
             quick.drain = Duration::from_millis(100);
-            quick.end = Duration::from_secs(30);
+            quick.retire = Duration::from_secs(30);
             let (voice, addr, mut client) = ready(quick);
             voice.start(MAX_FRAMES).unwrap();
             assert_eq!(client.expect(RUN_REQUEST), run_request(None));
@@ -3430,7 +3551,7 @@ pub(crate) mod tests {
     fn a_start_inside_the_drain_keeps_the_run_waiting_for_its_end() {
         let mut quick = timing();
         quick.drain = Duration::from_millis(300);
-        quick.end = Duration::from_secs(30);
+        quick.retire = Duration::from_secs(30);
         let (voice, _, mut client) = ready(quick);
         voice.start(MAX_FRAMES).unwrap();
         accept(&mut client);
@@ -3473,7 +3594,7 @@ pub(crate) mod tests {
     fn closing_while_retiring_does_not_wait_for_the_end() {
         let mut quick = timing();
         quick.drain = Duration::from_millis(100);
-        quick.end = Duration::from_secs(30);
+        quick.retire = Duration::from_secs(30);
         quick.close = Duration::from_secs(30);
         let (voice, _, mut client) = ready(quick);
         voice.start(MAX_FRAMES).unwrap();
@@ -3695,6 +3816,43 @@ pub(crate) mod tests {
             }
             wait_phase(&voice, "idle");
         }
+    }
+
+    #[test]
+    fn the_waits_for_the_end_of_a_run_by_default() {
+        assert_eq!(Timing::default().end, Duration::from_secs(180));
+        assert_eq!(Timing::default().retire, Duration::from_secs(60));
+    }
+
+    #[cfg(feature = "announce")]
+    #[test]
+    fn the_run_response_and_end_limits_fit_into_the_music_hold() {
+        let timing = Timing::default();
+        let held = timing.run + timing.response + timing.end;
+        assert!(held < crate::announce::Pace::default().hold, "{held:?}");
+    }
+
+    #[test]
+    fn an_answer_after_more_than_a_minute_is_still_taken() {
+        let mut patient = timing();
+        patient.end = Timing::default().end;
+        let (voice, _, mut client) = ready(patient);
+        voice.start(1).unwrap();
+        accept(&mut client);
+        client.expect(AUDIO);
+        client.expect(AUDIO);
+        event(&mut client, EVENT_STT_VAD_END);
+        sync(&mut client);
+        match &mut voice.lock().phase {
+            Phase::AwaitingEnd { deadline } => *deadline -= Duration::from_secs(61),
+            other => panic!("{}", other.name()),
+        }
+        sync(&mut client);
+        expect_silence(&mut client);
+        event(&mut client, EVENT_RUN_END);
+        wait_phase(&voice, "idle");
+        assert!(voice.status().subscribed);
+        full_run(&voice, &mut client, 5);
     }
 
     #[test]

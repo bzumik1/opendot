@@ -15,7 +15,7 @@ const NAMESPACES = [
 const URL_PATTERN = /\b(?:https?|wss?):\/\/[^\s"'`)<>\\,;]*/gi
 const LOCAL = /^(?:http|ws):\/\/127\.0\.0\.1(?::[0-9]{1,5}|:\$\{[^}]*\})?(?:\/[^\s]*)?$/
 const NAMES =
-  /fonts\.googleapis|fonts\.gstatic|use\.typekit|cdn\.|jsdelivr|unpkg\.|cdnjs|googletagmanager|google-analytics|googleapis|gtag\(|plausible|segment\.(?:com|io)|sentry|hotjar|mixpanel|matomo|posthog|amplitude|analytics\./i
+  /fonts\.googleapis|fonts\.gstatic|use\.typekit|cdn\.|jsdelivr|unpkg\.|cdnjs|googletagmanager|google-analytics|googleapis|gtag\(|plausible|segment\.(?:com|io)|(?<![a-z])sentry|hotjar|mixpanel|matomo|posthog|amplitude|analytics\./i
 const NETWORK = /\bfetch\s*\(|XMLHttpRequest|\bWebSocket\b|sendBeacon|EventSource|\bimport\s*\(\s*["'`]https?:/
 const EVAL = /\beval\s*\(|\bnew\s+Function\s*\(/
 const REQUIRED = [

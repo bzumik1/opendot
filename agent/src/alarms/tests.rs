@@ -617,7 +617,7 @@ fn every_dismissal_silences_a_ringing_alarm() {
         Dismissal::Action,
         Dismissal::WakeWord,
         Dismissal::Console,
-        Dismissal::MediaStop,
+        Dismissal::Button,
         Dismissal::StopWord,
         Dismissal::TopTap,
     ] {

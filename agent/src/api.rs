@@ -11,8 +11,9 @@ use crate::{
     proto::{Frame, MAX_PAYLOAD, Message, encode_frame, parse_frame},
     sensors::{self, Sensors},
     telemetry::{self, Telemetry},
-    timers::Timers,
+    timers::{self, Timers},
     voice::{self, Outlet, Voice, Wait},
+    wiped::Wiped,
 };
 use std::{
     collections::VecDeque,
@@ -329,9 +330,9 @@ enum Flow {
 
 #[derive(Default)]
 struct Outbox {
-    started: Vec<u8>,
+    started: Wiped<Vec<u8>>,
     started_stop: bool,
-    waiting: VecDeque<(u32, Vec<u8>)>,
+    waiting: VecDeque<(u32, Wiped<Vec<u8>>)>,
     blocked: Option<Instant>,
 }
 
@@ -864,6 +865,14 @@ impl<'a> Connection<'a> {
                         self.send(output::LIST_PROBLEM_RESPONSE, &output::problem_entity(key))?;
                     }
                 }
+                if self
+                    .voice
+                    .as_ref()
+                    .is_some_and(|link| link.voice.has_timers())
+                {
+                    let entity = timers::button_entity(fnv1_hash(timers::BUTTON_OBJECT_ID));
+                    self.send(timers::LIST_BUTTON_RESPONSE, &entity)?;
+                }
                 if let Some(link) = &self.diagnostics {
                     for (kind, entity) in link.entities(fnv1_hash) {
                         self.send(kind, &entity)?;
@@ -917,6 +926,12 @@ impl<'a> Connection<'a> {
                     link.receive(fnv1_hash(output::OBJECT_ID), &frame.payload, player)?;
                 }
             }
+            timers::BUTTON_COMMAND_REQUEST => {
+                if let Some(link) = &self.voice {
+                    let key = fnv1_hash(timers::BUTTON_OBJECT_ID);
+                    link.voice.press(key, &frame.payload)?;
+                }
+            }
             #[cfg(feature = "announce-https")]
             session_time::RESPONSE => {
                 if let Some(time) = &self.time {
@@ -948,11 +963,12 @@ impl<'a> Connection<'a> {
         self.send(SENSOR_STATE_RESPONSE, &state)
     }
 
-    fn seal(&mut self, kind: u32, payload: &[u8]) -> io::Result<Vec<u8>> {
-        match &mut self.noise {
-            None => Ok(encode_frame(kind, payload)),
-            Some(session) => session.seal(kind, payload),
-        }
+    fn seal(&mut self, kind: u32, payload: &[u8]) -> io::Result<Wiped<Vec<u8>>> {
+        let bytes = match &mut self.noise {
+            None => encode_frame(kind, payload),
+            Some(session) => session.seal(kind, payload)?,
+        };
+        Ok(Wiped::new(bytes))
     }
 
     fn send(&mut self, kind: u32, payload: &[u8]) -> io::Result<()> {
@@ -960,7 +976,8 @@ impl<'a> Connection<'a> {
             let bytes = self.seal(kind, payload)?;
             return self.stream.write_all(&bytes);
         }
-        self.outbox.waiting.push_back((kind, payload.to_vec()));
+        let payload = Wiped::new(payload.to_vec());
+        self.outbox.waiting.push_back((kind, payload));
         self.flush()
     }
 
@@ -976,7 +993,7 @@ impl<'a> Connection<'a> {
             }
             match send_now(&self.stream, &self.outbox.started) {
                 Ok(sent) => {
-                    self.outbox.started.drain(..sent);
+                    self.outbox.started.consume(sent);
                     self.outbox.blocked = None;
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
@@ -1005,7 +1022,8 @@ impl Outlet for Connection<'_> {
     }
 
     fn send_first(&mut self, kind: u32, payload: &[u8]) -> io::Result<()> {
-        self.outbox.waiting.push_front((kind, payload.to_vec()));
+        let payload = Wiped::new(payload.to_vec());
+        self.outbox.waiting.push_front((kind, payload));
         self.flush()
     }
 }
@@ -1112,6 +1130,10 @@ fn uptime_state(seconds: Option<u64>) -> Vec<u8> {
     }
     .into_bytes()
 }
+
+#[cfg(test)]
+#[path = "api_wipe.rs"]
+mod wipe;
 
 #[cfg(test)]
 pub(crate) mod tests {

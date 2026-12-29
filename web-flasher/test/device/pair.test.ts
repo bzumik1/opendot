@@ -4,6 +4,7 @@ import { describe, expect, test } from 'vitest'
 import { sha } from '../../src/core/bytes'
 import { plan } from '../../src/core/plan'
 import { bytesSource } from '../../src/core/store'
+import type { Engine } from '../../src/core/engine'
 import type { Bench } from '../../testkit/node'
 import { doneSteps, orderOf } from '../../src/ui/rollback'
 import { isOld, pairStages, written } from './stages'
@@ -81,7 +82,10 @@ describe('an installation with a stamped pair', () => {
     for (const name of ['uboot_a', 'uboot_b']) expect(bench.volume(name).equals(bench.original(name))).toBe(true)
   })
 
-  test('the answer after the cold start must name copy A', async () => {
+  test.each([
+    ['the answer after the cold start must name copy A', false],
+    ['an answer that names copy B leaves only the way back', true],
+  ])('%s', async (_, later) => {
     const bench = from('fit-1')
     const engine = await bench.engine()
     const right = bench.report(engine)
@@ -93,23 +97,54 @@ describe('an installation with a stamped pair', () => {
     const coded = (id: string): string => `${Buffer.from(id).toString('hex')}00`
     expect(right).toContain(` uboot=${coded(pair.a.id)} `)
     const act = (report: string): Promise<unknown> => engine.act({ type: 'step', at: 'forward/fit-1', input: { report, cut: true } })
-    await expect(act(await forged(coded(pair.b.id)))).rejects.toThrow('copy A does not start')
     await expect(act(await forged('none'))).rejects.toThrow('another U-Boot')
-    await act(right)
-    expect(engine.snapshot().at).toBe('forward/fit-2')
+    expect(engine.snapshot().barred).toBe(false)
+    if (!later) {
+      await act(right)
+      expect(engine.snapshot().at).toBe('forward/fit-2')
+      return
+    }
+    const create = bench.store.create.bind(bench.store)
+    bench.store.create = async () => {
+      throw new Error('the disk is full')
+    }
+    await expect(act(await forged(coded(pair.b.id)))).rejects.toThrow(/copy A does not start.*could not be saved/)
+    expect(engine.snapshot()).toMatchObject({ at: 'forward/fit-1', barred: true })
+    await expect(act(right)).rejects.toThrow(/copy A does not start.*could not be saved/)
+    expect((JSON.parse(readFileSync(join(bench.store.root, 'session.json'), 'utf8')) as { barred: boolean }).barred).toBe(false)
+    bench.store.create = create
+    await expect(act(right)).rejects.toThrow(/Use the way back\.$/)
+    const again = await bench.engine()
+    expect(again.snapshot()).toMatchObject({ at: 'forward/fit-1', barred: true, canRollback: true })
+    await expect(again.act({ type: 'step', at: 'forward/fit-1', input: { report: right, cut: true } })).rejects.toMatchObject({ code: 'E_COPY_B' })
+    await bench.goBack(again)
+    expect(again.snapshot().rollback).toBe('done')
+    isOld(bench)
   })
 })
+
+const cutInside = async (bench: Bench, engine: Engine, volume: 'uboot_a' | 'uboot_b'): Promise<void> => {
+  const starts = bench.starts()
+  bench.faults({ tear: { volume } })
+  await expect(bench.drive(engine)).rejects.toMatchObject({ code: 'E_LINK' })
+  expect(readFileSync(join(bench.base, 'faults.json'), 'utf8')).toBe('{}')
+  expect(bench.starts()).toBe(starts + 1)
+  expect(engine.snapshot()).toMatchObject({ at: 'forward/uboot-a', started: true, link: 'none' })
+  expect(written(engine.snapshot().verified)).not.toContain('PAIR')
+  expect(['uboot_a', 'uboot_b'].filter((name) => bench.torn(name))).toEqual([volume])
+  const image = file(bench, `${volume}.fit`)
+  const left = bench.half(volume)
+  expect(left.subarray(0, image.length / 2).equals(image.subarray(0, image.length / 2))).toBe(true)
+  expect(left.subarray(image.length / 2).every((byte) => byte === 0xff)).toBe(true)
+  if (volume === 'uboot_a') expect(bench.volume('uboot_b').equals(bench.original('uboot_b'))).toBe(true)
+  else expect(bench.volume('uboot_a').equals(file(bench, 'uboot_a.fit'))).toBe(true)
+}
 
 describe('a power cut while the pair is written', () => {
   for (const volume of ['uboot_a', 'uboot_b'] as const) {
     test(`during ${volume}: the step is repeated`, async () => {
       const bench = from('attach-4')
-      bench.faults({ tear: { volume } })
-      const engine = await bench.engine()
-      await expect(bench.drive(engine)).rejects.toMatchObject({ code: 'E_LINK' })
-      expect(engine.snapshot().at).toBe('forward/uboot-a')
-      expect(engine.snapshot().started).toBe(true)
-      expect(bench.torn(volume)).toBe(true)
+      await cutInside(bench, await bench.engine(), volume)
       const again = await bench.engine()
       expect(again.snapshot().started).toBe(true)
       await bench.drive(again)
@@ -119,9 +154,7 @@ describe('a power cut while the pair is written', () => {
 
     test(`during ${volume}: the way back begins with the copy that is not whole`, async () => {
       const bench = from('attach-4')
-      bench.faults({ tear: { volume } })
-      const engine = await bench.engine()
-      await expect(bench.drive(engine)).rejects.toMatchObject({ code: 'E_LINK' })
+      await cutInside(bench, await bench.engine(), volume)
       const again = await bench.engine()
       await bench.goBack(again)
       const { verified, rollback } = again.snapshot()

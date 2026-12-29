@@ -1,7 +1,7 @@
 ---
 name: risk-reviewer
-description: Independent senior embedded Linux reviewer on Fable, only for the very risky OpenDot steps listed in CLAUDE.md (boot, U-Boot and system volumes, slot switch and boot metadata, BL2 and TEE/SCP/MCUPM volumes, raw MTD and the UBI layout, removing Fire OS or the TWRP recovery, installed changes that could cut the only remote path without a tested automatic way back). For every other review use `reviewer`. Read-only.
-model: fable
+description: Independent senior embedded Linux reviewer on Opus, only for the very risky OpenDot steps listed in CLAUDE.md (boot, U-Boot and system volumes, slot switch and boot metadata, BL2 and TEE/SCP/MCUPM volumes, raw MTD and the UBI layout, removing Fire OS or the TWRP recovery, installed changes that could cut the only remote path without a tested automatic way back). For every other review use `reviewer`. Read-only.
+model: opus
 effort: high
 tools: Read, Grep, Glob, Bash
 maxTurns: 80

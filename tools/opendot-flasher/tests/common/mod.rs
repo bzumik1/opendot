@@ -58,12 +58,16 @@ pub fn template() -> &'static Path {
     TEMPLATE.get_or_init(|| {
         let dir = unique("template");
         let base = dir.join("device");
-        let status = Command::new("python3")
-            .args([DEVICE, "init"])
-            .arg(&base)
-            .status()
-            .expect("python3 runs");
+        let mut init = Command::new("python3");
+        init.args([DEVICE, "init"]).arg(&base);
+        if let Some(kit) = std::env::var_os("OPENDOT_KIT_DIR") {
+            init.arg(Path::new(&kit).join("opendot-flash.sh"));
+        }
+        let status = init.status().expect("python3 runs");
         assert!(status.success(), "device.py init failed");
+        let tool = fs::read_to_string(base.join("root/bin/opendot-flash")).unwrap();
+        let stand_in = std::env::var_os("OPENDOT_KIT_DIR").is_none();
+        assert_eq!(tool.contains("device.py"), stand_in);
         unsafe { libc::atexit(sweep) };
         base
     })
@@ -450,6 +454,7 @@ impl Bench {
             root: self.base.join("root").to_string_lossy().into_owned(),
             idle: Duration::from_secs(15),
             poll: Duration::from_millis(50),
+            ..Tuning::default()
         }
     }
 

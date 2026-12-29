@@ -35,6 +35,8 @@ Checked against Home Assistant 2026.12.2 and the aioesphomeapi 46.30.0 it pins. 
 
 A refused event is logged and changes nothing. A message that is not valid protobuf closes the connection, as with every other voice message. The agent sends nothing back, because the protocol has no message for it: **a dismissal on the device does not reach Home Assistant**, which already counts the timer as finished.
 
+With `--timers` the agent also lists a button, `Dismiss ringing timers and alarms` (object id `dismiss_ringing_timers_and_alarms`, key FNV-1 of it, icon `mdi:timer-off-outline`), with `ListEntitiesButtonResponse` (61). A press arrives as `ButtonCommandRequest` (62) with the key in field 1. A command with another key or a device in field 2 is ignored, and one that is not valid protobuf closes the connection.
+
 | Event | Effect |
 |---|---|
 | started | adds the timer, or replaces the one with this identifier; short rising cue |
@@ -74,7 +76,7 @@ What happens when the output is in use:
 
 | Playing or active | Cue | Finished melody |
 |---|---|---|
-| media that sounds | dropped after 8 s (acknowledge: 2 s) | fades the media out and plays. The media waits as long as the timer rings and goes on where it stopped, but a wait of more than four minutes ends it, as with every pause ([media-player.md](media-player.md)) |
+| media that sounds | dropped after 8 s (acknowledge: 2 s) | fades the media out and plays. The media goes on where it stopped when the timer is dismissed within four minutes. After that it ends and its queue is dropped, so nothing starts by itself when a timer that nobody dismisses stops after 5 minutes. Media that the user had paused stays paused and can still go on ([media-player.md](media-player.md)) |
 | a spoken answer, an announcement or an Assist run | waits as above | waits up to 30 s from the time the pass is due, then replaces the speech |
 | an open voice input | never | never, also after 30 s |
 
@@ -94,10 +96,14 @@ One dismissal silences every timer that rings and leaves the running ones alone.
 | wake word | with the mute off and Home Assistant connected, in the pauses of the melody, because the input is closed while the output plays |
 | console `dismiss` or `stop` | always |
 | the word "stop" | with [`--local-stop`](local-stop.md) and the mute off, also over the melody and without Home Assistant |
-| `media_stop` of the media player | when the agent has a player: the action `media_player.media_stop` works at any time. A timer sound does not show as playing, so the stop button of a media card is usually not there |
+| the button **Dismiss ringing timers and alarms** in Home Assistant | always, also while the microphones are muted, without a sound. It does nothing if nothing rings |
 | cancelling the timer in Home Assistant | for this one timer |
 | muting the microphones | silences at once; an unmute within the five minutes makes it ring again |
 | nobody | **each timer stops by itself after 5 minutes**, with sounds or without |
+
+**Stopping the media player does not dismiss.** `media_player.media_stop` ends music, a spoken answer or an announcement, and the ringing timer keeps ringing. The agent cannot tell whether a person or an automation sent it, and Music Assistant sends it on its own.
+
+**If an automation of yours ends an alarm with `media_player.media_stop`,** change it to press the button (`button.press` on the device's `Dismiss ringing timers and alarms`).
 
 A tap on the top does not dismiss a timer yet ([below](#top-tap)).
 
@@ -271,7 +277,7 @@ Calls of one connection arrive in order. A call from a connection that is older 
 
 At the end the agent waits at most one second for each of the two files. If the last state of either is not on the disk, it exits with status 1.
 
-To silence from Home Assistant use `media_player.media_stop`, as for a timer.
+To silence from Home Assistant press the button `Dismiss ringing timers and alarms`, as for a timer ([dismissal](#dismissal)).
 
 ### Blueprint
 

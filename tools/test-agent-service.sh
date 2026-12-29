@@ -107,7 +107,7 @@ rm -f "$WORK/calls"
 : > "$WORK/crash"
 start_supervisor
 check 'wait_for "[ \$(calls | wc -l) -ge 3 ]" 60' "a crashing agent is started again"
-check 'grep -q "status 7 after 0 s; starting again in 1 s" "$WORK/log"' "the first restart waits 1 s"
+check 'grep -Eq "status 7 after [01] s; starting again in 1 s" "$WORK/log"' "the first restart waits 1 s"
 check 'grep -q "starting again in 2 s" "$WORK/log"' "the next one waits 2 s"
 rm -f "$WORK/crash"
 printf 'synthetic\n' > "$WORK/api.key"

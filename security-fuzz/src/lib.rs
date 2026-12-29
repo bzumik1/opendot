@@ -44,6 +44,7 @@ mount! {
     speech: "../../agent/src/speech.rs";
     voice: "../../agent/src/voice.rs" + probe;
     wav: "../../agent/src/wav.rs" + probe;
+    wiped: "../../agent/src/wiped.rs";
     boot_ssh: "../../ota/src/boot_ssh.rs" + probe;
     journal: "../../ota/src/journal.rs" + probe;
     link: "../../ota/src/link.rs" + probe;

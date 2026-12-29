@@ -231,6 +231,21 @@ describe('the second folder', () => {
     expect(revision(second)).toBe(before)
   })
 
+  test('can be given up without a connection and without a step', async () => {
+    const { bench, second } = await paired()
+    const before = revision(second)
+    const engine = await bench.engine()
+    const decline = (at: string, phrase: string): Promise<unknown> => engine.act({ type: 'decline', at, phrase })
+    await expect(decline('forward/attach-1', 'one copy')).rejects.toMatchObject({ code: 'E_CONFIRM' })
+    await expect(decline('forward/copy', 'ONE COPY')).rejects.toMatchObject({ code: 'E_STATE' })
+    expect(engine.snapshot().mirror).toBe('lost')
+    await decline('forward/attach-1', 'ONE COPY')
+    expect(engine.snapshot()).toMatchObject({ at: 'forward/attach-1', mirror: 'none', link: 'none', canRollback: false })
+    await expect(decline('forward/attach-1', 'ONE COPY')).rejects.toMatchObject({ code: 'E_STATE' })
+    expect(revision(second)).toBe(before)
+    expect(isOpen(bench)).toBe(false)
+  })
+
   test('is never written when it belongs to something else', async () => {
     const { bench, second } = await paired()
     const file = join(second.root, 'session.json')

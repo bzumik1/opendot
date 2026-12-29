@@ -1,6 +1,6 @@
 use super::*;
 use crate::input::{Action, Button};
-use std::{cell::Cell, os::fd::FromRawFd, rc::Rc};
+use std::{cell::Cell, os::fd::FromRawFd, rc::Rc, sync::RwLockReadGuard};
 
 unsafe extern "C" {
     fn socketpair(domain: c_int, kind: c_int, protocol: c_int, fds: *mut c_int) -> c_int;
@@ -20,6 +20,7 @@ struct Log {
     fail: Cell<bool>,
     disconnect: Cell<Option<OwnedFd>>,
     persist_disconnect: Cell<Option<OwnedFd>>,
+    _no_fork: Option<RwLockReadGuard<'static, ()>>,
 }
 
 struct Worker {
@@ -62,6 +63,10 @@ fn ms(n: u64) -> Duration {
 fn pair(s: &mut Session) -> (Server<'_, Worker>, OwnedFd, Rc<Log>) {
     s.input(at(0), PRESS);
     s.input(at(5), RELEASE);
+    let log = Log {
+        _no_fork: Some(super::super::FORK.read().unwrap()),
+        ..Log::default()
+    };
     let mut fds = [-1; 2];
     assert_eq!(
         unsafe { socketpair(1, 5 | 0o2000000 | 0o4000, 0, fds.as_mut_ptr()) },
@@ -73,7 +78,7 @@ fn pair(s: &mut Session) -> (Server<'_, Worker>, OwnedFd, Rc<Log>) {
         bearer: Bearer::Attached(server),
         pending: None,
     };
-    (server, client, Rc::new(Log::default()))
+    (server, client, Rc::new(log))
 }
 
 fn write(fd: &OwnedFd, pdu: &[u8]) {

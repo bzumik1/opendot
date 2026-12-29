@@ -1,0 +1,436 @@
+{
+  "language": {
+    "short": "EN",
+    "name": "English",
+    "choose": "Language"
+  },
+  "app": {
+    "title": "OpenDot installer",
+    "name": "OpenDot",
+    "skip": "Skip to the content",
+    "expert": "Expert mode",
+    "help": "Help",
+    "restore": "Return the original software"
+  },
+  "pill": {
+    "connected": "Echo connected",
+    "waiting": "Echo not connected",
+    "lost": "Program not connected",
+    "demo": "Simulated Echo"
+  },
+  "flow": {
+    "label": "Steps",
+    "check": "Check",
+    "connect": "Connect",
+    "backup": "Back up",
+    "install": "Install",
+    "done": "done",
+    "current": "now",
+    "later": "later",
+    "step": "Step {number} of 4",
+    "back": "Way back"
+  },
+  "art": {
+    "off": "Echo Dot 5 with the power unplugged and the USB cable connected.",
+    "on": "Echo Dot 5 with power and USB cable connected.",
+    "done": "Echo Dot 5 with a green light ring, power and USB cable connected.",
+    "power": "Power",
+    "usb": "USB"
+  },
+  "noProgram": {
+    "title": "The simple installation needs the OpenDot program on your computer",
+    "text": "This page alone offers only expert mode. Start the program, and it opens this page by itself."
+  },
+  "connecting": {
+    "title": "Connecting to the program",
+    "text": "This takes a few seconds."
+  },
+  "gone": {
+    "title": "This page lost its connection",
+    "text": "Do not disconnect anything. If the window with the commands is still open, press Enter there and open the new link. Otherwise start OpenDot again the same way as before.",
+    "taken": {
+      "title": "The installation goes on in another tab",
+      "text": "Another tab took it over. Go on there and do not disconnect anything."
+    },
+    "tab": {
+      "title": "The installation is already open",
+      "text": "It is open in another tab. Go on there and do not disconnect anything."
+    }
+  },
+  "failed": {
+    "title": "The OpenDot program could not be reached",
+    "code": "This link does not work any more.",
+    "other": "The page may be open in another browser tab. If it is, go on there."
+  },
+  "resumed": "The program was opened again in the middle. Follow what the screen shows now.",
+  "check": {
+    "title": "Before you start",
+    "text": "You need a USB data cable soldered inside the Echo. The installation takes about 90 minutes. When the screen asks, you unplug the power four times. The USB cable stays connected.",
+    "points": {
+      "unit": {
+        "title": "Echo Dot, 5th generation",
+        "text": "New or used. The program checks that it is supported before it writes anything."
+      },
+      "cable": {
+        "title": "USB cable soldered in",
+        "text": "A data cable, plugged in without a hub."
+      },
+      "only": {
+        "title": "Nothing else connected",
+        "text": "No other Echo or circuit board."
+      },
+      "power": {
+        "title": "Computer on mains power",
+        "text": "Not running on battery."
+      },
+      "stay": {
+        "title": "Time to stay nearby",
+        "text": "About 1 hour 30 minutes."
+      },
+      "loss": {
+        "title": "I accept the risk",
+        "text": "OpenDot replaces the original software and removes Alexa. Sound and voice control do not work yet. This installation has not been tried on a real Echo, and the Echo could stop working for good."
+      }
+    },
+    "button": "Continue",
+    "left": {
+      "one": "Tick {n} more point to go on.",
+      "few": "Tick {n} more points to go on.",
+      "many": "Tick {n} more points to go on.",
+      "other": "Tick {n} more points to go on."
+    },
+    "release": {
+      "none": "There is no official release yet, so these four steps cannot install anything.",
+      "loading": "Downloading OpenDot {name}",
+      "loadingPlain": "Downloading OpenDot",
+      "ready": "OpenDot {name} is ready to install.",
+      "readyPlain": "OpenDot is ready to install.",
+      "refused": "OpenDot could not be downloaded or verified, so these four steps cannot install it. Check the Internet connection of this computer."
+    }
+  },
+  "plug": {
+    "why": {
+      "connect": "The Echo needs a fresh start so that this computer can talk to it.",
+      "backed-up": "The backup is complete. The program has checked that it can use it to restore the original software.",
+      "checked": "One more check is done.",
+      "start": "OpenDot is written to the Echo and checked.",
+      "again": "The program could not confirm the start. We will try it once more.",
+      "restore": "The Echo needs a fresh start before the original software can come back."
+    },
+    "unplug": {
+      "title": "Unplug the power",
+      "text": "Pull the power cable out of the Echo. Then click the button below and wait until the screen tells you to plug it in again."
+    },
+    "wait": {
+      "title": "Wait a moment",
+      "text": "Keep the power unplugged."
+    },
+    "replug": {
+      "title": "Connect the power now",
+      "text": "Plug the power back in. The computer is waiting for the Echo."
+    },
+    "found": {
+      "title": "The Echo is there",
+      "text": "Leave both cables connected."
+    },
+    "button": "I unplugged the power",
+    "usb": "Leave the USB cable connected.",
+    "seconds": {
+      "one": "{n} second",
+      "few": "{n} seconds",
+      "many": "{n} seconds",
+      "other": "{n} seconds"
+    },
+    "remaining": {
+      "one": "{n} second left",
+      "few": "{n} seconds left",
+      "many": "{n} seconds left",
+      "other": "{n} seconds left"
+    }
+  },
+  "work": {
+    "title": {
+      "connect": "Connecting",
+      "backup": "Making the backup",
+      "install": "Installing OpenDot",
+      "restore": "Bringing the original software back"
+    },
+    "part": {
+      "loader": "Waking up the Echo",
+      "flasher": "Starting the helper on the Echo",
+      "reading": "Copying the software of the Echo to this computer",
+      "reading-again": "Reading it a second time to be sure",
+      "identify": "Checking that this Echo is a supported one",
+      "way-back": "Checking that the original software could be restored",
+      "copying": "Making the second copy",
+      "preparing": "Getting the Echo ready",
+      "settings": "Saving your Wi-Fi settings",
+      "system": "Writing OpenDot",
+      "verify": "Reading back what was written",
+      "dry-run": "Trying the new start without changing anything",
+      "boot-files": "Writing the files that start the Echo",
+      "closing": "Finishing up",
+      "starting": "Waiting for OpenDot to start",
+      "restoring": "Writing the original software back"
+    },
+    "writing": "Do not disconnect anything",
+    "calm": "Leave everything connected.",
+    "progress": "Progress",
+    "percent": "{percent} %"
+  },
+  "backup": {
+    "title": "Back up the Echo",
+    "text": "The program now saves a copy of the software on the Echo to this computer. Without this copy there is no way back.",
+    "button": "Make the backup"
+  },
+  "second": {
+    "title": "Keep a second copy",
+    "text": "If this computer or its disk fails, a second copy keeps the backup available. Without a backup the original software cannot be restored. Use a disk you trust. The backup will also contain keys that give access to your Wi-Fi and Echo. Do not share it.",
+    "disks": "Choose a disk",
+    "free": "{size} free",
+    "none": "No other disk was found. Connect a USB stick or an external disk.",
+    "button": "Copy to this disk",
+    "skip": "Continue without a second copy",
+    "dialog": {
+      "title": "Continue with one copy?",
+      "text": "If this computer or its disk fails, the original software of this Echo is lost for good.",
+      "confirm": "Continue with one copy",
+      "cancel": "Go back"
+    },
+    "lost": "The second copy is not there any more. Connect the disk and copy the backup again, or go on with one copy."
+  },
+  "install": {
+    "title": "Install OpenDot",
+    "text": "OpenDot does not start without Wi-Fi. Enter the network that the Echo should use at home.",
+    "ssid": "Wi-Fi name",
+    "password": "Wi-Fi password",
+    "ssidHelp": "Exactly as it is written. The limit is 32 characters, fewer with accented letters.",
+    "passwordHelp": "8 to 63 characters: letters without accents, numbers, spaces and common symbols.",
+    "show": "Show",
+    "hide": "Hide",
+    "showLabel": "Show the password",
+    "hideLabel": "Hide the password",
+    "button": "Install OpenDot",
+    "errors": {
+      "ssidEmpty": "Enter the name of your Wi-Fi.",
+      "ssidLong": "This name is too long for a Wi-Fi network.",
+      "passwordShort": "The password needs at least 8 characters.",
+      "passwordLong": "The password can have at most 63 characters.",
+      "passwordChars": "Use only letters without accents, digits and common signs."
+    },
+    "dialog": {
+      "title": "Install now?",
+      "text": "Alexa is removed from this Echo, and nothing may be unplugged until the screen asks for it.",
+      "confirm": "Install",
+      "cancel": "Not yet"
+    },
+    "demo": "This is a demo with made-up details. Do not enter your own password."
+  },
+  "copied": {
+    "done": "A second copy of the backup is saved.",
+    "declined": "There is one copy of the backup, on this computer.",
+    "lost": "The second copy is no longer there. Only the copy on this computer is left."
+  },
+  "done": {
+    "started": {
+      "title": "OpenDot is running",
+      "text": "The installation is finished."
+    },
+    "unchecked": {
+      "title": "OpenDot is installed",
+      "text": "The reserve copy of the system was not checked. Keep the USB cable."
+    },
+    "waiting": {
+      "title": "OpenDot has started, one last check is running",
+      "text": "Leave the power and the USB cable connected until the check ends. You can already copy the key for Home Assistant."
+    },
+    "unverified": {
+      "title": "We could not verify that OpenDot started",
+      "text": "Keep the USB cable connected. Open Help to see what to do."
+    },
+    "name": "Your Echo is called {name}.",
+    "key": {
+      "title": "Key for Home Assistant",
+      "show": "Show the key",
+      "hide": "Hide the key",
+      "copy": "Copy the key",
+      "copied": "Copied",
+      "failed": "Copying did not work. Select the key and copy it.",
+      "label": "Key",
+      "text": "Home Assistant asks for it once. Do not share it."
+    },
+    "ha": {
+      "title": "Add it to Home Assistant",
+      "one": "Open Settings, then Devices and services.",
+      "two": "Choose Add on the new OpenDot device under ESPHome.",
+      "three": "Paste the key when Home Assistant asks for it."
+    },
+    "limits": {
+      "title": "What does not work yet",
+      "voice": "Voice control.",
+      "sound": "Sound.",
+      "updates": "Later updates need the USB cable."
+    }
+  },
+  "restore": {
+    "title": "Return the original software",
+    "text": "The program will try to restore the original software from your backup and remove OpenDot.",
+    "button": "Return the original software",
+    "cancel": "Cancel",
+    "dialog": {
+      "title": "Remove OpenDot?",
+      "text": "OpenDot and its settings will be removed from the Echo.",
+      "confirm": "Yes, return it",
+      "cancel": "Keep OpenDot"
+    }
+  },
+  "restored": {
+    "title": "The original software is back",
+    "text": "The program restored the original software and checked it. It could not check whether the Echo starts. Keep the backup."
+  },
+  "stopped": {
+    "title": "The installation stopped",
+    "back": "The return of the original software stopped",
+    "differs": "This Echo has different software than the one OpenDot was tested with.",
+    "unchanged": "Nothing was changed.",
+    "retry": {
+      "next": "Check both cables and leave the power connected.",
+      "button": "Try again"
+    },
+    "plug": {
+      "next": "Unplug the power of the Echo and leave the USB cable connected. Then click the button.",
+      "button": "I unplugged the power"
+    },
+    "help": {
+      "next": "The help explains what to do next.",
+      "button": "Open help"
+    },
+    "restore": {
+      "next": "You can try to restore the original software from your backup.",
+      "button": "Return the original software"
+    },
+    "codes": {
+      "unknown": "Something went wrong.",
+      "E_RELEASE": "There is no release that can be verified and installed.",
+      "E_DISK": "This computer could not save the files. Check that there is enough free space.",
+      "E_BUSY": "Another action is still running, or another program is using the Echo.",
+      "E_LINK": "The connection to the Echo was lost.",
+      "E_TIMEOUT": "The Echo did not answer in time.",
+      "E_DEVICE": "The Echo that answered is not the expected one.",
+      "E_BL2": "The Echo did not accept the start from this computer.",
+      "E_FASTBOOT": "The Echo did not start as expected.",
+      "E_POWER": "The Echo did not get a fresh start.",
+      "E_SILENT": "The Echo did not answer.",
+      "E_HASH": "A file is not the one that was expected.",
+      "E_FILE": "A file is missing or cannot be read.",
+      "E_COPY": "The second copy could not be made.",
+      "E_BACKUP": "The backup could not be verified.",
+      "E_FLASH": "Writing to the Echo failed.",
+      "E_FLASHSTATE": "The Echo is in a state that the program does not expect.",
+      "E_KEYS": "The keys for this Echo could not be prepared.",
+      "E_WIFI": "The Wi-Fi details could not be used.",
+      "E_SESSION": "The saved progress cannot be used.",
+      "E_STATE": "The page was behind the program.",
+      "E_UNEXPECTED": "Something unexpected happened."
+    },
+    "address": {
+      "title": "OpenDot runs, but Home Assistant may not find it",
+      "text": "The Echo is using a different network address than expected. Keep the USB cable connected. You can try to restore the original software from your backup."
+    },
+    "unconfirmed": {
+      "title": "We could not confirm the return to the normal system",
+      "text": "The program could not confirm that the Echo returned to its normal system after the last check. Leave both cables connected. Do not repeat the check."
+    },
+    "cut": {
+      "title": "Has the Echo already lost power and is it still off?",
+      "text": "Writing was interrupted. Without this computer the Echo may not start until the installation is finished or the original software is back. Keep the backup and leave the USB cable connected.",
+      "confirm": "Yes, it is still off",
+      "cancel": "Go back"
+    },
+    "interrupted": {
+      "title": "Writing was interrupted",
+      "text": "If the Echo still has power, do not unplug it. Check the USB cable and try again.",
+      "button": "The Echo already lost power"
+    }
+  },
+  "error": {
+    "action": "That did not work.",
+    "code": "Code: {code}"
+  },
+  "details": {
+    "title": "Details",
+    "checks": "Differences: {list}",
+    "empty": "Nothing yet."
+  },
+  "expert": {
+    "title": "Open expert mode?",
+    "text": "This mode can write to a real Echo, and a mistake can leave the Echo unable to start. It shows every single step, is in English and is meant for people who know the details.",
+    "demo": "In this demo the Echo stays simulated. Outside the demo this mode can write to a real Echo. It shows every single step, is in English and is meant for people who know the details.",
+    "confirm": "Open expert mode",
+    "cancel": "Stay here"
+  },
+  "demo": {
+    "title": "Demo · simulated Echo",
+    "text": "Nothing reaches a real device.",
+    "fault": "What goes wrong",
+    "speed": "Speed",
+    "times": "{speed}×",
+    "restart": "Start again",
+    "faults": {
+      "none": "Nothing",
+      "missed-window": "The Echo is plugged in too late",
+      "cable": "The USB cable comes loose",
+      "power-cut": "The power fails",
+      "other-firmware": "The Echo has other software",
+      "no-start": "OpenDot does not start"
+    }
+  },
+  "help": {
+    "title": "Help",
+    "close": "Close",
+    "need": {
+      "q": "What do I need?",
+      "a": "An Echo Dot 5 with a USB data cable soldered inside, a computer on mains power, the name and password of your Wi-Fi and about 90 minutes. We recommend a USB stick or an external disk for a second copy of the backup."
+    },
+    "unplug": {
+      "q": "When may I unplug the Echo?",
+      "a": "Only when the screen asks you to. Never while it says “Do not disconnect anything”."
+    },
+    "found": {
+      "q": "The computer does not find the Echo",
+      "a": "Use a data cable without a hub. Disconnect other Echos and boards. Allow the new accessory if your computer asks."
+    },
+    "closed": {
+      "q": "I closed the page or the program",
+      "a": "Do not disconnect anything. If the window with the commands is still open, press Enter there and open the new link. Otherwise start OpenDot again the same way as before. OpenDot looks where it stopped and tells you what to do."
+    },
+    "back": {
+      "q": "Can I go back to Alexa?",
+      "a": "Once writing has begun, you can try to restore the original software from your backup. Keep the backup, there is no way back without it."
+    },
+    "dead": {
+      "q": "The Echo does not start",
+      "a": "Do not throw away the backup and keep the USB cable soldered. Unplug only when the screen asks you to, and follow the screen."
+    },
+    "other": {
+      "q": "The Echo has different software",
+      "a": "OpenDot was not tried with it, so it cannot be installed there. Only if the screen says that nothing was changed: unplug the power and the USB cable, then plug the power in and use the Echo as before. Keep the backup."
+    },
+    "unverified": {
+      "q": "What if the start of OpenDot could not be verified?",
+      "a": "Check that the Echo is in reach of your Wi-Fi and that you entered the right name and password. Leave the USB cable connected. You can try to restore the original software from your backup."
+    },
+    "address": {
+      "q": "Home Assistant does not find the Echo",
+      "a": "The Echo is using a different network address than expected. Leave the USB cable connected and keep the backup. You can try to restore the original software from your backup."
+    },
+    "return": {
+      "q": "The return to the normal system was not confirmed",
+      "a": "The program could not confirm that the Echo returned to its normal system after the last check. Leave both cables connected. Do not repeat the check. You can try to restore the original software from your backup."
+    },
+    "stop": {
+      "q": "The program stopped and offers no next step",
+      "a": "Leave both cables connected and keep the backup folder. Find the error code under Details. Include it when asking for help with OpenDot. Never send the backup itself."
+    }
+  }
+}

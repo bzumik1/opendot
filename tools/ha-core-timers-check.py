@@ -56,6 +56,7 @@ class Bench:
         self.sentence = None
         self.timer_list = None
         self.player = None
+        self.button = None
         self.satellite = None
 
     def start(self):
@@ -76,6 +77,7 @@ class Bench:
         items = entity_registry.async_entries_for_config_entry(entity_registry.async_get(self.hass), entry.entry_id)
         [self.timer_list] = [item.entity_id for item in items if item.domain == "timer_list"]
         [self.player] = [item.entity_id for item in items if item.domain == "media_player"]
+        [self.button] = [item.entity_id for item in items if item.domain == "button"]
 
     async def answer(self, pattern, line):
         mark = self.agent.mark()
@@ -313,11 +315,16 @@ async def overlapping(bench):
     await bench.shows(True, "ringing light", "three have finished")
     await bench.heard(mark, "three have finished")
     await bench.hass.services.async_call("media_player", "media_stop", {"entity_id": bench.player}, blocking=True)
-    await bench.agent.wait_for(mark, "timers: 3 dismissed by")
-    await bench.settle((1, 0, 0), "media_stop silences all three, the fourth runs on")
+    stopped = bench.agent.mark()
+    await bench.heard(stopped, "the melody goes on after media_stop")
+    await bench.settle((1, 0, 3), "media_stop leaves all three ringing")
+    mark = bench.agent.mark()
+    await bench.hass.services.async_call("button", "press", {"entity_id": bench.button}, blocking=True)
+    await bench.agent.wait_for(mark, "timers: 3 dismissed by the button")
+    await bench.settle((1, 0, 0), "the button silences all three, the fourth runs on")
     await bench.shows(True, "countdown 12 of 12", "the fourth")
     await bench.quiet()
-    await bench.silence("after media_stop")
+    await bench.silence("after the button")
     [timer] = [key for key, item in (await bench.held()).items() if item["status"] == "active"]
     await bench.call("cancel_timer", timer_id=timer)
     await bench.settle((0, 0, 0), "the fourth is cancelled")
@@ -450,6 +457,7 @@ async def prepare(bench, proxy, key, wrong_key):
     entry = await core.add_device(hass, proxy.port, key, wrong_key)
     core.ENTITIES = core.ENTITIES | core.PLAYER_ENTITIES | {
         "0/binary_sensor/Ring problem", "0/text_sensor/Voice control", "timer_list",
+        "0/button/Dismiss ringing timers and alarms",
     }
     registry = entity_registry.async_get(hass)
     await until(
