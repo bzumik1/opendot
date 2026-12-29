@@ -4,7 +4,7 @@ import type { Action, Client, Fault, SimpleDo, Simple, Snapshot } from '../../co
 import type { LostReason } from '../../host/types'
 import { errorOf } from '../format'
 import { useLang } from '../lang'
-import { Confirm } from './dialog'
+import { Confirm, ExpertConfirm } from './dialog'
 import { Card, Details, Frame, type HelpAt, type Pill } from './frame'
 import { DEMO_WIFI } from './form'
 import { announced, codeKey, FAULTS, outcome, usesSerial, wayBack } from './keys'
@@ -207,11 +207,8 @@ export const SimpleSession = (props: { client: Client; snap: Snapshot; simple: S
         />
       ) : null}
       {leaving === turn && mayLeave ? (
-        <Confirm
-          title={t('expert.title')}
-          text={t('expert.text')}
-          confirm={t('expert.confirm')}
-          cancel={t('expert.cancel')}
+        <ExpertConfirm
+          demo={snap.demo !== null}
           disabled={busy}
           onConfirm={() => {
             setLeaving(null)
