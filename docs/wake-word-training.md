@@ -68,6 +68,8 @@ These are listed in `corpora.json` with their evidence. An entry that names one 
 | Sam, the non-binary voice; Piper `sam` | Apache-2.0 | the repository also has audio of other speakers, described only as publicly available, and the voice card does not say which files were used |
 | Alba speech corpus; Piper `alba` | CC BY 4.0 and a condition | the record adds "Any use derogatory to the voice talent is prohibited." |
 
+A small pilot on 22 December 2026, before the list was final, used two of these voices: `alba` for test phrases and `sam` for training phrases. Its model failed, is not used and is not in the repository; no later training, validation or test data of a model has either voice.
+
 ### Rules of the validator
 
 `python3 -I tools/wake-word-train/run.py check` reads the manifest, the trainer list and the recipe. Every other command does the same before it starts. It refuses:

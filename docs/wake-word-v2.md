@@ -129,13 +129,13 @@ The detector and the audio kept for Home Assistant both read one stream of 16 kH
 
 ## Data and licences
 
-Only CC0, CC BY 4.0, MIT and Apache-2.0. No recording and no model is committed. Nothing of Amazon's was opened, neither audio libraries nor models.
+Data, voices and models are only CC0, CC BY 4.0, MIT or Apache-2.0. No recording and no model is committed. The rule does not cover the programs on the training host: Piper 1.9.2, which makes the synthetic speech, is GPL-3.0-or-later. It is installed there separately. Nothing of it is in the repository, linked into the agent or part of an image. Two of our Python files, `tools/wake-word-train/wwt/speech.py` and `tools/wake-word-bench/preflight.py`, import it into their own process on that host; they contain no code of Piper and stay `MIT OR Apache-2.0`. See [the tools](wake-word-training.md#tools). Nothing of Amazon's was opened, neither audio libraries nor models.
 
 | Source | Licence | Amount | Use |
 |---|---|---|---|
 | [Wake word recordings of the Open Home Foundation's Wake Word Collective, "Okay Nabu"](https://huggingface.co/datasets/rhasspy/okay-nabu) | CC0 1.0 | 11,886 of 59,526 files chosen, 21.9 h; Czech 1,169, Slovak 645, English 6,000 | training, development, calibration, test, split by upload session |
 | [Home voice commands](https://huggingface.co/datasets/domdomegg/home-voice-commands) v1.0, test part | CC BY 4.0 | 916 phrases of one speaker | sealed, a case study |
-| Synthetic speech of Rounds 1 and 2 (Piper, approved voices only) | CC0, CC BY 4.0; Piper MIT | 17,989 wake words, 8,949 similar phrases | training |
+| Synthetic speech of Rounds 1 and 2 (Piper, approved voices only) | voices CC0, CC BY 4.0; the program Piper GPL-3.0-or-later | 17,989 wake words, 8,949 similar phrases | training |
 | LibriSpeech, Speech Commands, DEMAND, the CC0 part of FSD50K, SLR26 rooms | CC BY 4.0, CC0, Apache-2.0 | 464 h training speech before reservation, 11 h noise, 4,000 rooms | reserve 30.171 h from 79 LibriSpeech readers for development, excluded from fitting, mixing and mining. Add both spent reading and noise banks to development |
 | [FLEURS](https://huggingface.co/datasets/google/fleurs), training part, revision `70bb2e84` | CC BY 4.0 | 56.0 h in 25 languages: Czech 6 h, Slovak 4 h, the others 2 h | speech without the phrase for the second run; not used in the first |
 | [ICSI meetings](https://groups.inf.ed.ac.uk/ami/icsi/) | CC BY 4.0 | 50.888 h | calibration of false accepts |

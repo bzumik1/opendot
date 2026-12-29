@@ -4,7 +4,7 @@ Read [the measurements and limits](../../docs/wake-word-bench.md) and [the selec
 
 ## Reproduce development
 
-Run here with Rust 1.100.0 and Python 3.12. Set `ROOT` to the private root, `ROUND2` to the previous work root, `TRAINER` to the reviewed Round 2 training tool directory, and `ASR` to the local SYSTRAN small.en snapshot. Use a Python environment with NumPy 2.5.5, PyAV 19.1.0, faster-whisper 1.2.1, CTranslate2 4.9.4, TensorFlow CPU 2.22.0, PyArrow 21.0.0, piper-tts 1.9.2 and ONNX Runtime 1.32.0. Set `PY` to its interpreter. The renderer is imported from `TRAINER`. The guards and shared lock belong to the work root. Stop on any guard refusal.
+Run here with Rust 1.100.0 and Python 3.12. Set `ROOT` to the private root, `ROUND2` to the previous work root, `TRAINER` to the reviewed Round 2 training tool directory, and `ASR` to the local SYSTRAN small.en snapshot. Use a Python environment with NumPy 2.5.5, PyAV 19.1.0, faster-whisper 1.2.1, CTranslate2 4.9.4, TensorFlow CPU 2.22.0, PyArrow 21.0.0, piper-tts 1.9.2 and ONNX Runtime 1.32.0. Set `PY` to its interpreter. The renderer is imported from `TRAINER`. piper-tts is GPL-3.0-or-later: install it yourself on the host that runs the bench; nothing of it is in this repository or in an image. The guards and shared lock belong to the work root. Stop on any guard refusal.
 
 ```sh
 export CARGO_TARGET_DIR="$ROOT/run/astra-target" CARGO_BUILD_JOBS=2
