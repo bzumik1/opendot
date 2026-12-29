@@ -24,6 +24,8 @@ struct Heard {
     drains: usize,
     hold_write: Option<usize>,
     hold_drain: Option<usize>,
+    discards: usize,
+    hold_discard: bool,
 }
 
 #[derive(Default)]
@@ -71,6 +73,11 @@ impl Sink for Stepped {
         self.0
             .wait(|heard| heard.hold_drain != Some(drains) || cancel.load(Ordering::SeqCst));
         !cancel.load(Ordering::SeqCst)
+    }
+
+    fn discard(&mut self) {
+        self.0.change(|heard| heard.discards += 1);
+        self.0.wait(|heard| !heard.hold_discard);
     }
 }
 
@@ -366,6 +373,117 @@ fn the_button_ends_a_silent_answer() {
     assert!(rig.client.expect(RESPONSE_FINISHED).is_empty());
     assert_eq!(rig.client.expect(RUN_REQUEST), run_request(None));
     assert_eq!(rig.speakers.writes(), 0);
+}
+
+#[test]
+fn the_run_starts_while_the_server_stays_silent() {
+    let source = silent();
+    let mut rig = rig(&[&source]);
+    rig.player
+        .speak(&[&source.url()], Order::now(), ticket().completion())
+        .unwrap();
+    source.asked();
+    let heard = rig.listens();
+    let at = Instant::now();
+    assert_eq!(rig.voice.wake(heard, PHRASE), Ok(()));
+    rig.run_requested();
+    assert!(at.elapsed() < Duration::from_secs(2));
+}
+
+#[test]
+fn a_ringing_timer_is_dismissed_first_and_the_speech_stays() {
+    let source = silent();
+    let rig = rig(&[&source]);
+    let (timers, chimer) = timed(&rig.voice);
+    let ring = crate::timers::tests::message(3, "a", "", 0, 0, false);
+    timers.receive(crate::timers::decode(&ring).unwrap().unwrap());
+    until("the timer did not sound", || {
+        (!chimer.calls.lock().unwrap().is_empty()).then_some(())
+    });
+    rig.player
+        .speak(&[&source.url()], Order::now(), ticket().completion())
+        .unwrap();
+    source.asked();
+    let heard = rig.listens();
+    assert_eq!(rig.voice.wake(heard, PHRASE), Err(Refused::Dismissed));
+    assert!(rig.player.playing());
+}
+
+#[test]
+fn a_cue_that_replaces_waiting_speech_closes_listening() {
+    let first = silent();
+    let second = silent();
+    let rig = rig(&[&first, &second]);
+    rig.player
+        .speak(&[&first.url()], Order::now(), ticket().completion())
+        .unwrap();
+    first.asked();
+    rig.listens();
+    rig.speakers.change(|heard| heard.hold_write = Some(1));
+    Playback::announce(&*rig.player, &second.url(), Order::now()).unwrap();
+    rig.speakers.wait(|heard| heard.writes == 1);
+    rig.deaf();
+}
+
+#[test]
+fn a_claim_needs_the_wait_and_its_generation() {
+    let chime = silent();
+    let speech = silent();
+    let rig = rig(&[&chime, &speech]);
+    rig.speakers.change(|heard| heard.hold_write = Some(1));
+    let urls = [&*chime.url(), &*speech.url()];
+    rig.player
+        .speak(&urls, Order::now(), ticket().completion())
+        .unwrap();
+    chime.asked();
+    rig.listens();
+    let before = rig.player.generation();
+    chime.sound();
+    rig.speakers.wait(|heard| heard.writes == 1);
+    assert!(!rig.player.claim(rig.player.generation()));
+    rig.speakers.change(|heard| heard.hold_write = None);
+    rig.listens();
+    assert!(!rig.player.claim(before));
+    assert!(rig.player.claim(rig.player.generation()));
+}
+
+#[test]
+fn a_stopped_worker_still_at_the_output_closes_listening() {
+    let source = silent();
+    let rig = rig(&[&source]);
+    rig.speakers.change(|heard| {
+        heard.hold_write = Some(1);
+        heard.hold_discard = true;
+    });
+    rig.player
+        .speak(&[&source.url()], Order::now(), ticket().completion())
+        .unwrap();
+    source.asked();
+    source.sound();
+    rig.speakers.wait(|heard| heard.writes == 1);
+    rig.player.interrupt();
+    rig.speakers.change(|heard| heard.hold_write = None);
+    rig.speakers.wait(|heard| heard.discards == 1);
+    rig.deaf();
+    rig.speakers.change(|heard| heard.hold_discard = false);
+    wait_quiet(&rig.player);
+    rig.listens();
+}
+
+#[test]
+fn plain_media_that_sounds_closes_listening() {
+    let music = silent();
+    let rig = rig(&[&music]);
+    rig.speakers.change(|heard| heard.hold_write = Some(1));
+    Playback::play(&*rig.player, &music.url(), Order::now()).unwrap();
+    music.asked();
+    music.sound();
+    rig.speakers.wait(|heard| heard.writes == 1);
+    rig.deaf();
+    Playback::stop(&*rig.player);
+    rig.speakers.change(|heard| heard.hold_write = None);
+    wait_quiet(&rig.player);
+    rig.listens();
 }
 
 struct Ringing {
