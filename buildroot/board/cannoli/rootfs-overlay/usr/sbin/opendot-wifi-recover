@@ -51,7 +51,7 @@ SETTLE_SECONDS=2
 RESTORE_SECONDS=120
 PENDING_SECONDS=600
 
-STATE_KEYS="cls act_since next_scan next_reassociate next_cycle cycles next_restart episode_restarts boot_restarts busy_replies scan_reply assoc lease_since renew_done rebind_done next_dhcp renew_owed daemons_missing watchdog calls silent_restart"
+STATE_KEYS="cls act_since next_scan next_reassociate next_cycle cycles next_restart episode_restarts boot_restarts busy_replies scan_reply assoc lease_since renew_done rebind_done next_dhcp daemons_missing watchdog calls silent_restart"
 
 terminated=0
 pending=
@@ -249,7 +249,6 @@ load_state() {
 	renew_done=0
 	rebind_done=0
 	next_dhcp=0
-	renew_owed=0
 	daemons_missing=0
 	watchdog=
 	calls=0
@@ -554,19 +553,8 @@ restart_supplicant() {
 
 signal_dhcp() {
 	pid=$(pid_of "$DHCP_PID" udhcpc) || { echo "udhcpc is not running"; return 1; }
-	sent=
-	for sig in "$@"; do
-		if ! $KILL "-$sig" "$pid" 2> /dev/null; then
-			echo "${sent:+sent $sent, }could not send $sig"
-			return 1
-		fi
-		sent="${sent:+$sent }$sig"
-		case "$sig" in
-		USR1) renew_owed=0 ;;
-		USR2) renew_owed=1 ;;
-		esac
-	done
-	echo "sent $*"
+	$KILL -USR1 "$pid" 2> /dev/null || { echo "could not send USR1"; return 1; }
+	echo "sent USR1"
 }
 
 classify() {
@@ -656,7 +644,7 @@ associated_step() {
 	reset_episode
 	if [ -f "$IMPROV_RENEW" ]; then
 		held && return 0
-		if signal_dhcp USR1 > /dev/null && rm -f "$IMPROV_RENEW"; then
+		if signal_dhcp > /dev/null && rm -f "$IMPROV_RENEW"; then
 			log "requested DHCP renewal after Improv"
 			reset_dhcp
 			renew_done=1
@@ -672,7 +660,7 @@ associated_step() {
 		return 0
 	fi
 	if [ "$assoc" = 0 ]; then
-		if act "renewing the lease after reassociation" signal_dhcp USR1; then
+		if act "renewing the lease after reassociation" signal_dhcp; then
 			reset_dhcp
 			renew_done=1
 			lease_since=$now
@@ -681,15 +669,6 @@ associated_step() {
 		return 0
 	fi
 	assoc=1
-	if [ "$renew_owed" = 1 ]; then
-		if act "renewing the lease after an incomplete release and renew" signal_dhcp USR1; then
-			renew_done=1
-			rebind_done=1
-			next_dhcp=$((now + DHCP_SPACING))
-			[ "$lease_since" -lt 0 ] && lease_since=$now
-		fi
-		return 0
-	fi
 	if network_ok; then
 		[ "$lease_since" -ge 0 ] && log "lease and gateway usable again"
 		reset_dhcp
@@ -698,14 +677,14 @@ associated_step() {
 	[ "$lease_since" -lt 0 ] && lease_since=$now
 	t=$((now - lease_since))
 	if [ "$renew_done" = 0 ] && [ "$t" -ge "$RENEW_AFTER" ]; then
-		act "associated without a usable lease for $t s, renewing" signal_dhcp USR1 && renew_done=1
+		act "associated without a usable lease for $t s, renewing" signal_dhcp && renew_done=1
 	elif [ "$renew_done" = 1 ] && [ "$rebind_done" = 0 ] && [ "$t" -ge "$REBIND_AFTER" ]; then
-		if act "associated without a usable lease for $t s, releasing and renewing" signal_dhcp USR2 USR1; then
+		if act "associated without a usable lease for $t s, renewing again" signal_dhcp; then
 			rebind_done=1
 			next_dhcp=$((now + DHCP_SPACING))
 		fi
 	elif [ "$rebind_done" = 1 ] && [ "$now" -ge "$next_dhcp" ]; then
-		act "associated without a usable lease for $t s, renewing" signal_dhcp USR1 && next_dhcp=$((now + DHCP_SPACING))
+		act "associated without a usable lease for $t s, renewing" signal_dhcp && next_dhcp=$((now + DHCP_SPACING))
 	fi
 }
 
