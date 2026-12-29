@@ -417,7 +417,8 @@ umask 022
 [ -s "$NEWROOT/etc/wpa_supplicant/wpa_supplicant.conf" ] || fail "no Wi-Fi configuration"
 [ -s "$NEWROOT/root/.ssh/authorized_keys" ] || fail "no SSH authorized_keys"
 
-rm -f "$NEWROOT/run/opendot/reachable"
+rm -f "$NEWROOT/run/opendot/reachable" ||
+	log "a reachability marker below the new /run was not removed"
 
 publish_identity 2> /dev/kmsg || {
 	rm -rf "$IDENTITY" "$IDENTITY.new"

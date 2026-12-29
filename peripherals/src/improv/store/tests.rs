@@ -168,6 +168,7 @@ fn three_saves_rotate_previous_and_load_exact_active_bytes() {
 
 #[test]
 fn saved_state_survives_reopen() {
+    let _no_fork = crate::improv::FORK.read().unwrap();
     let scratch = Scratch::new();
     let dir = scratch.private_dir();
     {
@@ -370,6 +371,7 @@ fn readable_active_is_refused() {
 
 #[test]
 fn second_open_is_refused_while_first_is_held() {
+    let _no_fork = crate::improv::FORK.read().unwrap();
     let scratch = Scratch::new();
     let dir = scratch.private_dir();
     let held = open(&dir);

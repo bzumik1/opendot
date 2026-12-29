@@ -147,6 +147,12 @@ jobs:
           SHELL_UNDER_TEST=dash sh tools/test-wifi-fallback.sh
           SHELL_UNDER_TEST="busybox ash" sh tools/test-wifi-fallback.sh
           SHELL_UNDER_TEST=bash sh tools/test-wifi-fallback.sh
+          sh -n tools/test-wifi-mac.sh
+          busybox ash -n tools/test-wifi-mac.sh
+          shellcheck -S warning tools/test-wifi-mac.sh
+          SHELL_UNDER_TEST=dash sh tools/test-wifi-mac.sh
+          SHELL_UNDER_TEST="busybox ash" sh tools/test-wifi-mac.sh
+          SHELL_UNDER_TEST=bash sh tools/test-wifi-mac.sh
   rootfs-binding:
     runs-on: ubuntu-24.04
     timeout-minutes: 30

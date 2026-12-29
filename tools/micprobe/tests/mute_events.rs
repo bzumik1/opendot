@@ -1023,10 +1023,10 @@ mod linux {
         let status = status_of(&path);
         std::fs::remove_file(&path).unwrap();
         assert_eq!(status, Status::OpenFailed(io::ErrorKind::InvalidInput));
-        assert!(matches!(
+        assert_eq!(
             status_of("/dev/null".as_ref()),
-            Status::CapabilityFailed(_)
-        ));
+            Status::OpenFailed(io::ErrorKind::InvalidInput)
+        );
     }
 
     #[test]
