@@ -33,7 +33,7 @@ check() {
     echo "afe-buffer-probe: $name as expected, $(wc -l <"$name/failed") cases failed"
 }
 
-check original 'capture_cleared
+clear='capture_cleared
 capture_cleared_after_smaller_params
 heap_buffer_cleared
 grown_heap_buffer_cleared
@@ -41,5 +41,13 @@ failed_growth_clears_heap_buffer
 growth_clears_preallocated_buffer
 failed_growth_clears_preallocated_buffer
 '
+balance='params_twice_count_once
+free_without_params_keeps_other_stream
+second_free_keeps_other_stream
+sram_after_dram_drops_block_on_free
+'
+check original "$clear$balance"
 patch -s --batch -F0 -p1 -d tree <"$patches/0028-asoc-mt8519-clear-capture-buffer-on-free.patch"
+check clear-only "$balance"
+patch -s --batch -F0 -p1 -d tree <"$patches/0029-asoc-mt8519-balance-deep-idle-block.patch"
 check patched ''

@@ -315,6 +315,32 @@ static bool grown_playback_kept(void)
 	       is_filled(areas[SPEAKER], 4096, 0x5a);
 }
 
+static bool one_use_counts_once(void)
+{
+	return !hw_params(MIC, 30720) && blocks(1) && !hw_params(SPEAKER, 30720) && blocks(2) &&
+	       !hw_free(MIC) && blocks(1) && !hw_free(SPEAKER) && blocks(0);
+}
+
+static bool params_twice_count_once(void)
+{
+	return !hw_params(SPEAKER, 30720) && !hw_params(MIC, 30720) && !hw_params(MIC, 4096) &&
+	       blocks(2) && !hw_free(MIC) && blocks(1) && !hw_free(SPEAKER) && blocks(0);
+}
+
+static bool free_without_params_keeps_other_stream(void)
+{
+	return !hw_params(MIC, 30720) && !hw_free(SPEAKER) && !hw_free(REFERENCE) && blocks(1) &&
+	       !hw_free(MIC) && blocks(0);
+}
+
+static bool second_free_keeps_other_stream(void)
+{
+	return !hw_params(MIC, 30720) && !hw_params(SPEAKER, 30720) && blocks(2) &&
+	       !hw_free(SPEAKER) && blocks(1) && !hw_free(SPEAKER) && blocks(1) &&
+	       !hw_free(MIC) && blocks(0) && !hw_params(SPEAKER, 30720) && blocks(1) &&
+	       !hw_free(SPEAKER) && blocks(0);
+}
+
 static bool failed_alloc_takes_nothing(void)
 {
 	streams[MIC].dma_buffer.area = NULL;
@@ -329,6 +355,14 @@ static bool sram_is_not_cleared(void)
 	priv.fe_data[MIC].sram_vir_addr = sram;
 	return !hw_params(MIC, SRAM) && runtimes[MIC].dma_area == sram && blocks(0) &&
 	       !hw_free(MIC) && released(MIC) && blocks(0) && is_filled(sram, SRAM, 0x5a);
+}
+
+static bool sram_after_dram_drops_block_on_free(void)
+{
+	priv.fe_data[MIC].sram_size = SRAM;
+	priv.fe_data[MIC].sram_vir_addr = sram;
+	return !hw_params(MIC, 30720) && !hw_params(MIC, SRAM) && blocks(1) && !hw_free(MIC) &&
+	       released(MIC) && blocks(0);
 }
 
 #define CASE(name) { #name, name }
@@ -349,8 +383,13 @@ int main(void)
 		CASE(playback_kept),
 		CASE(grown_playback_kept),
 		CASE(second_free_touches_nothing),
+		CASE(one_use_counts_once),
+		CASE(params_twice_count_once),
+		CASE(free_without_params_keeps_other_stream),
+		CASE(second_free_keeps_other_stream),
 		CASE(failed_alloc_takes_nothing),
 		CASE(sram_is_not_cleared),
+		CASE(sram_after_dram_drops_block_on_free),
 	};
 
 	for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {

@@ -1,0 +1,51 @@
+Subject: [PATCH] ASoC: mt8519: balance the deep idle block of each stream
+
+Each use of a DRAM buffer takes a reference on a CPU latency request that
+all streams share, and each release drops one. The calls are not paired.
+ALSA calls hw_free again after a failed hw_params, also when the front end
+was never configured, and that call drops the reference of another running
+stream. User space may also call hw_params twice without a release. That
+takes two references, of which hw_free drops one, so the request stays.
+
+Remember in the front end data whether the stream holds the reference.
+Take it once and drop it once, whichever buffer the stream uses last. Each
+front end has one direction and one substream, and ASoC serializes its
+hw_params and hw_free with the card's PCM mutex.
+
+---
+--- a/sound/soc/mediatek/mt8519/mt8519-afe-common.h
++++ b/sound/soc/mediatek/mt8519/mt8519-afe-common.h
+@@ -193,6 +193,7 @@
+ struct mt8519_fe_dai_data {
+ 	bool slave_mode;
+ 	bool use_sram;
++	bool dpidle_blocked;
+ 	unsigned int sram_phy_addr;
+ 	void __iomem *sram_vir_addr;
+ 	unsigned int sram_size;
+--- a/sound/soc/mediatek/mt8519/mt8519-afe-pcm.c
++++ b/sound/soc/mediatek/mt8519/mt8519-afe-pcm.c
+@@ -1508,7 +1508,10 @@
+ 
+ 		fe_data->use_sram = false;
+ 
+-		mt8519_afe_block_dpidle(afe);
++		if (!fe_data->dpidle_blocked) {
++			mt8519_afe_block_dpidle(afe);
++			fe_data->dpidle_blocked = true;
++		}
+ 	} else {
+ 		/* own descriptor: never clobber the preallocated DRAM buffer */
+ 		struct snd_dma_buffer *dma_buf = &fe_data->sram_buf;
+@@ -1542,8 +1545,11 @@
+ 		mt8519_clear_capture_dmabuf(substream);
+ 
+ 		ret = snd_pcm_lib_free_pages(substream);
++	}
+ 
++	if (fe_data->dpidle_blocked) {
+ 		mt8519_afe_unblock_dpidle(afe);
++		fe_data->dpidle_blocked = false;
+ 	}
+ 
+ 	return ret;

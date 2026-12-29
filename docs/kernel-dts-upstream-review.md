@@ -42,7 +42,7 @@ Two branches use or proposed `0018`, and the accelerometer and room temperature 
 | 0026 | `0026-pmdomain-mt8519-keep-adsp-top-default-off.patch` | this branch | new, first proposed as `0019` |
 | 0027 | free | | |
 | 0028 | `0028-asoc-mt8519-clear-capture-buffer-on-free.patch` | `mic-buffer-driver` | new |
-| 0029 | free | | |
+| 0029 | `0029-asoc-mt8519-balance-deep-idle-block.patch` | `mic-buffer-driver` | new |
 | 0030 | `0030-adsp-mediatek-add-mt8519-hifi4.patch` | `mt8519-hifi4-adsp` | the same |
 | 0031 | `0031-dt-bindings-mt8519-adsp.patch` | `mt8519-hifi4-adsp` | the same |
 | 0032 | `0032-remoteproc-mt8519-adsp-diagnostics.patch` | `mt8519-hifi4-adsp` | the same |

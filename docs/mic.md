@@ -501,9 +501,15 @@ Patch `0028` clears the buffer of a capture stream when `hw_free` releases it, a
 
 - While a capture runs, or is stopped but not released, the buffer holds sound. Stopping alone clears nothing.
 - A power cut or a kernel crash runs no `hw_free`.
-- **AFE SRAM is not cleared.** The device tree describes an SRAM window, but a front end uses it only with a `mediatek,<name>-use-sram` property, and none has one. Before anybody adds one, the driver needs three things: a clear with `memset_io()`, because SRAM is mapped with `ioremap()`; a release of the DRAM buffer, cleared, when a second `hw_params` replaces it with SRAM; and a detach of the SRAM descriptor when a second `hw_params` goes the other way, because today ALSA would free it like an ordinary buffer.
+- **AFE SRAM is not cleared.** The device tree describes an SRAM window, but a front end uses it only with a `mediatek,<name>-use-sram` property, and none has one. Before anybody adds one, the driver needs three things: a clear with `memset_io()`, because SRAM is mapped with `ioremap()`; a release of the DRAM buffer, cleared, when a second `hw_params` replaces it with SRAM; and a detach of the SRAM descriptor when a second `hw_params` goes the other way, because today ALSA would free it like an ordinary buffer. When SRAM replaces DRAM, the deep idle block (below) also stays until `hw_free`.
 
 `tools/afe-buffer-probe/run.sh /path/to/linux-6.12.120.tar.xz` needs GNU tar, xz, patch and a host C compiler. It checks the archive against the Buildroot hash, extracts the driver's allocation and release functions and those of the ALSA core, and runs them on the host with and without the patch. The unpatched functions must fail exactly the listed cases. The cases cover capture, playback, a second release, a smaller and a larger second configuration, a failed allocation, a buffer from the heap and SRAM. The test simulates the memory and the streams. It does not run ALSA, DMA or the real device.
+
+### The deep idle block
+
+While a stream has a DRAM buffer, the driver asks the kernel for a CPU wake-up latency of at most 1200 µs, meant to keep the SoC out of deep idle. All streams share that request: `hw_params` adds one to a count and `hw_free` takes one away. The calls are not always paired. After a failed `hw_params` ALSA calls `hw_free` also for a front end that holds nothing, which took away the block of another running stream. A program may also call `hw_params` twice before one `hw_free`, and then the count never returned to zero.
+
+Patch `0029` keeps in each front end whether it holds a block, so it adds one at most once and takes away only its own. The same test covers both cases, with another stream running. The error is in the count. It has no known effect today: OpenDot's kernel is built without CPU idle, and the device tree describes no deeper idle state. It could matter with CPU idle enabled and a deep enough idle state.
 
 ## Proposed tests, not implemented
 
