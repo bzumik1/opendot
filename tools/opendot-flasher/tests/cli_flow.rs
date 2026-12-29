@@ -44,6 +44,7 @@ struct Fake {
     log: Mutex<Vec<String>>,
     inputs: Mutex<Vec<String>>,
     files: Mutex<Vec<String>>,
+    approved: Mutex<Vec<Vec<u8>>>,
     list: Vec<(String, String, bool)>,
 }
 
@@ -59,6 +60,7 @@ impl Fake {
             log: Mutex::new(Vec::new()),
             inputs: Mutex::new(Vec::new()),
             files: Mutex::new(Vec::new()),
+            approved: Mutex::new(Vec::new()),
             list,
         }
     }
@@ -197,6 +199,9 @@ impl Backend for Fake {
         let mut data = Vec::new();
         body.read_to_end(&mut data).unwrap();
         self.files.lock().unwrap().push(role.to_owned());
+        if role == "approved" {
+            self.approved.lock().unwrap().push(data);
+        }
         Ok(())
     }
 }
@@ -651,10 +656,30 @@ fn keys_modes() {
         .position(|(_, kind, _)| kind == "keys")
         .unwrap();
     fake.at(index);
-    let result = run("generate\nNO CONTROLLER\nAABBCCDDEEFF\n\n", false, |io| {
-        cli::guided(&fake, None, &kit.options, io)
-    });
+    kit._temp.write("signed-1", b"signed once");
+    kit._temp.write("signed-2", b"signed again");
+    let (first, second) = (kit._temp.path("signed-1"), kit._temp.path("signed-2"));
+    let backend = Failing {
+        fake: &fake,
+        steps: Mutex::new(vec![Stop::new("E_APPROVED", "Not signed by this key.")]),
+        serial: Mutex::new(Vec::new()),
+    };
+    let result = run(
+        &format!(
+            "generate\nNO CONTROLLER\n{}\nAABBCCDDEEFF\n\n\n{}\nAABBCCDDEEFF\n\n",
+            first.display(),
+            second.display()
+        ),
+        false,
+        |io| cli::guided(&backend, None, &kit.options, io),
+    );
     assert!(result.result.is_err());
+    assert_eq!(
+        *fake.approved.lock().unwrap(),
+        [b"signed once".to_vec(), b"signed again".to_vec()]
+    );
+    assert_eq!(fake.actions()[1], "step keys");
+    assert!(result.out.contains("keys/private/approver.pem"));
     assert!(fake.actions()[0].starts_with("keys Generate Some(\"NO CONTROLLER\")"));
     assert!(result.out.contains(&"d".repeat(64)));
     let fake = Fake::new();

@@ -898,6 +898,18 @@ fn keys_input(
         );
         say(io, &format!("  {device}"));
     }
+    if snap
+        .keys
+        .as_ref()
+        .is_some_and(|keys| keys.mode == KeyMode::Generate)
+    {
+        say(
+            io,
+            "Sign the list of builds with tools/approve-package.sh and the new key keys/private/approver.pem in the session folder. The list you gave with the package is signed by another key.",
+        );
+        let list = ask(io, "Newly signed list of approved builds:")?;
+        upload(backend, "approved", Path::new(&list))?;
+    }
     say(
         io,
         "Twelve digits from 0-9 and A-F, as in the report of the Echo. Colons are fine.",
