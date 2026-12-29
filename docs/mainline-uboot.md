@@ -471,6 +471,14 @@ Register values are `0x%08x`, and a triple is three of them separated by spaces,
 - No USB device is enumerated after stock Fire OS has finished booting.
 - On macOS (Darwin 27), `ioreg -p IOUSB` does not list `idVendor` and `idProduct`. `ioreg -p IOService -r -c IOUSBHostDevice -l` does, and gives the VID:PID.
 
+**BL2 after the greeting, 29 and 30 December 2026 [P].** One stock Echo Dot 5 and one Apple Silicon Mac (macOS 27.0.1), watched through `ioreg`, so every start of a window is known only to a few hundredths of a second:
+- Without an answer from the computer, the port stayed for 0.76 to 0.80 s, longer than the 570 ms above. The two were watched in different ways, and no reason for the difference was looked for. It reported no USB serial number.
+- A page in Chrome sent only the greeting of the download protocol, `A0 0A 50 05`, one byte at a time, and got `5F F5 AF FA`. Then it closed the port and sent no image. This was right in 3 of 3 cold starts, and complete 0.51 to 0.63 s after the port appeared.
+- After that BL2 stayed on USB: 98.8 s, 152.2 s, and at least 92.4 s in the third start, where the watch ended first. The port did not come back by itself. The first two ended after the page had asked for the power to be cut; the watch sees only that the port is gone, not why.
+- **Before, this was open.** From reading BL2, two outcomes looked possible: BL2 waits without a time limit of its own [S], or the watchdog that BL2 arms ends the wait after about 30 to 60 s [A]. The run fits the first. It gives no upper limit, because nobody waited longer than 152 s.
+- **What follows for a loader:** the greeting has to fit into the window, the image does not. An Echo that was greeted and then left alone does not start by itself in this time; it needs a power cut.
+- **Not shown:** whether BL2 still takes an image after such a pause, whether the first byte of the greeting is already enough to hold it, and any other Echo.
+
 **Run 1, 2026-12-18 [P].** `u-boot-phase1-usb.bin` from commit `434fbf4`, started from RAM on the USB test unit and watched from the Apple Silicon Mac of the bench notes:
 - Clean mainline U-Boot `v2026.10` booted from RAM on the first attempt.
 - About 1.8 s after start, macOS enumerated the gadget at High Speed as `18d1:4ee0`, manufacturer `U-Boot`, product `USB download gadget`, serial `opendot-phase1`, `bDeviceClass` 0, `bcdDevice` `0x7eaa`.

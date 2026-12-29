@@ -2,7 +2,7 @@
 
 A guided host side for the USB installation of OpenDot on an Echo Dot 5th generation (`cannoli`). It drives `opendot-flash`, the tool that runs in the RAM flasher on the Echo, and adds what that tool leaves to the operator: the file transfer, the backup, the order of the session and the proof between the steps.
 
-**Status: nothing here has run on a physical Echo.** All results come from a simulator that runs the device script and either a stand-in or the real `opendot-flash.sh` under BusyBox. A session on a unit writes `uboot_a` and `uboot_b`, so it needs the `risk-reviewer` pass and Jakub's written approval that `CLAUDE.md` asks for.
+**Status: nothing here has run on a physical Echo.** Only a separate test page has [greeted one](#allow-the-echo-in-chrome-on-a-mac-in-advance). All results come from a simulator that runs the device script and either a stand-in or the real `opendot-flash.sh` under BusyBox. A session on a unit writes `uboot_a` and `uboot_b`, so it needs the `risk-reviewer` pass and Jakub's written approval that `CLAUDE.md` asks for.
 
 There are two ways to use it, with one page and one plan:
 
@@ -101,7 +101,7 @@ Serve `web-flasher/dist/hosted` from `localhost` or over HTTPS and open it. A ho
 
 The page sends the first program to the Echo over Web Serial and stops there. It changes nothing in the flash. Without an official release, which is the case today, it says so and touches no device.
 
-BL2 shows its port (`0e8d:2000`) only for about half a second after power-on, and a browser may use only a port that the person has allowed.
+BL2 shows its port (`0e8d:2000`) only for a moment after power-on, 0.57 to 0.80 s in our measurements, and a browser may use only a port that the person has allowed.
 
 | | Chrome, Edge (main way) | Firefox 151 or newer |
 |---|---|---|
@@ -112,7 +112,84 @@ BL2 shows its port (`0e8d:2000`) only for about half a second after power-on, an
 
 If the page waits for a known Echo twice in vain, it forgets the permission and asks again.
 
-Safari and phones cannot do it, and the page says what to open instead. Whether BL2 of this Echo reports a serial number has not been checked `[U]`. All of this was tried with software Echos only. The tests use a mock. A real Chromium and a real Firefox under Linux sent this first program to a USB device made in software; that is a trial of this one step in the browser, not of a whole installation. How fast a person is, and macOS and Windows, are not tried.
+Safari and phones cannot do it, and the page says what to open instead. The one Echo that was measured reports no USB serial number, so Chrome on a Mac is expected to ask again at every start; [a setting made in advance](#allow-the-echo-in-chrome-on-a-mac-in-advance) avoids that. This page itself was tried with software Echos only. The tests use a mock. A real Chromium and a real Firefox under Linux sent this first program to a USB device made in software; that is a trial of this one step in the browser, not of a whole installation. Windows is not tried. On a Mac, one person needed five tries to allow the Echo by hand in a test page.
+
+### Allow the Echo in Chrome on a Mac in advance
+
+**Status: measured with a test page on one Echo. The page of this repository does not offer the file yet.**
+
+Chrome has a setting that lets one web address use one kind of USB serial device without a question: [`SerialAllowUsbDevicesForUrls`](https://chromeenterprise.google/policies/serial-allow-usb-devices-for-urls/). Companies set it for their computers. On a Mac a person can set it for themselves with a small configuration profile, a file that ends in `.mobileconfig`. The page may then open the port of the Echo as soon as it appears. Nobody has to click within a second, and it does not matter that the Echo has no USB serial number.
+
+#### What is in the file
+
+| Part | Value | Meaning |
+|---|---|---|
+| `PayloadType` of the inner part | `com.google.Chrome` | only Chrome reads it |
+| `SerialAllowUsbDevicesForUrls` → `urls` | the exact address of the page | no other page gets anything. Scheme, host and port must match |
+| `SerialAllowUsbDevicesForUrls` → `devices` | vendor 3725, product 8192, which is `0e8d:2000` | the port that BL2 shows at power-on. The number is not special to the Echo: another device with a MediaTek preloader can use it too |
+| `PayloadScope` | `User` | only the person who installs it, not the whole Mac |
+| `PayloadRemovalDisallowed` | `false` | the person can delete it at any time |
+| [`DurationUntilRemoval`](https://developer.apple.com/documentation/devicemanagement/toplevel) | a number of seconds | macOS should delete the file by itself after this time |
+
+The file holds this one setting and no program. It needs no key and no account. The core of it:
+
+```xml
+<key>SerialAllowUsbDevicesForUrls</key>
+<array>
+  <dict>
+    <key>devices</key>
+    <array>
+      <dict>
+        <key>vendor_id</key><integer>3725</integer>
+        <key>product_id</key><integer>8192</integer>
+      </dict>
+    </array>
+    <key>urls</key>
+    <array><string>https://installer.example</string></array>
+  </dict>
+</array>
+```
+
+Never use `SerialAllowAllPortsForUrls` here, and never a whole vendor: both would allow far more than the Echo.
+
+#### What it costs
+
+- macOS warns that the file is not signed. Read the address in it before you go on.
+- While the setting is there, Chrome says "Managed by your organization". No organization manages the computer, Chrome shows this for every such setting.
+- Whoever controls the address in the file can talk to these devices while the setting is there. So the address must be one that you trust with the installation itself.
+- On a computer of a company or a school, do not install it. It can clash with their settings.
+
+#### How to delete it
+
+Open **System Settings**, **General**, **Device Management**, choose the profile and click the minus sign ([Apple's guide](https://support.apple.com/guide/mac-help/mh35474/mac)). This is the path of current macOS versions; older ones keep the page elsewhere. The sentence about the organization should then disappear from Chrome, at the latest after a restart of Chrome.
+
+#### What was measured
+
+29 and 30 December 2026: one stock Echo Dot 5, one Apple Silicon Mac with macOS 27.0.1 and without device management, Chrome 159 with a new profile, the page on `localhost`. All times count from the moment when the Mac first listed the Echo, which is known to a few hundredths of a second.
+
+| | Start 1 | Start 2 | Start 3 |
+|---|---|---|---|
+| **First run, port not opened:** Echo visible for | 0.80 s | 0.79 s | 0.79 s |
+| the page knew about it after | 0.29 s | 0.24 s | 0.26 s |
+| **Second run, with the greeting:** the page knew about it after | 0.30 s | 0.34 s | 0.40 s |
+| port open | 0.32 s | 0.35 s | 0.44 s |
+| first answer of the Echo | 0.36 s | 0.39 s | 0.48 s |
+| greeting complete | 0.51 s | 0.54 s | 0.63 s |
+| Echo then stayed on USB for | 98.8 s in all | 152.2 s in all | at least 92.4 s |
+
+- All six starts were caught without a click in Chrome.
+- The greeting is four bytes and carries no image. What BL2 does afterwards is described in [mainline U-Boot](mainline-uboot.md#37-phase-1-usb-build-as-implemented).
+- The page must call `navigator.serial.getPorts()` once before it asks for the plug. Chrome reports a new port only to a page that has done so; an earlier test page without that call missed a start.
+- After an answer of the Echo a page must not say that the original system starts again. The Echo waits, and the person has to cut the power.
+
+#### What was not verified
+
+- Sending an image from a browser to a real Echo and starting it.
+- Another Echo, another Mac, another version of macOS or Chrome, a busy computer. Three starts say nothing about the slowest case.
+- That macOS deletes the file by itself after the set time, and what happens to an open connection when it does.
+- Whether people without technical knowledge manage the steps.
+- Microsoft Edge, which has the same setting but reads it from its own place (`com.microsoft.Edge`), and Chrome on Linux, where the setting is a file that needs the administrator.
+
 
 ### Terminal only
 
@@ -171,7 +248,7 @@ If the backup differs, the page offers a report for the issues of this project. 
 
 #### The BL2 USB loader
 
-`src/core/bl2usb.rs` speaks the plain download protocol of the window at `0e8d:2000`: handshake, address, length, data, checksum, jump. It sends only one image, the `ram-uboot` of the signed release, only to the fixed address `0x200000`, and only after its SHA-256, its FIT header and `anti-rollback-version` 2 were checked. The window is open for about half a second after power-on, so the program waits for the port before the power is connected. Only the first greeting is searched for in what the port sends; every later answer must be exact, and any other byte stops the transfer. If it misses the window, the Echo starts from its flash as usual and the page asks to try again.
+`src/core/bl2usb.rs` speaks the plain download protocol of the window at `0e8d:2000`: handshake, address, length, data, checksum, jump. It sends only one image, the `ram-uboot` of the signed release, only to the fixed address `0x200000`, and only after its SHA-256, its FIT header and `anti-rollback-version` 2 were checked. The window is open for 0.57 to 0.80 s after it appears, so the program waits for the port before the power is connected. Only the first greeting is searched for in what the port sends; every later answer must be exact, and any other byte stops the transfer. If it misses the window, the Echo starts from its flash as usual and the page asks to try again. If the Echo answered the greeting and the transfer then stopped, the one Echo that was measured [waited and did not start by itself](mainline-uboot.md#37-phase-1-usb-build-as-implemented); it needs a power cut.
 
 #### The signed release
 
