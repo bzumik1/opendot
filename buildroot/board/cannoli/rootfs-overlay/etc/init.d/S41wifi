@@ -148,7 +148,7 @@ own_joined() {
 search_own() {
 	own_joined && return 0
 	[ "$link" = unknown ] || name_next
-	[ -n "$scanned" ] || [ -n "$todo" ] || [ "$link" != fallback ] || [ "$(wpa scan)" != OK ] || scanned=1
+	[ -n "$scanned" ] || [ -n "$todo" ] || [ "$link" != fallback ] || ! in_time || [ "$(wpa scan)" != OK ] || scanned=1
 	return 1
 }
 
@@ -164,15 +164,21 @@ probe() {
 	deadline=$((now + NAME_SECONDS * 100))
 }
 
+in_time() {
+	uptime_cs
+	[ "$now" -lt "$deadline" ]
+}
+
 name_next() {
 	[ -n "$todo" ] || return 0
 	set -- $todo
-	[ "$(wpa set_network "$1" scan_ssid 1)" = OK ] || failed="$failed $1"
-	shift
-	todo="$*"
-	uptime_cs
-	[ "$now" -lt "$deadline" ] || {
-		failed="$failed $todo"
+	if [ "$link" != fallback ] || in_time; then
+		[ "$(wpa set_network "$1" scan_ssid 1)" = OK ] || failed="$failed $1"
+		shift
+		todo="$*"
+	fi
+	in_time || {
+		failed="$failed${todo:+ $todo}"
 		todo=
 		tries=3
 	}
