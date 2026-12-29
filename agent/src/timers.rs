@@ -46,6 +46,9 @@ pub struct Started {
 pub trait Chimer: Send + Sync {
     fn chime(&self, sound: Sound, insist: bool) -> Result<Started, String>;
     fn silence(&self, id: u64);
+    fn overdue(&self) -> bool {
+        false
+    }
 }
 
 pub type Busy = Box<dyn Fn() -> bool + Send + Sync>;
@@ -724,7 +727,8 @@ impl Timers {
 
     fn sound(&self, call: Call) -> Result<Started, String> {
         let chimer = self.chimer.as_ref().ok_or("there is no output")?;
-        if !call.insist && (self.busy)() {
+        let overdue = matches!(call.sound, Sound::Finished(_)) && chimer.overdue();
+        if !call.insist && !overdue && (self.busy)() {
             return Err("Assist is active".into());
         }
         chimer.chime(call.sound, call.insist)

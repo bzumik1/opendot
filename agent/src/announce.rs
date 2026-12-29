@@ -259,6 +259,7 @@ struct Job {
     cancel: Arc<AtomicBool>,
     fetch: Arc<AtomicBool>,
     why: Arc<OnceLock<Outcome>>,
+    silent: Arc<Mutex<Option<Instant>>>,
 }
 
 impl Job {
@@ -270,6 +271,15 @@ impl Job {
 
     fn cancelled(&self) -> bool {
         self.cancel.load(Ordering::SeqCst)
+    }
+
+    fn silent_since(&self, since: Option<Instant>) {
+        *self.silent.lock().unwrap_or_else(PoisonError::into_inner) = since;
+    }
+
+    fn silent_for(&self, limit: Duration) -> bool {
+        let since = *self.silent.lock().unwrap_or_else(PoisonError::into_inner);
+        since.is_some_and(|since| since.elapsed() >= limit)
     }
 }
 
@@ -284,6 +294,14 @@ struct State {
     last: Option<Report>,
     #[cfg(test)]
     reported: u64,
+}
+
+impl State {
+    fn overdue(&self, limit: Duration) -> bool {
+        self.current
+            .as_ref()
+            .is_some_and(|job| job.silent_for(limit))
+    }
 }
 
 struct Shared {
@@ -543,6 +561,7 @@ impl Player {
             cancel: Arc::default(),
             fetch: Arc::default(),
             why: Arc::default(),
+            silent: Arc::default(),
         };
         if let Some(previous) = state.current.replace(job.clone()) {
             previous.end(Outcome::Replaced);
@@ -553,6 +572,11 @@ impl Player {
 }
 
 impl Player {
+    #[cfg(test)]
+    pub(crate) fn limits(&self) -> Limits {
+        self.limits
+    }
+
     fn begin(&self, url: &str, order: Order) -> Result<(), String> {
         self.refuse_broken()?;
         let target = self.admit(url)?;
@@ -612,10 +636,11 @@ impl Chimer for Player {
         let job = {
             let mut state = self.shared.lock();
             let alarm = matches!(sound, Sound::Finished(_));
+            let overdue = state.overdue(self.limits.stall);
             match state.current.as_ref().map(|job| job.part) {
                 None if alarm || !state.deck.sounding => {}
                 Some(Part::Chime) => return Err("another sound is playing".into()),
-                Some(Part::Speech) if alarm && insist => {}
+                Some(Part::Speech) if alarm && (insist || overdue) => {}
                 _ => return Err("the output is in use".into()),
             }
             let job = self
@@ -647,6 +672,10 @@ impl Chimer for Player {
 
     fn silence(&self, id: u64) {
         self.shared.end_job(id, Outcome::Stopped);
+    }
+
+    fn overdue(&self) -> bool {
+        self.shared.lock().overdue(self.limits.stall)
     }
 }
 
@@ -941,7 +970,9 @@ impl Task {
 
     fn open(&self, report: &mut Report, target: &Target) -> Result<Opened, String> {
         let cancel = Arc::clone(&self.job.fetch);
-        let body = http_source::fetch(
+        self.job.silent_since(Some(Instant::now()));
+        let late = Instant::now() + self.limits.response;
+        let mut body = http_source::fetch(
             &target.origin,
             &target.path,
             self.limits,
@@ -950,6 +981,7 @@ impl Task {
         )
         .map_err(Refusal::describe)?;
         report.response = Some(body.responded - self.order.received);
+        body.within(late, Refusal::ResponseTimeout);
         let mut decoder = Decoder::open(body).map_err(failed)?;
         report.format = Some(decoder.format());
         let first = decoder
@@ -957,6 +989,8 @@ impl Task {
             .map_err(|e| failed(DecodeError::Io(e)))?
             .ok_or("no audio in the stream")?
             .to_vec();
+        decoder.source().stalls_after(self.limits.stall);
+        self.job.silent_since(None);
         report.first_block = Some(self.order.received.elapsed());
         log_start(report, self.cue);
         Ok((decoder, first))
@@ -1027,6 +1061,7 @@ pub(crate) mod tests {
         http_source::tests::{origin, quick, read_request, serve},
         output::{self, Level},
         speech::Ticket,
+        timers::{Busy, Event, Kind, Parts, Timers},
         wav::{
             BLOCK_BYTES,
             tests::{header, pcm},
@@ -1388,6 +1423,181 @@ pub(crate) mod tests {
         assert!(report.cue < Duration::from_millis(50), "{:?}", report.cue);
         let decode = report.first_block.unwrap() - response;
         assert!(decode < Duration::from_millis(50), "{decode:?}");
+    }
+
+    #[test]
+    fn speech_may_start_later_than_the_stall_limit() {
+        let script = serve(|mut s| {
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+            thread::sleep(Duration::from_millis(700));
+            let _ = s.write_all(&header(48_000, 1, None));
+            let _ = s.write_all(&pcm(960));
+        });
+        let mut h = harness(script.addr);
+        h.player.limits.response = Duration::from_secs(2);
+        h.player.announce(&url(script.addr), Order::now()).unwrap();
+        assert_eq!(settle(&h.player).outcome, Outcome::Finished);
+    }
+
+    #[test]
+    fn a_stop_ends_the_wait_for_the_first_sound() {
+        let (hold, release) = mpsc::channel::<()>();
+        let script = serve(move |mut s| {
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+            let _ = release.recv_timeout(Duration::from_secs(5));
+        });
+        let mut h = harness(script.addr);
+        h.player.limits.response = Duration::from_secs(5);
+        h.player.announce(&url(script.addr), Order::now()).unwrap();
+        thread::sleep(Duration::from_millis(700));
+        assert!(!h.player.quiet());
+        h.player.stop();
+        assert_eq!(settle(&h.player).outcome, Outcome::Stopped);
+        drop(hold);
+    }
+
+    struct Noted(Arc<Player>, mpsc::Sender<Instant>);
+
+    impl Chimer for Noted {
+        fn chime(&self, sound: Sound, insist: bool) -> Result<Started, String> {
+            let started = self.0.chime(sound, insist);
+            if started.is_ok() {
+                let _ = self.1.send(Instant::now());
+            }
+            started
+        }
+
+        fn silence(&self, id: u64) {
+            self.0.silence(id);
+        }
+
+        fn overdue(&self) -> bool {
+            self.0.overdue()
+        }
+    }
+
+    fn alarms(player: &Arc<Player>, busy: Busy) -> (Arc<Timers>, mpsc::Receiver<Instant>) {
+        let (sounded, sounds) = mpsc::channel();
+        let timers = Timers::start(Parts {
+            chimer: Some(Arc::new(Noted(Arc::clone(player), sounded))),
+            busy,
+            store: None,
+            limit: Duration::from_secs(300),
+        })
+        .unwrap();
+        timers.gate(true);
+        (timers, sounds)
+    }
+
+    fn ring(timers: &Timers) {
+        timers.receive(Event {
+            kind: Kind::Started,
+            id: "a".into(),
+            name: String::new(),
+            total: 0,
+            left: 0,
+            active: true,
+        });
+    }
+
+    fn silent_source(head: bool) -> (crate::http_source::tests::Script, mpsc::Sender<()>) {
+        let (hold, release) = mpsc::channel::<()>();
+        let script = serve(move |mut s| {
+            if head {
+                let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+            }
+            let _ = release.recv_timeout(Duration::from_secs(30));
+        });
+        (script, hold)
+    }
+
+    #[test]
+    fn an_alarm_does_not_wait_for_silent_speech() {
+        for (head, satellite) in [(true, false), (false, true)] {
+            let (script, hold) = silent_source(head);
+            let mut h = harness(script.addr);
+            h.player.limits.response = Duration::from_secs(10);
+            let player = Arc::new(h.player);
+            let ended = ticket();
+            let waiting = Arc::clone(&ended);
+            let busy = Box::new(move || satellite && waiting.played().is_none());
+            let (timers, sounds) = alarms(&player, busy);
+            if satellite {
+                player
+                    .speak(&[&url(script.addr)], Order::now(), ended.completion())
+                    .unwrap();
+            } else {
+                player.announce(&url(script.addr), Order::now()).unwrap();
+            }
+            thread::sleep(Duration::from_millis(100));
+            ring(&timers);
+            sounds
+                .recv_timeout(Duration::from_secs(3))
+                .expect("no alarm");
+            timers.close();
+            player.close();
+            drop(hold);
+        }
+    }
+
+    #[test]
+    fn an_alarm_waits_while_speech_sounds_and_counts_the_silence_after_it() {
+        let audible = wav(pcm(96_000));
+        let (script, hold) = silent_source(true);
+        let output = Arc::new(Output::default());
+        output.set_percent(100, "test");
+        let player = Arc::new(Player::new(
+            vec![origin(audible.addr), origin(script.addr)],
+            Limits {
+                response: Duration::from_secs(10),
+                ..quick()
+            },
+            Box::new(SoftwareSink::default()),
+            output,
+            Box::new(|| false),
+        ));
+        let ended = ticket();
+        let waiting = Arc::clone(&ended);
+        let (timers, sounds) = alarms(&player, Box::new(move || waiting.played().is_none()));
+        let began = Instant::now();
+        player
+            .speak(
+                &[&url(audible.addr), &url(script.addr)],
+                Order::now(),
+                ended.completion(),
+            )
+            .unwrap();
+        thread::sleep(Duration::from_millis(100));
+        ring(&timers);
+        let sounded = sounds
+            .recv_timeout(Duration::from_secs(4))
+            .expect("no alarm");
+        let after = sounded - began;
+        assert!(after >= Duration::from_millis(1250), "{after:?}");
+        timers.close();
+        player.close();
+        drop(hold);
+    }
+
+    #[test]
+    fn a_ringing_alarm_comes_back_over_silent_speech() {
+        let (script, hold) = silent_source(true);
+        let mut h = harness(script.addr);
+        h.player.limits.response = Duration::from_secs(20);
+        let player = Arc::new(h.player);
+        let (timers, sounds) = alarms(&player, Box::new(|| false));
+        ring(&timers);
+        sounds
+            .recv_timeout(Duration::from_secs(3))
+            .expect("no alarm");
+        thread::sleep(Duration::from_millis(200));
+        player.announce(&url(script.addr), Order::now()).unwrap();
+        sounds
+            .recv_timeout(Duration::from_secs(8))
+            .expect("the alarm stayed away");
+        timers.close();
+        player.close();
+        drop(hold);
     }
 
     #[test]

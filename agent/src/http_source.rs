@@ -273,6 +273,13 @@ impl Limits {
             ..Self::default()
         }
     }
+
+    pub fn speech() -> Self {
+        Self {
+            response: Duration::from_secs(30),
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for Limits {
@@ -464,6 +471,11 @@ impl Body {
         self.wire.stall = Duration::MAX;
         self.wire.deadline = Some(limit);
         self.wire.deadline_kind = late;
+    }
+
+    pub fn stalls_after(&mut self, stall: Duration) {
+        self.wire.stall = stall;
+        self.wire.deadline = None;
     }
 
     pub fn capacity(&self) -> usize {
@@ -1289,6 +1301,13 @@ pub mod tests {
             &Order::now(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn speech_gets_half_a_minute_for_its_first_sound() {
+        assert_eq!(Limits::speech().response, Duration::from_secs(30));
+        assert_eq!(Limits::speech().stall, Duration::from_secs(5));
+        assert_eq!(Limits::speech().connect, Limits::default().connect);
     }
 
     #[test]

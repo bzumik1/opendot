@@ -278,10 +278,11 @@ These are the limits for announcements and answers. Plain media has [its own](me
 | Limit | Value |
 |---|---|
 | connect | 3 s |
-| response header | 10 s from the request, at most 8 KiB, status line and headers |
-| stall | 5 s without a byte once the body has started |
+| first sound | 30 s for the request up to the first block: clock, connect, TLS handshake, response head and WAV header included, so a speech engine that cannot stream has time to finish |
+| response header | at most 8 KiB, status line and headers |
+| stall | 5 s without a byte once the first block has arrived |
 | `https`: time from Home Assistant | 5 s, before the connection |
-| `https`: TLS handshake | 5 s in total, also when data drips in; the response header has its 10 s after that |
+| `https`: TLS handshake | 5 s in total, also when data drips in; it counts towards the 30 s for the first sound |
 | chunk size line | 256 bytes |
 | WAV header before the data chunk | 64 KiB, other chunks are skipped without buffering |
 | memory per announcement | one 4 KiB PCM block, a scaled piece of 5 ms, one 1 KiB read buffer, the cue (15 KiB, shared) |
@@ -419,6 +420,6 @@ With Home Assistant the first decoded block came 35–52 ms after the command (d
 - HTTPS on a physical Echo. TLS timing and memory use on the device remain unmeasured. The [x86 and ARM checks](assist-https.md) used standalone builds and a temporary CA. The [image and CA import checks](agent-image-https.md) cover the optional Buildroot profile. On-device provisioning remains open.
 - Renewal of certificates, and revocation.
 - Continued conversation (`assist_satellite.start_conversation`, or an answer that asks back).
-- A long answer whose speech engine needs more than 10 s for the first sound: it fails with the limit above. The limit is the same for all sources.
+- A long answer whose speech engine needs more than 30 s for the first sound: it fails with the limit above. Home Assistant itself waits 300 s. The limit is the same for all sources. While the agent waits it does not listen for the wake word, plain media stays paused and a timer alarm replaces speech that has waited 5 s for its first sound, so that speech is not heard. A button, the console, `media_stop` and new `tts.speak` speech end the wait at once; Home Assistant refuses a second `assist_satellite` announcement while one is pending.
 - Ducking and a second stream at the same time. Plain media [pauses and continues](media-player.md) instead.
 - The `core` job in `voice-input.yml` runs `synthetic`, `announcements` and a separate `output-failure` build. The Core checks for spoken answers, DL2 conversion, media and HTTPS remain manual.

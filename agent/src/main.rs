@@ -572,7 +572,7 @@ pub(crate) fn player_with_sink(
     let assist = voice.clone();
     let player = announce::Player::new(
         sources,
-        http_source::Limits::default(),
+        http_source::Limits::speech(),
         sink,
         output,
         Box::new(move || input.as_ref().is_some_and(|voice| voice.input_open())),
@@ -1382,6 +1382,21 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "announce")]
+    #[test]
+    fn the_announce_player_gives_speech_its_time() {
+        let player = player_with_sink(
+            Vec::new(),
+            Vec::new(),
+            Box::new(announce::SoftwareSink::default()),
+            Arc::default(),
+            None,
+            false,
+        )
+        .unwrap();
+        let speech = http_source::Limits::speech();
+        assert_eq!(player.limits().response, speech.response);
+    }
     #[test]
     fn linux_snapshot() {
         let mem = "MemFree:  12 kB\nMemTotal:  512000 kB\nMemAvailable:  123456 kB\n";
