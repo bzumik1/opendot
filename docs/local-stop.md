@@ -8,7 +8,7 @@ Saying "Stop", without a wake word, silences a ringing timer or alarm and stops 
 opendot-agent serve --encryption-key-file KEY --voice ul9 --timers memory --local-stop stop.tflite
 ```
 
-**Status: design, reviewed three times, not built.** Labels: `[P]` proven on hardware, `[S]` shown by reading code or files, `[M]` measured on a computer with simulated or recorded input, `[U]` untested, `[A]` assumed. `[M]` is never proof for the Echo. Nothing here is `[P]` today.
+**Status: built, off by default, not tested on hardware. The open model misses targets 1, 2, 3, 6 and 8, so the option must stay off.** Labels: `[P]` proven on hardware, `[S]` shown by reading code or files, `[M]` measured on a computer with simulated or recorded input, `[U]` untested, `[A]` assumed. `[M]` is never proof for the Echo. Nothing here is `[P]` today.
 
 ## Targets
 

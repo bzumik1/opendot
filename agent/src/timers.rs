@@ -788,6 +788,8 @@ impl Timers {
         let now = Instant::now();
         let mut state = self.lock();
         if state.closed {
+            drop(state);
+            answer(Err("the device is stopping"));
             return Ok(());
         }
         let Some(alarms) = state.alarms.as_mut() else {

@@ -439,6 +439,16 @@ fn ring(timers: &Timers) {
 }
 
 #[test]
+fn a_closing_agent_answers_a_call() {
+    let (timers, _) = service(None);
+    timers.close();
+    assert_eq!(
+        call(&timers, 1, time(WALL)),
+        Ok(Err("the device is stopping"))
+    );
+}
+
+#[test]
 fn every_dismissal_silences_a_ringing_alarm() {
     for by in [
         Dismissal::Action,
