@@ -34,6 +34,7 @@ CYCLE_SPACING=300
 EPISODE_CYCLES=12
 RESTART_AFTER=600
 SILENT_RESTART_AFTER=3900
+SILENT_GAP=120
 RESTART_SPACING=900
 EPISODE_RESTARTS=3
 BOOT_RESTARTS=6
@@ -49,7 +50,7 @@ SETTLE_SECONDS=2
 RESTORE_SECONDS=120
 PENDING_SECONDS=600
 
-STATE_KEYS="cls act_since next_scan next_reassociate next_cycle cycles next_restart episode_restarts boot_restarts busy_replies scan_reply assoc lease_since renew_done rebind_done next_dhcp renew_owed daemons_missing watchdog calls"
+STATE_KEYS="cls act_since next_scan next_reassociate next_cycle cycles next_restart episode_restarts boot_restarts busy_replies scan_reply assoc lease_since renew_done rebind_done next_dhcp renew_owed daemons_missing watchdog calls silent_since silent_seen silent_restart"
 
 terminated=0
 pending=
@@ -212,8 +213,7 @@ runtime_matches_file() {
 			}
 			if (inside && $0 ~ /^[[:space:]]*}[[:space:]]*$/) {
 				if (ssids != 1) bad = 1
-				names[flag ssid]++
-				total++
+				names[total++] = flag ssid
 				inside = 0
 			}
 			next
@@ -222,7 +222,7 @@ runtime_matches_file() {
 		{
 			key = "s"
 			if ($4 ~ /\[DISABLED\]/) key = "d"
-			if (NF != 4 || --names[key $2] < 0) bad = 1
+			if (NF != 4 || seen >= total || names[seen + 0] != key $2) bad = 1
 			seen++
 		}
 		END { exit (bad || !blocks || blocks != total || seen != total) }
@@ -250,6 +250,9 @@ load_state() {
 	daemons_missing=0
 	watchdog=
 	calls=0
+	silent_since=-1
+	silent_seen=0
+	silent_restart=0
 	[ -r "$STATE" ] || return 0
 	while IFS='=' read -r key value; do
 		case " $STATE_KEYS " in
@@ -490,20 +493,34 @@ resume_link_restore() {
 }
 
 restart_blocker() {
-	command -v wpa_supplicant > /dev/null 2>&1 || { echo "no wpa_supplicant binary"; return 0; }
-	grep -q '^[[:space:]]*network[[:space:]]*=' "$RUN_CONF" 2> /dev/null || { echo "no network in the runtime configuration"; return 0; }
-	if [ "$1" != no-answer ] || [ ! -e "$IMPROV_RESTORE" ]; then
+	unverified=0
+	blocker=
+	command -v wpa_supplicant > /dev/null 2>&1 || { blocker="no wpa_supplicant binary"; return 0; }
+	if [ "$1" = no-answer ] && [ -e "$IMPROV_RESTORE" ]; then
+		[ -r "$RUN_CONF" ] && [ -s "$RUN_CONF" ] || { blocker="no runtime configuration"; return 0; }
+	else
+		grep -q '^[[:space:]]*network[[:space:]]*=' "$RUN_CONF" 2> /dev/null || { blocker="no network in the runtime configuration"; return 0; }
 		runtime_matches_file
 		case $? in
-		0) ;;
+		0) silent_since=-1 ;;
 		2)
-			[ "$1" = no-answer ] && [ "$t" -ge "$SILENT_RESTART_AFTER" ] ||
-				{ echo "networks in memory cannot be read, put off until they can be compared"; return 0; }
+			if [ "$1" != no-answer ] || [ $((now - silent_since)) -lt "$SILENT_RESTART_AFTER" ]; then
+				blocker="networks in memory cannot be read, put off until they can be compared"
+				return 0
+			elif [ "$silent_restart" = 1 ]; then
+				blocker="networks in memory cannot be read and the one restart without the comparison is used"
+				return 0
+			fi
+			unverified=1
 			;;
-		*) echo "networks in memory differ from the runtime file (changed at run time)"; return 0 ;;
+		*)
+			silent_since=-1
+			blocker="networks in memory differ from the runtime file (changed at run time)"
+			return 0
+			;;
 		esac
 	fi
-	pid_of "$WPA_PID" wpa_supplicant > /dev/null || { echo "wpa_supplicant is not running"; return 0; }
+	pid_of "$WPA_PID" wpa_supplicant > /dev/null || { blocker="wpa_supplicant is not running"; return 0; }
 	return 1
 }
 
@@ -586,6 +603,7 @@ reset_episode() {
 	episode_restarts=0
 	busy_replies=0
 	scan_reply=none
+	silent_restart=0
 }
 
 reset_dhcp() {
@@ -695,7 +713,7 @@ restart_allowed() {
 }
 
 try_restart() {
-	blocker=$(restart_blocker "$1") && {
+	restart_blocker "$1" && {
 		log "$1 for $t s, not restarting wpa_supplicant: $blocker"
 		next_restart=$((now + RESTART_SPACING))
 		return 0
@@ -708,6 +726,12 @@ try_restart() {
 	episode_restarts=$((episode_restarts + 1))
 	boot_restarts=$((boot_restarts + 1))
 	next_restart=$((now + RESTART_SPACING))
+	[ "$unverified" = 0 ] || silent_restart=1
+	silent_since=-1
+	save_state || {
+		log "$1 for $t s, not restarting wpa_supplicant: the restart cannot be recorded"
+		return 0
+	}
 	if restart_supplicant > "$RUN/act.out" 2>&1; then
 		log "$1 for $t s, restarted wpa_supplicant ($episode_restarts of $EPISODE_RESTARTS): $(head -n 1 "$RUN/act.out")"
 	else
@@ -732,6 +756,11 @@ start_cycle() {
 disassociated_step() {
 	assoc=0
 	reset_dhcp
+	if [ "$1" = no-answer ]; then
+		silent_since=$silent_before
+		[ "$silent_since" -ge 0 ] && [ $((now - silent_seen)) -le "$SILENT_GAP" ] || silent_since=$now
+		silent_seen=$now
+	fi
 	case "$1" in
 	ap-missing | stopped)
 		act_since=-1
@@ -769,6 +798,8 @@ locked_step() {
 	flock -n 9 || return 0
 	now=$(uptime_now)
 	load_state
+	silent_before=$silent_since
+	silent_since=-1
 	if [ -z "$watchdog" ]; then
 		if watchdog_tolerates_outages; then
 			watchdog=ok

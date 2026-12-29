@@ -89,6 +89,7 @@ EOF
 	cat > "$WORK/bin/fakekill" << 'EOF'
 #!/bin/sh
 echo "kill $*" >> "$T/calls"
+[ -e "$T/hook_kill" ] && . "$T/hook_kill"
 [ -e "$T/kill_fails_${1#-}" ] && exit 1
 case "$1" in
 -USR1)
@@ -1088,6 +1089,100 @@ check "exactly one restart" "$(count '^wpa_supplicant ')" 1
 check "class still no-answer" "$(state_value cls)" no-answer
 common_checks
 
+CASE=short-silence-late-in-a-long-outage
+setup
+at 600
+scans_stuck
+printf '2\tadded\tany\t\n' >> "$T/wpa/networks"
+run_until 615 4785
+check "every due restart refused while memory differs" "$(logged 'networks in memory differ')" 4
+touch "$T/wpa/hung"
+at 4815
+check "one missed check is not a long silence" "$(count '^wpa_supplicant ') $(count '^kill 100$')" "0 0"
+rm "$T/wpa/hung"
+at 4845
+touch "$T/wpa/hung"
+run_until 4875 8745 60
+check "the silence is counted from the last answer" "$(count '^wpa_supplicant ')" 0
+common_checks
+
+CASE=silent-status-with-readable-networks
+setup
+at 600
+touch "$T/wpa/status_silent"
+printf '2\tadded\tany\t\n' >> "$T/wpa/networks"
+run_until 615 3915 60
+check "readable networks refuse the restart" "$(logged 'networks in memory differ')" 4
+touch "$T/wpa/hung"
+run_until 3975 7755 60
+check "a readable list ends the silence" "$(count '^wpa_supplicant ')" 0
+common_checks
+
+CASE=silence-not-observed
+setup
+at 600
+touch "$T/wpa/hung"
+run_until 615 1215
+at 4815
+check "time without checks is not silence" "$(count '^wpa_supplicant ')" 0
+common_checks
+
+CASE=one-restart-without-the-comparison
+setup
+at 600
+touch "$T/wpa/hung"
+hook kill 'cp "$T/run/recover.state" "$T/state_at_kill"'
+run_until 615 10500 60
+check "one restart in the episode" "$(count '^wpa_supplicant ') $(count '^kill ')" "1 1"
+check "later attempts refused" "$(($(logged 'the one restart without the comparison is used') > 0))" 1
+check "saved before the process is stopped" \
+	"$(grep -E '^(next_restart|episode_restarts|boot_restarts|silent_restart)=' "$T/state_at_kill" | tr '\n' ' ')" \
+	"next_restart=5715 episode_restarts=1 boot_restarts=1 silent_restart=1 "
+rm "$T/wpa/hung"
+at 10515
+touch "$T/wpa/hung"
+run_until 10530 15300 60
+check "available again after an association" "$(count '^wpa_supplicant ')" 2
+common_checks
+
+CASE=restart-cannot-be-recorded
+setup
+at 600
+scans_stuck
+run_until 615 1185
+mkdir "$T/run/recover.state.new"
+at 1215 2> /dev/null
+at 1230 2> /dev/null
+check "nothing stopped or started" "$(count '^kill ') $(count '^wpa_supplicant ')" "0 0"
+check "reason logged" "$(logged 'the restart cannot be recorded')" 2
+rmdir "$T/run/recover.state.new"
+at 1245
+check "restart once the state can be saved" "$(count '^wpa_supplicant ')" 1
+common_checks
+
+for order in same swapped; do
+	CASE=duplicate-ssid-$order-order
+	setup
+	at 600
+	scans_stuck
+	printf 'network={\n\tssid="%s"\n\tpsk="first-example"\n}\nnetwork={\n\tssid="%s"\n\tpsk="second-example"\n\tdisabled=1\n}\n' \
+		"$SSID" "$SSID" > "$T/run/wpa_supplicant.conf"
+	cfg_sum=$(cksum < "$T/run/wpa_supplicant.conf")
+	if [ "$order" = same ]; then
+		printf '0\t%s\tany\t\n1\t%s\tany\t[DISABLED]\n' "$SSID" "$SSID" > "$T/wpa/networks"
+	else
+		printf '0\t%s\tany\t[DISABLED]\n1\t%s\tany\t\n' "$SSID" "$SSID" > "$T/wpa/networks"
+	fi
+	run_until 615 1245
+	if [ "$order" = same ]; then
+		check "restart when each network matches" "$(count '^wpa_supplicant ')" 1
+	else
+		check "no restart when another one is disabled" "$(count '^wpa_supplicant ')" 0
+		check "difference logged" "$(logged 'networks in memory differ')" 1
+	fi
+	common_checks
+done
+
 CASE=really-hanging-commands
 setup
 at 600
@@ -1477,6 +1572,34 @@ rm "$T/wpa/hung"
 at 1230
 check "reload after restart" "$(markers)" improv-renew
 common_checks 4
+
+CASE=first-improv-interrupted-while-supplicant-is-unresponsive
+setup
+printf 'ctrl_interface=DIR=/run/wpa_supplicant\nupdate_config=0\n' > "$T/run/wpa_supplicant.conf"
+cfg_sum=$(cksum < "$T/run/wpa_supplicant.conf")
+: > "$T/wpa/networks"
+echo INACTIVE > "$T/wpa/state"
+at 600
+: > "$T/run/improv-restore"
+touch "$T/wpa/hung" "$T/wpa/recovers_on_start"
+run_until 615 1200 15
+check "no restart before 600 seconds" "$(count '^wpa_supplicant ')" 0
+at 1215
+check "restart with a configuration without networks" "$(count '^wpa_supplicant ') $(markers)" "1 improv-restore"
+at 1230
+check "reload after the restart" "$(markers)" improv-renew
+common_checks "$(count '^wpa_cli reconfigure$')"
+
+CASE=improv-restore-without-a-configuration
+setup
+at 600
+rm "$T/run/wpa_supplicant.conf"
+: > "$T/run/improv-restore"
+touch "$T/wpa/hung"
+run_until 615 1245 15
+check "no restart without a configuration" "$(count '^wpa_supplicant ') $(count '^kill ')" "0 0"
+check "reason logged" "$(logged 'no runtime configuration')" 1
+check "restore remains pending" "$(markers)" improv-restore
 
 CASE=improv-renew-waits-for-association
 setup
