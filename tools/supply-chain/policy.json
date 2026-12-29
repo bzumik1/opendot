@@ -31,7 +31,11 @@
   {"path": "tools/wake-word-models.sh", "text": "a data set that is itself marked CC BY-NC 4.0", "reason": "Audit decision D10: the provenance file names the publisher's precomputed features."},
   {"path": "tools/wake-word-models.sh", "text": "{\"name\": \"WHAM!\", \"license\": \"CC-BY-NC-4.0\", \"documented_non_commercial\": true}", "reason": "Audit decision D10: the corpus list of the provenance file."},
   {"path": "tools/wake-word-models.sh", "text": "per clip: CC0-1.0, CC-BY-3.0, CC-BY-NC-3.0, CC Sampling+ 1.0", "reason": "Audit decision D10: the corpus list of the provenance file."},
-  {"path": "tools/wake-word-models.sh", "text": "WHAM! (CC BY-NC 4.0", "reason": "Audit decision D10: the script says it while it downloads."}
+  {"path": "tools/wake-word-models.sh", "text": "WHAM! (CC BY-NC 4.0", "reason": "Audit decision D10: the script says it while it downloads."},
+  {"path": "docs/wake-word-v2.md", "text": "its code and models are non-commercial and not used", "reason": "Why only the recordings of VoxPopuli are used, which are CC0."},
+  {"path": "docs/wake-word-v2.md", "text": "are under a non-commercial licence and are not used", "reason": "Why the models of openWakeWord are not used."},
+  {"path": "tools/wake-word-train/tests/test_window_bundle.py", "text": "([good | {\"license\": \"CC-BY-NC-4.0\"}], \"is non-commercial: \")", "reason": "The test that a corpus with such a licence is refused."},
+  {"path": "tools/wake-word-train/tests/test_window_bundle.py", "text": "([good | {\"non_commercial\": True}], \"is non-commercial\")", "reason": "The test that a corpus with such a mark is refused."}
  ],
  "disclosure_exempt": ["docs/reproducible-sbom.md", "docs/wake-word-training.md", "tools/check-supply-chain.py", "tools/check_supply_chain_test.py", "tools/generate-sbom.py", "tools/generate_sbom_test.py", "tools/wake-word-train/corpora.json", "tools/wake-word-train/tests/fake.py", "tools/wake-word-train/tests/test_bundle.py", "tools/wake-word-train/tests/test_manifest.py", "tools/wake-word-train/wwt/bundle.py", "tools/wake-word-train/wwt/licences.py"],
  "accepted": [
