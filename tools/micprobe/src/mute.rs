@@ -1,4 +1,4 @@
-use std::collections::VecDeque;
+use std::sync::atomic::{Ordering::SeqCst, compiler_fence};
 
 pub const SW_MUTE_DEVICE: usize = 0x0e;
 
@@ -98,6 +98,33 @@ impl Policy {
 }
 
 #[derive(Clone, Debug)]
+struct DelayLine {
+    samples: Box<[i32]>,
+    oldest: usize,
+}
+
+impl DelayLine {
+    fn new(retention: usize) -> DelayLine {
+        DelayLine {
+            samples: vec![0; retention].into_boxed_slice(),
+            oldest: 0,
+        }
+    }
+
+    fn exchange(&mut self, input: i32) -> i32 {
+        let Some(slot) = self.samples.get_mut(self.oldest) else {
+            return input;
+        };
+        let delayed = std::mem::replace(slot, input);
+        self.oldest += 1;
+        if self.oldest == self.samples.len() {
+            self.oldest = 0;
+        }
+        delayed
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct Gate {
     policy: Policy,
     mics: Vec<usize>,
@@ -107,7 +134,7 @@ pub struct Gate {
     unmuted_since: Option<u64>,
     open: bool,
     state: Result<(), Closed>,
-    delay: Vec<VecDeque<i32>>,
+    delay: Vec<DelayLine>,
     zero_run: usize,
     live_run: usize,
     suspect_reported: bool,
@@ -122,7 +149,7 @@ impl Gate {
     pub fn new(policy: Policy, mics: Vec<usize>) -> Gate {
         let delay = mics
             .iter()
-            .map(|_| VecDeque::from(vec![0; policy.retention()]))
+            .map(|_| DelayLine::new(policy.retention()))
             .collect();
         Gate {
             policy,
@@ -203,9 +230,7 @@ impl Gate {
     }
 
     fn close(&mut self, reason: Closed) {
-        for d in &mut self.delay {
-            d.iter_mut().for_each(|v| *v = 0);
-        }
+        self.wipe();
         self.closures += 1;
         if self.open {
             let retracted =
@@ -217,6 +242,15 @@ impl Gate {
             });
         }
         self.open = false;
+    }
+
+    fn wipe(&mut self) {
+        for line in &mut self.delay {
+            for sample in &mut line.samples {
+                unsafe { std::ptr::write_volatile(sample, 0) };
+            }
+        }
+        compiler_fence(SeqCst);
     }
 
     fn decide(&mut self) -> Result<(), Closed> {
@@ -281,10 +315,9 @@ impl Gate {
             }
             self.open = open;
             self.state = state;
-            for (k, &m) in self.mics.iter().enumerate() {
+            for (line, &m) in self.delay.iter_mut().zip(&self.mics) {
                 let input = if open { block[m][i] } else { 0 };
-                self.delay[k].push_back(input);
-                let delayed = self.delay[k].pop_front().unwrap_or(0);
+                let delayed = line.exchange(input);
                 block[m][i] = if open { delayed } else { 0 };
             }
             if open {
@@ -292,5 +325,11 @@ impl Gate {
             }
             self.frame += 1;
         }
+    }
+}
+
+impl Drop for Gate {
+    fn drop(&mut self) {
+        self.wipe();
     }
 }
