@@ -2808,7 +2808,13 @@ at 990
 check "the names are back after the hold" "$(sent)" "0:1 1:1 2:1"
 common_checks
 
-names_case names-lock-busy-during-the-loss 3 "0 1 2"
+CASE=names-lock-busy-during-the-loss
+setup
+supervise
+NAMES_CASE='^wpa_cli set_network [0-9]+ scan_ssid [01]$'
+networks_of 3
+write_record 3 "0 1 2"
+join 0
 off_then_lost
 run_until 615 660 15
 exec 7>> "$T/run/recover.lock"

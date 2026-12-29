@@ -11,7 +11,7 @@ LOG=$RUN/wifi.log
 CONNECT_PID=$RUN/connect.pid
 WPA_PID=$RUN/wpa_supplicant.pid
 DHCP_PID=$RUN/udhcpc.pid
-NAMES_PID=$RUN/names.pid
+NAMES=$RUN/names
 ADDRESS_SET=$RUN/address-set
 PROBE_IDS=$RUN/probe-ids
 ASSOC_SECONDS=120
@@ -83,7 +83,7 @@ build_conf() {
 				block && /^[[:space:]]*\}/ {
 					if (FILENAME != kept || !drop) {
 						if (FILENAME == kept) printf "%s\tpriority=%d\n", held, lowest - 1
-						if (probe != "" && !named && (probe == "all" || (probe == "own" ? FILENAME != kept : probe == count + 0))) {
+						if (probe != "" && !named && (probe != "own" || FILENAME != kept)) {
 							print "\tscan_ssid=1"
 							print count + 0 > ids
 						}
@@ -157,17 +157,66 @@ own_joined() {
 	[ "$link" = own ]
 }
 
-search_own() {
+search_step() {
+	flock -n 9 && ! improv_busy || return 1
 	own_joined && return 0
 	[ "$link" = unknown ] || name_next
-	[ -n "$scanned" ] || [ -n "$todo" ] || [ "$link" != fallback ] || ! in_time || [ "$(wpa scan)" != OK ] || scanned=1
+	[ -n "$scanned" ] || [ -n "$todo" ] || [ "$link" != fallback ] || ! in_time || [ "$(exec 9>&-; wpa scan)" != OK ] || scanned=1
 	return 1
+}
+
+search_own() {
+	search_step 9>> "$RUN/recover.lock"
+}
+
+improv_busy() {
+	for marker in improv-restore improv-publish; do
+		[ ! -e "$RUN/$marker" ] && [ ! -L "$RUN/$marker" ] || return 0
+	done
+	return 1
+}
+
+checksum() {
+	sha256sum < "$RUN_CONF"
+}
+
+file_ours() {
+	[ "$(checksum)" = "$written" ]
+}
+
+probe_step() {
+	flock -n 9 && ! improv_busy || return 1
+	file_ours || return 0
+	look
+	case "$1:$link" in
+	own:fallback | all:none) probe "$1" && sought=1 ;;
+	esac
+	return 0
+}
+
+probe_try() {
+	probe_step "$1" 9>> "$RUN/recover.lock"
+}
+
+probe_after() {
+	sought=
+	wait_for "$MOVE_SECONDS" probe_try "$1"
+	[ -n "$sought" ]
+}
+
+write_names() {
+	{
+		echo "sum=$(sha256sum < "$RUN_CONF")" &&
+		echo "own=$own" &&
+		echo "ids=$added"
+	} > "$NAMES.new" && mv "$NAMES.new" "$NAMES" || rm -f "$NAMES.new"
 }
 
 probe() {
 	probed=1
 	rm -f "$PROBE_IDS"
 	build_conf "$kept" "$1" && [ -f "$PROBE_IDS" ] || return 1
+	written=$(checksum)
 	log "no configured network after $PROBE_SECONDS s; searching for hidden ones by name"
 	todo=$(cat "$PROBE_IDS")
 	added=$(echo $todo)
@@ -196,7 +245,7 @@ name_next() {
 	[ -n "$todo$failed" ] || return 0
 	set -- $todo
 	if [ $# -gt 0 ] && { [ "$link" != fallback ] || in_time; }; then
-		[ "$(wpa set_network "$1" scan_ssid 1)" = OK ] || failed="$failed $1"
+		[ "$(exec 9>&-; wpa set_network "$1" scan_ssid 1)" = OK ] || failed="$failed $1"
 		shift
 		todo="$*"
 	fi
@@ -220,70 +269,6 @@ give_up() {
 	[ $# -eq 0 ] || log "could not ask for every network by name; wpa_supplicant did not answer OK for $*"
 	todo=
 	failed=
-}
-
-sources() {
-	cat "$RUN_CONF" "$CONF" ${kept:+"$kept"}
-}
-
-forget_next() {
-	others=
-	for one in $left; do
-		[ "$one" = "$id" ] || others="$others $one"
-	done
-	set -- $others
-	[ $# -gt 0 ] || return 1
-	rest=
-	for one in $left; do
-		[ "$one" = "$1" ] || rest="$rest $one"
-	done
-	if [ "$(exec 9>&-; wpa set_network "$1" scan_ssid 0)" = OK ]; then
-		left=$rest
-		pause=1
-	else
-		left="$rest $1"
-	fi
-}
-
-improv_busy() {
-	for marker in improv-restore improv-publish; do
-		[ ! -e "$RUN/$marker" ] && [ ! -L "$RUN/$marker" ] || return 0
-	done
-	return 1
-}
-
-forget_step() {
-	flock -n 9 && ! improv_busy || return 0
-	look
-	case $link in
-	own | fallback) ;;
-	*) return 0 ;;
-	esac
-	[ "$(sources)" = "$before" ] || { over=replaced; return 0; }
-	case " $added " in
-	*" $id "*) keep=$id ;;
-	*) keep=none ;;
-	esac
-	[ "$filed" = "$keep" ] || { build_conf "$kept" "$keep" && filed=$keep && before=$(sources); }
-	[ "$filed" != "$keep" ] || forget_next || over=done
-}
-
-forget_names() {
-	mv "$CONNECT_PID" "$NAMES_PID" 2> /dev/null
-	before=$(sources)
-	filed=
-	left=$added
-	over=
-	while [ -z "$over" ]; do
-		pause=5
-		look
-		case $link in
-		own | fallback) forget_step 9>> "$RUN/recover.lock" ;;
-		esac
-		[ -n "$over" ] || sleep "$pause"
-	done
-	[ "$over" = done ] || return 0
-	log "names of networks that are not connected are no longer sent"
 }
 
 new_lease() {
@@ -331,6 +316,7 @@ connect() {
 	failed=
 	scanned=
 	added=
+	written=
 	link=
 	heard=
 	silent=0
@@ -355,6 +341,7 @@ connect() {
 		kept=
 		supplicant || { log "wpa_supplicant did not start"; return 1; }
 	fi
+	written=$(checksum)
 	if wait_for "$ASSOC_SECONDS" associated_or_probe; then
 		uptime_cs
 		log "associated after $(((now - since) / 100)) s"
@@ -365,17 +352,17 @@ connect() {
 	udhcpc -b -A 3 -i "$IFACE" -p "$DHCP_PID" -x "hostname:$(hostname)" >> "$RUN/udhcpc.log" 2>&1
 	[ -z "$kept" ] || [ -n "$probed" ] || [ "$own" -eq 0 ] || wait_for "$PROBE_SECONDS" own_joined || {
 		case $link in
-		fallback) probe own && if wait_for "$MOVE_SECONDS" search_own; then new_lease; else give_up; fi ;;
-		none) probe all && { wait_for "$MOVE_SECONDS" search_own || give_up; } ;;
+		fallback) probe_after own && if wait_for "$MOVE_SECONDS" search_own; then new_lease; else give_up; fi ;;
+		none) probe_after all && { wait_for "$MOVE_SECONDS" search_own || give_up; } ;;
 		esac
 	}
-	[ -z "$added" ] || forget_names
+	[ -z "$added" ] || ! file_ours || write_names
 }
 
 start() {
 	umask 077
 	mkdir -p -m 0700 "$RUN"
-	rm -f "$ADDRESS_SET"
+	rm -f "$ADDRESS_SET" "$NAMES"
 	if [ ! -r "$CONF" ]; then
 		empty_config || { log "no $CONF"; return 0; }
 		ASSOC_SECONDS=0
@@ -387,19 +374,16 @@ start() {
 	echo "OK"
 }
 
-stop_script() {
-	[ -f "$1" ] || return 0
-	pid=$(cat "$1")
-	if grep -q S41wifi "/proc/$pid/cmdline" 2> /dev/null; then
-		kill "$pid"
-	fi
-	rm -f "$1"
-}
-
 stop() {
 	printf "Stopping Wi-Fi: "
-	stop_script "$CONNECT_PID"
-	stop_script "$NAMES_PID"
+	if [ -f "$CONNECT_PID" ]; then
+		pid=$(cat "$CONNECT_PID")
+		if grep -q S41wifi "/proc/$pid/cmdline" 2> /dev/null; then
+			kill "$pid"
+		fi
+		rm -f "$CONNECT_PID"
+	fi
+	rm -f "$NAMES"
 	start-stop-daemon -K -q -p "$DHCP_PID"
 	start-stop-daemon -K -q -p "$WPA_PID"
 	echo "OK"

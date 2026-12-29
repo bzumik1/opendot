@@ -189,13 +189,23 @@ Otherwise the old process is stopped by its PID file (checked against `/proc/<pi
 
 ### Provisioning and recovery
 
-Each recovery step takes an exclusive nonblocking flock on `/run/wifi/recover.lock`. The [Improv lease guard](improv-ble.md#dhcp-evidence) takes the same lock. A busy step skips all checks and actions, preserves its budgets and still permits the supervisor heartbeat. The child runner closes descriptor 9 so a daemon cannot retain the lock. The lock file stays in place. The lock that keeps a second supervisor out is another one, on the directory (**One supervisor** above). The kernel releases ownership when the last descriptor closes. The link restoration record separately excludes a trial while a link cycle is unfinished. The lock does not serialize S41wifi or manual changes.
+Each recovery step takes an exclusive nonblocking flock on `/run/wifi/recover.lock`. The [Improv lease guard](improv-ble.md#dhcp-evidence) takes the same lock. A busy step skips all checks and actions, preserves its budgets and still permits the supervisor heartbeat. The child runner closes descriptor 9 so a daemon cannot retain the lock. The lock file stays in place. The lock that keeps a second supervisor out is another one, on the directory (**One supervisor** above). The kernel releases ownership when the last descriptor closes. The link restoration record separately excludes a trial while a link cycle is unfinished. `S41wifi` takes it for its search by name after DHCP. The lock does not serialize the rest of `S41wifi` or manual changes.
 
 Before adding a temporary profile, Improv creates an empty `improv-restore` file under the lock in `/run/wifi`. A new trial refuses to start while restoration is pending. After an interrupted trial the supervisor waits for the lock, both daemons and the watchdog check. A hold defers restoration. It asks the supplicant to reload its runtime file using `reconfigure`. A failed request leaves the marker for another step. If status also stops responding, the usual 600-second threshold and restart budgets apply, without the comparison of memory and file and also for a file without a `network` block, as an interrupted first setup leaves it. A reload discards any unrelated in-memory profile edits too, so provisioning requires exclusive control of the profiles.
 
 If a writer exits with `improv-publish` present, the supervisor runs `opendot-agent recover-wifi` under the same lock with a timeout. The command re-reads the stored profile and replaces both RAM copies. If the first save stopped before any profile was published, both original files stay in place. If the command fails, the supervisor leaves the marker for retry. Success changes it back to `improv-restore` before reloading. Conflicting markers prevent both actions. A pending publication excludes new trials.
 
 An acknowledged reload or a normal rollback after selecting a network renames the marker to `improv-renew`. On association the supervisor requests DHCP renewal even if the previous address still looks usable. It removes the marker after successfully signalling the DHCP client. Normal lease health checks still apply. The markers only survive a process restart within the same boot.
+
+### Names after the connection
+
+`S41wifi` turns on the search by name for hidden networks and records the blocks it set in `/run/wifi/names` ([hidden networks](buildroot.md)). After its connectivity work, a check narrows them in the memory of `wpa_supplicant` with `set_network <id> scan_ssid`. It never writes the runtime file.
+
+- **Joined:** at the first check, and whenever the joined network changes, the other recorded blocks are set to 0. On a network of `fallback.conf` the blocks of the configuration stay on. This happens only while `list_networks` matches the runtime file and its ids are the positions of the blocks. A cut or unreadable list, a difference or an unknown current id leaves the names on.
+- **Lost:** after `NAMES_AFTER` (120 s) of confirmed loss every recorded block is set to 1. Only the time between two checks that both got an answer without a joined network counts, at most 60 s apart. A check without an answer, under a hold or beside Improv counts nothing and resets nothing; a joined network resets the count. No search is requested.
+- **Reload:** after a restart of `wpa_supplicant`, a `reconfigure` of the supervisor or `improv-renew`, which a failed Improv trial leaves after it may have reloaded the file itself, the names count as not yet narrowed.
+
+A request that is not answered with `OK` ends the step and is repeated at the next check. A record whose checksum does not match the runtime file is not used. The step needs the watchdog marker and no hold, like every other action.
 
 ### Operational controls
 
