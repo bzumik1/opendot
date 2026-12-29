@@ -4,7 +4,7 @@ use common::open_at;
 use micprobe::cpld_sysfs::EventNode;
 use micprobe::evdev::{
     BoundPairOpener, CLOCK_MONOTONIC, EvdevPair, EvdevPairOpener, Node, O_NONBLOCK, Syscalls,
-    request_bytes,
+    is_event_device, request_bytes,
 };
 use micprobe::frame::{FULL_SCALE, Layout, Sku};
 use micprobe::mute::{Closed, Event, Evidence, MuteReading, Policy};
@@ -1068,5 +1068,26 @@ fn losing_the_input_closes_the_pipeline_and_only_the_same_input_reopens_it() {
         );
         assert_eq!(o.events.len() > 2, returns, "{:?}", o.events);
         assert_eq!(o.statuses.contains(&Status::IdentityChanged), !returns);
+    }
+}
+
+#[test]
+fn only_event_nodes_of_the_input_major_are_event_devices() {
+    let char_device = |rdev| Node {
+        char_device: true,
+        rdev,
+    };
+    for rdev in [0x0d40, 0x0d43, 0x0d5f, 0x10_0d00] {
+        assert!(is_event_device(char_device(rdev)), "{rdev:#x}");
+        let other = Node {
+            char_device: false,
+            rdev,
+        };
+        assert!(!is_event_device(other), "{rdev:#x}");
+    }
+    for rdev in [
+        0x0103, 0x0d00, 0x0d20, 0x0d3f, 0x0d60, 0x0dff, 0x7443, 0x10_7400,
+    ] {
+        assert!(!is_event_device(char_device(rdev)), "{rdev:#x}");
     }
 }
