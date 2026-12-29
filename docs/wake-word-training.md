@@ -336,4 +336,4 @@ sh tools/test-wake-word-image.sh
 python3 -I tools/check-model-files.py
 ```
 
-The tests make their own corpora, voices and models from generated signals. Tests that need NumPy, soundfile, TensorFlow, the harness or the pinned trainer are skipped when it is missing; `WWT_HARNESS` and `WWT_TRAINER` name the harness and the trainer directory, and `WWT_REQUIRE` turns a skip into a failure. The workflow `wake-word-train` runs all of them in three environments. It downloads no corpus.
+The tests make their own corpora, voices and models from generated signals. Tests that need NumPy, soundfile, TensorFlow, the harness or the pinned trainer are skipped when it is missing; `WWT_HARNESS` and `WWT_TRAINER` name the harness and the trainer directory, and `WWT_REQUIRE` turns a skip into a failure. `test_reference.py` makes three window models with random weights and runs the ignored tests of `wake-word/tests/window.rs` against the reference kernels of TensorFlow; it needs TensorFlow and `cargo`. The workflow `wake-word-train` runs all of them in three environments. It downloads no corpus.
