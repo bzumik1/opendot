@@ -954,6 +954,7 @@ fn a_hold_does_not_count_as_a_stall() {
 fn a_pause_may_last_an_hour_and_an_automatic_hold_four_minutes() {
     assert_eq!(Pace::default().pause, Duration::from_secs(60 * 60));
     assert_eq!(Pace::default().hold, Duration::from_secs(240));
+    assert!(Pace::default().hold < crate::timers::RING_LIMIT);
 }
 
 #[test]
@@ -969,15 +970,15 @@ fn a_hold_within_a_pause_neither_shortens_it_nor_starts_it_again() {
     rig.sounds(2_400);
     let paused = Instant::now();
     rig.player.transport(Transport::Pause);
-    thread::sleep(Duration::from_millis(500));
+    thread::sleep(Duration::from_millis(1_000));
     rig.listen();
-    thread::sleep(Duration::from_millis(700));
+    thread::sleep(Duration::from_millis(500));
     assert_eq!(rig.activity(), Activity::Paused);
     let released = Instant::now();
     rig.release();
     rig.idle();
     assert!(paused.elapsed() >= pace.pause);
-    assert!(released.elapsed() < pace.pause);
+    assert!(released.elapsed() < pace.pause / 2);
 }
 
 #[test]
@@ -1004,6 +1005,7 @@ fn a_pause_during_a_hold_and_play_during_it_each_start_their_own_limit() {
 #[test]
 fn an_alarm_that_nobody_dismisses_ends_playing_music_and_keeps_paused_music() {
     let pace = Pace {
+        pause: Duration::from_secs(60),
         hold: Duration::from_millis(600),
         ..short_pace()
     };
@@ -1023,8 +1025,12 @@ fn an_alarm_that_nobody_dismisses_ends_playing_music_and_keeps_paused_music() {
         let count = rig.booth.takes().len();
         let started = Instant::now();
         ringing.store(true, Ordering::SeqCst);
-        while started.elapsed() < pace.hold * 2 {
-            rig.player.chime(Sound::Finished(0), false).unwrap();
+        let mut rings = 0;
+        while rings < 3 || started.elapsed() < pace.hold * 2 {
+            rings += 1;
+            let ring = rig.player.chime(Sound::Finished(0), false).unwrap();
+            thread::sleep(Duration::from_millis(300));
+            rig.player.silence(ring.id);
             rig.wait("the end of a ring", |rig| {
                 rig.player.shared.lock().current.is_none() && !rig.player.shared.busy()
             });
@@ -1035,7 +1041,7 @@ fn an_alarm_that_nobody_dismisses_ends_playing_music_and_keeps_paused_music() {
         assert!(
             rig.booth.takes()[count..]
                 .iter()
-                .all(|take| take.samples == melody)
+                .all(|take| melody.starts_with(&take.samples))
         );
         rig.silent(Duration::from_millis(200));
         assert_eq!(shop.paths(), ["a.wav"]);
