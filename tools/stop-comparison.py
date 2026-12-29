@@ -47,16 +47,16 @@ FEWEST_LATENCIES = 60
 ENOUGH = 0.95
 LEVEL_TOLERANCE_DB = 2.0
 FALSE_STOPS = {
-    "alarm-self": ("melody dismisses itself", 0.3, False, 10),
-    "alarm-speech": ("speech without the word dismisses a ringing timer", 0.5, True, 6),
-    "playback-self": ("played music or speech stops itself", 0.1, False, 30),
-    "room-speech": ("speech in the room stops the playback", 0.3, True, 10),
+    "alarm-self": ("melody dismisses itself", 0.3, False, 10, True),
+    "alarm-speech": ("speech without the word dismisses a ringing timer", 0.5, True, 6, False),
+    "playback-self": ("played music or speech stops itself", 0.1, False, 30, True),
+    "room-speech": ("speech in the room stops the playback", 0.3, True, 10, False),
 }
 VALID = ("stopped", "not_stopped")
-STATUSES = VALID + ("silent_before", "incomplete", "not_found")
+STATUSES = VALID + ("silent_before", "attempt_unclear", "incomplete", "not_found")
 COLUMNS = ["plan", "block", "trial", "device", "phrase", "sound", "distance", "level_db", "voice", "pair",
            "control", "status", "attempt", "latency_s", "latency_min_s"]
-GOOD, BAD, OPEN = "at-least-as-good", "worse", "not enough data"
+GOOD, BAD, OPEN, MISSED = "at-least-as-good", "worse", "not enough data", "target missed"
 
 
 def fail(message):
@@ -240,7 +240,10 @@ def load_words(directory):
             continue
         for phrase in ("alexa-stop", "stop"):
             if path.stem.endswith("-" + phrase):
-                voices.setdefault(path.stem[:-len(phrase) - 1], {})[phrase] = path
+                voice = path.stem[:-len(phrase) - 1]
+                if phrase in voices.setdefault(voice, {}):
+                    fail(f"two files for {voice}-{phrase}")
+                voices[voice][phrase] = path
                 break
         else:
             fail(f"{path.name}: name the files VOICE-stop.wav and VOICE-alexa-stop.wav")
@@ -331,9 +334,15 @@ def render(block, rate, words, prepare):
     return track
 
 
+def margins():
+    return {"recall": MARGIN_RECALL, "latency_p95_s": LATENCY_P95, "latency_median_s": MARGIN_MEDIAN}
+
+
 def make(args):
     if args.pairs < 1 or args.prepare < BEFORE + 1:
         fail(f"--pairs needs at least 1 and --prepare at least {BEFORE + 1:g} seconds")
+    if len(set(args.sounds)) != len(args.sounds):
+        fail(f"--sounds names a sound twice: {' '.join(args.sounds)}")
     rate, voices, words = load_words(args.words)
     out = Path(args.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -346,7 +355,7 @@ def make(args):
         block["file"] = f"block-{number + 1:04d}.wav"
         write_wav(out / block["file"], rate, render(block, rate, words, args.prepare))
     plan = {"version": 1, "seed": args.seed, "sounds": args.sounds, "pairs_per_sound": args.pairs,
-            "margins": {"recall": MARGIN_RECALL, "latency_p95_s": LATENCY_P95, "latency_median_s": MARGIN_MEDIAN},
+            "margins": margins(),
             "voices": {voice: {phrase: words[voice, phrase]["sha256"] for _, phrase in ARMS} for voice in voices},
             "rate": rate, "blocks": blocks}
     (out / "plan.json").write_text(json.dumps(plan, indent=1) + "\n")
@@ -361,11 +370,72 @@ def make(args):
     print(f"{out}: {len(blocks)} blocks, about {seconds / 3600:.1f} hours; follow order.txt")
 
 
+def need(condition, problem):
+    if not condition:
+        fail(f"bad plan: {problem}")
+
+
+def number(value):
+    return type(value) in (int, float) and math.isfinite(value)
+
+
+def check_trial(plan, block, trial, where):
+    need(type(trial["control"]) is bool, f"{where}: control must be true or false")
+    need(trial["sound"] == block["sound"] and trial["distance"] == block["distance"],
+         f"{where}: sound or distance differs from the block")
+    need(number(trial["level_db"]) and trial["level_db"] in LEVELS_DB, f"{where}: unknown level")
+    need(trial["voice"] in plan["voices"], f"{where}: unknown voice")
+    need(number(trial["marker_s"]) and trial["marker_s"] >= 0, f"{where}: bad marker time")
+    spans = trial["attempts"]
+    need(len(spans) == 2 and all(len(span) == 2 and all(map(number, span)) for span in spans)
+         and 0 < spans[0][0] < spans[0][1] < spans[1][0] < spans[1][1], f"{where}: bad attempt times")
+    need(trial["pair"] == "" if trial["control"] else isinstance(trial["pair"], str) and trial["pair"],
+         f"{where}: a pair name belongs to every trial with a word and to no other")
+
+
+def check_plan(plan):
+    need(isinstance(plan, dict) and plan.get("version") == 1, "unknown plan file")
+    sounds, count = plan["sounds"], plan["pairs_per_sound"]
+    need(isinstance(sounds, list) and sounds and all(sound in SOUNDS for sound in sounds)
+         and len(set(sounds)) == len(sounds), "sounds must be a list of different sounds")
+    need(type(count) is int and count >= 1, "pairs_per_sound must be a whole number above zero")
+    need(type(plan["seed"]) is int and plan["rate"] in RATES, "bad seed or sample rate")
+    need(plan["margins"] == margins(), "the margins differ from those of this tool")
+    need(isinstance(plan["voices"], dict) and plan["voices"], "no voices")
+    need(isinstance(plan["blocks"], list) and plan["blocks"], "no blocks")
+    files, pairs = set(), {}
+    for block in plan["blocks"]:
+        name = block["file"]
+        need(isinstance(name, str) and name and Path(name).name == name and name not in files,
+             f"block file {name!r} is not a file name of its own")
+        files.add(name)
+        arm = block["device"], block["phrase"]
+        need(arm in ARMS and block["sound"] in sounds and block["distance"] in DISTANCES,
+             f"{name}: unknown device, phrase, sound or distance")
+        need(sum(trial["control"] is True for trial in block["trials"]) == 1,
+             f"{name}: needs exactly one trial without a word")
+        for index, trial in enumerate(block["trials"]):
+            check_trial(plan, block, trial, f"{name} trial {index + 1}")
+            if trial["control"]:
+                continue
+            arms = pairs.setdefault(trial["pair"], {})
+            need(arm not in arms, f"pair {trial['pair']} is twice on {arm[0]} \"{arm[1]}\"")
+            arms[arm] = trial["sound"], trial["distance"], trial["level_db"], trial["voice"]
+    for pair, arms in pairs.items():
+        need(len(arms) == len(ARMS), f"pair {pair} is not on every device and phrase")
+        need(len(set(arms.values())) == 1, f"pair {pair} differs between its trials")
+    for sound in sounds:
+        here = sum(next(iter(arms.values()))[0] == sound for arms in pairs.values())
+        need(here == count, f"{here} pairs of the {sound}, declared are {count}")
+
+
 def load_plan(path):
-    data = Path(path).read_bytes()
-    plan = json.loads(data)
-    if plan.get("version") != 1:
-        fail("unknown plan file")
+    try:
+        data = Path(path).read_bytes()
+        plan = json.loads(data)
+        check_plan(plan)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        fail(f"cannot use the plan {path}: {type(error).__name__} {error}")
     return plan, digest(data)[:16]
 
 
@@ -383,7 +453,7 @@ def quiet_from(levels, threshold, start, words):
         else:
             quiet += 1
             if quiet >= hold:
-                return last_loud * FRAME
+                return last_loud * FRAME, (index + 1) * FRAME
     return None
 
 
@@ -399,10 +469,12 @@ def judge(levels, threshold, at, attempts):
     words = [(at + a, at + b) for a, b in attempts]
     for number, (begin, end) in enumerate(words):
         limit = words[number + 1][0] if number + 1 < len(words) else end + WINDOW
-        stop = quiet_from(levels, threshold, begin, words)
+        stop, proven = quiet_from(levels, threshold, begin, words) or (None, None)
         if stop is None or stop > min(limit, end + WINDOW) \
                 or number + 1 < len(words) and stop > limit - FRAME:
             continue
+        if number + 1 < len(words) and proven > limit + FRAME / 2:
+            return "attempt_unclear", "", "", ""
         if stop > begin + FRAME:
             latency = f"{stop - end:.3f}"
             return "stopped", str(number + 1), latency, latency
@@ -522,6 +594,16 @@ def planned_pairs(plan, sound):
             if trial["sound"] == sound and not trial["control"]}
 
 
+def possible(attempts, index, latency, least):
+    start, end = attempts[index]
+    if abs(latency - REVERB) <= 0.002 and abs(least - (start - end)) <= 0.002:
+        return True
+    longest = WINDOW
+    if index + 1 < len(attempts):
+        longest = min(longest, attempts[index + 1][0] - HOLD - end)
+    return latency == least and REVERB - FRAME <= latency <= longest + FRAME
+
+
 def check_rows(plan, identity, rows):
     trials = {(block["file"], str(number + 1)): (block, trial)
               for block in plan["blocks"] for number, trial in enumerate(block["trials"])}
@@ -551,6 +633,8 @@ def check_rows(plan, identity, rows):
         if row["status"] not in STATUSES:
             fail(f"{where}: unknown status {row['status']!r}")
         if row["status"] != "stopped":
+            if any(row[name] != "" for name in ("attempt", "latency_s", "latency_min_s")):
+                fail(f"{where}: attempt and latencies must be empty when the status is {row['status']}")
             continue
         if row["attempt"] not in ("1", "2"):
             fail(f"{where}: attempt must be 1 or 2, not {row['attempt']!r}")
@@ -560,6 +644,8 @@ def check_rows(plan, identity, rows):
             fail(f"{where}: a stop needs latency_s and latency_min_s")
         if not math.isfinite(latency) or not math.isfinite(least) or least > latency:
             fail(f"{where}: the latencies must be finite, latency_min_s not above latency_s")
+        if not possible(trial["attempts"], int(row["attempt"]) - 1, latency, least):
+            fail(f"{where}: read cannot give a latency from {least:g} to {latency:g} s after attempt {row['attempt']}")
 
 
 def arm_rows(rows, sound, device, phrase):
@@ -664,31 +750,37 @@ def latency_lines(rows, sound, phrase, planned):
         out.append(("95th percentile", f"{value:.2f} s, upper limit {limit}", result))
     both = {key: (o, s) for key, (a, b, o, s) in pairs.items() if a and b}
     voices = len({planned[key] for key in both})
+    label = "median minus stock's median"
     if len(both) < FEWEST_LATENCIES or voices < FEWEST_VOICES:
-        out.append(("median against stock", "-",
-                    f"{OPEN}: {len(both)} pairs stopped by both, of {voices} voices, "
-                    f"need {FEWEST_LATENCIES} of {FEWEST_VOICES}"))
+        out.append((label, "-", f"{OPEN}: {len(both)} pairs stopped by both, of {voices} voices, "
+                                f"need {FEWEST_LATENCIES} of {FEWEST_VOICES}"))
     else:
-        def difference(o, s, ours_key, stock_key):
-            return round(float(o[ours_key]) - float(s[stock_key]), 3)
-
-        most = [(planned[key], difference(o, s, "latency_s", "latency_min_s")) for key, (o, s) in both.items()]
-        most += [(voice, math.inf) for key, voice in planned.items()
-                 if key not in pairs or pairs[key][1] and not pairs[key][0]]
-        least = [(planned[key], difference(o, s, "latency_min_s", "latency_s")) for key, (o, s) in both.items()]
-        least += [(voice, -math.inf) for key, voice in planned.items() if key not in pairs]
-        high = max(median_limits([v for _, v in most])[1], voice_limits(most, statistics.median)[1])
-        low = min(median_limits([v for _, v in least])[0], voice_limits(least, statistics.median)[0])
+        most, least = [], []
+        for key, voice in planned.items():
+            a, b, o, s = pairs.get(key, (False, False, None, None))
+            most.append((voice, (float(o["latency_s"]) if a else math.inf,
+                                 float(s["latency_min_s"]) if b else -math.inf)))
+            least.append((voice, (float(o["latency_min_s"]) if a else -math.inf,
+                                  float(s["latency_s"]) if b else math.inf)))
+        high = max(pair_limits([v for _, v in most], median_gap)[1], voice_limits(most, median_gap)[1])
+        low = min(pair_limits([v for _, v in least], median_gap)[0], voice_limits(least, median_gap)[0])
         result = GOOD if high <= MARGIN_MEDIAN else BAD if low > MARGIN_MEDIAN else OPEN
-        middle = statistics.median(float(o["latency_s"]) - float(s["latency_s"]) for o, s in both.values())
-        out.append(("median against stock", f"{middle:+.2f} s ({low:+.2f} to {high:+.2f})", result))
+        middle = median_gap([tuple(float(row["latency_s"]) if hit else None for hit, row in ((a, o), (b, s)))
+                             for a, b, o, s in pairs.values()])
+        out.append((label, f"{middle:+.2f} s ({low:+.2f} to {high:+.2f})", result))
     return out
 
 
-def median_limits(values):
+def median_gap(values):
+    ours = statistics.median([o for o, _ in values if o is not None])
+    stock = statistics.median([s for _, s in values if s is not None])
+    return round(ours - stock, 3)
+
+
+def pair_limits(values, statistic):
     draw = random.Random(SEED)
-    medians = sorted(statistics.median(draw.choices(values, k=len(values))) for _ in range(RESAMPLES))
-    return medians[int(0.05 * RESAMPLES)], medians[int(0.95 * RESAMPLES) - 1]
+    results = sorted(statistic(draw.choices(values, k=len(values))) for _ in range(RESAMPLES))
+    return results[int(0.05 * RESAMPLES)], results[int(0.95 * RESAMPLES) - 1]
 
 
 def comparable(levels, sound):
@@ -717,7 +809,7 @@ def false_stop_lines(path):
                     fail(f"{path}: unknown device or kind {row['device']!r} {row['kind']!r}")
                 try:
                     hours, stops = float(row["hours"]), int(row["stops"])
-                except ValueError:
+                except (TypeError, ValueError):
                     fail(f"{path}: hours and stops must be numbers")
                 if not hours > 0 or stops < 0 or not math.isfinite(hours):
                     fail(f"{path}: hours must be above zero and stops not below zero")
@@ -725,13 +817,15 @@ def false_stop_lines(path):
                 total[0] += hours
                 total[1] += stops
     lines = ["| false stops | OpenDot per hour | stock per hour | limit | result |", "|---|---|---|---|---|"]
-    for kind, (label, margin, relative, fewest) in FALSE_STOPS.items():
+    for kind, (label, margin, relative, fewest, none_allowed) in FALSE_STOPS.items():
         cells = []
         for device in ("opendot", "stock"):
             total = totals.get((device, kind))
             cells.append(f"{total[1] / total[0]:.2f} ({total[1]} in {total[0]:g} h)" if total else "-")
         ours, stock = totals.get(("opendot", kind)), totals.get(("stock", kind))
-        if not ours or relative and not stock:
+        if none_allowed and ours and ours[1]:
+            result = f"{MISSED}: {ours[1]} on OpenDot, none is allowed"
+        elif not ours or relative and not stock:
             result = f"{OPEN}: no hours logged"
         else:
             low, high = (limit / ours[0] for limit in poisson_limits(ours[1]))
@@ -743,7 +837,7 @@ def false_stop_lines(path):
             result = BAD if low > margin else GOOD if enough and high <= margin else OPEN
             if result == OPEN and not enough:
                 result = f"{OPEN}: {logged:g} h logged, need {fewest}"
-        cells.append(f"{'difference ' if relative else ''}{margin:g}")
+        cells.append(f"no event, {margin:g}" if none_allowed else f"{'difference ' if relative else ''}{margin:g}")
         lines.append(f"| {label} | {cells[0]} | {cells[1]} | {cells[2]} | {result} |")
     return lines
 
@@ -798,6 +892,13 @@ def compare(args):
     print(report(plan, identity, rows, levels, args.false_stops))
 
 
+class Once(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest) is not self.default:
+            fail(f"{option_string} is given twice; list all values after one {option_string}")
+        setattr(namespace, self.dest, values)
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Compare how two devices obey \"stop\" (docs/stop-comparison.md)")
     commands = parser.add_subparsers(required=True)
@@ -806,7 +907,7 @@ def main(argv=None):
     sub.add_argument("--out", required=True)
     sub.add_argument("--seed", type=int, default=1)
     sub.add_argument("--pairs", type=int, default=200)
-    sub.add_argument("--sounds", nargs="+", choices=SOUNDS, default=list(SOUNDS))
+    sub.add_argument("--sounds", nargs="+", choices=SOUNDS, default=list(SOUNDS), action=Once)
     sub.add_argument("--prepare", type=float, default=30.0)
     sub.set_defaults(run=make)
     sub = commands.add_parser("read")
@@ -816,7 +917,7 @@ def main(argv=None):
     sub.set_defaults(run=read)
     sub = commands.add_parser("compare")
     sub.add_argument("--plan", required=True)
-    sub.add_argument("--results", nargs="+", required=True)
+    sub.add_argument("--results", nargs="+", required=True, action=Once)
     sub.add_argument("--levels")
     sub.add_argument("--false-stops")
     sub.set_defaults(run=compare)

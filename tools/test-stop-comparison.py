@@ -203,6 +203,59 @@ class Plan(unittest.TestCase):
             self.assertIn(tool.OPEN, line)
             self.assertNotIn("missing or invalid", line)
 
+    def refused(self, change):
+        plan = json.loads(self.path.read_text())
+        change(plan)
+        path = self.work / "changed.json"
+        path.write_text(json.dumps(plan))
+        with self.assertRaises(SystemExit) as caught:
+            tool.load_plan(path)
+        self.assertIn("stop-comparison: ", str(caught.exception))
+        return str(caught.exception)
+
+    def test_repeated_list_values_are_refused(self):
+        words, out = str(self.work / "words"), self.work / "twice"
+        for extra in (["--sounds", "alarm", "alarm"], ["--sounds", "alarm", "--sounds", "music"]):
+            with self.assertRaises(SystemExit) as caught:
+                call("make", "--words", words, "--out", str(out), "--pairs", "6", *extra)
+            self.assertIn("twice", str(caught.exception))
+            self.assertFalse((out / "plan.json").exists())
+        with self.assertRaises(SystemExit) as caught:
+            call("compare", "--plan", str(self.path), "--results", "a.csv", "--results", "b.csv")
+        self.assertIn("twice", str(caught.exception))
+
+    def test_a_duplicated_plan_is_refused(self):
+        def doubled(plan):
+            again = json.loads(json.dumps(plan["blocks"]))
+            for number, block in enumerate(again):
+                block["file"] = f"again-{number}.wav"
+            plan["blocks"] += again
+
+        self.assertIn("twice on", self.refused(doubled))
+        self.assertIn("different sounds", self.refused(lambda plan: plan.update(sounds=["alarm", "alarm"])))
+
+    def test_incomplete_or_malformed_plans_are_refused(self):
+        def trial(plan, control=False):
+            return next(t for t in plan["blocks"][0]["trials"] if t["control"] == control)
+
+        def without_control(plan):
+            plan["blocks"][0]["trials"].remove(trial(plan, True))
+
+        for change in (lambda p: p.pop("blocks"), lambda p: p.pop("margins"), lambda p: p.pop("voices"),
+                       lambda p: p["margins"].update(recall=0.5), lambda p: p.update(pairs_per_sound=200),
+                       lambda p: p.update(sounds=["alarm", "music"]), lambda p: p["blocks"].pop(), without_control,
+                       lambda p: trial(p).pop("attempts"), lambda p: trial(p).update(attempts=[[1.1, 1.6]]),
+                       lambda p: trial(p).update(marker_s="1"), lambda p: trial(p).update(voice="nobody"),
+                       lambda p: trial(p).update(level_db=-6.0 if trial(p)["level_db"] != -6.0 else 0.0),
+                       lambda p: trial(p).update(pair="alarm-9999"), lambda p: trial(p).update(sound="music"),
+                       lambda p: p["blocks"][1].update(file=p["blocks"][0]["file"]), lambda p: p.update(blocks=3)):
+            self.refused(change)
+        for text in ("[]", "{", '{"version": 1}'):
+            path = self.work / "broken.json"
+            path.write_text(text)
+            with self.assertRaises(SystemExit):
+                tool.load_plan(path)
+
     def test_missing_data_never_passes(self):
         text = tool.report(self.plan, self.identity, [], {}, None)
         self.assertNotIn(tool.GOOD, text)
@@ -215,6 +268,9 @@ def built_plan(voices=8, pairs=200):
     blocks = tool.make_blocks(cases, draw)
     for number, block in enumerate(blocks):
         block["file"] = f"block-{number + 1:04d}.wav"
+        for trial in block["trials"]:
+            trial["marker_s"] = 10.0
+            trial["attempts"] = [[1.1, 1.6], [8.1, 8.6]]
     return {"sounds": ["alarm"], "pairs_per_sound": pairs, "seed": 1, "blocks": blocks}
 
 
@@ -277,6 +333,7 @@ class Verdicts(unittest.TestCase):
         for row in rows:
             if row["status"] == "stopped":
                 row["latency_min_s"] = "-0.500"
+                row["latency_s"] = "0.300"
         lines = self.lines(rows)
         self.assertIn(tool.GOOD, lines[2])
         self.assertIn(tool.OPEN, lines[3])
@@ -285,6 +342,64 @@ class Verdicts(unittest.TestCase):
         rows = [row for row in rows_for(self.plan, "x", lambda p: True, lambda p: True)
                 if row["control"] == "1" or int(row["pair"].split("-")[1]) <= 100]
         for line in self.lines(rows):
+            self.assertIn(tool.OPEN, line)
+
+    def mixed(self, ours_slow, stock_slow):
+        rows = rows_for(self.plan, "x", lambda p: True, lambda p: True)
+        for row in rows:
+            if row["status"] == "stopped":
+                slow = ours_slow if row["device"] == "opendot" else stock_slow
+                row["latency_s"] = row["latency_min_s"] = "0.650" if slow(int(row["pair"][-4:]) - 1) else "0.400"
+        return self.lines(rows)[3]
+
+    def test_the_median_is_compared_between_the_devices_not_within_pairs(self):
+        line = self.mixed(lambda p: p >= 80, lambda p: p >= 120)
+        self.assertNotIn(tool.GOOD, line)
+        self.assertIn("+0.25 s", line)
+        self.assertIn(tool.GOOD, self.mixed(lambda p: p % 5 < 2, lambda p: p % 5 > 2))
+
+    def test_the_order_of_the_rows_does_not_matter(self):
+        rows = rows_for(self.plan, "x", lambda p: p % 40 != 7, lambda p: p % 40 != 9)
+        for number, row in enumerate(rows):
+            if row["status"] == "stopped":
+                row["latency_s"] = row["latency_min_s"] = f"{0.35 + number % 7 / 50:.3f}"
+        shuffled = list(rows)
+        random.Random(5).shuffle(shuffled)
+        self.assertEqual(self.lines(shuffled), self.lines(rows))
+
+    def test_rows_that_read_cannot_write_are_refused(self):
+        rows = rows_for(self.plan, "x", lambda p: True, lambda p: True)
+        number = next(n for n, row in enumerate(rows) if row["control"] == "0")
+
+        def changed(**values):
+            out = [dict(row) for row in rows]
+            out[number].update(values)
+            return out
+
+        for attempt, latency, least in (("1", "-12", "-12"), ("1", "0.300", "-12"), ("1", "0.100", "0.100"),
+                                        ("1", "0.500", "-0.500"), ("1", "0.300", "-0.300"),
+                                        ("1", "2.600", "2.600"), ("2", "6.100", "6.100"), ("1", "0.500", "0.400")):
+            with self.assertRaises(SystemExit, msg=(attempt, latency, least)) as caught:
+                self.lines(changed(attempt=attempt, latency_s=latency, latency_min_s=least))
+            self.assertIn("cannot give a latency", str(caught.exception))
+        for attempt, latency, least in (("1", "0.300", "-0.500"), ("2", "0.300", "-0.500"),
+                                        ("1", "2.500", "2.500"), ("2", "6.000", "6.000")):
+            self.lines(changed(attempt=attempt, latency_s=latency, latency_min_s=least))
+        for status in tool.STATUSES:
+            for name in ("attempt", "latency_s", "latency_min_s"):
+                if status == "stopped":
+                    continue
+                values = {"status": status, "attempt": "", "latency_s": "", "latency_min_s": "", name: "1"}
+                with self.assertRaises(SystemExit, msg=(status, name)) as caught:
+                    self.lines(changed(**values))
+                self.assertIn("must be empty", str(caught.exception))
+
+    def test_an_unclear_attempt_is_a_missing_pair(self):
+        rows = rows_for(self.plan, "x", lambda p: True, lambda p: True)
+        for row in ours(rows):
+            if int(row["pair"][-4:]) <= 9:
+                row.update(status="attempt_unclear", attempt="", latency_s="", latency_min_s="")
+        for line in self.lines(rows)[:2]:
             self.assertIn(tool.OPEN, line)
 
     def test_a_sound_that_ends_on_its_own_voids_the_result(self):
@@ -427,8 +542,16 @@ class Verdicts(unittest.TestCase):
         self.assertEqual(self.stops(["opendot", "playback-self", 30, 0])[own], tool.GOOD)
         self.assertEqual(self.stops(*[["opendot", "playback-self", 10, 0]] * 3)[own], tool.GOOD)
         self.assertIn(tool.OPEN, self.stops(["opendot", "playback-self", 29, 0])[own])
-        self.assertEqual(self.stops(["opendot", "playback-self", 46, 1])[own], tool.OPEN)
-        self.assertEqual(self.stops(["opendot", "playback-self", 1, 20])[own], tool.BAD)
+        for hours, events in ((1, 1), (29, 1), (50, 1), (1000, 1), (1, 20)):
+            self.assertIn(tool.MISSED, self.stops(["opendot", "playback-self", hours, events])[own])
+        ringing = "melody dismisses itself"
+        for hours in (1, 20, 1000):
+            found = self.stops(["opendot", "alarm-self", hours, 1], ["stock", "alarm-self", hours, 5])[ringing]
+            self.assertIn(tool.MISSED, found)
+        for kind, label in (("alarm-speech", "speech without the word dismisses a ringing timer"),
+                            ("room-speech", "speech in the room stops the playback")):
+            found = self.stops(["opendot", kind, 100, 1], ["stock", kind, 100, 1])[label]
+            self.assertEqual(found, tool.GOOD)
         self.assertIn(tool.OPEN, self.stops(["opendot", "alarm-self", 9.9, 0])["melody dismisses itself"])
         for kind, label, fewest in (("alarm-speech", "speech without the word dismisses a ringing timer", 6),
                                     ("room-speech", "speech in the room stops the playback", 10)):
@@ -451,7 +574,10 @@ def silence_judged(sound, attempts, word):
     spans = [[1.0 + n * 7.0 + 0.1, 1.0 + n * 7.0 + 0.1 + word] for n in range(attempts)]
     count = round((at + spans[-1][1] + tool.WINDOW + tool.HOLD + 3) / tool.FRAME)
     levels = [1000 if sound(index * tool.FRAME - at) else 1 for index in range(count)]
-    return tool.judge(levels, 10, at, spans), spans
+    result = tool.judge(levels, 10, at, spans)
+    if result[0] == "stopped":
+        assert tool.possible(spans, int(result[1]) - 1, float(result[2]), float(result[3])), (result, spans)
+    return result, spans
 
 
 class Silence(unittest.TestCase):
@@ -481,15 +607,36 @@ class Silence(unittest.TestCase):
                     end = start + word
                     for step in range(round((start - 0.4) * 100), round((end + tool.WINDOW) * 100), 10):
                         last = step / 100
-                        if number + 1 < attempts and last > start + 6.5 or number and last <= 1.1 + word + tool.WINDOW:
+                        first_of_two = number + 1 < attempts
+                        if first_of_two and last > 8.0 or number and last <= 1.1 + word + tool.WINDOW:
                             continue
+                        unclear = first_of_two and last > 8.1 - tool.HOLD + 0.05
+                        if first_of_two and unclear and last > 1.1 + word + tool.WINDOW:
+                            continue
+                        wanted = ("attempt_unclear", "") if unclear else ("stopped", str(number + 1))
                         for sound in (lambda t: t < last, lambda t: t < last and not start - 3 <= t < start - 0.5):
                             result, _ = silence_judged(sound, attempts, word)
-                            self.assertEqual(result[:2], ("stopped", str(number + 1)), (attempts, word, last, result))
+                            self.assertEqual(result[:2], wanted, (attempts, word, last, result))
 
     def test_a_sound_hidden_under_a_word_does_not_join_two_pauses(self):
         result, _ = silence_judged(lambda t: t < 1.1 or 5.0 <= t < 5.1 or 8.1 <= t < 9.1 or t >= 12.0, 2, 0.7)
         self.assertNotEqual(result[0], "stopped", result)
+
+    def test_silence_proven_only_after_the_second_word_credits_no_attempt(self):
+        result, _ = silence_judged(lambda t: t < 5.0 or 8.3 <= t < 8.7, 2, 0.7)
+        self.assertEqual(result, ("attempt_unclear", "", "", ""))
+
+    def test_a_pause_before_the_second_word_is_never_a_stop_of_the_first(self):
+        for word in (0.7, 1.2):
+            for first in range(12, 81, 1):
+                pause = first / 10
+                for length in range(5, 40, 2):
+                    resume = pause + length / 10
+                    for last in (resume + 0.4, 99):
+                        if last <= 8.1 - tool.HOLD + 0.05:
+                            continue
+                        result, _ = silence_judged(lambda t: t < pause or resume <= t < last, 2, word)
+                        self.assertNotEqual(result[:2], ("stopped", "1"), (word, pause, resume, last, result))
 
     def test_a_stop_after_the_window_is_none(self):
         result, _ = silence_judged(lambda t: t < 1.8 + tool.WINDOW + 0.1, 1, 0.7)

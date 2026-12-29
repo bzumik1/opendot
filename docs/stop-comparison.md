@@ -28,7 +28,7 @@ python3 -I $T make --words words --out plan --seed 1
 
 `plan/plan.json` fixes the seed, the cases, the number of trials, the margins and the hashes of the word files before the first trial. Do not change it afterwards. `plan/order.txt` lists the recordings in the order to make them: which device, which phrase, which sound, which distance.
 
-Per sound (alarm, music, answer, announcement) there are 200 pairs, spread over 1 m and 3 m and over the word at 0, −6 and −12 dB. A pair is the same word at the same level and distance on both devices, three times: "stop" on OpenDot, "stop" on the stock Echo and "Alexa, stop" on the stock Echo. The order is random. `--pairs` and `--sounds` make a smaller trial run, which shows that the setup works and decides little.
+Per sound (alarm, music, answer, announcement) there are 200 pairs, spread over 1 m and 3 m and over the word at 0, −6 and −12 dB. A pair is the same word at the same level and distance on both devices, three times: "stop" on OpenDot, "stop" on the stock Echo and "Alexa, stop" on the stock Echo. The order is random. `--pairs` and `--sounds` make a smaller trial run, which shows that the setup works and decides little. A sound named twice, or `--sounds` given twice, is refused.
 
 ## Levels
 
@@ -84,7 +84,7 @@ stock,alarm-self,10,0
 | `playback-self` | plays music or speech | nothing | 30 |
 | `room-speech` | plays music or speech | speech in the room without the word | 10 or more |
 
-These are the smallest hours. With fewer the tool says `not enough data`, or `worse` if the lower limit is already beyond the margin. For `alarm-speech` and `room-speech` both devices need them.
+These are the smallest hours. With fewer the tool says `not enough data`, or `worse` if the lower limit is already beyond the margin. For `alarm-speech` and `room-speech` both devices need them. `alarm-self` and `playback-self` demand [no event at all](local-stop.md#targets): one stop of OpenDot, in any number of hours, is `target missed`.
 
 ## Wi-Fi off
 
@@ -97,13 +97,14 @@ python3 -I $T read --plan plan/plan.json --recordings recordings --out results.c
 python3 -I $T compare --plan plan/plan.json --results results.csv --levels levels.json --false-stops false-stops.csv
 ```
 
-`read` may be run on part of the recordings, and several result files may be given to `compare`, as long as no recording is in two of them. It does not overwrite a file.
+`read` may be run on part of the recordings, and several result files may be given to `compare` after one `--results`, as long as no recording is in two of them. It does not overwrite a file.
 
 | `status` | Meaning |
 |---|---|
 | `stopped` | the sound ended within 6 s of the word, and 4 s of quiet followed; `attempt` says after which of the two words |
 | `not_stopped` | it did not |
 | `silent_before` | the device was not sounding when the chirp came; the trial does not count |
+| `attempt_unclear` | the sound was last heard before the second word, but the 4 s of quiet that prove it were complete only after that word began: it may have stopped after the first word, or only paused and then stopped under the second. The trial counts as missing, for neither attempt |
 | `incomplete` | the recording ends too early |
 | `not_found` | the chirp was not found |
 
@@ -115,23 +116,25 @@ python3 -I $T compare --plan plan/plan.json --results results.csv --levels level
 |---|---|---|
 | `at-least-as-good` | the one-sided 95 % limit is within the margin | shown |
 | `worse` | the other 95 % limit is beyond the margin | worse |
+| `target missed` | OpenDot had an event where the target allows none | missed |
 | `not enough data` | neither, or too few trials | not shown |
 
 - **Recall** is judged on pairs, on the first attempt and on one of two, against whichever stock phrase did better. The margin is 5 points.
-- **Latency**: the 95th percentile at most 0.7 s, and the median not above the stock Echo's by more than 0.1 s. Both need 60 stops.
-- **False stops**: an exact Poisson limit, per hour, and the smallest [hours](#false-stops).
+- **Latency**: the 95th percentile at most 0.7 s, and OpenDot's median not above the stock Echo's median by more than 0.1 s. Both need 60 stops. The row `median minus stock's median` is the median latency of OpenDot's stops minus that of stock's, each over its own stops in the valid pairs; it is not the median of the differences within pairs. Its interval resamples whole pairs and voices and takes both medians anew each time.
+- **False stops**: an exact Poisson limit, per hour, and the smallest [hours](#false-stops). For `alarm-self` and `playback-self`, `at-least-as-good` also needs zero OpenDot events.
 - **Levels**: a sound whose levels are not equal or not finite numbers gets no verdict.
 - **Controls**: a sound gets no verdict unless every one of its planned trials without a word is there and valid (`stopped` or `not_stopped`), or when the sound ended on its own in one of them.
 - **Valid pairs**: a sound needs 95 % of its planned pairs valid for recall and for latency, from at least eight voices.
 - **Missing pairs**: `at-least-as-good` must still hold when every missing or invalid planned pair counts as "OpenDot failed, stock obeyed", against both stock phrases. `worse` must still hold when each counts the other way round. Otherwise the result is `not enough data`. The numbers in the table are those of the valid pairs.
-- **Missing stops**: for the 95th percentile, a planned OpenDot trial without a stop, missing or invalid ones included, counts as infinitely slow towards `at-least-as-good`. So with 200 pairs that verdict allows at most about 4 trials without a stop. For the median, a pair in which only stock stopped, and a missing pair, count as infinitely slow on OpenDot. Towards `worse` a missing trial counts as infinitely fast.
-- **Results** are checked against the plan: a row whose device, phrase, sound, distance, level, voice, pair or control differs, an unknown status, an attempt other than 1 or 2, or a stop without finite latencies ends `compare` with an error.
+- **Missing stops**: for the 95th percentile, a planned OpenDot trial without a stop, missing or invalid ones included, counts as infinitely slow towards `at-least-as-good`. So with 200 pairs that verdict allows at most about 4 trials without a stop. For the two medians, towards `at-least-as-good` every planned pair without an OpenDot stop counts as infinitely slow on OpenDot and every one without a stock stop as infinitely fast on stock; a missing pair is both. Towards `worse` it is the other way round. Towards `worse` for the 95th percentile a missing trial counts as infinitely fast.
+- **Results** are checked against the plan: a row whose device, phrase, sound, distance, level, voice, pair or control differs, a row that is there twice, an unknown status, an attempt other than 1 or 2, or a stop without finite latencies ends `compare` with an error. So do latencies that `read` cannot give for that word: either one value from 0.3 s to the end of the 6 s window (after the first word also no later than 4 s of quiet before the second allow), or the range from minus the word's length to 0.3 s. A row that is not `stopped` has no attempt and no latency.
+- **The plan** is checked when it is loaded: every pair once on each device and phrase, with the same sound, distance, level and voice, the declared number of pairs, one trial without a word in every block, and complete entries. Anything else is refused.
 
 ## The intervals
 
 Trials with one voice are not independent: a detector that misses a voice misses it again. So for recall and latency the tool computes two one-sided 95 % limits on each side and uses the wider one:
 
-- the limit for independent trials (Tango's score interval for recall, the binomial limits for the 95th percentile, resampled pairs for the median);
+- the limit for independent trials (Tango's score interval for recall, the binomial limits for the 95th percentile, resampled pairs for the difference of the medians);
 - the limit from resampling whole voices, 4000 times with a fixed seed.
 
 With about eight voices the second one is itself rough and can be too narrow. Neither covers what every trial shares: one room, one unit of each device, one loudspeaker and microphone, and the day. The verdict is about that setup, not about every Echo Dot 5.
