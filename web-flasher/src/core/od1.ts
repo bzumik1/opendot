@@ -431,8 +431,9 @@ export class Od1 {
     return { code, lines }
   }
 
-  async flash(args: string[], onLine?: (line: string) => void): Promise<Outcome> {
+  async flash(args: string[], onLine?: (line: string) => void, ready: () => void = () => {}): Promise<Outcome> {
     if ((await this.hello()).job !== 'none') throw new Stop('E_BUSY', 'The Echo still works on the last command.')
+    ready()
     try {
       await (await this.request(['flash', ...args])).next()
     } catch (error) {

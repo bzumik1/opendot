@@ -28,7 +28,7 @@ export interface WakeSentinel {
 
 export const LOCK_NAME = 'opendot-web-flasher'
 
-export const takeTab = async (env: LockEnvironment): Promise<() => void> => {
+export const takeTab = async (env: LockEnvironment, lost: () => void = () => {}): Promise<() => void> => {
   const locks = env.navigator.locks
   if (!locks) return () => {}
   let release: () => void = () => {}
@@ -45,7 +45,10 @@ export const takeTab = async (env: LockEnvironment): Promise<() => void> => {
         resolve(true)
         return held
       })
-      .catch(reject)
+      .catch((error: unknown) => {
+        lost()
+        reject(error)
+      })
   })
   if (!granted) throw new Stop('E_TAB', 'The flasher is already open in another tab or window. Close that one first.')
   return release

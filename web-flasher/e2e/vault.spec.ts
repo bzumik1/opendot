@@ -1,8 +1,11 @@
 import { chromium, expect, test as base, type BrowserContext, type Page } from '@playwright/test'
 import { createHash } from 'node:crypto'
-import { readFileSync, rmSync } from 'node:fs'
+import { copyFileSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
+import { build } from 'vite'
 import { checkDist } from '../scripts/check-lib'
+import { makeConfig } from '../scripts/config'
+import type { Lab as Gate } from './gate/page'
 import type { Lab, Outcome } from './vault/page'
 
 const PIECES = 9
@@ -150,4 +153,123 @@ test('a second tab cannot write while the first one holds the file', async ({ pa
   await release(page)
   const first = done(await outcome)
   expect(first.gets).toBe(PIECES)
+})
+
+test.describe('the gate', () => {
+  const local = (path: string): string => fileURLToPath(new URL(path, import.meta.url))
+
+  test.beforeAll(async () => {
+    await build(makeConfig({ target: 'hosted', root: local('gate'), outDir: local('../dist-test/hosted/gate'), plan: local('../node_modules/.testkit/vault-plan.json') }))
+  })
+
+  type Step = 'open' | 'prepare' | 'choose' | 'attach' | 'write' | 'read'
+
+  const at = async (page: Page): Promise<string[]> => {
+    const seen = problems(page)
+    await page.goto('/gate/index.html')
+    await page.waitForFunction(() => 'lab' in window)
+    return seen
+  }
+
+  const step = (page: Page, name: Step) => page.evaluate((key) => (window as unknown as { lab: Gate }).lab[key](), name)
+
+  const flashed = (page: Page): Promise<string[]> => page.evaluate(() => (window as unknown as { lab: Gate }).lab.flashed())
+
+  const phase = (page: Page): Promise<string> => page.evaluate(() => (window as unknown as { lab: Gate }).lab.phase())
+
+  const passed = async (page: Page, ...names: Step[]): Promise<void> => {
+    for (const name of names) expect(await step(page, name), name).toEqual({ ok: true })
+  }
+
+  const reloaded = async (page: Page): Promise<void> => {
+    await page.reload()
+    await page.waitForFunction(() => 'lab' in window)
+    await passed(page, 'open')
+  }
+
+  const saving = async (page: Page, path: string): Promise<Buffer> => {
+    const download = page.waitForEvent('download')
+    await passed(page, 'prepare')
+    await (await download).saveAs(path)
+    return readFileSync(path)
+  }
+
+  const chosen = async (page: Page, file: string | Buffer) => {
+    await page.locator('#chosen').setInputFiles(typeof file === 'string' ? file : { name: 'other.tar', mimeType: 'application/x-tar', buffer: file })
+    return step(page, 'choose')
+  }
+
+  const WRONG = { ok: false, code: 'E_FILE', message: expect.stringMatching(/not the saved backup/) }
+  const GONE = { ok: false, code: 'E_FILE', message: expect.stringMatching(/could not be read/) }
+
+  test('takes the saved file chosen again, and no other one', async ({ page }, testInfo) => {
+    const seen = await at(page)
+    await passed(page, 'open')
+    const path = testInfo.outputPath('saved.tar')
+    const saved = await saving(page, path)
+    const flipped = Buffer.from(saved)
+    flipped[flipped.length >> 1]! ^= 1
+    expect(await chosen(page, flipped)).toEqual(WRONG)
+    expect(await chosen(page, saved.subarray(0, saved.length - 1))).toEqual(WRONG)
+    const copy = testInfo.outputPath('copy.tar')
+    copyFileSync(path, copy)
+    await page.locator('#chosen').setInputFiles(copy)
+    rmSync(copy)
+    expect(await step(page, 'choose')).toEqual({ ok: false, code: 'E_FILE', message: expect.stringMatching(/not the saved backup|could not be read/) })
+    copyFileSync(path, copy)
+    await page.locator('#chosen').setInputFiles(copy)
+    await page.waitForTimeout(1100)
+    writeFileSync(copy, flipped)
+    expect(await step(page, 'choose')).toEqual(GONE)
+    expect(await flashed(page)).toEqual([])
+    expect(await chosen(page, path)).toEqual({ ok: true })
+    await passed(page, 'attach')
+    expect(await flashed(page)).toEqual([expect.stringMatching(/^attach [0-9a-f]{64}$/)])
+    expect(seen).toEqual([])
+  })
+
+  test('keeps in the private storage how far the writing came, which only takes rights away', async ({ page }, testInfo) => {
+    await at(page)
+    await passed(page, 'open')
+    const path = testInfo.outputPath('saved.tar')
+    await saving(page, path)
+    expect(await chosen(page, path)).toEqual({ ok: true })
+    await passed(page, 'attach')
+    expect(await phase(page)).toBe('attached')
+    await reloaded(page)
+    expect(await phase(page)).toBe('attached')
+    await passed(page, 'prepare')
+    expect(await chosen(page, path)).toEqual({ ok: true })
+    await passed(page, 'attach', 'write')
+    await reloaded(page)
+    expect(await phase(page)).toBe('writing')
+    expect(await step(page, 'read')).toEqual({ ok: false, code: 'E_STATE', message: expect.stringMatching(/only the way back/) })
+    expect(await flashed(page)).toEqual([])
+  })
+
+  test('lets one tab work, and another one after the first was closed', async ({ page, context }) => {
+    await at(page)
+    await passed(page, 'open')
+    const other = await context.newPage()
+    await at(other)
+    expect(await step(other, 'open')).toEqual({ ok: false, code: 'E_TAB', message: expect.stringMatching(/another tab/) })
+    await page.close()
+    await passed(other, 'open', 'read')
+  })
+
+  test('gives nothing more to a tab whose lock was taken away', async ({ page }, testInfo) => {
+    await at(page)
+    await passed(page, 'open')
+    const path = testInfo.outputPath('saved.tar')
+    await saving(page, path)
+    await page.evaluate(() => new Promise<void>((granted) => {
+      void navigator.locks.request('opendot-web-flasher', { steal: true }, () => {
+        granted()
+        return new Promise<void>(() => {})
+      })
+    }))
+    expect(await chosen(page, path)).toMatchObject({ ok: false, code: 'E_TAB' })
+    expect(await step(page, 'read')).toMatchObject({ ok: false, code: 'E_TAB' })
+    expect(await flashed(page)).toEqual([])
+  })
 })
