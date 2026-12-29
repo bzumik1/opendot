@@ -122,7 +122,7 @@ wpa() {
 look() {
 	seen=
 	id=
-	while IFS== read -r key value; do
+	while IFS='=' read -r key value; do
 		case $key in
 		id) id=$value ;;
 		wpa_state) seen=$value ;;
