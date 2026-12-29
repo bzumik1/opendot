@@ -105,7 +105,7 @@ export class Od1 {
     for (let i = 0; i < data.length; i += 8192) chunk += String.fromCharCode(...data.subarray(i, i + 8192))
     const pieces = (this.partial + chunk).split(/[\r\n]+/)
     this.partial = (pieces.pop() ?? '').slice(-4096)
-    this.lines.push(...pieces)
+    this.lines.push(...pieces.filter((piece) => piece !== ''))
     this.wake()
   }
 

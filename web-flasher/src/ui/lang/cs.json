@@ -38,8 +38,8 @@
     "usb": "USB"
   },
   "noProgram": {
-    "title": "K instalaci je potřeba program OpenDot ve vašem počítači",
-    "text": "Samotná stránka OpenDot nenainstaluje. Spusťte program a ten si tuto stránku otevře sám."
+    "title": "Jednoduchá instalace potřebuje program OpenDot ve vašem počítači",
+    "text": "Samotná stránka nabízí jen odborný režim. Spusťte program a ten si tuto stránku otevře sám."
   },
   "connecting": {
     "title": "Připojuji se k programu",
@@ -100,12 +100,12 @@
       "other": "Zbývá zaškrtnout {n} bodů."
     },
     "release": {
-      "none": "Oficiální vydání zatím neexistuje, takže není co nainstalovat.",
+      "none": "Oficiální vydání zatím není k dispozici, jednoduchou instalaci proto nelze spustit.",
       "loading": "Stahuji OpenDot {name}",
       "loadingPlain": "Stahuji OpenDot",
       "ready": "OpenDot {name} je připravený k instalaci.",
       "readyPlain": "OpenDot je připravený k instalaci.",
-      "refused": "OpenDot se nepodařilo stáhnout nebo ověřit, takže nejde nic nainstalovat. Zkontrolujte připojení počítače k internetu."
+      "refused": "OpenDot se nepodařilo stáhnout nebo ověřit, takže ho tyto čtyři kroky nemohou nainstalovat. Zkontrolujte připojení počítače k internetu."
     }
   },
   "plug": {
@@ -364,7 +364,8 @@
   },
   "expert": {
     "title": "Otevřít odborný režim?",
-    "text": "Ukazuje každý jednotlivý krok, je v angličtině a je určený lidem, kteří znají podrobnosti.",
+    "text": "Tento režim umí zapisovat do skutečného Echa a po chybě se Echo už nemusí spustit. Ukazuje každý jednotlivý krok, je v angličtině a je určený lidem, kteří znají podrobnosti.",
+    "demo": "V tomto demu je Echo jen simulované. Mimo demo umí tento režim zapisovat do skutečného Echa. Ukazuje každý jednotlivý krok, je v angličtině a je určený lidem, kteří znají podrobnosti.",
     "confirm": "Otevřít odborný režim",
     "cancel": "Zůstat tady"
   },

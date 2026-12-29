@@ -1,5 +1,6 @@
 import type { ComponentChildren, JSX } from 'preact'
 import { useEffect, useId, useRef } from 'preact/hooks'
+import { useLang } from '../lang'
 
 export const Dialog = (props: { title: string; onClose: () => void; describedBy?: string; class?: string; children: ComponentChildren }): JSX.Element => {
   const id = useId()
@@ -52,5 +53,20 @@ export const Confirm = (props: {
         </button>
       </div>
     </Dialog>
+  )
+}
+
+export const ExpertConfirm = (props: { demo: boolean; disabled?: boolean; onConfirm: () => void; onCancel: () => void }): JSX.Element => {
+  const { t } = useLang()
+  return (
+    <Confirm
+      title={t('expert.title')}
+      text={t(props.demo ? 'expert.demo' : 'expert.text')}
+      confirm={t('expert.confirm')}
+      cancel={t('expert.cancel')}
+      disabled={props.disabled}
+      onConfirm={props.onConfirm}
+      onCancel={props.onCancel}
+    />
   )
 }
