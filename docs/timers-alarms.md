@@ -195,11 +195,11 @@ Results of 29 December 2026 on an x86-64 machine `[M]`, everything simulated, no
 
 | Check | Result |
 |---|---|
-| `alarms` | 142 checks passed |
+| `alarms` | 148 checks passed |
 | `local-stop` | 95 checks passed. Three of the spoken words needed another attempt. The recordings were synthetic speech, picked from those the model finds at a score of 250 or more, so this shows the path and not how often the word is heard |
-| `timers` | 144 checks passed |
-| `timers-unattended`, `synthetic`, `announcements`, `simulated-lp5036` | passed (36, 175, 305 and 212 checks) with the agent before the fixes of the review; not run again since |
-| `cargo test --locked -p opendot-agent --all-features` | 842 passed, 8 ignored |
+| `timers` | 146 checks passed |
+| `timers-unattended`, `synthetic`, `announcements`, `simulated-lp5036` | 36, 175, 305 and 212 checks passed |
+| `cargo test --locked -p opendot-agent --all-features` | 886 passed, 8 ignored |
 | the ignored test with the real model, one recording of the word over the melody | passed |
 
 ## Service
