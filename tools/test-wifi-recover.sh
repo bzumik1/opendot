@@ -2127,6 +2127,34 @@ for scan in "" "\tscan_ssid=0\n" "\tscan_ssid=1\n"; do
 	done
 done
 
+S41=$ROOT/buildroot/board/cannoli/rootfs-overlay/etc/init.d/S41wifi
+{
+	sed -n '/^[A-Z_]*=/p; /^build_conf() {$/,/^}$/p' "$S41"
+	echo 'CONF=$1 RUN_CONF=$2 PROBE_IDS=$3 CTRL=/run/wpa_supplicant'
+	echo 'build_conf "$4" "$5"'
+} > "$WORK/build-conf"
+
+for search in "" all own; do
+	case "$search" in all) named=2 ;; own) named=1 ;; *) named=0 ;; esac
+	CASE=written-by-S41wifi-${search:-without-a-search-by-name}
+	setup
+	supervise
+	at 600
+	scans_stuck
+	printf 'country=CZ\nnetwork={\n\tssid="%s"\n\tpsk="example-passphrase"\n}\n' "$SSID" > "$T/main.conf"
+	printf 'country=CZ\nnetwork={\n\tssid="%s"\n\tkey_mgmt=NONE\n\tpriority=4\n}\n' "$OTHER" > "$T/fallback.conf"
+	$SHELL_UNDER_TEST "$WORK/build-conf" "$T/main.conf" "$T/run/wpa_supplicant.conf" "$T/run/probe-ids" "$T/fallback.conf" "$search"
+	check "networks searched for by name" "$(grep -c 'scan_ssid=1' "$T/run/wpa_supplicant.conf")" "$named"
+	check "the fallback network is below" "$(grep -c 'priority=-1' "$T/run/wpa_supplicant.conf")" 1
+	check "marked as complete" "$(tail -n 1 "$T/run/wpa_supplicant.conf")" "# end"
+	printf '0\t%s\tany\t\n1\t%s\tany\t\n' "$SSID" "$OTHER" > "$T/wpa/networks"
+	cfg_sum=$(cksum < "$T/run/wpa_supplicant.conf")
+	check "compared" "$(compared)" match
+	run_until 615 4875 60
+	check "restarts" "$(count '^wpa_supplicant ')" 3
+	common_checks
+done
+
 not_understood fire-os-style-file-with-an-unlisted-field "$fire_os\tbssid=02:00:00:00:00:01\n}\n" "$only"
 not_understood comment-after-a-brace "network={\n$mine\n} # end\n" "$only"
 not_understood repeated-name "network={\n$mine\n$other\nkey_mgmt=NONE\n}\n" "${only}1\t$OTHER\tany\t\n"
