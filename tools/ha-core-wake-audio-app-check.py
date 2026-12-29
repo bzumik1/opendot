@@ -328,12 +328,10 @@ class Bench(scripted.Bench):
         arrived = self.agent.at(mark, "event wake-word-rejected")
         closed = (self.agent.at(mark, scripted.REFUSED) - arrived) * 1000
         expect(closed <= CLOSE_MS, f"{label}: the run's capture is closed {closed:.1f} ms after the event")
-        lit = self.agent.since(mark, "panel: ring ")
-        dark = None
-        if self.agent.since(mark, "panel: ring released"):
-            dark = (self.agent.at(mark, "panel: ring released") - arrived) * 1000
-        say(f"  ring: {lit}")
-        expect(dark is not None and dark <= DARK_MS, f"{label}: the ring is dark {dark if dark is None else round(dark, 1)} ms after the event")
+        await until(lambda: self.agent.since(mark, "panel: ring released"), f"{label}: the ring goes dark")
+        dark = (self.agent.at(mark, "panel: ring released") - arrived) * 1000
+        say(f"  ring: {self.agent.since(mark, 'panel: ring ')}")
+        expect(dark <= DARK_MS, f"{label}: the ring is dark {dark:.1f} ms after the event")
         expect(" idle, " in await self.agent.command("status"), f"{label}: the agent has no run")
         await core.notice(self.hass, "none", label)
         await core.quiet(self.hass, self.agent, label)
