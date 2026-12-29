@@ -93,10 +93,10 @@ actions:
   - variables:
       due: "{{ upcoming - current >= 1 and upcoming - current <= 604800 }}"
       known: "{{ upcoming > 0 }}"
-      off: "{{ switch is string and is_state(switch, 'off') }}"
+      switched_off: "{{ switch is string and is_state(switch, 'off') }}"
       gone: "{{ states[source] is not none and current - states[source].last_changed.timestamp() >= 600 }}"
   - choose:
-      - conditions: "{{ off or (known and not due) or (not known and gone) }}"
+      - conditions: "{{ switched_off or (known and not due) or (not known and gone) }}"
         sequence:
           - action: "esphome.{{ device }}_alarm_clear"
             data:
