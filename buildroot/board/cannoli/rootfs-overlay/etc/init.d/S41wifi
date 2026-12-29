@@ -16,6 +16,7 @@ PROBE_IDS=$RUN/probe-ids
 ASSOC_SECONDS=120
 PROBE_SECONDS=8
 MOVE_SECONDS=30
+NAME_SECONDS=30
 
 log() {
 	echo "wifi: $*" > /dev/kmsg
@@ -141,15 +142,48 @@ own_joined() {
 	[ "$link" = own ]
 }
 
+search_own() {
+	own_joined && return 0
+	[ "$link" = unknown ] || name_next
+	[ -n "$scanned" ] || [ -n "$todo" ] || [ "$link" != fallback ] || {
+		wpa scan > /dev/null
+		scanned=1
+	}
+	return 1
+}
+
 probe() {
 	probed=1
 	rm -f "$PROBE_IDS"
 	build_conf "$kept" probe && [ -f "$PROBE_IDS" ] || return 1
 	log "no configured network after $PROBE_SECONDS s; searching for hidden ones by name"
-	while read -r id; do
-		wpa set_network "$id" scan_ssid 1
-	done < "$PROBE_IDS" > /dev/null
-	[ "$link" != fallback ] || wpa scan > /dev/null
+	todo=$(cat "$PROBE_IDS")
+	failed=
+	tries=0
+	uptime_cs
+	deadline=$((now + NAME_SECONDS * 100))
+}
+
+name_next() {
+	[ -n "$todo" ] || return 0
+	set -- $todo
+	[ "$(wpa set_network "$1" scan_ssid 1)" = OK ] || failed="$failed $1"
+	shift
+	todo="$*"
+	uptime_cs
+	[ "$now" -lt "$deadline" ] || {
+		failed="$failed $todo"
+		todo=
+		tries=3
+	}
+	[ -z "$todo" ] && [ -n "${failed# }" ] || return 0
+	if [ "$tries" -lt 3 ]; then
+		tries=$((tries + 1))
+		todo=$failed
+	else
+		log "could not ask for every network by name; wpa_supplicant did not answer OK for$failed"
+	fi
+	failed=
 }
 
 new_lease() {
@@ -162,7 +196,10 @@ associated_or_probe() {
 	look
 	case $link in
 	own | fallback) return 0 ;;
-	none) [ -n "$probed" ] || [ $((now - since)) -lt $((PROBE_SECONDS * 100)) ] || probe ;;
+	none)
+		[ -n "$probed" ] || [ $((now - since)) -lt $((PROBE_SECONDS * 100)) ] || probe
+		name_next
+		;;
 	esac
 	return 1
 }
@@ -190,6 +227,8 @@ connect() {
 	: > "$ADDRESS_SET"
 	kept=
 	probed=
+	todo=
+	scanned=
 	if [ "$ASSOC_SECONDS" -gt 0 ]; then
 		kept=${CONF%/*}/fallback.conf
 		[ -f "$kept" ] && [ ! -L "$kept" ] || kept=
@@ -219,8 +258,8 @@ connect() {
 	udhcpc -b -A 3 -i "$IFACE" -p "$DHCP_PID" -x "hostname:$(hostname)" >> "$RUN/udhcpc.log" 2>&1
 	[ -z "$kept" ] || [ -n "$probed" ] || [ "$own" -eq 0 ] || wait_for "$PROBE_SECONDS" own_joined || {
 		case $link in
-		fallback) probe && wait_for "$MOVE_SECONDS" own_joined && new_lease ;;
-		none) probe ;;
+		fallback) probe && wait_for "$MOVE_SECONDS" search_own && new_lease ;;
+		none) probe && wait_for "$MOVE_SECONDS" search_own ;;
 		esac
 	}
 }
