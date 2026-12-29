@@ -784,10 +784,10 @@ index 83c66323..405296be 100644
          Player::new(
 diff --git a/agent/src/announce/alarm_tests.rs b/agent/src/announce/alarm_tests.rs
 new file mode 100644
-index 00000000..7c7e12e1
+index 00000000..fb8c5ee9
 --- /dev/null
 +++ b/agent/src/announce/alarm_tests.rs
-@@ -0,0 +1,1477 @@
+@@ -0,0 +1,1478 @@
 +use super::{tests::ticket, *};
 +use crate::{
 +    chime,
@@ -900,7 +900,8 @@ index 00000000..7c7e12e1
 +        }
 +        let until =
 +            Instant::now() + Duration::from_micros(pcm.len() as u64 * 1_000_000 / BYTES_PER_SECOND);
-+        while Instant::now() < until && !cancel.load(Ordering::SeqCst) {
++        let buffered = self.melody.is_some_and(|taken| taken <= PLAYING_BYTES);
++        while !buffered && Instant::now() < until && !cancel.load(Ordering::SeqCst) {
 +            thread::sleep(Duration::from_millis(1));
 +        }
 +        !cancel.load(Ordering::SeqCst)
@@ -3095,7 +3096,7 @@ index 719c0ee3..277505c2 100644
              limit: RING_LIMIT,
          })
 diff --git a/agent/src/timers.rs b/agent/src/timers.rs
-index 8dbca44f..4a0ebc5d 100644
+index 8dbca44f..a98dfc34 100644
 --- a/agent/src/timers.rs
 +++ b/agent/src/timers.rs
 @@ -27,7 +27,9 @@ const COUNTDOWN: Duration = Duration::from_secs(900);
@@ -3570,7 +3571,7 @@ index 8dbca44f..4a0ebc5d 100644
              store: None,
              limit,
          })
-@@ -1329,6 +1542,93 @@ pub(crate) mod tests {
+@@ -1329,6 +1542,105 @@ pub(crate) mod tests {
          assert!(timers.wait_closed(Instant::now() + secs(5)));
      }
  
@@ -3644,6 +3645,18 @@ index 8dbca44f..4a0ebc5d 100644
 +    }
 +
 +    #[test]
++    fn an_interrupted_melody_moves_the_time_the_pass_was_held() {
++        let (timers, chimer) = deferred(None);
++        thread::sleep(RETRY);
++        let interrupted = Instant::now();
++        chimer.tell(1, Heard::Interrupted);
++        wait("the retry", || chimer.passes().len() == 2);
++        assert_eq!(chimer.passes(), [0, 0]);
++        assert!(timers.lock().melody.unwrap().held >= interrupted);
++        end(&timers);
++    }
++
++    #[test]
 +    fn only_the_first_result_of_the_pending_melody_is_taken() {
 +        let (timers, chimer) = deferred(None);
 +        thread::sleep(GAP + RETRY);
@@ -3664,7 +3677,7 @@ index 8dbca44f..4a0ebc5d 100644
      #[test]
      fn a_timer_chirps_rings_and_is_dismissed_with_one_acknowledgement() {
          let (timers, chimer) = service(LIMIT);
-@@ -1427,8 +1727,11 @@ pub(crate) mod tests {
+@@ -1427,8 +1739,11 @@ pub(crate) mod tests {
              melody: None,
              cue: None,
              chiming: None,
@@ -3676,7 +3689,7 @@ index 8dbca44f..4a0ebc5d 100644
              refresh: None,
              closed: false,
              done: false,
-@@ -1450,8 +1753,12 @@ pub(crate) mod tests {
+@@ -1450,8 +1765,12 @@ pub(crate) mod tests {
          let started = Started {
              id: 1,
              length: secs(3),
@@ -3690,7 +3703,7 @@ index 8dbca44f..4a0ebc5d 100644
          assert_eq!(calm.wanted(now + secs(6)), None);
          let second = calm.wanted(now + secs(3) + GAP).unwrap();
          assert_eq!(second.sound, Sound::Finished(1));
-@@ -1461,7 +1768,7 @@ pub(crate) mod tests {
+@@ -1461,7 +1780,7 @@ pub(crate) mod tests {
          while at < now + INSIST {
              if let Some(call) = blocked.wanted(at) {
                  assert!(!call.insist);
@@ -3699,7 +3712,7 @@ index 8dbca44f..4a0ebc5d 100644
                  calls += 1;
              }
              at += Duration::from_millis(50);
-@@ -1497,13 +1804,23 @@ pub(crate) mod tests {
+@@ -1497,13 +1816,23 @@ pub(crate) mod tests {
          for id in 0..9 {
              let call = state.wanted(at).unwrap();
              assert!(!call.insist);
@@ -3725,7 +3738,7 @@ index 8dbca44f..4a0ebc5d 100644
          assert!(!state.wanted(at + INSIST - RETRY).unwrap().insist);
          assert!(state.wanted(at + INSIST).unwrap().insist);
      }
-@@ -1529,8 +1846,12 @@ pub(crate) mod tests {
+@@ -1529,8 +1858,12 @@ pub(crate) mod tests {
          let started = Started {
              id: 9,
              length: secs(3),
@@ -3739,7 +3752,7 @@ index 8dbca44f..4a0ebc5d 100644
          assert_eq!(state.chiming, None);
          state.advance(now);
          assert_eq!(state.wanted(now + secs(60)), None);
-@@ -1544,7 +1865,7 @@ pub(crate) mod tests {
+@@ -1544,7 +1877,7 @@ pub(crate) mod tests {
          state.mute();
          state.cue(Sound::Started, CUE_LIFE, now);
          let call = state.wanted(now).unwrap();
@@ -3748,7 +3761,7 @@ index 8dbca44f..4a0ebc5d 100644
          assert_eq!(state.next(true), Some(now + RETRY));
          assert_eq!(state.next(false), None);
          state.advance(now + CUE_LIFE);
-@@ -1555,6 +1876,87 @@ pub(crate) mod tests {
+@@ -1555,6 +1888,87 @@ pub(crate) mod tests {
          assert_eq!(state.cue, None);
      }
  
@@ -3836,7 +3849,7 @@ index 8dbca44f..4a0ebc5d 100644
      #[test]
      fn assist_holds_the_melody_back() {
          let chimer = Arc::new(FakeChimer::default());
-@@ -1562,7 +1964,8 @@ pub(crate) mod tests {
+@@ -1562,7 +1976,8 @@ pub(crate) mod tests {
          let assist = Arc::clone(&busy);
          let timers = Timers::start(Parts {
              chimer: Some(Arc::clone(&chimer) as Arc<dyn Chimer>),
@@ -3846,7 +3859,7 @@ index 8dbca44f..4a0ebc5d 100644
              store: None,
              limit: LIMIT,
          })
-@@ -1592,6 +1995,7 @@ pub(crate) mod tests {
+@@ -1592,6 +2007,7 @@ pub(crate) mod tests {
          let timers = Timers::start(Parts {
              chimer: None,
              busy: Box::new(|| false),

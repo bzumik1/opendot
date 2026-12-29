@@ -5,6 +5,26 @@ on:
 permissions:
   contents: read
 jobs:
+  stuck:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [old, fix]
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq libasound2-dev >/dev/null
+          rustup toolchain install 1.100.0 --profile minimal
+          rustup default 1.100.0
+          git apply lab/${{ matrix.side }}.patch
+          cargo test --locked -p opendot-agent --all-features --no-run > build.txt 2>&1 || { grep -E "^(error|warning)" -A12 build.txt | head -60; exit 1; }
+          cargo test --locked -p opendot-agent --all-features -- voice:: --test-threads=1 --nocapture > out.txt 2>&1 || true
+          grep -a "^test result" out.txt
+          echo "COUNT $(grep -a -c 'did not get there' out.txt)"
+          awk '/^test /{name=$2} /did not get there/{print "IN " name}' out.txt | head
   voice-check:
     strategy:
       fail-fast: false
