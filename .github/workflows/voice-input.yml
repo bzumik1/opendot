@@ -27,6 +27,7 @@ on:
       - "tools/ha-core-check/**"
       - "tools/test-ha-output-failure.sh"
       - "tools/amp-probe/**"
+      - "tools/afe-buffer-probe/**"
       - "tools/led-probe/**"
       - "tools/input-probe/**"
       - "tools/improv-probe/**"
@@ -50,6 +51,7 @@ on:
       - "buildroot/patches/linux/0002-asoc-mt8519-*.patch"
       - "buildroot/patches/linux/0008-asoc-mt8519-*.patch"
       - "buildroot/patches/linux/0011-asoc-mt8519-*.patch"
+      - "buildroot/patches/linux/0028-asoc-mt8519-*.patch"
       - "buildroot/patches/linux/0006-asoc-max98396-*.patch"
       - "buildroot/patches/linux/0007-asoc-max98396-*.patch"
       - "buildroot/patches/linux/0009-asoc-max98396-*.patch"
@@ -383,6 +385,8 @@ jobs:
           ALOOP_TREE=$PWD/out/ubi-lab-net/linux sh tools/player-loop/ci/kernel.sh
       - name: Check amplifier initialization and playback faults
         run: tools/amp-probe/run.sh target/linux.tar.xz
+      - name: Check the release of the capture buffer
+        run: tools/afe-buffer-probe/run.sh target/linux.tar.xz
       - name: Test amplifier shutdown, LED writes, Mute observations, evdev loss and IIO errors on ARM64
         run: sh tools/amp-probe/workqueue.sh target/linux.tar.xz
       - name: Restore Wi-Fi profiles with an isolated supplicant
