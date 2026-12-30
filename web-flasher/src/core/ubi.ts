@@ -114,17 +114,25 @@ export const scanUbi = async (source: RawSource, eccOffsets: number[] = []): Pro
 
 export const contested = async (source: RawSource, map: UbiMap, saved: readonly string[]): Promise<string[]> => {
   const copies = new Map<string, Leb & { whole: boolean }>()
+  const numbers = new Set<string>()
+  const doubled = new Set<string>()
   for (let peb = 0; peb < source.pebs; peb++) {
     const header = (await source.read(peb * RAW_PEB, PAGE)).subarray(VID_AT, VID_AT + 64)
     if (hex(header.subarray(0, 5)) !== VID_MAGIC || !headerOk(header)) continue
     const at = view(header)
     const key = `${at.getUint32(8)}/${at.getUint32(12)}`
     const copy = { peb, sqnum: at.getBigUint64(40), whole: header[6] === 0 || whole(header, await readLeb(source, peb)) }
+    const number = `${key}/${copy.sqnum}`
+    if (numbers.has(number)) doubled.add(key)
+    numbers.add(number)
     const have = copies.get(key)
     if (!have || (copy.whole === have.whole ? copy.sqnum > have.sqnum : copy.whole)) copies.set(key, copy)
   }
   const differs = (id: number, lebs: number): boolean =>
-    Array.from({ length: lebs }, (_, lnum) => lnum).some((lnum) => copies.get(`${id}/${lnum}`)?.peb !== map.volumes.get(id)?.get(lnum)?.peb)
+    Array.from({ length: lebs }, (_, lnum) => lnum).some((lnum) => {
+      const key = `${id}/${lnum}`
+      return doubled.has(key) || copies.get(key)?.peb !== map.volumes.get(id)?.get(lnum)?.peb
+    })
   const volumes = plan.volumes
     .filter(({ id, name, lebs }) => (JUDGED.includes(name) || saved.includes(name)) && differs(id, lebs))
     .map(({ name }) => name)

@@ -208,6 +208,16 @@ describe('the copy that the Echo may read', () => {
     expect(await found([real('misc', 30n), newer('misc')])).toEqual([])
   })
 
+  test('two copies with the same number are contested in either order', async () => {
+    for (const name of ['misc', 'boot_a']) {
+      const blocks = [real(name, 20n), newer(name)]
+      expect(await found(blocks, ['boot_a']), name).toEqual([name])
+      expect(await found([...blocks].reverse(), ['boot_a']), name).toEqual([name])
+    }
+    expect(await found([table(1n, 0, { badEc: true })])).toEqual(['volume-table'])
+    expect(await found([real('persist', 20n), newer('persist')])).toEqual([])
+  })
+
   test('a block with a damaged volume header does not count', async () => {
     expect(await found([real('misc', 10n), newer('misc', { badHeader: true })])).toEqual([])
   })

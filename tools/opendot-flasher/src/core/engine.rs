@@ -2122,6 +2122,23 @@ impl Work {
         Ok(())
     }
 
+    fn check_certain(&mut self, manifest: &Manifest, open: bool) -> Outcome<()> {
+        let source = ubi_source(&self.plan, &self.store, manifest)?;
+        let map = choose_ubi(&self.plan, &source)?;
+        let ecc = ecc_offsets(&self.plan, manifest);
+        let Err(stop) = certain(&self.plan, &source, &ecc, &map) else {
+            return Ok(());
+        };
+        if stop.code == "E_UNCERTAIN" {
+            if open {
+                self.must(&words(&["detach"]), "Closing the flash", &[], true)?;
+            }
+            self.journal.attached = false;
+            self.persist()?;
+        }
+        Err(stop)
+    }
+
     fn attach(&mut self, hello: &Hello, input: &StepInput) -> Outcome<JobResult> {
         let manifest = self.check_kit()?;
         let untouched =
@@ -2139,15 +2156,8 @@ impl Work {
                 ));
             }
         }
-        if untouched && !self.journal.attached {
-            let source = ubi_source(&self.plan, &self.store, &manifest)?;
-            let map = choose_ubi(&self.plan, &source)?;
-            certain(
-                &self.plan,
-                &source,
-                &ecc_offsets(&self.plan, &manifest),
-                &map,
-            )?;
+        if untouched {
+            self.check_certain(&manifest, false)?;
         }
         self.same_flash(&manifest)?;
         if !self.journal.attached {
@@ -2172,8 +2182,12 @@ impl Work {
             return self.attach(hello, input);
         }
         self.same_unit(hello)?;
-        if !self.kit_checked {
-            self.check_kit()?;
+        let untouched = self.journal.mode == Mode::Forward && self.step().all;
+        if untouched || !self.kit_checked {
+            let manifest = self.check_kit()?;
+            if untouched {
+                self.check_certain(&manifest, true)?;
+            }
         }
         self.confirm_unit("Checking the flash", false)
     }

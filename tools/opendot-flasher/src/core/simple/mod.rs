@@ -292,6 +292,14 @@ impl SimpleEngine {
             loading: None,
             journal,
         };
+        if core.journal.phase == Phase::Save
+            && let Some(problem) = &mut core.journal.problem
+            && problem.code == "E_BACKUP"
+            && !problem.checks.is_empty()
+        {
+            problem.kind = ProblemKind::Retry;
+            core.new_dump()?;
+        }
         if core.journal.restart.is_some() && core.journal.dump > 0 {
             if core.journal.restart != Some(Restart::Start) {
                 core.journal.restart = None;
@@ -738,7 +746,7 @@ impl Core {
             interrupted: false,
         };
         let problem = match self.view.problem.take() {
-            Some(found) if !found.checks.is_empty() => found,
+            Some(found) if !found.checks.is_empty() && found.code == stop.code => found,
             _ => problem,
         };
         self.detail(&format!("stopped: {}", stop.code));

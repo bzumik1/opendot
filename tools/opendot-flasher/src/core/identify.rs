@@ -54,6 +54,7 @@ struct Flash<'a> {
     geometry: Geometry,
     source: &'a dyn RawSource,
     copies: BTreeMap<(u32, u32), Block>,
+    doubled: BTreeSet<(u32, u32)>,
     damaged: BTreeSet<usize>,
 }
 
@@ -69,6 +70,8 @@ impl<'a> Flash<'a> {
         let geometry = Geometry::of(plan);
         let data_at = geometry.peb - geometry.leb;
         let mut copies: BTreeMap<(u32, u32), Block> = BTreeMap::new();
+        let mut numbers = BTreeSet::new();
+        let mut doubled = BTreeSet::new();
         for peb in 0..source.pebs() {
             let raw = source.read(peb as u64 * geometry.raw_peb() as u64, geometry.raw_peb())?;
             let data = data_of(&geometry, &raw);
@@ -86,6 +89,9 @@ impl<'a> Flash<'a> {
                 whole,
             };
             let key = (be32(head, 8), be32(head, 12));
+            if !numbers.insert((key, block.sqnum)) {
+                doubled.insert(key);
+            }
             let better = copies
                 .get(&key)
                 .is_none_or(|have| (block.whole, block.sqnum) > (have.whole, have.sqnum));
@@ -101,6 +107,7 @@ impl<'a> Flash<'a> {
             geometry,
             source,
             copies,
+            doubled,
             damaged,
         })
     }
@@ -453,7 +460,7 @@ pub fn contested(
         (0..lebs as u32).all(|lnum| {
             let judged = flash.copies.get(&(id, lnum)).map(|block| block.peb);
             let mapped = map.volumes.get(&id).and_then(|held| held.get(&lnum));
-            judged == mapped.map(|leb| leb.peb)
+            judged == mapped.map(|leb| leb.peb) && !flash.doubled.contains(&(id, lnum))
         })
     };
     let judged = |name: &str| {

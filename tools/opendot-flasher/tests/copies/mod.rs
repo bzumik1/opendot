@@ -18,6 +18,7 @@ pub enum Kind {
     Moved,
     Torn,
     Twin,
+    DamagedTwin,
 }
 
 #[derive(Clone, Copy)]
@@ -67,7 +68,7 @@ pub fn copy(flash: &mut [u8], id: u32, kind: Kind, change: Change) {
             data[at + 11] = b'2';
         }
     }
-    if !matches!(kind, Kind::Twin) {
+    if !matches!(kind, Kind::Twin | Kind::DamagedTwin) {
         let sqnum = if matches!(kind, Kind::Stale) {
             OLDER
         } else {
@@ -84,7 +85,7 @@ pub fn copy(flash: &mut [u8], id: u32, kind: Kind, change: Change) {
     }
     let sum = crc_raw(&data[2048..2108]);
     data[2108..2112].copy_from_slice(&sum.to_be_bytes());
-    if matches!(kind, Kind::DamagedHeader) {
+    if matches!(kind, Kind::DamagedHeader | Kind::DamagedTwin) {
         data[60] ^= 1;
     }
     let block = &mut flash[free * RAW_PEB..(free + 1) * RAW_PEB];

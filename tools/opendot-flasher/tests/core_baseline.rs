@@ -308,12 +308,15 @@ fn saved_before_the_check(bench: &Bench, name: &str) {
     });
 }
 
-#[test]
-fn a_session_saved_before_this_check_does_not_attach() {
+fn does_not_attach(marked: bool) {
     let bench = stages().from("attach-1");
     saved_before_the_check(&bench, "boot_a");
+    change(&bench.session.join("session.json"), |journal| {
+        journal["attached"] = marked.into();
+    });
     let before = contents(&bench);
     let engine = bench.engine().unwrap();
+    assert_eq!(engine.snapshot().can_rollback, marked);
     for _ in 0..2 {
         let stop = bench.drive(&engine, None).unwrap_err();
         assert_eq!(stop.code, "E_UNCERTAIN", "{stop}");
@@ -326,20 +329,66 @@ fn a_session_saved_before_this_check_does_not_attach() {
     assert_eq!(contents(&bench), before);
     bench.power();
     assert_eq!(code(bench.drive(&engine, None)), "E_AGAIN");
-    bench.drive(&engine, Some("presave")).unwrap();
+    bench.drive(&engine, Some("cold-a")).unwrap();
+    assert_eq!(engine.snapshot().at, "forward/cold-a");
     assert!(sent(&bench).contains("flash attach"));
 }
 
 #[test]
-fn a_session_marked_as_attached_is_not_judged_again_at_the_first_attach() {
-    let bench = stages().from("attach-1");
-    saved_before_the_check(&bench, "boot_a");
-    change(&bench.session.join("session.json"), |journal| {
-        journal["attached"] = true.into();
-    });
+fn a_session_saved_before_this_check_does_not_attach() {
+    does_not_attach(false);
+}
+
+#[test]
+fn a_session_marked_as_attached_with_a_closed_flash_does_not_attach() {
+    does_not_attach(true);
+}
+
+fn is_open(bench: &Bench) -> bool {
+    bench.base.join("root/sys/class/ubi/ubi0").exists()
+}
+
+fn cut_while_open(bench: &Bench) {
+    let last = bench.plan.volumes.last().unwrap().id;
+    bench.wire().drop_when = Some(bench.base.join(format!("root/dev/ubi0_{last}")));
     let engine = bench.engine().unwrap();
-    bench.drive(&engine, Some("presave")).unwrap();
-    assert!(sent(&bench).contains("flash attach"));
+    link(&engine, LinkKind::Serial).unwrap();
+    let result = step(&engine, "forward/attach-1", StepInput::default());
+    assert_eq!(code(result), "E_LINK");
+    assert!(is_open(bench));
+    assert_eq!(engine.snapshot().at, "forward/attach-1");
+}
+
+#[test]
+fn a_flash_opened_before_the_cable_was_lost_is_closed_when_the_backup_is_not_certain() {
+    let bench = stages().from("attach-1");
+    let before = contents(&bench);
+    cut_while_open(&bench);
+    saved_before_the_check(&bench, "boot_a");
+    let engine = bench.engine().unwrap();
+    assert!(engine.snapshot().can_rollback);
+    for _ in 0..2 {
+        assert_eq!(code(bench.drive(&engine, None)), "E_UNCERTAIN");
+        assert_eq!(engine.snapshot().at, "forward/attach-1");
+        assert!(!engine.snapshot().can_rollback);
+        assert!(!is_open(&bench));
+    }
+    assert_eq!(contents(&bench), before);
+    bench.power();
+    assert_eq!(code(bench.drive(&engine, None)), "E_AGAIN");
+    bench.drive(&engine, Some("cold-a")).unwrap();
+    assert_eq!(engine.snapshot().at, "forward/cold-a");
+}
+
+#[test]
+fn a_flash_opened_before_the_cable_was_lost_is_used_on_when_the_backup_is_certain() {
+    let bench = stages().from("attach-1");
+    cut_while_open(&bench);
+    assert!(!sent(&bench).contains("flash detach"));
+    let engine = bench.engine().unwrap();
+    bench.drive(&engine, Some("cold-a")).unwrap();
+    assert_eq!(sent(&bench).matches("flash detach").count(), 1);
+    assert_eq!(engine.snapshot().at, "forward/cold-a");
     assert!(engine.snapshot().can_rollback);
 }
 

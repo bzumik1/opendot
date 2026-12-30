@@ -1,4 +1,4 @@
-import { readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { crcRaw, sha } from '../../src/core/bytes'
@@ -21,6 +21,8 @@ const unit = (kind: string): Bench => {
 afterEach(() => {
   for (const bench of open.splice(0)) bench.dispose()
 })
+
+const isOpen = (bench: Bench): boolean => existsSync(join(bench.base, 'root/sys/class/ubi/ubi0'))
 
 const contents = (bench: Bench): string[] => plan.volumes.map(({ name }) => bench.volume(name).toString('base64'))
 
@@ -224,33 +226,78 @@ describe('a backup that is not certain', () => {
     writeFileSync(list, JSON.stringify(manifest))
   }
 
-  test('a session saved before this check does not attach, and can begin its backup again', async () => {
-    const bench = from('attach-1')
-    savedBefore(bench, 'boot_a')
-    const before = contents(bench)
-    bench.strike([])
+  for (const attached of [false, true]) {
+    test(`a session saved before this check${attached ? ' and marked as attached' : ''} does not attach, and can begin its backup again`, async () => {
+      const bench = from('attach-1')
+      savedBefore(bench, 'boot_a')
+      const file = join(bench.store.root, 'session.json')
+      writeFileSync(file, JSON.stringify({ ...(JSON.parse(readFileSync(file, 'utf8')) as Journal), attached }))
+      const before = contents(bench)
+      bench.strike([])
+      const engine = await bench.engine()
+      expect(engine.snapshot().canRollback).toBe(attached)
+      for (let count = 0; count < 2; count++) await expect(bench.drive(engine)).rejects.toMatchObject(refusal('boot_a'))
+      expect(engine.snapshot()).toMatchObject({ at: 'forward/attach-1', canRollback: false })
+      expect(bench.struck('flash attach')).toBe(0)
+      expect(contents(bench)).toEqual(before)
+      bench.power()
+      const again = await bench.engine()
+      await expect(bench.drive(again)).rejects.toMatchObject({ code: 'E_AGAIN' })
+      await bench.drive(again, 'cold-a')
+      expect(again.snapshot().at).toBe('forward/cold-a')
+      expect(bench.struck('flash attach')).toBeGreaterThan(0)
+    })
+  }
+
+  const cutWhileOpen = async (bench: Bench): Promise<void> => {
+    const last = join(bench.base, `root/dev/ubi0_${plan.volumes.at(-1)?.id}`)
+    const openSerial = bench.openSerial.bind(bench)
+    bench.openSerial = async () => {
+      const port = await openSerial()
+      return {
+        ...port,
+        send: (data) => {
+          if (existsSync(last)) bench.dropAfter = bench.sent
+          return port.send(data)
+        },
+      }
+    }
     const engine = await bench.engine()
-    for (let count = 0; count < 2; count++) await expect(bench.drive(engine)).rejects.toMatchObject(refusal('boot_a'))
-    expect(engine.snapshot()).toMatchObject({ at: 'forward/attach-1', canRollback: false })
-    expect(bench.struck('flash attach')).toBe(0)
+    await engine.act({ type: 'link', link: 'serial' })
+    await expect(engine.act({ type: 'step', at: 'forward/attach-1', input: {} })).rejects.toMatchObject({ code: 'E_LINK' })
+    bench.openSerial = openSerial
+    expect(isOpen(bench)).toBe(true)
+    expect(engine.snapshot().at).toBe('forward/attach-1')
+  }
+
+  test('a flash opened just before the cable was lost is closed again when the backup is not certain', async () => {
+    const bench = from('attach-1')
+    const before = contents(bench)
+    await cutWhileOpen(bench)
+    savedBefore(bench, 'boot_a')
+    const engine = await bench.engine()
+    expect(engine.snapshot()).toMatchObject({ at: 'forward/attach-1', canRollback: true })
+    for (let count = 0; count < 2; count++) {
+      await expect(bench.drive(engine)).rejects.toMatchObject(refusal('boot_a'))
+      expect(engine.snapshot()).toMatchObject({ at: 'forward/attach-1', canRollback: false })
+      expect(isOpen(bench)).toBe(false)
+    }
     expect(contents(bench)).toEqual(before)
     bench.power()
     const again = await bench.engine()
     await expect(bench.drive(again)).rejects.toMatchObject({ code: 'E_AGAIN' })
-    await bench.drive(again, 'presave')
-    expect(bench.struck('flash attach')).toBeGreaterThan(0)
+    await bench.drive(again, 'cold-a')
+    expect(again.snapshot().at).toBe('forward/cold-a')
   })
 
-  test('a session marked as attached is not judged again at the first attach', async () => {
+  test('a flash opened just before the cable was lost is used on when the backup is certain', async () => {
     const bench = from('attach-1')
-    savedBefore(bench, 'boot_a')
-    const file = join(bench.store.root, 'session.json')
-    writeFileSync(file, JSON.stringify({ ...(JSON.parse(readFileSync(file, 'utf8')) as Journal), attached: true }))
+    await cutWhileOpen(bench)
     bench.strike([])
     const engine = await bench.engine()
-    await bench.drive(engine, 'presave')
-    expect(bench.struck('flash attach')).toBeGreaterThan(0)
-    expect(engine.snapshot().canRollback).toBe(true)
+    await bench.drive(engine, 'cold-a')
+    expect(bench.struck('flash detach')).toBe(1)
+    expect(engine.snapshot()).toMatchObject({ at: 'forward/cold-a', canRollback: true })
   })
 
   test('a session that has attached goes on and can go back', async () => {

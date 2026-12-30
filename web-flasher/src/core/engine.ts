@@ -1036,6 +1036,21 @@ export class Engine implements Backend {
     throw await this.bar('The backup shows that this Echo begins with copy B of U-Boot. An earlier version of this program did not look at that. The installation cannot go on from here. Use the way back.')
   }
 
+  private async checkCertain(manifest: Manifest, open: boolean): Promise<void> {
+    const source = ubiSource(this.host.store, manifest)
+    const map = await chooseUbi(source)
+    try {
+      await certain(source, map)
+    } catch (error) {
+      if (error instanceof Stop && error.code === 'E_UNCERTAIN') {
+        if (open) await this.must(['detach'], 'Closing the flash', [])
+        this.journal.attached = false
+        await this.persist()
+      }
+      throw error
+    }
+  }
+
   private async attach(od: Od1, hello: Hello, input: StepInput): Promise<Outcome> {
     const { journal } = this
     const { boot } = hello
@@ -1052,10 +1067,7 @@ export class Engine implements Backend {
         throw new Stop('E_AGAIN', 'The flasher was restarted since the backup, so the flash is compared with the backup once more. Your files stay.')
       }
     }
-    if (untouched && !journal.attached) {
-      const source = ubiSource(this.host.store, manifest)
-      await certain(source, await chooseUbi(source))
-    }
+    if (untouched) await this.checkCertain(manifest, false)
     await this.sameFlash(od, manifest)
     if (!journal.attached) {
       journal.attached = true
@@ -1076,7 +1088,11 @@ export class Engine implements Backend {
   private async reopen(od: Od1, hello: Hello, input: StepInput): Promise<Outcome> {
     if (!hello.attached) return this.attach(od, hello, input)
     await this.sameUnit(hello)
-    if (!this.kitChecked) await this.checkKit()
+    const untouched = this.journal.mode === 'forward' && this.step.all === true
+    if (untouched || !this.kitChecked) {
+      const manifest = await this.checkKit()
+      if (untouched) await this.checkCertain(manifest, true)
+    }
     return this.confirmUnit('Checking the flash', false)
   }
 

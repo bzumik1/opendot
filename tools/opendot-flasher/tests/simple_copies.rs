@@ -5,6 +5,7 @@ use copies::{Change, Kind, RAW_PEB, TABLE, copy, position, stale_table};
 use opendot_flasher::core::backup::{ecc_offsets, read_manifest, ubi_source};
 use opendot_flasher::core::bytes::{be32, sha};
 use opendot_flasher::core::identify::contested;
+use opendot_flasher::core::simple::journal::NAME;
 use opendot_flasher::core::store::Store;
 use opendot_flasher::core::ubi::scan_ubi;
 use simple_common::*;
@@ -303,6 +304,21 @@ fn two_blocks_with_the_same_number_end_in_the_same_stop() {
     );
 }
 
+#[test]
+fn two_copies_with_the_same_number_stop_in_either_order() {
+    refused(
+        &[Plant::Copy("boot_a", Kind::DamagedTwin, Change::LastByte)],
+        "boot_a",
+    );
+    refused(
+        &[
+            Plant::Copy("boot_a", Kind::Twin, Change::LastByte),
+            Plant::DamagedOnly("boot_a"),
+        ],
+        "boot_a",
+    );
+}
+
 const NEWER_BOOT: &[Plant] = &[Plant::Copy("boot_a", Kind::DamagedHeader, Change::LastByte)];
 
 #[test]
@@ -350,6 +366,45 @@ fn a_program_started_again_at_the_stop_reads_the_echo_again() {
     bench.started_normally();
     let engine = bench.engine();
     waits_for_a_new_backup(&bench, &engine, "boot_a");
+    go(&engine, Go::Retry).unwrap();
+    saved_from_a_new_dump(&bench, &engine);
+}
+
+#[test]
+fn a_stop_saved_by_an_earlier_version_can_be_tried_again() {
+    let (bench, engine, result) = read_with(NEWER_BOOT);
+    assert_eq!(code(result), "E_BACKUP");
+    drop(engine);
+    let mut state = bench.journal();
+    state.phase = Phase::Save;
+    state.dump = 1;
+    state.problem.as_mut().unwrap().kind = ProblemKind::Help;
+    fs::write(
+        bench.session.join(NAME),
+        serde_json::to_vec(&state).unwrap(),
+    )
+    .unwrap();
+    bench.started_normally();
+    let engine = bench.engine();
+    waits_for_a_new_backup(&bench, &engine, "boot_a");
+    go(&engine, Go::Retry).unwrap();
+    saved_from_a_new_dump(&bench, &engine);
+}
+
+#[test]
+fn a_later_stop_is_not_hidden_by_the_earlier_one() {
+    let (bench, engine, result) = read_with(NEWER_BOOT);
+    assert_eq!(code(result), "E_BACKUP");
+    let blocked = bench.session.join("dump-2");
+    fs::write(&blocked, "").unwrap();
+    assert_eq!(code(go(&engine, Go::Retry)), "E_SESSION");
+    assert_eq!(
+        stopped(&engine),
+        ("E_SESSION".to_owned(), ProblemKind::Retry)
+    );
+    assert!(view(&engine).problem.unwrap().checks.is_empty());
+    fs::remove_file(&blocked).unwrap();
+    bench.started_normally();
     go(&engine, Go::Retry).unwrap();
     saved_from_a_new_dump(&bench, &engine);
 }

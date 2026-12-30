@@ -88,6 +88,7 @@ pub struct Wire {
     pub corrupt: Vec<(u64, bool)>,
     pub damage: Option<&'static str>,
     pub drop_after: Option<u64>,
+    pub drop_when: Option<PathBuf>,
     pub sent: u64,
     pub received: u64,
     pub flipped: u32,
@@ -169,12 +170,17 @@ impl Port for PtyPort {
             }
             wire.flipped += flips;
             wire.sent += copy.len() as u64;
-            match wire.drop_after {
-                Some(limit) if wire.sent >= limit => {
-                    wire.drop_after = None;
-                    true
+            if wire.drop_when.as_ref().is_some_and(|path| path.exists()) {
+                wire.drop_when = None;
+                true
+            } else {
+                match wire.drop_after {
+                    Some(limit) if wire.sent >= limit => {
+                        wire.drop_after = None;
+                        true
+                    }
+                    _ => false,
                 }
-                _ => false,
             }
         };
         if drop_now {
