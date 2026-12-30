@@ -3,10 +3,11 @@ mod copies;
 
 use common::*;
 use copies::{Change, Kind, TABLE, copy};
-use opendot_flasher::api::{Back, Backend, LinkKind, Stamped, StepInput};
+use opendot_flasher::api::{Action, Back, Backend, LinkKind, Outcome, Stamped, StepInput};
 use opendot_flasher::core::backup::part_path;
 use opendot_flasher::core::bl2::First;
 use opendot_flasher::core::bytes::sha;
+use opendot_flasher::core::engine::Engine;
 use serde_json::Value;
 use std::fs;
 use std::path::Path;
@@ -406,4 +407,200 @@ fn a_session_that_has_attached_goes_on_and_can_go_back() {
     for name in &bench.plan.writable {
         assert!(bench.volume(name) == bench.original(name), "{name}");
     }
+}
+
+fn ask_for_the_way_back(engine: &Engine) -> Outcome<Option<String>> {
+    engine.act(Action::Rollback {
+        at: engine.snapshot().at,
+        input: StepInput {
+            phrase: Some("GO BACK".into()),
+            ..Default::default()
+        },
+    })
+}
+
+fn journal_is(bench: &Bench, fields: &[(&str, Value)]) {
+    change(&bench.session.join("session.json"), |journal| {
+        for (name, value) in fields {
+            journal[*name] = value.clone();
+        }
+    });
+}
+
+fn no_way_back_was_written(bench: &Bench, before: &[Vec<u8>]) {
+    assert!(!sent(bench).contains("flash rollback"));
+    assert!(!sent(bench).contains("flash write"));
+    assert_eq!(contents(bench), before);
+}
+
+#[test]
+fn a_way_back_from_an_uncertain_backup_is_refused_before_it_begins() {
+    let bench = stages().from("attach-1");
+    saved_before_the_check(&bench, "boot_a");
+    journal_is(&bench, &[("attached", true.into())]);
+    let before = contents(&bench);
+    let engine = bench.engine().unwrap();
+    assert_eq!(code(ask_for_the_way_back(&engine)), "E_UNCERTAIN");
+    let now = engine.snapshot();
+    assert_eq!((now.at.as_str(), now.rollback), ("forward/attach-1", None));
+    link(&engine, LinkKind::Serial).unwrap();
+    assert_eq!(code(ask_for_the_way_back(&engine)), "E_UNCERTAIN");
+    let now = engine.snapshot();
+    assert_eq!((now.at.as_str(), now.rollback), ("forward/attach-1", None));
+    assert!(!now.can_rollback);
+    no_way_back_was_written(&bench, &before);
+}
+
+#[test]
+fn a_way_back_saved_before_its_first_write_is_judged_too() {
+    let bench = stages().from("attach-1");
+    saved_before_the_check(&bench, "boot_a");
+    journal_is(
+        &bench,
+        &[
+            ("attached", true.into()),
+            ("mode", "rollback".into()),
+            ("rollback", "write".into()),
+        ],
+    );
+    let before = contents(&bench);
+    let engine = bench.engine().unwrap();
+    assert_eq!(engine.snapshot().at, "rollback/write");
+    assert_eq!(code(bench.go_back(&engine)), "E_UNCERTAIN");
+    let now = engine.snapshot();
+    assert_eq!((now.at.as_str(), now.rollback), ("forward/attach-1", None));
+    assert!(!now.can_rollback);
+    assert!(!sent(&bench).contains("flash attach"));
+    no_way_back_was_written(&bench, &before);
+}
+
+#[test]
+fn a_way_back_with_an_open_flash_closes_it_when_the_backup_is_not_certain() {
+    let bench = stages().from("attach-1");
+    let before = contents(&bench);
+    cut_while_open(&bench);
+    saved_before_the_check(&bench, "boot_a");
+    let engine = bench.engine().unwrap();
+    link(&engine, LinkKind::Serial).unwrap();
+    assert_eq!(code(ask_for_the_way_back(&engine)), "E_UNCERTAIN");
+    assert!(!is_open(&bench));
+    assert!(!engine.snapshot().can_rollback);
+    no_way_back_was_written(&bench, &before);
+}
+
+#[test]
+fn a_flash_that_could_not_be_closed_gives_no_way_back_either() {
+    let bench = stages().from("attach-1");
+    let before = contents(&bench);
+    cut_while_open(&bench);
+    saved_before_the_check(&bench, "boot_a");
+    bench.faults("{\"detach\":true}");
+    let engine = bench.engine().unwrap();
+    assert_eq!(code(bench.drive(&engine, None)), "E_FLASH");
+    assert!(is_open(&bench));
+    assert!(engine.snapshot().can_rollback);
+    assert_eq!(code(ask_for_the_way_back(&engine)), "E_UNCERTAIN");
+    assert!(!is_open(&bench));
+    assert!(!engine.snapshot().can_rollback);
+    no_way_back_was_written(&bench, &before);
+}
+
+#[test]
+fn a_way_back_from_a_certain_backup_still_works_at_the_first_attach() {
+    let bench = stages().from("attach-1");
+    cut_while_open(&bench);
+    let engine = bench.engine().unwrap();
+    bench.go_back(&engine).unwrap();
+    assert_eq!(engine.snapshot().rollback, Some(Back::Done));
+    for name in &bench.plan.writable {
+        assert!(bench.volume(name) == bench.original(name), "{name}");
+    }
+}
+
+#[test]
+fn a_way_back_that_has_begun_to_write_is_finished() {
+    let bench = stages().from("attach-1");
+    cut_while_open(&bench);
+    let engine = bench.engine().unwrap();
+    bench.faults("{\"tear\":{\"volume\":\"cache\"}}");
+    assert_eq!(code(bench.go_back(&engine)), "E_LINK");
+    drop(engine);
+    assert!(bench.torn("cache"));
+    saved_before_the_check(&bench, "boot_a");
+    let again = bench.engine().unwrap();
+    assert_eq!(again.snapshot().at, "rollback/write");
+    bench.go_back(&again).unwrap();
+    assert_eq!(again.snapshot().rollback, Some(Back::Done));
+    assert!(!bench.torn("cache"));
+    for name in &bench.plan.writable {
+        assert!(bench.volume(name) == bench.original(name), "{name}");
+    }
+}
+
+#[test]
+fn a_way_back_that_is_repeated_after_its_writes_is_not_judged_again() {
+    let bench = stages().from("attach-1");
+    cut_while_open(&bench);
+    let engine = bench.engine().unwrap();
+    ask_for_the_way_back(&engine).unwrap();
+    link(&engine, LinkKind::Serial).unwrap();
+    engine
+        .act(Action::Rollback {
+            at: engine.snapshot().at,
+            input: StepInput::default(),
+        })
+        .unwrap();
+    drop(engine);
+    assert!(!is_open(&bench));
+    saved_before_the_check(&bench, "boot_a");
+    let again = bench.engine().unwrap();
+    assert_eq!(again.snapshot().at, "rollback/check");
+    ask_for_the_way_back(&again).unwrap();
+    bench.go_back(&again).unwrap();
+    assert_eq!(again.snapshot().rollback, Some(Back::Done));
+}
+
+#[test]
+fn an_uncertain_backup_does_not_bar_the_session() {
+    let bench = stages().from("attach-1");
+    older(&bench, First::B);
+    saved_before_the_check(&bench, "boot_a");
+    journal_is(&bench, &[("attached", true.into())]);
+    let engine = bench.engine().unwrap();
+    assert_eq!(code(bench.drive(&engine, None)), "E_UNCERTAIN");
+    let now = engine.snapshot();
+    assert!(!now.barred && !now.can_rollback);
+}
+
+#[test]
+fn a_barred_session_is_free_again_when_its_backup_is_not_certain() {
+    let bench = stages().from("attach-1");
+    saved_before_the_check(&bench, "boot_a");
+    journal_is(
+        &bench,
+        &[("attached", true.into()), ("barred", true.into())],
+    );
+    let engine = bench.engine().unwrap();
+    assert_eq!(code(bench.drive(&engine, None)), "E_COPY_B");
+    link(&engine, LinkKind::Serial).unwrap();
+    assert_eq!(code(ask_for_the_way_back(&engine)), "E_UNCERTAIN");
+    assert!(!engine.snapshot().barred);
+    assert_eq!(code(bench.drive(&engine, None)), "E_UNCERTAIN");
+}
+
+#[test]
+fn an_uncertain_identity_is_not_told_as_another_echo_when_the_flash_is_open() {
+    let bench = stages().from("attach-1");
+    let before = contents(&bench);
+    cut_while_open(&bench);
+    saved_before_the_check(&bench, "idme_nand");
+    change(&bench.session.join("session.json"), |journal| {
+        journal["volumes"]["idme_nand"] = "0".repeat(64).into();
+    });
+    let engine = bench.engine().unwrap();
+    let stop = bench.drive(&engine, None).unwrap_err();
+    assert_eq!(stop.code, "E_UNCERTAIN", "{stop}");
+    assert!(!sent(&bench).contains("flash detach"));
+    assert_eq!(code(ask_for_the_way_back(&engine)), "E_UNCERTAIN");
+    no_way_back_was_written(&bench, &before);
 }

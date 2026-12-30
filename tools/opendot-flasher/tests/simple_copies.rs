@@ -1,8 +1,8 @@
 mod copies;
 mod simple_common;
 
-use copies::{Change, Kind, RAW_PEB, TABLE, copy, position, stale_table};
-use opendot_flasher::core::backup::{ecc_offsets, read_manifest, ubi_source};
+use copies::{Change, Kind, RAW_PEB, TABLE, copy, position, readdress, stale_table};
+use opendot_flasher::core::backup::{ecc_offsets, part_path, read_manifest, ubi_source};
 use opendot_flasher::core::bytes::{be32, sha};
 use opendot_flasher::core::identify::contested;
 use opendot_flasher::core::simple::journal::NAME;
@@ -19,6 +19,7 @@ enum Plant {
     Copy(&'static str, Kind, Change),
     DamagedOnly(&'static str),
     Unreadable(&'static str),
+    Readdressed(&'static str),
     StaleTable,
 }
 
@@ -51,6 +52,7 @@ fn read_with(plants: &'static [Plant]) -> (Bench, Arc<SimpleEngine>, Outcome<Opt
                         let at = position(&flash, id(name)) * peb;
                         fs::write(&faults, format!("{{\"ecc\":[[7,{at}]]}}")).unwrap();
                     }
+                    Plant::Readdressed(name) => readdress(&mut flash, id(name)),
                     Plant::StaleTable => stale_table(&mut flash),
                 }
             }
@@ -221,6 +223,144 @@ fn an_unreadable_older_copy_ends_in_the_same_stop() {
 #[test]
 fn a_stale_volume_table_that_differs_ends_in_the_same_stop() {
     refused(&[Plant::StaleTable], "volume-table");
+}
+
+#[test]
+fn a_doubled_identity_is_never_taken_as_the_identity_of_the_echo() {
+    let orders: [&'static [Plant]; 2] = [
+        &[
+            Plant::Copy("idme_nand", Kind::DamagedTwin, Change::Nothing),
+            Plant::Readdressed("idme_nand"),
+        ],
+        &[Plant::Copy("idme_nand", Kind::DamagedTwin, Change::Address)],
+    ];
+    for plants in orders {
+        let (bench, engine, result) = read_with(plants);
+        assert_eq!(code(result), "E_BACKUP");
+        waits_for_a_new_backup(&bench, &engine, "idme_nand");
+        assert_eq!(bench.journal().unit, None);
+        bench.started_normally();
+        go(&engine, Go::Retry).unwrap();
+        saved_from_a_new_dump(&bench, &engine);
+        assert_eq!(bench.journal().unit, Some(sha(&bench.factory("idme_nand"))));
+    }
+}
+
+#[test]
+fn an_identity_kept_by_an_earlier_version_from_a_doubled_block_is_dropped() {
+    let (bench, engine, result) =
+        read_with(&[Plant::Copy("idme_nand", Kind::DamagedTwin, Change::Address)]);
+    assert_eq!(code(result), "E_BACKUP");
+    drop(engine);
+    bench.edit_journal(|state| state.unit = Some("0".repeat(64)));
+    bench.started_normally();
+    let engine = bench.engine();
+    go(&engine, Go::Retry).unwrap();
+    saved_from_a_new_dump(&bench, &engine);
+}
+
+fn double_in_the_dump(bench: &Bench, name: &str, change: Change) {
+    let id = bench
+        .plan
+        .volumes
+        .iter()
+        .find(|volume| volume.name == name)
+        .unwrap()
+        .id;
+    let folder = bench.session.join(format!("dump-{}", bench.journal().dump));
+    let list = folder.join("backup/manifest.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&fs::read(&list).unwrap()).unwrap();
+    let ubi = bench.plan.device.ubi_mtd as u64;
+    let parts: Vec<&mut serde_json::Value> = manifest["parts"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .filter(|part| part["mtd"].as_u64() == Some(ubi))
+        .collect();
+    let paths: Vec<PathBuf> = parts
+        .iter()
+        .map(|part| {
+            folder.join(part_path(
+                ubi as u32,
+                part["index"].as_u64().unwrap() as u32,
+            ))
+        })
+        .collect();
+    let pieces: Vec<Vec<u8>> = paths.iter().map(|path| fs::read(path).unwrap()).collect();
+    let mut flash = pieces.concat();
+    copy(&mut flash, id, Kind::DamagedTwin, change);
+    let mut at = 0;
+    for ((part, path), piece) in parts.into_iter().zip(paths).zip(pieces) {
+        let data = &flash[at..at + piece.len()];
+        fs::write(path, data).unwrap();
+        part["sha256"] = sha(data).into();
+        at += piece.len();
+    }
+    let data = serde_json::to_vec(&manifest).unwrap();
+    fs::write(&list, &data).unwrap();
+    bench.edit_journal(|state| state.dump_sum = Some(sha(&data)));
+}
+
+fn saved_by_an_earlier_version(form: bool, name: &str, change: Change) -> Bench {
+    let bench = Bench::new();
+    let engine = bench.engine();
+    if form {
+        to_form(&engine);
+    } else {
+        to_backup(&engine);
+        go(&engine, Go::Backup).unwrap();
+    }
+    drop(engine);
+    double_in_the_dump(&bench, name, change);
+    bench
+}
+
+fn is_read_again(bench: &Bench, engine: &SimpleEngine, dump: u32) {
+    let state = bench.journal();
+    assert_eq!((state.phase, state.dump), (Phase::Read, dump + 1));
+    assert!(state.acceptance.is_none() && !state.written);
+    assert!(!bench.sent().contains("flash attach"));
+    bench.nothing_written();
+    bench.started_normally();
+    go(engine, Go::Retry).unwrap();
+    saved_from_a_new_dump(bench, engine);
+}
+
+#[test]
+fn a_backup_saved_by_an_earlier_version_is_judged_before_the_second_copy() {
+    let bench = saved_by_an_earlier_version(false, "boot_a", Change::LastByte);
+    let dump = bench.journal().dump;
+    let engine = bench.engine();
+    assert_eq!(view(&engine).screen, Screen::Second);
+    let copied = go(
+        &engine,
+        Go::Second {
+            disk: "stick".into(),
+        },
+    );
+    assert_eq!(code(copied), "E_BACKUP");
+    is_read_again(&bench, &engine, dump);
+}
+
+#[test]
+fn a_backup_saved_by_an_earlier_version_is_judged_before_the_attach() {
+    let bench = saved_by_an_earlier_version(true, "boot_a", Change::LastByte);
+    let dump = bench.journal().dump;
+    let engine = bench.engine();
+    assert_eq!(view(&engine).screen, Screen::Install);
+    assert_eq!(code(install_form(&engine)), "E_BACKUP");
+    is_read_again(&bench, &engine, dump);
+}
+
+#[test]
+fn a_wrong_identity_saved_by_an_earlier_version_is_dropped_with_its_backup() {
+    let bench = saved_by_an_earlier_version(true, "idme_nand", Change::Address);
+    bench.edit_journal(|state| state.unit = Some("0".repeat(64)));
+    let dump = bench.journal().dump;
+    let engine = bench.engine();
+    assert_eq!(code(install_form(&engine)), "E_BACKUP");
+    is_read_again(&bench, &engine, dump);
 }
 
 fn damage_dump(bench: &Bench) -> (PathBuf, Vec<u8>) {

@@ -6,11 +6,13 @@ use crate::core::fdt::anti_rollback;
 use crate::core::journal::Manifest;
 use crate::core::plan::Plan;
 use crate::core::store::Store;
-use crate::core::ubi::{Geometry, RawSource, UbiMap};
+use crate::core::ubi::{Geometry, RawSource, UbiMap, choose_ubi};
 use sha2::Digest as _;
 use std::collections::{BTreeMap, BTreeSet};
 
 const TABLE_ID: u32 = 0x7fff_efff;
+const TABLE_LEBS: usize = 2;
+const TABLE: &str = "volume-table";
 const RECORD: usize = 172;
 const RECORDS: usize = 128;
 const VID_AT: usize = 2048;
@@ -35,6 +37,7 @@ pub struct Check {
 pub struct Identity {
     pub checks: Vec<Check>,
     pub fingerprint: Option<String>,
+    pub unclear: Vec<String>,
 }
 
 impl Identity {
@@ -110,6 +113,30 @@ impl<'a> Flash<'a> {
             doubled,
             damaged,
         })
+    }
+
+    fn agrees(&self, map: &UbiMap, id: u32, lebs: usize) -> bool {
+        (0..lebs as u32).all(|lnum| {
+            let judged = self.copies.get(&(id, lnum)).map(|block| block.peb);
+            let mapped = map.volumes.get(&id).and_then(|held| held.get(&lnum));
+            judged == mapped.map(|leb| leb.peb) && !self.doubled.contains(&(id, lnum))
+        })
+    }
+
+    fn unclear(&self, plan: &Plan, map: Option<&UbiMap>) -> Vec<String> {
+        let identity = plan
+            .volumes
+            .iter()
+            .filter(|volume| volume.name == IDME_VOLUME)
+            .map(|volume| (volume.name.as_str(), volume.id, volume.lebs));
+        std::iter::once((TABLE, TABLE_ID, TABLE_LEBS))
+            .chain(identity)
+            .filter(|(_, id, lebs)| match map {
+                Some(map) => !self.agrees(map, *id, *lebs),
+                None => (0..*lebs as u32).any(|lnum| self.doubled.contains(&(*id, lnum))),
+            })
+            .map(|(name, _, _)| name.to_owned())
+            .collect()
     }
 
     fn leb(&self, block: &Block) -> Outcome<Vec<u8>> {
@@ -374,7 +401,7 @@ fn first_loader(plan: &Plan, flash: Option<&Flash>) -> Outcome<Check> {
     Ok(check("misc", good, detail))
 }
 
-const IDME_VOLUME: &str = "idme_nand";
+pub const IDME_VOLUME: &str = "idme_nand";
 const IDME_MAGIC: &[u8] = b"beefdeed";
 const IDME_HEADER: usize = 16;
 const IDME_RECORD: usize = 28;
@@ -456,13 +483,6 @@ pub fn contested(
     saved: &[&str],
 ) -> Outcome<Vec<String>> {
     let flash = Flash::scan(plan, source, ecc)?;
-    let same = |id: u32, lebs: usize| {
-        (0..lebs as u32).all(|lnum| {
-            let judged = flash.copies.get(&(id, lnum)).map(|block| block.peb);
-            let mapped = map.volumes.get(&id).and_then(|held| held.get(&lnum));
-            judged == mapped.map(|leb| leb.peb) && !flash.doubled.contains(&(id, lnum))
-        })
-    };
     let judged = |name: &str| {
         name == "misc"
             || name == IDME_VOLUME
@@ -471,12 +491,12 @@ pub fn contested(
                 .iter()
                 .any(|(_, first, second)| name == *first || name == *second)
     };
-    let table = (!same(TABLE_ID, 2)).then(|| "volume-table".to_owned());
+    let table = (!flash.agrees(map, TABLE_ID, TABLE_LEBS)).then(|| TABLE.to_owned());
     let volumes = plan
         .volumes
         .iter()
         .filter(|volume| judged(&volume.name) || saved.contains(&volume.name.as_str()))
-        .filter(|volume| !same(volume.id, volume.lebs))
+        .filter(|volume| !flash.agrees(map, volume.id, volume.lebs))
         .map(|volume| volume.name.clone());
     Ok(table.into_iter().chain(volumes).collect())
 }
@@ -491,6 +511,7 @@ pub fn identify(
     checks.extend(loaders(plan, store, &manifest)?);
     let source = ubi_source(plan, store, &manifest)?;
     let flash = Flash::scan(plan, &source, &ecc_offsets(plan, &manifest))?;
+    let unclear = flash.unclear(plan, choose_ubi(plan, &source).ok().as_ref());
     let (table, usable) = volume_table(plan, &flash)?;
     checks.push(table);
     let flash = usable.then_some(&flash);
@@ -502,5 +523,6 @@ pub fn identify(
     Ok(Identity {
         checks,
         fingerprint,
+        unclear,
     })
 }

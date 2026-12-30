@@ -275,6 +275,7 @@ struct Work {
     ui: Ui,
     shared: Arc<Shared>,
     kit_checked: bool,
+    judged: bool,
     stamped: Option<Stamped>,
     open_boot: Option<String>,
     present: Present,
@@ -364,6 +365,7 @@ impl Engine {
             },
             shared: shared.clone(),
             kit_checked: false,
+            judged: false,
             stamped: None,
             open_boot: None,
             present: Present::default(),
@@ -1455,6 +1457,7 @@ impl Work {
             ));
         }
         self.kit_checked = false;
+        self.judged = false;
         if self.journal.idme_peb.is_some()
             && let Some(earlier) = read_manifest(&self.store)?
         {
@@ -2058,9 +2061,13 @@ impl Work {
                 ));
             }
         }
-        self.preference(&manifest)?;
-        self.kit_checked = true;
         Ok(manifest)
+    }
+
+    fn accept_kit(&mut self, manifest: &Manifest) -> Outcome<()> {
+        self.preference(manifest)?;
+        self.kit_checked = true;
+        Ok(())
     }
 
     fn preference(&mut self, manifest: &Manifest) -> Outcome<()> {
@@ -2122,27 +2129,74 @@ impl Work {
         Ok(())
     }
 
-    fn check_certain(&mut self, manifest: &Manifest, open: bool) -> Outcome<()> {
+    fn verdict(&self, manifest: &Manifest) -> Outcome<()> {
         let source = ubi_source(&self.plan, &self.store, manifest)?;
         let map = choose_ubi(&self.plan, &source)?;
         let ecc = ecc_offsets(&self.plan, manifest);
-        let Err(stop) = certain(&self.plan, &source, &ecc, &map) else {
-            return Ok(());
-        };
-        if stop.code == "E_UNCERTAIN" {
-            if open {
-                self.must(&words(&["detach"]), "Closing the flash", &[], true)?;
-            }
-            self.journal.attached = false;
-            self.persist()?;
+        certain(&self.plan, &source, &ecc, &map)
+    }
+
+    fn set_aside(&mut self, stop: Stop, hello: Option<&Hello>) -> Outcome<Stop> {
+        if stop.code != "E_UNCERTAIN" {
+            return Ok(stop);
         }
-        Err(stop)
+        let closed = match hello {
+            None => false,
+            Some(hello) if !hello.attached => true,
+            Some(hello) => match self.same_unit(hello) {
+                Ok(()) => {
+                    self.must(&words(&["detach"]), "Closing the flash", &[], true)?;
+                    true
+                }
+                Err(stop) if is_link(&stop) => return Err(stop),
+                Err(_) => false,
+            },
+        };
+        self.journal.mode = Mode::Forward;
+        self.journal.rollback = None;
+        if closed {
+            self.journal.attached = false;
+            self.journal.barred = false;
+        }
+        self.persist()?;
+        Ok(stop)
+    }
+
+    fn nothing_begun(&self) -> bool {
+        let journal = &self.journal;
+        self.step().all
+            && !journal.started
+            && !journal
+                .verified
+                .iter()
+                .any(|line| line.starts_with("Way back: "))
+    }
+
+    fn judge_way_back(&mut self, hello: Option<&Hello>) -> Outcome<()> {
+        let rolling = hello.is_some_and(|hello| hello.rolling.is_some());
+        if self.judged || rolling || !self.nothing_begun() {
+            return Ok(());
+        }
+        let manifest = self.check_kit()?;
+        if let Err(stop) = self.verdict(&manifest) {
+            return Err(self.set_aside(stop, hello)?);
+        }
+        self.judged = true;
+        Ok(())
     }
 
     fn attach(&mut self, hello: &Hello, input: &StepInput) -> Outcome<JobResult> {
         let manifest = self.check_kit()?;
         let untouched =
             self.journal.mode == Mode::Forward && (!self.journal.attached || self.step().all);
+        let verdict = if untouched {
+            self.verdict(&manifest)
+        } else {
+            Ok(())
+        };
+        if verdict.is_ok() {
+            self.accept_kit(&manifest)?;
+        }
         if untouched {
             let stale = manifest.parts.iter().any(|part| part.boot != hello.boot);
             if stale || self.journal.volumes.is_empty() {
@@ -2156,8 +2210,8 @@ impl Work {
                 ));
             }
         }
-        if untouched {
-            self.check_certain(&manifest, false)?;
+        if let Err(stop) = verdict {
+            return Err(self.set_aside(stop, Some(hello))?);
         }
         self.same_flash(&manifest)?;
         if !self.journal.attached {
@@ -2181,13 +2235,21 @@ impl Work {
         if !hello.attached {
             return self.attach(hello, input);
         }
-        self.same_unit(hello)?;
         let untouched = self.journal.mode == Mode::Forward && self.step().all;
-        if untouched || !self.kit_checked {
-            let manifest = self.check_kit()?;
-            if untouched {
-                self.check_certain(&manifest, true)?;
-            }
+        let manifest = if untouched || !self.kit_checked {
+            Some(self.check_kit()?)
+        } else {
+            None
+        };
+        if untouched
+            && let Some(manifest) = &manifest
+            && let Err(stop) = self.verdict(manifest)
+        {
+            return Err(self.set_aside(stop, Some(hello))?);
+        }
+        self.same_unit(hello)?;
+        if let Some(manifest) = &manifest {
+            self.accept_kit(manifest)?;
         }
         self.confirm_unit("Checking the flash", false)
     }
@@ -2656,6 +2718,13 @@ impl Work {
                     "Type GO BACK to bring the old software back.",
                 ));
             }
+            if self.nothing_begun() {
+                let hello = match self.link {
+                    Link::Serial(_) => Some(self.settle()?),
+                    _ => None,
+                };
+                self.judge_way_back(hello.as_ref())?;
+            }
             self.journal.mode = Mode::Rollback;
             self.journal.rollback = Some(Back::Write);
             return self.persist();
@@ -2710,6 +2779,7 @@ impl Work {
         let plan = self.plan.clone();
         self.follow();
         let hello = self.settle()?;
+        self.judge_way_back(Some(&hello))?;
         self.reopen(&hello, &StepInput::default())?;
         if !self.journal.started {
             self.journal.started = true;

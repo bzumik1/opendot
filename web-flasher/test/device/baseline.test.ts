@@ -2,6 +2,7 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
 import { crcRaw, sha } from '../../src/core/bytes'
+import type { Engine } from '../../src/core/engine'
 import type { Journal, Manifest } from '../../src/core/journal'
 import { bytesSource } from '../../src/core/store'
 import { plan } from '../../src/core/plan'
@@ -298,6 +299,146 @@ describe('a backup that is not certain', () => {
     await bench.drive(engine, 'cold-a')
     expect(bench.struck('flash detach')).toBe(1)
     expect(engine.snapshot()).toMatchObject({ at: 'forward/cold-a', canRollback: true })
+  })
+
+  const saveJournal = (bench: Bench, change: Partial<Journal>): void => {
+    const file = join(bench.store.root, 'session.json')
+    writeFileSync(file, JSON.stringify({ ...(JSON.parse(readFileSync(file, 'utf8')) as Journal), ...change }))
+  }
+
+  const wayBack = (engine: Engine): Promise<unknown> => engine.act({ type: 'rollback', at: engine.snapshot().at, input: { phrase: 'GO BACK' } })
+
+  const nothingWritten = (bench: Bench, before: string[]): void => {
+    expect(bench.struck('flash rollback')).toBe(0)
+    expect(bench.struck('flash write')).toBe(0)
+    expect(contents(bench)).toEqual(before)
+  }
+
+  const uncertain = { code: 'E_UNCERTAIN' }
+
+  const isOldAgain = (bench: Bench): void => {
+    for (const name of plan.writable) expect(bench.volume(name).equals(bench.original(name)), name).toBe(true)
+  }
+
+  test('a way back is refused before it begins', async () => {
+    const bench = from('attach-1')
+    savedBefore(bench, 'boot_a')
+    saveJournal(bench, { attached: true })
+    const before = contents(bench)
+    bench.strike([])
+    const engine = await bench.engine()
+    await expect(wayBack(engine)).rejects.toMatchObject(uncertain)
+    expect(engine.snapshot()).toMatchObject({ at: 'forward/attach-1', rollback: null })
+    await engine.act({ type: 'link', link: 'serial' })
+    await expect(wayBack(engine)).rejects.toMatchObject(uncertain)
+    expect(engine.snapshot()).toMatchObject({ at: 'forward/attach-1', rollback: null, canRollback: false })
+    nothingWritten(bench, before)
+  })
+
+  test('a way back saved before its first write is judged too', async () => {
+    const bench = from('attach-1')
+    savedBefore(bench, 'boot_a')
+    saveJournal(bench, { attached: true, mode: 'rollback', rollback: 'write' })
+    const before = contents(bench)
+    bench.strike([])
+    const engine = await bench.engine()
+    expect(engine.snapshot().at).toBe('rollback/write')
+    await expect(bench.goBack(engine)).rejects.toMatchObject(uncertain)
+    expect(engine.snapshot()).toMatchObject({ at: 'forward/attach-1', rollback: null, canRollback: false })
+    expect(bench.struck('flash attach')).toBe(0)
+    nothingWritten(bench, before)
+  })
+
+  test('a flash that could not be closed gives no way back either', async () => {
+    const bench = from('attach-1')
+    const before = contents(bench)
+    await cutWhileOpen(bench)
+    savedBefore(bench, 'boot_a')
+    bench.faults({ detach: true })
+    bench.strike([])
+    const engine = await bench.engine()
+    await expect(bench.drive(engine)).rejects.toMatchObject({ code: 'E_FLASH' })
+    expect(isOpen(bench)).toBe(true)
+    expect(engine.snapshot().canRollback).toBe(true)
+    await expect(wayBack(engine)).rejects.toMatchObject(uncertain)
+    expect(isOpen(bench)).toBe(false)
+    expect(engine.snapshot().canRollback).toBe(false)
+    nothingWritten(bench, before)
+  })
+
+  test('a way back from a certain backup still works at the first attach', async () => {
+    const bench = from('attach-1')
+    await cutWhileOpen(bench)
+    const engine = await bench.engine()
+    await bench.goBack(engine)
+    expect(engine.snapshot().rollback).toBe('done')
+    isOldAgain(bench)
+  })
+
+  test('a way back that has begun to write is finished', async () => {
+    const bench = from('attach-1')
+    await cutWhileOpen(bench)
+    bench.faults({ tear: { volume: 'cache' } })
+    await expect(bench.goBack(await bench.engine())).rejects.toMatchObject({ code: 'E_LINK' })
+    expect(bench.torn('cache')).toBe(true)
+    savedBefore(bench, 'boot_a')
+    const again = await bench.engine()
+    expect(again.snapshot().at).toBe('rollback/write')
+    await bench.goBack(again)
+    expect(again.snapshot().rollback).toBe('done')
+    expect(bench.torn('cache')).toBe(false)
+    isOldAgain(bench)
+  })
+
+  test('a way back that is repeated after its writes is not judged again', async () => {
+    const bench = from('attach-1')
+    await cutWhileOpen(bench)
+    const engine = await bench.engine()
+    await wayBack(engine)
+    await engine.act({ type: 'link', link: 'serial' })
+    await engine.act({ type: 'rollback', at: engine.snapshot().at, input: {} })
+    savedBefore(bench, 'boot_a')
+    const again = await bench.engine()
+    expect(again.snapshot().at).toBe('rollback/check')
+    await wayBack(again)
+    await bench.goBack(again)
+    expect(again.snapshot().rollback).toBe('done')
+  })
+
+  test('a barred session is free again', async () => {
+    const bench = from('attach-1')
+    savedBefore(bench, 'boot_a')
+    saveJournal(bench, { attached: true, barred: true })
+    const engine = await bench.engine()
+    await expect(bench.drive(engine)).rejects.toMatchObject({ code: 'E_COPY_B' })
+    await engine.act({ type: 'link', link: 'serial' })
+    await expect(wayBack(engine)).rejects.toMatchObject(uncertain)
+    expect(engine.snapshot().barred).toBe(false)
+    await expect(bench.drive(engine)).rejects.toMatchObject(uncertain)
+  })
+
+  test('a choice of copy B in an uncertain backup does not bar the session', async () => {
+    const bench = from('attach-1')
+    savedBefore(bench, 'boot_a')
+    saveJournal(bench, { attached: true, first: 'b' })
+    const engine = await bench.engine()
+    await expect(bench.drive(engine)).rejects.toMatchObject(uncertain)
+    expect(engine.snapshot()).toMatchObject({ barred: false, canRollback: false })
+  })
+
+  test('an uncertain identity is not told as another Echo when the flash is open', async () => {
+    const bench = from('attach-1')
+    const before = contents(bench)
+    await cutWhileOpen(bench)
+    savedBefore(bench, 'idme_nand')
+    const { volumes } = JSON.parse(readFileSync(join(bench.store.root, 'session.json'), 'utf8')) as Journal
+    saveJournal(bench, { volumes: { ...volumes, idme_nand: '0'.repeat(64) } })
+    bench.strike([])
+    const engine = await bench.engine()
+    await expect(bench.drive(engine)).rejects.toMatchObject(refusal('idme_nand'))
+    expect(bench.struck('flash detach')).toBe(0)
+    await expect(wayBack(engine)).rejects.toMatchObject(refusal('idme_nand'))
+    nothingWritten(bench, before)
   })
 
   test('a session that has attached goes on and can go back', async () => {

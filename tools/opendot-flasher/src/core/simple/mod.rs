@@ -13,6 +13,7 @@ use crate::api::{
 use crate::core::bytes::{nonce, sha};
 use crate::core::engine::placeholder;
 use crate::core::fastboot::Fastboot;
+use crate::core::identify::IDME_VOLUME;
 use crate::core::keys::read_api_key;
 use crate::core::od1::{JobResult, Od1, Tuning};
 use crate::core::plan::Plan;
@@ -102,6 +103,7 @@ struct Core {
     given: bool,
     absent: bool,
     judged: bool,
+    certain: bool,
     bar: (u32, u32),
     restored: u32,
     loading: Option<JoinHandle<()>>,
@@ -287,18 +289,24 @@ impl SimpleEngine {
             given: false,
             absent: false,
             judged: false,
+            certain: false,
             bar: (0, 0),
             restored: 0,
             loading: None,
             journal,
         };
-        if core.journal.phase == Phase::Save
+        if (Phase::Read..=Phase::Save).contains(&core.journal.phase)
             && let Some(problem) = &mut core.journal.problem
             && problem.code == "E_BACKUP"
             && !problem.checks.is_empty()
         {
-            problem.kind = ProblemKind::Retry;
-            core.new_dump()?;
+            if problem.checks.iter().any(|name| name == IDME_VOLUME) {
+                core.journal.unit = None;
+            }
+            if core.journal.phase == Phase::Save {
+                problem.kind = ProblemKind::Retry;
+                core.new_dump()?;
+            }
         }
         if core.journal.restart.is_some() && core.journal.dump > 0 {
             if core.journal.restart != Some(Restart::Start) {

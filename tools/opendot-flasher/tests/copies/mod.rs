@@ -107,3 +107,12 @@ pub fn stale_table(flash: &mut [u8]) {
     let sum = crc_raw(&record[..RECORD - 4]);
     record[RECORD - 4..].copy_from_slice(&sum.to_be_bytes());
 }
+
+pub fn readdress(flash: &mut [u8], id: u32) {
+    let at = position(flash, id) * RAW_PEB;
+    let place = flash[at..at + RAW_PEB]
+        .windows(12)
+        .position(|window| window == b"020000000001")
+        .unwrap();
+    flash[at + place + 11] = b'2';
+}

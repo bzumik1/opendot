@@ -1196,6 +1196,8 @@ class Flash:
         if command == "attach":
             self.attach(*rest)
         elif command == "detach":
+            if self.sim.take_fault("detach"):
+                die("ubidetach failed")
             self.sim.detach()
             self.unit.unlink(missing_ok=True)
             say("ubi0 is detached; go on with block status for a bench check, or end the session with: reboot -f, then cut the power for 10 s")
