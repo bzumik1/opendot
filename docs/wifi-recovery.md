@@ -270,6 +270,10 @@ OpenDot takes the classes, the `ap-missing` rule, the time limits with abandoned
 
 ## Verification
 
+Run the full recovery suite on Linux with `sh tools/test-wifi-recover.sh`. To run just one part, use `SHELL_UNDER_TEST=dash sh tools/test-wifi-recover.sh --part 2`. The final line names the selected part. The runner needs Python 3 and GNU `timeout`. Each part runs in its own process group so that Ctrl-C stops the part and its children.
+
+Put a new case next to related cases inside one `if part N; then` block, before its closing `fi`. Give a new block a unique positive number. Keep the header at the left margin and never nest blocks. Each block must pass `sh -n` on its own. Run `python3 -IB tools/test-wifi-recover-parts.py` to check the runner itself.
+
 Offline, in CI and locally, `tools/test-wifi-recover.sh` runs under `dash`, BusyBox `ash` and `bash`, with `shellcheck`. Its stubs:
 - `ip link set wlan0 down` removes the default route as the kernel does, clears the up flag in a fake sysfs and sets `INTERFACE_DISABLED`; `up` reverts the last two;
 - each `ip link` call can fail, hang, be killed, or take effect late, with or without its effect;
