@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, test } from 'vitest'
+import { beforeEach, describe, expect, test, vi } from 'vitest'
 import { utf8 } from '../../src/core/bytes'
 import { newJournal, type Journal } from '../../src/core/journal'
 import { sha } from '../../src/core/bytes'
@@ -102,8 +102,49 @@ describe('a session in the downloads folder', () => {
     const files = [session(opened), file('opendot--old--boot_a', 'old'), manifest]
     await expect(openDownloadSession(env, files)).rejects.toMatchObject({ code: 'E_FILE', message: expect.stringMatching(/package\/uboot.*backup\/mtd0\/0000/) })
     await expect(openDownloadSession(env, [...files, uboot, file('opendot--backup--mtd0--0000', 'torn')])).rejects.toMatchObject({
-      code: 'E_FILE', message: expect.stringContaining('backup/mtd0/0000'),
+      code: 'E_FILE', message: expect.stringMatching(/not the ones of this session: backup\/mtd0\/0000/),
     })
+  })
+
+  test('reports a missing part before reading another corrupt part with a newer attached journal', async () => {
+    kept.set(NONCE, { ...newJournal(), nonce: NONCE, ...opened })
+    const parts = [part, { ...part, index: 1, offset: 4 }]
+    const list = file(manifest.name, JSON.stringify({ version: 1, mtds: [], parts, complete: true }))
+    const torn = file('opendot--backup--mtd0--0000', 'torn')
+    const read = vi.spyOn(torn, 'slice')
+    const files = [session({}), file('opendot--old--boot_a', 'old'), list, uboot, torn]
+    await expect(openDownloadSession(environment(keep()), files)).rejects.toMatchObject({
+      code: 'E_FILE', message: expect.stringMatching(/needs more files of this session: backup\/mtd0\/0001/),
+    })
+    expect(read).not.toHaveBeenCalled()
+  })
+
+  test('skips backup reads without a manifest but still rejects a wrong original file', async () => {
+    const backup = file('opendot--backup--mtd0--0000', 'part')
+    const read = vi.spyOn(backup, 'slice')
+    await expect(openDownloadSession(environment(null), [session(opened), backup, file('opendot--old--boot_a', 'new')])).rejects.toMatchObject({
+      code: 'E_FILE', message: expect.stringMatching(/not the ones of this session: old\/boot_a/),
+    })
+    expect(read).not.toHaveBeenCalled()
+  })
+
+  test('accepts a matching browser-renamed copy even with a corrupt duplicate', async () => {
+    const files = [session(opened), file('opendot--old--boot_a', 'old'), manifest, uboot]
+    const copy = file('opendot--backup--mtd0--0000 (1)', 'part')
+    const torn = file('opendot--backup--mtd0--0000', 'torn')
+    for (const copies of [[copy], [torn, copy]]) {
+      const found = await openDownloadSession(environment(null), [...files, ...copies])
+      expect(found.client.snapshot().canRollback).toBe(true)
+      await found.close()
+    }
+  })
+
+  test('still reads selected parts without a manifest before attachment', async () => {
+    const backup = file('opendot--backup--mtd0--0000', 'part')
+    const read = vi.spyOn(backup, 'slice')
+    const found = await openDownloadSession(environment(null), [session({}), backup])
+    expect(read).toHaveBeenCalled()
+    await found.close()
   })
 
   test('says when the browser could not keep the journal', async () => {

@@ -5,7 +5,7 @@ import { Engine } from '../core/engine'
 import { provisionWifi } from '../core/improv'
 import { readJournal, writeJournal, type Journal } from '../core/journal'
 import { Stop } from '../core/stop'
-import { DownloadStore, isManifestFile, isSessionFile, type Source, type Store, type Writer } from '../core/store'
+import { DownloadStore, downloadPath, isManifestFile, isSessionFile, type Source, type Store, type Writer } from '../core/store'
 import { openGatt } from './bluetooth'
 import { hold, type LockEnvironment } from './guard'
 import { newer, remember, type Keep } from './mirror'
@@ -197,21 +197,26 @@ export const openDownloadSession = async (env: BrowserEnvironment, files: Iterab
   const journal = await chosenJournal(downloads, chosen.filter(isSessionFile), env.keep)
   const wanted = journal ? hashes(journal) : new Map<string, string>()
   const others = chosen.filter((file) => !isSessionFile(file))
+  const needed: string[] = []
+  let missing: string[] = []
   if (journal?.attached) {
     await downloads.confirm(others.filter(isManifestFile))
     for (const part of (await readManifest(downloads))?.parts ?? []) wanted.set(partPath(part), part.sha256)
+    needed.push('backup/manifest.json')
+    for (const path of wanted.keys()) if (/^(old|records|presave|backup)\/|^package\/uboot(_[ab])?$/.test(path)) needed.push(path)
+    const selected = new Set(others.map(downloadPath))
+    missing = needed.filter((path) => !selected.has(path))
   }
-  const { refused } = await downloads.confirm(others, wanted)
+  const candidates = missing.length > 0 ? others.filter((file) => !downloadPath(file)?.startsWith('backup/')) : others
+  const { refused } = await downloads.confirm(candidates, wanted)
   if (refused.length > 0) {
     throw new Stop('E_FILE', `These files are not the ones of this session: ${refused.slice(0, 5).join(', ')}. Choose the right copies, or leave them out.`)
   }
-  if (journal?.attached) {
-    const needed = [...wanted.keys()].filter((path) => /^(old|records|presave|backup)\/|^package\/uboot(_[ab])?$/.test(path))
-    const missing: string[] = []
-    for (const path of ['backup/manifest.json', ...needed]) if (!(await downloads.open(path))) missing.push(path)
-    if (missing.length > 0) {
-      throw new Stop('E_FILE', `The way back needs more files of this session: ${missing.slice(0, 5).join(', ')}. Choose them all together.`)
-    }
+  if (missing.length === 0) {
+    for (const path of needed) if (!(await downloads.open(path))) missing.push(path)
+  }
+  if (missing.length > 0) {
+    throw new Stop('E_FILE', `The way back needs more files of this session: ${missing.slice(0, 5).join(', ')}. Choose them all together.`)
   }
   const { keep } = env
   let kept = keep !== null

@@ -184,9 +184,11 @@ const parseName = (name: string): { path: string; number: number } | null => {
   return numbered ? { path: `${numbered[1]}.json`, number: Number(numbered[2]) } : { path, number: 0 }
 }
 
-export const isSessionFile = (file: File): boolean => parseName(file.name)?.path === 'session.json'
+export const downloadPath = (file: File): string | undefined => parseName(file.name)?.path
 
-export const isManifestFile = (file: File): boolean => parseName(file.name)?.path === 'backup/manifest.json'
+export const isSessionFile = (file: File): boolean => downloadPath(file) === 'session.json'
+
+export const isManifestFile = (file: File): boolean => downloadPath(file) === 'backup/manifest.json'
 
 interface Kept {
   blob: Blob
