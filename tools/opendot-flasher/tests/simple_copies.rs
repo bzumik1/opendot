@@ -327,6 +327,102 @@ fn is_read_again(bench: &Bench, engine: &SimpleEngine, dump: u32) {
     saved_from_a_new_dump(bench, engine);
 }
 
+const TWIN_BOOT: Plant = Plant::Copy("boot_a", Kind::Twin, Change::LastByte);
+const NEWER_ID: Plant = Plant::Copy("idme_nand", Kind::DamagedHeader, Change::Address);
+
+fn old_flash_stop(plants: &'static [Plant], save: bool, wrong: bool) -> Bench {
+    let (bench, engine, result) = read_with(plants);
+    assert_eq!(code(result), "E_BACKUP");
+    drop(engine);
+    let identity = if wrong {
+        changed_identity(&bench)
+    } else {
+        bench.factory("idme_nand")
+    };
+    bench.edit_journal(|state| {
+        state.unit = Some(sha(&identity));
+        let problem = state.problem.as_mut().unwrap();
+        problem.checks = vec!["flash".into()];
+        if save {
+            problem.kind = ProblemKind::Help;
+            state.phase = Phase::Save;
+            state.dump = 1;
+        }
+    });
+    bench
+}
+
+#[test]
+fn an_old_flash_stop_rechecks_both_sound_identity_copies() {
+    for save in [false, true] {
+        let bench = old_flash_stop(
+            &[
+                Plant::Copy("idme_nand", Kind::Twin, Change::Nothing),
+                Plant::Readdressed("idme_nand"),
+            ],
+            save,
+            true,
+        );
+        bench.started_normally();
+        let engine = bench.engine();
+        go(&engine, Go::Retry).unwrap();
+        saved_from_a_new_dump(&bench, &engine);
+        assert_eq!(bench.journal().unit, Some(sha(&bench.factory("idme_nand"))));
+    }
+}
+
+#[test]
+fn an_old_flash_stop_keeps_a_clear_identity_when_boot_is_doubled() {
+    for save in [false, true] {
+        let bench = old_flash_stop(&[TWIN_BOOT], save, false);
+        bench.change_volume("idme_nand", &changed_identity(&bench));
+        bench.started_normally();
+        let engine = bench.engine();
+        assert_eq!(code(go(&engine, Go::Retry)), "E_DEVICE");
+        assert_eq!(bench.journal().unit, Some(sha(&bench.factory("idme_nand"))));
+        assert!(!bench.sent().contains("flash attach"));
+        bench.nothing_written();
+    }
+}
+
+#[test]
+fn a_doubled_boot_cannot_hide_a_newer_identity_with_a_bad_erase_header() {
+    for plants in [&[TWIN_BOOT, NEWER_ID], &[NEWER_ID, TWIN_BOOT]] {
+        let (bench, engine, result) = read_with(plants);
+        assert_eq!(code(result), "E_BACKUP");
+        assert_eq!(bench.journal().unit, None);
+        waits_for_a_new_backup(&bench, &engine, "idme_nand");
+        bench.started_normally();
+        go(&engine, Go::Retry).unwrap();
+        saved_from_a_new_dump(&bench, &engine);
+    }
+}
+
+#[test]
+fn an_old_flash_stop_rechecks_the_identity_even_when_boot_is_also_doubled() {
+    let bench = old_flash_stop(&[TWIN_BOOT, NEWER_ID], false, true);
+    bench.started_normally();
+    let engine = bench.engine();
+    go(&engine, Go::Retry).unwrap();
+    saved_from_a_new_dump(&bench, &engine);
+}
+
+#[test]
+fn a_doubled_boot_and_a_stale_identity_keep_the_clear_fingerprint() {
+    let (bench, engine, result) = read_with(&[
+        TWIN_BOOT,
+        Plant::Copy("idme_nand", Kind::Stale, Change::Address),
+    ]);
+    assert_eq!(code(result), "E_BACKUP");
+    waits_for_a_new_backup(&bench, &engine, "flash");
+    assert_eq!(bench.journal().unit, Some(sha(&bench.factory("idme_nand"))));
+    bench.change_volume("idme_nand", &changed_identity(&bench));
+    bench.started_normally();
+    assert_eq!(code(go(&engine, Go::Retry)), "E_DEVICE");
+    assert!(!bench.sent().contains("flash attach"));
+    bench.nothing_written();
+}
+
 #[test]
 fn an_old_form_cannot_turn_an_uncertain_second_copy_into_a_recovery_session() {
     let bench = Bench::at(Phase::Second);

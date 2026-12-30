@@ -185,23 +185,33 @@ impl Core {
         )
     }
 
+    fn saved_identity(&self, dump: u32) -> Option<Identity> {
+        let path = self.store().root().join(format!("dump-{dump}"));
+        if !path.is_dir() {
+            return None;
+        }
+        let store = Store::open_session(&path).ok()?;
+        identify(&self.setup.plan, &store, &mut |_, _| {}).ok()
+    }
+
     pub(super) fn discard_uncertain_unit(&mut self, checks: &[String], dump: u32) {
-        if self.journal.unit.is_none() || !checks.iter().any(|name| name == IDME_VOLUME) {
+        if self.journal.unit.is_none() || dump == 0 {
+            return;
+        }
+        let disputed = |checks: &[String]| checks.iter().any(|name| name == IDME_VOLUME);
+        let ambiguous = disputed(checks)
+            || checks.iter().any(|name| name == "flash")
+                && self
+                    .saved_identity(dump)
+                    .is_some_and(|id| disputed(&id.unclear));
+        if !ambiguous {
             return;
         }
         for earlier in (1..dump).rev() {
-            let path = self.store().root().join(format!("dump-{earlier}"));
-            if !path.is_dir() {
-                return;
-            }
-            let previous = Store::open_session(&path)
-                .and_then(|store| identify(&self.setup.plan, &store, &mut |_, _| {}));
-            let Ok(identity) = previous else {
+            let Some(identity) = self.saved_identity(earlier) else {
                 return;
             };
-            if !identity.unclear.iter().any(|name| name == IDME_VOLUME)
-                && identity.fingerprint == self.journal.unit
-            {
+            if !disputed(&identity.unclear) && identity.fingerprint == self.journal.unit {
                 return;
             }
         }

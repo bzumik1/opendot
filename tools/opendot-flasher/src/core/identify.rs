@@ -6,7 +6,7 @@ use crate::core::fdt::anti_rollback;
 use crate::core::journal::Manifest;
 use crate::core::plan::Plan;
 use crate::core::store::Store;
-use crate::core::ubi::{Geometry, RawSource, UbiMap, choose_ubi};
+use crate::core::ubi::{Geometry, RawSource, UbiMap, choose_blocks};
 use sha2::Digest as _;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -123,20 +123,27 @@ impl<'a> Flash<'a> {
         })
     }
 
-    fn unclear(&self, plan: &Plan, map: Option<&UbiMap>) -> Vec<String> {
-        let identity = plan
-            .volumes
-            .iter()
-            .filter(|volume| volume.name == IDME_VOLUME)
-            .map(|volume| (volume.name.as_str(), volume.id, volume.lebs));
-        std::iter::once((TABLE, TABLE_ID, TABLE_LEBS))
-            .chain(identity)
-            .filter(|(_, id, lebs)| match map {
-                Some(map) => !self.agrees(map, *id, *lebs),
-                None => (0..*lebs as u32).any(|lnum| self.doubled.contains(&(*id, lnum))),
-            })
-            .map(|(name, _, _)| name.to_owned())
-            .collect()
+    fn unclear(&self, plan: &Plan) -> Vec<String> {
+        let identity = plan.volumes.iter().find(|v| v.name == IDME_VOLUME);
+        let map = choose_blocks(plan, self.source, |id, lnum| {
+            (id == TABLE_ID || identity.is_some_and(|volume| id == volume.id))
+                && !self.doubled.contains(&(id, lnum))
+        });
+        let mut unclear = Vec::new();
+        if map.is_err() {
+            unclear.push("flash".to_owned());
+        }
+        let volumes = identity.map(|volume| (IDME_VOLUME, volume.id, volume.lebs));
+        for (name, id, lebs) in std::iter::once((TABLE, TABLE_ID, TABLE_LEBS)).chain(volumes) {
+            let disputed = match &map {
+                Ok(map) => !self.agrees(map, id, lebs),
+                Err(_) => (0..lebs as u32).any(|lnum| self.doubled.contains(&(id, lnum))),
+            };
+            if disputed {
+                unclear.push(name.to_owned());
+            }
+        }
+        unclear
     }
 
     fn leb(&self, block: &Block) -> Outcome<Vec<u8>> {
@@ -511,7 +518,7 @@ pub fn identify(
     checks.extend(loaders(plan, store, &manifest)?);
     let source = ubi_source(plan, store, &manifest)?;
     let flash = Flash::scan(plan, &source, &ecc_offsets(plan, &manifest))?;
-    let unclear = flash.unclear(plan, choose_ubi(plan, &source).ok().as_ref());
+    let unclear = flash.unclear(plan);
     let (table, usable) = volume_table(plan, &flash)?;
     checks.push(table);
     let flash = usable.then_some(&flash);
