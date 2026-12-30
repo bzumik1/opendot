@@ -225,6 +225,13 @@ impl Core {
     }
 
     fn only_disputed(&self, last: u32, current: Option<&Store>) -> bool {
+        if self.journal.dump_sum.is_some()
+            && (self.journal.phase < Phase::Second
+                || last != self.journal.dump
+                || !current.is_some_and(|dump| self.matches_manifest(dump)))
+        {
+            return false;
+        }
         last > 0
             && (1..=last).rev().all(|dump| {
                 self.saved_identity(dump, current).is_some_and(|identity| {
@@ -417,11 +424,15 @@ impl Core {
             .ok_or_else(broken_backup)
     }
 
+    fn matches_manifest(&self, dump: &Store) -> bool {
+        dump.load(MANIFEST, Some(1_048_576))
+            .is_ok_and(|data| self.journal.dump_sum.as_ref() == Some(&sha(&data)))
+    }
+
     fn check_saved(&self, store: &Store, dump: &Store) -> Outcome<()> {
-        dump.load(MANIFEST, None)
-            .ok()
-            .filter(|data| self.journal.dump_sum.as_ref() == Some(&sha(data)))
-            .ok_or_else(broken_backup)?;
+        if !self.matches_manifest(dump) {
+            return Err(broken_backup());
+        }
         verify_backup(&self.setup.plan, dump, &mut |_, _| {}).map_err(|_| broken_backup())?;
         for name in SAVED {
             self.saved_in(store, name)?;
@@ -430,15 +441,15 @@ impl Core {
     }
 
     pub(super) fn verify_saved(&mut self) -> Outcome<()> {
-        let checked = self
-            .folder(&self.dump_folder())
-            .and_then(|dump| self.check_saved(&self.store(), &dump));
+        let checked = self.folder(&self.dump_folder()).and_then(|dump| {
+            self.check_saved(&self.store(), &dump)?;
+            Ok(dump)
+        });
         if checked.is_err() && !self.journal.written {
             self.new_dump(None)?;
         }
-        checked?;
+        let dump = checked?;
         if !self.journal.written && !self.certain {
-            let dump = self.folder(&self.dump_folder())?;
             self.certain_map(&dump)?;
         }
         Ok(())

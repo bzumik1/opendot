@@ -649,6 +649,77 @@ fn a_wrong_identity_saved_by_an_earlier_version_is_dropped_with_its_backup() {
     is_read_again(&bench, &engine, dump);
 }
 
+fn replaced_dump(phase: Phase) -> Bench {
+    let other = refused(
+        &[Plant::Copy(
+            "idme_nand",
+            Kind::DamagedHeader,
+            Change::Address,
+        )],
+        "idme_nand",
+    );
+    let bench = Bench::at(phase);
+    bench.edit_journal(|state| {
+        state.unit_locked = false;
+        state.nand_start = phase == Phase::Accept;
+        if phase == Phase::Read {
+            state.dump = 2;
+            state.problem = other.journal().problem;
+        }
+    });
+    let original = bench.journal();
+    assert_eq!(original.unit, Some(sha(&bench.factory("idme_nand"))));
+    let dump = bench.session.join("dump-1");
+    fs::rename(&dump, bench.root.join("original")).unwrap();
+    fs::rename(other.session.join("dump-1"), &dump).unwrap();
+    let manifest = fs::read(dump.join("backup/manifest.json")).unwrap();
+    assert_ne!(original.dump_sum, Some(sha(&manifest)));
+    assert_eq!(bench.journal(), original);
+    bench
+}
+
+fn refuse_after_replacement(bench: &Bench) {
+    let state = bench.journal();
+    assert_eq!((state.phase, state.dump), (Phase::Read, 2));
+    bench.change_volume("idme_nand", &changed_identity(bench));
+    bench.started_normally();
+    assert_eq!(code(go(&bench.engine(), Go::Retry)), "E_DEVICE");
+    assert_eq!(bench.journal().unit, Some(sha(&bench.factory("idme_nand"))));
+    assert!(!bench.sent().contains("flash attach"));
+    bench.nothing_written();
+}
+
+#[test]
+fn replaced_dump_cannot_release_the_binding_on_form_submission() {
+    let bench = replaced_dump(Phase::Form);
+    assert_eq!(code(install_form(&bench.engine())), "E_BACKUP");
+    assert!(!bench.session.join("unit").exists());
+    refuse_after_replacement(&bench);
+}
+
+#[test]
+fn replaced_dump_allows_a_fresh_backup_of_the_original_echo() {
+    let bench = replaced_dump(Phase::Form);
+    assert_eq!(code(install_form(&bench.engine())), "E_BACKUP");
+    resume_clean_backup(&bench);
+}
+
+#[test]
+fn replaced_dump_cannot_release_the_binding_after_a_start_and_a_crash() {
+    let bench = replaced_dump(Phase::Accept);
+    let engine = bench.engine();
+    bench.kill(Phase::Read);
+    let _ = go(&engine, Go::Retry);
+    drop(engine);
+    refuse_after_replacement(&bench);
+}
+
+#[test]
+fn replaced_dump_cannot_release_the_binding_from_a_legacy_retry() {
+    let bench = replaced_dump(Phase::Read);
+    refuse_after_replacement(&bench);
+}
+
 fn failed_second_verification() -> Bench {
     let (bench, engine, result) = read_with(&[
         Plant::Copy("idme_nand", Kind::DamagedTwin, Change::Nothing),
