@@ -1,0 +1,28 @@
+name: wifi-radio
+on:
+  push:
+    branches: [t3-jakub-macbook-pro/v1-diag-post-start-roam]
+    paths: [".github/workflows/wifi-radio.yml", "wifi-lab/variants/**", "wifi-lab/lab.py", "wifi-lab/cases.py", "wifi-lab/build.sh", "wifi-lab/run.sh"]
+concurrency:
+  group: wifi-roam-${{ github.run_id }}
+  cancel-in-progress: false
+permissions:
+  contents: read
+jobs:
+  wifi:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - run: |
+          df -k . /tmp
+          df -Pk . /tmp | awk 'NR > 1 && $4 < 12582912 { exit 1 }'
+          cpu=$(python3 -I -c 'import os; print(min(os.sched_getaffinity(0)))')
+          overlay=buildroot/board/cannoli/rootfs-overlay
+          mkdir wifi-lab/variants
+          cp "$overlay/etc/init.d/S41wifi" wifi-lab/variants/S41-current
+          cp "$overlay/usr/sbin/opendot-wifi-recover" wifi-lab/variants/recover-current.sh
+          taskset -c "$cpu" bash wifi-lab/build.sh
+          taskset -c "$cpu" bash wifi-lab/run.sh current roam 1 1
