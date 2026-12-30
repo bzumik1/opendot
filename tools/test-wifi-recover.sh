@@ -3068,6 +3068,54 @@ run_until 615 675 15
 check "both own names on and both others off" "$(got 0:1) $(got 1:1) $(got 3:0) $(got 4:0)" "yes yes yes yes"
 common_checks
 
+turns_case turns-bad-id-in-mine 2 "0 1 2 3 4" 5
+at 600
+forget_calls
+echo SLOWSILENT > "$T/wpa/set_0"
+join 2
+run_until 615 660 15
+check "a silent own id does not keep the rest from their turn" "$(got 1:1) $(got 3:0) $(got 4:0)" "yes yes yes"
+common_checks
+
+turns_case turns-bad-id-in-others 2 "0 1 2 3 4" 5
+at 600
+forget_calls
+echo SLOWSILENT > "$T/wpa/set_3"
+join 2
+run_until 615 660 15
+check "a silent other id does not keep the rest from their turn" "$(got 0:1) $(got 1:1) $(got 4:0)" "yes yes yes"
+common_checks
+
+turns_case turns-one-request-per-check 2 "0 1 2 3 4" 5
+at 600
+forget_calls
+touch "$T/wpa/slow_list"
+join 2
+at 615
+check "one request when the list used up the time" "$(sent)" "0:1"
+common_checks
+
+narrow_case turns-new-goal 4 "0 1 2 3"
+echo FAIL > "$T/wpa/set_1"
+touch "$T/wpa/slow_set"
+at 600
+forget_calls
+rm "$T/wpa/set_1" "$T/wpa/slow_set"
+join 1
+at 615
+check "a new network starts its own pass" "$(sent)" "0:0 2:0 3:0"
+forget_calls
+run_until 630 660 15
+check "the failure of the old pass is dropped with it" "$(sent)" ""
+common_checks
+
+turns_case turns-shifted-ids-cost-nothing 3 "0 1 2" 3
+off_then_lost
+printf '3\tnet0\tany\t\n4\tnet1\tany\t\n5\tnet2\tany\t\n' > "$T/wpa/networks"
+run_until 615 780 15
+check "renumbered networks get no request" "$(sent)" ""
+common_checks
+
 names_case names-return-half-done 3 "0 1 2"
 off_then_lost
 echo FAIL > "$T/wpa/set_2"
