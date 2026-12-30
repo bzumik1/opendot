@@ -194,32 +194,30 @@ impl Core {
         identify(&self.setup.plan, &store, &mut |_, _| {}).ok()
     }
 
-    pub(super) fn discard_uncertain_unit(&mut self, checks: &[String], dump: u32) {
-        if self.journal.unit.is_none() || dump == 0 {
+    fn reconcile_unit(&mut self, last: u32) {
+        if self.journal.unit.is_none() || self.journal.written || self.certain {
             return;
         }
-        let disputed = |checks: &[String]| checks.iter().any(|name| name == IDME_VOLUME);
-        let ambiguous = disputed(checks)
-            || checks.iter().any(|name| name == "flash")
-                && self
-                    .saved_identity(dump)
-                    .is_some_and(|id| disputed(&id.unclear));
-        if !ambiguous {
-            return;
-        }
-        for earlier in (1..dump).rev() {
-            let Some(identity) = self.saved_identity(earlier) else {
+        let mut disputed = false;
+        for dump in (1..=last).rev() {
+            let Some(identity) = self.saved_identity(dump) else {
                 return;
             };
-            if !disputed(&identity.unclear) && identity.fingerprint == self.journal.unit {
+            if identity.unclear.iter().any(|name| name == "flash") {
+                return;
+            }
+            if identity.unclear.iter().any(|name| name == IDME_VOLUME) {
+                disputed = true;
+            } else if identity.fingerprint == self.journal.unit {
                 return;
             }
         }
-        self.journal.unit = None;
+        if disputed {
+            self.journal.unit = None;
+        }
     }
 
     fn reject_dump<T>(&mut self, checks: Vec<String>) -> Outcome<T> {
-        self.discard_uncertain_unit(&checks, self.journal.dump);
         self.new_dump()?;
         Err(self.uncertain(checks))
     }
@@ -274,6 +272,9 @@ impl Core {
                 .map(|check| check.id.clone())
                 .collect();
             return Err(self.differs(failed));
+        }
+        if self.journal.unit.is_some() && self.journal.unit != identity.fingerprint {
+            self.reconcile_unit(self.journal.dump.saturating_sub(1));
         }
         self.journal.unit = Some(self.same_unit(&identity)?);
         self.advance(Phase::Save)?;
@@ -354,6 +355,8 @@ impl Core {
     }
 
     pub(super) fn new_dump(&mut self) -> Outcome<()> {
+        let pending = u32::from(self.journal.phase == Phase::Read);
+        self.reconcile_unit(self.journal.dump.saturating_sub(pending));
         self.journal.second = Second::default();
         self.journal.dump += 1;
         self.journal.acceptance = None;

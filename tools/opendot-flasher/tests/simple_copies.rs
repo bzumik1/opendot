@@ -423,6 +423,98 @@ fn a_doubled_boot_and_a_stale_identity_keep_the_clear_fingerprint() {
     bench.nothing_written();
 }
 
+const HIDDEN_ID: &[Plant] = &[
+    Plant::Copy("idme_nand", Kind::DamagedTwin, Change::Nothing),
+    Plant::Readdressed("idme_nand"),
+    Plant::Copy("boot_a", Kind::DamagedHeader, Change::LastByte),
+];
+
+fn old_boot_stop(save: bool) -> Bench {
+    let bench = old_flash_stop(HIDDEN_ID, save, true);
+    bench.edit_journal(|state| {
+        state.problem.as_mut().unwrap().checks = vec!["boot_a".into()];
+    });
+    bench
+}
+
+fn resume_clean_backup(bench: &Bench) {
+    bench.started_normally();
+    let engine = bench.engine();
+    go(&engine, Go::Retry).unwrap();
+    saved_from_a_new_dump(bench, &engine);
+    assert_eq!(bench.journal().unit, Some(sha(&bench.factory("idme_nand"))));
+    assert!(!bench.sent().contains("flash attach"));
+    bench.nothing_written();
+}
+
+#[test]
+fn old_history_finds_a_disputed_identity_when_only_boot_was_reported() {
+    for save in [false, true] {
+        let bench = old_boot_stop(save);
+        resume_clean_backup(&bench);
+    }
+}
+
+#[test]
+fn old_history_survives_a_crash_before_the_problem_was_recorded() {
+    let bench = old_boot_stop(false);
+    bench.edit_journal(|state| state.problem = None);
+    assert_eq!(bench.journal().phase, Phase::Read);
+    assert_eq!(bench.journal().dump, 2);
+    assert!(bench.journal().unit.is_some());
+    resume_clean_backup(&bench);
+}
+
+#[test]
+fn old_history_is_checked_after_the_next_dump_was_read() {
+    let bench = old_boot_stop(false);
+    let clean = Bench::at(Phase::Second);
+    common::copy_tree(&clean.session.join("dump-1"), &bench.session.join("dump-2"));
+    bench.edit_journal(|state| {
+        state.problem = None;
+        state.phase = Phase::Identify;
+    });
+    resume_clean_backup(&bench);
+    assert_eq!(bench.journal().dump, 2);
+}
+
+#[test]
+fn old_history_that_cannot_be_checked_keeps_the_binding() {
+    for missing in [false, true] {
+        let bench = old_boot_stop(false);
+        let dump = bench.session.join("dump-1");
+        if missing {
+            fs::rename(&dump, bench.root.join("missing")).unwrap();
+        } else {
+            fs::write(dump.join("backup/manifest.json"), b"broken").unwrap();
+        }
+        bench.edit_journal(|state| {
+            state.problem.as_mut().unwrap().checks = vec!["idme_nand".into()];
+        });
+        let unit = bench.journal().unit;
+        bench.started_normally();
+        let engine = bench.engine();
+        assert_eq!(code(go(&engine, Go::Retry)), "E_DEVICE");
+        assert_eq!(bench.journal().unit, unit);
+        assert!(!bench.sent().contains("flash attach"));
+        bench.nothing_written();
+    }
+}
+
+#[test]
+fn old_history_with_a_clear_identity_refuses_another_echo_after_a_crash() {
+    let bench = old_flash_stop(&[TWIN_BOOT], false, false);
+    bench.edit_journal(|state| state.problem = None);
+    let unit = bench.journal().unit;
+    bench.change_volume("idme_nand", &changed_identity(&bench));
+    bench.started_normally();
+    let engine = bench.engine();
+    assert_eq!(code(go(&engine, Go::Retry)), "E_DEVICE");
+    assert_eq!(bench.journal().unit, unit);
+    assert!(!bench.sent().contains("flash attach"));
+    bench.nothing_written();
+}
+
 #[test]
 fn an_old_form_cannot_turn_an_uncertain_second_copy_into_a_recovery_session() {
     let bench = Bench::at(Phase::Second);
