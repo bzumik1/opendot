@@ -328,6 +328,79 @@ fn is_read_again(bench: &Bench, engine: &SimpleEngine, dump: u32) {
 }
 
 #[test]
+fn an_old_form_cannot_turn_an_uncertain_second_copy_into_a_recovery_session() {
+    let bench = Bench::at(Phase::Second);
+    let engine = bench.engine();
+    go(
+        &engine,
+        Go::Second {
+            disk: "stick".into(),
+        },
+    )
+    .unwrap();
+    drop(engine);
+    let state = bench.journal();
+    assert_eq!(state.phase, Phase::Form);
+    assert_eq!(state.second.state, SecondState::Done);
+    let folder = PathBuf::from(state.second.folder.unwrap());
+    double_in_the_dump(&bench, "boot_a", Change::LastByte);
+    common::copy_tree(&bench.session.join(format!("dump-{}", state.dump)), &folder);
+    let engine = bench.engine();
+    assert_eq!(code(install_form(&engine)), "E_BACKUP");
+    assert!(!folder.join(NAME).exists());
+    assert!(!folder.join("unit").exists());
+    assert!(!bench.session.join("unit").exists());
+    assert!(!view(&engine).can_restore);
+    is_read_again(&bench, &engine, state.dump);
+}
+
+#[test]
+fn an_interrupted_save_drops_an_ambiguous_identity_before_retry_in_place() {
+    let (bench, engine, result) = read_with(&[
+        Plant::Copy("idme_nand", Kind::DamagedTwin, Change::Nothing),
+        Plant::Readdressed("idme_nand"),
+    ]);
+    assert_eq!(code(result), "E_BACKUP");
+    drop(engine);
+    let wrong = changed_identity(&bench);
+    bench.edit_journal(|state| {
+        state.phase = Phase::Save;
+        state.dump = 1;
+        state.problem = None;
+        state.unit = Some(sha(&wrong));
+    });
+    let engine = bench.engine();
+    assert_eq!(code(go(&engine, Go::Retry)), "E_BACKUP");
+    waits_for_a_new_backup(&bench, &engine, "idme_nand");
+    assert_eq!(bench.journal().unit, None);
+    bench.started_normally();
+    go(&engine, Go::Retry).unwrap();
+    saved_from_a_new_dump(&bench, &engine);
+    assert_eq!(bench.journal().unit, Some(sha(&bench.factory("idme_nand"))));
+}
+
+#[test]
+fn an_ambiguous_retry_keeps_the_identity_from_an_earlier_clear_dump() {
+    let (bench, engine, result) = read_with(NEWER_BOOT);
+    assert_eq!(code(result), "E_BACKUP");
+    let unit = Some(sha(&bench.factory("idme_nand")));
+    assert_eq!(bench.journal().unit, unit);
+    bench.started_normally();
+    plant_again(&bench, "idme_nand");
+    assert_eq!(code(go(&engine, Go::Retry)), "E_BACKUP");
+    waits_for_a_new_backup(&bench, &engine, "idme_nand");
+    assert_eq!(bench.journal().unit, unit);
+    drop(engine);
+    let engine = bench.engine();
+    assert_eq!(bench.journal().unit, unit);
+    bench.change_volume("idme_nand", &changed_identity(&bench));
+    bench.started_normally();
+    assert_eq!(code(go(&engine, Go::Retry)), "E_DEVICE");
+    assert!(!bench.sent().contains("flash attach"));
+    bench.nothing_written();
+}
+
+#[test]
 fn a_backup_saved_by_an_earlier_version_is_judged_before_the_second_copy() {
     let bench = saved_by_an_earlier_version(false, "boot_a", Change::LastByte);
     let dump = bench.journal().dump;
@@ -549,17 +622,22 @@ fn a_later_stop_is_not_hidden_by_the_earlier_one() {
     saved_from_a_new_dump(&bench, &engine);
 }
 
-#[test]
-fn another_echo_is_still_refused_after_the_stop() {
-    let (bench, engine, result) = read_with(NEWER_BOOT);
-    assert_eq!(code(result), "E_BACKUP");
-    let unit = bench.journal().unit;
+fn changed_identity(bench: &Bench) -> Vec<u8> {
     let mut identity = bench.factory("idme_nand");
     let at = identity
         .windows(12)
         .position(|window| window == b"020000000001")
         .unwrap();
     identity[at + 11] = b'2';
+    identity
+}
+
+#[test]
+fn another_echo_is_still_refused_after_the_stop() {
+    let (bench, engine, result) = read_with(NEWER_BOOT);
+    assert_eq!(code(result), "E_BACKUP");
+    let unit = bench.journal().unit;
+    let identity = changed_identity(&bench);
     bench.change_volume("idme_nand", &identity);
     bench.started_normally();
     assert_eq!(code(go(&engine, Go::Retry)), "E_DEVICE");

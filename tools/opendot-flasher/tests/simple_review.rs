@@ -1,7 +1,7 @@
 mod copies;
 mod simple_common;
 
-use copies::{Change, Kind, copy, readdress};
+use copies::{Change, Kind, TABLE, copy, readdress};
 use simple_common::common::copy_tree;
 use simple_common::*;
 use std::fs;
@@ -139,6 +139,17 @@ fn with_a_second_copy() -> (Bench, Arc<SimpleEngine>) {
     .unwrap();
     assert_eq!(view(&engine).screen, Screen::Install);
     (bench, engine)
+}
+
+#[test]
+fn an_old_form_with_a_sound_second_copy_still_enables_recovery() {
+    let (bench, engine) = with_a_second_copy();
+    drop(engine);
+    let engine = bench.engine();
+    install_form(&engine).unwrap();
+    assert_eq!(view(&engine).screen, Screen::Done);
+    drop(engine);
+    brought_back_from_the_copy(bench);
 }
 
 #[test]
@@ -682,6 +693,40 @@ fn the_same_echo_whose_identity_moved_is_attached() {
     let (bench, _engine) = identity_elsewhere(None);
     assert!(bench.sent().contains("flash attach"));
     assert!(bench.session.join("later-1/backup/manifest.json").is_file());
+}
+
+fn restore_with_an_ambiguous_table(other: bool) -> (Bench, Arc<SimpleEngine>) {
+    let bench = Bench::at(Phase::VerifyAll);
+    bench.edit_journal(|state| state.nand_start = true);
+    let path = bench.base.join("root/dev/mtd7");
+    let mut flash = fs::read(&path).unwrap();
+    copy(&mut flash, TABLE, Kind::DamagedTwin, Change::Nothing);
+    if other {
+        let volumes = &bench.plan.volumes;
+        let identity = volumes.iter().find(|volume| volume.name == "idme_nand");
+        readdress(&mut flash, identity.unwrap().id);
+    }
+    fs::write(&path, flash).unwrap();
+    let engine = bench.engine();
+    let _ = restore(&engine);
+    assert!(bench.session.join("later-1/backup/manifest.json").is_file());
+    (bench, engine)
+}
+
+#[test]
+fn an_ambiguous_table_cannot_hide_a_different_echo_before_restore() {
+    let (bench, engine) = restore_with_an_ambiguous_table(true);
+    assert!(!bench.sent().contains("flash attach"));
+    assert!(!bench.sent().contains("flash rollback"));
+    assert_eq!(stopped(&engine).0, "E_DEVICE");
+}
+
+#[test]
+fn an_ambiguous_table_allows_the_same_echo_to_finish_restore() {
+    let (bench, engine) = restore_with_an_ambiguous_table(false);
+    assert!(bench.sent().contains("flash attach"));
+    assert_eq!(view(&engine).screen, Screen::Restored);
+    bench.is_factory();
 }
 
 fn double_the_identity(bench: &Bench) {

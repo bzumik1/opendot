@@ -185,6 +185,35 @@ impl Core {
         )
     }
 
+    pub(super) fn discard_uncertain_unit(&mut self, checks: &[String], dump: u32) {
+        if self.journal.unit.is_none() || !checks.iter().any(|name| name == IDME_VOLUME) {
+            return;
+        }
+        for earlier in (1..dump).rev() {
+            let path = self.store().root().join(format!("dump-{earlier}"));
+            if !path.is_dir() {
+                return;
+            }
+            let previous = Store::open_session(&path)
+                .and_then(|store| identify(&self.setup.plan, &store, &mut |_, _| {}));
+            let Ok(identity) = previous else {
+                return;
+            };
+            if !identity.unclear.iter().any(|name| name == IDME_VOLUME)
+                && identity.fingerprint == self.journal.unit
+            {
+                return;
+            }
+        }
+        self.journal.unit = None;
+    }
+
+    fn reject_dump<T>(&mut self, checks: Vec<String>) -> Outcome<T> {
+        self.discard_uncertain_unit(&checks, self.journal.dump);
+        self.new_dump()?;
+        Err(self.uncertain(checks))
+    }
+
     fn certain_map(&mut self, dump: &Store) -> Outcome<UbiMap> {
         let plan = self.setup.plan.clone();
         let manifest = whole_manifest(dump)?;
@@ -195,13 +224,7 @@ impl Core {
                 Ok(map)
             }
             Err(Doubt::Failed(stop)) => Err(stop),
-            Err(Doubt::Unsure(checks)) => {
-                if checks.iter().any(|name| name == IDME_VOLUME) {
-                    self.journal.unit = None;
-                }
-                self.new_dump()?;
-                Err(self.uncertain(checks))
-            }
+            Err(Doubt::Unsure(checks)) => self.reject_dump(checks),
         }
     }
 
@@ -230,8 +253,7 @@ impl Core {
             }
         };
         if !identity.unclear.is_empty() {
-            self.new_dump()?;
-            return Err(self.uncertain(identity.unclear));
+            return self.reject_dump(identity.unclear);
         }
         if !identity.known() {
             self.new_dump()?;
@@ -268,7 +290,7 @@ impl Core {
         if identity.checks.is_empty() || !failed.is_empty() {
             return Err(self.differs(failed));
         }
-        if !identity.unclear.is_empty() {
+        if identity.unclear.iter().any(|name| name == IDME_VOLUME) {
             return Ok(());
         }
         self.same_unit(&identity).map(|_| ())

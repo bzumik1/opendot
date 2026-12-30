@@ -13,7 +13,6 @@ use crate::api::{
 use crate::core::bytes::{nonce, sha};
 use crate::core::engine::placeholder;
 use crate::core::fastboot::Fastboot;
-use crate::core::identify::IDME_VOLUME;
 use crate::core::keys::read_api_key;
 use crate::core::od1::{JobResult, Od1, Tuning};
 use crate::core::plan::Plan;
@@ -300,11 +299,15 @@ impl SimpleEngine {
             && problem.code == "E_BACKUP"
             && !problem.checks.is_empty()
         {
-            if problem.checks.iter().any(|name| name == IDME_VOLUME) {
-                core.journal.unit = None;
-            }
-            if core.journal.phase == Phase::Save {
+            let checks = problem.checks.clone();
+            let phase = core.journal.phase;
+            let next = u32::from(phase == Phase::Read);
+            let dump = core.journal.dump.saturating_sub(next);
+            if phase == Phase::Save {
                 problem.kind = ProblemKind::Retry;
+            }
+            core.discard_uncertain_unit(&checks, dump);
+            if phase == Phase::Save {
                 core.new_dump()?;
             }
         }
