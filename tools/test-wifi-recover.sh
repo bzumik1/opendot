@@ -2980,6 +2980,12 @@ run_until 615 780 15
 check "the complete rows of a cut list are asked for" "$(got 0:1) $(got 1:1) $(got 2:1)" "yes yes no"
 common_checks
 
+return_case turns-on-incomplete-row
+printf '0\tnet0\tany\t\n1\tnet1\tany\t\n2\tnet2\n' > "$T/wpa/networks"
+run_until 615 780 15
+check "a row without all its fields is left alone" "$(got 0:1) $(got 1:1) $(got 2:1)" "yes yes no"
+common_checks
+
 return_case turns-on-changed-flags
 printf '0\tnet0\tany\t[DISABLED]\n1\tnet1\tany\t[TEMP-DISABLED]\n2\tnet2\tany\t\n' > "$T/wpa/networks"
 returned
