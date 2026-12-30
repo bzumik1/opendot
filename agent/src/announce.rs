@@ -111,6 +111,10 @@ impl Default for SoftwareSink {
 }
 
 impl Sink for SoftwareSink {
+    fn started(&mut self) -> bool {
+        self.frames > 0
+    }
+
     fn begin(&mut self, format: Format) {
         self.base = self.end().max(Instant::now());
         self.rate = format.rate;
@@ -766,7 +770,21 @@ impl Playback for Player {
 }
 
 impl Chimer for Player {
-    fn chime(&self, sound: Sound, insist: bool, busy: Option<u64>) -> Result<Started, Declined> {
+    fn hold(&self, revision: u64) -> Option<Instant> {
+        let mut state = self.shared.lock();
+        if revision != state.armed.0 || state.speech() != Speech::None {
+            return None;
+        }
+        let pass = state.armed.1.as_mut()?;
+        let now = Instant::now();
+        if now >= pass.due + INSIST {
+            return None;
+        }
+        pass.held = pass.held.max(now);
+        Some(now)
+    }
+
+    fn chime(&self, sound: Sound, insist: bool, busy: bool) -> Result<Started, Declined> {
         let refused = |speech, reason: &str| Declined {
             speech,
             reason: reason.into(),
@@ -784,16 +802,7 @@ impl Chimer for Player {
             let refused = |reason: &str| refused(speech, reason);
             let alarm = matches!(sound, Sound::Finished(_));
             let overdue = alarm && state.overdue(Instant::now());
-            if let Some(revision) = busy
-                && !overdue
-            {
-                if alarm
-                    && revision == state.armed.0
-                    && speech == Speech::None
-                    && let Some(pass) = &mut state.armed.1
-                {
-                    pass.held = pass.held.max(Instant::now());
-                }
+            if busy && !overdue {
                 return Err(refused("Assist is active"));
             }
             match state.current.as_ref().map(|job| job.part) {
@@ -2639,7 +2648,7 @@ pub(crate) mod tests {
             let h = harness(dead_origin());
             h.plain();
             h.output.set_percent(percent, "test");
-            let started = h.player.chime(Sound::Finished(9), false, None).unwrap();
+            let started = h.player.chime(Sound::Finished(9), false, false).unwrap();
             assert!(h.player.playing());
             let report = settle(&h.player);
             assert_eq!(report.outcome, Outcome::Finished);
@@ -2671,7 +2680,7 @@ pub(crate) mod tests {
         let h = harness(dead_origin());
         h.plain();
         h.output.set_muted(true, "test");
-        h.player.chime(Sound::Finished(9), true, None).unwrap();
+        h.player.chime(Sound::Finished(9), true, false).unwrap();
         assert_eq!(settle(&h.player).outcome, Outcome::Finished);
         assert!(h.samples().iter().all(|sample| *sample == 0));
     }
@@ -2683,7 +2692,7 @@ pub(crate) mod tests {
         for insist in [false, true] {
             assert_eq!(
                 h.player
-                    .chime(Sound::Finished(0), insist, None)
+                    .chime(Sound::Finished(0), insist, false)
                     .map_err(|refusal| refusal.reason),
                 Err("the voice input is open".into())
             );
@@ -2704,12 +2713,12 @@ pub(crate) mod tests {
         h.first_block.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(
             h.player
-                .chime(Sound::Finished(0), false, None)
+                .chime(Sound::Finished(0), false, false)
                 .map_err(|refusal| refusal.reason),
             Err("the output is in use".into())
         );
         assert_eq!(spoken.played(), None);
-        h.player.chime(Sound::Finished(0), true, None).unwrap();
+        h.player.chime(Sound::Finished(0), true, false).unwrap();
         assert!(!played(&spoken));
         assert_eq!(settle(&h.player).outcome, Outcome::Finished);
         drop(hold);
@@ -2720,7 +2729,7 @@ pub(crate) mod tests {
         let (script, hold) = held(constant(10_000, 48_000));
         let h = harness(script.addr);
         h.plain();
-        let sound = h.player.chime(Sound::Finished(9), false, None).unwrap();
+        let sound = h.player.chime(Sound::Finished(9), false, false).unwrap();
         h.first_block.recv_timeout(Duration::from_secs(2)).unwrap();
         h.player.silence(sound.id + 1);
         assert!(h.player.playing());
@@ -2745,7 +2754,7 @@ pub(crate) mod tests {
     fn a_closed_player_refuses_the_timer_sound() {
         let h = harness(dead_origin());
         h.player.close();
-        assert!(h.player.chime(Sound::Finished(0), true, None).is_err());
+        assert!(h.player.chime(Sound::Finished(0), true, false).is_err());
     }
 
     #[test]

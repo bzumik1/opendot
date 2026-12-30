@@ -945,9 +945,17 @@ impl Voice {
         inner.phase != Phase::Idle || inner.responding
     }
 
-    pub fn commanding(&self) -> bool {
+    pub fn commanding(
+        &self,
+        player: &dyn timers::Chimer,
+        revision: u64,
+    ) -> (bool, Option<Instant>) {
         let inner = self.lock();
-        inner.reserved() || matches!(inner.phase, Phase::AwaitingEnd { .. })
+        if inner.reserved() || matches!(inner.phase, Phase::AwaitingEnd { .. }) {
+            (true, player.hold(revision))
+        } else {
+            (false, None)
+        }
     }
 
     fn dismiss(&self, by: Dismissal) -> bool {
@@ -2776,7 +2784,12 @@ pub(crate) mod tests {
             inner.phase = phase;
             inner.responding = true;
             drop(inner);
-            assert_eq!(voice.commanding(), live, "{}", phase.name());
+            assert_eq!(
+                voice.commanding(&timers::tests::FakeChimer::default(), 0).0,
+                live,
+                "{}",
+                phase.name()
+            );
             assert!(voice.occupied());
         }
     }

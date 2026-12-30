@@ -811,7 +811,7 @@ fn keep_timers(
     let timers = timers::Timers::start(timers::Parts {
         chimer,
         busy: Box::new(move || assist.occupied()),
-        command: Box::new(move || commands.commanding()),
+        command: Box::new(move |player, revision| commands.commanding(player, revision)),
         store,
         limit: timers::RING_LIMIT,
     })?;

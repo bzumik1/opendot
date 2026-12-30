@@ -514,6 +514,10 @@ impl Drop for Ringing {
 }
 
 fn idle(source: &Source) -> Ringing {
+    observed_gap(source, || {})
+}
+
+fn observed_gap(source: &Source, after: impl Fn() + Send + Sync + 'static) -> Ringing {
     let ear = Arc::new(Ear::default());
     let rig = rig_with(
         &[source],
@@ -525,7 +529,11 @@ fn idle(source: &Source) -> Ringing {
     let timers = Timers::start(Parts {
         chimer: Some(Arc::clone(&rig.player) as Arc<dyn Chimer>),
         busy: Box::new(move || assist.occupied()),
-        command: Box::new(move || commands.commanding()),
+        command: Box::new(move |player, revision| {
+            let result = commands.commanding(player, revision);
+            after();
+            result
+        }),
         store: None,
         limit: RING_LIMIT,
     })
@@ -701,7 +709,7 @@ fn the_dismiss_button_of_home_assistant_stops_the_alarm_and_not_the_speech() {
 
 fn protect_a_melody(rig: &Rig) {
     rig.speakers.change(|heard| heard.hold_write = Some(1));
-    Chimer::chime(&*rig.player, timers::Sound::Finished(0), true, None).unwrap();
+    Chimer::chime(&*rig.player, timers::Sound::Finished(0), true, false).unwrap();
     rig.speakers.wait(|heard| heard.writes == 1);
 }
 
@@ -874,4 +882,64 @@ mod action {
             ));
         }
     }
+}
+
+fn between_checks(age: u64, delay: Option<u64>) {
+    let source = silent();
+    let (observed, ready) = mpsc::channel();
+    let (resume, next) = mpsc::channel();
+    let once = Mutex::new(Some(next));
+    let mut ringing = observed_gap(&source, move || {
+        if let Some(next) = once.lock().unwrap().take() {
+            let _ = observed.send(Instant::now());
+            let _ = next.recv_timeout(WAIT);
+        }
+    });
+    asked(&ringing.rig.voice, &mut ringing.rig.client);
+    timers::tests::finish_ago(&ringing.timers, Duration::from_millis(age));
+    let seen = ready.recv_timeout(WAIT).unwrap();
+    tts_end(&mut ringing.rig.client, "url", source.url().as_bytes());
+    event(&mut ringing.rig.client, EVENT_RUN_END);
+    source.asked();
+    if delay == Some(0) {
+        source.sound();
+        let report = ringing.rig.client.expect(RESPONSE_FINISHED);
+        resume.send(()).unwrap();
+        assert_eq!(report, [8, 1]);
+        return;
+    }
+    resume.send(()).unwrap();
+    if let Some(delay) = delay {
+        thread::sleep(Duration::from_millis(delay));
+        source.sound();
+    }
+    let report = ringing.rig.client.expect(RESPONSE_FINISHED);
+    if delay.is_some() {
+        assert_eq!(report, [8, 1]);
+    } else {
+        assert!(report.is_empty());
+        let wait = ringing.ear.melody(0) - seen;
+        eprintln!("observed command to melody: {wait:?}");
+        assert!((Duration::from_millis(1950)..=Duration::from_millis(2500)).contains(&wait));
+    }
+}
+
+#[test]
+fn command_gap_before_the_original_deadline() {
+    between_checks(1500, Some(900));
+}
+
+#[test]
+fn command_gap_after_the_original_deadline() {
+    between_checks(2500, Some(200));
+}
+
+#[test]
+fn command_gap_output_starts_before_chime() {
+    between_checks(3000, Some(0));
+}
+
+#[test]
+fn command_gap_the_wait_ends_two_seconds_after_observation() {
+    between_checks(2500, None);
 }
