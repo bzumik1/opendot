@@ -1028,12 +1028,14 @@ remember_quick() {
 quick_held() {
 	held || return 1
 	if [ "$state" = COMPLETED ]; then
-		[ "$names_active" != 1 ] || names_pending=1
+		if [ "$names_pending" != 1 ]; then
+			[ "$names_active" != 1 ] || names_pending=1
+			names_want=
+			names_done=
+			names_failed=
+		fi
 		names_active=0
 		names_for=unsure
-		names_want=
-		names_done=
-		names_failed=
 		remember_quick
 	elif [ "$fresh" = 1 ]; then
 		remember_quick
@@ -1045,6 +1047,7 @@ quick_names() {
 	joined=
 	current=
 	flag=
+	flag_read=0
 	quick_held && return 0
 	listed=$(wpa list_networks) || listed=
 	rows=${listed#*"
@@ -1054,15 +1057,20 @@ quick_names() {
 	if [ "$state" = COMPLETED ]; then
 		case "$network" in "" | *[!0-9]*) joined=unknown; flag=unknown ;; *) joined=$network ;; esac
 		current=$(current_name)
+	fi
+	if [ "$names_pending" = 1 ]; then
+		goal=quiet-$offset
+		[ -z "$joined" ] || flag=unknown
+	elif [ -n "$joined" ]; then
 		goal=quick-$offset-$joined
 		if [ -z "$flag" ] && [ "$names_want" != "$goal" ]; then
 			quick_held && return 0
+			flag_read=1
 			flag=$(wpa get_network "$joined" scan_ssid) || flag=unknown
 			case "$flag" in 0 | 1) ;; *) flag=unknown ;; esac
 		fi
 	else
 		goal=lost-$offset
-		[ "$names_pending" != 1 ] || goal=quiet-$offset
 	fi
 	plan=$(quick_plan) || return 0
 	quick_held && return 0
@@ -1071,7 +1079,7 @@ quick_names() {
 	if [ "$names_skip" != "$1" ]; then
 		names_skip=$1
 		names_for=unsure
-		names_want=
+		[ "$names_pending" = 1 ] || names_want=
 	fi
 	if [ "$2" != ok ]; then
 		names_for=unsure
@@ -1099,7 +1107,7 @@ quick_names() {
 		[ "$names_pending" = 1 ] || names_active=1
 	fi
 	names_begin "$goal" || return 0
-	[ -z "$flag" ] || [ $(($(uptime_now) - names_began)) -lt "$NAMES_BUDGET" ] || return 0
+	[ "$flag_read" = 0 ] || [ $(($(uptime_now) - names_began)) -lt "$NAMES_BUDGET" ] || return 0
 	set_names 1 $mine && set_names 0 $others
 	quick_held && return 0
 	names_end "$goal" $mine $others

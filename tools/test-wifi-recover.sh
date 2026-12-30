@@ -57,7 +57,7 @@ echo "wpa_cli \$*" >> "\$T/calls"
 [ -e "\$T/wpa/status_silent" ] && [ "\$1" = status ] && exit 1
 case "\$1" in
 status) ssid=TestNet-Example; [ ! -e "\$T/wpa/ssid" ] || ssid=\$(cat "\$T/wpa/ssid"); printf 'bssid=00:11:22:33:44:55\n'; [ -e "\$T/wpa/no_ssid" ] || printf 'ssid=%s\n' "\$ssid"; printf 'wpa_state=%s\nip_address=192.0.2.10\naddress=02:00:00:00:00:01\n' "\$(cat "\$T/wpa/state")"; [ ! -e "\$T/wpa/id" ] || echo "id=\$(cat "\$T/wpa/id")" ;;
-get_network) cat "\$T/wpa/flag" ;;
+get_network) [ ! -e "\$T/wpa/slow_get" ] || { read -r up idle < "\$T/proc/uptime"; echo "\$((\${up%.*} + 6)).42 \$idle" > "\$T/proc/uptime"; }; cat "\$T/wpa/flag" ;;
 set_network) [ ! -e "\$T/wpa/slow_set" ] || { read -r up idle < "\$T/proc/uptime"; echo "\$((\${up%.*} + 3)).42 \$idle" > "\$T/proc/uptime"; }; [ ! -e "\$T/wpa/watch" ] || sed -n 's/^names_for=//p' "\$T/run/recover.state" >> "\$T/wpa/seen_for"; case "\$(cat "\$T/wpa/set_\$2" 2> /dev/null)" in FAIL) echo FAIL ;; SILENT) exit 1 ;; SLOWSILENT) read -r up idle < "\$T/proc/uptime"; echo "\$((\${up%.*} + 10)).42 \$idle" > "\$T/proc/uptime"; exit 1 ;; *) echo "\$4" > "\$T/wpa/live_\$2"; echo OK ;; esac ;;
 scan_results) printf 'bssid / frequency / signal level / flags / ssid\n'; cat "\$T/wpa/scan" 2> /dev/null ;;
 list_networks) [ ! -e "\$T/wpa/hold_list" ] || touch "\$T/run/recover-hold"; [ ! -e "\$T/wpa/slow_list" ] || { read -r up idle < "\$T/proc/uptime"; echo "\$((\${up%.*} + 6)).42 \$idle" > "\$T/proc/uptime"; }; [ -e "\$T/wpa/list_fails" ] && echo FAIL && exit 0; printf 'network id / ssid / bssid / flags\n'; cat "\$T/wpa/networks" ;;
@@ -2738,6 +2738,93 @@ quick_loss() {
 	sed 's/\[CURRENT\]//g' "$T/wpa/networks" > "$T/lost"
 	mv "$T/lost" "$T/wpa/networks"
 }
+
+for cleanup in alternating switching steady fast shifted held restarted refused; do
+	quick_case "quick-cleanup-$cleanup" 3 "0 1 2" 3
+	at 585
+	quick_loss
+	run_until 600 720 15
+	check "B and C start on" "$(sent)" "1:1 2:1"
+	forget_calls
+	touch "$T/run/recover-hold"
+	quick_join 2 1
+	at 735
+	check "the held check reads only status" "$(grep '^wpa_cli ' "$T/calls")" "wpa_cli status"
+	rm "$T/run/recover-hold"
+	forget_calls
+	[ "$cleanup" = fast ] || touch "$T/wpa/slow_list"
+	case "$cleanup" in
+	switching) touch "$T/wpa/slow_get"; quick_join 0 ;;
+	steady) quick_join 0 ;;
+	refused) echo FAIL > "$T/wpa/set_1"; quick_loss ;;
+	*) quick_loss ;;
+	esac
+	at 775
+	if [ "$cleanup" = fast ]; then
+		check "fast cleanup finishes in one check" "$(sent)" "1:0 2:0"
+	else
+		check "a slow list still allows one write" "$(sent)" "1:0"
+	fi
+	case "$cleanup" in
+	shifted)
+		printf '3\tnet0\tany\t\n4\tnet1\tany\t\n' > "$T/wpa/networks"
+		at 815
+		check "a partial list does not authorize either mapping" "$(sent)" "1:0"
+		names_renumbered networks
+		quick_join 3
+		at 855
+		quick_loss
+		at 895
+		check "a new offset starts over with only new ids" "$(sent)" "1:0 4:0 5:0"
+		;;
+	restarted)
+		mkdir -p "$T/proc/101"
+		echo wpa_supplicant > "$T/proc/101/comm"
+		echo 101 > "$T/run/wpa_supplicant.pid"
+		at 815
+		at 855
+		check "a new supplicant restarts the pass" "$(sent)" "1:0 1:0 2:0"
+		;;
+	held)
+		forget_calls
+		touch "$T/run/recover-hold"
+		quick_join 1
+		at 815
+		check "a second hold only reads status" "$(grep '^wpa_cli ' "$T/calls")" "wpa_cli status"
+		rm "$T/run/recover-hold"
+		quick_loss
+		at 855
+		check "cleanup resumes with C" "$(sent)" "2:0"
+		;;
+	refused)
+		rm "$T/wpa/set_1"
+		quick_join 0
+		at 815
+		check "a refusal does not block C" "$(sent)" "1:0 2:0"
+		check "a failed pass stays pending" "$(state_value names_pending)" 1
+		quick_loss
+		at 855
+		quick_join 0
+		at 895
+		check "both are retried in the next pass" "$(sent)" "1:0 2:0 1:0 2:0"
+		;;
+	*)
+		if [ "$cleanup" = switching ]; then quick_join 1; else quick_join 0; fi
+		at 815
+		check "two valid checks finish cleanup" "$(sent)" "1:0 2:0"
+		check "both searches are off" "$(cat "$T/wpa/live_1" "$T/wpa/live_2" | tr -d '\n')" "00"
+		;;
+	esac
+	[ "$cleanup" = fast ] || check "cleanup needs no flag read" "$(count '^wpa_cli get_network')" 0
+	check "cleanup finished" "$(state_value names_pending)" 0
+	if [ "$cleanup" = switching ]; then
+		forget_calls
+		quick_loss
+		run_until 855 975 40
+		check "B seen during cleanup and C seen under hold stay excluded" "$(got 1:1) $(got 2:1)" "no no"
+	fi
+	common_checks
+done
 
 quick_case quick-visible-under-hold 3 "0 1 2" 3
 at 600
