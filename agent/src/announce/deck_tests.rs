@@ -638,16 +638,16 @@ fn only_a_finished_timer_interrupts_media_and_the_media_goes_on_after_it() {
     for sound in [Sound::Ack, Sound::Started, Sound::Cancelled] {
         assert_eq!(
             rig.player
-                .chime(sound, false, false)
+                .chime(sound, false, None)
                 .map_err(|refusal| refusal.reason),
             Err("the output is in use".into())
         );
     }
-    rig.player.chime(Sound::Finished(0), false, false).unwrap();
+    rig.player.chime(Sound::Finished(0), false, None).unwrap();
     assert_eq!(rig.activity(), Activity::Playing);
     assert_eq!(
         rig.player
-            .chime(Sound::Finished(0), true, false)
+            .chime(Sound::Finished(0), true, None)
             .map_err(|refusal| refusal.reason),
         Err("another sound is playing".into())
     );
@@ -670,7 +670,7 @@ fn a_timer_cue_plays_over_paused_media_and_leaves_it_paused() {
     rig.player.transport(Transport::Pause);
     rig.wait("quiet", |rig| rig.player.quiet());
     let count = rig.booth.takes().len();
-    rig.player.chime(Sound::Started, false, false).unwrap();
+    rig.player.chime(Sound::Started, false, None).unwrap();
     rig.wait("quiet", |rig| rig.player.quiet());
     assert_eq!(rig.booth.takes().len(), count + 1);
     rig.silent(Duration::from_millis(150));
@@ -1035,7 +1035,7 @@ fn an_alarm_that_nobody_dismisses_ends_playing_music_and_keeps_paused_music() {
         let mut rings = 0;
         while rings < 3 || started.elapsed() < pace.hold * 2 {
             rings += 1;
-            let ring = rig.player.chime(Sound::Finished(0), false, false).unwrap();
+            let ring = rig.player.chime(Sound::Finished(0), false, None).unwrap();
             thread::sleep(Duration::from_millis(300));
             rig.player.silence(ring.id);
             rig.wait("the end of a ring", |rig| {

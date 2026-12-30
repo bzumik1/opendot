@@ -105,6 +105,7 @@ In detail:
 
 Known limits:
 
+- If the first alarm check is late, the 2 s start when the timer ended, or at the last unmute if later. A live command that the check sees still holds the alarm. A command that ended before that first check can lose its answer. For example, the timer ends at 10 s, the command ends at 12.5 s, the answer starts at 12.8 s and the first check at 13 s cuts it. This also applies when timers are enabled by hand in `/etc/opendot/satellite.args`. Before any image enables `--timers`, the change that takes the output only with the first sound must record when each hold actually ended and keep that answer.
 - Speech that needs more than about 2 s for its first sound loses to a due alarm: it is not heard, and an announcement or answer is reported as not played.
 - After a command the alarm can start up to 2.5 s after the command's last step.
 - A message, also a very short one, that is still silent when an overdue alarm starts, or that arrives before that alarm is heard, is not played. Home Assistant gets "not played" for an announcement or an answer.

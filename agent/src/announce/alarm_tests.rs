@@ -244,7 +244,7 @@ impl Record {
 struct Recording(Arc<Player>, Arc<Record>);
 
 impl Chimer for Recording {
-    fn chime(&self, sound: Sound, insist: bool, busy: bool) -> Result<Started, Declined> {
+    fn chime(&self, sound: Sound, insist: bool, busy: Option<u64>) -> Result<Started, Declined> {
         let asked = Instant::now();
         let done = self.0.chime(sound, insist, busy);
         if done.is_ok()
@@ -1335,7 +1335,7 @@ fn protected(alarm: &Alarm, insist: bool, held: Duration, due: Duration) {
     alarm.door(false);
     alarm
         .player
-        .chime(Sound::Finished(0), insist, false)
+        .chime(Sound::Finished(0), insist, None)
         .unwrap();
     alarm.at_door(1);
 }
@@ -1700,7 +1700,7 @@ fn a_pass_that_was_overdue_when_the_speech_began_takes_the_output() {
     pause(400);
     let chime = |revision, due| {
         alarm.player.arm(revision, Some(Pass { due, held: due }));
-        alarm.player.chime(Sound::Finished(0), false, false)
+        alarm.player.chime(Sound::Finished(0), false, None)
     };
     let after = chime(1, Instant::now());
     assert_eq!(
@@ -1709,6 +1709,100 @@ fn a_pass_that_was_overdue_when_the_speech_began_takes_the_output() {
     );
     let before = chime(2, began - Duration::from_secs(1));
     assert!(before.is_ok(), "{before:?}");
+}
+
+fn late_first_check(accepted_ms: u64, began_ms: u64) {
+    let source = engine(Duration::ZERO, 10_000);
+    let alarm = a_bare_player(&source);
+    let (mut wake, waker) = std::os::unix::net::UnixStream::pair().unwrap();
+    wake.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let ticket = Ticket::new(Arc::new(waker));
+    let id = alarm
+        .player
+        .speak(&[&url_of(source.addr)], Order::now(), ticket.completion())
+        .unwrap();
+    timers::tests::wait("speech playing", || {
+        alarm.player.shared.lock().audible.is_some()
+    });
+    assert_eq!(alarm.player.hearing(), None);
+    let origin = Instant::now() - Duration::from_secs(13);
+    {
+        let mut state = alarm.player.shared.lock();
+        assert_eq!(state.audible.unwrap().0, id);
+        state.hushed = Some(origin + Duration::from_millis(accepted_ms));
+        state.audible = Some((id, origin + Duration::from_millis(began_ms)));
+    }
+    let pass = timers::tests::late_first_pass(origin);
+    alarm.player.arm(1, Some(pass));
+    alarm.player.chime(Sound::Finished(0), false, None).unwrap();
+    alarm.ear.melody(0);
+    assert_eq!(alarm.player.hearing(), None);
+    timers::tests::wait("speech replaced", || ticket.played().is_some());
+    assert_eq!(ticket.played(), Some(false));
+    let last_write = *alarm.ear.speech.lock().unwrap();
+    alarm.microphone(true);
+    tests::wait_quiet(&alarm.player);
+    assert_eq!(*alarm.ear.speech.lock().unwrap(), last_write);
+    assert_eq!(ticket.played(), Some(false));
+    assert_eq!(
+        alarm
+            .player
+            .chime(Sound::Finished(1), true, None)
+            .unwrap_err()
+            .speech,
+        Speech::Input
+    );
+    drop(ticket);
+    let mut reports = Vec::new();
+    wake.read_to_end(&mut reports).unwrap();
+    assert_eq!(reports, [0]);
+}
+
+#[test]
+fn speech_after_the_first_deadline_loses_even_if_the_check_is_late() {
+    late_first_check(10_000, 12_100);
+}
+
+#[test]
+fn known_limit_an_answer_after_a_command_that_ended_before_the_first_check_is_cut() {
+    late_first_check(12_500, 12_800);
+}
+
+#[test]
+fn a_command_seen_at_the_first_check_protects_the_answer_before_rearming() {
+    let source = engine(Duration::ZERO, 300);
+    let alarm = a_bare_player(&source);
+    let pass = timers::tests::late_first_pass(Instant::now() - Duration::from_secs(13));
+    alarm.player.arm(1, Some(pass));
+    let refusal = alarm
+        .player
+        .chime(Sound::Finished(0), false, Some(1))
+        .unwrap_err();
+    assert_eq!(refusal.speech, Speech::None);
+    let held = alarm.player.shared.lock().armed.1.unwrap();
+    assert_eq!(held.due, pass.due);
+    assert!(held.overdue(Duration::from_secs(5), held.held));
+    assert!(held.overdue(Duration::ZERO, pass.due + INSIST));
+    let ticket = say(&alarm, source.addr);
+    tests::wait_quiet(&alarm.player);
+    assert_eq!(ticket.played(), Some(true));
+}
+
+#[test]
+fn a_late_command_refusal_cannot_change_a_newer_pass_or_a_dismissal() {
+    let alarm = Alarm::new(Vec::new(), patient());
+    alarm.timers.close();
+    let pass = timers::tests::late_first_pass(Instant::now() - Duration::from_secs(13));
+    for (revision, current) in [(2, Some(pass)), (3, None)] {
+        alarm.player.arm(revision, current);
+        assert!(
+            alarm
+                .player
+                .chime(Sound::Finished(0), false, Some(1))
+                .is_err()
+        );
+        assert_eq!(alarm.player.shared.lock().armed, (revision, current));
+    }
 }
 
 fn spoken(alarm: &Alarm) {
@@ -1759,7 +1853,7 @@ fn a_clip_shorter_than_the_start_of_the_output_counts_at_its_end() {
             held: now,
         }),
     );
-    let declined = alarm.player.chime(Sound::Finished(0), false, false);
+    let declined = alarm.player.chime(Sound::Finished(0), false, None);
     alarm.ear.draining.store(false, Ordering::SeqCst);
     assert_eq!(
         declined.map_err(|declined| declined.speech),
@@ -1797,7 +1891,7 @@ fn a_pass_that_was_only_due_when_the_speech_began_waits_for_it() {
             held: Instant::now(),
         }),
     );
-    let declined = alarm.player.chime(Sound::Finished(0), false, false);
+    let declined = alarm.player.chime(Sound::Finished(0), false, None);
     assert_eq!(
         declined.map_err(|declined| declined.speech),
         Err(Speech::Sounding)
