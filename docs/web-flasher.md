@@ -129,7 +129,7 @@ Chrome has a setting that lets one web address use one kind of USB serial device
 | `SerialAllowUsbDevicesForUrls` → `devices` | vendor 3725, product 8192, which is `0e8d:2000` | the port that BL2 shows at power-on. This is MediaTek's general number for its loader, and phones use it too. The file does not name one Echo |
 | `PayloadScope` | `User` | only the person who installs it, not the whole Mac |
 | `PayloadRemovalDisallowed` | `false` | the person can delete it at any time |
-| [`DurationUntilRemoval`](https://developer.apple.com/documentation/devicemanagement/toplevel) | a number of seconds; 3 days are planned | asks macOS to delete the file after this time. Not seen working yet, so delete it yourself when you are done |
+| [`DurationUntilRemoval`](https://developer.apple.com/documentation/devicemanagement/toplevel) | a number of seconds; 3 days are planned | asks macOS to delete the file after this time. Seen working [once, with 2 hours](#what-was-measured), so still delete it yourself when you are done |
 
 The file holds this one setting and no program. The core of it:
 
@@ -180,6 +180,7 @@ Open **System Settings**, **General**, **Device Management**, choose the profile
 | Echo then stayed on USB for | 98.8 s in all | 152.2 s in all | 362.6 s in all |
 
 - All six starts were caught without a click in Chrome, after 0.24 to 0.40 s.
+- The test file had a limit of 2 hours. macOS deleted it by itself: it disappeared from the list of profiles and from the Chrome policies on that Mac. This was one file on one Mac.
 - The smallest margin was 0.14 s: a greeting complete after 0.63 s, against the 0.76 s for which the port stayed at least when nothing answered it.
 - The greeting is four bytes and carries no image. What BL2 does afterwards is described in [mainline U-Boot](mainline-uboot.md#37-phase-1-usb-build-as-implemented).
 - The page must call `navigator.serial.getPorts()` once before it asks for the plug. Chrome reports a new port only to a page that has done so; an earlier test page without that call missed a start.
@@ -192,7 +193,7 @@ Open **System Settings**, **General**, **Device Management**, choose the profile
 - The contact after a restart that the page starts itself. All starts here were cold ones.
 - Whether the Echo starts normally after an interrupted greeting and a power cut.
 - Another Echo, another Mac, another version of macOS or Chrome, a busy computer. Three starts say nothing about the slowest case.
-- That macOS deletes the file by itself after the set time, and what happens to an open connection when it does.
+- That macOS also deletes the file after 3 days, or when the Mac sleeps or is off at that moment. When a running Chrome stops using the setting, and what happens to an open connection then.
 - Whether people without technical knowledge manage the steps.
 - Microsoft Edge, which has the same setting but reads it from its own place (`com.microsoft.Edge`), and Chrome on Linux, where the setting is a file that needs the administrator.
 
