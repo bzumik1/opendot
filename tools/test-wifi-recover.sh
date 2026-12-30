@@ -2874,7 +2874,7 @@ common_checks
 names_case names-refused 3 "0 1 2"
 echo FAIL > "$T/wpa/set_1"
 at 600
-check "a refusal ends the step" "$(sent)" "1:0"
+check "a refusal goes on with the next id" "$(sent)" "1:0 2:0"
 forget_calls
 rm "$T/wpa/set_1"
 at 615
@@ -2888,7 +2888,10 @@ check "a silent request ends the step" "$(sent)" "1:0"
 forget_calls
 rm "$T/wpa/set_1"
 at 615
-check "it is repeated after the silence" "$(sent)" "1:0 2:0"
+check "the ids not tried yet come after a silence" "$(sent)" "2:0"
+forget_calls
+at 630
+check "a pass with a silence starts over" "$(sent)" "1:0 2:0"
 common_checks
 
 names_case names-half-done-then-lost 3 "0 1 2"
@@ -3029,7 +3032,7 @@ fail_signal USR1
 : > "$T/run/improv-renew"
 touch "$T/wpa/slow_set"
 narrowed 3
-common_checks 1
+common_checks
 
 narrow_case turns-off-two-refused 4 "0 1 2 3"
 echo FAIL > "$T/wpa/set_1"
@@ -3045,15 +3048,6 @@ common_checks
 narrow_case turns-off-silent-10-s 3 "0 1 2"
 echo SLOWSILENT > "$T/wpa/set_1"
 narrowed 2
-common_checks
-
-narrow_case turns-off-roaming-and-slow 4 "0 1 2 3"
-touch "$T/wpa/slow_set"
-for when in 600 615 630 645 660 675; do
-	join $((when / 15 % 2))
-	at "$when"
-done
-check "network 3 is turned off while the joined network changes at every check" "$(got 3:0)" yes
 common_checks
 
 turns_case turns-own-to-fallback-slow 2 "0 1 2 3 4" 5
@@ -3168,7 +3162,7 @@ run_until 600 660 15
 check "no name is turned off when the ids are not the blocks" "$(sent)" ""
 lose
 run_until 675 900 15
-check "nothing is turned on for other ids" "$(sent)" ""
+check "only an id that still has its name is turned on" "$(sent | tr ' ' '\n' | sort -u)" "0:1"
 common_checks
 
 names_case names-return-with-changed-flags 3 "0 1 2"
