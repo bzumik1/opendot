@@ -60,6 +60,7 @@ set_mac() {
 
 build_conf() {
 	new=$RUN_CONF.$$
+	rm -f "$PROBE_IDS" || return 1
 	(
 		umask 077
 		{
@@ -84,8 +85,8 @@ build_conf() {
 				block && /^[[:space:]]*\}/ {
 					if (FILENAME != kept || !drop) {
 						if (FILENAME == kept) printf "%s\tpriority=%d\n", held, lowest - 1
-						if (probe != "" && !named && (probe != "own" || FILENAME != kept)) {
-							print "\tscan_ssid=1"
+						if (!named && (probe != "own" || FILENAME != kept)) {
+							if (probe != "") print "\tscan_ssid=1"
 							print count + 0 > ids
 						}
 						print
@@ -139,6 +140,12 @@ EOF
 	case $seen in
 	"") link=unknown ;;
 	COMPLETED)
+		if [ -z "$probed" ]; then
+			case $id in
+			"" | *[!0-9]*) quick=unknown ;;
+			*) case "$quick-" in *"-$id-"*) ;; *) quick="$quick-$id" ;; esac ;;
+			esac
+		fi
 		link=own
 		[ -z "$kept" ] || [ "${id:-0}" -lt "$own" ] || link=fallback
 		;;
@@ -235,13 +242,15 @@ write_names() {
 		[ -n "$written" ] &&
 		echo "sum=$written" &&
 		echo "own=$own" &&
-		echo "ids=$added"
+		echo "ids=$added" &&
+		echo "quick=${quick:-probe}" &&
+		{ [ -z "${quick:-}" ] || echo "generation=$generation"; }
 	} > "$NAMES.new" && mv "$NAMES.new" "$NAMES" || rm -f "$NAMES.new"
 }
 
 probe() {
 	probed=1
-	rm -f "$PROBE_IDS"
+	quick=
 	build_conf "$kept" "$1" && [ -f "$PROBE_IDS" ] || return 1
 	written=$(checksum)
 	log "no configured network after $PROBE_SECONDS s; searching for hidden ones by name"
@@ -335,10 +344,12 @@ wait_for() {
 
 connect() {
 	wait_for 60 test -d "/sys/class/net/$IFACE" || { log "no $IFACE after 60 s"; return 1; }
+	generation=$since
 	set_mac
 	: > "$ADDRESS_SET"
 	kept=
 	probed=
+	quick=
 	todo=
 	failed=
 	scanned=
@@ -381,6 +392,10 @@ connect() {
 	[ -z "$kept" ] || [ -n "$probed" ] || [ "$own" -eq 0 ] || wait_for "$PROBE_SECONDS" own_joined || {
 		probe_after && { wait_for "$MOVE_SECONDS" search_own || give_up; }
 	}
+	if [ -z "$probed" ] && [ -n "$quick" ] && [ -f "$PROBE_IDS" ]; then
+		added=$(tr '\n' ' ' < "$PROBE_IDS")
+		added=${added% }
+	fi
 	[ -z "$added" ] || ! file_ours || write_names
 }
 

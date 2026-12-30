@@ -423,7 +423,7 @@ The rootfs binding tests take `WIFI_AGENT` pointing to a native agent build and 
 
 ## Before Improv enters a released image
 
-The [recovery service](wifi-recovery.md#names-after-the-connection) turns names off only while the ids of `list_networks` are the positions of the blocks. `wpa_supplicant` 2.11 goes on numbering after `RECONFIGURE`, so every name then stays on until a restart. Before Improv enters a released image, ids have to be mapped by position, with these limits:
+When startup added searches by name, the [recovery service](wifi-recovery.md#names-after-the-connection) turns them off only while the ids of `list_networks` are the positions of the blocks. The separate handling of a quick start does not cover this case. `wpa_supplicant` 2.11 goes on numbering after `RECONFIGURE`, so every name then stays on until a restart. Before Improv enters a released image, ids have to be mapped by position, with these limits:
 
 - the complete list equals the runtime file in count, ordered SSIDs and disabled flags;
 - one common nonnegative offset applies to all rows, and the current id and the recorded positions are translated through it;
