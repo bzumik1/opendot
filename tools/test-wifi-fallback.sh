@@ -587,6 +587,7 @@ EOF
 
 	record_tests "$awk_dir" "$awk_name"
 	search_tests "$awk_dir" "$awk_name"
+	early_lease_tests "$awk_dir" "$awk_name"
 }
 
 recorded() {
@@ -624,6 +625,59 @@ lasted() {
 	asked "$1" > /dev/null
 	read -r last _ < "$WORK/conf/uptime"
 	echo $((${last%.*} - ${first%.*}))
+}
+
+early_lease_tests() {
+	wifi_case
+	printf 'network={\n\tssid="new"\n}\n' > "$main"
+	printf 'network={\n\tssid="old"\n}\n' > "$kept"
+	mkdir -p "$WORK/conf/conf-proc"
+	echo udhcpc > "$WORK/conf/conf-proc/4242"
+	echo 4242 > "$WORK/conf/run/udhcpc.pid"
+	printf 'id=1\nssid=old\nwpa_state=COMPLETED\n' > "$WORK/conf/old"
+	printf 'id=0\nssid=new\nwpa_state=COMPLETED\n' > "$WORK/conf/own"
+	for delay in 0 10 400 790 800 810; do
+		cp "$WORK/conf/old" "$WORK/conf/status"
+		: > "$WORK/conf/holding"
+		if [ "$delay" = 0 ]; then
+			cp "$WORK/conf/own" "$WORK/conf/after-dhcp"
+		else
+			ending "$delay" "cp '$WORK/conf/own' '$WORK/conf/status'"
+		fi
+		requested=$(asked "$1")
+		check "$2: one renewal for a move at $delay cs" "$(printf '%s\n' "$requested" | grep -c '^kill -USR1 4242$')" 1
+		check "$2: the renewal at $delay cs holds the lock" "$(grep '^killed' "$WORK/conf/holding")" "killed held"
+		[ "$delay" -gt 800 ] || check "$2: no search for an early move at $delay cs" "$requested" "kill -USR1 4242"
+	done
+	rm "$WORK/conf/holding"
+	check "$2: staying on the configured network needs no renewal" "$(asked "$1")" ""
+
+	for cause in reverted silent missing duplicate changed trial publish unknown same stale; do
+		cp "$WORK/conf/old" "$WORK/conf/status"
+		cp "$WORK/conf/own" "$WORK/conf/after-dhcp"
+		case "$cause" in
+		reverted) cp "$WORK/conf/old" "$WORK/conf/locked" ;;
+		silent) : > "$WORK/conf/locked" ;;
+		missing) printf 'ssid=new\nwpa_state=COMPLETED\n' > "$WORK/conf/locked" ;;
+		duplicate) cat "$WORK/conf/own" "$WORK/conf/own" > "$WORK/conf/locked" ;;
+		changed) echo changed > "$WORK/conf/replaced" ;;
+		trial) touch "$WORK/conf/run/improv-restore" ;;
+		publish) touch "$WORK/conf/run/improv-publish" ;;
+		unknown) printf 'id=2\nssid=other\nwpa_state=COMPLETED\n' > "$WORK/conf/status" ;;
+		same) printf 'id=1\nssid=new\nwpa_state=COMPLETED\n' > "$WORK/conf/status" ;;
+		stale) echo other > "$WORK/conf/conf-proc/4242" ;;
+		esac
+		check "$2: no early action for $cause" "$(asked "$1")" ""
+		[ "$cause" != missing ] || check "$2: a missing id at confirmation preserves both positions" "$(grep '^quick=' "$WORK/conf/run/names")" "quick=-1-0"
+		rm -f "$WORK/conf/locked" "$WORK/conf/run/improv-restore" "$WORK/conf/run/improv-publish"
+	done
+	echo udhcpc > "$WORK/conf/conf-proc/4242"
+	cp "$WORK/conf/old" "$WORK/conf/status"
+	cp "$WORK/conf/own" "$WORK/conf/after-dhcp"
+	touch "$WORK/conf/held"
+	ending 200 'flock -u 8'
+	check "$2: a busy lock delays the one renewal" "$(later_asked "$1")" "later kill -USR1 4242"
+	rm "$WORK/conf/held"
 }
 
 search_tests() {
