@@ -75,22 +75,6 @@ fn another_unit_after_the_dry_run_is_refused() {
     other_unit(Phase::Cycle3);
 }
 
-#[test]
-fn a_window_missed_before_the_first_write_brings_a_new_dump() {
-    let bench = Bench::at(Phase::Cycle2);
-    bench.world().miss = vec![1];
-    let engine = bench.engine();
-    assert_eq!(code(go(&engine, Go::Retry)), "E_BL2");
-    assert!(bench.journal().nand_start);
-    bench.kill(Phase::Identify);
-    let _ = go(&engine, Go::Unplugged { sure: false });
-    let state = bench.journal();
-    assert_eq!(state.phase, Phase::Identify);
-    assert_eq!(state.dump, 2);
-    assert!(state.acceptance.is_none());
-    bench.nothing_written();
-}
-
 fn missed_after_the_first_write(phase: Phase, next: Phase) {
     let bench = Bench::at(phase);
     bench.world().miss = vec![1];

@@ -112,7 +112,8 @@ impl Core {
             .clone()
             .ok_or_else(|| Stop::new("E_STATE", "The Echo was not identified yet."))?;
         self.verify_saved()?;
-        if !hello.attached && !self.identity_in_place()? {
+        let compared = self.compared.as_ref() == Some(&hello.boot);
+        if !hello.attached && !compared && !self.identity_in_place()? {
             self.later_dump()?;
         }
         if !self.journal.attached {

@@ -145,6 +145,17 @@ If the computer or its disk failed, the second copy can do the same from another
 
 **After a stop.** The page says in one sentence what happened and offers one next step; the code of the error is under "Details". After an interrupted write it offers "Try again" first and asks not to unplug an Echo that still has power; "The Echo already lost power" asks a second time. A page that lost its link frees the browser for a new link, and a page that another tab replaced says where to go on.
 
+**A missed start before the first write.** If the Echo starts its original software after the backup, the program reads the whole flash once more into a folder of its own and compares it with the backup. What the comparison finds decides:
+
+| Difference | What the program does |
+|---|---|
+| none, apart from `userdata`, bad blocks and the places of the blocks | goes on with the backup and the way back that the Echo accepted |
+| a saved volume, `persist`, or `misc` that still begins with copy A and holds no command | the new reading becomes the backup, the Echo accepts the way back again, and one more unplugging is needed |
+| anything else, such as `reserve_*`, BL2, the identity or the firmware of the chip | stops with `E_DEVICE`; the first backup stays as it was |
+| not certain which copy of a block is valid | stops with `E_BACKUP`; "Try again" reads the flash again |
+
+Before the Echo has accepted the way back, a missed start still leads to a new backup. After the first write the whole flash is read again and checked, as described under "Way back".
+
 **What does not work after it.** No voice control and no sound yet ([status](../README.md#status)). The simple installation makes no update keys, so later updates need the USB cable.
 
 #### Which Echo is accepted

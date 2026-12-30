@@ -1,5 +1,6 @@
 use super::Core;
 use super::journal::{self, Back, FILES, Journal, Phase, Second, SecondState};
+use super::reread::{Change, compare};
 use super::start::open_pinned;
 use crate::api::{Outcome, Part, PlugWhy, ProblemKind, SimpleProblem, Stop};
 use crate::core::backup::{
@@ -50,7 +51,12 @@ fn copy_error(stop: Stop) -> Stop {
     Stop::new("E_COPY", stop.text)
 }
 
-fn whole_manifest(dump: &Store) -> Outcome<Manifest> {
+fn failed(identity: &Identity) -> Vec<String> {
+    let failed = identity.checks.iter().filter(|check| !check.ok);
+    failed.map(|check| check.id.clone()).collect()
+}
+
+pub(super) fn whole_manifest(dump: &Store) -> Outcome<Manifest> {
     read_manifest(dump)?
         .filter(|manifest| manifest.complete)
         .ok_or_else(|| Stop::new("E_BACKUP", "The backup is not complete."))
@@ -271,6 +277,13 @@ impl Core {
         }
     }
 
+    fn doubtful(&mut self, doubt: Doubt) -> Stop {
+        match doubt {
+            Doubt::Failed(stop) => stop,
+            Doubt::Unsure(checks) => self.uncertain(checks),
+        }
+    }
+
     fn same_unit(&mut self, identity: &Identity) -> Outcome<String> {
         let Some(found) = identity.fingerprint.clone() else {
             return Err(self.differs(vec!["volume-table".to_owned()]));
@@ -301,13 +314,7 @@ impl Core {
         }
         if !identity.known() {
             self.new_dump(Some(&store))?;
-            let failed = identity
-                .checks
-                .iter()
-                .filter(|check| !check.ok)
-                .map(|check| check.id.clone())
-                .collect();
-            return Err(self.differs(failed));
+            return Err(self.differs(failed(&identity)));
         }
         self.journal.unit = Some(self.same_unit(&identity)?);
         self.journal.unit_locked = true;
@@ -390,13 +397,55 @@ impl Core {
 
     pub(super) fn new_dump(&mut self, current: Option<&Store>) -> Outcome<()> {
         self.reconcile_unit(self.journal.dump, current);
+        self.next_dump(Phase::Read)
+    }
+
+    fn next_dump(&mut self, phase: Phase) -> Outcome<()> {
         self.journal.second = Second::default();
         self.journal.dump += 1;
         self.journal.acceptance = None;
         self.journal.accepting = None;
         self.journal.nand_start = false;
         self.certain = false;
-        self.advance(Phase::Read)
+        self.advance(phase)
+    }
+
+    pub(super) fn read_again(&mut self) -> Outcome<bool> {
+        self.fresh_flasher()?;
+        self.verify_saved()?;
+        let plan = self.setup.plan.clone();
+        let before = self.folder(&self.dump_folder())?;
+        let after = self.folder(&format!("dump-{}", self.journal.dump + 1))?;
+        self.dump(&after)?;
+        let identity = self.identity(&after)?;
+        if !identity.unclear.is_empty() {
+            return Err(self.uncertain(identity.unclear));
+        }
+        if !identity.known() {
+            return Err(self.differs(failed(&identity)));
+        }
+        self.same_unit(&identity)?;
+        let manifest = whole_manifest(&after)?;
+        let source = ubi_source(&plan, &after, &manifest)?;
+        let map = sound_map(&plan, &source, &manifest).map_err(|doubt| self.doubtful(doubt))?;
+        match compare(&plan, &before, &after, &map)? {
+            Change::Nothing => {
+                self.compared = self.boot.clone();
+                self.journal.nand_start = false;
+                if self.journal.phase == Phase::Access {
+                    self.advance(Phase::VerifyFactory)?;
+                    return Ok(false);
+                }
+                self.persist()?;
+                Ok(true)
+            }
+            Change::Known => {
+                self.journal.unit_locked = true;
+                self.next_dump(Phase::Identify)?;
+                Ok(false)
+            }
+            Change::Foreign(names) => Err(self.differs(names)),
+        }
     }
 
     pub(super) fn saved(&self, name: &str) -> Outcome<Vec<u8>> {

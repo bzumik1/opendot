@@ -104,6 +104,26 @@ fn every_save_with_a_second_copy() {
     assert_eq!(format!("{:?}", bench.journal().second.state), "Done");
 }
 
+fn every_save_after_a_missed_window(change: Option<&str>) {
+    let bench = Bench::at(Phase::Cycle2);
+    bench.world().running = None;
+    if let Some(name) = change {
+        bench.change_volume(name, b"used by the original software");
+    }
+    bench.edit_journal(|state| state.nand_start = true);
+    forward(bench, Phase::Provision);
+}
+
+#[test]
+fn every_save_while_an_unchanged_flash_is_compared() {
+    every_save_after_a_missed_window(None);
+}
+
+#[test]
+fn every_save_while_a_changed_flash_becomes_the_backup() {
+    every_save_after_a_missed_window(Some("cache"));
+}
+
 #[test]
 fn every_save_while_the_settings_are_checked_again() {
     let bench = Bench::at(Phase::SystemB);
