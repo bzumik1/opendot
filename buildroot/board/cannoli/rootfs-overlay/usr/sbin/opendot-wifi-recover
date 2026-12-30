@@ -56,7 +56,7 @@ NAMES_GAP=60
 NAMES_BUDGET=5
 PENDING_SECONDS=600
 
-STATE_KEYS="cls act_since next_scan next_reassociate next_cycle cycles next_restart episode_restarts boot_restarts busy_replies scan_reply assoc lease_since renew_done rebind_done next_dhcp daemons_missing watchdog calls silent_restart names_for names_pid names_want names_done names_failed names_key names_skip names_active lost_for lost_last"
+STATE_KEYS="cls act_since next_scan next_reassociate next_cycle cycles next_restart episode_restarts boot_restarts busy_replies scan_reply assoc lease_since renew_done rebind_done next_dhcp daemons_missing watchdog calls silent_restart names_for names_pid names_want names_done names_failed names_key names_generation names_skip names_active names_pending lost_for lost_last"
 
 terminated=0
 pending=
@@ -300,6 +300,8 @@ load_state() {
 	silent_restart=0
 	names_for=unsure
 	names_key=
+	names_generation=
+	names_pending=0
 	names_skip=
 	names_active=0
 	names_pid=
@@ -834,17 +836,30 @@ disassociated_step() {
 }
 
 read_names() {
-	names_sum='' names_own='' names_ids='' names_quick=''
+	names_sum='' names_own='' names_ids='' names_quick='' generation=''
 	[ -f "$NAMES" ] && runtime_file_readable || return 1
-	while IFS='=' read -r key value; do
-		case $key in
+	while IFS= read -r line; do
+		case "$line" in *=*) ;; *) return 1 ;; esac
+		value=${line#*=}
+		case ${line%%=*} in
 		sum) names_sum=$value ;;
 		own) names_own=$value ;;
 		ids) names_ids=$value ;;
 		quick) names_quick=$value ;;
+		generation)
+			[ -z "$generation" ] || return 1
+			case "$value" in "" | 0* | *[!0-9]*) return 1 ;; esac
+			[ "${#value}" -le 14 ] || return 1
+			generation=$value
+			;;
 		esac
 	done < "$NAMES"
-	case "$names_quick" in probe) ;; *[!0-9-]* | *--* | *-) return 1 ;; -*) ;; *) return 1 ;; esac
+	case "$names_quick" in
+	probe) [ -z "$generation" ] || return 1 ;;
+	*[!0-9-]* | *--* | *-) return 1 ;;
+	-*) [ -n "$generation" ] || return 1 ;;
+	*) return 1 ;;
+	esac
 	case "$names_own" in "" | *[!0-9]*) return 1 ;; esac
 	case "$names_ids" in "" | *[!0-9\ ]*) return 1 ;; esac
 	[ -n "$names_sum" ] && [ "$names_sum" = "$(sha256sum < "$RUN_CONF" 2> /dev/null)" ]
@@ -856,6 +871,7 @@ set_names() {
 	for one; do
 		case "$names_done-" in *"-$one-"*) continue ;; esac
 		[ "$names_sent" = 0 ] || [ $(($(uptime_now) - names_began)) -lt "$NAMES_BUDGET" ] || return 1
+		[ "$names_quick" = probe ] || ! held || return 1
 		names_sent=1
 		names_done="$names_done-$one"
 		case $(wpa set_network "$one" scan_ssid "$value") in
@@ -995,10 +1011,41 @@ quick_plan() {
 	'
 }
 
+current_name() {
+	printf '%s\n' "$reply" | awk '/^ssid=/ { n++; name=substr($0,6) } END { if (n == 1) print name }'
+}
+
+remember_quick() {
+	listed=
+	joined=
+	current=
+	flag=unknown
+	[ "$state" != COMPLETED ] || current=$(current_name)
+	plan=$(quick_plan) || return 0
+	names_skip=${plan%% *}
+}
+
+quick_held() {
+	held || return 1
+	if [ "$state" = COMPLETED ]; then
+		[ "$names_active" != 1 ] || names_pending=1
+		names_active=0
+		names_for=unsure
+		names_want=
+		names_done=
+		names_failed=
+		remember_quick
+	elif [ "$fresh" = 1 ]; then
+		remember_quick
+	fi
+	return 0
+}
+
 quick_names() {
 	joined=
 	current=
 	flag=
+	quick_held && return 0
 	listed=$(wpa list_networks) || listed=
 	rows=${listed#*"
 "}
@@ -1006,16 +1053,19 @@ quick_names() {
 	case "$offset" in "" | *[!0-9]*) offset=unknown ;; esac
 	if [ "$state" = COMPLETED ]; then
 		case "$network" in "" | *[!0-9]*) joined=unknown; flag=unknown ;; *) joined=$network ;; esac
-		current=$(printf '%s\n' "$reply" | sed -n 's/^ssid=//p')
+		current=$(current_name)
 		goal=quick-$offset-$joined
 		if [ -z "$flag" ] && [ "$names_want" != "$goal" ]; then
+			quick_held && return 0
 			flag=$(wpa get_network "$joined" scan_ssid) || flag=unknown
 			case "$flag" in 0 | 1) ;; *) flag=unknown ;; esac
 		fi
 	else
 		goal=lost-$offset
+		[ "$names_pending" != 1 ] || goal=quiet-$offset
 	fi
 	plan=$(quick_plan) || return 0
+	quick_held && return 0
 	set -- $plan
 	[ "$#" -ge 2 ] || return 0
 	if [ "$names_skip" != "$1" ]; then
@@ -1031,11 +1081,14 @@ quick_names() {
 	shift 2
 	mine=
 	others=
-	if [ "$names_active" = 1 ] || [ -z "$joined" ]; then
+	if [ "$names_pending" = 1 ] || [ "$names_active" = 1 ] || [ -z "$joined" ]; then
 		for pos; do
 			one=$((offset + ${pos#off}))
-			[ "$one" != "$joined" ] || continue
-			if [ "$pos" != "${pos#off}" ]; then
+			if [ "$names_pending" = 1 ]; then
+				others="$others $one"
+			elif [ "$one" = "$joined" ]; then
+				continue
+			elif [ "$pos" != "${pos#off}" ]; then
 				[ "$names_active" != 1 ] || others="$others $one"
 			elif [ -z "$joined" ] || { [ "$joined" -ge "$((offset + names_own))" ] && [ "$pos" -lt "$names_own" ]; }; then
 				mine="$mine $one"
@@ -1043,31 +1096,51 @@ quick_names() {
 				others="$others $one"
 			fi
 		done
-		names_active=1
+		[ "$names_pending" = 1 ] || names_active=1
 	fi
 	names_begin "$goal" || return 0
 	[ -z "$flag" ] || [ $(($(uptime_now) - names_began)) -lt "$NAMES_BUDGET" ] || return 0
 	set_names 1 $mine && set_names 0 $others
+	quick_held && return 0
 	names_end "$goal" $mine $others
+	[ "$names_for" != "$goal" ] || names_pending=0
 }
 
 names_step() {
 	[ "$state" != COMPLETED ] || lost_for=0
-	! held && read_names || return 0
-	[ "$names_quick" != "-$names_ids" ] || return 0
+	read_names || return 0
+	record="${names_sum%% *}-$names_own"
+	if [ "$names_quick" = probe ]; then
+		held && return 0
+		record=$record-probe
+	fi
+	fresh=0
+	if [ "$record" != "$names_key" ] || [ "$generation" != "$names_generation" ]; then
+		[ "$record" = "$names_key" ] || names_skip=
+		names_key=$record
+		names_generation=$generation
+		names_active=0
+		names_pending=0
+		names_for=unsure
+		names_want=
+		names_done=
+		names_failed=
+		lost_for=0
+		lost_before=-1
+		lost_last=-1
+		fresh=1
+	fi
+	if [ "$names_quick" != probe ]; then
+		quick_held && return 0
+		if [ "$names_quick" = "-$names_ids" ]; then
+			[ "$fresh" != 1 ] || remember_quick
+			return 0
+		fi
+		[ "$fresh" != 1 ] || [ "$state" = COMPLETED ] || remember_quick
+	fi
 	pid=$(pid_of "$WPA_PID" wpa_supplicant) || return 0
 	names_began=$(uptime_now)
 	names_sent=0
-	record="${names_sum%% *}-$names_own-$names_quick"
-	if [ "$record" != "$names_key" ]; then
-		names_key=$record
-		names_skip=
-		names_active=0
-		names_for=unsure
-		names_want=
-		lost_for=0
-		lost_before=-1
-	fi
 	[ "$pid" = "$names_pid" ] || { names_pid=$pid; names_for=unsure; names_want=; }
 	case $state in
 	"") ;;
@@ -1077,7 +1150,7 @@ names_step() {
 	*)
 		[ "$lost_before" -lt 0 ] || [ $((now - lost_before)) -gt "$NAMES_GAP" ] || lost_for=$((lost_for + now - lost_before))
 		lost_last=$now
-		if [ "$lost_for" -ge "$NAMES_AFTER" ]; then
+		if [ "$names_pending" = 1 ] || [ "$lost_for" -ge "$NAMES_AFTER" ]; then
 			if [ "$names_quick" = probe ]; then names_on; else quick_names; fi
 		fi
 		;;

@@ -749,6 +749,13 @@ record_tests() {
 		"$(asked "$1")$(grep -c scan_ssid "$WORK/conf/run/wpa_supplicant.conf") $(recorded)" "0 2/0 1"
 	check "$2: the first joined position survives a loss before the service starts" "$(grep '^quick=' "$WORK/conf/run/names")" "quick=-0"
 
+	check "$2: the quick record includes the start time in centiseconds" "$(grep -cE '^generation=[1-9][0-9]+$' "$WORK/conf/run/names")" 1
+	before=$(sed -n 's/^generation=//p' "$WORK/conf/run/names")
+	echo '5000.37 0' > "$WORK/conf/uptime"
+	asked "$1" > /dev/null
+	check "$2: an identical quick start gets a new generation" "$(sed -n 's/^generation=//p' "$WORK/conf/run/names")" 500037
+	check "$2: the generation changed" "$([ "$before" != 500037 ] && echo yes)" yes
+
 	printf 'network={\n\tssid="off"\n\tscan_ssid=0\n}\nnetwork={\n\tssid="on"\n\tscan_ssid=1\n}\n' > "$main"
 	printf 'network={\n\tssid="other"\n}\n' > "$kept"
 	asked "$1" > /dev/null

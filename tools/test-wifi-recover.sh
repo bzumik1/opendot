@@ -56,11 +56,11 @@ echo "wpa_cli \$*" >> "\$T/calls"
 [ -e "\$T/wpa/hung" ] && exit 1
 [ -e "\$T/wpa/status_silent" ] && [ "\$1" = status ] && exit 1
 case "\$1" in
-status) ssid=TestNet-Example; [ ! -e "\$T/wpa/ssid" ] || ssid=\$(cat "\$T/wpa/ssid"); printf 'bssid=00:11:22:33:44:55\nssid=%s\nwpa_state=%s\nip_address=192.0.2.10\naddress=02:00:00:00:00:01\n' "\$ssid" "\$(cat "\$T/wpa/state")"; [ ! -e "\$T/wpa/id" ] || echo "id=\$(cat "\$T/wpa/id")" ;;
+status) ssid=TestNet-Example; [ ! -e "\$T/wpa/ssid" ] || ssid=\$(cat "\$T/wpa/ssid"); printf 'bssid=00:11:22:33:44:55\n'; [ -e "\$T/wpa/no_ssid" ] || printf 'ssid=%s\n' "\$ssid"; printf 'wpa_state=%s\nip_address=192.0.2.10\naddress=02:00:00:00:00:01\n' "\$(cat "\$T/wpa/state")"; [ ! -e "\$T/wpa/id" ] || echo "id=\$(cat "\$T/wpa/id")" ;;
 get_network) cat "\$T/wpa/flag" ;;
 set_network) [ ! -e "\$T/wpa/slow_set" ] || { read -r up idle < "\$T/proc/uptime"; echo "\$((\${up%.*} + 3)).42 \$idle" > "\$T/proc/uptime"; }; [ ! -e "\$T/wpa/watch" ] || sed -n 's/^names_for=//p' "\$T/run/recover.state" >> "\$T/wpa/seen_for"; case "\$(cat "\$T/wpa/set_\$2" 2> /dev/null)" in FAIL) echo FAIL ;; SILENT) exit 1 ;; SLOWSILENT) read -r up idle < "\$T/proc/uptime"; echo "\$((\${up%.*} + 10)).42 \$idle" > "\$T/proc/uptime"; exit 1 ;; *) echo "\$4" > "\$T/wpa/live_\$2"; echo OK ;; esac ;;
 scan_results) printf 'bssid / frequency / signal level / flags / ssid\n'; cat "\$T/wpa/scan" 2> /dev/null ;;
-list_networks) [ ! -e "\$T/wpa/slow_list" ] || { read -r up idle < "\$T/proc/uptime"; echo "\$((\${up%.*} + 6)).42 \$idle" > "\$T/proc/uptime"; }; [ -e "\$T/wpa/list_fails" ] && echo FAIL && exit 0; printf 'network id / ssid / bssid / flags\n'; cat "\$T/wpa/networks" ;;
+list_networks) [ ! -e "\$T/wpa/hold_list" ] || touch "\$T/run/recover-hold"; [ ! -e "\$T/wpa/slow_list" ] || { read -r up idle < "\$T/proc/uptime"; echo "\$((\${up%.*} + 6)).42 \$idle" > "\$T/proc/uptime"; }; [ -e "\$T/wpa/list_fails" ] && echo FAIL && exit 0; printf 'network id / ssid / bssid / flags\n'; cat "\$T/wpa/networks" ;;
 scan) cat "\$T/wpa/scan_reply" 2> /dev/null || echo OK ;;
 reconfigure) [ ! -e "\$T/wpa/renumbered" ] || { mv "\$T/wpa/renumbered" "\$T/wpa/networks"; echo 3 > "\$T/wpa/id"; }; cat "\$T/wpa/reconfigure_reply" 2> /dev/null || echo OK ;;
 *) echo OK ;;
@@ -2722,7 +2722,7 @@ quick_case() {
 
 quick_record() {
 	cfg_sum=$(cksum < "$T/run/wpa_supplicant.conf")
-	quick=-0 write_record "$1" "$2"
+	quick=-0 generation=${generation:-50000} write_record "$1" "$2"
 }
 
 quick_join() {
@@ -2738,6 +2738,227 @@ quick_loss() {
 	sed 's/\[CURRENT\]//g' "$T/wpa/networks" > "$T/lost"
 	mv "$T/lost" "$T/wpa/networks"
 }
+
+quick_case quick-visible-under-hold 3 "0 1 2" 3
+at 600
+touch "$T/run/recover-hold"
+quick_join 1
+at 615
+quick_loss
+at 630
+check "a hold never changes a search flag" "$(sent)" ""
+rm "$T/run/recover-hold"
+run_until 645 750 15
+check "the held loss does not advance the delay" "$(sent)" ""
+at 765
+check "a visible network seen only under hold stays private" "$(sent)" "2:1"
+common_checks
+
+quick_case quick-start-again 2 "0 1" 2
+at 600
+quick_loss
+run_until 615 735 15
+check "the first outage reaches the threshold" "$(sent)" "1:1"
+forget_calls
+rm "$T/run/names"
+mkdir -p "$T/proc/101"
+echo wpa_supplicant > "$T/proc/101/comm"
+echo 101 > "$T/run/wpa_supplicant.pid"
+quick_join 0
+generation=74500 quick_record 2 "0 1"
+quick_loss
+at 750
+check "a fresh quick start resets the loss clock" "$(state_value lost_for)" 0
+check "a fresh quick start forgets the earlier search" "$(state_value names_active)" 0
+check "no immediate search on the next outage" "$(sent)" ""
+run_until 765 855 15
+check "no search up to 105 seconds after the new loss" "$(sent)" ""
+forget_calls
+at 870
+check "the new outage must earn its own 120 seconds" "$(sent)" "1:1"
+common_checks
+
+quick_case quick-start-fallback 2 "0 1 2 3" 4
+at 600
+quick_loss
+echo SILENT > "$T/wpa/set_1"
+run_until 615 735 15
+check "the old pass was interrupted" "$(state_value names_done)" "-1"
+rm "$T/wpa/set_1"
+forget_calls
+generation=74500 quick_record 2 "0 1 2 3"
+quick_join 2
+at 750
+check "a new start forgets partial progress" "$(state_value names_done) $(state_value names_failed)" " "
+check "fallback does not revive the old search" "$(sent)" ""
+quick_loss
+run_until 765 870 15
+check "still no search after 105 seconds" "$(sent)" ""
+at 885
+check "only unseen profiles after a fresh delay" "$(sent)" "1:1 3:1"
+common_checks
+
+quick_case quick-visible-across-starts 4 "0 1 2 3" 4
+quick_loss
+at 600
+quick_join 1
+at 615
+quick=-2 generation=62500 write_record 4 "0 1 2 3"
+quick_loss
+run_until 630 750 15
+check "both initial positions and the later observation stay private" "$(sent)" "3:1"
+common_checks
+
+quick_case quick-visible-new-file 3 "0 1 2" 3
+at 600
+quick_join 1
+at 615
+sed 's/net1/changed/' "$T/run/wpa_supplicant.conf" > "$T/change"
+mv "$T/change" "$T/run/wpa_supplicant.conf"
+sed 's/net1/changed/' "$T/wpa/networks" > "$T/change"
+mv "$T/change" "$T/wpa/networks"
+generation=62500 quick_record 3 "0 1 2"
+quick_loss
+run_until 630 750 15
+check "a new configuration drops old exclusions" "$(sent)" "1:1 2:1"
+common_checks
+
+quick_case quick-visible-new-boundary 3 "0 1 2" 3
+at 600
+quick_join 1
+at 615
+generation=62500 quick_record 2 "0 1 2"
+quick_loss
+run_until 630 750 15
+check "a new own count drops old exclusions" "$(sent)" "1:1 2:1"
+common_checks
+
+quick_case quick-start-malformed 2 "0 1" 2
+quick_loss
+sed '/^generation=/d' "$T/run/names" > "$T/bare"
+cp "$T/bare" "$T/run/names"
+run_until 600 720 15
+check "the missing generation was rejected" "$(state_value names_generation)" ""
+for token in '' '0' '1x' '-100' '12.3' '001' '100000000000000' '123='; do
+	{ cat "$T/bare"; echo "generation=$token"; } > "$T/run/names"
+	at 735
+	check "reject generation '$token'" "$(state_value names_generation)" ""
+done
+check "missing or malformed generations cannot enable a name" "$(sent)" ""
+common_checks
+
+quick_case quick-hold-escaped 3 "0 1 2" 3
+sed 's/"net1"/615c62/;s/"net2"/"ab"/' "$T/run/wpa_supplicant.conf" > "$T/escaped"
+mv "$T/escaped" "$T/run/wpa_supplicant.conf"
+printf '%s\n' '0	net0	any	' '1	a\\b	any	' '2	ab	any	' > "$T/wpa/networks"
+quick_record 3 "0 1 2"
+quick_join 1
+touch "$T/run/recover-hold"
+at 600
+check "the first held check only reads status" "$(grep '^wpa_cli ' "$T/calls")" "wpa_cli status"
+rm "$T/run/recover-hold"
+quick_loss
+run_until 615 735 15
+check "the initial and escaped names stay private" "$(sent)" "2:1"
+common_checks
+
+quick_case quick-hold-mid-list 3 "0 1 2" 3
+quick_loss
+run_until 600 720 15
+forget_calls
+quick_join 1 1
+touch "$T/wpa/hold_list"
+at 735
+check "a hold arriving during list prevents a flag read or write" "$(count '^wpa_cli get_network') $(sent)" "0 "
+rm -f "$T/run/recover-hold" "$T/wpa/hold_list"
+quick_loss
+at 750
+check "the connection seen during the list is protected" "$(got 1:0) $(got 2:1)" "yes no"
+forget_calls
+run_until 765 870 15
+check "it stays excluded during a new loss" "$(got 1:1) $(got 2:1)" "no yes"
+common_checks
+
+quick_case quick-hold-long-mismatch 3 "0 1 2" 3
+quick_loss
+run_until 600 720 15
+forget_calls
+touch "$T/run/recover-hold"
+quick_join 1 1
+at 735
+rm "$T/run/recover-hold"
+quick_loss
+touch "$T/wpa/list_fails"
+run_until 750 885 15
+check "no changes during a long mismatch" "$(sent)" ""
+rm "$T/wpa/list_fails"
+quick_join 1 1
+at 900
+check "the pending shutdown outlasts the loss window" "$(got 1:0) $(got 2:1)" "yes no"
+common_checks
+
+for after_hold in lost connected; do
+	quick_case "quick-hold-active-$after_hold" 2 "0 1 2 3" 4
+	sed 's/net3/net1/' "$T/run/wpa_supplicant.conf" > "$T/same"
+	mv "$T/same" "$T/run/wpa_supplicant.conf"
+	sed 's/net3/net1/' "$T/wpa/networks" > "$T/same"
+	mv "$T/same" "$T/wpa/networks"
+	quick_record 2 "0 1 2 3"
+	quick_loss
+	run_until 600 720 15
+	check "both hidden copies start on" "$(sent)" "1:1 2:1 3:1"
+	forget_calls
+	touch "$T/run/recover-hold"
+	quick_join 1 1
+	at 735
+	check "only the ordinary status is read while held" "$(grep '^wpa_cli ' "$T/calls")" "wpa_cli status"
+	check "no name is saved or logged" "$(grep -c net1 "$T/run/recover.state" "$T/run/recover.log" | cut -d: -f2 | sort -u)" 0
+	rm "$T/run/recover-hold"
+	[ "$after_hold" != lost ] || quick_loss
+	touch "$T/wpa/list_fails"
+	at 750
+	check "invalid mapping defers every change" "$(sent)" ""
+	rm "$T/wpa/list_fails"
+	at 765
+	check "the first valid check disables both copies without enabling anything" "$(got 1:0) $(got 3:0) $(got 2:1)" "yes yes no"
+	forget_calls
+	quick_loss
+	run_until 780 855 15
+	check "no early search for another name" "$(sent)" ""
+	run_until 870 900 15
+	check "only the other name comes back" "$(got 1:1) $(got 2:1) $(got 3:1)" "no yes no"
+	common_checks
+done
+
+for unclear in missing empty multiple unknown; do
+	quick_case "quick-hold-$unclear" 3 "0 1 2 3" 4
+	quick_loss
+	echo SILENT > "$T/wpa/set_1"
+	run_until 600 720 15
+	rm "$T/wpa/set_1"
+	forget_calls
+	touch "$T/run/recover-hold"
+	quick_join 1
+	case "$unclear" in
+	missing) touch "$T/wpa/no_ssid" ;;
+	empty) : > "$T/wpa/ssid" ;;
+	multiple) printf 'net1\nssid=net2\n' > "$T/wpa/ssid" ;;
+	unknown) echo other > "$T/wpa/ssid" ;;
+	esac
+	at 735
+	check "no new requests for ambiguous status" "$(grep '^wpa_cli ' "$T/calls")" "wpa_cli status"
+	check "an association resets the clock and its previous sample" "$(state_value lost_for) $(state_value lost_last)" "0 -1"
+	rm -f "$T/run/recover-hold" "$T/wpa/no_ssid"
+	quick_join 3
+	at 750
+	quick_loss
+	run_until 765 870 15
+	check "no old pass or fallback search before the new threshold" "$(got 1:1) $(got 2:1)" "no no"
+	forget_calls
+	at 885
+	check "the id alone excludes nothing and the initial name is still protected" "$(got 0:1) $(got 1:1) $(got 2:1)" "no yes yes"
+	common_checks
+done
 
 quick_case quick-alone 1 0 1
 at 570
