@@ -624,6 +624,77 @@ fn a_wrong_identity_saved_by_an_earlier_version_is_dropped_with_its_backup() {
     is_read_again(&bench, &engine, dump);
 }
 
+fn failed_second_verification() -> Bench {
+    let (bench, engine, result) = read_with(&[
+        Plant::Copy("idme_nand", Kind::DamagedTwin, Change::Nothing),
+        Plant::Readdressed("idme_nand"),
+    ]);
+    assert_eq!(code(result), "E_BACKUP");
+    waits_for_a_new_backup(&bench, &engine, "idme_nand");
+    assert_eq!(bench.journal().unit, None);
+    let original = bench.factory("idme_nand");
+    bench.change_volume("idme_nand", &original);
+    bench.kill(Phase::Save);
+    let _ = go(&engine, Go::Retry);
+    drop(engine);
+    let saved = bench.journal();
+    assert_eq!((saved.phase, saved.dump), (Phase::Save, 2));
+    assert_eq!(saved.unit, Some(sha(&original)));
+    damage_dump(&bench);
+    assert_eq!(code(go(&bench.engine(), Go::Retry)), "E_BACKUP");
+    let retry = bench.journal();
+    assert_eq!((retry.phase, retry.dump), (Phase::Read, 2));
+    assert_eq!(retry.unit, saved.unit);
+    bench
+}
+
+fn refuse_replacement(bench: &Bench) {
+    let unit = bench.journal().unit;
+    let engine = bench.engine();
+    assert_eq!(code(go(&engine, Go::Retry)), "E_DEVICE");
+    assert_eq!(bench.journal().unit, unit);
+    assert!(!bench.session.join("factory").exists());
+    assert!(!bench.sent().contains("flash attach"));
+    bench.nothing_written();
+}
+
+#[test]
+fn verified_dump_keeps_the_binding_after_damage_and_a_restart() {
+    let bench = failed_second_verification();
+    bench.change_volume("idme_nand", &changed_identity(&bench));
+    bench.started_normally();
+    refuse_replacement(&bench);
+    assert!(bench.journal().dump > 2);
+}
+
+#[test]
+fn verified_dump_allows_the_original_echo_after_damage_and_a_restart() {
+    let bench = failed_second_verification();
+    resume_clean_backup(&bench);
+    assert!(bench.journal().dump > 2);
+}
+
+#[test]
+fn verified_dump_keeps_the_binding_when_the_failed_dump_disappears() {
+    let bench = failed_second_verification();
+    fs::rename(bench.session.join("dump-2"), bench.root.join("lost")).unwrap();
+    bench.change_volume("idme_nand", &changed_identity(&bench));
+    refuse_replacement(&bench);
+    assert_eq!(bench.journal().dump, 2);
+}
+
+#[test]
+fn verified_dump_keeps_the_binding_in_an_older_read_journal() {
+    let bench = failed_second_verification();
+    let path = bench.session.join(NAME);
+    let mut old: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    old.as_object_mut().unwrap().remove("unit_locked");
+    fs::write(path, serde_json::to_vec(&old).unwrap()).unwrap();
+    bench.change_volume("idme_nand", &changed_identity(&bench));
+    bench.started_normally();
+    refuse_replacement(&bench);
+}
+
 fn damage_dump(bench: &Bench) -> (PathBuf, Vec<u8>) {
     let id = bench
         .plan
@@ -632,7 +703,8 @@ fn damage_dump(bench: &Bench) -> (PathBuf, Vec<u8>) {
         .find(|volume| volume.name == "boot_a")
         .unwrap()
         .id;
-    fs::read_dir(bench.session.join("dump-1/backup/mtd7"))
+    let dump = bench.journal().dump;
+    fs::read_dir(bench.session.join(format!("dump-{dump}/backup/mtd7")))
         .unwrap()
         .map(|entry| entry.unwrap().path())
         .find_map(|path| {

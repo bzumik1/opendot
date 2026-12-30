@@ -162,6 +162,8 @@ The two-scan comparison excludes `persist` and `userdata`. After attaching UBI, 
 
 An older version may have saved a fingerprint from an ambiguous identity block. Its error message might name a different volume, and a crash can leave no message at all. Before starting a replacement backup or refusing a different fingerprint from a fresh backup, the installer can recheck the completed dumps in the session folder. It discards the old fingerprint only if it finds an ambiguous identity and no clear match for the old fingerprint. If a required dump is missing or cannot be verified, the installer keeps the old fingerprint and refuses a different one (`E_DEVICE`). Keep the earlier dumps until you finish.
 
+If a backup confirmed the Echo's identity and a file later fails verification, choose "Try again" with the same Echo. The installer records that it must keep the fingerprint when it returns to the backup step. This applies even if an earlier backup was ambiguous or the Echo has restarted. Keep the whole session folder and use the same or a newer installer to resume. Older versions cannot open a session once it contains this safeguard.
+
 The identity scan compares the volume table and `idme_nand` independently of the recovery volumes. For example, two copies of a `boot_a` block with equal sequence numbers still stop the backup, but they cannot hide a newer identity block with a damaged erase header. If the identity is clear, the next attempt must match it.
 
 After writing has begun, a fresh dump with an ambiguous volume table still has to match the saved identity if the identity block is clear. If the identity block itself is ambiguous, the flasher checks the saved identity when attaching UBI so an interrupted recovery can continue.

@@ -206,6 +206,8 @@ pub struct Journal {
     pub phase: Phase,
     pub release: Option<Pinned>,
     pub unit: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unit_locked: bool,
     pub idme_peb: Option<u32>,
     pub dump: u32,
     pub dump_sum: Option<String>,
@@ -277,6 +279,7 @@ impl Journal {
             && (from >= Phase::Read || self.dump == 0)
             && (!past(Phase::Read) || self.dump >= 1)
             && (!past(Phase::Identify) || self.unit.is_some())
+            && (!self.unit_locked || self.unit.is_some() && self.dump > 0)
             && (!past(Phase::Save) || backup)
             && (access || no_access && !past(Phase::Form))
             && second

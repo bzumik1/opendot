@@ -194,26 +194,46 @@ impl Core {
         identify(&self.setup.plan, &store, &mut |_, _| {}).ok()
     }
 
-    fn reconcile_unit(&mut self, last: u32) {
-        if self.journal.unit.is_none() || self.journal.written || self.certain {
+    pub(super) fn resume_read(&mut self) {
+        let state = &self.journal;
+        if state.phase != Phase::Read || state.dump == 0 || state.unit.is_none() {
             return;
         }
+        let path = self.store().root().join(self.dump_folder());
+        let pending = path
+            .symlink_metadata()
+            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+        if !pending {
+            self.journal.unit_locked = true;
+        }
+    }
+
+    fn only_disputed(&self, last: u32) -> bool {
         let mut disputed = false;
         for dump in (1..=last).rev() {
             let Some(identity) = self.saved_identity(dump) else {
-                return;
+                return false;
             };
             if identity.unclear.iter().any(|name| name == "flash") {
-                return;
+                return false;
             }
             if identity.unclear.iter().any(|name| name == IDME_VOLUME) {
                 disputed = true;
             } else if identity.fingerprint == self.journal.unit {
-                return;
+                return false;
             }
         }
-        if disputed {
+        disputed
+    }
+
+    fn reconcile_unit(&mut self, last: u32) {
+        if self.journal.unit.is_none() || self.journal.unit_locked || self.journal.written {
+            return;
+        }
+        if !self.certain && self.only_disputed(last) {
             self.journal.unit = None;
+        } else {
+            self.journal.unit_locked = true;
         }
     }
 
@@ -256,6 +276,7 @@ impl Core {
         let identity = match self.identity(&store) {
             Ok(identity) => identity,
             Err(stop) => {
+                self.journal.unit_locked = self.journal.unit.is_some();
                 self.advance(Phase::Read)?;
                 return Err(stop);
             }

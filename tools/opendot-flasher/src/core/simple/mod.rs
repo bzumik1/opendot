@@ -294,6 +294,7 @@ impl SimpleEngine {
             loading: None,
             journal,
         };
+        core.resume_read();
         if core.journal.phase == Phase::Save
             && let Some(problem) = &mut core.journal.problem
             && problem.code == "E_BACKUP"
