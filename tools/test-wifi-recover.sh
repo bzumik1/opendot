@@ -2879,6 +2879,9 @@ forget_calls
 rm "$T/wpa/set_1"
 at 615
 check "it is repeated at the next check" "$(sent)" "1:0 2:0"
+forget_calls
+at 630
+check "nothing more after a pass without a failure" "$(sent)" ""
 common_checks
 
 names_case names-silent-set 3 "0 1 2"
@@ -2969,6 +2972,9 @@ common_checks
 return_case turns-on-missing-row
 printf '0\tnet0\tany\t\n2\tnet2\tany\t\n' > "$T/wpa/networks"
 returned
+forget_calls
+at 795
+check "a pass with a skipped id starts over" "$(sent)" "0:1 2:1"
 common_checks
 
 return_case turns-on-reused-id
@@ -3084,6 +3090,13 @@ echo SLOWSILENT > "$T/wpa/set_3"
 join 2
 run_until 615 660 15
 check "a silent other id does not keep the rest from their turn" "$(got 0:1) $(got 1:1) $(got 4:0)" "yes yes yes"
+common_checks
+
+turns_case turns-one-request-for-both-lists 1 "0 1 2 3" 4
+join 2
+touch "$T/wpa/slow_list"
+at 600
+check "one request for both lists when the list used up the time" "$(sent)" "0:1"
 common_checks
 
 turns_case turns-one-request-per-check 2 "0 1 2 3 4" 5
