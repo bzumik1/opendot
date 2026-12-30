@@ -294,14 +294,14 @@ impl SimpleEngine {
             loading: None,
             journal,
         };
-        core.resume_read();
+        core.resume_identity();
         if core.journal.phase == Phase::Save
             && let Some(problem) = &mut core.journal.problem
             && problem.code == "E_BACKUP"
             && !problem.checks.is_empty()
         {
             problem.kind = ProblemKind::Retry;
-            core.new_dump()?;
+            core.new_dump(None)?;
         }
         if core.journal.restart.is_some() && core.journal.dump > 0 {
             if core.journal.restart != Some(Restart::Start) {

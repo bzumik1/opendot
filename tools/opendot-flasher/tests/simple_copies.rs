@@ -313,6 +313,7 @@ fn saved_by_an_earlier_version(form: bool, name: &str, change: Change) -> Bench 
     }
     drop(engine);
     double_in_the_dump(&bench, name, change);
+    bench.edit_journal(|state| state.unit_locked = false);
     bench
 }
 
@@ -341,6 +342,7 @@ fn old_flash_stop(plants: &'static [Plant], save: bool, wrong: bool) -> Bench {
     };
     bench.edit_journal(|state| {
         state.unit = Some(sha(&identity));
+        state.unit_locked = false;
         let problem = state.problem.as_mut().unwrap();
         problem.checks = vec!["flash".into()];
         if save {
@@ -456,17 +458,18 @@ fn old_history_finds_a_disputed_identity_when_only_boot_was_reported() {
 }
 
 #[test]
-fn old_history_survives_a_crash_before_the_problem_was_recorded() {
+fn legacy_retry_without_a_recorded_rejection_keeps_the_binding() {
     let bench = old_boot_stop(false);
     bench.edit_journal(|state| state.problem = None);
     assert_eq!(bench.journal().phase, Phase::Read);
     assert_eq!(bench.journal().dump, 2);
     assert!(bench.journal().unit.is_some());
-    resume_clean_backup(&bench);
+    bench.started_normally();
+    refuse_replacement(&bench);
 }
 
 #[test]
-fn old_history_is_checked_after_the_next_dump_was_read() {
+fn legacy_retry_cannot_release_a_binding_from_an_unexplained_identify() {
     let bench = old_boot_stop(false);
     let clean = Bench::at(Phase::Second);
     common::copy_tree(&clean.session.join("dump-1"), &bench.session.join("dump-2"));
@@ -474,8 +477,30 @@ fn old_history_is_checked_after_the_next_dump_was_read() {
         state.problem = None;
         state.phase = Phase::Identify;
     });
-    resume_clean_backup(&bench);
+    refuse_replacement(&bench);
     assert_eq!(bench.journal().dump, 2);
+}
+
+#[test]
+fn legacy_retry_resolves_a_proven_dispute_before_creating_the_next_folder() {
+    let bench = old_boot_stop(false);
+    assert!(!bench.session.join("dump-2").exists());
+    drop(bench.engine());
+    bench.edit_journal(|state| state.problem = None);
+    fs::create_dir(bench.session.join("dump-2")).unwrap();
+    resume_clean_backup(&bench);
+}
+
+#[test]
+fn legacy_retry_keeps_a_clear_identity_when_only_boot_was_rejected() {
+    let bench = old_flash_stop(&[TWIN_BOOT], false, false);
+    bench.edit_journal(|state| {
+        state.problem.as_mut().unwrap().checks = vec!["boot_a".into()];
+    });
+    drop(bench.engine());
+    bench.change_volume("idme_nand", &changed_identity(&bench));
+    bench.started_normally();
+    refuse_replacement(&bench);
 }
 
 #[test]
@@ -683,13 +708,45 @@ fn verified_dump_keeps_the_binding_when_the_failed_dump_disappears() {
     assert_eq!(bench.journal().dump, 2);
 }
 
-#[test]
-fn verified_dump_keeps_the_binding_in_an_older_read_journal() {
+fn legacy_failed_verification() -> Bench {
     let bench = failed_second_verification();
     let path = bench.session.join(NAME);
     let mut old: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     old.as_object_mut().unwrap().remove("unit_locked");
     fs::write(path, serde_json::to_vec(&old).unwrap()).unwrap();
+    bench
+}
+
+#[test]
+fn verified_dump_keeps_the_binding_in_an_older_read_journal() {
+    let bench = legacy_failed_verification();
+    bench.change_volume("idme_nand", &changed_identity(&bench));
+    bench.started_normally();
+    refuse_replacement(&bench);
+}
+
+#[test]
+fn legacy_retry_refuses_another_echo_after_losing_the_whole_dump() {
+    let bench = legacy_failed_verification();
+    fs::rename(bench.session.join("dump-2"), bench.root.join("lost")).unwrap();
+    bench.change_volume("idme_nand", &changed_identity(&bench));
+    bench.started_normally();
+    refuse_replacement(&bench);
+}
+
+#[test]
+fn legacy_retry_allows_the_original_echo_after_losing_the_whole_dump() {
+    let bench = legacy_failed_verification();
+    fs::rename(bench.session.join("dump-2"), bench.root.join("lost")).unwrap();
+    resume_clean_backup(&bench);
+}
+
+#[test]
+fn legacy_retry_keeps_the_binding_with_an_unexplained_empty_folder() {
+    let bench = legacy_failed_verification();
+    let dump = bench.session.join("dump-2");
+    fs::rename(&dump, bench.root.join("lost")).unwrap();
+    fs::create_dir(dump).unwrap();
     bench.change_volume("idme_nand", &changed_identity(&bench));
     bench.started_normally();
     refuse_replacement(&bench);

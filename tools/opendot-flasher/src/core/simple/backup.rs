@@ -185,7 +185,12 @@ impl Core {
         )
     }
 
-    fn saved_identity(&self, dump: u32) -> Option<Identity> {
+    fn saved_identity(&self, dump: u32, current: Option<&Store>) -> Option<Identity> {
+        if dump == self.journal.dump
+            && let Some(store) = current
+        {
+            return identify(&self.setup.plan, store, &mut |_, _| {}).ok();
+        }
         let path = self.store().root().join(format!("dump-{dump}"));
         if !path.is_dir() {
             return None;
@@ -194,51 +199,54 @@ impl Core {
         identify(&self.setup.plan, &store, &mut |_, _| {}).ok()
     }
 
-    pub(super) fn resume_read(&mut self) {
+    pub(super) fn resume_identity(&mut self) {
         let state = &self.journal;
-        if state.phase != Phase::Read || state.dump == 0 || state.unit.is_none() {
+        if state.unit.is_none() || state.unit_locked || state.written {
             return;
         }
-        let path = self.store().root().join(self.dump_folder());
-        let pending = path
-            .symlink_metadata()
-            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
-        if !pending {
-            self.journal.unit_locked = true;
+        match state.phase {
+            Phase::Read => {
+                let rejected = state.problem.as_ref().is_some_and(|problem| {
+                    problem.code == "E_BACKUP" && !problem.checks.is_empty()
+                });
+                let path = self.store().root().join(self.dump_folder());
+                let pending = path
+                    .symlink_metadata()
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+                if rejected && pending && state.dump > 1 {
+                    self.reconcile_unit(state.dump - 1, None);
+                } else {
+                    self.journal.unit_locked = true;
+                }
+            }
+            Phase::Identify => self.journal.unit_locked = true,
+            _ => {}
         }
     }
 
-    fn only_disputed(&self, last: u32) -> bool {
-        let mut disputed = false;
-        for dump in (1..=last).rev() {
-            let Some(identity) = self.saved_identity(dump) else {
-                return false;
-            };
-            if identity.unclear.iter().any(|name| name == "flash") {
-                return false;
-            }
-            if identity.unclear.iter().any(|name| name == IDME_VOLUME) {
-                disputed = true;
-            } else if identity.fingerprint == self.journal.unit {
-                return false;
-            }
-        }
-        disputed
+    fn only_disputed(&self, last: u32, current: Option<&Store>) -> bool {
+        last > 0
+            && (1..=last).rev().all(|dump| {
+                self.saved_identity(dump, current).is_some_and(|identity| {
+                    identity.unclear.iter().any(|name| name == IDME_VOLUME)
+                        && !identity.unclear.iter().any(|name| name == "flash")
+                })
+            })
     }
 
-    fn reconcile_unit(&mut self, last: u32) {
+    fn reconcile_unit(&mut self, last: u32, current: Option<&Store>) {
         if self.journal.unit.is_none() || self.journal.unit_locked || self.journal.written {
             return;
         }
-        if !self.certain && self.only_disputed(last) {
+        if !self.certain && self.only_disputed(last, current) {
             self.journal.unit = None;
         } else {
             self.journal.unit_locked = true;
         }
     }
 
-    fn reject_dump<T>(&mut self, checks: Vec<String>) -> Outcome<T> {
-        self.new_dump()?;
+    fn reject_dump<T>(&mut self, dump: &Store, checks: Vec<String>) -> Outcome<T> {
+        self.new_dump(Some(dump))?;
         Err(self.uncertain(checks))
     }
 
@@ -252,7 +260,7 @@ impl Core {
                 Ok(map)
             }
             Err(Doubt::Failed(stop)) => Err(stop),
-            Err(Doubt::Unsure(checks)) => self.reject_dump(checks),
+            Err(Doubt::Unsure(checks)) => self.reject_dump(dump, checks),
         }
     }
 
@@ -282,10 +290,10 @@ impl Core {
             }
         };
         if !identity.unclear.is_empty() {
-            return self.reject_dump(identity.unclear);
+            return self.reject_dump(&store, identity.unclear);
         }
         if !identity.known() {
-            self.new_dump()?;
+            self.new_dump(Some(&store))?;
             let failed = identity
                 .checks
                 .iter()
@@ -294,10 +302,8 @@ impl Core {
                 .collect();
             return Err(self.differs(failed));
         }
-        if self.journal.unit.is_some() && self.journal.unit != identity.fingerprint {
-            self.reconcile_unit(self.journal.dump.saturating_sub(1));
-        }
         self.journal.unit = Some(self.same_unit(&identity)?);
+        self.journal.unit_locked = true;
         self.advance(Phase::Save)?;
         self.judged = true;
         Ok(())
@@ -375,9 +381,8 @@ impl Core {
         self.advance(Phase::Second)
     }
 
-    pub(super) fn new_dump(&mut self) -> Outcome<()> {
-        let pending = u32::from(self.journal.phase == Phase::Read);
-        self.reconcile_unit(self.journal.dump.saturating_sub(pending));
+    pub(super) fn new_dump(&mut self, current: Option<&Store>) -> Outcome<()> {
+        self.reconcile_unit(self.journal.dump, current);
         self.journal.second = Second::default();
         self.journal.dump += 1;
         self.journal.acceptance = None;
@@ -429,7 +434,7 @@ impl Core {
             .folder(&self.dump_folder())
             .and_then(|dump| self.check_saved(&self.store(), &dump));
         if checked.is_err() && !self.journal.written {
-            self.new_dump()?;
+            self.new_dump(None)?;
         }
         checked?;
         if !self.journal.written && !self.certain {

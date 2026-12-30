@@ -714,7 +714,7 @@ impl Core {
             return Ok(true);
         }
         if !self.journal.written {
-            self.new_dump()?;
+            self.new_dump(None)?;
             return Ok(false);
         }
         self.later_dump()?;

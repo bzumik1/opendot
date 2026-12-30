@@ -1209,6 +1209,8 @@ impl Bench {
         state.accepting = None;
         if at < Phase::Read {
             state.dump = 0;
+            state.unit = None;
+            state.unit_locked = false;
         }
         if at > Phase::Accept {
             state.acceptance = Some(journal::Proof {

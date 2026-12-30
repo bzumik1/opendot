@@ -279,7 +279,8 @@ impl Journal {
             && (from >= Phase::Read || self.dump == 0)
             && (!past(Phase::Read) || self.dump >= 1)
             && (!past(Phase::Identify) || self.unit.is_some())
-            && (!self.unit_locked || self.unit.is_some() && self.dump > 0)
+            && (self.unit.is_none() || self.dump > 0)
+            && (!self.unit_locked || self.unit.is_some())
             && (!past(Phase::Save) || backup)
             && (access || no_access && !past(Phase::Form))
             && second
