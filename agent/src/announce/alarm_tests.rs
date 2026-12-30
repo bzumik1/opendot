@@ -77,6 +77,15 @@ impl Earpiece {
     }
 }
 
+fn melodies() -> &'static [Vec<u8>] {
+    static MELODIES: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
+    MELODIES.get_or_init(|| {
+        (0..8)
+            .map(|pass| chime::pcm(Sound::Finished(pass)))
+            .collect()
+    })
+}
+
 impl Sink for Earpiece {
     fn begin(&mut self, _: Format) {
         self.melody = None;
@@ -87,15 +96,9 @@ impl Sink for Earpiece {
         if cancel.load(Ordering::SeqCst) {
             return false;
         }
-        static MELODIES: OnceLock<Vec<Vec<u8>>> = OnceLock::new();
-        let melodies = MELODIES.get_or_init(|| {
-            (0..8)
-                .map(|pass| chime::pcm(Sound::Finished(pass)))
-                .collect()
-        });
         if self.melody.is_none()
             && pcm.iter().any(|&byte| byte != 0)
-            && melodies.iter().any(|melody| melody.starts_with(pcm))
+            && melodies().iter().any(|melody| melody.starts_with(pcm))
         {
             self.ear.knocks.fetch_add(1, Ordering::SeqCst);
             while self.ear.closed.load(Ordering::SeqCst) {
@@ -1822,6 +1825,7 @@ const LATER_CASES: Duration = Duration::from_secs(10);
 
 #[test]
 fn alarm_cases_that_wait_in_real_time() {
+    melodies();
     let cases: [(&str, fn()); 40] = [
         (
             "the_start_is_told_within_one_piece_of_the_output",
