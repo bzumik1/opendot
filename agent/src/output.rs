@@ -825,10 +825,20 @@ pub(crate) mod tests {
     }
 
     fn subscribed_player(addr: SocketAddr, failed: bool) -> NoiseClient {
+        subscribed_device(addr, failed, false)
+    }
+
+    fn subscribed_device(addr: SocketAddr, failed: bool, voice: bool) -> NoiseClient {
         let mut client = connect(addr);
         client.send(SUBSCRIBE, &[]);
         client.expect(UPTIME);
         assert_eq!(client.receive().unwrap(), problem(failed));
+        if voice {
+            assert_eq!(
+                client.expect(NOTICE_STATE_RESPONSE),
+                notice_state(fnv1_hash(NOTICE_OBJECT_ID), Notice::None)
+            );
+        }
         assert_eq!(
             client.expect(STATE_RESPONSE),
             state(key(), level(50, false))
@@ -1667,7 +1677,7 @@ pub(crate) mod tests {
         voice_handoff: bool,
         on_playing: impl FnOnce(&mut NoiseClient),
     ) -> NoiseClient {
-        let mut client = subscribed_player(addr, false);
+        let mut client = subscribed_device(addr, false, voice_handoff);
         if voice_handoff {
             expect_notice(&mut client, "none");
         }
