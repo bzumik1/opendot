@@ -12,39 +12,8 @@ usage() {
 }
 
 run_parts() {
-	chosen=$*
-	OUT=$(mktemp -d "${TMPDIR:-/tmp}/wifi-recover-parts.XXXXXX") || exit 1
-	trap 'rm -rf "$OUT"' EXIT
-	trap 'kill $pids 2> /dev/null; wait; exit 1' HUP INT TERM
-	pids=
 	export SHELL_UNDER_TEST
-	for part in $chosen; do
-		mkdir "$OUT/$part" || exit 1
-		TMPDIR=$OUT/$part sh "$0" --run-part "$part" "$OUT/$part.sum" > "$OUT/$part.log" 2>&1 &
-		pids="$pids $!"
-	done
-	cases=0 tests=0 fails=0 broken=
-	set -- $pids
-	for part in $chosen; do
-		wait "$1"
-		rc=$?
-		shift
-		echo "== part $part =="
-		cat "$OUT/$part.log"
-		part_cases=0 part_tests=0 part_fails=0 end=
-		read -r part_cases part_tests part_fails end 2> /dev/null < "$OUT/$part.sum"
-		[ "$end" = end ] && [ "$part_cases" -gt 0 ] && [ "$rc" = "$((part_fails > 0))" ] || {
-			echo "FAIL part $part did not finish: exit $rc, sum '$(cat "$OUT/$part.sum" 2> /dev/null)'"
-			broken="$broken $part"
-			continue
-		}
-		cases=$((cases + part_cases))
-		tests=$((tests + part_tests))
-		fails=$((fails + part_fails))
-	done
-	echo "$tests checks in $cases cases, $fails failed${broken:+, unfinished parts:$broken} ($SHELL_UNDER_TEST)"
-	[ -n "$chosen" ] && [ "$fails" = 0 ] && [ -z "$broken" ]
-	exit
+	exec python3 -IB "$(dirname "$0")/run-wifi-recover-parts.py" "$0" "$@"
 }
 
 case "$#:${1:-}" in
@@ -183,7 +152,7 @@ case "$1" in *.*) ;; *) echo "sleep $1" >> "$T/calls" ;; esac
 if [ "$1" = 15 ] && [ -p "$T/next$SUPERVISOR" ]; then
 	echo "$PPID" > "$T/pid$SUPERVISOR"
 	echo > "$T/checked$SUPERVISOR"
-	[ "$(timeout 60 cat "$T/next$SUPERVISOR")" = check ] || kill "$PPID"
+	[ "$(timeout --foreground 60 cat "$T/next$SUPERVISOR")" = check ] || kill "$PPID"
 fi
 exit 0
 EOF
@@ -310,7 +279,7 @@ supervise() {
 }
 
 tell_supervisor() {
-	timeout 60 sh -c 'echo "$1" > "$2"' sh "$1" "$T/next$SUPERVISOR"
+	timeout --foreground 60 sh -c 'echo "$1" > "$2"' sh "$1" "$T/next$SUPERVISOR"
 }
 
 supervised_check() {
@@ -320,7 +289,7 @@ supervised_check() {
 		with_step_env "$T/bin:$WORK/bin" $SHELL_UNDER_TEST "$SCRIPT" run &
 		echo $! > "$T/supervisor$SUPERVISOR"
 	fi
-	timeout 60 cat "$T/checked$SUPERVISOR" > /dev/null || check "the supervisor finishes its check" no yes
+	timeout --foreground 60 cat "$T/checked$SUPERVISOR" > /dev/null || check "the supervisor finishes its check" no yes
 }
 
 stop_supervisor() {
@@ -2130,7 +2099,7 @@ done
 
 compared() {
 	PATH="$WORK/bin:$PATH" OPENDOT_WIFI_RUN="$T/run" OPENDOT_WIFI_CTRL=/run/wpa_supplicant OPENDOT_PROC="$T/proc" \
-		OPENDOT_SYSNET="$T/sys" OPENDOT_KMSG="$T/kmsg" timeout 20 $SHELL_UNDER_TEST "$SCRIPT" diag |
+		OPENDOT_SYSNET="$T/sys" OPENDOT_KMSG="$T/kmsg" timeout --foreground 20 $SHELL_UNDER_TEST "$SCRIPT" diag |
 		sed -n -e 's/^networks in memory match the runtime file$/match/p' \
 			-e 's/^networks in memory differ from the runtime file$/differ/p' \
 			-e 's/^the runtime file is not fully understood$/unreadable/p' \
@@ -2317,7 +2286,7 @@ run_until 615 1185
 rm "$T/run/wpa_supplicant.conf"
 mkfifo "$T/run/wpa_supplicant.conf"
 echo "1215.42 9999.00" > "$T/proc/uptime"
-with_step_env "$WORK/bin" timeout 20 $SHELL_UNDER_TEST "$SINGLE"
+with_step_env "$WORK/bin" timeout --foreground 20 $SHELL_UNDER_TEST "$SINGLE"
 check "the check ends" "$?" 0
 check "reason logged" "$(logged 'not a readable regular file')" 1
 check "nothing stopped or started" "$(count '^kill ') $(count '^wpa_supplicant ')" "0 0"
@@ -2671,5 +2640,5 @@ done
 fi
 
 echo "$TESTS checks in $CASES cases, $FAILS failed ($SHELL_UNDER_TEST, part $PART)"
-echo "$CASES $TESTS $FAILS end" > "$SUM"
+echo "$CASES $TESTS $FAILS end" > "$SUM" || exit 1
 [ "$FAILS" = 0 ] && [ "$CASES" -gt 0 ]

@@ -145,6 +145,7 @@ jobs:
             busybox ash -n "$f"
           done
           shellcheck -S warning $overlay/usr/sbin/opendot-wifi-recover $overlay/etc/init.d/S42wifirecover tools/test-wifi-recover.sh tools/wifi-config-cases.sh
+          python3 -IB tools/test-wifi-recover-parts.py
           sh tools/test-wifi-recover.sh
           sh -n tools/test-wifi-fallback.sh
           busybox ash -n tools/test-wifi-fallback.sh
