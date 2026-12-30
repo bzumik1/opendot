@@ -2123,7 +2123,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn wav(script_audio: Vec<u8>) -> crate::http_source::tests::Script {
+    pub(crate) fn wav(script_audio: Vec<u8>) -> crate::http_source::tests::Script {
         serve(move |mut s| {
             let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
             let _ = s.write_all(&header(48_000, 1, None));

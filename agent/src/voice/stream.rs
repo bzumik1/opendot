@@ -181,6 +181,7 @@ impl Voice {
                     id,
                     announcement: false,
                     early: false,
+                    stopped: false,
                     limit: Some(Instant::now() + self.timing.early),
                     finished: None,
                     ticket,

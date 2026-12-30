@@ -507,6 +507,7 @@ struct Speech {
     id: u64,
     announcement: bool,
     early: bool,
+    stopped: bool,
     limit: Option<Instant>,
     finished: Option<(String, Order)>,
     ticket: Arc<Ticket>,
@@ -1067,16 +1068,17 @@ impl Inner {
     }
 
     #[cfg(feature = "announce")]
-    fn speaks_early(&self) -> bool {
+    fn has_pending_early_answer(&self) -> bool {
         matches!(self.phase, Phase::AwaitingEnd { .. })
-            && self
-                .speech
-                .as_ref()
-                .is_some_and(|speech| speech.early && speech.ticket.end().is_none())
+            && self.speech.as_ref().is_some_and(|speech| {
+                speech.early
+                    && !speech.stopped
+                    && matches!(speech.ticket.end(), None | Some(End::Unheard))
+            })
     }
 
     #[cfg(not(feature = "announce"))]
-    fn speaks_early(&self) -> bool {
+    fn has_pending_early_answer(&self) -> bool {
         false
     }
 
@@ -1591,6 +1593,7 @@ impl Voice {
             return;
         };
         let wanted = end == End::Unheard
+            && !speech.stopped
             && matches!(inner.phase, Phase::AwaitingEnd { .. } | Phase::Idle)
             && self.closing().is_none();
         if let Some((url, order)) = speech.finished.take().filter(|_| wanted) {
@@ -1654,6 +1657,7 @@ impl Voice {
                     id,
                     announcement: false,
                     early,
+                    stopped: false,
                     limit,
                     finished: None,
                     ticket,
@@ -1726,6 +1730,7 @@ impl Voice {
             id,
             announcement: true,
             early: false,
+            stopped: false,
             limit: None,
             finished: None,
             ticket,
@@ -2208,6 +2213,14 @@ impl Voice {
         }
     }
 
+    #[cfg(feature = "announce")]
+    pub fn media_stop(&self) {
+        self.dismiss(Dismissal::MediaStop);
+        if let Some(speech) = &mut self.lock().speech {
+            speech.stopped = true;
+        }
+    }
+
     pub fn stop(&self) {
         self.stop_locked(self.lock());
     }
@@ -2435,7 +2448,7 @@ impl Voice {
                 inner.closings += 1;
             }
             inner.refuse_follow_up("muted");
-            if !inner.speaks_early() {
+            if !inner.has_pending_early_answer() {
                 self.cut(&mut inner, "muted");
             }
             inner.wake();
@@ -9469,6 +9482,66 @@ pub(crate) mod tests {
             fake.finish(true);
             assert_eq!(client.expect(RESPONSE_FINISHED), [8, 1]);
             plays_and_reports_once(&voice, &fake, &mut client);
+        }
+
+        #[test]
+        fn media_stop_prevents_a_retry_after_an_unheard_answer() {
+            use crate::http_source::tests::{origin, serve};
+            use crate::output::{Output, Playback};
+
+            for timers in [true, false] {
+                let failed = serve(drop);
+                let fallback = crate::announce::tests::wav(constant(10_000, 4800));
+                let (voice, _, mut client) = ready(timing());
+                let player = crate::player_with_sink(
+                    vec![origin(failed.addr), origin(fallback.addr)],
+                    Vec::new(),
+                    Box::new(crate::announce::SoftwareSink::new(Duration::ZERO)),
+                    Arc::new(Output::default()),
+                    Some(Arc::clone(&voice)),
+                    false,
+                )
+                .unwrap();
+                if timers {
+                    crate::keep_timers("memory", &voice, Some(Arc::clone(&player))).unwrap();
+                }
+                listening(&voice, &mut client);
+                run_started(&mut client, &url(failed.addr));
+                progress(&mut client, b"1");
+                sync(&mut client);
+                wait_quiet(&player);
+                assert_eq!(
+                    voice.lock().speech.as_ref().unwrap().ticket.end(),
+                    Some(End::Unheard)
+                );
+                let generation = player.generation();
+                player.stop();
+                full_answer(&mut client, &url(fallback.addr));
+                assert!(client.expect(RESPONSE_FINISHED).is_empty());
+                assert_eq!(player.generation(), generation);
+                expect_silence(&mut client);
+            }
+        }
+
+        #[test]
+        fn mute_keeps_the_input_closed_during_a_retry_after_an_unheard_answer() {
+            let mut c = counted(timing(), true);
+            streaming_answer(&c.voice, &c.fake, &mut c.client);
+            c.fake.end(End::Unheard);
+            let sent = c.voice.status().sent;
+            c.voice.set_mute(Mute::On);
+            assert_eq!(c.voice.status().phase, "awaiting the end");
+            assert!(!c.voice.input_open());
+            c.quiet_for_a_while_with(1);
+            full_answer(&mut c.client, URL);
+            wait_phase(&c.voice, "idle");
+            assert_eq!(c.fake.calls(), [URL]);
+            c.quiet_for_a_while_with(1);
+            c.fake.finish(true);
+            assert_eq!(c.client.expect(RESPONSE_FINISHED), [8, 1]);
+            assert_eq!(c.voice.start(1), Err(Refused::Muted));
+            c.quiet_for_a_while_with(1);
+            assert_eq!(c.voice.status().sent, sent);
         }
 
         #[test]
