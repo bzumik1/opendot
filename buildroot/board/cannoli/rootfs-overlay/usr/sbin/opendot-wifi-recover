@@ -56,7 +56,7 @@ NAMES_GAP=60
 NAMES_BUDGET=5
 PENDING_SECONDS=600
 
-STATE_KEYS="cls act_since next_scan next_reassociate next_cycle cycles next_restart episode_restarts boot_restarts busy_replies scan_reply assoc lease_since renew_done rebind_done next_dhcp daemons_missing watchdog calls silent_restart names_for names_pid names_want names_done names_failed lost_for lost_last"
+STATE_KEYS="cls act_since next_scan next_reassociate next_cycle cycles next_restart episode_restarts boot_restarts busy_replies scan_reply assoc lease_since renew_done rebind_done next_dhcp daemons_missing watchdog calls silent_restart names_for names_pid names_want names_done names_failed names_key names_skip names_active lost_for lost_last"
 
 terminated=0
 pending=
@@ -299,6 +299,9 @@ load_state() {
 	calls=0
 	silent_restart=0
 	names_for=unsure
+	names_key=
+	names_skip=
+	names_active=0
 	names_pid=
 	names_want=
 	names_done=
@@ -831,15 +834,17 @@ disassociated_step() {
 }
 
 read_names() {
-	names_sum='' names_own='' names_ids=''
+	names_sum='' names_own='' names_ids='' names_quick=''
 	[ -f "$NAMES" ] && runtime_file_readable || return 1
 	while IFS='=' read -r key value; do
 		case $key in
 		sum) names_sum=$value ;;
 		own) names_own=$value ;;
 		ids) names_ids=$value ;;
+		quick) names_quick=$value ;;
 		esac
 	done < "$NAMES"
+	case "$names_quick" in probe) ;; *[!0-9-]* | *--* | *-) return 1 ;; -*) ;; *) return 1 ;; esac
 	case "$names_own" in "" | *[!0-9]*) return 1 ;; esac
 	case "$names_ids" in "" | *[!0-9\ ]*) return 1 ;; esac
 	[ -n "$names_sum" ] && [ "$names_sum" = "$(sha256sum < "$RUN_CONF" 2> /dev/null)" ]
@@ -936,20 +941,145 @@ names_on() {
 	names_end all $names_ids
 }
 
+quick_plan() {
+	runtime=$(tr '\000' '\001' < "$RUN_CONF") || return 1
+	RUNTIME="$runtime" LISTED="$listed" CTRL="$CTRL" LIST_HEADER="$LIST_HEADER" IDS="$names_ids" OWN="$names_own" \
+		FIRST="$names_quick" SKIP="$names_skip" JOINED="$joined" CURRENT="$current" FLAG="$flag" LC_ALL=C awk "$CONF_AWK"'
+		function remember(ids,   i,n,pos) {
+			n = split(ids,pos,"-")
+			for (i = 2; i <= n; i++) {
+				if (pos[i] !~ /^(0|[1-9][0-9]*)$/ || pos[i] + 0 >= total) exit 1
+				if (choice[pos[i]+1] != "1") skip[ssid[pos[i]+1]] = 1
+			}
+		}
+		function matches(   row,rows,cell,found) {
+			rows = split(ENVIRON["LISTED"],list,"\n") - 1
+			if (rows != total || list[1] != ENVIRON["LIST_HEADER"] || length(ENVIRON["LISTED"]) + 1 >= 3886) return 0
+			for (row = 1; row <= rows; row++) {
+				if (split(list[row+1],cell,"\t") != 4 || cell[1] !~ /^(0|[1-9][0-9]*)$/ || cell[1] + 0 > 2147483647) return 0
+				if (row == 1) offset = cell[1] + 0
+				if (cell[1] + 0 != offset + row - 1 || ssid[row] != ":" cell[2]) return 0
+				if (cell[4] !~ /^(\[CURRENT\])?(\[DISABLED\])?(\[TEMP-DISABLED\])?$/) return 0
+				if ((given[row,"disabled"] == "1") != (cell[4] ~ /\[DISABLED\]/)) return 0
+				if (cell[4] ~ /\[CURRENT\]/) {
+					if (found || ":" cell[1] != ":" ENVIRON["JOINED"] || ssid[row] != ":" ENVIRON["CURRENT"]) return 0
+					found = 1
+				}
+			}
+			return found || ENVIRON["JOINED"] == ""
+		}
+		BEGIN {
+			read_runtime()
+			if (bad || block || !total || !((0,"ctrl_interface") in given) || ENVIRON["OWN"] + 0 > total) exit 1
+			for (row = 1; row <= total; row++) {
+				name = ssid[row] = ":" printable(given[row,"ssid"])
+				choice[row] = ((row,"scan_ssid") in given) ? given[row,"scan_ssid"] : "auto"
+				if (copies[name]++ && setting[name] != choice[row]) exit 1
+				setting[name] = choice[row]
+				if (choice[row] == "auto") ids = ids (ids == "" ? "" : " ") (row - 1)
+			}
+			if (":" ids != ":" ENVIRON["IDS"]) exit 1
+			remember(ENVIRON["FIRST"])
+			for (name in skip) initial[name] = 1
+			remember(ENVIRON["SKIP"])
+			if (ENVIRON["FLAG"] == "0" || ENVIRON["FLAG"] == "unknown") skip[":" ENVIRON["CURRENT"]] = 1
+			for (row = 1; row <= total; row++) {
+				if (choice[row] != "auto") continue
+				if (ssid[row] in skip) {
+					seen = seen "-" (row - 1)
+					if (!(ssid[row] in initial)) other = other " off" (row - 1)
+				} else other = other " " (row - 1)
+			}
+			printf "%s %s%s\n", (seen == "" ? "none" : seen), (matches() ? "ok" : "retry"), other
+		}
+	'
+}
+
+quick_names() {
+	joined=
+	current=
+	flag=
+	listed=$(wpa list_networks) || listed=
+	rows=${listed#*"
+"}
+	offset=${rows%%"	"*}
+	case "$offset" in "" | *[!0-9]*) offset=unknown ;; esac
+	if [ "$state" = COMPLETED ]; then
+		case "$network" in "" | *[!0-9]*) joined=unknown; flag=unknown ;; *) joined=$network ;; esac
+		current=$(printf '%s\n' "$reply" | sed -n 's/^ssid=//p')
+		goal=quick-$offset-$joined
+		if [ -z "$flag" ] && [ "$names_want" != "$goal" ]; then
+			flag=$(wpa get_network "$joined" scan_ssid) || flag=unknown
+			case "$flag" in 0 | 1) ;; *) flag=unknown ;; esac
+		fi
+	else
+		goal=lost-$offset
+	fi
+	plan=$(quick_plan) || return 0
+	set -- $plan
+	[ "$#" -ge 2 ] || return 0
+	if [ "$names_skip" != "$1" ]; then
+		names_skip=$1
+		names_for=unsure
+		names_want=
+	fi
+	if [ "$2" != ok ]; then
+		names_for=unsure
+		return 0
+	fi
+	[ "$names_for" != "$goal" ] || return 0
+	shift 2
+	mine=
+	others=
+	if [ "$names_active" = 1 ] || [ -z "$joined" ]; then
+		for pos; do
+			one=$((offset + ${pos#off}))
+			[ "$one" != "$joined" ] || continue
+			if [ "$pos" != "${pos#off}" ]; then
+				[ "$names_active" != 1 ] || others="$others $one"
+			elif [ -z "$joined" ] || { [ "$joined" -ge "$((offset + names_own))" ] && [ "$pos" -lt "$names_own" ]; }; then
+				mine="$mine $one"
+			else
+				others="$others $one"
+			fi
+		done
+		names_active=1
+	fi
+	names_begin "$goal" || return 0
+	[ -z "$flag" ] || [ $(($(uptime_now) - names_began)) -lt "$NAMES_BUDGET" ] || return 0
+	set_names 1 $mine && set_names 0 $others
+	names_end "$goal" $mine $others
+}
+
 names_step() {
 	[ "$state" != COMPLETED ] || lost_for=0
 	! held && read_names || return 0
+	[ "$names_quick" != "-$names_ids" ] || return 0
 	pid=$(pid_of "$WPA_PID" wpa_supplicant) || return 0
 	names_began=$(uptime_now)
 	names_sent=0
+	record="${names_sum%% *}-$names_own-$names_quick"
+	if [ "$record" != "$names_key" ]; then
+		names_key=$record
+		names_skip=
+		names_active=0
+		names_for=unsure
+		names_want=
+		lost_for=0
+		lost_before=-1
+	fi
 	[ "$pid" = "$names_pid" ] || { names_pid=$pid; names_for=unsure; names_want=; }
 	case $state in
 	"") ;;
-	COMPLETED) names_off ;;
+	COMPLETED)
+		if [ "$names_quick" = probe ]; then names_off; else quick_names; fi
+		;;
 	*)
 		[ "$lost_before" -lt 0 ] || [ $((now - lost_before)) -gt "$NAMES_GAP" ] || lost_for=$((lost_for + now - lost_before))
 		lost_last=$now
-		[ "$lost_for" -lt "$NAMES_AFTER" ] || names_on
+		if [ "$lost_for" -ge "$NAMES_AFTER" ]; then
+			if [ "$names_quick" = probe ]; then names_on; else quick_names; fi
+		fi
 		;;
 	esac
 }
@@ -1027,7 +1157,7 @@ diag() {
 	echo "boot_id $(cat "$PROC/sys/kernel/random/boot_id" 2> /dev/null)"
 	if watchdog_tolerates_outages; then echo "watchdog PR #22 marker present"; else echo "watchdog PR #22 marker missing"; fi
 	echo "--- recover state"
-	cat "$STATE" 2> /dev/null
+	sed '/^names_key=/d' "$STATE" 2> /dev/null
 	[ -e "$HOLD" ] && echo "hold file present"
 	[ -e "$LINK_RESTORE" ] && echo "link restore unfinished"
 	echo "--- daemons"
