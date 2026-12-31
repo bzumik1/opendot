@@ -101,6 +101,7 @@ struct Core {
     asking: bool,
     given: bool,
     absent: bool,
+    judged: bool,
     bar: (u32, u32),
     restored: u32,
     loading: Option<JoinHandle<()>>,
@@ -139,7 +140,7 @@ fn guard(plan: &Plan) -> Outcome<()> {
     if plan.release_keys.is_empty() {
         return Err(Stop::new(
             "E_RELEASE",
-            "There is no official OpenDot release for this installer yet. Nothing can be installed.",
+            "There is no official OpenDot release for this installer yet, so the simple installation cannot install anything.",
         ));
     }
     Ok(())
@@ -285,6 +286,7 @@ impl SimpleEngine {
             asking: false,
             given: false,
             absent: false,
+            judged: false,
             bar: (0, 0),
             restored: 0,
             loading: None,

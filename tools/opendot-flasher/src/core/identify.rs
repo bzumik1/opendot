@@ -6,7 +6,7 @@ use crate::core::fdt::anti_rollback;
 use crate::core::journal::Manifest;
 use crate::core::plan::Plan;
 use crate::core::store::Store;
-use crate::core::ubi::{Geometry, RawSource};
+use crate::core::ubi::{Geometry, RawSource, UbiMap};
 use sha2::Digest as _;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -439,6 +439,39 @@ fn unit_identity(plan: &Plan, flash: Option<&Flash>) -> Outcome<(Check, Option<S
         check("identity", true, "readable, with a usable factory address"),
         Some(sha(&data)),
     ))
+}
+
+pub fn contested(
+    plan: &Plan,
+    source: &dyn RawSource,
+    ecc: &[u64],
+    map: &UbiMap,
+    saved: &[&str],
+) -> Outcome<Vec<String>> {
+    let flash = Flash::scan(plan, source, ecc)?;
+    let same = |id: u32, lebs: usize| {
+        (0..lebs as u32).all(|lnum| {
+            let judged = flash.copies.get(&(id, lnum)).map(|block| block.peb);
+            let mapped = map.volumes.get(&id).and_then(|held| held.get(&lnum));
+            judged == mapped.map(|leb| leb.peb)
+        })
+    };
+    let judged = |name: &str| {
+        name == "misc"
+            || name == IDME_VOLUME
+            || STAMPED.contains(&name)
+            || TWINS
+                .iter()
+                .any(|(_, first, second)| name == *first || name == *second)
+    };
+    let table = (!same(TABLE_ID, 2)).then(|| "volume-table".to_owned());
+    let volumes = plan
+        .volumes
+        .iter()
+        .filter(|volume| judged(&volume.name) || saved.contains(&volume.name.as_str()))
+        .filter(|volume| !same(volume.id, volume.lebs))
+        .map(|volume| volume.name.clone());
+    Ok(table.into_iter().chain(volumes).collect())
 }
 
 pub fn identify(

@@ -29,10 +29,11 @@ The program opens in the simple installation. "Expert mode" in the header leads 
 
 Expert mode opens without the dialog when
 
+- the program is already in expert mode: a page opened through a new link shows it at once, also in another browser,
 - the folder of `--session` holds a `session.json` and no `simple.json`,
 - the command names `--copy-to`, `--keys` or a file or folder of the release, unless the folder of `--session` holds a `simple.json`,
-- the command has no `--session`, an expert session has begun and the simple installation has written nothing,
-- the page is loaded again in a tab where expert mode was opened without the program and not left.
+- the command has no `--session`, an expert session has begun in the default folder `opendot-flasher/session` and the simple installation has written nothing in `opendot-flasher/simple`, both under `$XDG_DATA_HOME`, or `~/.local/share` when that is not set,
+- the page is loaded again in a tab where expert mode was opened without the program and not left, as long as the browser still remembers that choice.
 
 ## Before you start
 

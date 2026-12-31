@@ -293,6 +293,7 @@
     "back": "Návrat původního softwaru se zastavil",
     "differs": "V tomto Echu je jiný software než ten, se kterým byl OpenDot vyzkoušený.",
     "unchanged": "Nic se nezměnilo.",
+    "uncertain": "Část paměti Echa je poškozená nebo uložená dvakrát a není jisté, která verze platí. Instalace proto nemůže pokračovat.",
     "retry": {
       "next": "Zkontrolujte oba kabely a napájení nechte připojené.",
       "button": "Zkusit znovu"
@@ -364,8 +365,8 @@
   },
   "expert": {
     "title": "Otevřít odborný režim?",
-    "text": "Tento režim umí zapisovat do skutečného Echa a po chybě se Echo už nemusí spustit. Ukazuje každý jednotlivý krok, je v angličtině a je určený lidem, kteří znají podrobnosti.",
-    "demo": "V tomto demu je Echo jen simulované. Mimo demo umí tento režim zapisovat do skutečného Echa. Ukazuje každý jednotlivý krok, je v angličtině a je určený lidem, kteří znají podrobnosti.",
+    "text": "Tento režim umí zapisovat do skutečného Echa a po chybě se Echo už nemusí spustit. Na skutečném Echu ještě nikdy nebyl vyzkoušený. Ukazuje každý jednotlivý krok, je v angličtině a je určený lidem, kteří znají podrobnosti.",
+    "demo": "V tomto demu je Echo jen simulované. Mimo demo umí tento režim zapisovat do skutečného Echa, na žádném ale ještě nebyl vyzkoušený. Ukazuje každý jednotlivý krok, je v angličtině a je určený lidem, kteří znají podrobnosti.",
     "confirm": "Otevřít odborný režim",
     "cancel": "Zůstat tady"
   },

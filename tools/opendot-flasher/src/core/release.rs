@@ -188,7 +188,7 @@ fn check_files(plan: &Plan, files: &[Item]) -> Outcome<()> {
 pub fn open_release(plan: &Plan, json: &[u8], signature: &[u8]) -> Outcome<Release> {
     if plan.release_keys.is_empty() {
         return refuse(
-            "There is no official OpenDot release for this installer yet. Nothing can be installed.",
+            "There is no official OpenDot release for this installer yet, so the simple installation cannot install anything.",
         );
     }
     if json.len() as u64 > JSON_LIMIT || signature.len() as u64 > SIGNATURE_LIMIT {

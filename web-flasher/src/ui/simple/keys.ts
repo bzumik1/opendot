@@ -139,6 +139,9 @@ export const stopView = (problem: NonNullable<Simple['problem']>, restoring = fa
   if (problem.kind === 'plug' && problem.interrupted) {
     return { title: 'stopped.interrupted.title', text: 'stopped.interrupted.text', action: 'retry', entry: null, light: 'alarm', key: false, cut: true }
   }
+  if (problem.code === 'E_BACKUP' && problem.checks.length > 0) {
+    return { title: 'stopped.title', text: 'stopped.uncertain', action: problem.kind, entry: 'stop', light: 'alarm', key: false, cut: false }
+  }
   const differs = problem.checks.length > 0
   return {
     title: restoring ? 'stopped.back' : 'stopped.title',
