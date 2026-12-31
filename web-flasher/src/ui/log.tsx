@@ -12,9 +12,10 @@ export const LogPanel = (): JSX.Element => {
   const { snap, hosts } = useApp()
   const id = useId()
   const box = useRef<HTMLPreElement | null>(null)
+  const text = snap.log.length > 0 ? snap.log.join('\n') : t.log.empty
   useEffect(() => {
     if (box.current) box.current.scrollTop = box.current.scrollHeight
-  }, [snap.log])
+  }, [text])
   const save = (): void => {
     const now = new Date()
     const { system, browser } = hosts.capabilities()
@@ -28,7 +29,7 @@ export const LogPanel = (): JSX.Element => {
         {t.log.label}
       </p>
       <pre ref={box} tabIndex={0} aria-labelledby={id}>
-        {snap.log.length > 0 ? snap.log.join('\n') : t.log.empty}
+        {text}
       </pre>
       <Button onClick={save}>{t.log.save}</Button>
       <p class="help">{t.log.help}</p>
