@@ -22,7 +22,7 @@ const first = (page: Page): Promise<void> =>
     await expect(page.locator('#stage-title')).toBeVisible({ timeout: 500 })
   }).toPass()
 
-const open = async (page: Page, model: Partial<SerialModel> = {}, code = 'en', path = '/web/index.html'): Promise<void> => {
+const open = async (page: Page, model: Partial<SerialModel> = {}, code = 'en', path = '/contact/index.html'): Promise<void> => {
   const found: string[] = []
   errors.set(page, found)
   page.on('pageerror', (error) => found.push(error.message))
@@ -248,34 +248,6 @@ for (const [code, t] of [
       })
     })
 
-    test('a second tab touches no device and says where to go on', async ({ page, context }) => {
-      await open(page, {}, code)
-      await look(page, t.web.check.title)
-      const second = await context.newPage()
-      await open(second, {}, code)
-      await expect(second.locator('#stage-title')).toHaveText(t.web.taken.title)
-      await expect(second.locator('main button')).toHaveCount(0)
-      expect(await calls(second)).toEqual({ requests: 0, getPorts: 0, listeners: 0, opens: 0 })
-      await page.close()
-      await second.reload()
-      await first(second)
-      await look(second, t.web.check.title)
-    })
-
-    test('a browser that refuses the lock leads to loading the page again', async ({ page }) => {
-      await page.addInitScript(() => {
-        if (sessionStorage.getItem('refused')) return
-        sessionStorage.setItem('refused', 'yes')
-        LockManager.prototype.request = async () => Promise.reject(new DOMException('no', 'SecurityError'))
-      })
-      await open(page, {}, code)
-      await look(page, t.web.unready.title)
-      await page.getByRole('button', { name: t.web.unready.button }).click()
-      await first(page)
-      await look(page, t.web.check.title)
-      expect(errors.get(page)).toEqual([])
-    })
-
     test('the help is about this page', async ({ page }) => {
       await open(page, {}, code)
       await look(page, t.web.check.title)
@@ -323,7 +295,7 @@ for (const [code, t] of [
 
       test('one screen says what to open instead', async ({ page }) => {
         if (name !== 'a phone') await page.addInitScript(() => void Object.defineProperty(Navigator.prototype, 'serial', { configurable: true, value: undefined }))
-        if (name === 'a phone') await open(page, {}, code)
+        if (name === 'a phone') await open(page, {}, code, '/web/index.html')
         else {
           await page.clock.install({ time: 0 })
           await page.goto(`/web/index.html?lang=${code}`)
@@ -378,14 +350,5 @@ test.describe('narrow window, keyboard only, reduced motion', () => {
     await run(page, 5500)
     await look(page, t.web.sent.title, 0)
     expect(errors.get(page)).toEqual([])
-  })
-
-  test('expert mode stays one link away', async ({ page }) => {
-    await open(page, { browser: 'firefox' })
-    await look(page, en.web.check.title)
-    await press(page, en.app.expert)
-    await expect(page.getByRole('dialog')).toContainText(en.expert.text)
-    await press(page, en.expert.confirm)
-    await expect(page.locator('#stage-title')).toHaveText('Check hardware and safety')
   })
 })

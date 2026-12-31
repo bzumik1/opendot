@@ -548,7 +548,7 @@
       "title": "The Echo received the first program",
       "confirmed": "The Echo confirmed that it is starting it.",
       "unknown": "Everything was sent, but the Echo did not confirm that it started.",
-      "next": "This is as far as this page goes for now. Nothing on the Echo was changed for good; you may unplug the power."
+      "next": "Leave everything connected, the page goes on by itself."
     },
     "closed": {
       "title": "The window is closed",
@@ -583,11 +583,6 @@
     "taken": {
       "title": "This page is open in another tab",
       "text": "Go on in the other tab. Or close it and load this page again."
-    },
-    "unready": {
-      "title": "The page did not start properly",
-      "text": "Nothing was sent to the Echo. Load the page again.",
-      "button": "Load again"
     }
   },
   "allow": {

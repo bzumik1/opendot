@@ -37,7 +37,7 @@ const answered = async <T>(work: Promise<T>, otherwise: () => Stop): Promise<T> 
   }
 }
 
-const sendLoader = async (run: Run, why: PlugWhy, gapless: boolean): Promise<void> => {
+export const sendLoader = async (run: Run, why: PlugWhy, gapless: boolean): Promise<void> => {
   const { way, clock, cable } = run.outside
   const made = contact(way, cable.factory, run.get('files').image, clock)
   const shown = { ...made, unplugged: () => run.press?.() }

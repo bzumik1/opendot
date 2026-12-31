@@ -548,7 +548,7 @@
       "title": "Echo dostalo první program",
       "confirmed": "Echo potvrdilo, že ho spouští.",
       "unknown": "Všechno se odeslalo, ale Echo nepotvrdilo, že se program spustil.",
-      "next": "Dál zatím tato stránka neumí. Na Echu se nic natrvalo nezměnilo, napájení můžete odpojit."
+      "next": "Všechno nechte zapojené, stránka pokračuje sama."
     },
     "closed": {
       "title": "Okno je zavřené",
@@ -583,11 +583,6 @@
     "taken": {
       "title": "Stránka je otevřená v jiné kartě",
       "text": "Pokračujte v té druhé kartě. Nebo ji zavřete a načtěte tuto stránku znovu."
-    },
-    "unready": {
-      "title": "Stránka se nespustila správně",
-      "text": "Do Echa se nic neposlalo. Načtěte stránku znovu.",
-      "button": "Načíst znovu"
     }
   },
   "allow": {

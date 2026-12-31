@@ -9,7 +9,7 @@ import { buildId, planRecord, recordImage } from '../record'
 import { Stop } from '../stop'
 import { bytesSource, type Digest, type Source } from '../store'
 import type { Run } from './run'
-import { greetLoader, start } from './start'
+import { greetLoader, sendLoader, start } from './start'
 
 const SAYS = 'opendot-flash: '
 const RETURN_LIMIT = 60000
@@ -187,9 +187,8 @@ const detach = async (run: Run): Promise<void> => {
 
 const gone = (): Stop => new Stop('E_BL2', 'The Echo did not come back after the restart.')
 
-export const restartToLoader = async (run: Run): Promise<void> => {
+const restartItself = async (run: Run): Promise<void> => {
   const { cable: { factory }, clock } = run.outside
-  await detach(run)
   run.view.work('loader')
   let stopArrivals = (): void => {}
   const arrival = new Promise<unknown>((resolve) => {
@@ -214,6 +213,12 @@ export const restartToLoader = async (run: Run): Promise<void> => {
   } finally {
     stopArrivals()
   }
+}
+
+export const restartToLoader = async (run: Run): Promise<void> => {
+  await detach(run)
+  if (run.outside.cable.factory.permission() === 'lasting') await restartItself(run)
+  else await sendLoader(run, 'checked', true)
   await greetLoader(run)
 }
 

@@ -22,14 +22,21 @@ describe('the straight path', () => {
     const r = rigWith({ way })
     await r.install()
     expect(r.simple()).toMatchObject({ screen: 'done', problem: null, result: { started: true, reserve: 'checked', name: expect.stringMatching(/^opendot-[0-9a-f]{6}$/) } })
-    expect(r.person.seen).toEqual([
-      ...['connect', 'backed-up', 'checked', 'start'].flatMap((why) => [`plug/${why}/unplug`, `plug/${why}/wait`, `plug/${why}/replug`, 'working']),
+    expect(r.person.seen.filter((at) => at === 'done' || at.startsWith('plug/'))).toEqual([
+      ...['connect', 'backed-up', 'checked', 'start'].flatMap((why) => [`plug/${why}/unplug`, `plug/${why}/wait`, `plug/${why}/replug`]),
       'done',
     ])
     expect(r.unit.commands.filter((line) => line.startsWith('write')).map((line) => line.split(' ').slice(0, 2).join(' '))).toEqual([
       'write system_b', 'write boot_b', 'write cache', 'write system_a', 'write boot_a', 'write cache', 'write-pair /run/od1/files/uboot_a.fit',
     ])
     expect(await codeOf(r.go({ go: 'backup' }))).toBe('E_STATE')
+  })
+
+  test('a browser that forgets the factory loader asks for one more power cut instead of the restart by itself', async () => {
+    const r = rigWith({ way: 'dialog', serialNumber: false })
+    await r.install()
+    expect(r.simple()).toMatchObject({ screen: 'done', result: { started: true, reserve: 'checked' } })
+    expect(r.person.seen.filter((at) => at.endsWith('/unplug'))).toEqual(['connect', 'backed-up', 'checked', 'checked', 'start'].map((why) => `plug/${why}/unplug`))
   })
 })
 

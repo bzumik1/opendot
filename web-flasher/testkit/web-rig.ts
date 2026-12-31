@@ -17,6 +17,7 @@ export const WIFI = { ssid: 'Test Network', password: 'a long passphrase' }
 
 const STUCK = 300000
 const PLUG_AT = 3000
+const PICK_AT = 5300
 
 class FileInput extends EventTarget {
   readonly type = 'file'
@@ -39,14 +40,15 @@ export const pick = async (file: Blob) => {
 
 export interface Options {
   way?: Way
+  serialNumber?: boolean
   note?: Phase | null
   keys?: string[]
   release?: (files: ReleaseFiles) => ReleaseFiles | Promise<ReleaseFiles>
 }
 
-export const webRig = (unit: Unit, { way = 'countin', note = null, keys, release = (files) => files }: Options = {}) => {
+export const webRig = (unit: Unit, { way = 'countin', serialNumber = true, note = null, keys, release = (files) => files }: Options = {}) => {
   const clock = fakeClock()
-  const world = new World(unit, clock, way === 'countin' ? 'firefox' : 'chrome')
+  const world = new World(unit, clock, way === 'countin' ? 'firefox' : 'chrome', serialNumber)
   const rules = keys ? { ...unit.rules, releaseKeys: keys } : unit.rules
   const shelf = fakeShelf()
   const saved: Blob[] = []
@@ -78,7 +80,7 @@ export const webRig = (unit: Unit, { way = 'countin', note = null, keys, release
   const byHand = (contact: Contact): boolean => {
     const { phase, misses } = contact.view()
     const now = `${turn}/${phase}/${misses}`
-    if (phase === 'asking' && world.serial.asking()) return way === 'countin' ? world.serial.allow() : world.serial.pick()
+    if (phase === 'asking' && way === 'countin' && world.serial.asking()) return world.serial.allow()
     if (now === handled) return false
     const act: Partial<Record<typeof phase, () => void>> = {
       ready: () => {
@@ -88,7 +90,10 @@ export const webRig = (unit: Unit, { way = 'countin', note = null, keys, release
       click: () => contact.click(),
       pick: () => {
         contact.pick()
-        clock.after(PLUG_AT, () => world.give())
+        clock.after(PLUG_AT, () => {
+          world.give()
+          clock.after(PICK_AT, () => void world.serial.pick())
+        })
       },
       plug: () => {
         if (person.plugs) world.give()
