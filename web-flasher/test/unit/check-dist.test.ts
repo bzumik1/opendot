@@ -79,6 +79,16 @@ describe('dist checker', () => {
     }
   })
 
+  test('the hosted build loads the files of the release from beside the page, in one place and nothing else', () => {
+    const release = 'fetch(`release/${name}`,{redirect:"error"})'
+    expect(problems({ 'assets/app.js': release })).toEqual([])
+    for (const code of [`${release};${release}`, `${release};fetch(x)`, 'fetch(`../release/${name}`)', 'fetch(`release`)', 'fetch(`${base}release/${name}`)', 'fetch("release/x")', 'fetch(`//release/${name}`)']) {
+      expect(problems({ 'assets/app.js': code }), code).not.toEqual([])
+    }
+    expect(problems({ 'assets/app.js': release, 'assets/more.js': release })).not.toEqual([])
+    expect(problems({ 'index.html': page('', release) })).not.toEqual([])
+  })
+
   test('html with inline code or styles is found', () => {
     for (const html of [
       page('<script>alert(1)</script>'), page('<style>a{}</style>'), page('', '<p style="x:y">'), page('', '<a onclick="x()">'),
@@ -90,7 +100,7 @@ describe('dist checker', () => {
 
   test('the meta policy is required for hosted, forbidden for the companion, and may not be loose', () => {
     expect(problems({ 'index.html': page('', '', null) })).not.toEqual([])
-    expect(problems({ 'index.html': page('', '', HOSTED_CSP.replace("connect-src 'none'", "connect-src *")) })).not.toEqual([])
+    expect(problems({ 'index.html': page('', '', HOSTED_CSP.replace("connect-src 'self'", 'connect-src *')) })).not.toEqual([])
     expect(problems({ 'index.html': page('', '', HOSTED_CSP.replace("script-src 'self'", "script-src 'self' 'unsafe-inline'")) })).not.toEqual([])
     expect(problems({ 'index.html': page('', '', HOSTED_CSP.replace("; require-trusted-types-for 'script'", '')) })).not.toEqual([])
     expect(companion({ 'index.html': page() })).not.toEqual([])

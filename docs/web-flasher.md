@@ -591,7 +591,7 @@ Before `fastboot boot` the tool reads `product`, `opendot-build`, `opendot-el` a
 
 A program that runs as you on the same computer is outside of this protection: it could use the USB device without us.
 
-**No telemetry.** Neither mode sends anything about you or the Echo. The companion downloads the signed release from the releases of this repository; the page itself never connects to the internet. The build fails if the page contains an external address, and a hosted build forbids every connection with `connect-src 'none'`. The session folder holds secrets and an image of your Echo: do not share it.
+**No telemetry.** Neither mode sends anything about you or the Echo. The companion downloads the signed release from the releases of this repository; the page of the companion never connects to the internet. The build fails if the page contains an external address, and a hosted build may load only the files of its own release, from beside the page (`connect-src 'self'`). The session folder holds secrets and an image of your Echo: do not share it.
 
 The simple installation does not use Bluetooth. In expert mode the Wi-Fi name and password go over the air in plain form, as the Improv standard defines it. The Echo accepts them only while its setup window is open and after a press on its action button. Both modes offer only a device whose Bluetooth name starts with `OpenDot`. Chrome asks you to choose it. The companion looks at all devices again twice a second for up to 60 seconds, because a name often arrives later than the service, shows the name it connected to and stops if it finds two. A name proves nothing about a device, so do this step at home, near the Echo.
 

@@ -18,12 +18,13 @@ const ISSUES = 'https://github.com/bzumik1/opendot/issues/new'
 const NAMES =
   /fonts\.googleapis|fonts\.gstatic|use\.typekit|cdn\.|jsdelivr|unpkg\.|cdnjs|googletagmanager|google-analytics|googleapis|gtag\(|plausible|segment\.(?:com|io)|(?<![a-z])sentry|hotjar|mixpanel|matomo|posthog|amplitude|analytics\./i
 const NETWORK = /\bfetch\s*\(|XMLHttpRequest|\bWebSocket\b|sendBeacon|EventSource|\bimport\s*\(\s*["'`]https?:/
+const RELEASE = /\bfetch\s*\(\s*`release\/\$\{/
 const EVAL = /\beval\s*\(|\bnew\s+Function\s*\(/
 const REQUIRED = [
   "default-src 'none'",
   "script-src 'self'",
   "style-src 'self'",
-  "connect-src 'none'",
+  "connect-src 'self'",
   "object-src 'none'",
   "base-uri 'none'",
   "form-action 'none'",
@@ -47,6 +48,8 @@ export const checkDist = (dir: string, target: Target): string[] => {
   } catch {
     return [`${dir}: the build output is missing`]
   }
+  const loads = files.filter((file) => target === 'hosted' && /\.(?:js|mjs)$/i.test(file) && RELEASE.test(readFileSync(file, 'utf8')))
+  if (loads.length > 1) problems.push(`${dir}: the release is loaded in more than one place`)
   const html = files.filter((file) => /\.html?$/i.test(file))
   if (!files.some((file) => relative(dir, file) === 'index.html')) problems.push(`${dir}: index.html is missing`)
   for (const file of files) {
@@ -66,7 +69,7 @@ export const checkDist = (dir: string, target: Target): string[] => {
     if (name) fail(file, `external service name ${name[0]}`)
     if (/\.(?:js|mjs)$/i.test(file) && EVAL.test(body)) fail(file, 'eval or Function constructor')
     if (target === 'hosted' && /\.(?:js|mjs|html?)$/i.test(file)) {
-      const net = NETWORK.exec(body)
+      const net = NETWORK.exec(/\.html?$/i.test(file) ? body : body.replace(RELEASE, ''))
       if (net) fail(file, `network API ${net[0]} in the hosted build`)
     }
   }
