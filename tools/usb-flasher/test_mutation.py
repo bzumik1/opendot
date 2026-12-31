@@ -348,7 +348,7 @@ class MutationTest(unittest.TestCase):
         first, second = self.path, self.path.with_name("second")
         seeds = pairs()
         first.write_bytes(seeds["pair-a"])
-        others = [seeds["pair-b"], half("pair", b"b", change=b"x"), half("pair", b"b", sequence=6),
+        others = [seeds["pair-b"], seeds["installed-b"], half("pair", b"b", change=b"x"), half("pair", b"b", sequence=6),
                   *self.damaged(seeds["pair-b"], 40)]
         accepted = []
         for data in others:
@@ -356,6 +356,7 @@ class MutationTest(unittest.TestCase):
             if self.refuses(REFUSED, check_uboot.check_pair, first, second)[0]:
                 accepted.append(data)
         self.assertIn(seeds["pair-b"], accepted)
+        self.assertNotIn(seeds["installed-b"], accepted)
 
         def plain(data):
             tree = parse(data)

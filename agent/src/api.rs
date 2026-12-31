@@ -12,6 +12,7 @@ use crate::{
     telemetry::{self, Telemetry},
     timers,
     voice::{self, Outlet, Voice, Wait},
+    wiped::Wiped,
 };
 use std::{
     collections::VecDeque,
@@ -73,7 +74,7 @@ impl Mac {
             }
             *byte = u8::from_str_radix(part, 16).ok()?;
         }
-        if parts.next().is_some() || bytes == [0; 6] || bytes == [0xff; 6] {
+        if parts.next().is_some() || bytes == [0; 6] || bytes[0] & 1 != 0 {
             return None;
         }
         Some(Self(bytes))
@@ -326,9 +327,9 @@ enum Flow {
 
 #[derive(Default)]
 struct Outbox {
-    started: Vec<u8>,
+    started: Wiped<Vec<u8>>,
     started_stop: bool,
-    waiting: VecDeque<(u32, Vec<u8>)>,
+    waiting: VecDeque<(u32, Wiped<Vec<u8>>)>,
     blocked: Option<Instant>,
 }
 
@@ -933,11 +934,12 @@ impl<'a> Connection<'a> {
         self.send(SENSOR_STATE_RESPONSE, &state)
     }
 
-    fn seal(&mut self, kind: u32, payload: &[u8]) -> io::Result<Vec<u8>> {
-        match &mut self.noise {
-            None => Ok(encode_frame(kind, payload)),
-            Some(session) => session.seal(kind, payload),
-        }
+    fn seal(&mut self, kind: u32, payload: &[u8]) -> io::Result<Wiped<Vec<u8>>> {
+        let bytes = match &mut self.noise {
+            None => encode_frame(kind, payload),
+            Some(session) => session.seal(kind, payload)?,
+        };
+        Ok(Wiped::new(bytes))
     }
 
     fn send(&mut self, kind: u32, payload: &[u8]) -> io::Result<()> {
@@ -945,7 +947,8 @@ impl<'a> Connection<'a> {
             let bytes = self.seal(kind, payload)?;
             return self.stream.write_all(&bytes);
         }
-        self.outbox.waiting.push_back((kind, payload.to_vec()));
+        let payload = Wiped::new(payload.to_vec());
+        self.outbox.waiting.push_back((kind, payload));
         self.flush()
     }
 
@@ -961,7 +964,7 @@ impl<'a> Connection<'a> {
             }
             match send_now(&self.stream, &self.outbox.started) {
                 Ok(sent) => {
-                    self.outbox.started.drain(..sent);
+                    self.outbox.started.consume(sent);
                     self.outbox.blocked = None;
                 }
                 Err(e) if e.kind() == ErrorKind::WouldBlock => {
@@ -990,7 +993,8 @@ impl Outlet for Connection<'_> {
     }
 
     fn send_first(&mut self, kind: u32, payload: &[u8]) -> io::Result<()> {
-        self.outbox.waiting.push_front((kind, payload.to_vec()));
+        let payload = Wiped::new(payload.to_vec());
+        self.outbox.waiting.push_front((kind, payload));
         self.flush()
     }
 }
@@ -1099,6 +1103,10 @@ fn uptime_state(seconds: Option<u64>) -> Vec<u8> {
 }
 
 #[cfg(test)]
+#[path = "api_wipe.rs"]
+mod wipe;
+
+#[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use std::{
@@ -1154,6 +1162,7 @@ pub(crate) mod tests {
             "",
             "00:00:00:00:00:00",
             "ff:ff:ff:ff:ff:ff",
+            &format!("03:{}", "00:00:ab:cd:ef"),
             "02:00:00:ab:cd",
             "02-00-00-ab-cd-ef",
             "02:00:00:ab:cd:ef:01",

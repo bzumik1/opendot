@@ -194,6 +194,7 @@ int main(void)
 	transfers();
 	device = "evdev";
 	check(!mount("devtmpfs", "/dev", "devtmpfs", 0, NULL), "mount");
+	check(!mount("proc", "/proc", "proc", 0, NULL), "mount");
 	run_probe("/keys");
 	device = "ring";
 	test = 0;

@@ -49,7 +49,7 @@ So in this run, without recovery, the unit was unreachable for about an hour and
 
 The supervisor checks every 15 s. It acts only when `S41wifi`'s connect step has finished, PR #22's watchdog is running, and `/run/wifi/recover-hold` does not exist. While `wlan0` is associated, it only sends DHCP signals.
 
-**Every external command is bounded.** BusyBox in the current images has no `timeout`, so `bounded` runs the command in the background, writes its output and exit code to files under `/run/wifi`, polls with `sleep 0.1` (or `sleep 1` where BusyBox has no fractional sleep) against `date +%s`, and on the limit kills it with `SIGKILL` and abandons it. A command stuck in the kernel cannot block the supervisor, because nothing waits on a pipe from it. Limits: 10 s for `wpa_cli`, `ip` and the like, 6 s for `arping`, 5 s for each `wpa_supplicant -B` start. A timeout is logged (`timeout after 10 s: wpa_cli …`).
+**Every command that talks to a daemon or the network is bounded.** BusyBox in the current images has no `timeout`, so `bounded` runs the command in the background, writes its output and exit code to files under `/run/wifi`, polls with `sleep 0.1` (or `sleep 1` where BusyBox has no fractional sleep) against `date +%s`, and on the limit kills it with `SIGKILL` and abandons it. A command stuck in the kernel cannot block the supervisor, because nothing waits on a pipe from it. The file tools (`find`, `grep`, `tr`, `awk` and the like) run without a limit, so ordinary recovery reads the runtime file only if `find` has just seen a regular file of at most 65536 bytes. If a pipe takes its place between this check and the read, the read can still block the supervisor. This was so in `v1.0-candidate` too, which had no such check. Limits: 10 s for `wpa_cli`, `ip` and the like, 6 s for `arping`, 5 s for each `wpa_supplicant -B` start. A timeout is logged (`timeout after 10 s: wpa_cli …`).
 
 **Classes** (from `wpa_cli status`, `list_networks`, `scan_results` and the replies to the supervisor's own scan requests):
 
@@ -62,7 +62,7 @@ The supervisor checks every 15 s. It acts only when `S41wifi`'s connect step has
 | `no-scan` | no scan results, too early to say why | scan requests, reassociate, link cycle |
 | `scan-stuck` | no scan results and the last 2 scan requests answered `FAIL-BUSY` | scan requests, reassociate, link cycle, restart |
 | `no-aps` | no scan results although a scan request was accepted (`OK`): no access point in range, or a deaf radio | scan requests, link cycle; no reassociation, no restart |
-| `no-answer` | `wpa_supplicant` runs but `status` does not answer within 10 s | restart only |
+| `no-answer` | `wpa_supplicant` runs but the reply to `status` has no `wpa_state` within 10 s: no reply, or one such as `FAIL` | restart only, after a comparison of memory and file, with one exception per episode (see **Restarts**) |
 | `daemon-missing` | `wpa_supplicant` or `udhcpc` not running | none: the watchdog owns this case |
 | `starting` | `S41wifi` connect still running | none |
 
@@ -70,7 +70,7 @@ The supervisor checks every 15 s. It acts only when `S41wifi`'s connect step has
 
 | action | first | then | cap |
 |---|---|---|---|
-| restart `wpa_supplicant` | 600 s | every 900 s | 3 per episode, 6 per boot |
+| restart `wpa_supplicant` (unless skipped, see **Restarts**) | 600 s | every 900 s | 3 per episode, 6 per boot |
 | `ip link set wlan0 down`, 2 s, `up` (up to 3 attempts, see "Link cycles"), `wpa_cli reassociate` | 300 s | every 300 s | 12 per episode |
 | `wpa_cli reassociate` | 120 s | every 300 s | none (no-op cost) |
 | `wpa_cli scan` (reply logged: `OK` or `FAIL-BUSY`) | 60 s | every 60 s | none (no-op cost) |
@@ -87,7 +87,7 @@ An episode ends when `wlan0` is associated again. Because the cheap actions repe
 - *Hold and disabled networks.* A hold set during a cycle does not stop the supervisor from undoing its own `down`, but it suppresses the reassociation. The same applies if every network was disabled meanwhile.
 - *Signals.* `TERM`, `INT` and `HUP` during a cycle are answered after the restore; the instance then exits with 143. After a `SIGKILL` the next instance continues from the record. A record whose owner still runs is left to that owner, so `S42wifirecover restart` does not make two instances work on the link.
 
-**Heartbeat.** After every completed check the supervisor writes its PID and the uptime to `/run/wifi/recover.beat` (written as `.new` and renamed). A check in progress writes nothing. Tools that watch the supervisor read this file, not the time of `recover.state`.
+**Heartbeat.** After every completed check the acting supervisor writes its PID and the uptime to `/run/wifi/recover.beat` (written as `.new` and renamed). A check in progress writes nothing. Tools that watch the supervisor read this file, not the time of `recover.state`.
 
 A cycle takes at most about 70 s when every call hangs. The watchdog's checks (`wlan0` exists, the daemons run, port 22 listens) do not depend on the link being up.
 
@@ -99,13 +99,81 @@ What remains open:
 
 **Restarts.** A restart is skipped, and logged with its reason, when:
 - `wpa_supplicant` is not installed;
+- the runtime file is not a readable regular file of at most 65536 bytes, such as a pipe or a link. It is not opened then; `find` checks this from the file's metadata. The limit applies to the file that `S41wifi` writes, the stored networks together with the fallback of the earlier system, so a very large fallback is refused although each stored file is at most 64 KiB. This check belongs to ordinary recovery, not to a pending Improv restoration (below);
 - the runtime file has no `network` block;
 - `wpa_supplicant` is not running;
-- the networks in memory differ from `/run/wifi/wpa_supplicant.conf` in number, quoted or hexadecimal SSIDs or `[DISABLED]` flags.
+- the networks in memory differ from `/run/wifi/wpa_supplicant.conf`, compared as below;
+- the networks in memory cannot be read (`list_networks` fails, times out or replies without its header line, for example with `FAIL`), except as below;
+- the list of networks in memory may be cut (below);
+- the runtime file is not fully understood (below), while `wpa_supplicant` answers;
+- the restart cannot be recorded in the supervisor's state file. Nothing is counted then, the other steps of the table get their turn in the same check, and the restart is tried again at the next check.
 
-Hexadecimal SSIDs use the same byte escapes as the supplicant listing. An unsupported SSID representation prevents a match. The last check means a change made at run time (`set_network`, `disable_network`, a simulation like c1) is never undone by a restart. Otherwise the old process is stopped by its PID file (checked against `/proc/<pid>/comm`), awaited for up to 10 s, and a new one is started from the unchanged runtime file with `S41wifi`'s command line. Up to 3 attempts are made, each bounded to 5 s plus 1 s for its PID file, so `wpa_supplicant` is missing for at most about 20 s (the bounded polls add up to a second per attempt). That is inside the watchdog's 60 s tolerance with its 5 s checks. `udhcpc` is never stopped.
+*What is compared.* `list_networks` prints the networks in the order of the file, and a network added at run time comes last. Row n of the list must have the same SSID and the same `[DISABLED]` flag as the n-th `network` block of the file, and both must have the same number of networks. Two networks with one SSID are therefore told apart by their position. Nothing else is compared: a change at run time of only the credentials, the priority or another option of a network is not seen, and a restart undoes it. The comparison has to succeed afresh before every restart; an earlier result is not kept.
+
+*How the file is read.* Only a file that is fully understood can match, and while `wpa_supplicant` answers, only a match permits a restart. Understood means exactly the forms that the image writes itself and a few plain fields beside them, checked on the raw bytes:
+- no control character other than a tab anywhere, so no NUL and no carriage return, also not in a comment, no line above 510 bytes and no value above 65;
+- each line is empty, a comment on a line of its own, `network={`, `}` or `name=value`. Spaces and tabs may only stand before it. A comment after a value or a brace is not understood;
+- outside the blocks: `ctrl_interface=DIR=` with the directory of the supervisor's own control socket, which is required, `update_config=0` and `country=` with two capital letters;
+- in a `network` block: exactly one `ssid`, as `"text"` or hexadecimal with 1 to 32 bytes, and at most one of each of these: `psk` as `"text"` or 64 hexadecimal digits; `key_mgmt` with `NONE`, `WPA-PSK`, `SAE` or the last two together; `proto` with `RSN` and `WPA`; `pairwise` and `group` with `CCMP` and `TKIP`; `scan_ssid` and `disabled` with `0` or `1`; `mode=0`; `ieee80211w` with `0` to `2`; `max_oper_chwidth` with `0` to `3`; `priority` as a decimal number without a leading zero or a plus sign, from -2147483648 to 2147483647;
+- no name twice, neither in a block nor outside the blocks.
+
+The whole file has to be read. The exit status of the reader is checked before anything is compared, and a reader that ends with an error or by a signal makes the file count as not understood, as does a comparison that fails itself. The file and the list then reach `awk` as two separate environment variables, not as one stream, so nothing in the file can pass for the list or for an end mark.
+
+No failure on the side of the file counts as silence of `wpa_supplicant`. At a due restart `list_networks` is asked before the file is looked at, and if it answers with a readable list, the silence starts again, whatever is wrong with the file. A pending Improv restoration does not ask the list; if the runtime file is then missing, unreadable or empty, the silence starts again as well.
+
+`S41wifi` gives the fallback networks a priority one below the lowest of the others. With a stored priority of -2147483648 the result depends on the `awk`: GNU awk writes -2147483649, which is not understood, and BusyBox awk 1.37.0, as in the image, writes -2147483648, which is.
+
+Quotes inside a quoted value are understood only if the value has no `#`. `max_oper_chwidth` is on the list because the stored configuration can come from Fire OS, whose blocks carry it. SSIDs are compared in the escaped form that `list_networks` prints.
+
+*What this costs.* `S41wifi` copies the `network` blocks of the stored configuration as they are, so one other line in a stored block makes the whole file one that is not understood, although `wpa_supplicant` loads it: another field such as `bssid`, `id_str`, `freq_list`, `sae_password` or `wep_key0`, a comment after a value, Windows line ends, a space at the end of a line, `disabled=2`, or a `cred` or `blob` block. On such a device `wpa_supplicant` is not restarted while it answers. This is what a device with a stuck scan (class `scan-stuck`) gets then; the other classes get fewer of these steps, as listed under **Classes**. It is compared with `v1.0-candidate`, which compared only the names and the number of disabled networks and ignored every other line:
+
+| | `v1.0-candidate` | file not understood |
+|---|---|---|
+| scan requests | from 60 s | the same |
+| reassociation | from 120 s | the same |
+| link cycle | from 300 s, up to 12 per episode | the same |
+| restart of `wpa_supplicant` | from 600 s, then 900 s apart, up to 3 per episode | never |
+| the watchdog's restart, network flag true once in this boot | about 3600 s after the loss | the same |
+| the watchdog's restart, network flag never true in this boot | never | never |
+
+The worst case is the last row together with the fourth: a device with a stuck scan that has not been on the network since this boot, and whose file has another unlisted line, gets only scan requests, reassociations and link cycles, never a restart of `wpa_supplicant` and never a restart by the watchdog, until its power is cut. These times come from reading the code, not from a run on a device. No Fire OS file with a saved network has been seen; the one on the bench unit had no `network` block. There is also no evidence of an outage that a restart ended and link cycles did not: the one stuck scan on the bench came after a connection and ended with the watchdog's restart after 3600 s.
+
+`diag` shows `the runtime file is not fully understood` for such a file, and each due restart that is refused for it logs the same text. Storing the network again in the plain form, for example with Improv, makes the file understood at once. It lasts only if the configuration of the earlier system also has only understood lines: stage 1 keeps that one as the fallback, and `S41wifi` adds its networks again at the next start. Otherwise the file is not understood again from the next start on, until the other line is removed from the earlier system's file too.
+
+Two tests compare this with the real 2.11, both in `tools/improv-probe/wpa.sh`. `tools/wifi-config-cases.sh` writes 128 files with the expected answer, which `tools/test-wifi-recover.sh` also checks in every shell. `tools/improv-probe/damage.py` takes two valid files and makes 6521 different damaged variants of them, 6523 files with the originals. It drops, repeats and cuts every line, puts an open `cred` block before it, puts every listed field and four unlisted ones before it with several values, also as a second value or in place of the first, writes numbers with leading zeros, signs, spaces and out of range, puts comments with and without a NUL and longer than a line may be behind every value, cuts the file at every byte, and removes every byte, puts a NUL before it or replaces it by a NUL, a quote, a `#`, a newline or a brace. Each file is loaded and compared with five or six lists. A match is allowed only if `wpa_supplicant` loads the file and has exactly the networks of the list, a difference only if the networks are not the same, and a file with a NUL may give neither. These limits remain:
+- `list_networks` leaves out every network that does not fit into its reply of 4096 bytes, without a sign of it. One row takes at most 210 bytes, so a reply of 3886 bytes or more may be cut. Unless the visible part already differs, it counts as a list that may be cut. No restart follows from it, because `wpa_supplicant` answers and the missing part may differ. With names of 12 plain characters that takes about 175 networks, with the longest escaped names about 28.
+
+*The exception.* While `wpa_supplicant` does not answer, the restart is put off and each due attempt is logged. After 3900 s of silence, one due restart goes ahead without the comparison, under the usual spacing and budgets. It is allowed once per episode, which ends when `wlan0` associates. In ordinary recovery there is no other exception: a `wpa_supplicant` that answers is never restarted without a match. A pending Improv restoration is a separate, deliberate one, described at the end of this part. With silence there is no list to compare, so the file is not compared either. If `wpa_supplicant` is silent without a break from the boot on, it is therefore restarted after about 4200 s, and no longer after 600 s as when class `no-answer` skipped the comparison. That is the price of the guard, because a silent `wpa_supplicant` cannot tell whether its networks were changed. The reason for the exception is that the watchdog's network-loss restart after 3600 s would have discarded an in-memory change too, and that restart does not come when the network flag was never true in this boot or is still true.
+- The silence has its own timer, apart from the age of the outage. It counts only checks in class `no-answer` whose starts are at most 120 s apart; how long a check itself takes is not looked at. Only checks that got `recover.lock` count. A reply to `status` with a `wpa_state`, a `list_networks` that can be read, a check in any other class or a longer gap without checks starts it again. A `wpa_supplicant` that fails one check late in a long outage is therefore not restarted.
+- The silence is kept only in the memory of the running supervisor (`run`). Every check drops it before it asks `wpa_supplicant` anything and takes it up again only if the silence goes on. No file holds it, so an answer that the supervisor gets ends it whether or not the supervisor's files can be written or removed. The price is that a supervisor that starts again also starts the silence again, so this restart then comes later.
+- *Open point.* Only an answer that this supervisor gets ends the silence, and a literal `FAIL` in reply to `status` is not one. It does not see an answer that another program gets: `opendot-wifi-recover diag`, a manual `wpa_cli` or Improv. While something else holds `recover.lock`, such as an Improv trial, checks are skipped. If the next check that gets the lock starts within 120 s of the start of the last one, the silence goes on, even if `wpa_supplicant` answered the holder of the lock in that time; after a longer gap it starts again. The restart can then discard a network change made after such an answer.
+- Attempts are 900 s apart, so in practice this restart comes after about 4200 s when the silence began with the episode, and at most about 4800 s after the last answer. Both numbers assume that every check may act (no hold, both daemons running, the watchdog marker present, `recover.lock` free) and that the state can be saved. A check that may not act and a failed save each add their time.
+- The spent exception, the counters and the time of the next attempt are saved before the old process is stopped. A supervisor that is killed in between has spent the attempt and does not repeat it. If that cannot be saved, the old process keeps running, nothing is spent and the next check tries again.
+- The state file is read once, when a supervisor takes over (see **One supervisor**). From then on its memory counts, whatever happens to the file. One failed save therefore does not repeat a scan, a link cycle or a DHCP signal, and does not carry a spent exception into the next episode, and a file that is replaced, emptied or removed meanwhile is written again at the next save.
+- The limits of the episode and of the boot hold across supervisors only as long as the saved state stays readable during that boot. A supervisor that takes over and finds the file missing, empty or unreadable starts with full budgets, and one that finds a count missing starts that count at zero. A supervisor that takes over after failed saves uses the last saved state and can repeat what came after it, for example a link cycle, but no restart, because a restart needs a successful save first.
+- A state file without the record of the exception, left by an earlier version of the script, counts the exception as spent if it records a restart in the episode.
+
+So neither a difference that the comparison sees nor a file that it does not understand leads to a restart while memory can be read. If `wpa_supplicant` stops answering after that, the exception can undo it 3900 s later.
+
+*A pending Improv restoration* is a deliberate exception to "no restart without a match". While `improv-restore` is there after an interrupted Improv trial and both `reconfigure` and `status` fail, class `no-answer` skips the comparison and keeps the 600 s threshold, up to 3 restarts per episode, since the file is what must be restored. `list_networks` is not asked, so this also happens if it would answer and show a difference. The file then needs no `network` block, because an interrupted first setup has none, but it must exist and not be empty.
+
+*Outages that no restart ends.* `wpa_supplicant` stays as it is, and only the watchdog's restart, a power cycle or an answer from `wpa_supplicant` can help, when:
+- `wpa_supplicant` answers and the runtime file is not fully understood;
+- no Improv restoration is pending, and the runtime file is missing, is not a readable regular file of at most 65536 bytes, or has no `network` block;
+- the list and the file differ for good: a change at run time that nobody takes back, a malformed list, or one that may be cut;
+- `wpa_supplicant` is silent again after the exception was used in the same episode;
+- the restart budgets of the episode or of the boot are used up;
+- `wpa_supplicant` ignores the termination signal; each attempt is then spent without a restart;
+- the state file can never be written; one failed write only delays the restart to the next check. Scan requests, reassociations and link cycles go on in both cases;
+- the supervisor can write nothing in `/run/wifi`. Then no command can be run and no check acts at all.
+
+The watchdog's restart does not come if the network flag was never true in this boot or is still true. The exception does not depend on the comparison, so a file that `wpa_supplicant` cannot load leads to three failed starts, described below.
+
+Otherwise the old process is stopped by its PID file (checked against `/proc/<pid>/comm`), awaited for up to 10 s, and a new one is started from the unchanged runtime file with `S41wifi`'s command line. Up to 3 attempts are made, each bounded to 5 s plus 1 s for its PID file, so `wpa_supplicant` is missing for at most about 20 s (the bounded polls add up to a second per attempt). That is inside the watchdog's 60 s tolerance with its 5 s checks. `udhcpc` is never stopped.
 
 **Remaining risk of a restart.** If all three starts fail, `wpa_supplicant` is missing; PR #22's watchdog stops feeding 60 s later and the hardware watchdog resets the unit. The supervisor logs this to the kernel log (and so to pstore), spends the boot's restart budget so it never tries again in that boot, and does not try to start `wpa_supplicant` itself any further, because that would weaken the watchdog's check. Such a reset counts as a failed boot for Design A (`FAIL_COUNT` + 1, cleared after 600 s of checks with the network flag true in a later boot, or reset to 0 by a clean end). It needs a stuck Wi-Fi episode of at least 600 s and a `wpa_supplicant` that then cannot start, a state in which the unit is unreachable anyway. If it repeats on every boot, Design A falls back to the other slot, which is the intended outcome for a slot whose `wpa_supplicant` cannot start.
+
+**One supervisor.** The running supervisor holds an exclusive flock on the directory `/run/wifi` itself until it ends. It is a kernel lock, so it also ends with a `SIGKILL` and nothing has to be cleaned up. The commands that the supervisor starts do not inherit it, but the shells around them do. A supervisor that is killed while a command hangs can therefore leave this lock and `recover.lock` held until that command reaches its time limit of about 10 s: after a kill during a hanging `wpa_cli status` in the lab both were held for 9.28 s. The `sleep` of a poll keeps them for at most a second. A second supervisor tries the lock every 15 s and does nothing else meanwhile: no check, no save and no heartbeat. When it gets the lock, it reads the saved state and continues from it. `S42wifirecover restart` works the same way, so the new supervisor may wait up to about 70 s for a link cycle of the old one. Two cases remain: a supervisor that is stopped or hangs without ending keeps the lock, and nothing takes over (the image starts one supervisor and nothing replaces it today either), and a `/run/wifi` that is removed and created again by hand gets a lock of its own.
 
 **DHCP.** When `wlan0` becomes associated again after a disassociated check and no hold exists, the supervisor sends `SIGUSR1` (renew) to `udhcpc` once. The intended outcome is that a lease from before the outage is confirmed or replaced and that a default route removed by a link cycle comes back, but neither is guaranteed. Under a hold this renewal is skipped, as described under **Hold** below. A lease counts as usable when `wlan0` has an IPv4 address and a default route and the gateway answers ARP. Without BusyBox `arping` the gateway is not probed, so an address and a default route are enough and a dead gateway goes unnoticed. While `wlan0` stays associated without a usable lease, the supervisor sends `SIGUSR1` after 60 s, again after 180 s, which covers a lost ACK, and then every 30 min. It sends the signal and cannot confirm that `udhcpc` acted on it.
 
@@ -115,19 +183,47 @@ Hexadecimal SSIDs use the same byte escapes as the supplicant listing. An unsupp
 
 **DHCP signal limits.** A successful `kill` shows that the signal was sent and not that `udhcpc` received or handled it.
 
-**What it never does:** reboot, reload or unbind the driver, write `/etc/wpa_supplicant/wpa_supplicant.conf` or the runtime copy, use `set_network`, `add_network`, `remove_network`, `enable_network`, `disable_network` or `save_config`, start a second `udhcpc`, restart a daemon that died on its own, or touch `/run/opendot/reachable`.
+**Limits.** The supervisor never reboots, reloads or unbinds the driver, writes `/etc/wpa_supplicant/wpa_supplicant.conf` or the runtime copy, starts a second `udhcpc`, restarts a daemon that died on its own or touches `/run/opendot/reachable`. It never uses `add_network`, `remove_network`, `enable_network`, `disable_network` or `save_config`. It uses `set_network` only for the in-memory `scan_ssid` flag described [below](#names-after-the-connection).
 
 **Watchdog and trials.** Unchanged. The watchdog's checks stay true during every action except a `wpa_supplicant` restart (at most about 20 s, above). A trial boot still needs the remote confirmation; recovery can only make that confirmation possible, never create it.
 
 ### Provisioning and recovery
 
-Each recovery step takes an exclusive nonblocking flock on `/run/wifi/recover.lock`. The [Improv lease guard](improv-ble.md#dhcp-evidence) takes the same lock. A busy step skips all checks and actions, preserves its budgets and still permits the supervisor heartbeat. The child runner closes descriptor 9 so a daemon cannot retain the lock. The lock file stays in place. The kernel releases ownership when the last descriptor closes. The link restoration record separately excludes a trial while a link cycle is unfinished. The lock does not serialize S41wifi or manual changes.
+Each recovery step takes an exclusive nonblocking flock on `/run/wifi/recover.lock`. The [Improv lease guard](improv-ble.md#dhcp-evidence) takes the same lock. A busy step skips all checks and actions, preserves its budgets and still permits the supervisor heartbeat. The child runner closes descriptor 9 so a daemon cannot retain the lock. The lock file stays in place. The lock that keeps a second supervisor out is another one, on the directory (**One supervisor** above). The kernel releases ownership when the last descriptor closes. The link restoration record separately excludes a trial while a link cycle is unfinished. `S41wifi` takes it for its search by name after DHCP. The lock does not serialize the rest of `S41wifi` or manual changes.
 
-Before adding a temporary profile, Improv creates an empty `improv-restore` file under the lock in `/run/wifi`. A new trial refuses to start while restoration is pending. After an interrupted trial the supervisor waits for the lock, both daemons and the watchdog check. A hold defers restoration. It asks the supplicant to reload its runtime file using `reconfigure`. A failed request leaves the marker for another step. If status also stops responding, the usual 600-second threshold and restart budgets apply. A reload discards any unrelated in-memory profile edits too, so provisioning requires exclusive control of the profiles.
+Before adding a temporary profile, Improv creates an empty `improv-restore` file under the lock in `/run/wifi`. A new trial refuses to start while restoration is pending. After an interrupted trial the supervisor waits for the lock, both daemons and the watchdog check. A hold defers restoration. It asks the supplicant to reload its runtime file using `reconfigure`. A failed request leaves the marker for another step. If status also stops responding, the usual 600-second threshold and restart budgets apply, without the comparison of memory and file and also for a file without a `network` block, as an interrupted first setup leaves it. A reload discards any unrelated in-memory profile edits too, so provisioning requires exclusive control of the profiles.
 
 If a writer exits with `improv-publish` present, the supervisor runs `opendot-agent recover-wifi` under the same lock with a timeout. The command re-reads the stored profile and replaces both RAM copies. If the first save stopped before any profile was published, both original files stay in place. If the command fails, the supervisor leaves the marker for retry. Success changes it back to `improv-restore` before reloading. Conflicting markers prevent both actions. A pending publication excludes new trials.
 
 An acknowledged reload or a normal rollback after selecting a network renames the marker to `improv-renew`. On association the supervisor requests DHCP renewal even if the previous address still looks usable. It removes the marker after successfully signalling the DHCP client. Normal lease health checks still apply. The markers only survive a process restart within the same boot.
+
+### Names after the connection
+
+After its connectivity work, a check uses the [startup record](buildroot.md) in `/run/wifi/names` to set `scan_ssid` in the memory of `wpa_supplicant`. It never writes the runtime file or changes a block with its own `scan_ssid`.
+
+**When startup already searched by name**, the runtime file contains the settings that `S41wifi` added. The record identifies those blocks.
+
+- **Joined:** at the first check, and whenever the joined network changes, the other recorded blocks are set to 0. On a network of `fallback.conf` the blocks of the configuration are set to 1, so they are also turned on again after a move from one of them to a network of `fallback.conf`. This happens only while `list_networks` matches the runtime file and its ids are the positions of the blocks. A cut or unreadable list, a difference or an unknown current id leaves the names on.
+- **Lost:** after `NAMES_AFTER` (120 s) of confirmed loss the recorded blocks are set to 1. An id is used only while `list_networks` shows it with the network name of its block, spelled the way `wpa_supplicant` prints it. An id that is missing, shows another name or has an incomplete row is skipped, so a network added by hand under a reused id is left as it is. Nothing else in the list has to match the file. Only the time between two checks that both got an answer without a joined network counts, at most 60 s apart. A check without an answer, under a hold or beside Improv counts nothing and resets nothing; a joined network resets the count. No search is requested.
+- **Reload:** after a restart of `wpa_supplicant`, a `reconfigure` of the supervisor or `improv-renew`, which a failed Improv trial leaves after it may have reloaded the file itself, the names count as not yet narrowed. While `improv-renew` stands they count so at every check: an unfinished pass goes on and a new one follows. A restart numbers the networks from 0 again, so they are narrowed at the next joined check. A `reconfigure` does not: `wpa_supplicant` 2.11 goes on numbering, the ids are no longer the positions of the blocks, and every name of the file stays on until `wpa_supplicant` is restarted or the Echo reboots.
+
+**When startup joined without adding any names**, the record identifies eligible blocks and the positions joined at startup. It includes the uptime in hundredths of a second when `S41wifi` began connecting. A missing or malformed start time invalidates the record. A new start cancels outstanding changes and resets activation, the loss clock and its previous sample, even if it happens between checks and writes an identical configuration. Restarting only `wpa_supplicant` preserves the loss clock.
+
+The service remembers the positions of networks it has seen joined with the search off, including the first connection and all copies of the same name in either file. It stores no names in the state file and logs none. A failed list does not discard an observation. An unreadable id or search flag also excludes the observed name as a precaution. These exclusions survive service and supplicant restarts and a new quick start with the same runtime file checksum, same number of primary profiles and valid position mapping. A different checksum or primary count starts a new set of exclusions. A start that already searched by name uses the separate rules above. Rebooting clears the records in RAM.
+
+- After 120 s of confirmed loss the other recorded names are enabled. The service does not request an extra scan. On the next connection it turns the other names off, except that on a fallback network the eligible names of the main configuration stay on. A newly visible copy turns off an automatic search for the same name elsewhere.
+- After a restart or `RECONFIGURE` the added searches are off because the runtime file has no added flags. During a continuing long loss the service turns them back on. The list must be complete, the ids consecutive from a nonnegative offset and the order, escaped names and disabled settings consistent with the file. The current row must agree with the connected id and name. An incomplete list, unknown file syntax, inconsistent current row or duplicate name with different search settings defers changes until a matching check. A new offset starts a new pass. If the supplicant joins a hidden network from its cache after `RECONFIGURE` while the flag is off, the service can mistake it for a visible one.
+- With only one saved network and a visible start, the service makes no extra control requests. For multiple networks a check can read `list_networks` and, on a change, the current `scan_ssid`. If these two reads take at least 5 s together, setting the names waits for the next check.
+
+**A manual hold after a quick start.** While `recover-hold` exists the names step makes no control requests. It uses the status already read. A `COMPLETED` answer resets the loss clock and breaks the chain of loss samples. A single nonempty `ssid=` line excludes every exact match in the runtime file, using the same escaping as the supplicant. If the line is missing, empty, repeated or unknown, the service keeps the previous exclusions and infers nothing from the id. A name already enabled can still be sent by the supplicant during the hold.
+
+If the service sees a connection during the hold while temporary searches are active, it cancels the previous pass. After release it starts turning off all temporary searches at the first check with a verified mapping. This includes the observed network whether it stayed connected or disappeared. The service requests no disconnect, reassociation or scan for this change. A mismatch defers writes. New searches wait until the old ones are off, even if the mismatch lasts longer than 120 s. A fallback connection cannot start another search before a fresh 120 s of confirmed loss.
+
+While turning these searches off, the service uses the same rule for names in the status as during the hold. It skips `get_network` and can try at least one remaining id even when the list alone takes 5 s or more. A change of connection or a second hold preserves progress. A new supplicant or a verified change in the id offset starts the pass over.
+
+A hidden network seen during the hold or while the service is turning off searches can be mistaken for a visible one. This can also happen if the supplicant joins it from cache after the search is off. To find it by name from the first scan, set `scan_ssid=1` in its stored block.
+
+The requests of one change make a pass, in which every id gets its turn. After `FAIL` the step goes on with the next id. A request without an answer ends the step, and the next check goes on with the ids not yet tried. A pass with a refused, unanswered or skipped id starts over at the next check, and only a pass without one counts as done; an id that is refused for good is so asked once per check for as long as the joined network or the loss lasts. Once the reads above are complete a pass sends at least one `set_network` per check if one is left, and no further one after 5 s. The names step alone can hold `recover.lock` for about 20 s with two slow requests. The whole recovery check can take longer. An Improv trial started meanwhile fails once. While a change is unfinished it is saved as not done. A record whose checksum does not match the runtime file is not used. Changes require the watchdog marker and no hold.
 
 ### Operational controls
 
@@ -192,6 +288,10 @@ OpenDot takes the classes, the `ap-missing` rule, the time limits with abandoned
 
 ## Verification
 
+Run the full recovery suite on Linux with `sh tools/test-wifi-recover.sh`. To run just one part, use `SHELL_UNDER_TEST=dash sh tools/test-wifi-recover.sh --part 2`. The final line names the selected part. The runner needs Python 3 and GNU `timeout`. Each part runs in its own process group so that Ctrl-C stops the part and its children.
+
+Put a new case next to related cases inside one `if part N; then` block, before its closing `fi`. Give a new block a unique positive number. Keep the header at the left margin and never nest blocks. Each block must pass `sh -n` on its own. Run `python3 -IB tools/test-wifi-recover-parts.py` to check the runner itself.
+
 Offline, in CI and locally, `tools/test-wifi-recover.sh` runs under `dash`, BusyBox `ash` and `bash`, with `shellcheck`. Its stubs:
 - `ip link set wlan0 down` removes the default route as the kernel does, clears the up flag in a fake sysfs and sets `INTERFACE_DISABLED`; `up` reverts the last two;
 - each `ip link` call can fail, hang, be killed, or take effect late, with or without its effect;
@@ -205,14 +305,21 @@ The cases:
 - empty air;
 - a 2 h access-point outage;
 - a visible network that does not associate;
-- the c1 simulation (an in-memory change; no restart);
+- the c1 simulation (an in-memory change; no restart), also followed by a `wpa_supplicant` that stops answering;
+- `[DISABLED]` flags swapped between two networks, and matching with the `disabled` line before or after `ssid`;
+- two networks with one SSID, in the order of the file and swapped;
 - a file-swap simulation (restarts allowed, the outage survives them);
 - a disabled or disconnected network, and an interface taken down;
 - three failed starts, and a `wpa_supplicant` that does not stop;
 - the watchdog from `main`;
 - a link cycle that drops the route followed by a lost ACK;
 - a stale lease;
-- `S41wifi` still connecting, the hold, a missing daemon, a `wpa_supplicant` that does not answer;
+- `S41wifi` still connecting, the hold, a missing daemon, a `wpa_supplicant` that does not answer (put off, then one restart), and one that answers `list_networks` again but not `status`;
+- a silence that begins late in a long outage, one interrupted by a readable list or by a gap without checks, one interrupted by a new start of the supervisor, a second one after the exception was used, and a restart that cannot be recorded. The cases with a silence run one supervisor process through all its checks; most others start a new process for each, from a copy of the script whose only command is one check. The installed script has no such command;
+- `recover.lock` held during a silence by something else, for the 45 s of one Improv attempt and for its five-minute window: `wpa_supplicant` is asked nothing meanwhile and gets one restart afterwards;
+- one supervisor, two, and one that is started again in the middle of an outage, each with saves that never fail, fail once, for a while or for good, and each with a runtime file that matches the list, is damaged, differs, or both. In every combination there is at most one restart without the comparison per episode and only during a silence, at most six restarts per boot, and none after a difference was found. Two supervisors do exactly what one does;
+- two supervisors while saves fail, also with a state file that is lost, emptied, replaced or unreadable meanwhile: one of them acts, and after its `SIGKILL` the other one takes over at its next check, also while a command of the first one still hangs. The counters and the spent exception go with the saved state;
+- injected write errors: a silence that ends while the state cannot be written, or while the supervisor's files can be neither changed nor removed, and a state with one line missing; and a state file from before the exception was recorded;
 - really hanging `wpa_cli` and `ip`, in real time;
 - the per-boot cap;
 - an `up` that fails once, twice, five times and always, hangs, or stays stuck in the kernel (simulated with a stopped parent process);
@@ -220,8 +327,16 @@ The cases:
 - an interface that was down before the cycle, is taken down after our `up`, raised by someone else, or replaced;
 - `TERM` and `SIGKILL` inside the 2 s window, a second instance, stale and broken records;
 - `S41wifi` starting, `wpa_supplicant` stopping, a hold and disabled networks inside the window;
-- interrupted Improv trials with a busy lock, hold, absent watchdog marker, failed reload, unresponsive supplicant and delayed association;
-- a redacted `diag`.
+- interrupted Improv trials with a busy lock, hold, absent watchdog marker, failed reload, unresponsive supplicant (also in a first setup without networks, and with a missing runtime file) and delayed association;
+- one failed save at each of several points: before a restart with and without the comparison, at the end of an episode, after a restart that failed, around a link cycle, and at every save of a round with a scan, a reassociation, a link cycle, a restart and DHCP signals. The actions stay the same as without the failure, except that the restart comes one check later;
+- 128 runtime files, 91 that `wpa_supplicant` loads and 37 that it refuses, each through the comparison: 27 of the loaded ones can match, the others are not understood; and a network added at run time to each;
+- a file in the style of Fire OS, with invented names, that gets its restarts, and seven files that get none in more than 4200 s of outage while scan requests, reassociations and link cycles go on: the same file with `bssid`, a comment after a brace, two names in one block, a comment beside `priority=08`, a NUL after a name, a second name behind an over-long comment with a NUL, and an unlisted field beside a network that was disabled at run time;
+- a last line `# end`, and each value of `scan_ssid` in the file, which `list_networks` does not show and the comparison leaves out: restarts go on;
+- a `list_networks` that replies `FAIL`;
+- a reader that fails after the first of two networks, and one that ends with status 1 or by a signal behind a copy of the list in the file itself, a comparison that fails with status 2 while `status` is silent and the list answers, a pipe and a directory in place of the runtime file, and a file of 65536 and one of 65537 bytes;
+- a silent `status` with a list that answers, while the file is too large, cannot be read by `grep`, or is missing with an Improv restoration pending: when the file is whole again and the list fails, the restart without the comparison does not come;
+- damaged files with a matching and with a different list, such as an open `cred` block before a network, a wrong line after a good name, and a NUL byte;
+- hexadecimal SSIDs, an unclosed `network` block and a redacted `diag`.
 
 Every case also checks:
 - nothing reboots or reloads the driver;

@@ -78,6 +78,16 @@ const exitCode = (word: string): number | null => {
   return value >= -(2 ** 31) && value < 2 ** 31 ? value : null
 }
 
+const LATIN = new TextDecoder('latin1')
+
+const latin = (data: Uint8Array): string => {
+  const text = LATIN.decode(data)
+  if (!/[^\0-\x7f]/.test(text)) return text
+  let exact = ''
+  for (let i = 0; i < data.length; i += 8192) exact += String.fromCharCode(...data.subarray(i, i + 8192))
+  return exact
+}
+
 export class Od1 {
   private readonly port: Port
   private readonly tuning: Tuning
@@ -101,9 +111,7 @@ export class Od1 {
 
   private take(data: Uint8Array): void {
     this.received += data.length
-    let chunk = ''
-    for (let i = 0; i < data.length; i += 8192) chunk += String.fromCharCode(...data.subarray(i, i + 8192))
-    const pieces = (this.partial + chunk).split(/[\r\n]+/)
+    const pieces = (this.partial + latin(data)).split(/[\r\n]+/)
     this.partial = (pieces.pop() ?? '').slice(-4096)
     this.lines.push(...pieces.filter((piece) => piece !== ''))
     this.wake()

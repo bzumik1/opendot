@@ -18,7 +18,7 @@ use crate::core::release::{self, Fetch, Release, path_of};
 use crate::core::report::{Known, Report, judge_report, parse_report, report_command};
 use crate::core::stop::link_lost;
 use crate::core::store::{BytesSource, Store, plain_digest, read_all};
-use crate::core::uboot::inspect_pair;
+use crate::core::uboot::{inspect_new_pair, inspect_pair};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, PoisonError};
@@ -85,7 +85,7 @@ fn whole(store: &Store, release: &Release, role: &str) -> Outcome<Vec<u8>> {
     store.load(&path_of(role), Some(size))
 }
 
-fn check_contents(plan: &Plan, store: &Store, release: &Release) -> Outcome<()> {
+fn check_contents(plan: &Plan, store: &Store, release: &Release, written: bool) -> Outcome<()> {
     let sum = |role: &str| {
         release
             .file(role)
@@ -110,7 +110,12 @@ fn check_contents(plan: &Plan, store: &Store, release: &Release) -> Outcome<()> 
             "The release holds the U-Boot that an Echo already has.",
         ));
     }
-    inspect_pair(
+    let inspect = if written {
+        inspect_pair
+    } else {
+        inspect_new_pair
+    };
+    inspect(
         plan,
         &whole(store, release, "uboot_a")?,
         &whole(store, release, "uboot_b")?,
@@ -159,7 +164,7 @@ fn fetch_new(
             }
         })
     })?;
-    check_contents(plan, store, &release)?;
+    check_contents(plan, store, &release, false)?;
     newest(floor, release.serial)?;
     Ok(release)
 }
@@ -190,7 +195,7 @@ pub(super) fn open_pinned(
             "The release in this folder is not the one the installation began with.",
         ));
     }
-    check_contents(plan, store, &release)?;
+    check_contents(plan, store, &release, written)?;
     if written {
         serial_floor(floor, release.serial)?;
     } else {

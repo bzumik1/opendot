@@ -581,13 +581,41 @@ test('expert mode can be left again when the page came from the steps', async ({
 test('expert mode says what helps after a backup that is not certain', async ({ page }) => {
   const mock = await mockCompanion(page, state({ screen: 'check', stage: 1 }))
   await mock.open()
-  mock.expert({ code: 'E_UNCERTAIN', text: 'It is not certain what boot_a holds.' })
+  mock.expert({ error: { code: 'E_UNCERTAIN', text: 'It is not certain what boot_a holds.' } })
   const box = page.locator('.error')
   await expect(box.locator('code')).toHaveText('E_UNCERTAIN')
   await expect(box).toContainText('let the Echo start normally once')
   await expect(box).toContainText('a new session folder, with a new backup')
   await expect(box).toContainText('Nothing was written')
   await expect(box).not.toContainText('Do not go on')
+})
+
+test('the expert log keeps the reading position during progress and follows new lines', async ({ page }) => {
+  const mock = await mockCompanion(page, state({ screen: 'check', stage: 1 }))
+  await mock.open()
+  mock.expert()
+  await page.locator('.log summary').click()
+  const box = page.locator('.log pre')
+  const atBottom = () => box.evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop <= 1)
+  const update = async (log: string[], done: number) => {
+    mock.expert({ log, busy: { label: 'Reading', done, total: 10, danger: false } })
+    await expect(page.locator('.working progress')).toHaveJSProperty('value', done)
+  }
+
+  await update([], 1)
+  await expect(box).toHaveText('Nothing yet.')
+  const lines = Array.from({ length: 300 }, (_, i) => `Line ${100 + i}`)
+  await update(lines, 2)
+  await expect(box).toHaveText(lines.join('\n'))
+  await expect.poll(atBottom).toBe(true)
+  await box.evaluate((el) => { el.scrollTop = 100 })
+  for (const done of [3, 4, 5]) await update(lines, done)
+  expect(await box.evaluate((el) => el.scrollTop)).toBe(100)
+
+  const next = [...lines.slice(1), 'Line 400']
+  await update(next, 6)
+  await expect(box).toHaveText(next.join('\n'))
+  await expect.poll(atBottom).toBe(true)
 })
 
 test('a missing release cannot be started', async ({ page }) => {

@@ -605,6 +605,8 @@ for c in $CONFIGS; do
 	mutate "$c as the default" "/configurations default is '$c', not '$DEFAULT'" fdtput -t s "$bad" /configurations default "$c"
 done
 mutate "a default that is no configuration" "/configurations default" fdtput -t s "$bad" /configurations default cannoli-none
+mutate "a timestamp of two cells" "/ timestamp is not one cell" fdtput -t u "$bad" / timestamp $EPOCH $EPOCH
+mutate "a timestamp of one byte" "/ timestamp is not one cell" fdtput -t bx "$bad" / timestamp 1
 mutate "no default" "/configurations holds the properties" fdtput -d "$bad" /configurations default
 for c in $CONFIGS; do
 	mutate "$c with another kernel" "/configurations/$c kernel is 'fdt-1', not 'kernel-1'" fdtput -t s "$bad" "/configurations/$c" kernel fdt-1

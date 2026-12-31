@@ -79,7 +79,7 @@ The voice input has priority, so that the agent never plays into a listening mic
 - a run that starts, from the console or a button, ends the announcement first (`interrupted by the voice input`); plain media is only paused;
 - while a run is starting, requested or streaming, an announcement is refused (`the voice input is open`), and plain media waits until the run and its answer are over;
 - once the input is closed and the satellite only waits for the end of the answer, announcements are accepted.
-- the [wake word](wake-word.md) is not listened for while an announcement, an answer or plain media sounds, so the agent does not hear itself; a button or the console can still interrupt.
+- the [wake word](wake-word.md) is not listened for while an announcement, an answer or plain media sounds, so the agent does not hear itself; a button or the console can still interrupt. While an announcement or an answer still waits for its next sound and the output has drained, the wake word is listened for.
 
 **The start waits for the output.** Ending a job does not release the output: `playing` turns false at once, but the job's worker thread may still write, drain or discard, and a replaced or cancelled worker waits for the one before it. The player therefore also reports `quiet`, true when the count of active and reserved workers reaches zero, counting those of replaced and cancelled jobs, and plain media has released the output, and a run starts in this order:
 1. A start (console, button, wake word) checks what does not need the input (the agent is not stopping, the mute state, the ring, the length, a subscribed client, no active run). If the player is not quiet it interrupts the playback.
@@ -88,7 +88,7 @@ The voice input has priority, so that the agent never plays into a listening mic
 4. A stop, a mute, a stopping agent, a lost ring, a new announcement, a disconnect or an unsubscribe while it waits ends the run idle at once and the source is never opened, also when the playback ends a moment later. The report for an interrupted answer or announcement (message 120, not played) is still sent first.
 5. Without playback, or with a quiet player, nothing changes: the input is opened in `start`, a closed input is refused as `the input is not open`, and the player is interrupted as before. While workers are still alive the input cannot be probed without opening it, so a start with a closed input is accepted and ends idle (`not started, the input is not open`) once they are gone.
 
-The wake word is held back by `quiet` as well as by `playing`: it is not listened for, and a wake word heard before the workers were gone is outdated. Every announcement or speech the player accepts, and every start or continuation of plain media at the output, also counts up a generation of the player, and the token that the voice satellite hands to the wake word listener is the sum of its own epoch and that generation. A wake word that was heard before a playback came and went, even one that began and ended between two hearings, finds a different token and is outdated, because the audio it was decided on may hold the sound of that playback.
+The wake word is held back by `quiet` as well as by `playing`: it is not listened for, and a wake word heard before the workers were gone is outdated. The one exception is speech without sound. Once the cue or the sound before it has drained, and at once when there is none, the player says that the output waits, and the wake word is listened for. In practice it works about 3 s after an audible chime, 1.6 s of silence at the end of the chime plus about 1.5 s until the [detector](wake-word.md) starts, and hardly at all in a shorter wait. That ends in the same step in which the next block of speech starts, which also counts up the generation. A wake word accepted before that step takes the pending speech away, so it never sounds; an announcement or answer is then reported as not played. If the input closes at that moment, the speech is lost and no run starts. Every announcement or speech the player accepts, and every start or continuation of plain media at the output, also counts up a generation of the player, and the token that the voice satellite hands to the wake word listener is the sum of its own epoch and that generation. A wake word that was heard before a playback came and went, even one that began and ended between two hearings, finds a different token and is outdated, because the audio it was decided on may hold the sound of that playback.
 
 When the agent stops (SIGTERM or SIGINT, [voice-satellite.md](voice-satellite.md#stopping-the-agent)), the running announcement or spoken answer ends first (`stopped`) and every later one is refused (`the agent is stopping`, for the voice satellite `the agent stops`), also the answer of a command that is already complete. Message 120 then says not played. Otherwise an announcement would go on, or a new one start, for up to 2.75 s while the agent waits for the client to end the run. The signal thread requests cancellation, closes voice and waits for both. It joins playback workers under the [shutdown deadline](voice-satellite.md#stopping-the-agent).
 
@@ -278,10 +278,11 @@ These are the limits for announcements and answers. Plain media has [its own](me
 | Limit | Value |
 |---|---|
 | connect | 3 s |
-| response header | 10 s from the request, at most 8 KiB, status line and headers |
-| stall | 5 s without a byte once the body has started |
-| `https`: time from Home Assistant | 5 s, before the connection |
-| `https`: TLS handshake | 5 s in total, also when data drips in; the response header has its 10 s after that |
+| first sound | 30 s for the request up to the first block: clock, connect, TLS handshake, response head and WAV header included, so a speech engine that cannot stream has time to finish |
+| response header | at most 8 KiB, status line and headers |
+| stall | 5 s without a byte once the first block has arrived |
+| `https`: time from Home Assistant | 5 s, before the connection; it counts towards the 30 s for the first sound |
+| `https`: TLS handshake | 5 s in total, also when data drips in; it counts towards the 30 s for the first sound |
 | chunk size line | 256 bytes |
 | WAV header before the data chunk | 64 KiB, other chunks are skipped without buffering |
 | memory per announcement | one 4 KiB PCM block, a scaled piece of 5 ms, one 1 KiB read buffer, the cue (15 KiB, shared) |
@@ -320,8 +321,10 @@ It needs aioesphomeapi (46.35.1 was used), listens on loopback only and speaks N
 ```sh
 cargo build --locked -p opendot-agent && cp target/debug/opendot-agent default-agent
 cargo build --locked -p opendot-agent --all-features
-python -I tools/ha-combined-check.py target/debug/opendot-agent --default-build ./default-agent
+unshare --map-root-user python -I tools/ha-combined-check.py target/debug/opendot-agent --default-build ./default-agent
 ```
+
+It needs root, or `unshare --map-root-user`, to see the [open files of the agent](voice-input.md#copies-in-the-agents-memory).
 
 The other checks cover one function each. This one runs one agent with the voice input, buttons, mute and ring, output volume, announcements, sensors and mDNS together, with the source `synthetic` and with the simulated microphone array, over files and loopback only. It needs aioesphomeapi; `--runner qemu-aarch64` runs an ARM build. It checks:
 - nothing turns itself on: with the options of the service both builds offer the uptime sensor only, each option turns on only its own function, the default build refuses the gated options, and the supervisor passes no such option. The [optional image profile](agent-image-https.md) compiles HTTPS support;
@@ -419,6 +422,7 @@ With Home Assistant the first decoded block came 35–52 ms after the command (d
 - HTTPS on a physical Echo. TLS timing and memory use on the device remain unmeasured. The [x86 and ARM checks](assist-https.md) used standalone builds and a temporary CA. The [image and CA import checks](agent-image-https.md) cover the optional Buildroot profile. On-device provisioning remains open.
 - Renewal of certificates, and revocation.
 - Continued conversation (`assist_satellite.start_conversation`, or an answer that asks back).
-- A long answer whose speech engine needs more than 10 s for the first sound: it fails with the limit above. The limit is the same for all sources.
+- A long answer whose speech engine needs more than 30 s for the first sound: it fails with the limit above. Home Assistant itself waits 300 s. The limit is the same for all sources. While the agent waits, plain media stays paused. The wake word ends the wait, once a spoken cue or chime has drained. The Action button ends it too, but not while the microphones are muted. `media_stop` and new `tts.speak` speech end it. The console `stop` ends only a spoken answer or an `assist_satellite` announcement, not `tts.speak`. Home Assistant refuses a second `assist_satellite` announcement while one is pending.
+- **Known limit: a timer alarm and slow speech.** A due alarm waits at most 2 s for speech without sound, counted from the later of the time it is due and the last moment a live command without speech, an open microphone or sounding speech held it back. Speech that needs longer for its first sound loses: the alarm replaces it and it is not heard. Speech whose first sound comes after more than 5 s sounds, and an alarm that becomes due while it sounds waits for it, up to 30 s from the time due. See [timers-alarms.md](timers-alarms.md#known-limit-speech-and-the-alarm).
 - Ducking and a second stream at the same time. Plain media [pauses and continues](media-player.md) instead.
 - The `core` job in `voice-input.yml` runs `synthetic`, `announcements` and a separate `output-failure` build. The Core checks for spoken answers, DL2 conversion, media and HTTPS remain manual.

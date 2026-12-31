@@ -41,7 +41,7 @@ Run `cargo test --locked -p opendot-peripherals --lib --test improv`. The [sessi
 
 1. Improv `Send Wi-Fi settings` (RPC 0x01) arrives while `AUTHORIZED`; state `PROVISIONING` (0x03).
 2. Acquire the [recovery lock](wifi-recovery.md) before changing any network. Keep it through persistence or restoration.
-3. Through private datagrams to `/run/wpa_supplicant/wlan0`: `add_network`, set `ssid` and `psk`, `select_network` the new entry; wait up to 45 s for `wpa_state=COMPLETED` and a DHCP lease on `wlan0`. Keep the local services alive throughout the attempt. The [committed-boot watchdog](wifi-recovery.md) tolerates an external network outage while they remain healthy.
+3. Through private datagrams to `/run/wpa_supplicant/wlan0`: `add_network`, set `ssid` and `psk`, `select_network` the new entry; wait up to 45 s for `wpa_state=COMPLETED` and a DHCP lease on `wlan0`. If the network is not seen for 8 s, set `scan_ssid=1` and select the entry again, so that a hidden network is found; only then does the Echo send the typed name in its searches. Keep the local services alive throughout the attempt. The [committed-boot watchdog](wifi-recovery.md) tolerates an external network outage while they remain healthy.
 4. On failure before publication: `remove_network` the new entry, restore the previous selection and enabled profiles and request reassociation if any were enabled, release the hold, answer error `UNABLE_TO_CONNECT` (0x03) and go back to `AUTHORIZED` until the window or the authorization ends. Nothing was written.
 5. On success: write the new network block into OpenDot's persistent Wi-Fi settings (write `.new`, `fsync`, rename, keep the old file as `.prev`), release the hold, state `PROVISIONED` (0x04), and answer the RPC with an empty URL list (or a URL to a status page once there is one). The agent needs no restart: it listens on the wildcard address and its mDNS follows the new address (when it has a key).
 
@@ -86,6 +86,8 @@ The scripts and saved outputs are private local files and are not part of the re
 ## What is missing
 
 - **First boot.** Stage 1 currently resets before starting userspace if there is no Wi-Fi configuration or no authorized SSH key. A first-time BLE flow needs a separate reviewed startup path that preserves recovery.
+- **Setup just after a start.** Setup fails while `udhcpc` is still in the foreground just after a start; this must be fixed before an image includes Improv.
+- **A hidden network after setup.** The stored profile and the runtime copy have no `scan_ssid`. After a reboot `S41wifi` finds the network with its [search by name](buildroot.md), 8 s later than a visible one. Before that reboot, a `wpa_supplicant` restarted by the recovery service does not find a hidden network again, and only the watchdog's restart after an hour brings it back.
 - **Writable persistent storage.** OpenDot mounts `userdata` read-only in stage 1, and the kernel's [write guard](buildroot.md#writes-to-nand) refuses writes to it, so it cannot keep new Wi-Fi settings. This is the blocker: a writable OpenDot volume or a careful read-write `userdata` mount, with its own risk review.
 - **Buttons.** The [bench](peripherals.md) reports Action as code 138. The simulated panel uses the same Session to reserve long presses and all taps inside the window for Improv. It cannot start a radio or write settings. The [Linux input reader](../peripherals/src/input.rs) now supports per-event monotonic times. The ARM64 guest checks the routing decision with queued events on both simulated panels. The optional [UL9 agent](voice-input.md#dedicated-ul9-agent) now consumes both decisions on a separate thread. Physical admission still requires verified microphone timing and polarity.
 - **Bluetooth.** The Rust library now drives Linux management and ATT sockets. The optional UL9 worker requires exactly one controller and requests it only after the opening gesture. Advertising, phone connections and coexistence with Wi-Fi on the MT7663 remain unmeasured.
@@ -397,7 +399,7 @@ The isolated ARM64 guest signals a stand-in DHCP client and executes the real ho
 
 ## Isolated profile restoration
 
-Run `ALOOP_IMAGE=<lab-image> sh tools/improv-probe/wpa.sh <wpa_supplicant-2.11.tar.gz>` on Linux with the image built from `bootctl-ubi/lab/ci.Dockerfile`. The script verifies the archive and builds the none driver. In a separate network namespace with loopback only, three trials select a temporary profile and drop it. The fixture checks the enabled and disabled profiles, unchanged configuration and socket cleanup. It cannot exercise wireless association or DHCP.
+Run `ALOOP_IMAGE=<lab-image> sh tools/improv-probe/wpa.sh <wpa_supplicant-2.11.tar.gz>` on Linux with the image built from `bootctl-ubi/lab/ci.Dockerfile`. The script verifies the archive and builds the none driver. It first loads the files of `tools/wifi-config-cases.sh` and checks that `wpa_supplicant` and the [comparison before a restart](wifi-recovery.md) read them alike, then loads two valid files and 6521 damaged variants of them and checks that the comparison never finds a match where `wpa_supplicant` refuses the file or loads other networks. In a separate network namespace with loopback only, three trials select a temporary profile and drop it. The fixture checks the enabled and disabled profiles, unchanged configuration and socket cleanup. It cannot exercise wireless association or DHCP.
 
 The worker expects exclusive control and at most 16 original profiles. It requests RECONFIGURE if normal restoration fails. A pending [recovery marker](wifi-recovery.md#provisioning-and-recovery) lets the supervisor retry after a failed reload or abrupt process death. The fixture kills a fourth trial with SIGKILL and runs the recovery script against the real supplicant with simulated process metadata. It checks the recovered profiles and pending DHCP renewal. After persistence the worker rechecks the disabled profiles against its snapshot and removes them from memory. It requires the selected network to be the only remaining current profile. A failed cleanup leaves a reload request for the supervisor.
 
@@ -418,6 +420,18 @@ After verifying the selected system and mounting userdata read-only, stage 1 pre
 If the active profile is missing or damaged, the reader tries the previous generation. Unsafe metadata, an unavailable reader, ambiguous country settings or no usable saved generation leave the initial configuration in place. Stage 1 still resets if no configuration or SSH key is available. This fallback covers file validation. A valid profile has priority, and the configuration it replaces stays in `/etc/wpa_supplicant/fallback.conf`; `S41wifi` adds its networks with a lower priority, so a saved network that does not exist no longer leaves the unit without network ([writable userdata](writable-userdata.md#stage-1)). No step of this import writes userdata. Saving a profile needs the [writable userdata](writable-userdata.md#integration) build.
 
 The rootfs binding tests take `WIFI_AGENT` pointing to a native agent build and exercise both slots, fallback, permissions, country handling and unchanged stored profiles. The ARM64 Improv guest runs the production import and S41wifi configuration functions against read-only UBIFS backed by mtdram, then checks the recovery script against escaped and mismatched SSIDs. These tests use synthetic profiles and no radio.
+
+## Before Improv enters a released image
+
+When startup added searches by name, the [recovery service](wifi-recovery.md#names-after-the-connection) turns them off only while the ids of `list_networks` are the positions of the blocks. The separate handling of a quick start does not cover this case. `wpa_supplicant` 2.11 goes on numbering after `RECONFIGURE`, so every name then stays on until a restart. Before Improv enters a released image, ids have to be mapped by position, with these limits:
+
+- the complete list equals the runtime file in count, ordered SSIDs and disabled flags;
+- one common nonnegative offset applies to all rows, and the current id and the recorded positions are translated through it;
+- the `[CURRENT]` row is consistent with the status;
+- extra profiles, gaps, ambiguous duplicates and mismatches are rejected;
+- the same check runs before names are turned on.
+
+The tests have to cover repeated real `RECONFIGURE`, a failed and an interrupted trial, ids shifted in both directions, duplicate SSIDs with different own choices, a cut list, a leftover trial profile and the return after 120 s.
 
 ## Publishing a successful trial
 

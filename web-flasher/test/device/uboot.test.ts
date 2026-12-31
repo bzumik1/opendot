@@ -6,7 +6,7 @@ import { afterAll, describe, expect, test } from 'vitest'
 import { sha } from '../../src/core/bytes'
 import { checkUboot } from '../../src/core/package'
 import { MemoryStore, save } from '../../src/core/store'
-import { inspectPair, inspectSingle, inspectUboot } from '../../src/core/uboot'
+import { inspectNewPair, inspectPair, inspectSingle, inspectUboot } from '../../src/core/uboot'
 import { device } from '../../testkit/setup'
 
 const work = mkdtempSync(join(tmpdir(), 'opendot-uboot-'))
@@ -41,6 +41,8 @@ describe('U-Boot files', () => {
   test.each(index.pairs)('%s with %s is a pair: %s', (a, b, good) => {
     if (good) expect(inspectPair(read(a), read(b)).a.id).not.toBe(inspectPair(read(a), read(b)).b.id)
     else expect(() => inspectPair(read(a), read(b))).toThrow()
+    if (good && !a.includes('installed')) expect(inspectNewPair(read(a), read(b))).toEqual(inspectPair(read(a), read(b)))
+    else expect(() => inspectNewPair(read(a), read(b))).toThrow(good ? 'do not name linux' : '')
   })
 })
 
@@ -71,5 +73,10 @@ describe('the choice of U-Boot', () => {
     await expect(checkUboot(await store({ uboot: a }), { ...none, single: sha(a) })).rejects.toThrow('one half of a stamped pair')
     const other = read('other-b')
     await expect(checkUboot(await store({ uboot_a: a, uboot_b: other }), { ...none, a: sha(a), b: sha(other) })).rejects.toThrow('no pair')
+  })
+
+  test('refuses a new pair that names another os', async () => {
+    const [first, second] = [read('installed-a'), read('installed-b')]
+    await expect(checkUboot(await store({ uboot_a: first, uboot_b: second }), { ...none, a: sha(first), b: sha(second) })).rejects.toMatchObject({ code: 'E_PACKAGE', message: expect.stringContaining('do not name linux') as string })
   })
 })

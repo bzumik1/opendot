@@ -23,7 +23,7 @@ while read -r test; do
     for sub in pcm0p pcm0c pcm1p pcm1c; do
         [ "$(busybox cat /proc/asound/card0/$sub/sub0/status)" = closed ]
     done
-    echo "ALOOP-CLOSED $test"
+    printf '\nALOOP-CLOSED %s\n' "$test"
 done </cases
 echo ALOOP-PASS
 trap - EXIT

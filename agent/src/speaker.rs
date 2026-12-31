@@ -359,6 +359,13 @@ impl<B: Board, V: Voicing> Sink for Speaker<B, V> {
         self.finish();
     }
 
+    #[cfg(feature = "announce")]
+    fn started(&mut self) -> bool {
+        self.stream
+            .as_mut()
+            .is_some_and(|stream| stream.sink.started())
+    }
+
     fn healthy(&self) -> bool {
         !self.latched
     }
@@ -926,6 +933,18 @@ pub(crate) mod tests {
         assert_eq!(count(&handle, "arm"), 2);
         assert_eq!(count(&handle, "silence"), 0);
         assert!(speaker.healthy());
+    }
+
+    #[cfg(feature = "announce")]
+    #[test]
+    fn the_speaker_has_started_only_while_its_stream_plays() {
+        let (mut speaker, _) = fixture(-30);
+        speaker.begin(dl2::FORMAT);
+        assert!(!speaker.started());
+        assert!(speaker.write(&data(500, 7), &AtomicBool::new(false)));
+        assert!(speaker.started());
+        speaker.discard();
+        assert!(!speaker.started());
     }
 
     #[test]

@@ -6,8 +6,11 @@ use micprobe::{
 };
 use std::{
     collections::VecDeque,
-    mem,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    ptr,
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{Ordering, compiler_fence},
+    },
 };
 
 pub const CAPACITY: usize = VOICE_RATE as usize;
@@ -61,6 +64,10 @@ struct Ring {
     dropped: u64,
 }
 
+fn wipe(slot: &mut i16) {
+    unsafe { ptr::write_volatile(slot, 0) };
+}
+
 fn fresh(reading_ns: u64, now_ns: u64, limit_ns: u64) -> bool {
     now_ns
         .checked_sub(reading_ns)
@@ -76,7 +83,8 @@ impl Ring {
 
     fn discard(&mut self) {
         self.dropped += self.queue.len() as u64;
-        self.queue.iter_mut().for_each(|sample| *sample = 0);
+        self.queue.iter_mut().for_each(wipe);
+        compiler_fence(Ordering::SeqCst);
         self.queue.clear();
     }
 
@@ -309,8 +317,10 @@ impl Session {
             return Read::Pending;
         }
         for (out, queued) in out.iter_mut().zip(&mut ring.queue) {
-            *out = mem::take(queued);
+            *out = *queued;
+            wipe(queued);
         }
+        compiler_fence(Ordering::SeqCst);
         ring.queue.drain(..out.len());
         drop(ring);
         self.left -= out.len();
@@ -430,6 +440,59 @@ mod tests {
         );
         assert_eq!(session.capture(), Capture::Lost);
         assert!(tap.start(1).is_none());
+    }
+
+    const QUEUED: usize = 64;
+
+    fn queued() -> (Arc<Shared>, Session) {
+        let now = 1_000_000_000;
+        let shared = Shared::new(&Policy::synthetic(UL9_RATE), Arc::new(move || now));
+        assert_eq!(shared.push(&[], now, now), Pushed::Open);
+        let session = Tap(Arc::clone(&shared)).start(QUEUED).unwrap();
+        assert_eq!(shared.push(&[], u64::MAX, now), Pushed::Open);
+        assert_eq!(shared.push(&[0.5; QUEUED], now, now), Pushed::Open);
+        assert_eq!(shared.lock().queue, [16_384; QUEUED]);
+        (shared, session)
+    }
+
+    fn slots(shared: &Shared) -> Vec<i16> {
+        let queue = std::mem::take(&mut shared.lock().queue);
+        assert!(queue.is_empty());
+        let mut slots = Vec::from(queue);
+        assert!(slots.capacity() >= QUEUED);
+        unsafe { slots.set_len(QUEUED) };
+        slots
+    }
+
+    #[test]
+    fn clearing_the_queue_alone_keeps_the_samples() {
+        let (shared, _session) = queued();
+        shared.lock().queue.clear();
+        assert_eq!(slots(&shared), [16_384; QUEUED]);
+    }
+
+    #[test]
+    fn read_samples_are_wiped_in_the_queue() {
+        let (shared, mut session) = queued();
+        let mut out = [0; QUEUED];
+        assert_eq!(session.read(&mut out), Read::Samples);
+        assert_eq!(out, [16_384; QUEUED]);
+        assert_eq!(slots(&shared), [0; QUEUED]);
+    }
+
+    #[test]
+    fn discarded_samples_are_wiped_in_the_queue() {
+        let (shared, mut session) = queued();
+        session.restart();
+        assert_eq!(slots(&shared), [0; QUEUED]);
+
+        let (shared, session) = queued();
+        drop(session);
+        assert_eq!(slots(&shared), [0; QUEUED]);
+
+        let (shared, _session) = queued();
+        shared.close();
+        assert_eq!(slots(&shared), [0; QUEUED]);
     }
 
     #[test]
