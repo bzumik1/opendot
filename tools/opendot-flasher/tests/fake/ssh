@@ -1,0 +1,35 @@
+#!/bin/sh
+here=${0%/*}
+printf '%s\n' "$@" >> "$here/args"
+echo ---- >> "$here/args"
+printf 'cwd-pin: ' >> "$here/pins"
+cat known_hosts >> "$here/pins"
+ls -ld . known_hosts login >> "$here/modes"
+cat login >> "$here/keys"
+pwd >> "$here/places"
+for word; do case $word in root@*) name=${word#root@} ;; esac; done
+how=$(cat "$here/$name" 2> /dev/null || cat "$here/default")
+case $how in
+line) echo 'OPENDOT-REPORT 1 x' ;;
+two) echo one; echo two ;;
+empty) ;;
+stdin) if read -r anything; then echo open; else echo closed; fi ;;
+changed)
+	echo '@@@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @@@' >&2
+	echo 'secret-from-ssh' >&2
+	printf 'Host key verification failed.\r\n' >&2
+	exit 255
+	;;
+types) echo 'Unable to negotiate with 192.0.2.1 port 22: no matching host key type found. Their offer: ssh-rsa' >&2; exit 255 ;;
+quoted) echo 'Received disconnect: Host key verification failed.' >&2; exit 255 ;;
+remote) echo 'Host key verification failed.' >&2; exit 1 ;;
+unresolved) echo "ssh: Could not resolve hostname $name: secret-from-ssh" >&2; exit 255 ;;
+refused) echo "ssh: connect to host $name port 22: Connection refused" >&2; exit 255 ;;
+closed) echo 'Connection closed by remote host secret-from-ssh' >&2; exit 255 ;;
+denied) echo 'root@x: Permission denied (publickey).' >&2; exit 255 ;;
+failed) echo 'OPENDOT-REPORT 1 x'; exit 1 ;;
+hang) sleep 30 ;;
+quiet-hang) exec >&- 2>&-; sleep 30 ;;
+endless) while :; do echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; done ;;
+noisy) while :; do echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa >&2; done ;;
+esac
