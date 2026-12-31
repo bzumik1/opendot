@@ -9,8 +9,8 @@ import type { LockEnvironment } from '../../src/host/guard'
 import { openSession, privateRecord, type Session } from '../../src/host/session'
 import { unitFiles } from '../../testkit/archive'
 import {
-  accepting, BOOT_IMAGE, chosen, copying, dropped, dropping, emptyShelf, flashed, IMAGE, lockWorld, memory, named, permitting,
-  picking, recognising, refused, reopening, restarted, rig, showing, silent, soon, PAIR, RECORD_IMAGE, SUM, taking, takingAgain, tick, unit,
+  accepting, chosen, copying, dropped, dropping, emptyShelf, flashed, IMAGE, lockWorld, memory, named, permitting,
+  picking, recognising, refused, reopening, restarted, rig, showing, silent, soon, PAIR, PAIR_SENT, RECORDS, SUM, taking, takingAgain, tick, unit,
   vaultsOf, whole, writingAll, type Rig,
 } from '../../testkit/gate-rig'
 import { knownEcho, type KnownEcho } from '../../testkit/known-echo'
@@ -38,23 +38,25 @@ describe('the whole way through the gate', () => {
       return before(command)
     }
     const { permit, accepted } = await permitting(r)
-    expect(named(r.soft)).toEqual(['attach', 'status', ...VERIFIED, 'rollback factory', 'detach', 'attach', ...VERIFIED])
+    expect(named(r.soft)).toEqual(['attach', 'status', ...VERIFIED, 'rollback factory', 'detach', 'attach', ...VERIFIED, 'access'])
     expect((await r.session.echo.provision(permit, 'stage', 'saved.tar')).code).toBe(0)
     await r.session.echo.attach(accepted)
-    await r.session.echo.write(permit, 'system_b', 'image', IMAGE)
     await r.session.echo.writePair(permit, ...PAIR)
+    await r.session.echo.write(permit, 'system_b', 'image')
     expect(flashed(r.soft).slice(-4)).toEqual([
-      'provision stage saved.tar', `attach ${r.echo.fingerprint}`, `write system_b image ${IMAGE.sha256}`, `write-pair image-a ${PAIR[0].sum} image-b ${PAIR[1].sum}`,
+      'provision stage saved.tar', `attach ${r.echo.fingerprint}`, `write-pair ${PAIR_SENT}`, `write system_b image ${IMAGE.sha256}`,
     ])
     expect(noted.filter(([name]) => ['attach', 'provision', 'write', 'write-pair'].includes(name))).toEqual([
-      ['attach', 'attached'], ['attach', 'attached'], ['provision', 'writing'], ['attach', 'writing'], ['write', 'writing'], ['write-pair', 'writing'],
+      ['attach', 'attached'], ['attach', 'attached'], ['provision', 'writing'], ['attach', 'writing'], ['write-pair', 'writing'], ['write', 'writing'],
     ])
     expect(r.record.writes).toEqual(['attached', 'writing'])
-    await r.session.echo.write(permit, 'boot_b', 'image', BOOT_IMAGE)
-    await r.session.echo.write(permit, 'cache', 'image', RECORD_IMAGE)
-    await r.session.echo.write(permit, 'system_a', 'image', IMAGE)
+    await r.session.echo.write(permit, 'boot_b', 'image')
+    await r.session.echo.record(permit, 'image', RECORDS[0])
+    await r.session.echo.write(permit, 'system_a', 'image')
+    await refused(r.session.finished(accepted), 'E_STATE', /anything else: boot_a/)
+    await r.session.echo.write(permit, 'boot_a', 'image')
     await refused(r.session.finished(accepted), 'E_STATE', /Not everything was written/)
-    await r.session.echo.write(permit, 'boot_a', 'image', BOOT_IMAGE)
+    await r.session.echo.access(permit, 'access')
     await r.session.finished(accepted)
     expect(r.record.text).toBe('written')
     expect(r.session.phase()).toBe('written')
@@ -131,7 +133,7 @@ describe('a step cannot be skipped', () => {
     ['permit', (r, given) => r.session.permit(given)],
     ['attach', (r, given) => r.session.echo.attach(given)],
     ['provision', (r, given) => r.session.echo.provision(given, 'stage', 'saved.tar')],
-    ['write', (r, given) => r.session.echo.write(given, 'system_b', 'image', IMAGE)],
+    ['write', (r, given) => r.session.echo.write(given, 'system_b', 'image')],
     ['writePair', (r, given) => r.session.echo.writePair(given, ...PAIR)],
   ]
 
@@ -169,7 +171,7 @@ describe('a step cannot be skipped', () => {
     await silent(r, () => r.session.permit(recognised as never), 'E_SESSION')
     await r.session.save(recognised)
     const accepted = await r.session.accept(recognised, await chosen((r.saved.at(-1) as { file: Blob }).file))
-    await silent(r, () => r.session.echo.write(accepted as never, 'system_b', 'image', IMAGE), 'E_SESSION')
+    await silent(r, () => r.session.echo.write(accepted as never, 'system_b', 'image'), 'E_SESSION')
   })
 
   test('a proof of another session is refused, also with the same Echo, file and release', async () => {
@@ -180,8 +182,8 @@ describe('a step cannot be skipped', () => {
     const mine = await permitting(first)
     await silent(first, () => first.session.check(taken as never), 'E_SESSION', /not passed|not valid/)
     await silent(first, () => first.session.echo.attach(theirs.accepted), 'E_SESSION', /not passed/)
-    await silent(first, () => first.session.echo.write(theirs.permit, 'system_b', 'image', IMAGE), 'E_SESSION', /not passed/)
-    await first.session.echo.write(mine.permit, 'system_b', 'image', IMAGE)
+    await silent(first, () => first.session.echo.write(theirs.permit, 'system_b', 'image'), 'E_SESSION', /not passed/)
+    await first.session.echo.write(mine.permit, 'system_b', 'image')
   })
 })
 
@@ -194,7 +196,7 @@ describe('after a reload', () => {
     expect(next.session.phase()).toBe('attached')
     await silent(next, () => next.session.save(recognised), 'E_SESSION')
     await silent(next, () => next.session.echo.attach(accepted), 'E_SESSION')
-    await silent(next, () => next.session.echo.write(permit, 'system_b', 'image', IMAGE), 'E_SESSION')
+    await silent(next, () => next.session.echo.write(permit, 'system_b', 'image'), 'E_SESSION')
     await silent(next, () => next.session.echo.status(), 'E_STATE')
     await silent(next, () => next.session.reseal(unit), 'E_SESSION')
   })
@@ -459,13 +461,13 @@ describe('the journal', () => {
   test('once writing began, no new reading and no new file are made, also after a start from the flash', async () => {
     const r = await rig()
     const { permit, accepted } = await permitting(r)
-    await r.session.echo.write(permit, 'system_b', 'image', IMAGE)
+    await r.session.echo.write(permit, 'system_b', 'image')
     const stored = sha(r.shelf.bytes('backup.tar'))
     await silent(r, () => taking(r), 'E_STATE', /only the way back/)
     await silent(r, () => r.session.reseal(unitFiles(2)), 'E_STATE', /only the way back/)
     r.session.flashStarted()
     await silent(r, () => r.session.echo.attach(accepted), 'E_SESSION')
-    await silent(r, () => r.session.echo.write(permit, 'system_b', 'image', IMAGE), 'E_SESSION')
+    await silent(r, () => r.session.echo.write(permit, 'system_b', 'image'), 'E_SESSION')
     await silent(r, () => taking(r), 'E_STATE', /only the way back/)
     expect(r.record.text).toBe('writing')
     expect(sha(r.shelf.bytes('backup.tar'))).toBe(stored)
@@ -474,7 +476,7 @@ describe('the journal', () => {
   test('once writing began, no way back is accepted and no new permission is given', async () => {
     const r = await rig()
     const { permit, accepted } = await permitting(r)
-    await r.session.echo.write(permit, 'system_b', 'image', IMAGE)
+    await r.session.echo.write(permit, 'system_b', 'image')
     await silent(r, () => r.session.acceptWayBack(accepted, r.upload), 'E_STATE', /only the way back/)
     await silent(r, () => r.session.permit(accepted), 'E_STATE', /only the way back/)
   })
@@ -491,7 +493,7 @@ describe('the journal', () => {
   test('an attach does not take writing back to attached, neither here nor in the storage', async () => {
     const r = await rig()
     const { permit, accepted } = await permitting(r)
-    await r.session.echo.write(permit, 'system_b', 'image', IMAGE)
+    await r.session.echo.write(permit, 'system_b', 'image')
     await restarted(r, '22222222-2222-4222-8222-222222222222')
     await r.session.echo.attach(accepted)
     expect(r.record.writes).toEqual(['attached', 'writing'])
@@ -503,7 +505,7 @@ describe('the journal', () => {
     const r = await rig()
     const use = stage === 'attach'
       ? await accepting(r).then(({ accepted }) => () => r.session.echo.attach(accepted))
-      : await permitting(r).then(({ permit }) => () => r.session.echo.write(permit, 'system_b', 'image', IMAGE))
+      : await permitting(r).then(({ permit }) => () => r.session.echo.write(permit, 'system_b', 'image'))
     r.record.broken = true
     await silent(r, use, 'E_DISK', /could not keep a note/)
     r.record.broken = false
@@ -516,7 +518,7 @@ describe('the journal', () => {
     await silent(r, () => r.session.finished(accepted), 'E_STATE', /Nothing was being written/)
     await writingAll(r, permit)
     await r.session.finished(accepted)
-    await silent(r, () => r.session.echo.write(permit, 'system_b', 'image', IMAGE), 'E_STATE', /Everything was written/)
+    await silent(r, () => r.session.echo.write(permit, 'system_b', 'image'), 'E_STATE', /Everything was written/)
     await silent(r, () => r.session.echo.attach(accepted), 'E_STATE', /Everything was written/)
     await silent(r, () => r.session.finished(accepted), 'E_STATE', /Nothing was being written/)
     expect(r.record.writes).toEqual(['attached', 'writing', 'written'])

@@ -1,5 +1,5 @@
 import helper from '../shared/od1.sh?raw'
-import { base64, concat, hex, random, sha, text, unbase64, utf8, view, type Bytes } from '../src/core/bytes'
+import { hex, random, sha, text, utf8, view, type Bytes } from '../src/core/bytes'
 import { macHash } from '../src/core/keys'
 import type { Port } from '../src/core/od1'
 import { FIT, SYSTEM } from '../src/core/package'
@@ -10,7 +10,6 @@ import { noise } from './archive'
 import type { ReleaseKit } from './release-kit'
 import type { Unit } from './web-world'
 
-const DIR = '/run/od1/files/'
 const ACCESS = ['wpa_supplicant.conf', 'authorized_keys', 'dropbear/dropbear_ed25519_host_key', 'wlan-mac']
 const WATCHDOG = 'no deadman, the watchdog is fed until a reset'
 
@@ -55,17 +54,13 @@ export const softUnit = (echo: KnownEcho) => {
   let starts = 1
   let mac = ''
   let live: { listener: (data: Uint8Array) => void; lose: () => void } | null = null
-  let receiving: { file: string; mark: string; offset: number; parts: string[] } | null = null
 
   const say = (line: string): void => live?.listener(utf8(`${line}\r\n`))
-
-  const stored = (name: string): Bytes | undefined => state.files.get(`${DIR}${name}`)
 
   const restarted = (): void => {
     starts += 1
     const next = bootId()
     restart(next)
-    receiving = null
     live?.lose()
     live = null
     Object.assign(running, { slot: running.asked ? 'a' : 'b', trial: running.asked, reason: running.asked ? 'trial' : 'normal', seen: false, asked: false })
@@ -84,13 +79,6 @@ export const softUnit = (echo: KnownEcho) => {
       return lines(['VERIFIED userdata/opendot/api.key', 'VERIFIED techo5-linux unchanged'])
     }
     if (command === 'baseline') state.files.set(first, new Uint8Array(1024))
-    if (command === 'write') {
-      const image = state.files.get(args[2] as string) as Bytes
-      const full = concat(image, new Uint8Array(capacity(first) - image.length).fill(0xff))
-      if (sha(image) !== args[3]) return { code: 1, lines: [`${SAYS}REFUSED: another file`] }
-      state.volumes[first] = sha(full)
-      return lines([`VERIFIED ${first} ${image.length} bytes ${args[3]}, upd_marker 0, corrupted 0`])
-    }
     return job
   }
 
@@ -101,39 +89,14 @@ export const softUnit = (echo: KnownEcho) => {
 
   const known = soft.answer
   soft.answer = (command, given) => {
-    const [name, file = '', from, length] = command.words
+    const { name } = command
     if (name === 'hello') return known(command, given).map((line) => line.replace('flash=x', `flash=${plan.flashTools[0]}`))
     if (name === 'mtd' && faults.flags) return given.map((line) => line.replace('0x400', faults.flags as string))
-    if (name === 'rm') {
-      for (const path of state.files.keys()) if (path === `${DIR}${file}` || path.startsWith(`${DIR}${file}/`)) state.files.delete(path)
-    }
-    if (name === 'stat') {
-      const data = stored(file)?.subarray(0, from === undefined ? undefined : Number(from))
-      return [data ? `OK ${data.length} ${sha(data)}` : 'ERR E_NOFILE']
-    }
-    if (name === 'get' && stored(file)) {
-      const data = (stored(file) as Bytes).subarray(Number(from), Number(from) + Number(length))
-      return [`DATA ${data.length} ${sha(data)}`, ...(base64(data).match(/.{1,4096}/g) ?? []).map((line) => `:${line}`), 'OK']
-    }
-    if (name === 'put') return ['READY']
     if (name === 'reboot') faults.reboot()
     return known(command, given)
   }
 
   const shell = (line: string): boolean => {
-    if (receiving) {
-      if (line !== '.') receiving.parts.push(line.slice(1))
-      else {
-        const { file, mark, offset, parts } = receiving
-        const data = unbase64(parts.join(''))
-        receiving = null
-        state.files.set(`${DIR}${file}`, concat((stored(file) ?? new Uint8Array(0)).subarray(0, offset), data))
-        say(`OD1 ${mark} OK ${offset + data.length}`)
-      }
-      return true
-    }
-    const put = /od1\.sh ([0-9a-f]+) [0-9a-f]{8} put (\S+) (\d+) /.exec(line)
-    if (put) receiving = { mark: put[1] as string, file: put[2] as string, offset: Number(put[3]), parts: [] }
     const mark = (kind: string): string | undefined => new RegExp(`${kind}''([0-9a-f]+)`).exec(line)?.[1]
     if (mark('OD1P')) say(`OD1P${mark('OD1P')}.${faults.tool}`)
     else if (mark('OD1S')) say(`OD1S${mark('OD1S')}.${sha(utf8(helper))}`)
@@ -169,11 +132,7 @@ export const softUnit = (echo: KnownEcho) => {
   }
 
   const queued = (line: string): boolean => {
-    if (!receiving && !/OD1[PSWC]''| put /.test(line)) return false
-    if (/ put /.test(line)) {
-      shell(line)
-      return false
-    }
+    if (!/OD1[PSWC]''/.test(line)) return false
     queueMicrotask(() => shell(line))
     return true
   }

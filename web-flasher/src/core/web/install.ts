@@ -1,13 +1,13 @@
 import type { WorkPart } from '../backend'
 import { send } from '../bl2usb'
-import { utf8, text, type Bytes } from '../bytes'
+import { sha, type Bytes } from '../bytes'
 import { Unsupported } from '../gate'
 import type { Outcome } from '../od1'
 import { FIT, SYSTEM } from '../package'
 import type { RecordSpec } from '../plan'
 import { buildId, planRecord, recordImage } from '../record'
 import { Stop } from '../stop'
-import { bytesSource, type Digest, type Source } from '../store'
+import { bytesSource, type Source } from '../store'
 import type { Run } from './run'
 import { greetLoader, start } from './start'
 
@@ -109,14 +109,9 @@ const uploadAccess = async (run: Run): Promise<string> => {
   return od.path('access')
 }
 
-const otherAddress = (file: Bytes): Bytes =>
-  utf8(text(file).replace(/[0-9a-f](?=[^0-9a-f]*$)/i, (digit) => (digit === '0' ? '1' : '0')))
-
 const factoryUserdata = async (run: Run): Promise<void> => {
-  const folder = await uploadAccess(run)
-  await run.upload('access/wlan-mac', bytesSource(otherAddress(run.get('access')['access/wlan-mac'])))
   try {
-    await run.get('session').echo.untouched(run.get('permit'), folder, () => run.view.work('preparing'))
+    await run.get('session').echo.untouched(run.get('permit'), () => run.view.work('preparing'))
   } catch (error) {
     throw error instanceof Stop && error.code === 'E_FLASHSTATE' ? new Unsupported(['userdata']) : error
   }
@@ -155,24 +150,24 @@ export const baseline = async (run: Run): Promise<void> => {
   await od.remove('first.tar')
 }
 
-const writeVolume = async (run: Run, volume: string, part: WorkPart, source: Source, digest: Digest): Promise<void> => {
+const writeVolume = async (run: Run, volume: string, part: WorkPart, source: Source, sum: string, work: (file: string, onLine: () => void) => Promise<Outcome>): Promise<void> => {
   const file = await run.upload('image', source, (done) => run.view.work(part, done, 2 * source.size))
-  await write(run, part, [proof(volume, digest.bytes, digest.sha256)], (onLine) =>
-    run.get('session').echo.write(run.get('permit'), volume, file, digest, onLine))
+  await write(run, part, [proof(volume, source.size, sum)], (onLine) => work(file, onLine))
   await run.get('od').remove('image')
 }
 
 export const writeImage = (volume: Volume) => async (run: Run): Promise<void> => {
   run.view.work('system')
-  const { source, digest } = await run.image(volume.startsWith('system') ? SYSTEM : FIT, volume)
-  await writeVolume(run, volume, 'system', source, digest)
+  const { source, sum } = await run.image(volume.startsWith('system') ? SYSTEM : FIT)
+  await writeVolume(run, volume, 'system', source, sum, (file, onLine) => run.get('session').echo.write(run.get('permit'), volume, file, onLine))
 }
 
 export const writeRecord = (seq: 1 | 2) => async (run: Run): Promise<void> => {
   run.view.work('boot-files')
   const build = buildId(await run.role(SYSTEM))
-  const source = bytesSource(recordImage(planRecord(RECORDS[seq], 0, { oldA: '', oldB: '', newA: build, newB: build })))
-  await writeVolume(run, 'cache', 'boot-files', source, await run.digest(source, 'cache'))
+  const image = recordImage(planRecord(RECORDS[seq], 0, { oldA: '', oldB: '', newA: build, newB: build }))
+  await writeVolume(run, 'cache', 'boot-files', bytesSource(image), sha(image), (file, onLine) =>
+    run.get('session').echo.record(run.get('permit'), file, image, onLine))
 }
 
 export const proceed = async (run: Run): Promise<void> => {
@@ -226,8 +221,8 @@ export const cycle3 = (run: Run): Promise<void> => start(run, 'checked', true)
 
 const loaderFiles = async (run: Run) => {
   const load = async (role: 'uboot_a' | 'uboot_b') => {
-    const { source, digest } = await run.image(role, role)
-    return { file: await run.upload(`${role}.fit`, source), sum: digest.sha256, bytes: digest.bytes }
+    const { source, sum } = await run.image(role)
+    return { file: await run.upload(`${role}.fit`, source), sum, bytes: source.size }
   }
   const [a, b] = [await load('uboot_a'), await load('uboot_b')]
   return { a, b, pair: `VERIFIED PAIR uboot_a ${a.sum} uboot_b ${b.sum}, one build for both slots` }
@@ -237,13 +232,13 @@ export const writePair = async (run: Run): Promise<void> => {
   run.view.work('boot-files')
   const { a, b, pair } = await loaderFiles(run)
   await write(run, 'boot-files', [pair, proof('uboot_a', a.bytes, a.sum), proof('uboot_b', b.bytes, b.sum)], (onLine) =>
-    run.get('session').echo.writePair(run.get('permit'), a, b, onLine))
+    run.get('session').echo.writePair(run.get('permit'), a.file, b.file, onLine))
 }
 
 export const verifyPair = async (run: Run): Promise<void> => {
   run.view.work('boot-files')
   const { a, b, pair } = await loaderFiles(run)
-  passed(await run.get('session').echo.verifyPair(a, b, () => run.view.work('boot-files')), [pair])
+  passed(await run.get('session').echo.verifyPair(a.file, b.file, () => run.view.work('boot-files')), [pair])
 }
 
 export const close = async (run: Run): Promise<void> => {

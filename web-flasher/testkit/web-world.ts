@@ -4,6 +4,7 @@ import type { Plan } from '../src/core/plan'
 import type { Cable, Stage } from '../src/core/web/parts'
 import { Stop } from '../src/core/stop'
 import { webSerial } from '../src/host/web-serial'
+import { bl2Loader } from './bl2-loader'
 import type { FakeClock } from './fake-clock'
 import type { ReleaseKit } from './release-kit'
 import { loaderModel, loaderPort, type LoaderModel, type LoaderPort } from './soft-loader'
@@ -60,7 +61,7 @@ export class World {
   constructor(unit: Unit, clock: FakeClock, browser: SerialModel['browser'] = 'firefox', serialNumber = true) {
     this.unit = unit
     this.clock = clock
-    this.serial = mockSerial({ browser, serialNumber, after: (ms, run) => void clock.after(ms, run), now: clock.now })
+    this.serial = mockSerial({ browser, serialNumber, after: (ms, run) => void clock.after(ms, run), now: clock.now }, bl2Loader)
     this.cable = {
       factory: webSerial(this.serial.serial),
       allowed: async (stage) => this.granted.has(stage),

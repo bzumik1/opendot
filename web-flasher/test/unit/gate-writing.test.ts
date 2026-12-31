@@ -1,22 +1,32 @@
 import { describe, expect, test, vi } from 'vitest'
 import { sha } from '../../src/core/bytes'
+import type { Permit } from '../../src/core/gate'
+import { LinkLost } from '../../src/core/stop'
 import {
-  accepting, BOOT_IMAGE, chosen, flashed, IMAGE, named, opening, PAIR, permitting, proving, RECORD_IMAGE, refused, reopening, restarted, rig,
-  showing, silent, taking, whole, writingAll, type Rig,
+  accepting, BOOT_IMAGE, chosen, flashed, IMAGE, LOADERS, named, opening, PAIR, PAIR_SENT, permitting, proving, RECORD_IMAGES,
+  RECORDS, refused, reopening, restarted, rig, showing, silent, slot, taking, whole, writingAll, type Rig,
 } from '../../testkit/gate-rig'
 
 vi.mock('@noble/hashes/sha2.js', () => import('../../testkit/fast-sha'))
 vi.mock('../../shared/plan.json', async (original) => (await import('../../testkit/small-plan')).small(await original()))
 
+const swapped = vi.hoisted(() => ({ on: false }))
+
+vi.mock('../../src/core/identify', async (original) => {
+  const real = await original<typeof import('../../src/core/identify')>()
+  const savedVolume: typeof real.savedVolume = (given, name) => real.savedVolume(given, swapped.on ? 'boot_a' : name)
+  return { ...real, savedVolume }
+})
+
 const THIRD = '33333333-3333-4333-8333-333333333333'
 const B = 'b'.repeat(64)
-const [A_FILE, B_FILE] = PAIR
 const SYSTEM = IMAGE.sha256
+const EMPTY = '0'.repeat(64)
 const VOLUMES = ['boot_a', 'boot_b', 'system_a', 'system_b', 'cache', 'uboot_a', 'uboot_b']
 
 const written = async (r: Rig) => {
   const shown = await permitting(r)
-  await r.session.echo.write(shown.permit, 'system_b', 'image', IMAGE)
+  await r.session.echo.write(shown.permit, 'system_b', 'image')
   return shown
 }
 
@@ -34,13 +44,16 @@ describe('going on after a start of the Echo in the middle of writing', () => {
     await again(r, accepted)
     const from = flashed(r.soft).length
     const next = await r.session.proceed(accepted)
-    expect(lately(r, from)).toEqual(VOLUMES.map((name) => `verify ${name} 258048 ${name === 'system_b' ? SYSTEM : whole.volumes[name]}`))
-    await silent(r, () => r.session.echo.write(permit, 'boot_b', 'image', BOOT_IMAGE), 'E_LINK')
-    await r.session.echo.write(next, 'boot_b', 'image', BOOT_IMAGE)
-    await r.session.echo.writePair(next, A_FILE, B_FILE)
+    const left = VOLUMES.filter((name) => name !== 'boot_b')
+    expect(lately(r, from)).toEqual(left.map((name) => `verify ${name} 258048 ${name === 'system_b' ? IMAGE.full : whole.volumes[name]}`))
+    await silent(r, () => r.session.echo.write(permit, 'boot_b', 'image'), 'E_LINK')
+    await r.session.echo.write(next, 'boot_b', 'image')
+    await r.session.echo.writePair(next, ...PAIR)
     await again(r, accepted)
     await r.session.proceed(accepted)
-    expect(r.state.volumes).toMatchObject({ system_b: SYSTEM, boot_b: BOOT_IMAGE.sha256, uboot_a: A_FILE.sum, uboot_b: B_FILE.sum, system_a: whole.volumes.system_a })
+    expect(r.state.volumes).toMatchObject({
+      system_b: IMAGE.full, boot_b: BOOT_IMAGE.full, uboot_a: LOADERS[0].full, uboot_b: LOADERS[1].full, system_a: whole.volumes.system_a,
+    })
   })
 
   test('is refused before anything was written, after everything was, and with a proof of another step', async () => {
@@ -87,8 +100,39 @@ describe('going on after a start of the Echo in the middle of writing', () => {
   })
 })
 
+describe('a write of the system empties the kernel of its slot', () => {
+  test.each(['a', 'b'] as const)('so after a start behind system_%s only that kernel is written next', async (name) => {
+    const r = await rig()
+    const { accepted, permit } = await permitting(r)
+    const other = name === 'a' ? 'b' : 'a'
+    await r.session.echo.write(permit, `system_${name}`, 'image')
+    expect(r.state.volumes[`boot_${name}`]).toBe(EMPTY)
+    await again(r, accepted)
+    const next = await r.session.proceed(accepted)
+    const others = [
+      () => r.session.echo.write(next, `system_${other}`, 'image'), () => r.session.echo.write(next, `boot_${other}`, 'image'),
+      () => r.session.echo.record(next, 'image', RECORDS[0]), () => r.session.echo.writePair(next, ...PAIR),
+      () => r.session.echo.access(next, 'access'), () => r.session.echo.provision(next, 'stage', 'saved.tar'), () => r.session.echo.baseline(next, 'first.tar'),
+    ]
+    for (const work of others) await silent(r, work, 'E_STATE', new RegExp(`anything else: boot_${name}`))
+    await r.session.echo.write(next, `boot_${name}`, 'image')
+    await r.session.echo.write(next, `system_${other}`, 'image')
+  })
+
+  test('so nothing is finished when the kernel was written before its system', async () => {
+    const r = await rig()
+    const { accepted, permit } = await permitting(r)
+    await writingAll(r, permit)
+    await r.session.echo.write(permit, 'boot_a', 'image')
+    r.state.volumes.system_a = B
+    await r.session.echo.write(permit, 'system_a', 'image')
+    expect(r.state.volumes.boot_a).toBe(EMPTY)
+    await silent(r, () => r.session.finished(accepted), 'E_STATE', /anything else: boot_a/)
+  })
+})
+
 describe('a write that the Echo did not confirm', () => {
-  test.each(['a code', 'another sum', 'no line'])('with %s leaves no way on', async (how) => {
+  test.each(['a code', 'another sum', 'no line'])('with %s is only repeated', async (how) => {
     const r = await rig()
     const { accepted, permit } = await permitting(r)
     const real = r.state.wrong
@@ -97,29 +141,79 @@ describe('a write that the Echo did not confirm', () => {
       if (how === 'a code') return { ...job, code: 1 }
       return { ...job, lines: how === 'no line' ? [] : job.lines.map((line) => line.replace(SYSTEM, B)) }
     }
-    await r.session.echo.write(permit, 'system_b', 'image', IMAGE)
+    await r.session.echo.write(permit, 'system_b', 'image')
     r.state.wrong = real
+    r.state.volumes.system_b = B
+    await silent(r, () => r.session.echo.write(permit, 'boot_b', 'image'), 'E_STATE', /anything else: system_b, boot_b/)
+    await silent(r, () => r.session.echo.write(permit, 'system_a', 'image'), 'E_STATE', /anything else: system_b, boot_b/)
+    await silent(r, () => r.session.finished(accepted), 'E_STATE', /anything else: system_b, boot_b/)
     await again(r, accepted)
-    await silent(r, () => r.session.proceed(accepted), 'E_STATE', /system_b was not confirmed/)
+    const next = await r.session.proceed(accepted)
+    await silent(r, () => r.session.echo.write(next, 'boot_b', 'image'), 'E_STATE', /anything else: system_b, boot_b/)
+    await r.session.echo.write(next, 'system_b', 'image')
+    await r.session.echo.write(next, 'boot_b', 'image')
   })
 
-  test('because the connection was lost leaves no way on', async () => {
+  test.each(['through', 'not through'])('because the connection was lost goes on when the write was %s', async (how) => {
     const r = await rig()
     const { accepted, permit } = await permitting(r)
-    r.soft.before = (command) => {
-      if (command.name === 'poll') r.soft.unplug()
+    vi.spyOn(r.od, 'drain').mockImplementationOnce(async () => {
+      throw new LinkLost()
+    })
+    await expect(r.session.echo.write(permit, 'system_b', 'image')).rejects.toMatchObject({ code: 'E_LINK' })
+    if (how === 'not through') r.state.volumes.system_b = B
+    await r.session.connect(r.od)
+    await r.session.echo.attach(accepted)
+    const next = await r.session.proceed(accepted)
+    const kernel = () => r.session.echo.write(next, 'boot_b', 'image')
+    if (how === 'not through') {
+      await silent(r, kernel, 'E_STATE', /anything else: system_b, boot_b/)
+      await r.session.echo.write(next, 'system_b', 'image')
     }
-    await expect(r.session.echo.write(permit, 'system_b', 'image', IMAGE)).rejects.toMatchObject({ code: 'E_LINK' })
-    await silent(r, () => r.session.proceed(accepted), 'E_LINK')
+    await kernel()
+    expect(r.state.volumes).toMatchObject({ system_b: IMAGE.full, boot_b: BOOT_IMAGE.full })
+  })
+
+  test('is not counted when nothing was sent', async () => {
+    const r = await rig()
+    const { accepted, permit } = await permitting(r)
+    r.state.boot = THIRD
+    await silent(r, () => r.session.echo.write(permit, 'system_b', 'image'), 'E_LINK')
+    await r.session.connect(r.od, true)
+    await r.session.echo.attach(accepted)
+    await r.session.echo.access(await r.session.proceed(accepted), 'access')
+  })
+
+  test.each(['access', 'provision'] as const)('counts for the settings: %s', async (name) => {
+    const r = await rig()
+    const { accepted, permit } = await permitting(r)
+    const settings = {
+      access: (given: typeof permit) => r.session.echo.access(given, 'access'),
+      provision: (given: typeof permit) => r.session.echo.provision(given, 'stage', 'saved.tar'),
+    }
+    const real = r.state.wrong
+    r.state.wrong = (job, args) => (args[0] === name ? { ...job, lines: [] } : job)
+    await settings[name](permit)
+    r.state.wrong = real
+    await again(r, accepted)
+    const next = await r.session.proceed(accepted)
+    await silent(r, () => r.session.echo.write(next, 'system_b', 'image'), 'E_STATE', new RegExp(`anything else: ${name}`))
+    await settings[name](next)
+    await r.session.echo.write(next, 'system_b', 'image')
   })
 
   test('counts for both loaders of the pair', async () => {
     const r = await rig()
     const { accepted, permit } = await permitting(r)
     r.state.wrong = (job, args) => (args[0] === 'write-pair' ? { ...job, lines: job.lines.slice(0, 1) } : job)
-    await r.session.echo.writePair(permit, A_FILE, B_FILE)
+    await r.session.echo.writePair(permit, ...PAIR)
+    r.state.volumes.uboot_b = B
     await again(r, accepted)
-    await silent(r, () => r.session.proceed(accepted), 'E_STATE', /uboot_b was not confirmed/)
+    const next = await r.session.proceed(accepted)
+    await silent(r, () => r.session.echo.write(next, 'system_b', 'image'), 'E_STATE', /anything else: uboot_b/)
+    r.state.wrong = (job) => job
+    await r.session.echo.writePair(next, ...PAIR)
+    await r.session.echo.write(next, 'system_b', 'image')
   })
 
   test('and that is confirmed the second time counts as written', async () => {
@@ -127,9 +221,9 @@ describe('a write that the Echo did not confirm', () => {
     const { accepted, permit } = await permitting(r)
     const real = r.state.wrong
     r.state.wrong = (job, args) => (args[0] === 'write' ? { ...job, lines: [] } : job)
-    await r.session.echo.write(permit, 'system_b', 'image', IMAGE)
+    await r.session.echo.write(permit, 'system_b', 'image')
     r.state.wrong = real
-    await r.session.echo.write(permit, 'system_b', 'image', IMAGE)
+    await r.session.echo.write(permit, 'system_b', 'image')
     await again(r, accepted)
     await r.session.proceed(accepted)
   })
@@ -138,18 +232,18 @@ describe('a write that the Echo did not confirm', () => {
 describe('the commands for the rest of the installation', () => {
   test('are the ones of the reviewed program, and only those that change nothing need no permission', async () => {
     const r = await rig()
-    const { permit } = await permitting(r)
+    const { accepted } = await reopening(r)
+    const permit = await r.session.permit(accepted)
     const from = flashed(r.soft).length
-    await r.session.echo.untouched(permit, 'access')
+    await r.session.echo.untouched(permit)
     expect(r.record.text).toBe('attached')
     await r.session.echo.access(permit, 'access')
     await r.session.echo.baseline(permit, 'first.tar')
-    await r.session.echo.writePair(permit, A_FILE, B_FILE)
-    expect((await r.session.echo.verifyPair(A_FILE, B_FILE)).code).toBe(0)
+    await r.session.echo.writePair(permit, ...PAIR)
+    expect((await r.session.echo.verifyPair(...PAIR)).code).toBe(0)
     await r.session.echo.detach()
     expect(lately(r, from)).toEqual([
-      'access undo access', 'access access', 'baseline first.tar', `write-pair image-a ${A_FILE.sum} image-b ${B_FILE.sum}`,
-      `verify-pair image-a ${A_FILE.sum} image-b ${B_FILE.sum}`, 'detach',
+      'access undo /run/od1/files/untouched', 'access access', 'baseline first.tar', `write-pair ${PAIR_SENT}`, `verify-pair ${PAIR_SENT}`, 'detach',
     ])
     expect(r.record.text).toBe('writing')
   })
@@ -157,7 +251,7 @@ describe('the commands for the rest of the installation', () => {
   test.each(['access', 'untouched', 'baseline'] as const)('%s needs the permission', async (name) => {
     const r = await rig()
     const { accepted } = await reopening(r)
-    for (const given of [accepted, {}, undefined]) await silent(r, () => r.session.echo[name](given as never, 'file'), 'E_SESSION')
+    for (const given of [accepted, {}, undefined]) await silent(r, async () => r.session.echo[name](given as never, 'file' as never), 'E_SESSION')
     expect(r.record.text).toBe('attached')
   })
 
@@ -165,15 +259,17 @@ describe('the commands for the rest of the installation', () => {
     const r = await rig()
     const { permit } = await written(r)
     await r.session.echo.detach()
-    await silent(r, () => r.session.echo.write(permit, 'boot_b', 'image', BOOT_IMAGE), 'E_STATE', /not opened on this connection/)
-    await silent(r, () => r.session.echo.verifyPair(A_FILE, B_FILE), 'E_STATE')
+    await silent(r, () => r.session.echo.write(permit, 'boot_b', 'image'), 'E_STATE', /not opened on this connection/)
+    await silent(r, () => r.session.echo.verifyPair(...PAIR), 'E_STATE')
     await silent(r, () => r.session.echo.detach(), 'E_STATE')
   })
 
   test('a volume that is never written is refused before it is sent', async () => {
     const r = await rig()
     const { permit } = await permitting(r)
-    for (const name of ['idme_nand', 'tee1', 'userdata', 'uboot', 'uboot_a', 'constructor']) await silent(r, () => r.session.echo.write(permit, name, 'image', IMAGE), 'E_ARGS')
+    for (const name of ['idme_nand', 'tee1', 'userdata', 'uboot', 'uboot_a', 'cache', 'constructor']) {
+      await silent(r, () => r.session.echo.write(permit, name as never, 'image'), 'E_ARGS')
+    }
     expect(r.record.text).toBe('attached')
   })
 })
@@ -199,6 +295,15 @@ describe('what the engine is told', () => {
     expect(sha(loaders.uboot_a)).toBe(whole.volumes.uboot_a)
     expect(sha(loaders.uboot_b)).toBe(whole.volumes.uboot_b)
     expect(named(r.soft)).toEqual([])
+  })
+
+  test('the loaders are not given when they are not the ones that the backup was recognised with', async () => {
+    const r = await rig()
+    const { recognised, file } = await showing(r)
+    const accepted = await r.session.accept(recognised, await chosen(file))
+    swapped.on = true
+    await expect(r.session.loaders(accepted)).rejects.toMatchObject({ code: 'E_DISK', message: expect.stringMatching(/gone or changed/) })
+    swapped.on = false
   })
 
   test('the loaders are not given out of a damaged copy', async () => {
@@ -276,37 +381,216 @@ describe('a command that ended while the connection was away', () => {
 })
 
 describe('an image', () => {
-  test.each(['system_a', 'system_b', 'boot_a', 'boot_b'])('for %s is sent only when it is the one of the checked release', async (name) => {
+  test.each([
+    ['system_a', SYSTEM], ['system_b', SYSTEM], ['boot_a', BOOT_IMAGE.sha256], ['boot_b', BOOT_IMAGE.sha256],
+  ] as const)('for %s goes out with the sum of the checked release', async (name, sum) => {
     const r = await rig()
     const { permit } = await permitting(r)
-    const right = name.startsWith('system') ? IMAGE : BOOT_IMAGE
-    const wrong = name.startsWith('system') ? BOOT_IMAGE : IMAGE
-    for (const image of [wrong, RECORD_IMAGE]) await silent(r, () => r.session.echo.write(permit, name, 'image', image), 'E_RELEASE')
-    expect(r.record.text).toBe('attached')
-    await r.session.echo.write(permit, name, 'image', right)
+    await r.session.echo.write(permit, name, 'image')
+    expect(flashed(r.soft).at(-1)).toBe(`write ${name} image ${sum}`)
   })
 
-  test('of the loaders is sent only as the pair of the checked release', async () => {
+  test('is not sent when the working copy holds another one', async () => {
     const r = await rig()
     const { permit } = await permitting(r)
-    for (const [a, b] of [[B_FILE, A_FILE], [A_FILE, A_FILE], [{ ...A_FILE, sum: B }, B_FILE]] as const) {
-      await silent(r, () => r.session.echo.writePair(permit, a, b), 'E_RELEASE')
-    }
+    const file = await r.store.last().file()
+    const spoilt = new Uint8Array(await file.arrayBuffer()).map((byte) => byte ^ 1)
+    r.store.on.file = async () => new Blob([spoilt])
+    await silent(r, () => r.session.echo.write(permit, 'system_b', 'image'), 'E_DISK', /working copy/)
+    await silent(r, () => r.session.echo.write(permit, 'system_b', 'image'), 'E_SESSION')
     expect(r.record.text).toBe('attached')
-    await r.session.echo.writePair(permit, ...PAIR)
+  })
+
+  test('of the record is sent with the sum of its bytes, and the Echo has to hold all of it', async () => {
+    const r = await rig()
+    const { accepted, permit } = await permitting(r)
+    await r.session.echo.record(permit, 'image', RECORDS[0])
+    expect(flashed(r.soft).at(-1)).toBe(`write cache image ${RECORD_IMAGES[0].sha256}`)
+    await again(r, accepted)
+    const from = flashed(r.soft).length
+    await r.session.proceed(accepted)
+    expect(lately(r, from)).toContain(`verify cache 258048 ${RECORD_IMAGES[0].full}`)
   })
 })
 
 describe('the settings of an earlier installation', () => {
-  test('stop the installation before the first write, and the note stays as it was', async () => {
+  const found = (r: Rig): void => {
+    r.state.wrong = (job, args) => (args[0] === 'access' ? { code: 1, lines: ['opendot-flash: REFUSED: userdata holds other access files'] } : job)
+  }
+
+  const writes: [string, (r: Rig, permit: Permit) => Promise<unknown>][] = [
+    ['the access files', (r, permit) => r.session.echo.access(permit, 'access')],
+    ['the settings', (r, permit) => r.session.echo.provision(permit, 'stage', 'saved.tar')],
+    ['the first backup', (r, permit) => r.session.echo.baseline(permit, 'first.tar')],
+    ['a volume', (r, permit) => r.session.echo.write(permit, 'system_b', 'image')],
+    ['the record', (r, permit) => r.session.echo.record(permit, 'image', RECORDS[0])],
+    ['the loaders', (r, permit) => r.session.echo.writePair(permit, ...PAIR)],
+  ]
+
+  test.each(writes)('are looked for before %s', async (_, work) => {
+    const r = await rig()
+    const { accepted } = await reopening(r)
+    const permit = await r.session.permit(accepted)
+    await silent(r, () => work(r, permit), 'E_STATE', /not checked yet/)
+    expect(r.record.text).toBe('attached')
+    await r.session.echo.untouched(permit)
+    await work(r, permit)
+  })
+
+  test.each(writes)('take the permission away, so nothing is written: %s', async (_, work) => {
+    const r = await rig()
+    const { accepted, permit } = await permitting(r)
+    found(r)
+    await refused(r.session.echo.untouched(permit), 'E_FLASHSTATE', /earlier installation/)
+    r.state.wrong = (job) => job
+    await silent(r, () => work(r, permit), 'E_SESSION')
+    const next = await r.session.permit(accepted)
+    await silent(r, () => work(r, next), 'E_STATE', /not checked yet/)
+    expect(r.record.text).toBe('attached')
+  })
+
+  test('are looked for again with every new permission', async () => {
+    const r = await rig()
+    const { accepted } = await permitting(r)
+    const permit = await r.session.permit(accepted)
+    await silent(r, () => r.session.echo.access(permit, 'access'), 'E_STATE', /not checked yet/)
+  })
+
+  test('are not looked for any more once writing began', async () => {
     const r = await rig()
     const { permit } = await permitting(r)
-    r.state.wrong = (job, args) => (args[0] === 'access' ? { code: 1, lines: ['opendot-flash: REFUSED: userdata holds other access files'] } : job)
-    await refused(r.session.echo.untouched(permit, 'access'), 'E_FLASHSTATE', /earlier installation/)
-    expect(r.record.text).toBe('attached')
-    r.state.wrong = (job) => job
-    await r.session.echo.untouched(permit, 'access')
     await r.session.echo.access(permit, 'access')
-    await silent(r, () => r.session.echo.untouched(permit, 'access'), 'E_STATE', /had begun/)
+    await silent(r, () => r.session.echo.untouched(permit), 'E_STATE', /had begun/)
+  })
+
+  test('need the line of the Echo, not only its code', async () => {
+    const r = await rig()
+    const { permit } = await permitting(r)
+    r.state.wrong = (job, args) => (args[0] === 'access' ? { ...job, lines: [] } : job)
+    await refused(r.session.echo.untouched(permit), 'E_FLASHSTATE')
+  })
+
+  test('are compared with files that no Echo can hold, other ones each time', async () => {
+    const r = await rig()
+    const seen: string[][] = []
+    r.state.wrong = (job, args) => {
+      if (args[1] === 'undo') seen.push([...r.state.files].filter(([name]) => name.startsWith(`${args[2]}/`)).map(([name, data]) => `${name.slice((args[2] as string).length + 1)} ${sha(data)}`))
+      return job
+    }
+    const { permit } = await permitting(r)
+    await r.session.echo.untouched(permit)
+    const names = seen.map((files) => files.map((file) => file.split(' ')[0]).sort())
+    expect(names).toEqual(Array.from({ length: 2 }, () => ['authorized_keys', 'dropbear_ed25519_host_key', 'wlan-mac', 'wpa_supplicant.conf']))
+    expect(new Set(seen.flat()).size).toBe(8)
+  })
+
+  test('are not looked for when the working copy is gone', async () => {
+    const r = await rig()
+    const { permit } = await permitting(r)
+    r.shelf.files.delete('backup.tar')
+    await silent(r, () => r.session.echo.untouched(permit), 'E_DISK', /working copy/)
+  })
+
+  test('are needed to go on, also when the note of writing was kept and nothing was sent', async () => {
+    const r = await rig()
+    const { accepted, recognised, file } = await written(r)
+    const other = await r.session.accept(recognised, await chosen(file))
+    await again(r, other)
+    await silent(r, () => r.session.proceed(other), 'E_STATE', /not checked yet/)
+    await r.session.echo.attach(accepted)
+    await r.session.proceed(accepted)
+  })
+})
+
+describe('an old permission', () => {
+  test('is gone after the flash was closed, also when it is opened again on the same connection', async () => {
+    const r = await rig()
+    const { accepted, permit } = await written(r)
+    await r.session.echo.detach()
+    await r.session.echo.attach(accepted)
+    await silent(r, () => r.session.echo.write(permit, 'boot_b', 'image'), 'E_SESSION')
+    await r.session.echo.write(await r.session.proceed(accepted), 'boot_b', 'image')
+  })
+
+  test('is gone after going on failed on the same connection', async () => {
+    const r = await rig()
+    const { accepted, permit } = await written(r)
+    r.state.volumes.uboot_a = B
+    await refused(r.session.proceed(accepted), 'E_FLASHSTATE')
+    await silent(r, () => r.session.echo.write(permit, 'boot_b', 'image'), 'E_SESSION')
+  })
+})
+
+describe('going on', () => {
+  test('is refused while a rollback is open on the Echo', async () => {
+    const r = await rig()
+    const { accepted } = await written(r)
+    r.state.rolling = 'system_b factory'
+    await silent(r, () => r.session.proceed(accepted), 'E_STATE', /earlier check is still open/)
+  })
+})
+
+describe('the end', () => {
+  test('is not noted while a repeated write is open', async () => {
+    const r = await rig()
+    const { accepted, permit } = await permitting(r)
+    await writingAll(r, permit)
+    r.state.wrong = (job, args) => (args[0] === 'write' ? { ...job, code: 1 } : job)
+    await r.session.echo.write(permit, 'boot_b', 'image')
+    await silent(r, () => r.session.finished(accepted), 'E_STATE', /anything else: boot_b/)
+    expect(r.record.text).toBe('writing')
+  })
+
+  test('is not noted after a possible start from the flash', async () => {
+    const r = await rig()
+    const { accepted, permit } = await permitting(r)
+    await writingAll(r, permit)
+    r.session.flashStarted()
+    await silent(r, () => r.session.finished(accepted), 'E_SESSION')
+    expect(r.record.text).toBe('writing')
+  })
+
+  test.each(['access', 'provision'] as const)('is not noted without %s', async (name) => {
+    const r = await rig()
+    const { accepted, permit } = await permitting(r)
+    if (name === 'provision') await r.session.echo.access(permit, 'access')
+    else await r.session.echo.provision(permit, 'stage', 'saved.tar')
+    await slot(r, permit, 'b', RECORDS[0])
+    await slot(r, permit, 'a', RECORDS[1])
+    await r.session.echo.writePair(permit, ...PAIR)
+    await silent(r, () => r.session.finished(accepted), 'E_STATE', /Not everything was written/)
+  })
+})
+
+describe('a doubt about a new start', () => {
+  test('is kept when the connection that brought it failed', async () => {
+    const r = await rig()
+    const { accepted } = await proving(r)
+    r.restart(THIRD)
+    vi.spyOn(r.od, 'hello').mockRejectedValueOnce(new LinkLost())
+    await refused(r.session.connect(r.od), 'E_LINK')
+    await r.session.connect(r.od, true)
+    await silent(r, () => r.session.echo.attach(accepted), 'E_SESSION')
+  })
+
+  test('ends when the same start answers', async () => {
+    const r = await rig()
+    const { accepted } = await proving(r)
+    vi.spyOn(r.od, 'hello').mockRejectedValueOnce(new LinkLost())
+    await refused(r.session.connect(r.od), 'E_LINK')
+    await r.session.connect(r.od)
+    await restarted(r, THIRD)
+    await r.session.echo.attach(accepted)
+  })
+})
+
+describe('a refused reading', () => {
+  test.each(['the flash is open', 'an earlier check is open'])('leaves an accepted way back as it was when %s', async (why) => {
+    const r = await rig()
+    const { accepted } = await reopening(r)
+    if (why !== 'the flash is open') Object.assign(r.state, { attached: false, rolling: 'system_b factory' })
+    await silent(r, () => taking(r), 'E_STATE')
+    Object.assign(r.state, { attached: true, rolling: null })
+    await r.session.permit(accepted)
   })
 })

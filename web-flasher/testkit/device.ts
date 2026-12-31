@@ -159,8 +159,9 @@ export class Device {
     child.on('exit', gone)
     child.stdin.on('error', gone)
     return {
-      send: async (data) => {
+      send: async (data, ready) => {
         if (!alive) throw new Error('closed')
+        ready?.()
         const copy = Buffer.from(data)
         for (const byte of copy) {
           this.column = byte === 10 ? 0 : this.column + 1

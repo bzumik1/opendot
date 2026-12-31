@@ -15,10 +15,10 @@ const VERSION = '0.9.1-a'
 export class DeviceUnit extends Device implements Unit {
   readonly commands: string[] = []
 
-  constructor(from?: Device, fault?: string) {
+  constructor(from?: Device, fault?: string, script?: string) {
     super(from)
     if (from) return
-    this.sim('factory', ...(fault ? [fault] : []))
+    this.sim('factory', ...(script ? [fault ?? '-', script] : fault ? [fault] : []))
     const dmesg = join(this.base, 'root/bin/dmesg')
     writeFileSync(dmesg, "#!/bin/sh\necho 'no deadman, the watchdog is fed until a reset'\n")
     chmodSync(dmesg, 0o755)

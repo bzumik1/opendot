@@ -31,7 +31,7 @@ export interface Lab {
 
 const echo = knownEcho()
 const signature = signedRelease()
-const { soft, restart, upload } = knownSoft(echo)
+const { soft, state, restart, upload } = knownSoft(echo)
 let session: Session
 let recognised: Recognised
 let accepted: Accepted
@@ -118,13 +118,15 @@ const lab: Lab = {
   }),
   attach: () => tried(() => session.echo.attach(accepted)),
   write: () => tried(async () => {
-    const { sha256 } = signature.release.files.find(({ role }) => role === SYSTEM) as { sha256: string }
+    const { sha256, bytes } = signature.release.files.find(({ role }) => role === SYSTEM) as { sha256: string; bytes: number }
+    state.images.set(sha256, { bytes, full: sha256 })
     await session.acceptWayBack(accepted, upload)
     restart(OTHER_BOOT)
     await session.connect(soft.od, true)
     await session.echo.attach(accepted)
     const permit = await session.permit(accepted)
-    await session.echo.write(permit, 'system_b', 'image', { bytes: 258048, sha256, full: sha256 })
+    await session.echo.untouched(permit)
+    await session.echo.write(permit, 'system_b', 'image')
   }),
   phase: () => session.phase(),
   flashed: () => soft.asked.filter(({ name }) => name === 'flash').map(({ words }) => words.slice(1).join(' ')),
