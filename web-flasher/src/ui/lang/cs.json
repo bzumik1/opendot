@@ -565,11 +565,11 @@
       },
       "changes": {
         "q": "Změní se tím něco na Echu?",
-        "a": "Ne. Tento první krok jen pošle malý program do paměti Echa. Jakmile odpojíte napájení, program zmizí."
+        "a": "Dokud nestisknete Nainstalovat a nepotvrdíte to, tak ne. Do té doby stránka Echo jen čte a ukládá zálohu."
       },
       "unplug": {
         "q": "Kdy smím Echo odpojit?",
-        "a": "Kdykoli, jen ne když stránka píše „Nic neodpojujte“. Kdyby napájení vypadlo i tehdy, nic se nerozbije, jen začnete znovu."
+        "a": "Jen když o to stránka požádá. Dokud píše „Nic neodpojujte“, nechte napájení i kabel zapojené."
       },
       "missing": {
         "q": "Echo se neukázalo",
@@ -577,7 +577,7 @@
       },
       "closed": {
         "q": "Stránka se mi zavřela",
-        "a": "Na Echu se nic nezměnilo. Otevřete stránku znovu a začněte od začátku."
+        "a": "Pokud jste instalaci ještě nepotvrdili, na Echu se nic nezměnilo: otevřete stránku znovu a začněte od začátku. Pokud už ano, nechte napájení zapojené a otevřete stránku znovu."
       }
     },
     "taken": {
@@ -589,5 +589,24 @@
       "text": "Do Echa se nic neposlalo. Načtěte stránku znovu.",
       "button": "Načíst znovu"
     }
+  },
+  "allow": {
+    "title": "Povolte Echo ještě jednou",
+    "text": "V Echu teď běží program, který tato stránka poslala, a prohlížeč ho vidí jako nové zařízení. Proto se ptá znovu.",
+    "installed": "V Echu teď běží OpenDot a prohlížeč ho vidí jako nové zařízení. Proto se ptá naposledy.",
+    "how": "Stiskněte tlačítko. V malém okně vyberte jediný řádek a potvrďte ho. Nespěchejte, tentokrát nezmizí.",
+    "button": "Otevřít okno"
+  },
+  "save": {
+    "title": "Uložte si zálohu",
+    "text": "Kopie původního softwaru je hotová a zkontrolovaná. Uložte soubor tam, kde bude v bezpečí, nejlépe na jiný disk. Bez něj není cesta zpět.",
+    "secret": "Soubor obsahuje klíče pro přístup k vaší Wi-Fi a k Echu. Nikomu ho nedávejte.",
+    "button": "Uložit soubor"
+  },
+  "show": {
+    "title": "Ukažte uložený soubor",
+    "text": "Stránka uložený soubor přečte a porovná ho s kopií, kterou vytvořila. Počkejte, až ho prohlížeč celý uloží, a potom ho tady vyberte. Nikam se neposílá.",
+    "button": "Vybrat uložený soubor",
+    "again": "Uložit soubor znovu"
   }
 }

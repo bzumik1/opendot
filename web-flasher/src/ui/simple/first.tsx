@@ -1,5 +1,6 @@
 import type { ComponentChildren, JSX } from 'preact'
 import { useEffect, useMemo, useRef, useState } from 'preact/hooks'
+import type { Stage } from '../../core/backend'
 import { contact, REST_SECONDS, type Contact, type Miss, type View, type Way } from '../../core/contact'
 import { plan } from '../../core/plan'
 import { offer, type Offer } from '../../core/release'
@@ -65,10 +66,10 @@ const Technique = (): JSX.Element => {
   )
 }
 
-const Screen = (props: { view: View; way: Way; flow: Contact }): JSX.Element => {
+export const ContactScreen = (props: { view: View; way: Way; flow: Contact; stage: Stage }): JSX.Element => {
   const { t, n } = useLang()
   const { view, way, flow } = props
-  const step = t('flow.step', { number: view.phase === 'check' ? 1 : 2 })
+  const step = t('flow.step', { number: props.stage })
   const beat = view.beat === 0 ? t('web.count.now') : String(view.beat)
   const firefox = way === 'dialog' && view.misses >= FIREFOX_AFTER ? <p>{t('web.missed.firefox')}</p> : null
   switch (view.phase) {
@@ -241,6 +242,20 @@ const Sent = ({ view }: { view: View }): JSX.Element => {
   )
 }
 
+export const useView = (flow: Contact | null): View | null => {
+  const [, setTurn] = useState(0)
+  useEffect(() => {
+    const turn = (): void => setTurn((count) => count + 1)
+    turn()
+    return flow?.subscribe(turn)
+  }, [flow])
+  return flow?.view() ?? null
+}
+
+export const beatOf = (view: View | null, t: ReturnType<typeof useLang>['t']): string => (view?.phase !== 'count' ? '' : view.beat === 0 ? t('web.count.now') : String(view.beat))
+
+export const movesFocus = (phase: View['phase'] | undefined): boolean => phase !== 'click' && phase !== 'closed'
+
 type Refused = 'taken' | 'unready' | null
 
 const useContact = (way: Way, ready: Extract<Offer, { kind: 'ready' }>): { flow: Contact | null; view: View | null; refused: Refused } => {
@@ -286,7 +301,7 @@ const Live = (props: { way: Way; ready: Extract<Offer, { kind: 'ready' }>; onExp
   useEffect(() => {
     const before = shown.current
     shown.current = phase
-    if (!before || !phase || before === phase || phase === 'click' || phase === 'closed') return
+    if (!before || !phase || before === phase || !movesFocus(phase)) return
     window.scrollTo(0, 0)
     document.getElementById('stage-title')?.focus({ preventScroll: true })
   }, [phase])
@@ -301,10 +316,10 @@ const Live = (props: { way: Way; ready: Extract<Offer, { kind: 'ready' }>; onExp
     )
   }
   if (!flow || !view) return null
-  const says = view.phase === 'count' ? (view.beat === 0 ? t('web.count.now') : String(view.beat)) : ''
+  const stage = view.phase === 'check' ? 1 : 2
   return (
-    <Frame stage={view.phase === 'check' ? 1 : 2} pill={view.phase === 'sending' && view.done > 0 ? 'connected' : null} onExpert={props.onExpert} help={help} setHelp={setHelp} questions={WEB_QUESTIONS} says={says}>
-      <Screen view={view} way={props.way} flow={flow} />
+    <Frame stage={stage} pill={view.phase === 'sending' && view.done > 0 ? 'connected' : null} onExpert={props.onExpert} help={help} setHelp={setHelp} questions={WEB_QUESTIONS} says={beatOf(view, t)}>
+      <ContactScreen view={view} way={props.way} flow={flow} stage={stage} />
       {view.fault ? <Details lines={[t('error.code', { code: view.fault.code }), view.fault.text]} /> : null}
     </Frame>
   )

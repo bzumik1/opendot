@@ -565,11 +565,11 @@
       },
       "changes": {
         "q": "Does this change anything on the Echo?",
-        "a": "No. This first step only sends a small program into the memory of the Echo. It is gone as soon as you unplug the power."
+        "a": "Not until you press Install and confirm it. Before that the page only reads the Echo and saves a backup."
       },
       "unplug": {
         "q": "When may I unplug the Echo?",
-        "a": "Any time except while the page says “Do not unplug anything”. If the power goes away even then, nothing breaks, you only start again."
+        "a": "Only when the page asks for it. While it says “Do not disconnect anything”, leave the power and the cable connected."
       },
       "missing": {
         "q": "The Echo does not show up",
@@ -577,7 +577,7 @@
       },
       "closed": {
         "q": "I closed the page",
-        "a": "Nothing on the Echo was changed. Open the page again and start from the beginning."
+        "a": "If you had not confirmed the installation yet, nothing on the Echo was changed: open the page again and start from the beginning. If you had, leave the power connected and open the page again."
       }
     },
     "taken": {
@@ -589,5 +589,24 @@
       "text": "Nothing was sent to the Echo. Load the page again.",
       "button": "Load again"
     }
+  },
+  "allow": {
+    "title": "Allow the Echo once more",
+    "text": "The Echo now runs the program that this page sent, and the browser sees it as a new device. That is why it asks again.",
+    "installed": "The Echo now runs OpenDot, and the browser sees it as a new device. That is why it asks one last time.",
+    "how": "Press the button. In the small window choose the only line and confirm it. Take your time, it does not disappear.",
+    "button": "Open the window"
+  },
+  "save": {
+    "title": "Save the backup",
+    "text": "The copy of the original software is complete and checked. Save the file where it stays safe, best on another disk. Without it there is no way back.",
+    "secret": "The file contains keys that give access to your Wi-Fi and Echo. Do not share it.",
+    "button": "Save the file"
+  },
+  "show": {
+    "title": "Show the saved file",
+    "text": "The page reads the saved file and compares it with the copy that it made. Wait until the browser has finished saving it, then choose the file here. Nothing is sent anywhere.",
+    "button": "Choose the saved file",
+    "again": "Save the file again"
   }
 }

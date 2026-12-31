@@ -8,8 +8,10 @@ import { useLang, type Key } from '../lang'
 import { Countdown, Echo } from './art'
 import { Confirm } from './dialog'
 import { DEMO_WIFI, passwordError, ssidError } from './form'
+import { ContactScreen, useView } from './first'
 import { Card } from './frame'
 import { KIND, outcome, PART, PHASE, POINT_TEXT, POINTS, stopView, wayBack, WHY, workTitle, type Entry } from './keys'
+import { Allow, Save, Show } from './web'
 
 export interface Props {
   simple: Simple
@@ -537,6 +539,12 @@ const Stopped = ({ simple, busy, send, reveal, openHelp, demo, machine }: Props 
 }
 
 export const Screens = (props: Props & Wifi): JSX.Element => {
+  const web = props.simple.web
+  const view = useView(web?.contact ?? null)
+  if (web?.allow) return <Allow {...props} />
+  if (web?.file === 'save') return <Save {...props} />
+  if (web?.file === 'show') return <Show {...props} />
+  if (web?.contact && view) return <ContactScreen view={view} way={props.machine.browser === 'firefox' ? 'countin' : 'dialog'} flow={web.contact} stage={props.simple.stage} />
   switch (props.simple.screen) {
     case 'check':
       return <Check {...props} />

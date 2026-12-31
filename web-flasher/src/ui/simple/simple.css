@@ -364,6 +364,16 @@
   margin: 0;
 }
 
+.simple .file {
+  position: relative;
+  cursor: pointer;
+}
+
+.simple .file:focus-within {
+  outline: 3px solid var(--accent);
+  outline-offset: 2px;
+}
+
 .simple .button:disabled,
 .sheet .button:disabled {
   border-color: var(--off);

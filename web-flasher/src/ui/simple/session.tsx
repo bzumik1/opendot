@@ -6,8 +6,9 @@ import { errorOf } from '../format'
 import { useLang } from '../lang'
 import { Confirm, ExpertConfirm } from './dialog'
 import { Card, Details, Frame, type HelpAt, type Pill } from './frame'
+import { beatOf, movesFocus, useView } from './first'
 import { DEMO_WIFI } from './form'
-import { announced, codeKey, FAULTS, outcome, usesSerial, wayBack } from './keys'
+import { announced, codeKey, FAULTS, outcome, usesSerial, wayBack, WEB_QUESTIONS } from './keys'
 import { Screens } from './screens'
 
 const SPEEDS = [1, 10, 60]
@@ -54,17 +55,21 @@ const Demo = (props: { snap: Snapshot; busy: boolean; run: (action: Action) => P
 const lostView = (reason: LostReason) =>
   reason === 'taken' ? ({ title: 'gone.taken.title', text: 'gone.taken.text' } as const) : ({ title: 'gone.title', text: 'gone.text' } as const)
 
-export const SimpleSession = (props: { client: Client; snap: Snapshot; simple: Simple; lost: LostReason | null; machine: Capabilities }): JSX.Element => {
+export const SimpleSession = (props: { client: Client; snap: Snapshot; simple: Simple; lost: LostReason | null; machine: Capabilities; onExpert?: () => void }): JSX.Element => {
   const { client, snap, simple, lost, machine } = props
   const { t, code } = useLang()
   const turn = `${snap.nonce}/${simple.rev}`
   const problem = simple.problem
+  const contact = useView(simple.web?.contact ?? null)
   const where = [
     snap.nonce,
     simple.screen,
     simple.plug?.phase,
     simple.screen === 'stopped' ? `${problem?.code}/${problem?.kind}/${problem?.interrupted}` : '',
     simple.screen === 'done' ? outcome(simple.result) : '',
+    simple.web?.allow,
+    simple.web?.file,
+    contact?.phase,
     lost,
   ].join('|')
   const interrupting = lost !== null || simple.screen === 'plug' || simple.screen === 'stopped' || simple.screen === 'done'
@@ -116,6 +121,7 @@ export const SimpleSession = (props: { client: Client; snap: Snapshot; simple: S
     if (shown.current === where) return
     shown.current = where
     setFailed(null)
+    if (contact && !movesFocus(contact.phase)) return
     if (interrupting) setOpened((value) => (value && value.where !== where ? null : value))
     window.scrollTo(0, 0)
     document.getElementById('stage-title')?.focus({ preventScroll: true })
@@ -136,7 +142,7 @@ export const SimpleSession = (props: { client: Client; snap: Snapshot; simple: S
     if (snap.language !== undefined) void client.act({ type: 'language', code }).catch((error: unknown) => setFailed(errorOf(error).code))
   }, [code])
 
-  const connected = snap.link !== 'none' || simple.plug?.phase === 'found'
+  const connected = snap.link !== 'none' || simple.plug?.phase === 'found' || (contact?.phase === 'sending' && contact.done > 0)
   const pill: Pill | null = lost ? 'lost' : snap.demo ? 'demo' : !usesSerial(simple) ? null : connected ? 'connected' : 'waiting'
   const calm = !writing && !lost && simple.screen !== 'working' && simple.screen !== 'plug'
   const mayLeave = calm && !simple.canRestore && simple.screen !== 'restored'
@@ -149,6 +155,7 @@ export const SimpleSession = (props: { client: Client; snap: Snapshot; simple: S
   const lines = [
     ...codes.map((value) => t('error.code', { code: value })),
     ...(checks.length > 0 ? [t('details.checks', { list: checks.join(', ') })] : []),
+    ...(contact?.fault ? [t('error.code', { code: contact.fault.code }), contact.fault.text] : []),
     ...simple.details,
   ]
 
@@ -161,7 +168,8 @@ export const SimpleSession = (props: { client: Client; snap: Snapshot; simple: S
       restore={mayRestore && !checking ? () => send({ go: 'restore-ask' }) : null}
       help={help}
       setHelp={setHelp}
-      says={lost ? '' : announced(simple).map((key) => t(key)).join(' ')}
+      questions={simple.web === undefined ? undefined : WEB_QUESTIONS}
+      says={lost ? '' : contact?.phase === 'count' ? beatOf(contact, t) : announced(simple).map((key) => t(key)).join(' ')}
     >
       {simple.resumed && !lost ? <p class="banner">{t('resumed')}</p> : null}
       {wrong !== null && !lost ? (
@@ -213,7 +221,8 @@ export const SimpleSession = (props: { client: Client; snap: Snapshot; simple: S
           disabled={busy}
           onConfirm={() => {
             setLeaving(null)
-            send({ go: 'expert' })
+            if (props.onExpert) props.onExpert()
+            else send({ go: 'expert' })
           }}
           onCancel={() => setLeaving(null)}
         />
