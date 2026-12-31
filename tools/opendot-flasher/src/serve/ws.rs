@@ -1,6 +1,7 @@
 use super::security::constant_eq;
 use super::{Job, Shared, Slot, admit};
-use crate::api::{Action, Stop};
+use crate::api::{Action, Snapshot, Stop};
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::io;
 use std::net::{Shutdown, TcpStream};
@@ -92,14 +93,20 @@ fn authenticate(shared: &Shared, ws: &mut WebSocket<TcpStream>) -> bool {
     }
 }
 
+#[derive(Serialize)]
+struct Envelope {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    snapshot: Snapshot,
+}
+
 fn snapshot_text(shared: &Shared) -> String {
-    let snapshot = shared.backend.snapshot();
-    let mut value = serde_json::to_value(&snapshot).unwrap_or(Value::Null);
-    if let Value::Object(map) = &mut value {
-        map.insert("host".into(), json!("companion"));
-        map.insert("unconfirmed".into(), json!([]));
-    }
-    json!({ "type": "snapshot", "snapshot": value }).to_string()
+    let mut snapshot = shared.backend.snapshot();
+    snapshot.host = "companion";
+    snapshot.unconfirmed.clear();
+    let kind = "snapshot";
+    serde_json::to_string(&Envelope { kind, snapshot })
+        .unwrap_or_else(|_| r#"{"type":"snapshot","snapshot":null}"#.into())
 }
 
 fn out_text(out: Out) -> String {
