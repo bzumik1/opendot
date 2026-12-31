@@ -12,8 +12,10 @@ const writes = plan.forward.map((step, index) => ({ step, index })).filter(({ st
 describe('the plan', () => {
   test('no release key is added while a known gap is open, and the docs name every one', () => {
     const docs = readFileSync(new URL('../../../docs/web-flasher.md', import.meta.url), 'utf8')
-    const part = docs.split('\nKnown gaps.')[1]?.split('\n### ')[0] ?? ''
-    expect([...part.matchAll(/^- \*\*(.+)\.\*\* /gm)].map(([, gap]) => gap)).toEqual(KNOWN_GAPS)
+    const part = docs.split('\nKnown gaps. ')[1]?.split('\n### ')[0]
+    expect(part, 'the docs have a list of the known gaps').toBeDefined()
+    const lines = (part as string).split('\n').slice(1).filter((line) => line.trim() !== '')
+    expect(lines.map((line) => /^- \*\*(.+?)\.\*\* /.exec(line)?.[1] ?? line)).toEqual(KNOWN_GAPS)
     if (KNOWN_GAPS.length > 0) expect(plan.releaseKeys, `close first: ${KNOWN_GAPS.join(', ')}`).toEqual([])
   })
 
