@@ -34,6 +34,16 @@
 #define OD_WDT_REBOOT_MODE_NODE OD_WDT_NODE "/reboot-mode-opendot"
 #define OD_WDT_BOOTSTATE_NODE OD_WDT_NODE "/bootstate"
 
+#if IS_ENABLED(CONFIG_USB_FUNCTION_FASTBOOT)
+#define OD_RAM_IMAGE_ADDR CONFIG_FASTBOOT_BUF_ADDR
+#define OD_RAM_IMAGE_SIZE CONFIG_FASTBOOT_BUF_SIZE
+#define OD_RAM_BOOTCMD_ENV "fastboot_bootcmd"
+#else
+#define OD_RAM_IMAGE_ADDR 0x47000000
+#define OD_RAM_IMAGE_SIZE 0x1000000
+#define OD_RAM_BOOTCMD_ENV "opendot_ram_bootcmd"
+#endif
+
 int od_mtd_probe(void);
 int od_ubi_attach(void);
 void od_diag_init(void);
@@ -46,6 +56,7 @@ bool od_read_record(struct od_record *rec);
 int od_load_slot(enum od_slot slot);
 #if IS_ENABLED(CONFIG_MT8519_EL3_LINUX)
 int od_diag_chosen_fixup(void *blob);
+bool od_diag_dryrun(void *ctx, char *fields, size_t size);
 #endif
 
 #endif

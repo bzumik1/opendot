@@ -26,7 +26,11 @@ DECLARE_GLOBAL_DATA_PTR;
 #define OD_TEL_MAGIC "opendot-telemetry 1\n"
 #define OD_TEL_CRC_KEY "crc32"
 #define OD_TEL_CRC_LINE 16
-#if IS_ENABLED(OD_DIAG) && IS_ENABLED(CONFIG_MT8519_EL3_LINUX)
+#if IS_ENABLED(CONFIG_MT8519_RAM_LOADER) && \
+	!IS_ENABLED(CONFIG_USB_FUNCTION_FASTBOOT)
+#define OD_TEL_VARIANT "web-loader"
+#define OD_TEL_SERIAL "OPENDOT-INSTALLER"
+#elif IS_ENABLED(OD_DIAG) && IS_ENABLED(CONFIG_MT8519_EL3_LINUX)
 #define OD_TEL_VARIANT "phase3-ram-linux"
 #define OD_TEL_SERIAL "opendot-phase3"
 #elif IS_ENABLED(OD_DIAG)
@@ -238,10 +242,13 @@ ulong od_telemetry_cntfrq(void)
 	return od_tel.cntfrq;
 }
 
-#if IS_ENABLED(CONFIG_USB_FUNCTION_FASTBOOT)
+#if IS_ENABLED(CONFIG_MT8519_RAM_LOADER)
 static void od_tel_env(const char *name, const char *value)
 {
 	char var[OD_TEL_ENV_MAX];
+
+	if (!IS_ENABLED(CONFIG_USB_FUNCTION_FASTBOOT))
+		return;
 
 	snprintf(var, sizeof(var), "fastboot.%s", name);
 	env_set(var, value);

@@ -1129,6 +1129,30 @@ One run on 2026-12-18, on the USB test unit only, never on `echo1`, with PR #22'
 
 **Not shown for `echo1`.** The stock loader path (no `/chosen`, trial semantics on every OpenDot boot); whether anything arms a watchdog at kernel entry under the stock loader (H1 and H2 show only OpenDot U-Boot's own watchdog); a confirmation by Home Assistant; a real access-point outage, DHCP lease expiry, and the cause of the Wi-Fi fault above. Linux still cannot commit a record (`cache` is written only by the USB flasher).
 
+### 3.17 The RAM loader setting (`MT8519_RAM_LOADER`)
+
+`CONFIG_MT8519_RAM_LOADER` (patch `0013`) says that this U-Boot is loaded into RAM and never starts the installed system by itself. Until this setting existed, the board code took "fastboot is built" for the same statement. A RAM image without fastboot, such as the loader for the installer page ([its protocol](web-loader-protocol.md)), would have lost the DRYRUN and the device tree changes for the handover, and `board_late_init()` could have gone on into the ordinary start from the flash.
+
+The setting is `y` in `phase1-usb`, `phase2-ro-ubi` and `phase3-ram-linux`, and the gates require it there. It is off in `ram-bringup` and in the main build, whose gate forbids it. All `.bin` and `.dtb` files stayed byte for byte the same when it was introduced; only the `.config` files gained the line.
+
+`opendot_start.h` holds the decisions as plain functions, and `tests/test_opendot_start.c` checks every combination of their inputs on the host:
+
+| Build | Exception level | `board_late_init()` |
+|---|---|---|
+| main (no RAM loader, UBI) | any | the ordinary decision of section 5.5; keys and flash are read only outside EL3, as before |
+| `ram-bringup` (no RAM loader, no UBI) | any | returns after the report |
+| RAM loader with fastboot | any | returns to fastboot, no key and no flash access |
+| RAM loader without fastboot | 3 | returns to the loader, no key and no flash access |
+| RAM loader without fastboot | not 3 | refused: stage `X`, then `bootcmd` is `reset`; no key and no flash access |
+
+- **The fastboot images do not refuse another exception level.** They report it as `opendot-el`, and their bytes had to stay the same.
+- **No way into the ordinary start.** In a RAM loader without fastboot, `opendot_boot` returns a failure before it looks for a slot. The compiler drops the code behind it, so `od_fit_boot()` is not in the image.
+- **`diag.c`** is built for every RAM loader with UBI. The `getvar` and `oem` handlers stay fastboot only. A loader without fastboot gets `od_diag_dryrun()` instead, which checks the exception level first, runs the same code as `oem ab-dryrun`, and has the signature of the `dryrun` hook of the protocol core. The Makefile stops such a build when `MT8519_EL3_LINUX` or another setting that the dry run needs is missing.
+- **Memory map and handover** are those of `phase3-ram-linux`: the image is at `0x47000000`, 16 MiB at most. With fastboot the values come from `FASTBOOT_BUF_ADDR` and `FASTBOOT_BUF_SIZE`; without it they are constants in `cannoli.h`. The start command is in `fastboot_bootcmd` or `opendot_ram_bootcmd`.
+- **Identity.** A RAM loader without fastboot names itself `web-loader` in the telemetry record and has the USB serial number text `OPENDOT-INSTALLER`.
+
+No build of `tools/build-bootloader.sh` is a RAM loader without fastboot yet. It comes with the USB function that carries the protocol.
+
 ## 4. Memory map and exception-level contract
 
 ### 4.1 Reserved memory (`mt8519-amazon-common.dtsi`) [S]
