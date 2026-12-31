@@ -12,16 +12,19 @@ const SLOW = 120000
 const SYSTEM = 'system-cannoli-base.sqfs'
 const FIT = 'cannoli-612.itb'
 
-const person = (page: Page, hands: Plugged, t: Texts, folder: string): ((title: string) => Promise<void>) => {
-  const { echo, asking, offered, pick } = hands
+const person = (page: Page, hands: Plugged, t: Texts, folder: string, allowed: 'all' | 'none'): ((title: string) => Promise<void>) => {
+  const { echo, asking, pick, cancel } = hands
+  const asked = [t.web.pick.title, t.web.plugNow.title, t.allow.title]
   let saved = ''
   const press = (name: string): Promise<void> => page.getByRole('button', { name, exact: true }).click()
   const choose = async (button: string, before: () => void = () => {}): Promise<void> => {
     await press(button)
     await expect.poll(asking).toBe(true)
     before()
-    await expect.poll(async () => (await offered()).length, { timeout: SLOW }).toBe(1)
-    expect(await pick()).toBe(true)
+    let picked = false
+    const goesOn = async (): Promise<boolean> => allowed === 'all' && !asked.includes((await page.locator('#stage-title').textContent()) ?? '')
+    await expect.poll(async () => (picked ||= await pick()) || goesOn(), { timeout: SLOW }).toBe(true)
+    if (!picked) await cancel()
   }
   const acts: Record<string, () => Promise<void>> = {
     [t.check.title]: async () => {
@@ -54,8 +57,8 @@ const person = (page: Page, hands: Plugged, t: Texts, folder: string): ((title: 
   return async (title) => acts[title]?.()
 }
 
-const install = async (page: Page, hands: Plugged, t: Texts, folder: string): Promise<string[]> => {
-  const act = person(page, hands, t, folder)
+const install = async (page: Page, hands: Plugged, t: Texts, folder: string, allowed: 'all' | 'none'): Promise<string[]> => {
+  const act = person(page, hands, t, folder, allowed)
   const heading = page.locator('#stage-title')
   const titles: string[] = []
   for (const end = Date.now() + LIMIT; Date.now() < end; await page.waitForTimeout(100)) {
@@ -88,7 +91,7 @@ for (const [code, allowed, t] of [['cs', 'all', cs], ['en', 'none', en]] as cons
     try {
       echo.plug()
       await page.goto(`/echo/index.html?lang=${code}`)
-      const titles = await install(page, hands, t, info.outputPath())
+      const titles = await install(page, hands, t, info.outputPath(), allowed)
       expect(titles.filter((title) => title === t.web.off.title).length).toBe(allowed === 'all' ? 4 : 5)
       for (const slot of ['a', 'b']) {
         expect(holds(`system_${slot}`, SYSTEM), `system_${slot}`).toBe(true)
