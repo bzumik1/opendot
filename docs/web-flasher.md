@@ -222,6 +222,12 @@ An independent review of the hardware risk, with these results from a bench unit
 7. Three cold starts of slot B, the trial of slot A, the return to B by itself and a later cold start of B; kernel, guard, network address, SSH identity, encrypted API, microphones and speaker limits.
 8. The whole installation with its four plug cycles again, with the program as it is distributed.
 
+Known gaps. While one of them is listed here, a unit test refuses any key in `releaseKeys`; the change that closes a gap also removes its line.
+
+- **Damaged volume header.** Both scans of the backup skip a block whose second UBI header is damaged, so they agree. The backup then passes although a saved volume can miss a part, and nobody is told.
+- **Unseen start.** The program does not notice every start of the original software before the first write (see "A missed start before the first write"), and then does not compare the flash with the backup.
+- **Old kit image.** The flasher image in `flasherFits` does not know `opendot-flash access check`. The installation stops before it writes, but only after the whole backup and with a text about a failed write. The old image hash and the old script hash in `flashTools` go away together with the new image.
+
 ### The app for macOS
 
 ```sh
