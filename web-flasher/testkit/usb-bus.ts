@@ -12,7 +12,7 @@ export interface BusListener {
 }
 
 export interface Bus {
-  listen(listener: BusListener): void
+  listen(listener: BusListener): void | Promise<void>
   open(id: number): Promise<void>
   write(id: number, bytes: Uint8Array): Promise<void>
   close(id: number): Promise<void>

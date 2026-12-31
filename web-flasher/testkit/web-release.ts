@@ -27,7 +27,7 @@ export const ramImage = (): Bytes => {
   return data
 }
 
-const PACKAGE_FILES = ['ORIGIN', 'cannoli-612-Image', 'cannoli-612.itb', 'mt8519-amazon-cannoli-ro.dtb', 'system-cannoli-base.manifest', 'system-cannoli-base.sqfs']
+export const PACKAGE_FILES = ['ORIGIN', 'cannoli-612-Image', 'cannoli-612.itb', 'mt8519-amazon-cannoli-ro.dtb', 'system-cannoli-base.manifest', 'system-cannoli-base.sqfs']
 
 const capacity = (name: string): number => plan.volumes.find((volume) => volume.name === name)!.lebs * plan.limits.leb
 
