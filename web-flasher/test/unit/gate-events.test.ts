@@ -3,7 +3,7 @@ import { capture } from '../../src/core/capture'
 import { LinkLost } from '../../src/core/stop'
 import { unitFiles } from '../../testkit/archive'
 import {
-  accepting, asks, chosen, copying, emptyShelf, flashed, heldAnswer, heldEcho, heldRecord, heldVault, IMAGE, job,
+  accepting, asks, chosen, copying, emptyShelf, flashed, heldAnswer, heldEcho, heldRecord, heldVault, job,
   opening, outcomeOf, permitting, recognising, reopening, rig, showing, signature, silent, soon, PAIR, taking, takingAgain, tick, writingAll,
   unit, type Held, type Rig,
 } from '../../testkit/gate-rig'
@@ -59,7 +59,7 @@ const STAGES: Record<string, (r: Rig) => Promise<Using>> = {
   },
   write: async (r) => {
     const { permit } = await permitting(r)
-    return () => r.session.echo.write(permit, 'system_b', 'image', IMAGE)
+    return () => r.session.echo.write(permit, 'system_b', 'image')
   },
   writePair: async (r) => {
     const { permit } = await permitting(r)
@@ -288,7 +288,7 @@ describe('the connection', () => {
     r.session.disconnected()
     for (const work of [
       () => r.session.echo.attach(accepted), () => r.session.acceptWayBack(accepted, r.upload), () => r.session.permit(accepted),
-      () => r.session.echo.write(permit, 'system_b', 'image', IMAGE), () => r.session.echo.status(),
+      () => r.session.echo.write(permit, 'system_b', 'image'), () => r.session.echo.status(),
     ]) {
       const asked = r.soft.asked.length
       await silent(r, work, 'E_LINK')

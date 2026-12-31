@@ -1,6 +1,6 @@
 import { expect } from 'vitest'
 import type { AccessFiles } from '../src/core/access'
-import type { Bytes } from '../src/core/bytes'
+import { concat, sha, type Bytes } from '../src/core/bytes'
 import type { Permit, Phase } from '../src/core/gate'
 import { FIT, SYSTEM } from '../src/core/package'
 import type { LockEnvironment } from '../src/host/guard'
@@ -8,7 +8,7 @@ import { chosenFile, droppedFile } from '../src/host/chosen'
 import { openSession } from '../src/host/session'
 import { openVault, type PrivateVault } from '../src/host/vault'
 import { keeper } from '../src/host/vault.worker'
-import { signedRelease, unitFiles, type Signature } from './archive'
+import { noise, signedRelease, unitFiles, type Signature } from './archive'
 import { knownEcho, knownSoft, type KnownEcho } from './known-echo'
 import { OTHER_BOOT, releaseFiles, type Command, type SoftEcho } from './vault'
 import { channelTo, fakeShelf, type FakeShelf } from './vault-shelf'
@@ -16,15 +16,22 @@ import { channelTo, fakeShelf, type FakeShelf } from './vault-shelf'
 export const signature = signedRelease()
 export const unit = unitFiles()
 export const whole = knownEcho()
+
+const CAPACITY = 258048
+const imageOf = (data: Bytes) => {
+  const full = concat(data, new Uint8Array(Math.max(0, CAPACITY - data.length)).fill(0xff))
+  return { bytes: data.length, sha256: sha(data), full: sha(full) }
+}
+const ofRelease = (role: string) => imageOf(signature.files.get(role) as Bytes)
+
 export const SUM = 'a'.repeat(64)
-
-const ofRelease = (role: string): string => signature.release.files.find((file) => file.role === role)?.sha256 as string
-const imageOf = (sha256: string) => ({ bytes: 258048, sha256, full: sha256 })
-
-export const IMAGE = imageOf(ofRelease(SYSTEM))
-export const BOOT_IMAGE = imageOf(ofRelease(FIT))
-export const RECORD_IMAGE = imageOf(SUM)
-export const PAIR = [{ file: 'image-a', sum: ofRelease('uboot_a') }, { file: 'image-b', sum: ofRelease('uboot_b') }] as const
+export const RECORDS = [noise(4000, 7), noise(4000, 8)] as const
+export const IMAGE = ofRelease(SYSTEM)
+export const BOOT_IMAGE = ofRelease(FIT)
+export const RECORD_IMAGES = [imageOf(RECORDS[0]), imageOf(RECORDS[1])] as const
+export const LOADERS = [ofRelease('uboot_a'), ofRelease('uboot_b')] as const
+export const PAIR = ['image-a', 'image-b'] as const
+export const PAIR_SENT = `image-a ${LOADERS[0].sha256} image-b ${LOADERS[1].sha256}`
 
 export const deferred = () => {
   let open = (): void => {}
@@ -165,6 +172,7 @@ const make = async ({ echo = whole, journal = null, shelf = fakeShelf() }: Setup
   }
   const session = await openSession(env, { rules: echo.rules, record, vault: store.open, download })
   const flasher = knownSoft(echo)
+  for (const { sha256, ...image } of [IMAGE, BOOT_IMAGE, ...RECORD_IMAGES, ...LOADERS]) flasher.state.images.set(sha256, image)
   await session.connect(flasher.soft.od)
   return { echo, shelf, record, locks, store, env, saved, saving, download, session, od: flasher.soft.od, ...flasher }
 }
@@ -234,13 +242,22 @@ export const reopening = async (r: Rig) => {
 
 export const permitting = async (r: Rig) => {
   const shown = await reopening(r)
-  return { ...shown, permit: await r.session.permit(shown.accepted) }
+  const permit = await r.session.permit(shown.accepted)
+  await r.session.echo.untouched(permit)
+  return { ...shown, permit }
+}
+
+export const slot = async (r: Rig, permit: Permit, name: 'a' | 'b', record: Bytes): Promise<void> => {
+  await r.session.echo.write(permit, `system_${name}`, 'image')
+  await r.session.echo.write(permit, `boot_${name}`, 'image')
+  await r.session.echo.record(permit, 'image', record)
 }
 
 export const writingAll = async (r: Rig, permit: Permit): Promise<void> => {
-  for (const [name, image] of [['system_b', IMAGE], ['boot_b', BOOT_IMAGE], ['system_a', IMAGE], ['boot_a', BOOT_IMAGE], ['cache', RECORD_IMAGE]] as const) {
-    await r.session.echo.write(permit, name, 'image', image)
-  }
+  await r.session.echo.access(permit, 'access')
+  await r.session.echo.provision(permit, 'stage', 'saved.tar')
+  await slot(r, permit, 'b', RECORDS[0])
+  await slot(r, permit, 'a', RECORDS[1])
   await r.session.echo.writePair(permit, ...PAIR)
 }
 

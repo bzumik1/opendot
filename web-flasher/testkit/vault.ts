@@ -1,4 +1,4 @@
-import { base64, sha, utf8, type Bytes } from '../src/core/bytes'
+import { base64, concat, sha, unbase64, utf8, type Bytes } from '../src/core/bytes'
 import type { Manifest } from '../src/core/journal'
 import { Od1, type Port } from '../src/core/od1'
 import { partPath } from '../src/core/backup'
@@ -7,6 +7,7 @@ import { backupOf, rules, signedRelease, table, type Backup, type Signature } fr
 
 export const BOOT = '00000000-0000-4000-8000-000000000000'
 export const OTHER_BOOT = '11111111-1111-4111-8111-111111111111'
+export const FILES = '/run/od1/files/'
 
 export interface Command {
   name: string
@@ -24,6 +25,7 @@ export interface SoftEcho {
   answer: (command: Command, lines: string[]) => string[]
   reading: (command: Command, data: Bytes, ecc: number[]) => { data: Bytes; ecc: number[] }
   log: Bytes
+  files: Map<string, Bytes>
   unplug(): void
 }
 
@@ -33,6 +35,8 @@ export const softEcho = (backup: Backup = backupOf(), mtds = backup.manifest.mtd
   let chunk: Bytes = new Uint8Array(0)
   let dead = false
   const asked: Command[] = []
+  const files = new Map<string, Bytes>()
+  let receiving: { path: string; mark: string; offset: number; body: string } | null = null
 
   const say = (text: string): void => {
     if (!dead) listener(utf8(`${text}\r\n`))
@@ -57,18 +61,41 @@ export const softEcho = (backup: Backup = backupOf(), mtds = backup.manifest.mtd
       chunk = read.data
       return [...read.ecc.map((at) => `ECC 0x${at.toString(16).padStart(8, '0')}`), `OK ${chunk.length} ${sha(chunk)}`]
     }
+    if (name === 'rm') {
+      const path = `${FILES}${words[1]}`
+      for (const held of files.keys()) if (held === path || held.startsWith(`${path}/`)) files.delete(held)
+    }
+    if (name === 'stat') {
+      const held = files.get(`${FILES}${words[1]}`)?.slice(0, words[2] === undefined ? undefined : Number(words[2]))
+      return [held ? `OK ${held.length} ${sha(held)}` : 'ERR E_NOFILE']
+    }
+    if (name === 'put') return ['READY']
     if (name === 'get') {
-      const [, , offset, length] = words
-      const data = (words[1] === 'log' ? echo.log : chunk).subarray(Number(offset), Number(offset) + Number(length))
+      const [, file, offset, length] = words
+      const data = (file === 'log' ? echo.log : (files.get(`${FILES}${file}`) ?? chunk)).subarray(Number(offset), Number(offset) + Number(length))
       return [`DATA ${data.length} ${sha(data)}`, ...(base64(data).match(/.{1,4096}/g) ?? []).map((line) => `:${line}`), 'OK']
     }
     return ['OK']
+  }
+
+  const received = (line: string): void => {
+    if (!receiving) return
+    if (line !== '.') {
+      receiving.body += line.slice(1)
+      return
+    }
+    const { path, mark, offset, body } = receiving
+    receiving = null
+    const data = unbase64(body)
+    files.set(path, concat((files.get(path) ?? new Uint8Array(0)).subarray(0, offset), data))
+    queueMicrotask(() => say(`OD1 ${mark} OK ${offset + data.length}`))
   }
 
   const port: Port = {
     send: async (data, ready) => {
       ready?.()
       for (const line of new TextDecoder().decode(data).split('\n')) {
+        if (line === '.' || line.startsWith(':')) received(line)
         const sync = /echo OD1B''([0-9a-f]+)$/.exec(line)
         if (sync) queueMicrotask(() => say(`OD1B${sync[1]}`))
         const found = /od1\.sh ([0-9a-f]+) [0-9a-f]{8} (.*)$/.exec(line)
@@ -76,6 +103,7 @@ export const softEcho = (backup: Backup = backupOf(), mtds = backup.manifest.mtd
         const [, mark = '', rest = ''] = found
         const words = rest.split(' ')
         const name = words[0] as string
+        if (name === 'put') receiving = { path: `${FILES}${words[1]}`, mark, offset: Number(words[2]), body: '' }
         const path = name === 'nand' ? partPath({ mtd: Number(words[1]), index: Number(words[2]) / rules.limits.nandChunk }) : ''
         const command: Command = { name, words, path }
         asked.push(command)
@@ -105,6 +133,7 @@ export const softEcho = (backup: Backup = backupOf(), mtds = backup.manifest.mtd
     answer: (_, lines) => lines,
     reading: (_, data, ecc) => ({ data, ecc }),
     log: new Uint8Array(0),
+    files,
     unplug: () => {
       dead = true
       lost()

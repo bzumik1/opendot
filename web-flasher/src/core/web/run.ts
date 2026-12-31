@@ -4,7 +4,7 @@ import type { Od1 } from '../od1'
 import type { Ol1 } from '../ol1'
 import { sha, type Bytes } from '../bytes'
 import { LinkLost, Stop } from '../stop'
-import { digestSource, type Digest, type Source } from '../store'
+import { digestSource, type Source } from '../store'
 import type { Console } from './console'
 import type { Outside, ReleaseFiles, Session, Stage } from './parts'
 import { View } from './view'
@@ -172,18 +172,11 @@ export class Run {
     return data
   }
 
-  async image(role: string, volume: string): Promise<{ source: Source; digest: Digest }> {
+  async image(role: string): Promise<{ source: Source; sum: string }> {
     const source = await this.get('files').open(role)
-    const digest = await this.digest(source, volume)
-    if (digest.sha256 !== this.listed(role)) throw changed(role)
-    return { source, digest }
-  }
-
-  digest(source: Source, volume: string): Promise<Digest> {
-    const { volumes, limits } = this.outside.rules
-    const lebs = volumes.find(({ name }) => name === volume)?.lebs
-    if (lebs === undefined) throw state(`There is no volume ${volume}.`)
-    return digestSource(source, lebs * limits.leb)
+    const { sha256: sum } = await digestSource(source)
+    if (sum !== this.listed(role)) throw changed(role)
+    return { source, sum }
   }
 
   async upload(name: string, source: Source, progress?: (done: number) => void): Promise<string> {

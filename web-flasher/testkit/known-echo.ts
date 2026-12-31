@@ -20,6 +20,7 @@ export interface Options {
   address?: string
   system?: number
   second?: boolean
+  version?: number
 }
 
 interface Copy {
@@ -51,8 +52,8 @@ const identityOf = (address: string): Bytes => {
 
 const misc = (): Bytes => concat(new Uint8Array(0x360), Uint8Array.from([0, 0x41, 0x42, 0x42, 1, 0x8f, 0x8e, 0]))
 
-const content = (address: string, system: number): [string, number, Uint8Array][] => {
-  const fit = uboot(be(2))
+const content = (address: string, system: number, version: number): [string, number, Uint8Array][] => {
+  const fit = uboot(be(version))
   return [
     ['uboot_a', 0, fit], ['uboot_b', 0, fit], ['tee1', 0, fit], ['tee2', 0, fit], ['scp_a', 0, filled(0x51)], ['scp_b', 0, filled(0x51)],
     ['mcupm_a', 0, filled(0x52)], ['mcupm_b', 0, filled(0x52)], ['misc', 0, misc()], ['idme_nand', 0, identityOf(address)],
@@ -80,11 +81,11 @@ const volumeData = (copies: Copy[], name: string): Bytes => {
 
 const volumeSha = (copies: Copy[], name: string): string => sha(volumeData(copies, name))
 
-export const knownEcho = ({ address = '020000000001', system = 0x63, second = false }: Options = {}): KnownEcho => {
+export const knownEcho = ({ address = '020000000001', system = 0x63, second = false, version = 2 }: Options = {}): KnownEcho => {
   const copies: Copy[] = [
     { volume: 'layout', lnum: 0, data: volumeTable(), sqnum: 1n },
     { volume: 'layout', lnum: 1, data: volumeTable(), sqnum: 2n },
-    ...content(address, system).map(([volume, lnum, data], i) => ({ volume, lnum: Math.min(lnum, lebsOf(volume) - 1), data, sqnum: BigInt(100 + i) })),
+    ...content(address, system, version).map(([volume, lnum, data], i) => ({ volume, lnum: Math.min(lnum, lebsOf(volume) - 1), data, sqnum: BigInt(100 + i) })),
   ]
   const blocks = second
     ? [...copies, { ...(copies.find((copy) => copy.volume === 'boot_a') as Copy), sqnum: 1000n, torn: true }]
@@ -126,11 +127,17 @@ export const knownEcho = ({ address = '020000000001', system = 0x63, second = fa
 export const SAYS = 'opendot-flash: '
 
 const FACTORY_SYSTEMS = ['system_b', 'boot_b', 'system_a', 'boot_a', 'cache']
+const EMPTY = '0'.repeat(64)
 const LIST_NAMES = [...FACTORY_SYSTEMS, 'uboot_a', 'uboot_b']
 
 export interface Job {
   code: number | null
   lines: string[]
+}
+
+export interface Image {
+  bytes: number
+  full: string
 }
 
 export interface EchoState {
@@ -147,6 +154,7 @@ export interface EchoState {
   record: string
   sound: { uboot_a: boolean; uboot_b: boolean }
   files: Map<string, Bytes>
+  images: Map<string, Image>
   wrong: (job: Job, args: string[]) => Job
 }
 
@@ -183,7 +191,8 @@ export const knownSoft = (echo: KnownEcho) => {
     marks: {},
     record: 'cache: no valid record, U-Boot starts slot a',
     sound: { uboot_a: true, uboot_b: true },
-    files: new Map(),
+    files: soft.files,
+    images: new Map(),
     wrong: (job) => job,
   }
 
@@ -208,9 +217,22 @@ export const knownSoft = (echo: KnownEcho) => {
 
   const clean = (name: string): boolean => !state.marks[name]?.some((mark) => mark !== 0)
 
-  const written = (name: string, sum: string): string => {
-    state.volumes[name] = sum
-    return `VERIFIED ${name} ${capacity(name)} bytes ${sum}, upd_marker 0, corrupted 0`
+  const imageAt = (name: string, path: string, sum: string): Image => {
+    const ready = state.images.get(sum)
+    if (ready) return ready
+    const data = state.files.get(path) ?? die(`${path} is not a regular file with content`)
+    if (sha(data) !== sum) die(`${path} does not have the expected SHA-256`)
+    const full = data.length < capacity(name) ? concat(data, new Uint8Array(capacity(name) - data.length).fill(0xff)) : data
+    const image = { bytes: data.length, full: sha(full) }
+    state.images.set(sum, image)
+    return image
+  }
+
+  const written = (name: string, path: string, sum: string): string => {
+    const { bytes, full } = imageAt(name, path, sum)
+    if (state.volumes[name] !== full && name.startsWith('system_')) state.volumes[name.replace('system', 'boot')] = EMPTY
+    state.volumes[name] = full
+    return `VERIFIED ${name} ${bytes} bytes ${sum}, upd_marker 0, corrupted 0`
   }
 
   const factory = (path: string, sum: string): string[] => {
@@ -277,27 +299,28 @@ export const knownSoft = (echo: KnownEcho) => {
     if (command === 'write') {
       attached()
       confirmed()
-      return [written(first, third)]
+      return [written(first, second, third)]
     }
     if (command === 'provision') {
       attached()
       confirmed()
-      return ['VERIFIED userdata/opendot restored, techo5-linux unchanged']
+      return ['VERIFIED userdata/opendot/api.key', 'VERIFIED techo5-linux unchanged']
     }
     if (command === 'access' || command === 'baseline') {
       attached()
       confirmed()
-      return first === 'undo' ? ['VERIFIED userdata has no techo5-linux, the rest of userdata unchanged'] : []
+      if (first === 'undo') return ['VERIFIED userdata has no techo5-linux, the rest of userdata unchanged']
+      return command === 'access' ? ['VERIFIED the rest of userdata unchanged'] : []
     }
     if (command === 'verify-pair') {
       attached()
-      if (state.volumes.uboot_a !== second || state.volumes.uboot_b !== fourth) broken('the pair is another one')
+      if (state.volumes.uboot_a !== state.images.get(second)?.full || state.volumes.uboot_b !== state.images.get(fourth)?.full) broken('the pair is another one')
       return [`VERIFIED PAIR uboot_a ${second} uboot_b ${fourth}, one build for both slots`]
     }
     if (command === 'write-pair') {
       attached()
       confirmed()
-      return [written('uboot_a', second), written('uboot_b', fourth), `VERIFIED PAIR uboot_a ${second} uboot_b ${fourth}, one build for both slots`]
+      return [written('uboot_a', first, second), written('uboot_b', third, fourth), `VERIFIED PAIR uboot_a ${second} uboot_b ${fourth}, one build for both slots`]
     }
     return die(`unknown command ${command}`)
   }
