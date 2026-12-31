@@ -9,10 +9,12 @@
 
 #define LINE 4096
 #define MAX OD_OL1_IMAGE_MIN
+#define CHUNK 3000
 #define SA "0123456789abcdef"
 #define SB "fedcba9876543210"
 #define FIELDS "slot=b act=BOOT rec=2 fc=0 fit=ok"
 #define ABC "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+#define ABC_LAST "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ac"
 #define ZERO64 "0000000000000000000000000000000000000000000000000000000000000000"
 
 static unsigned long checks;
@@ -135,6 +137,7 @@ struct unit {
 	unsigned int answers;
 	unsigned int hashes;
 	unsigned int boots;
+	size_t boot_size;
 	unsigned int dryruns;
 	bool bootable;
 	bool dryrun_ok;
@@ -167,6 +170,7 @@ static bool hook_bootable(void *ctx, const uint8_t *image, size_t size)
 	if (image != u->image || !size)
 		abort();
 	u->boots++;
+	u->boot_size = size;
 
 	return u->bootable;
 }
@@ -301,6 +305,83 @@ static void load_abc(struct unit *u, const char *session, unsigned int id)
 	      u->answer);
 }
 
+static void base64(char *out, const uint8_t *in, size_t len)
+{
+	static const char digits[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+				     "abcdefghijklmnopqrstuvwxyz0123456789+/";
+	size_t i;
+
+	for (i = 0; i < len; i += 3) {
+		uint32_t v = (uint32_t)in[i] << 16;
+
+		if (i + 1 < len)
+			v |= (uint32_t)in[i + 1] << 8;
+		if (i + 2 < len)
+			v |= in[i + 2];
+		*out++ = digits[v >> 18];
+		*out++ = digits[v >> 12 & 63];
+		*out++ = i + 1 < len ? digits[v >> 6 & 63] : '=';
+		*out++ = i + 2 < len ? digits[v & 63] : '=';
+	}
+	*out = '\0';
+}
+
+static const char *data(struct unit *u, unsigned int id, size_t offset,
+			const uint8_t *in, size_t len)
+{
+	static char text[2 * LINE];
+
+	if (len > CHUNK)
+		abort();
+	base64(text, in, len);
+
+	return ask(u, "ol1 " SA " %u DATA %zu %s", id, offset, text);
+}
+
+static uint8_t *pattern(size_t size, char *hash)
+{
+	uint8_t *image = malloc(size);
+	uint8_t digest[32];
+	uint32_t v = 1;
+	size_t i;
+
+	if (!image)
+		abort();
+	for (i = 0; i < size; i++) {
+		v = v * 1664525 + 1013904223;
+		image[i] = (uint8_t)(v >> 24);
+	}
+	sha256(image, size, digest);
+	hex(hash, digest, sizeof(digest));
+
+	return image;
+}
+
+static unsigned int load_image(struct unit *u, unsigned int id,
+			       const uint8_t *image, size_t size,
+			       const char *hash)
+{
+	size_t offset = 0;
+	size_t len;
+
+	ask(u, "ol1 " SA " %u LOAD %zu %s", id, size, hash);
+	CHECK(is(u, "OL1 " SA " %u OK 0", id), "load %zu: %s", size, u->answer);
+	id++;
+	while (offset < size) {
+		len = size - offset < CHUNK ? size - offset : CHUNK;
+		data(u, id, offset, image + offset, len);
+		offset += len;
+		if (!is(u, "OL1 " SA " %u OK %zu", id, offset)) {
+			CHECK(0, "data up to %zu of %zu: %s", offset, size,
+			      u->answer);
+			break;
+		}
+		id++;
+	}
+
+	return id;
+}
+
 static void test_vectors(struct unit *u)
 {
 	static const char hello[] = "ol1 " SA " 1 HELLO 60678acd\n";
@@ -422,6 +503,7 @@ static void test_commands(struct unit *u)
 	ask(u, "ol1 " SA " 11 BOOT " ABC);
 	CHECK(is(u, "OL1 " SA " 11 OK"), "boot: %s", u->answer);
 	CHECK(u->boots == 1 && od_ol1_boot_requested(&u->o), "boot asked");
+	CHECK(u->boot_size == 3, "bootable got %zu bytes", u->boot_size);
 	strcpy(first, u->answer);
 	ask(u, "ol1 " SA " 11 BOOT " ABC);
 	CHECK(u->answers == 1 && !strcmp(first, u->answer) && u->boots == 1,
@@ -433,7 +515,189 @@ static void test_commands(struct unit *u)
 	ask(u, "ol1 " SA " 14 DRYRUN");
 	CHECK(is(u, "OL1 " SA " 14 ERR STATE") && !u->dryruns,
 	      "dryrun booting: %s", u->answer);
+	ask(u, "ol1 " SA " 15 CHECK");
+	CHECK(is(u, "OL1 " SA " 15 ERR STATE") && od_ol1_boot_requested(&u->o),
+	      "check booting: %s", u->answer);
+	ask(u, "ol1 " SA " 16 DATA 3 YWJj");
+	CHECK(is(u, "OL1 " SA " 16 ERR STATE"), "data booting: %s", u->answer);
 	hello(u, SB, "booting", "untouched", "-");
+}
+
+static void test_ready(struct unit *u)
+{
+	unsigned int hashes;
+
+	start(u);
+	hello(u, SA, "empty", "untouched", "-");
+	load_abc(u, SA, 2);
+	ask(u, "ol1 " SA " 5 LOAD 3 " ZERO64);
+	CHECK(is(u, "OL1 " SA " 5 OK 0") && u->o.state == OD_OL1_LOADING,
+	      "load ready: %s", u->answer);
+	ask(u, "ol1 " SA " 6 BOOT " ZERO64);
+	CHECK(is(u, "OL1 " SA " 6 ERR STATE") && !u->boots,
+	      "boot of an image that never came: %s", u->answer);
+	ask(u, "ol1 " SA " 7 BOOT " ABC);
+	CHECK(is(u, "OL1 " SA " 7 ERR STATE") && !u->boots,
+	      "boot of the replaced image: %s", u->answer);
+	ask(u, "ol1 " SA " 8 CHECK");
+	CHECK(is(u, "OL1 " SA " 8 ERR STATE"), "check of nothing: %s",
+	      u->answer);
+
+	load_abc(u, SA, 9);
+	ask(u, "ol1 " SA " 12 LOAD 0 " ZERO64);
+	CHECK(is(u, "OL1 " SA " 12 ERR SIZE"), "nothing: %s", u->answer);
+	ask(u, "ol1 " SA " 13 LOAD 16777217 " ZERO64);
+	CHECK(is(u, "OL1 " SA " 13 ERR SIZE"), "too large: %s", u->answer);
+	ask(u, "ol1 " SA " 14 LOAD 3 x");
+	CHECK(is(u, "OL1 " SA " 14 ERR ARGS"), "no hash: %s", u->answer);
+	hashes = u->hashes;
+	ask(u, "ol1 " SA " 15 CHECK");
+	CHECK(is(u, "OL1 " SA " 15 OK " ABC) && u->hashes == hashes + 1,
+	      "kept and hashed again: %s", u->answer);
+	u->image[2] = 'd';
+	ask(u, "ol1 " SA " 16 CHECK");
+	CHECK(is(u, "OL1 " SA " 16 ERR HASH"), "changed in RAM: %s", u->answer);
+	u->image[2] = 'c';
+	ask(u, "ol1 " SA " 17 BOOT " ABC);
+	CHECK(is(u, "OL1 " SA " 17 ERR STATE") && !u->boots,
+	      "boot after a failed check: %s", u->answer);
+
+	load_abc(u, SA, 18);
+	ask(u, "ol1 " SA " 21 LOAD 0 " ZERO64);
+	ask(u, "ol1 " SA " 22 BOOT " ABC);
+	CHECK(is(u, "OL1 " SA " 22 OK") && u->boot_size == 3,
+	      "boot after a refused load: %s", u->answer);
+
+	start(u);
+	hello(u, SA, "empty", "untouched", "-");
+	ask(u, "ol1 " SA " 2 LOAD 3 " ABC);
+	ask(u, "ol1 " SA " 3 DATA 0 YQ==");
+	ask(u, "ol1 " SA " 4 LOAD 16777217 " ZERO64);
+	CHECK(is(u, "OL1 " SA " 4 ERR SIZE"), "too large: %s", u->answer);
+	ask(u, "ol1 " SA " 5 DATA 1 YmM=");
+	CHECK(is(u, "OL1 " SA " 5 OK 3"), "loading goes on: %s", u->answer);
+	ask(u, "ol1 " SA " 6 CHECK");
+	CHECK(is(u, "OL1 " SA " 6 OK " ABC), "check: %s", u->answer);
+}
+
+static void test_every_digit(struct unit *u)
+{
+	char hash[] = ABC;
+	unsigned int id = 2;
+	size_t i;
+
+	start(u);
+	hello(u, SA, "empty", "untouched", "-");
+	for (i = 0; i < 64; i++) {
+		hash[i] = ABC[i] == '0' ? '1' : '0';
+		ask(u, "ol1 " SA " %u LOAD 3 %s", id++, hash);
+		ask(u, "ol1 " SA " %u DATA 0 YWJj", id++);
+		ask(u, "ol1 " SA " %u CHECK", id);
+		CHECK(is(u, "OL1 " SA " %u ERR HASH", id) &&
+			      u->o.state == OD_OL1_FAILED,
+		      "check, digit %zu: %s", i, u->answer);
+		id++;
+		hash[i] = ABC[i];
+	}
+	load_abc(u, SA, id);
+	id += 3;
+	for (i = 0; i < 64; i++) {
+		hash[i] = ABC[i] == '0' ? '1' : '0';
+		ask(u, "ol1 " SA " %u BOOT %s", id, hash);
+		CHECK(is(u, "OL1 " SA " %u ERR HASH", id) && !u->boots,
+		      "boot, digit %zu: %s", i, u->answer);
+		id++;
+		hash[i] = ABC[i];
+	}
+	ask(u, "ol1 " SA " %u BOOT " ABC_LAST, id);
+	CHECK(is(u, "OL1 " SA " %u ERR HASH", id), "last digit: %s", u->answer);
+	id++;
+	ask(u, "ol1 " SA " %u BOOT " ABC, id);
+	CHECK(is(u, "OL1 " SA " %u OK", id), "boot: %s", u->answer);
+}
+
+static void test_end_of_image(struct unit *u)
+{
+	static const size_t sizes[] = { 55,    56,    63,    64,    65,
+					4095,  4096,  4097,  5000,  65535,
+					65536, 65537, 70000, 200001 };
+	char hash[65];
+	uint8_t *image;
+	unsigned int id = 2;
+	size_t rest;
+	size_t size;
+	size_t i;
+
+	start(u);
+	hello(u, SA, "empty", "untouched", "-");
+	for (i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+		size = sizes[i];
+		image = pattern(size, hash);
+
+		image[size - 1] ^= 1;
+		id = load_image(u, id, image, size, hash);
+		ask(u, "ol1 " SA " %u CHECK", id);
+		CHECK(is(u, "OL1 " SA " %u ERR HASH", id),
+		      "%zu bytes, last one wrong: %s", size, u->answer);
+		id++;
+		image[size - 1] ^= 1;
+
+		memset(u->image, 0x5a, size + 8);
+		ask(u, "ol1 " SA " %u LOAD %zu %s", id, size, hash);
+		id++;
+		for (rest = size; rest > CHUNK - 1; rest -= CHUNK / 2, id++)
+			data(u, id, size - rest, image + size - rest,
+			     CHUNK / 2);
+		CHECK(u->o.next == size - rest, "%zu bytes: next %u", size,
+		      u->o.next);
+		image = realloc(image, size + 1);
+		if (!image)
+			abort();
+		image[size] = 0xa5;
+		data(u, id, size - rest, image + size - rest, rest + 1);
+		CHECK(is(u, "OL1 " SA " %u ERR SIZE", id) &&
+			      u->o.next == size - rest &&
+			      u->image[size] == 0x5a,
+		      "%zu bytes and one more: %s", size, u->answer);
+		id++;
+		data(u, id, size - rest, image + size - rest, rest);
+		CHECK(is(u, "OL1 " SA " %u OK %zu", id, size),
+		      "%zu bytes, the rest: %s", size, u->answer);
+		id++;
+		data(u, id, size, image + size, 1);
+		CHECK(is(u, "OL1 " SA " %u ERR SIZE", id) &&
+			      u->image[size] == 0x5a,
+		      "%zu bytes, one after the last: %s", size, u->answer);
+		id++;
+		ask(u, "ol1 " SA " %u CHECK", id);
+		CHECK(is(u, "OL1 " SA " %u OK %s", id, hash),
+		      "%zu bytes: %s", size, u->answer);
+		id++;
+		free(image);
+	}
+}
+
+static void test_full_image(struct unit *u)
+{
+	char hash[65];
+	uint8_t *image = pattern(MAX, hash);
+	unsigned int id;
+
+	start(u);
+	hello(u, SA, "empty", "untouched", "-");
+	id = load_image(u, 2, image, MAX, hash);
+	CHECK(u->o.next == MAX && !memcmp(u->image, image, MAX),
+	      "%u bytes arrived", u->o.next);
+	data(u, id, MAX, image, 1);
+	CHECK(is(u, "OL1 " SA " %u ERR SIZE", id), "one more: %s", u->answer);
+	id++;
+	ask(u, "ol1 " SA " %u CHECK", id);
+	CHECK(is(u, "OL1 " SA " %u OK %s", id, hash), "check: %s", u->answer);
+	id++;
+	ask(u, "ol1 " SA " %u BOOT %s", id, hash);
+	CHECK(is(u, "OL1 " SA " %u OK", id) && u->boot_size == MAX,
+	      "boot: %s", u->answer);
+	free(image);
 }
 
 static void test_arguments(struct unit *u)
@@ -616,6 +880,25 @@ static void test_sessions(struct unit *u)
 	ask(u, "ol1 " SA " 4 CHECK");
 	CHECK(is(u, "OL1 " SA " 4 ERR STATE"), "stored error: %s", u->answer);
 
+	ask(u, "ol1 " SB " 5 CHECK");
+	CHECK(is(u, "OL1 " SB " 5 ERR SESSION"), "other session: %s",
+	      u->answer);
+	ask(u, "ol1 " SA " 4 CHECK");
+	CHECK(is(u, "OL1 " SA " 4 ERR STATE"),
+	      "stored answer kept after ERR SESSION: %s", u->answer);
+	ask(u, "ol1 " SB " 2 HELLO");
+	CHECK(is(u, "OL1 " SB " 2 ERR ID"), "HELLO 2 while open: %s",
+	      u->answer);
+	ask(u, "ol1 " SB " 1 HELLO x");
+	CHECK(is(u, "OL1 " SB " 1 ERR ARGS"), "HELLO x while open: %s",
+	      u->answer);
+	ask(u, "ol1 " SA " 4 CHECK");
+	CHECK(is(u, "OL1 " SA " 4 ERR STATE"),
+	      "stored answer kept after ERR ARGS: %s", u->answer);
+	ask(u, "ol1 " SA " 5 DATA 1 Yg==");
+	CHECK(is(u, "OL1 " SA " 5 OK 2"), "session and image kept: %s",
+	      u->answer);
+
 	hello(u, SB, "empty", "untouched", "-");
 	ask(u, "ol1 " SA " 4 CHECK");
 	CHECK(is(u, "OL1 " SA " 4 ERR SESSION"), "old session: %s", u->answer);
@@ -663,6 +946,33 @@ static void test_dryrun(struct unit *u)
 	ask(u, "ol1 " SB " 4 DRYRUN");
 	CHECK(is(u, "OL1 " SB " 4 OK " FIELDS) && u->dryruns == 1,
 	      "stored later: %s", u->answer);
+}
+
+static void test_dryrun_while_loading(struct unit *u)
+{
+	start(u);
+	hello(u, SA, "empty", "untouched", "-");
+	ask(u, "ol1 " SA " 2 LOAD 3 " ABC);
+	ask(u, "ol1 " SA " 3 DATA 0 YQ==");
+	ask(u, "ol1 " SA " 4 DRYRUN");
+	CHECK(is(u, "OL1 " SA " 4 OK " FIELDS), "dryrun: %s", u->answer);
+	ask(u, "ol1 " SA " 5 DATA 0 YWJj");
+	CHECK(is(u, "OL1 " SA " 5 ERR OFFSET 1"), "offset: %s", u->answer);
+	ask(u, "ol1 " SA " 6 DATA 1 YmM=");
+	CHECK(is(u, "OL1 " SA " 6 OK 3"), "data: %s", u->answer);
+	ask(u, "ol1 " SA " 7 CHECK");
+	CHECK(is(u, "OL1 " SA " 7 OK " ABC), "check: %s", u->answer);
+	ask(u, "ol1 " SA " 8 DATA 3 YWJj");
+	CHECK(is(u, "OL1 " SA " 8 ERR STATE"), "data ready: %s", u->answer);
+	ask(u, "ol1 " SA " 9 BOOT " ABC);
+	CHECK(is(u, "OL1 " SA " 9 ERR POWER") && !u->boots, "boot: %s",
+	      u->answer);
+
+	start(u);
+	hello(u, SA, "empty", "untouched", "-");
+	ask(u, "ol1 " SA " 2 DRYRUN");
+	ask(u, "ol1 " SA " 3 DATA 0 YWJj");
+	CHECK(is(u, "OL1 " SA " 3 ERR STATE"), "data empty: %s", u->answer);
 }
 
 static void test_failed_dryrun(struct unit *u)
@@ -901,6 +1211,7 @@ static size_t random_line(struct unit *u, char *text, size_t size)
 {
 	static const char *const commands[] = { "HELLO", "LOAD", "DATA",
 		"CHECK", "BOOT", "DRYRUN", "WRITE", "", "DATA", "DATA" };
+	static const char *const hashes[] = { ABC, ABC, ABC_LAST, ZERO64 };
 	static const char alphabet[] = "ABCDwxyz0189+/=-";
 	const char *command = commands[rnd(10)];
 	uint32_t id = u->o.id + (rnd(8) ? 1 : rnd(3));
@@ -908,16 +1219,21 @@ static size_t random_line(struct unit *u, char *text, size_t size)
 	size_t len;
 	size_t n;
 
+	if (u->o.state == OD_OL1_LOADING && u->o.next == u->o.size && rnd(2))
+		command = "CHECK";
+	else if (u->o.state == OD_OL1_READY && !rnd(4))
+		command = "BOOT";
 	if (!strcmp(command, "HELLO"))
 		id = 1;
 	else if (u->o.open && rnd(16))
 		session = !memcmp(u->o.session, SA, 16) ? SA : SB;
 	len = (size_t)sprintf(text, "ol1 %s %u %s", session, id, command);
 	if (!strcmp(command, "LOAD")) {
-		static const uint32_t sizes[] = { 0, 1, 3, 100, MAX, MAX + 1 };
+		static const uint32_t sizes[] = { 0, 1,   3,   3,
+						  3, 100, MAX, MAX + 1 };
 
-		len += (size_t)sprintf(text + len, " %u %s", sizes[rnd(6)],
-				       rnd(2) ? ABC : ZERO64);
+		len += (size_t)sprintf(text + len, " %u %s", sizes[rnd(8)],
+				       hashes[rnd(4)]);
 	} else if (!strcmp(command, "DATA")) {
 		len += (size_t)sprintf(text + len, " %u ",
 				       rnd(8) ? u->o.next : rnd(2000));
@@ -930,11 +1246,26 @@ static size_t random_line(struct unit *u, char *text, size_t size)
 		}
 	} else if (!strcmp(command, "BOOT")) {
 		len += (size_t)sprintf(text + len, " %s",
-				       rnd(2) ? ABC : ZERO64);
+				       hashes[rnd(4)]);
 	}
 	len += (size_t)sprintf(text + len, " %08x\n", crc32_of(text, len));
 
 	return len;
+}
+
+static bool checked(const struct unit *u)
+{
+	uint8_t digest[32];
+	char text[65];
+
+	if (u->o.state != OD_OL1_READY && u->o.state != OD_OL1_BOOTING)
+		return true;
+	if (!u->o.size || u->o.next != u->o.size)
+		return false;
+	sha256(u->image, u->o.size, digest);
+	hex(text, digest, sizeof(digest));
+
+	return !memcmp(text, u->o.sha256, 64);
 }
 
 static void test_random(struct unit *u, unsigned int rounds)
@@ -989,6 +1320,8 @@ static void test_random(struct unit *u, unsigned int rounds)
 		    (od_ol1_boot_requested(&u->o) &&
 		     u->o.nand != OD_OL1_NAND_UNTOUCHED))
 			CHECK(0, "round %u: broken state", i);
+		if (!checked(u))
+			CHECK(0, "round %u: ready without a checked image", i);
 		ready += u->o.state == OD_OL1_READY;
 		booted += od_ol1_boot_requested(&u->o);
 		read += u->o.nand == OD_OL1_NAND_READ;
@@ -1013,11 +1346,16 @@ int main(void)
 	test_setup(&u);
 	test_boot_id(&u);
 	test_commands(&u);
+	test_ready(&u);
+	test_every_digit(&u);
+	test_end_of_image(&u);
+	test_full_image(&u);
 	test_arguments(&u);
 	test_data(&u);
 	test_failed_image(&u);
 	test_sessions(&u);
 	test_dryrun(&u);
+	test_dryrun_while_loading(&u);
 	test_failed_dryrun(&u);
 	test_framing(&u);
 	test_bytes(&u);

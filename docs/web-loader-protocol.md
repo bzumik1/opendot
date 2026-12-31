@@ -82,3 +82,5 @@ The receive path must not lose bytes silently. A lost byte only costs a repeated
 ## Tests
 
 `bootloader/u-boot/tests/test_opendot_ol1.c` runs on the host with the address and undefined behaviour sanitizers, as part of `tools/build-bootloader.sh`. Its image and line buffers are separate heap blocks of the exact size, so a write past either ends the test. It has its own CRC-32 and SHA-256, checked against published values. The last part feeds 100,000 random inputs, mostly valid requests that are damaged, cut or out of order, and checks the state after each.
+
+The main property is that nothing starts that was not received and checked. After every random input the test computes it for itself: in `ready` and `booting` all bytes have arrived, and their SHA-256 is the one of `LOAD`. Fixed tests cover what random input seldom reaches: a hash that differs in any one of its 64 digits, a wrong last byte and one byte too many for sizes around the block and line limits, an image of the full 16 MiB, `LOAD` and `CHECK` in `ready`, and refusals that must leave the image, the session and the stored answer alone.
