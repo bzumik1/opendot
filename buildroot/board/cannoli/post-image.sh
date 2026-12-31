@@ -8,6 +8,7 @@ BOARD=cannoli
 IMAGE_OUT=$BINARIES_DIR/$BOARD-612-Image
 DTB_OUT=$BINARIES_DIR/mt8519-amazon-$BOARD-ro.dtb
 RAM_DTB_OUT=$BINARIES_DIR/mt8519-amazon-$BOARD-ram.dtb
+INSTALLER_OUT=$BINARIES_DIR/$BOARD-612-installer-Image
 SQFS_OUT=$BINARIES_DIR/system-$BOARD-base.sqfs
 MANIFEST_OUT=$BINARIES_DIR/system-$BOARD-base.manifest
 MAX_BOOT_A_BYTES=12697600
@@ -80,6 +81,16 @@ LC_ALL=C grep -aqF 'OpenDot Safe Mode and ramp switches are read-only' "$BINARIE
 [ ! -e "$TARGET_DIR/etc/init.d/S45audio" ] || fail "stale audio startup script in target"
 
 cp "$BINARIES_DIR/Image" "$IMAGE_OUT"
+sh "$BOARD_DIR/check-cmdline.sh" "$cmdline" "$IMAGE_OUT"
+installer_sums=
+case "${OPENDOT_INSTALLER_KERNEL-0}" in
+0) [ ! -e "$INSTALLER_OUT" ] || fail "$INSTALLER_OUT is left over from another build" ;;
+1)
+	sh "$BOARD_DIR/check-cmdline.sh" "$cmdline" "$IMAGE_OUT" "$INSTALLER_OUT"
+	installer_sums=$(basename "$INSTALLER_OUT")
+	;;
+*) fail "OPENDOT_INSTALLER_KERNEL must be 0 or 1" ;;
+esac
 
 policy=uboot
 dtb_source=ro
@@ -159,5 +170,5 @@ echo "post-image: $IMAGE_OUT accepts only $SQFS_OUT (slot policy $policy)"
 (
 	cd "$BINARIES_DIR"
 	sha256sum "$(basename "$IMAGE_OUT")" "$(basename "$DTB_OUT")" "$(basename "$RAM_DTB_OUT")" \
-		"$(basename "$SQFS_OUT")" "$(basename "$MANIFEST_OUT")" > SHA256SUMS
+		"$(basename "$SQFS_OUT")" "$(basename "$MANIFEST_OUT")" ${installer_sums:+"$installer_sums"} > SHA256SUMS
 )

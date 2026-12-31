@@ -2,8 +2,9 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
-import { checkDist } from '../../scripts/check-lib'
+import { checkDist, releaseProblems } from '../../scripts/check-lib'
 import { HOSTED_CSP } from '../../scripts/config'
+import { plan } from '../../src/core/plan'
 
 const dirs: string[] = []
 afterEach(() => {
@@ -26,6 +27,26 @@ const make = (files: Record<string, string>): string => {
 const clean = { 'index.html': page(), 'assets/app.js': 'console.log(1)', 'assets/app.css': 'a{color:red}' }
 const problems = (files: Record<string, string>, target: 'hosted' | 'companion' = 'hosted'): string[] => checkDist(make({ ...clean, ...files }), target)
 const companion = (files: Record<string, string> = {}) => problems({ 'index.html': page('', '', null), ...files }, 'companion')
+
+describe('release check of the USB numbers', () => {
+  const free = { vendorId: 0x1209, productId: 0xbee1 }
+
+  test('the development build may carry the test numbers, a release may not', () => {
+    expect(releaseProblems({ releaseKeys: [], usb: plan.usb }, false)).toEqual([])
+    expect(releaseProblems({ releaseKeys: ['00'], usb: plan.usb }, false)).toHaveLength(2)
+    expect(releaseProblems({ releaseKeys: [], usb: plan.usb }, true)).toHaveLength(2)
+  })
+
+  test('one test number is enough to stop a release', () => {
+    expect(releaseProblems({ releaseKeys: ['00'], usb: { loader: free, installer: plan.usb.installer } }, false)).toHaveLength(1)
+    expect(releaseProblems({ releaseKeys: ['00'], usb: { loader: plan.usb.loader, installer: free } }, false)).toHaveLength(1)
+    expect(releaseProblems({ releaseKeys: ['00'], usb: { loader: free, installer: free } }, false)).toEqual([])
+  })
+
+  test('the plan as it is now can be built', () => {
+    expect(releaseProblems(plan, false)).toEqual([])
+  })
+})
 
 describe('dist checker', () => {
   test('a clean build passes in both targets', () => {

@@ -218,12 +218,28 @@ pub struct Known {
     pub firmware: Firmware,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UsbNumbers {
+    pub vendor_id: u16,
+    pub product_id: u16,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Usb {
+    pub serial: String,
+    pub loader: UsbNumbers,
+    pub installer: UsbNumbers,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Plan {
     pub version: u32,
     pub limits: Limits,
     pub device: Device,
+    pub usb: Usb,
     pub flasher_fits: Vec<String>,
     pub flash_tools: Vec<String>,
     pub reboot_tools: Vec<String>,
@@ -247,6 +263,14 @@ pub struct Expected {
     pub volumes: BTreeMap<String, String>,
     pub records: Vec<String>,
     pub cache_open: bool,
+}
+
+impl Usb {
+    pub fn has_test_numbers(&self) -> bool {
+        [&self.loader, &self.installer]
+            .iter()
+            .any(|id| id.vendor_id == 0x1209 && id.product_id <= 0x0010)
+    }
 }
 
 impl Plan {
@@ -407,6 +431,30 @@ mod tests {
                 assert!(!file.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn usb_numbers_of_private_tests_are_not_in_a_release() {
+        let plan = Plan::shipped();
+        assert_eq!(plan.usb.serial, "OPENDOT-INSTALLER");
+        assert_ne!(plan.usb.loader, plan.usb.installer);
+        assert!(plan.release_keys.is_empty() || !plan.usb.has_test_numbers());
+        let mut usb = Usb {
+            serial: plan.usb.serial.clone(),
+            loader: UsbNumbers {
+                vendor_id: 0x1209,
+                product_id: 0x0001,
+            },
+            installer: UsbNumbers {
+                vendor_id: 0x1209,
+                product_id: 0xbee1,
+            },
+        };
+        assert!(usb.has_test_numbers());
+        usb.loader.product_id = 0x0011;
+        assert!(!usb.has_test_numbers());
+        usb.installer.product_id = 0x0010;
+        assert!(usb.has_test_numbers());
     }
 
     #[test]

@@ -3,6 +3,21 @@ import { join, relative } from 'node:path'
 
 export type Target = 'hosted' | 'companion'
 
+export interface ReleasePlan {
+  releaseKeys: string[]
+  usb: Record<'loader' | 'installer', { vendorId: number; productId: number }>
+}
+
+const TEST_VENDOR = 0x1209
+const LAST_TEST_PRODUCT = 0x0010
+
+export const releaseProblems = (plan: ReleasePlan, release: boolean): string[] =>
+  !release && plan.releaseKeys.length === 0
+    ? []
+    : (['loader', 'installer'] as const)
+        .filter((part) => plan.usb[part].vendorId === TEST_VENDOR && plan.usb[part].productId <= LAST_TEST_PRODUCT)
+        .map((part) => `the USB numbers of the ${part} are for private tests and must not be in a release`)
+
 const TEXT = /\.(?:html?|js|mjs|css|json|svg|txt|webmanifest|xml)$/i
 const NAMESPACES = [
   'http://www.w3.org/2000/svg',
