@@ -1,0 +1,76 @@
+# The `ol1` protocol of the RAM loader
+
+The RAM loader is an OpenDot U-Boot that runs from RAM and talks to the installer page over a USB serial port. It takes one image, checks it, starts it, and can say which slot the installed bootloader would choose. This document describes the protocol core in `bootloader/u-boot/src/board/opendot/cannoli/opendot_ol1.c` and what the parts around it must do. The core has no hardware in it and is not linked into an image yet: the USB function and the loader image are later parts. [web-flasher.md](web-flasher.md) describes the page and the `od1` protocol of the installer system.
+
+No command writes, erases or reads out the flash, opens a shell, reads or writes memory, or resets the device.
+
+## Lines
+
+```
+page    ol1 SESSION ID COMMAND ARGUMENTS CRC
+loader  OL1 SESSION ID OK FIELDS CRC
+loader  OL1 SESSION ID ERR CODE CRC
+```
+
+- A line is printable ASCII (0x20 to 0x7e) and ends with one line feed. Fields are separated by exactly one space. With the line feed a line has at most `line` bytes, a value that `HELLO` reports and that is at least 4096.
+- `CRC` is the CRC-32 of zlib over everything before the last space, as 8 lower-case hex digits.
+- `SESSION` is 16 lower-case hex digits that the page picks at random for each connection.
+- Numbers are decimal without leading zeros. A SHA-256 is 64 lower-case hex digits. Base64 is the standard alphabet with padding, and only the canonical text is accepted.
+- A line that is too long, contains any other byte (also `\r`, 0x00 and 0x03) or has a wrong CRC is dropped up to its line feed, without an answer. So is a line with a good CRC whose first three fields are not `ol1`, a session and an ID, because there is nothing to answer to.
+- Nothing is echoed, and no byte leaves the protocol. The page first sends 0x00 and a line feed, which ends any unfinished line.
+
+## Sessions and repeated requests
+
+`HELLO` always has the ID 1, takes no arguments and opens the session it names. Its request is always 38 bytes long. Each following request has the next ID.
+
+The loader keeps the last request and its answer. The same line again gets the same answer and is not carried out twice. This also holds for errors. Another line with the same ID, an older ID or a jump gets `ERR ID`. A command of any other session gets `ERR SESSION`. These two refusals change nothing, and they do not replace the stored answer. Neither does `ERR ARGS` for a `HELLO` with arguments, which opens no session.
+
+A new session drops the stored answer and an unfinished image. It keeps a checked image, the state `failed` or `booting`, `boot`, `nand` and the result of `DRYRUN`. The core is never told that a cable was pulled, and does not need to know: a new `HELLO` always works. A `HELLO` line repeated after a later request gets `ERR ID`, so the page asks for a fresh state with a new session.
+
+## Commands
+
+| Command | Answer | Errors, in the order of the checks |
+| --- | --- | --- |
+| `HELLO` | `boot=` `product=cannoli` `build=` `el=3` `max=` `line=` `state=` `nand=` `dryrun=` | `ID`, `ARGS` |
+| `LOAD SIZE SHA256` | `OK 0` | `ARGS`, `POWER`, `STATE`, `SIZE` |
+| `DATA OFFSET BASE64` | `OK NEXT` | `ARGS`, `STATE`, `OFFSET NEXT`, `DATA`, `SIZE` |
+| `CHECK` | `OK SHA256` | `ARGS`, `STATE`, `HASH` |
+| `BOOT SHA256` | `OK`, then the port goes away | `ARGS`, `POWER`, `STATE`, `HASH`, `BOOT` |
+| `DRYRUN` | `OK` and the fields of `opendot-ab` | `ARGS`, `STATE`, `POWER` |
+
+An unknown command gets `ERR COMMAND`.
+
+- `boot` is 32 hex digits: the first half of a SHA-256 over the processor counter at the first bus reset and at the first configuration, and the count of starts. It differs from start to start, so the page can tell a restart from a reconnection. It is not a secret.
+- `state` is `empty`, `loading`, `ready:SHA256`, `booting` or `failed`.
+- `nand` is `untouched`, `busy` or `read`. It leaves `untouched` before the first access to the flash, also when that access fails, and never returns to it. Requests are carried out one after another, so the page does not normally see `busy`.
+- `dryrun` is `-` before `DRYRUN`, `failed` when it ran without a result, and otherwise its fields joined by commas.
+- `LOAD` starts at offset zero. A refused `LOAD` leaves the previous image as it was.
+- `DATA` is accepted only at the next free offset. The decoded length is checked before a byte is copied.
+- `CHECK` hashes the image in RAM. A difference gives `ERR HASH` and the state `failed`, and only `LOAD` leads on. In the state `ready` it hashes again.
+- `BOOT` needs `ready`, the same hash and an untouched flash. If the platform finds that the image cannot be started, the answer is `ERR BOOT` and the state is `failed`.
+- `DRYRUN` runs once. A later one gets the stored result, or `ERR POWER` if there is none. From then on `LOAD` and `BOOT` are `ERR POWER` until the power is cut, because the search for the flash has changed its registers.
+
+## What the core expects from its platform
+
+`od_ol1_init()` takes a `struct od_ol1_setup` and returns `false` for an exception level other than 3, an image buffer below 16 MiB, a line buffer below 4096 bytes, or a build name that is empty, longer than 64 characters or not printable without spaces. The caller then must not open the port. It is called once, at the first configuration of the USB device, when both counter values are known. A later bus reset or configuration does not call it again.
+
+`od_ol1_input()` takes received bytes in pieces of any size and runs complete requests before it returns. `od_ol1_boot_requested()` tells the caller that `BOOT` was accepted.
+
+The caller provides four functions:
+
+| Function | Duty |
+| --- | --- |
+| `sha256` | Hash a buffer, and feed the watchdog while it does: an image has up to 16 MiB. |
+| `send` | Take one complete answer, line feed included, of at most 512 bytes. It copies the text, because the core may reuse its buffer at once, and it may be called again before the previous answer has left. |
+| `bootable` | Say whether the image in RAM can be started. It has no side effects. |
+| `dryrun` | Run the dry run once and write its fields as printable text without commas, shorter than 64 characters with the final zero. `false` means no result. |
+
+None of them may call `od_ol1_input()`.
+
+After `od_ol1_boot_requested()` returns `true`, the caller waits a bounded time for the answer to leave, while it still passes input on, so that a repeated `BOOT` line gets its stored `OK`. Then it closes the port and starts the image. If the start returns, it resets the device.
+
+The receive path must not lose bytes silently. A lost byte only costs a repeated request, since the CRC drops the line, but a queue that overwrites old data under load makes every line fail.
+
+## Tests
+
+`bootloader/u-boot/tests/test_opendot_ol1.c` runs on the host with the address and undefined behaviour sanitizers, as part of `tools/build-bootloader.sh`. Its image and line buffers are separate heap blocks of the exact size, so a write past either ends the test. It has its own CRC-32 and SHA-256, checked against published values. The last part feeds 100,000 random inputs, mostly valid requests that are damaged, cut or out of order, and checks the state after each.

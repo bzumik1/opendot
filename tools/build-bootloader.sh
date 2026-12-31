@@ -120,6 +120,12 @@ cc -std=c11 -O2 -Wall -Wextra -Werror -I "$bl/src/board/opendot/cannoli" \
 	-o "$work/test_opendot_stamp" "$bl/tests/test_opendot_stamp.c" \
 	"$bl/src/board/opendot/cannoli/opendot_stamp.c"
 "$work/test_opendot_stamp"
+cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+	-fno-sanitize-recover=all -I "$bl/src/board/opendot/cannoli" \
+	-o "$work/test_opendot_ol1" "$bl/tests/test_opendot_ol1.c" \
+	"$bl/src/board/opendot/cannoli/opendot_ol1.c" \
+	"$bl/src/board/opendot/cannoli/opendot_ab.c"
+"$work/test_opendot_ol1"
 
 board="$bl/src/board/opendot/cannoli"
 {
