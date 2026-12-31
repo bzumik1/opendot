@@ -345,6 +345,8 @@ pub struct World {
     pub presence: VecDeque<Option<LinkKind>>,
     pub late_try: usize,
     pub tamper_until: Option<usize>,
+    pub reads: usize,
+    pub cut_after_reads: Option<(usize, Cut)>,
 }
 
 pub struct Echo {
@@ -485,6 +487,13 @@ impl Port for Cable {
             let mut world = self.world.lock().unwrap();
             if text.contains("od1.sh") {
                 world.sent.push(text.clone());
+            }
+            world.reads += usize::from(text.contains(" nand "));
+            let reads = world.reads;
+            if text.contains(" hello")
+                && let Some((_, cut)) = world.cut_after_reads.take_if(|(after, _)| reads >= *after)
+            {
+                hit = Some(cut);
             }
             if let Some(at) = world.cuts.iter().position(|(mark, _)| text.contains(mark)) {
                 let (mark, cut) = world.cuts.remove(at);

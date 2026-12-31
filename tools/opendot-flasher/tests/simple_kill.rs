@@ -1,6 +1,10 @@
 mod simple_common;
 
+use opendot_flasher::core::bytes::sha;
 use simple_common::*;
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+use std::fs;
 
 fn killed_after_every_save(
     bench: &Bench,
@@ -104,24 +108,72 @@ fn every_save_with_a_second_copy() {
     assert_eq!(format!("{:?}", bench.journal().second.state), "Done");
 }
 
-fn every_save_after_a_missed_window(change: Option<&str>) {
+fn backup_is_whole(bench: &Bench, state: &Journal) {
+    let read = |name: &str| fs::read(bench.session.join(name)).unwrap();
+    let manifest = read(&format!("dump-{}/backup/manifest.json", state.dump));
+    assert_eq!(state.dump_sum, Some(sha(&manifest)));
+    assert_eq!(state.factory_list, Some(sha(&read("factory/SHA256SUMS"))));
+    for name in VOLUMES {
+        let file = read(&format!("factory/{name}.bin"));
+        assert_eq!(state.volumes.get(name), Some(&sha(&file)), "{name}");
+    }
+}
+
+fn every_save_after_a_missed_window(change: Option<&str>) -> BTreeSet<(u32, bool)> {
     let bench = Bench::at(Phase::Cycle2);
     bench.world().running = None;
     if let Some(name) = change {
         bench.change_volume(name, b"used by the original software");
     }
+    bench.started_normally();
     bench.edit_journal(|state| state.nand_start = true);
-    forward(bench, Phase::Provision);
+    let first = bench.journal();
+    let seen = RefCell::new(BTreeSet::new());
+    let checked = |bench: &Bench, engine: &SimpleEngine| {
+        let now = bench.journal();
+        assert!(now.cold_starts.starts_with(&first.cold_starts));
+        if now.dump == first.dump {
+            assert_eq!(now.dump_sum, first.dump_sum);
+            assert_eq!(now.volumes, first.volumes);
+            assert_eq!(now.acceptance, first.acceptance);
+            assert_eq!(
+                now.nand_start,
+                now.phase == Phase::Cycle2,
+                "{:?}",
+                now.phase
+            );
+        } else {
+            assert_eq!(now.dump, first.dump + 1);
+            assert!(change.is_some() && now.acceptance != first.acceptance);
+        }
+        if let Some(proof) = &now.acceptance {
+            backup_is_whole(bench, &now);
+            let accepted_before = first.cold_starts.contains(&proof.boot_id);
+            assert_eq!(accepted_before, now.dump == first.dump);
+            assert!(now.cold_starts.contains(&proof.boot_id));
+        }
+        if now.phase >= Phase::Open {
+            assert!(!now.nand_start);
+            assert!(now.cold_starts.len() > first.cold_starts.len());
+            assert_eq!(now.cold_starts.last(), Some(&bench.boot_id()));
+        }
+        seen.borrow_mut().insert((now.dump, now.nand_start));
+        now.phase >= Phase::Provision && view(engine).screen != Screen::Working
+    };
+    killed_after_every_save(&bench, checked, step);
+    seen.into_inner()
 }
 
 #[test]
 fn every_save_while_an_unchanged_flash_is_compared() {
-    every_save_after_a_missed_window(None);
+    let seen = every_save_after_a_missed_window(None);
+    assert_eq!(seen, [(1, false), (1, true)].into());
 }
 
 #[test]
 fn every_save_while_a_changed_flash_becomes_the_backup() {
-    every_save_after_a_missed_window(Some("cache"));
+    let seen = every_save_after_a_missed_window(Some("cache"));
+    assert_eq!(seen, [(1, true), (2, false), (2, true)].into());
 }
 
 #[test]

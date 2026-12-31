@@ -412,6 +412,7 @@ def quiet(check, *args):
 
 def choice(a, b, magic=b"\0ABB"):
     data = bytearray(noise("misc", LEB // 2))
+    data[:32] = bytes(32)
     data[0x360:0x368] = magic + bytes([1, a, b, 0])
     return bytes(data).ljust(LEB, b"\xff")
 
@@ -1278,6 +1279,7 @@ USAGE = """usage: opendot-flash attach [UNIT_SHA256]
        opendot-flash rollback userdata BACKUP_TAR SHA256
        opendot-flash rollback factory SUMS SHA256
        opendot-flash access ACCESS_DIR
+       opendot-flash access check
        opendot-flash access undo ACCESS_DIR
        opendot-flash provision STAGE_DIR BACKUP_TAR
        opendot-flash baseline NEW_BACKUP_TAR
@@ -1933,13 +1935,13 @@ class FactoryFlash(Flash):
         if self.sim.content("userdata") is None:
             die("userdata has an upd_marker or is corrupted")
 
-    def access_gate(self, folder):
+    def access_gate(self, folder=None):
         if self.state.exists():
             die("a rollback is in progress")
         self.ubi_gate()
         self.unit_gate()
         self.userdata_gate()
-        return check_access(folder)
+        return check_access(folder) if folder is not None else None
 
     def matches(self, folder, names):
         held = self.user / "techo5-linux"
@@ -1990,7 +1992,19 @@ class FactoryFlash(Flash):
             die("userdata changed outside techo5-linux", "FAILED")
         say("VERIFIED userdata has no techo5-linux, the rest of userdata unchanged")
 
+    def access_check(self, *args):
+        if args:
+            self.usage()
+        self.access_gate()
+        for name in ("opendot", "opendot.before.tar", "opendot.before.tar.new", "techo5-linux", "techo5-linux.new"):
+            if present(self.user / name):
+                die(f"userdata already holds {name}")
+        self.rest()
+        say("VERIFIED userdata has no opendot and no techo5-linux")
+
     def access(self, *args):
+        if args and args[0] == "check":
+            return self.access_check(*args[1:])
         undo = bool(args) and args[0] == "undo"
         if undo:
             args = args[1:]

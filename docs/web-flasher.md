@@ -145,16 +145,21 @@ If the computer or its disk failed, the second copy can do the same from another
 
 **After a stop.** The page says in one sentence what happened and offers one next step; the code of the error is under "Details". After an interrupted write it offers "Try again" first and asks not to unplug an Echo that still has power; "The Echo already lost power" asks a second time. A page that lost its link frees the browser for a new link, and a page that another tab replaced says where to go on.
 
-**A missed start before the first write.** If the Echo starts its original software after the backup, the program reads the whole flash once more into a folder of its own and compares it with the backup. What the comparison finds decides:
+**A missed start before the first write.** If the Echo has accepted the way back and then may have started its original software, the program reads the whole flash once more into a folder of its own and compares it with the backup. What the comparison finds decides. If more than one row fits, the program stops when one of them says so, and otherwise takes the new backup:
 
 | Difference | What the program does |
 |---|---|
-| none, apart from `userdata`, bad blocks and the places of the blocks | goes on with the backup and the way back that the Echo accepted |
-| a saved volume, `persist`, or `misc` that still begins with copy A and holds no command | the new reading becomes the backup, the Echo accepts the way back again, and one more unplugging is needed |
-| anything else, such as `reserve_*`, BL2, the identity or the firmware of the chip | stops with `E_DEVICE`; the first backup stays as it was |
-| not certain which copy of a block is valid | stops with `E_BACKUP`; "Try again" reads the flash again |
+| not certain in the new reading which copy of a block of the identity, a saved volume or `persist` is valid | stops with `E_BACKUP`; "Try again" reads the flash again |
+| `misc` does not clearly say that copy A starts first, or holds a command, even if the backup already held the same | stops with `E_DEVICE` |
+| a volume or partition outside the next row, such as `reserve_*`, BL2, the identity or the firmware of the chip | stops with `E_DEVICE`; the first backup stays as it was |
+| a saved volume, `persist` or `misc`, or a `persist` that was not certain in the first backup | the new reading becomes the backup: a new second copy, the way back is accepted again, and one more unplugging is needed |
+| none of these | goes on with the backup and the way back that the Echo accepted |
 
-Before the Echo has accepted the way back, a missed start still leads to a new backup. After the first write the whole flash is read again and checked, as described under "Way back".
+The comparison leaves out the content of `userdata`, bad blocks and the places of the blocks. The original software may change `persist` at every start; this has not been measured. Each missed start can therefore mean a new backup, a new second copy and a new acceptance, not only one more reading.
+
+The comparison counts only for the start at which it was made. If the Echo loses its power before the next step is saved, it is read and compared again. The program compares with the dump of the first backup, not with the files taken out of it. If one of those files is damaged, the program takes it out of the dump again. If the dump itself is damaged, the program stops with `E_BACKUP` and keeps the session as it is: put the damaged file back from the second copy, or start with a new session folder.
+
+Before the Echo has accepted the way back, a missed start leads to a new backup without a comparison. After the first write the whole flash is read again and checked, as described under "Way back".
 
 **What does not work after it.** No voice control and no sound yet ([status](../README.md#status)). The simple installation makes no update keys, so later updates need the USB cable.
 
@@ -167,7 +172,7 @@ UBI can keep two copies of one logical block. A damaged erase header can hide th
 - **Simple installation.** If the choice is uncertain, let the Echo start normally once, then choose "Try again". This makes a new backup. Earlier dumps stay on disk, so allow space for each retry. An unreadable block in a volume used for identification or two different volume tables can instead give "This Echo has different software" (`E_DEVICE`).
 - **Expert mode.** If the scans disagree, the installer stops before attaching UBI with `E_UNCERTAIN`. Start again in a new session folder. If both erase headers are valid and the sequence numbers match, the initial scan stops earlier with `E_BASELINE`.
 
-The two-scan comparison excludes `persist` and `userdata`. After attaching UBI, expert mode compares all volumes with the backup before the first installation write. The simple installer compares the seven recovery volumes and checks `userdata` for existing software. That check can remove an unfinished `techo5-linux.new` directory.
+The two-scan comparison excludes `userdata`, and it covers `persist` only after a missed start. After attaching UBI, expert mode compares all volumes with the backup before the first installation write. The simple installer compares the seven recovery volumes and checks `userdata` for existing software with `access check`, which only reads. An unfinished `techo5-linux.new` directory stops it and stays where it is.
 
 **Resuming a simple installation.** The installer checks the backup before making the second copy and when you submit the installation form. This includes a session an older version saved after copying the backup to another disk. If the backup is uncertain, the installer stops before saving the form's access keys or creating a recovery record on that disk. It leaves the existing files in place.
 
@@ -570,13 +575,14 @@ With `OPENDOT_KIT_DIR` set to the directory `tools/usb-flasher` of the flasher k
 
 ## Tie to the flasher kit
 
-`plan.json` pins SHA-256 values of the kit: `flasherFits`, `flashTools` and `rebootTools`. They belong to the kit of `88c24c19`, built with the kernel of `6d320f7` as [usb-flasher-kit.md](usb-flasher-kit.md) describes. A unit test fails if `opendot-flash.sh` changes without its new value here; the value of the FIT needs a kit build. A new kit build needs its new values there, in one commit with a run of all suites with `OPENDOT_KIT_DIR`; until then the tool refuses the new flasher.
+`plan.json` pins SHA-256 values of the kit: `flasherFits`, `flashTools` and `rebootTools`. The FIT and the second value of `flashTools` belong to the kit of `88c24c19`, built with the kernel of `6d320f7` as [usb-flasher-kit.md](usb-flasher-kit.md) describes. The first value of `flashTools` is the script of this tree with `access check`; no FIT here holds it yet. With the older script the simple installation stops before its first write, so a release needs a new kit build, and then the older values go. A unit test fails if `opendot-flash.sh` changes without its new value here; the value of the FIT needs a kit build. A new kit build needs its new values there, in one commit with a run of all suites with `OPENDOT_KIT_DIR`; until then the tool refuses the new flasher.
 
 This is what the tool uses of that kit beyond plain writes and reads:
 
 | Command | How it is used |
 |---|---|
 | `attach UNIT_SHA256` | with the hash of `idme_nand` from the backup of this session, at every new connection; without a match nothing can be written |
+| `access check` | in the simple installation, before the first write |
 | `baseline FILE` | before the settings are saved, and before the last step of a rollback |
 | `provision STAGE BACKUP_TAR` | its line about the first backup is compared with the session |
 | `write-pair`, `verify-pair` | for a release with a stamped pair, always with both files and both hashes; a repeated `write-pair` skips a copy that already holds its file |

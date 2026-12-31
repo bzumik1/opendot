@@ -1242,6 +1242,7 @@ factory_prepare() {
 	settle
 	refuse "userdata that is an empty volume" "userdata does not mount read-only, it may never have been formatted" access "$KIT/access"
 	refuse "access undo of an empty volume" "userdata does not mount read-only" access undo "$KIT/access"
+	refuse "access check of an empty volume" "userdata does not mount read-only" access check
 	mkdir -p /mnt/data
 	busybox mount -t ubifs ubi0:userdata /mnt/data || bad "formatting userdata"
 	mkdir -p /mnt/data/stock/settings /mnt/data/misc
@@ -1273,7 +1274,9 @@ factory_access_cut() {
 	attach
 	run "attach again" "" attach
 	refuse "access without the unit" "the unit is not confirmed" access "$KIT/access"
+	refuse "access check without the unit" "the unit is not confirmed" access check
 	attach
+	run "access check" "" access check
 	refuse "access with a foreign file" "does not belong into userdata/techo5-linux" access "$KIT/access-foreign"
 	refuse "access without a folder" "is not a directory" access "$KIT/nothing"
 	cut_power "data 1 none" 12 access "$KIT/access"
@@ -1301,11 +1304,13 @@ factory_forward() {
 	busybox grep -q "already holds these files, not written again" /tmp/out || bad "access did not find its own files"
 	refuse "access with other files" "does not hold exactly these files" access "$KIT/access-other"
 	refuse "access undo with other files" "does not hold exactly the files of" access undo "$KIT/access-other"
+	refuse "access check with the access files" "userdata already holds techo5-linux" access check
 	run provision 12 provision "$KIT/stage" /tmp/opendot.tar
 	busybox cmp /tmp/opendot.tar "$KIT/empty.tar" || bad "the first backup of a new unit is not empty"
 	busybox grep -q "VERIFIED techo5-linux unchanged" /tmp/out || bad "techo5-linux was not compared"
 	settle
 	refuse "access undo too early" "userdata still holds opendot or its first backup" access undo "$KIT/access"
+	refuse "access check after provision" "userdata already holds opendot" access check
 	run "status of a new unit" "" status
 	fill system_b system-b 10
 	fill boot_b fit-b 8

@@ -1,6 +1,6 @@
 use super::Core;
 use super::journal::{self, Back, FILES, Journal, Phase, Second, SecondState};
-use super::reread::{Change, compare};
+use super::reread::{COMPARED, Change, compare};
 use super::start::open_pinned;
 use crate::api::{Outcome, Part, PlugWhy, ProblemKind, SimpleProblem, Stop};
 use crate::core::backup::{
@@ -12,7 +12,7 @@ use crate::core::journal::Manifest;
 use crate::core::plan::Plan;
 use crate::core::store::{Store, copy_file, plain_digest};
 use crate::core::ubi::{UbiMap, check_ubi, choose_ubi, peb_of, read_volume};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 pub use super::journal::SAVED;
@@ -77,10 +77,15 @@ impl From<Stop> for Doubt {
     }
 }
 
-fn sound_map(plan: &Plan, source: &BackupUbi, manifest: &Manifest) -> Result<UbiMap, Doubt> {
+fn sound_map(
+    plan: &Plan,
+    source: &BackupUbi,
+    manifest: &Manifest,
+    names: &[&str],
+) -> Result<UbiMap, Doubt> {
     let ecc = ecc_offsets(plan, manifest);
     let map = choose_ubi(plan, source)?;
-    let volumes = contested(plan, source, &ecc, &map, &SAVED).map_err(Doubt::Failed)?;
+    let volumes = contested(plan, source, &ecc, &map, names).map_err(Doubt::Failed)?;
     if !volumes.is_empty() {
         return Err(Doubt::Unsure(volumes));
     }
@@ -267,7 +272,7 @@ impl Core {
         let plan = self.setup.plan.clone();
         let manifest = whole_manifest(dump)?;
         let source = ubi_source(&plan, dump, &manifest)?;
-        match sound_map(&plan, &source, &manifest) {
+        match sound_map(&plan, &source, &manifest, &SAVED) {
             Ok(map) => {
                 self.certain = true;
                 Ok(map)
@@ -352,18 +357,33 @@ impl Core {
         if !std::mem::take(&mut self.judged) {
             return self.advance(Phase::Identify);
         }
-        let plan = self.setup.plan.clone();
-        let store = self.store();
         let dump = self.folder(&self.dump_folder())?;
         let map = self.certain_map(&dump)?;
-        let manifest = whole_manifest(&dump)?;
-        let source = ubi_source(&plan, &dump, &manifest)?;
+        let (volumes, list) = self.extract(&dump, &map)?;
+        self.journal.volumes = volumes;
+        self.journal.factory_list = Some(sha(&list));
+        self.journal.idme_peb =
+            peb_of(&self.setup.plan, &map, "idme_nand", 0).map(|peb| peb as u32);
+        self.journal.dump_sum = Some(sha(&dump.load(MANIFEST, None)?));
+        self.advance(Phase::Second)
+    }
+
+    fn extract(
+        &mut self,
+        dump: &Store,
+        map: &UbiMap,
+    ) -> Outcome<(BTreeMap<String, String>, Vec<u8>)> {
+        let plan = self.setup.plan.clone();
+        let store = self.store();
+        let manifest = whole_manifest(dump)?;
+        let source = ubi_source(&plan, dump, &manifest)?;
+        let mut volumes = BTreeMap::new();
         let mut list = String::new();
         for (index, name) in SAVED.into_iter().enumerate() {
             self.work(Part::Copying, index as u64, SAVED.len() as u64);
             let path = format!("factory/{name}.bin");
             let mut writer = store.create(&path)?;
-            let hash = read_volume(&plan, &source, &map, name, &mut |data| writer.write(data))?;
+            let hash = read_volume(&plan, &source, map, name, &mut |data| writer.write(data))?;
             writer.close()?;
             let back = store
                 .open(&path)?
@@ -377,7 +397,7 @@ impl Core {
                 ));
             }
             list.push_str(&format!("{}  {name}.bin\n", hash.sha256));
-            self.journal.volumes.insert(name.to_owned(), hash.sha256);
+            volumes.insert(name.to_owned(), hash.sha256);
         }
         let unit = self.journal.unit.clone().ok_or_else(another)?;
         let line = format!("{}\n", sha(format!("opendot-save {unit}").as_bytes()));
@@ -389,10 +409,7 @@ impl Core {
                 "The list of the saved volumes could not be read back from the disk.",
             ));
         }
-        self.journal.factory_list = Some(sha(list.as_bytes()));
-        self.journal.idme_peb = peb_of(&plan, &map, "idme_nand", 0).map(|peb| peb as u32);
-        self.journal.dump_sum = Some(sha(&dump.load(MANIFEST, None)?));
-        self.advance(Phase::Second)
+        Ok((volumes, list.into_bytes()))
     }
 
     pub(super) fn new_dump(&mut self, current: Option<&Store>) -> Outcome<()> {
@@ -410,11 +427,26 @@ impl Core {
         self.advance(phase)
     }
 
+    fn unchanged(&mut self) -> Outcome<bool> {
+        if self.journal.phase == Phase::Cycle2 {
+            return Ok(true);
+        }
+        self.journal.nand_start = false;
+        if self.journal.phase == Phase::Access {
+            self.advance(Phase::VerifyFactory)?;
+            return Ok(false);
+        }
+        self.persist()?;
+        Ok(true)
+    }
+
     pub(super) fn read_again(&mut self) -> Outcome<bool> {
+        if self.compared.is_some() && self.compared == self.boot {
+            return self.unchanged();
+        }
         self.fresh_flasher()?;
-        self.verify_saved()?;
         let plan = self.setup.plan.clone();
-        let before = self.folder(&self.dump_folder())?;
+        let before = self.accepted_dump()?;
         let after = self.folder(&format!("dump-{}", self.journal.dump + 1))?;
         self.dump(&after)?;
         let identity = self.identity(&after)?;
@@ -427,17 +459,12 @@ impl Core {
         self.same_unit(&identity)?;
         let manifest = whole_manifest(&after)?;
         let source = ubi_source(&plan, &after, &manifest)?;
-        let map = sound_map(&plan, &source, &manifest).map_err(|doubt| self.doubtful(doubt))?;
+        let map = sound_map(&plan, &source, &manifest, &COMPARED)
+            .map_err(|doubt| self.doubtful(doubt))?;
         match compare(&plan, &before, &after, &map)? {
             Change::Nothing => {
                 self.compared = self.boot.clone();
-                self.journal.nand_start = false;
-                if self.journal.phase == Phase::Access {
-                    self.advance(Phase::VerifyFactory)?;
-                    return Ok(false);
-                }
-                self.persist()?;
-                Ok(true)
+                self.unchanged()
             }
             Change::Known => {
                 self.journal.unit_locked = true;
@@ -478,11 +505,17 @@ impl Core {
             .is_ok_and(|data| self.journal.dump_sum.as_ref() == Some(&sha(&data)))
     }
 
-    fn check_saved(&self, store: &Store, dump: &Store) -> Outcome<()> {
+    fn check_dump(&self, dump: &Store) -> Outcome<()> {
         if !self.matches_manifest(dump) {
             return Err(broken_backup());
         }
-        verify_backup(&self.setup.plan, dump, &mut |_, _| {}).map_err(|_| broken_backup())?;
+        verify_backup(&self.setup.plan, dump, &mut |_, _| {})
+            .map(|_| ())
+            .map_err(|_| broken_backup())
+    }
+
+    fn check_saved(&self, store: &Store, dump: &Store) -> Outcome<()> {
+        self.check_dump(dump)?;
         for name in SAVED {
             self.saved_in(store, name)?;
         }
@@ -495,11 +528,33 @@ impl Core {
             Ok(dump)
         });
         if checked.is_err() && !self.journal.written {
+            if self.journal.acceptance.is_some() {
+                return self.extract_again();
+            }
             self.new_dump(None)?;
         }
         let dump = checked?;
         if !self.journal.written && !self.certain {
             self.certain_map(&dump)?;
+        }
+        Ok(())
+    }
+
+    fn accepted_dump(&mut self) -> Outcome<Store> {
+        let dump = self.folder(&self.dump_folder())?;
+        self.check_dump(&dump)?;
+        if !self.certain {
+            self.certain_map(&dump)?;
+        }
+        Ok(dump)
+    }
+
+    fn extract_again(&mut self) -> Outcome<()> {
+        let dump = self.accepted_dump()?;
+        let map = self.certain_map(&dump)?;
+        let (volumes, list) = self.extract(&dump, &map)?;
+        if volumes != self.journal.volumes || self.journal.factory_list != Some(sha(&list)) {
+            return Err(broken_backup());
         }
         Ok(())
     }

@@ -1,8 +1,8 @@
-use super::backup::{SAVED, whole_manifest};
+use super::backup::whole_manifest;
 use crate::api::Outcome;
-use crate::core::backup::ubi_source;
+use crate::core::backup::{ecc_offsets, ubi_source};
 use crate::core::bl2::{First, first_copy};
-use crate::core::identify::data_sha;
+use crate::core::identify::{contested, data_sha};
 use crate::core::plan::Plan;
 use crate::core::store::Store;
 use crate::core::ubi::{UbiMap, choose_ubi, read_volume};
@@ -12,6 +12,9 @@ const COMMAND: usize = 32;
 const LOADERS: &str = "misc";
 const SETTINGS: &str = "persist";
 const USER: &str = "userdata";
+pub const COMPARED: [&str; 8] = [
+    "boot_a", "boot_b", "system_a", "system_b", "cache", "uboot_a", "uboot_b", SETTINGS,
+];
 
 pub enum Change {
     Nothing,
@@ -65,7 +68,10 @@ fn idle(misc: &[u8]) -> bool {
 
 pub fn compare(plan: &Plan, before: &Store, after: &Store, map: &UbiMap) -> Outcome<Change> {
     let manifest = whole_manifest(before)?;
-    let first = choose_ubi(plan, &ubi_source(plan, before, &manifest)?)?;
+    let source = ubi_source(plan, before, &manifest)?;
+    let first = choose_ubi(plan, &source)?;
+    let ecc = ecc_offsets(plan, &manifest);
+    let doubtful = !contested(plan, &source, &ecc, &first, &COMPARED)?.is_empty();
     let was = reading(plan, before, &first)?;
     let now = reading(plan, after, map)?;
     let mut foreign = Vec::new();
@@ -78,16 +84,16 @@ pub fn compare(plan: &Plan, before: &Store, after: &Store, map: &UbiMap) -> Outc
             .filter(|(name, sum)| was.partitions.get(*name) != Some(*sum))
             .map(|(name, _)| name.clone()),
     );
-    let mut known = false;
+    if !idle(&now.misc) {
+        foreign.push(LOADERS.to_owned());
+    }
+    let mut known = doubtful;
     for (name, _) in now
         .volumes
         .iter()
         .filter(|(name, sum)| was.volumes.get(*name) != Some(*sum))
     {
-        let allowed = SAVED.contains(&name.as_str())
-            || name == SETTINGS
-            || name == LOADERS && idle(&now.misc);
-        if allowed {
+        if COMPARED.contains(&name.as_str()) || name == LOADERS {
             known = true;
         } else {
             foreign.push(name.clone());
