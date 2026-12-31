@@ -16,6 +16,16 @@ describe('the plan', () => {
     expect(plan.forward.at(-1)?.kind).toBe('finish')
   })
 
+  test('the installer stages have a USB identity of their own, and the test numbers never go with a release key', () => {
+    const { serial, loader, installer } = plan.usb
+    expect(serial).toMatch(/^[\x21-\x7e]{1,32}$/)
+    expect(loader).not.toEqual(installer)
+    for (const { vendorId, productId } of [loader, installer]) {
+      expect([0x0525, 0x0e8d, 0x18d1]).not.toContain(vendorId)
+      if (plan.releaseKeys.length > 0) expect(vendorId === 0x1209 && productId < 0x10).toBe(false)
+    }
+  })
+
   test('no forbidden volume is writable or a write target, forward or back', () => {
     for (const name of plan.writable) expect(name).not.toMatch(FORBIDDEN)
     for (const { step } of writes) expect(step.volume).not.toMatch(FORBIDDEN)

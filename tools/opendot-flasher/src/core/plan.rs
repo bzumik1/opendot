@@ -184,6 +184,21 @@ pub struct Device {
     pub ubi_mtd: usize,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct InstallerUsbId {
+    pub vendor_id: u16,
+    pub product_id: u16,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstallerUsb {
+    pub serial: String,
+    pub loader: InstallerUsbId,
+    pub installer: InstallerUsbId,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct Volume {
     pub name: String,
@@ -224,6 +239,7 @@ pub struct Plan {
     pub version: u32,
     pub limits: Limits,
     pub device: Device,
+    pub usb: InstallerUsb,
     pub flasher_fits: Vec<String>,
     pub flash_tools: Vec<String>,
     pub reboot_tools: Vec<String>,
