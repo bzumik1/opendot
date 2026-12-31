@@ -471,6 +471,17 @@ impl Tool<'_> {
         Ok(())
     }
 
+    fn access_check(&mut self) -> Result<(), String> {
+        if !self.state.settings.is_empty() || self.state.first.is_some() {
+            return Err("REFUSED: userdata already holds opendot".to_owned());
+        }
+        if !self.state.access.is_empty() {
+            return Err("REFUSED: userdata already holds techo5-linux".to_owned());
+        }
+        self.say("VERIFIED userdata has no opendot and no techo5-linux");
+        Ok(())
+    }
+
     fn access_undo(&mut self) -> Result<(), String> {
         if !self.state.settings.is_empty() || self.state.first.is_some() {
             return Err(
@@ -553,6 +564,7 @@ impl Tool<'_> {
             ["verify-pair", rest @ ..] => self.pair(rest, false),
             ["provision", _, backup] => self.provision(backup),
             ["baseline", path] => self.baseline(path),
+            ["access", "check"] => self.access_check(),
             ["access", "undo", _] => self.access_undo(),
             ["access", folder] => self.access(folder),
             ["rollback", "factory", path, sum] => self.begin_factory(path, sum),

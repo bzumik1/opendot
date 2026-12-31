@@ -8,6 +8,7 @@ on:
       - "tools/opendot-flasher/**"
       - "tools/usb-flasher/**"
       - "bootctl/src/**"
+      - "docs/web-flasher.md"
       - ".github/workflows/web-flasher.yml"
   pull_request:
     paths: *paths

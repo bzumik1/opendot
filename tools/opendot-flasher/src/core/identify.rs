@@ -262,7 +262,12 @@ fn partitions(plan: &Plan, manifest: &Manifest) -> Check {
     check("partitions", same, detail)
 }
 
-fn data_sha(plan: &Plan, store: &Store, manifest: &Manifest, mtd: u32) -> Outcome<String> {
+pub(super) fn data_sha(
+    plan: &Plan,
+    store: &Store,
+    manifest: &Manifest,
+    mtd: u32,
+) -> Outcome<String> {
     let geometry = Geometry::of(plan);
     let mut hash = bytes::hasher();
     for part in manifest.parts.iter().filter(|part| part.mtd == mtd) {

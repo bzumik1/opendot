@@ -133,17 +133,33 @@ While `serve` runs, Enter in its terminal shows a new link with a fresh code, fo
 | 3. Back up | one click; second copy or a separate "continue with one copy" | reads the whole NAND twice, checks that this Echo is a [known one](#which-echo-is-accepted) and saves seven volumes; the UBI of the Echo is not attached yet |
 | 4. Install | Wi-Fi, one confirmation; unplugs and plugs in (2), (3) and (4) | compares the volumes with the Echo and has it accept the way back, all before the first write; settings, slot B, slot A, proof of every volume, dry run of the new start, both U-Boot copies, proof; then the first start from the flash and its check |
 
-Leave the USB cable connected all the time. While something is written the page says "Do not disconnect anything". Each unplugging is asked for by the page, with a countdown of 10 seconds. The countdown runs only while the Echo is really gone from USB; if it shows up too early, the page asks to unplug it again. An unplugging after an error comes on top of the four.
+Leave the USB cable connected all the time. While something is written the page says "Do not disconnect anything". Each unplugging is asked for by the page, with a countdown of 10 seconds. The countdown runs only while the program sees no flasher and no fastboot of OpenDot on USB; if one shows up too early, the page asks to unplug the Echo again. An Echo that starts its original software in that time cannot be told from one that is off. An unplugging after an error comes on top of the four.
 
 **Wi-Fi is needed.** OpenDot 1.0 does not start without a Wi-Fi profile, so the page asks for it before it writes. The program derives the key of the network from the password on the computer. Only that key goes to the Echo and into the session folder; it still opens this Wi-Fi, so the folder is a secret. A second copy of the backup receives the same Wi-Fi profile and the access keys of the Echo before the installation writes, because without them it could not bring the original software back after the first disk failed. Protect both copies and give them to nobody; the page says so before it copies.
 
 **Proof of the start.** The program makes the login key and the host key of the Echo in advance. After the fourth plugging in it asks the Echo over the home network and compares slot, start reason, record, system, U-Boot and network address with the release. Then it starts slot A once for a trial and sees slot B come back. This takes up to about half an hour, and the key for Home Assistant can be used meanwhile: it is shown when you ask for it. The results are kept apart: "OpenDot is running", "installed, the reserve copy was not checked", "could not verify that OpenDot started", "running, but Home Assistant may not find it" and "could not confirm the return to the normal system". A missing answer never counts as a successful start. While the check of the reserve still runs, the page says so and asks to leave both cables connected; "OpenDot is running" without a remark comes only after it. Until then the page shows the key, but neither the steps for Home Assistant nor the way back.
 
-**Way back.** Once writing has begun, "Return the original software" is offered whenever the program can stop safely, so not while it works. It writes the seven saved volumes and removes the settings of OpenDot. If the Echo has started from its flash since the backup, the whole NAND is first read again into a folder of its own and checked. The program shows that the bytes are back; it does not see Fire OS start.
+**Way back.** Once writing has begun, "Return the original software" is offered whenever the program can stop safely, so not while it works. It writes the seven saved volumes and removes the settings of OpenDot. If the program noticed that the Echo has started from its flash since the backup, the whole NAND is first read again into a folder of its own and checked. The program shows that the bytes are back; it does not see Fire OS start.
 
 If the computer or its disk failed, the second copy can do the same from another computer. Copy its folder to a private place on that computer first, then start `opendot-flasher serve --session FOLDER` with the copied folder. Such a session can only bring the original software back; it never installs.
 
 **After a stop.** The page says in one sentence what happened and offers one next step; the code of the error is under "Details". After an interrupted write it offers "Try again" first and asks not to unplug an Echo that still has power; "The Echo already lost power" asks a second time. A page that lost its link frees the browser for a new link, and a page that another tab replaced says where to go on.
+
+**A missed start before the first write.** If the Echo has accepted the way back and then may have started its original software, the program reads the whole flash once more into a folder of its own and compares it with the backup. The program notices such a start when the flasher does not start in time, or when the program was closed or lost the Echo in between. It does not notice power that came back during the countdown, or an attempt that failed while it waited, when a later attempt in the same wait succeeded. Then nothing is compared here. The seven saved volumes are still compared with the Echo before the first write, the identity is checked when UBI is attached and `userdata` by `access check`, but a change of BL2, `tee*`, `scp_*`, `mcupm_*`, `reserve_*`, `persist` or `misc` stays unseen. What the comparison finds decides. If more than one row fits, the program stops when one of them says so, and otherwise takes the new backup:
+
+| Difference | What the program does |
+|---|---|
+| not certain in the new reading which copy of a block of the volume table, the identity, the firmware of the chip, `misc`, a saved volume or `persist` is valid, or a used block of another volume, `userdata` too, could not be read without errors | stops with `E_BACKUP` (an unreadable block of the identity, `misc`, a loader or the firmware of the chip ends in `E_DEVICE` instead); let the Echo start normally once, then "Try again" reads the flash again. Without a new start of the flasher it judges the same reading again |
+| `misc` does not clearly say that copy A starts first, or holds a command, even if the backup already held the same | stops with `E_DEVICE` |
+| a volume or partition outside the next row, such as `reserve_*`, BL2, the identity or the firmware of the chip | stops with `E_DEVICE`; the first backup stays as it was |
+| a saved volume, `persist` or `misc`, or a `persist` that was not certain in the first backup | the new reading becomes the backup: a new second copy, the way back is accepted again, and one more unplugging is needed |
+| none of these | goes on with the backup and the way back that the Echo accepted |
+
+The comparison leaves out the content of `userdata`, bad blocks and the places of the blocks. The original software may change `persist` at every start; this has not been measured. Each missed start can therefore mean a new backup, a new second copy and a new acceptance, not only one more reading.
+
+The comparison counts only for the start at which it was made. If the Echo loses its power before the next step is saved, it is read and compared again. The program compares with the dump of the first backup, not with the files taken out of it. If one of those files is damaged, the program takes it out of the dump again. If the dump itself is damaged, the program stops with `E_BACKUP` and keeps the session as it is: put the damaged file back from the second copy, or start with a new session folder.
+
+Before the Echo has accepted the way back, a missed start leads to a new backup without a comparison. After the first write a start that the program noticed makes it read and check the whole flash again, as described under "Way back"; after one that it did not notice only the seven saved volumes are compared.
 
 **What does not work after it.** No voice control and no sound yet ([status](../README.md#status)). The simple installation makes no update keys, so later updates need the USB cable.
 
@@ -156,11 +172,11 @@ UBI can keep two copies of one logical block. A damaged erase header can hide th
 - **Simple installation.** If the choice is uncertain, let the Echo start normally once, then choose "Try again". This makes a new backup. Earlier dumps stay on disk, so allow space for each retry. An unreadable block in a volume used for identification or two different volume tables can instead give "This Echo has different software" (`E_DEVICE`).
 - **Expert mode.** If the scans disagree, the installer stops before attaching UBI with `E_UNCERTAIN`. Start again in a new session folder. If both erase headers are valid and the sequence numbers match, the initial scan stops earlier with `E_BASELINE`.
 
-The two-scan comparison excludes `persist` and `userdata`. After attaching UBI, expert mode compares all volumes with the backup before the first installation write. The simple installer compares the seven recovery volumes and checks `userdata` for existing software. That check can remove an unfinished `techo5-linux.new` directory.
+The two-scan comparison excludes `userdata`, and it covers `persist` only after a missed start. After attaching UBI, expert mode compares all volumes with the backup before the first installation write. The simple installer compares the seven recovery volumes and checks `userdata` for existing software with `access check`, which only reads. An unfinished `techo5-linux.new` directory stops it and stays where it is.
 
 **Resuming a simple installation.** The installer checks the backup before making the second copy and when you submit the installation form. This includes a session an older version saved after copying the backup to another disk. If the backup is uncertain, the installer stops before saving the form's access keys or creating a recovery record on that disk. It leaves the existing files in place.
 
-If a backup confirmed the Echo's identity and a file later fails verification, choose "Try again" with the same Echo. The installer records the fingerprint as soon as it confirms the identity. It keeps that fingerprint across restarts even if a whole backup folder disappears. Keep the whole session folder together. If you restore it from another disk, use the backup and session record from the same copy. A replacement backup whose manifest differs from the recorded hash cannot change which Echo the session accepts. Use the same or a newer installer to resume. Older versions cannot open a session containing this safeguard.
+If a backup confirmed the Echo's identity and a file later fails verification, choose "Try again" with the same Echo. After the Echo has accepted the way back this does not help any more, see "A missed start before the first write". The installer records the fingerprint as soon as it confirms the identity. It keeps that fingerprint across restarts even if a whole backup folder disappears. Keep the whole session folder together. If you restore it from another disk, use the backup and session record from the same copy. A replacement backup whose manifest differs from the recorded hash cannot change which Echo the session accepts. Use the same or a newer installer to resume. Older versions cannot open a session containing this safeguard.
 
 An older installer may have saved a fingerprint from an ambiguous identity block. To discard it, the installer needs a record of which backup was rejected and must verify that the identity was ambiguous in every relevant backup. An error naming another volume alone is insufficient. A missing folder can mean that the next backup never started or that a completed backup was lost. When the installer cannot tell, it keeps the fingerprint and refuses a different one (`E_DEVICE`). This can also stop the original Echo if the older installer saved the wrong fingerprint.
 
@@ -205,6 +221,12 @@ An independent review of the hardware risk, with these results from a bench unit
 6. Interrupted writes, restart of the program, loss of cable and power, stale sessions and a wrong unit.
 7. Three cold starts of slot B, the trial of slot A, the return to B by itself and a later cold start of B; kernel, guard, network address, SSH identity, encrypted API, microphones and speaker limits.
 8. The whole installation with its four plug cycles again, with the program as it is distributed.
+
+Known gaps. While one of them is listed here, a unit test refuses any key in `releaseKeys`; the change that closes a gap also removes its line. An empty list does not mean that the eight results above are there.
+
+- **Damaged volume header.** Both scans of the backup skip a block whose second UBI header is damaged, so they agree. The backup then passes although a saved volume can miss a part or hold an older one, and for `boot_*`, `system_*` and `cache` nobody is told. The same holds for a block whose first page could not be read.
+- **Unseen start.** The program does not notice every start of the original software (see "A missed start before the first write"), and then does not read the whole flash again. This is so at every planned unplugging, also after the first write.
+- **Old kit image.** The flasher image in `flasherFits` does not know `opendot-flash access check`. The installation stops before it writes, but only after the whole backup and with a text about a failed write. The old image hash and the old script hash in `flashTools` go away together with the new image.
 
 ### The app for macOS
 
@@ -561,13 +583,14 @@ With `OPENDOT_KIT_DIR` set to the directory `tools/usb-flasher` of the flasher k
 
 ## Tie to the flasher kit
 
-`plan.json` pins SHA-256 values of the kit: `flasherFits`, `flashTools` and `rebootTools`. They belong to the kit of `88c24c19`, built with the kernel of `6d320f7` as [usb-flasher-kit.md](usb-flasher-kit.md) describes. A unit test fails if `opendot-flash.sh` changes without its new value here; the value of the FIT needs a kit build. A new kit build needs its new values there, in one commit with a run of all suites with `OPENDOT_KIT_DIR`; until then the tool refuses the new flasher.
+`plan.json` pins SHA-256 values of the kit: `flasherFits`, `flashTools` and `rebootTools`. The FIT and the second value of `flashTools` belong to the kit of `88c24c19`, built with the kernel of `6d320f7` as [usb-flasher-kit.md](usb-flasher-kit.md) describes. The first value of `flashTools` is the script of this tree with `access check`; no FIT here holds it yet. With the older script the simple installation stops before its first write, so a release needs a new kit build, and then the older values go. A unit test fails if `opendot-flash.sh` changes without its new value here; the value of the FIT needs a kit build. A new kit build needs its new values there, in one commit with a run of all suites with `OPENDOT_KIT_DIR`; until then the tool refuses the new flasher.
 
 This is what the tool uses of that kit beyond plain writes and reads:
 
 | Command | How it is used |
 |---|---|
 | `attach UNIT_SHA256` | with the hash of `idme_nand` from the backup of this session, at every new connection; without a match nothing can be written |
+| `access check` | in the simple installation, before the first write |
 | `baseline FILE` | before the settings are saved, and before the last step of a rollback |
 | `provision STAGE BACKUP_TAR` | its line about the first backup is compared with the session |
 | `write-pair`, `verify-pair` | for a release with a stamped pair, always with both files and both hashes; a repeated `write-pair` skips a copy that already holds its file |
