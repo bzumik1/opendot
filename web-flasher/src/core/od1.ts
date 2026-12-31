@@ -190,6 +190,22 @@ export class Od1 {
     return this.until(`OD1C${mark}.`)
   }
 
+  async probe(): Promise<void> {
+    await this.sync()
+    const mark = nonce()
+    await this.type(`echo OD1P''${mark}.$(command -v nanddump >/dev/null 2>&1 && t=$(command -v opendot-flash) && busybox sha256sum < "$t" | busybox cut -c1-64)`)
+    if (!plan.flashTools.includes((await this.until(`OD1P${mark}.`)).slice(0, 64))) {
+      throw new Stop('E_TOOL', 'What answers on the cable is not the installer system that this program knows.')
+    }
+  }
+
+  async logHolds(text: string): Promise<boolean> {
+    if (!/^[A-Za-z0-9 ,]+$/.test(text)) throw new Stop('E_ARGS', 'A command holds an unexpected character.')
+    const mark = nonce()
+    await this.type(`echo OD1W''${mark}.$(dmesg 2>/dev/null | busybox grep -c '${text}')`)
+    return decimal((await this.until(`OD1W${mark}.`)).trim()) > 0
+  }
+
   async start(): Promise<Hello> {
     await this.sync()
     await this.ack('busybox stty sane -echo; busybox stty echo')

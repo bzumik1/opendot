@@ -1,0 +1,111 @@
+import { describe, expect, test, vi } from 'vitest'
+import { SYSTEM } from '../../src/core/package'
+import { bytesSource } from '../../src/core/store'
+import { noise } from '../../testkit/archive'
+import { knownEcho } from '../../testkit/known-echo'
+import { softUnit } from '../../testkit/soft-unit'
+import { codeOf, CONFIRM, webRig, WIFI, type Options } from '../../testkit/web-rig'
+
+vi.mock('@noble/hashes/sha2.js', () => import('../../testkit/fast-sha'))
+vi.mock('../../shared/plan.json', async (original) => (await import('../../testkit/small-plan')).small(await original(), { cache: 2 }))
+
+const echo = knownEcho()
+const CHECK = { go: 'check', confirm: CONFIRM } as const
+
+const rigWith = (options: Options = {}) => {
+  const unit = softUnit(echo)
+  return { ...webRig(unit, options), unit }
+}
+
+describe('the straight path', () => {
+  test.each(['countin', 'dialog'] as const)('goes from the first contact to the report of the reserve system, way %s', async (way) => {
+    const r = rigWith({ way })
+    await r.install()
+    expect(r.simple()).toMatchObject({ screen: 'done', problem: null, result: { started: true, reserve: 'checked', name: expect.stringMatching(/^opendot-[0-9a-f]{6}$/) } })
+    expect(r.person.seen).toEqual([
+      ...['connect', 'backed-up', 'checked', 'start'].flatMap((why) => [`plug/${why}/unplug`, `plug/${why}/wait`, `plug/${why}/replug`, 'working']),
+      'done',
+    ])
+    expect(r.unit.commands.filter((line) => line.startsWith('write')).map((line) => line.split(' ').slice(0, 2).join(' '))).toEqual([
+      'write system_b', 'write boot_b', 'write cache', 'write system_a', 'write boot_a', 'write cache', 'write-pair /run/od1/files/uboot_a.fit',
+    ])
+    expect(await codeOf(r.go({ go: 'backup' }))).toBe('E_STATE')
+  })
+})
+
+describe('before the first contact', () => {
+  test('a page without a key to check a release does nothing at all', async () => {
+    const r = rigWith({ keys: [] })
+    for (const wanted of [CHECK, { go: 'allow' }, { go: 'unplugged' }, { go: 'backup' }, { go: 'install', ...WIFI }, { go: 'save' }, { go: 'retry' }] as const) {
+      expect(await codeOf(r.act(wanted))).toBe('E_RELEASE')
+    }
+    expect(r.simple()).toMatchObject({ screen: 'check', release: { state: 'none' } })
+    expect(r.world.log).toEqual([])
+  })
+
+  test('every point has to be confirmed on the page that is shown', async () => {
+    const r = rigWith()
+    expect(await codeOf(r.act({ go: 'check', confirm: ['unit'] }))).toBe('E_CONFIRM')
+    expect(await codeOf(r.client.act({ type: 'simple', rev: 999, do: CHECK }))).toBe('E_STATE')
+    expect(await codeOf(r.act({ go: 'backup' }))).toBe('E_STATE')
+    expect(r.simple()).toMatchObject({ screen: 'check', problem: { code: 'E_STATE' } })
+    expect(r.world.log).toEqual([])
+  })
+
+  test('a refused release stops the first contact and can be tried again', async () => {
+    let good = false
+    const r = rigWith({ release: (files) => (good ? files : Promise.reject(Object.assign(new Error('another key')))) })
+    expect(await codeOf(r.act(CHECK))).not.toBe('passed')
+    expect(r.simple()).toMatchObject({ screen: 'check', release: { state: 'refused' } })
+    good = true
+    await r.act({ go: 'retry' })
+    expect(r.simple()).toMatchObject({ screen: 'check', problem: null, release: { state: 'ready' } })
+    expect(r.world.log).toEqual([])
+  })
+
+  test.each(['writing', 'written'] as const)('an earlier installation with the note %s is not started again', async (note) => {
+    const r = rigWith({ note })
+    expect(await codeOf(r.act(CHECK))).toBe('E_SESSION')
+    expect(r.simple().screen).toBe('check')
+    expect(r.world.log).toEqual([])
+  })
+})
+
+describe('the forms on the way', () => {
+  test('a wrong Wi-Fi password and a wrong file are asked for again, and nothing opens the flash', async () => {
+    const r = rigWith()
+    await r.act(CHECK)
+    expect(r.simple().screen).toBe('backup')
+    await r.act({ go: 'backup' })
+    expect(await codeOf(r.act({ go: 'install', ssid: WIFI.ssid, password: 'short' }))).toBe('E_KEYS')
+    expect(r.simple()).toMatchObject({ screen: 'install', problem: { code: 'E_KEYS' } })
+    await r.act({ go: 'install', ...WIFI })
+    expect(r.simple()).toMatchObject({ screen: 'second', web: { file: 'save' }, untouched: true })
+    expect(await codeOf(r.show(new Blob(['x'])))).toBe('E_STATE')
+    await r.act({ go: 'save' })
+    expect(await codeOf(r.show(new Blob(['another file'])))).toBe('E_FILE')
+    expect(r.simple()).toMatchObject({ screen: 'second', web: { file: 'show' }, problem: { code: 'E_FILE' }, untouched: true })
+    expect(r.unit.commands).toEqual([])
+  })
+
+  test('closing the page ends the waiting', async () => {
+    const r = rigWith()
+    r.person.cuts = false
+    const work = codeOf(r.go(CHECK))
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(r.simple().screen).toBe('plug')
+    await r.client.close()
+    expect(await work).toBe('E_STATE')
+  })
+})
+
+test('a file of the release that changed after the backup was made is not written', async () => {
+  const unit = softUnit(echo)
+  const changed = (role: string): boolean => role === SYSTEM && unit.commands.some((line) => line.startsWith('baseline '))
+  const r = webRig(unit, {
+    release: (files) => ({ ...files, open: async (role) => (changed(role) ? bytesSource(noise(8192, 77)) : files.open(role)) }),
+  })
+  expect(await codeOf(r.install())).toBe('E_HASH')
+  expect(r.simple().screen).toBe('stopped')
+  expect(unit.commands.at(-1)).toMatch(/^baseline /)
+})

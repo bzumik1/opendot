@@ -1,0 +1,166 @@
+import { describe, expect, test, vi } from 'vitest'
+import { text } from '../../src/core/bytes'
+import type { SoftUnit } from '../../testkit/soft-unit'
+import { knownEcho, SAYS, type Job } from '../../testkit/known-echo'
+import type { LoaderModel } from '../../testkit/soft-loader'
+import { softUnit } from '../../testkit/soft-unit'
+import { codeOf, webRig, type WebRig } from '../../testkit/web-rig'
+
+vi.mock('@noble/hashes/sha2.js', () => import('../../testkit/fast-sha'))
+vi.mock('../../shared/plan.json', async (original) => (await import('../../testkit/small-plan')).small(await original(), { cache: 2 }))
+
+const echo = knownEcho()
+
+const refused = (): Job => ({ code: 1, lines: [`${SAYS}REFUSED: no`] })
+const silent = (): Job => ({ code: 0, lines: [] })
+const guarded = ({ code, lines }: Job): Job => ({ code, lines: lines.map((line) => line.replace('ro_mode 0', 'ro_mode 1')) })
+
+const stops = async (change: (unit: SoftUnit, rig: WebRig) => void, code: string, kind: string) => {
+  const unit = softUnit(echo)
+  const r = webRig(unit)
+  change(unit, r)
+  expect(await codeOf(r.install())).toBe(code)
+  expect(r.simple()).toMatchObject({ screen: 'stopped', problem: { code, kind }, canRestore: false })
+  const sent = unit.commands.length
+  for (const wanted of [{ go: 'retry' }, { go: 'backup' }, { go: 'save' }] as const) expect(await codeOf(r.act(wanted))).toBe('E_STATE')
+  expect(unit.commands).toHaveLength(sent)
+  return { unit, r }
+}
+
+const WRONG: [command: string, time: number, answer: (job: Job) => Job, code: string, kind: string][] = [
+  ['attach', 1, refused, 'E_FLASH', 'retry'],
+  ['status', 1, guarded, 'E_FLASHSTATE', 'retry'],
+  ['verify system_a', 1, silent, 'E_FLASHSTATE', 'retry'],
+  ['rollback factory', 1, silent, 'E_FLASH', 'retry'],
+  ['detach', 1, refused, 'E_FLASH', 'retry'],
+  ['attach', 2, refused, 'E_FLASH', 'retry'],
+  ['verify uboot_b', 2, silent, 'E_FLASHSTATE', 'retry'],
+  ['access undo', 1, silent, 'E_DEVICE', 'help'],
+  ['access /run', 1, silent, 'E_FLASH', 'restore'],
+  ['provision', 1, silent, 'E_FLASH', 'restore'],
+  ['baseline', 1, refused, 'E_FLASH', 'restore'],
+  ['write system_b', 1, silent, 'E_FLASH', 'restore'],
+  ['write boot_b', 1, silent, 'E_FLASH', 'restore'],
+  ['write cache', 1, silent, 'E_FLASH', 'restore'],
+  ['write system_a', 1, silent, 'E_FLASH', 'restore'],
+  ['write boot_a', 1, silent, 'E_FLASH', 'restore'],
+  ['write cache', 2, silent, 'E_FLASH', 'restore'],
+  ['verify boot_a', 3, silent, 'E_FLASHSTATE', 'restore'],
+  ['detach', 2, refused, 'E_FLASH', 'restore'],
+  ['attach', 3, refused, 'E_FLASH', 'restore'],
+  ['verify cache', 4, silent, 'E_FLASHSTATE', 'restore'],
+  ['write-pair', 1, silent, 'E_FLASH', 'restore'],
+  ['verify-pair', 1, silent, 'E_FLASH', 'restore'],
+  ['detach', 3, refused, 'E_FLASH', 'restore'],
+]
+
+describe('a wrong answer is the last thing that happens', () => {
+  test.each(WRONG)('%s, time %i', async (command, time, answer, code, kind) => {
+    let seen = 0
+    const { unit } = await stops((soft) => {
+      soft.faults.wrong = (job, args) => (args.join(' ').startsWith(command) && ++seen === time ? answer(job) : job)
+    }, code, kind)
+    expect(seen).toBe(time)
+    expect(unit.commands.at(-1)?.startsWith(command)).toBe(true)
+  })
+})
+
+const atPlug = (r: WebRig, why: string, phase: string, run: () => void): void => {
+  let done = false
+  r.client.subscribe(() => {
+    const { plug } = r.simple()
+    if (done || plug?.why !== why || plug.phase !== phase) return
+    done = true
+    queueMicrotask(run)
+  })
+}
+
+const loaderAt = (r: WebRig, time: number, change: Partial<LoaderModel>): void => {
+  r.world.answers.loader = (model, count) => {
+    if (count === time) Object.assign(model, change)
+  }
+}
+
+describe('a start that is not the planned one', () => {
+  test('the power is never cut', async () => {
+    const { unit } = await stops((_, r) => atPlug(r, 'backed-up', 'unplug', () => (r.person.cuts = false)), 'E_POWER', 'plug')
+    expect(unit.commands.at(-1)).toBe('detach')
+  })
+
+  test('the power comes back in the countdown', async () => {
+    const { unit } = await stops((_, r) => atPlug(r, 'backed-up', 'wait', () => r.world.give()), 'E_POWER', 'plug')
+    expect(unit.commands.at(-1)).toBe('detach')
+  })
+
+  test.each(['backed-up', 'checked'])('the Echo is not seen after the power returned, plug %s', async (why) => {
+    const { unit } = await stops((_, r) => atPlug(r, why, 'wait', () => (r.person.plugs = false)), 'E_BL2', 'plug')
+    expect(unit.commands.at(-1)).toBe('detach')
+  })
+
+  test('the Echo does not come back after the planned restart', async () => {
+    const { unit } = await stops((soft, r) => (soft.faults.reboot = () => void r.clock.advance(60000)), 'E_BL2', 'plug')
+    expect(unit.commands.at(-1)).toBe('detach')
+  })
+
+  test('the loader had already worked with the flash', async () => {
+    const { unit } = await stops((_, r) => loaderAt(r, 1, { nand: 'read' }), 'E_POWER', 'plug')
+    expect(unit.commands).toEqual([])
+  })
+
+  test('the loader is still the one of the last start', async () => {
+    const boot = 'ab'.repeat(16)
+    const { unit } = await stops((_, r) => {
+      r.world.answers.loader = (model) => void (model.boot = boot)
+    }, 'E_POWER', 'plug')
+    expect(unit.commands.at(-1)).toBe('detach')
+  })
+
+  test.each([2, 4])('another Echo is connected at start %i', async (time) => {
+    const { unit } = await stops((soft, r) => {
+      r.world.answers.loader = (_, count) => {
+        if (count === time) soft.state.unit = 'f'.repeat(64)
+      }
+    }, 'E_DEVICE', 'help')
+    expect(unit.commands.at(-1)).toMatch(/^attach /)
+  })
+})
+
+describe('an installer system that is not the known one', () => {
+  test('another tool on the cable gets no helper', async () => {
+    let sent = ''
+    const { unit } = await stops((soft, r) => {
+      soft.faults.tool = '0'.repeat(64)
+      r.world.answers.installer = (port) => ({
+        ...port,
+        send: (data, ready) => {
+          sent += text(data)
+          return port.send(data, ready)
+        },
+      })
+    }, 'E_TOOL', 'plug')
+    expect(sent).toContain('OD1P')
+    expect(sent).not.toContain('od1.sh')
+    expect(unit.commands).toEqual([])
+  })
+
+  test('without its watchdog the flash is not even read', async () => {
+    const { unit } = await stops((soft) => (soft.faults.log = 'another line'), 'E_DEVICE', 'help')
+    expect(unit.commands).toEqual([])
+  })
+
+  test('without its write guard the flash is not even read', async () => {
+    const { unit } = await stops((soft) => (soft.faults.flags = '0x800'), 'E_DEVICE', 'help')
+    expect(unit.commands).toEqual([])
+  })
+})
+
+test('a dry run that chooses the other slot keeps the loaders as they are', async () => {
+  const { unit } = await stops((_, r) => loaderAt(r, 3, { dryRun: () => 'slot=a,act=BOOT,rec=2,fit=ok,fc=0' }), 'E_DRYRUN', 'restore')
+  expect(unit.commands.at(-1)).toBe('detach')
+  expect(unit.commands.some((line) => line.startsWith('write-pair'))).toBe(false)
+})
+
+test('without the click for the permission nothing goes on', async () => {
+  const { unit } = await stops((_, r) => (r.person.allows = false), 'E_BL2', 'plug')
+  expect(unit.commands).toEqual([])
+})
