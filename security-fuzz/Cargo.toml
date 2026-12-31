@@ -40,12 +40,13 @@ sha1 = { version = "0.11.0", default-features = false }
 sha2 = { version = "0.11.3", default-features = false }
 snow = { version = "0.10.3", default-features = false, features = ["std", "use-chacha20poly1305", "use-sha2", "use-curve25519", "use-getrandom"] }
 wake-word = { path = "../wake-word" }
+webpki-roots = "1.0.12"
 
 [dev-dependencies]
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(opendot_aloop)', 'cfg(opendot_ul9)', 'cfg(opendot_maintenance)', 'cfg(feature, values("weekly-lab", "simulated-voice-input", "ul9-button", "ul9-improv", "ul9-ring", "panel-ring", "satellite", "satellite-ring", "ul9-input", "improv-store", "cannoli-read-only", "cannoli-install", "lab-install", "trial-reach"))'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(opendot_aloop)', 'cfg(opendot_ul9)', 'cfg(opendot_maintenance)', 'cfg(opendot_test_authority)', 'cfg(feature, values("weekly-lab", "simulated-voice-input", "ul9-button", "ul9-improv", "ul9-ring", "panel-ring", "satellite", "satellite-ring", "ul9-input", "improv-store", "cannoli-read-only", "cannoli-install", "lab-install", "trial-reach"))'] }
 
 [profile.dev]
 opt-level = 2

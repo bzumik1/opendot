@@ -86,7 +86,7 @@ Lab binaries that never leave the machine are not distributed, so they are not a
 
 ## Licences in the repository
 
-[LICENSES/](../LICENSES) has the text for every identifier used in a file, in `REUSE.toml` or in a `Cargo.toml`, taken from the [SPDX list](https://github.com/spdx/license-list-data) 3.27.0. `tools/check-repo.py` fails when one is missing. The texts there show which licences occur; [LICENSE-MIT](../LICENSE-MIT) and [LICENSE-APACHE](../LICENSE-APACHE) are the ones that license OpenDot's own code.
+[LICENSES/](../LICENSES) has the text for every identifier used in a file, in `REUSE.toml` or in a `Cargo.toml`, taken from the [SPDX list](https://github.com/spdx/license-list-data) 3.27.0. `tools/check-repo.py` fails when one is missing. The texts there show which licences occur; [LICENSE-MIT](../LICENSE-MIT) and [LICENSE-APACHE](../LICENSE-APACHE) are the ones that license OpenDot's own code. [CDLA-Permissive-2.0](../LICENSES/CDLA-Permissive-2.0.txt) is there for the certificate list in the agent and is an unchanged copy of the file in the package `webpki-roots` 1.0.12.
 
 ### Own crates
 
@@ -150,9 +150,9 @@ Outside the crates, `custom_components/`, the scripts in `tools/`, the init scri
 
 ### Registry crates
 
-The repository has 15 lock files with 207 packages from crates.io. [`tools/supply-chain/crate-licenses.json`](../tools/supply-chain/crate-licenses.json) lists every one with its licence and its use, and [reproducible-sbom.md](reproducible-sbom.md) describes how that table is made and checked. All declare a licence, and none is under the GPL or LGPL without another choice. One is under the MPL without another choice: `serialport` 4.10.1 (MPL-2.0) in `tools/opendot-flasher`, a program for the owner's computer. It is not in the image. Whoever publishes a binary of that program has to say where the source of `serialport` is.
+The repository has 15 lock files with 208 packages from crates.io. [`tools/supply-chain/crate-licenses.json`](../tools/supply-chain/crate-licenses.json) lists every one with its licence and its use, and [reproducible-sbom.md](reproducible-sbom.md) describes how that table is made and checked. All declare a licence, and none is under the GPL or LGPL without another choice. One is under the MPL without another choice: `serialport` 4.10.1 (MPL-2.0) in `tools/opendot-flasher`, a program for the owner's computer. It is not in the image. Whoever publishes a binary of that program has to say where the source of `serialport` is.
 
-The table below covers the crates of the root workspace, `bootctl-ubi` and its lab programs: 90 packages. "Linked into" was read with `cargo tree --target aarch64-unknown-linux-musl -e normal`: "agent" means every agent, "HTTPS" the feature `announce-https`, "Improv" `ul9-improv` and `ul9-ring`, and "observer" the read-only boot observer. The rest serve builds, tests, the update controller or other systems.
+The table below covers the crates of the root workspace, `bootctl-ubi` and its lab programs: 91 packages. "Linked into" was read with `cargo tree --target aarch64-unknown-linux-musl -e normal`: "agent" means every agent, "HTTPS" the feature `announce-https`, "Improv" `ul9-improv` and `ul9-ring`, and "observer" the read-only boot observer. The rest serve builds, tests, the update controller or other systems.
 
 | Licence | Linked into | Packages |
 |---|---|---|
@@ -166,6 +166,7 @@ The table below covers the crates of the root workspace, `bootctl-ubi` and its l
 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | build, test or other target | wasi 0.11.1+wasi-snapshot-preview1 |
 | BSD-3-Clause | agent, observer | curve25519-dalek 5.1.0, subtle 2.6.1 |
 | BSD-3-Clause | observer | ed25519-dalek 3.0.0 |
+| CDLA-Permissive-2.0 | HTTPS | webpki-roots 1.0.12 |
 | CC0-1.0 OR Apache-2.0 OR Apache-2.0 WITH LLVM-exception | build, test or other target | blake3 1.8.9 |
 | CC0-1.0 OR MIT-0 OR Apache-2.0 | build, test or other target | constant_time_eq 0.6.2 |
 | ISC | HTTPS | rustls-webpki 0.103.17 |
@@ -183,6 +184,7 @@ Three points to know:
 
 - `ring` is the only package in an agent that forces Apache-2.0 on the binary. Its ISC part needs its own notice.
 - `unicode-ident` adds Unicode-3.0, but only the compiler uses it.
+- `webpki-roots` is the list of Mozilla's public certificate authorities and is under a data licence, CDLA-Permissive-2.0, which asks that its text goes with the data. The image notices and [LICENSES/](../LICENSES/CDLA-Permissive-2.0.txt) hold it. The supply-chain policy accepts it as an exception for version 1.0.12 of this one package only and does not allow the licence in general: another version, or another package under it, is an open finding until it has been reviewed. [Which certificates are trusted](announcements.md#which-certificates-are-trusted) says when the list is used.
 - The notices for the agent and the observer come from the packages that Cargo really compiled ([agent-notices.md](agent-notices.md)), not from this table.
 
 `tools/accel` and `tools/player-loop` have only `libc`, and `tools/room-temp`, `tools/micprobe` and `tools/acoustic-emi-diag` have no registry package (the tests of `tools/room-temp` bring `libc`). To make the table again, run `cargo metadata --locked --format-version 1` in the root, `bootctl-ubi`, `bootctl-ubi/pair`, `tools/accel`, `tools/room-temp`, `tools/micprobe` and `tools/player-loop`, and read `name`, `version` and `license`. [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) can refuse a new licence in CI.

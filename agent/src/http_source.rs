@@ -3,6 +3,7 @@ use crate::output::Order;
 use crate::{
     https_source::{Fault, Identity, Pin, Site, Stream, Trust},
     session_time::Missing,
+    way::Watch,
 };
 use std::{
     io::{self, ErrorKind, Read, Write},
@@ -15,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const MAX_URL_BYTES: usize = 2048;
+pub(crate) const MAX_URL_BYTES: usize = 2048;
 const MAX_HEAD_BYTES: usize = 8 * 1024;
 const MAX_CHUNK_LINE_BYTES: usize = 256;
 const READ_SLICE: Duration = Duration::from_millis(50);
@@ -38,6 +39,8 @@ pub struct Origin {
     foreign: bool,
     #[cfg(feature = "announce-https")]
     identity: Option<Identity>,
+    #[cfg(feature = "announce-https")]
+    watch: Option<Watch>,
 }
 
 const MAX_MEDIA_ORIGINS: usize = 4;
@@ -70,6 +73,8 @@ impl MediaOrigin {
             foreign: true,
             #[cfg(feature = "announce-https")]
             identity: None,
+            #[cfg(feature = "announce-https")]
+            watch: None,
         }))
     }
 
@@ -117,6 +122,8 @@ impl Origin {
             foreign: false,
             #[cfg(feature = "announce-https")]
             identity: None,
+            #[cfg(feature = "announce-https")]
+            watch: None,
         })
     }
 
@@ -130,23 +137,31 @@ impl Origin {
             prefix: site.prefix().to_string(),
             foreign: false,
             identity: Some(identity),
+            watch: None,
         })
     }
 
+    #[cfg(feature = "announce-https")]
+    pub fn learned(
+        addr: SocketAddr,
+        authority: &str,
+        prefix: &str,
+        identity: Identity,
+        watch: Watch,
+    ) -> Self {
+        Self {
+            scheme: "https://",
+            addr,
+            host: authority.to_string(),
+            prefix: prefix.to_string(),
+            foreign: false,
+            identity: Some(identity),
+            watch: Some(watch),
+        }
+    }
+
     pub fn admit<'a>(&self, url: &'a str) -> Result<&'a str, Refusal> {
-        if url.len() > MAX_URL_BYTES || url.bytes().any(|b| !(0x21..0x7f).contains(&b)) {
-            return Err(Refusal::NotApproved);
-        }
-        let (host, target) = split_url(url, self.scheme).ok_or(Refusal::NotApproved)?;
-        let path = target.split(['?', '#']).next().unwrap_or_default();
-        if host != self.host
-            || target.contains('#')
-            || !path.starts_with(&self.prefix)
-            || !clean_path(path)
-        {
-            return Err(Refusal::NotApproved);
-        }
-        Ok(target)
+        under(url, self.scheme, &self.host, &self.prefix).ok_or(Refusal::NotApproved)
     }
 
     pub fn addr(&self) -> SocketAddr {
@@ -162,10 +177,38 @@ impl Origin {
     }
 }
 
+pub fn under<'a>(url: &'a str, scheme: &str, host: &str, prefix: &str) -> Option<&'a str> {
+    if url.len() > MAX_URL_BYTES || url.bytes().any(|b| !(0x21..0x7f).contains(&b)) {
+        return None;
+    }
+    let (named, target) = split_url(url, scheme)?;
+    let path = target.split(['?', '#']).next().unwrap_or_default();
+    let inside = path.starts_with(prefix) && clean_path(path);
+    (named == host && !target.contains('#') && inside).then_some(target)
+}
+
 pub fn split_url<'a>(text: &'a str, scheme: &str) -> Option<(&'a str, &'a str)> {
     let rest = text.strip_prefix(scheme)?;
     let (host, path) = rest.split_at(rest.find('/')?);
     (!host.contains('@')).then_some((host, path))
+}
+
+pub fn plain_to_another_machine(url: &str) -> bool {
+    let Some(rest) = url
+        .get(..PLAIN.len())
+        .filter(|scheme| scheme.eq_ignore_ascii_case(PLAIN))
+        .map(|_| &url[PLAIN.len()..])
+    else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority.rsplit('@').next().unwrap_or_default();
+    let name = match host.strip_prefix('[') {
+        Some(inner) => inner.split(']').next().unwrap_or_default(),
+        None => host.split(':').next().unwrap_or_default(),
+    };
+    !(name.eq_ignore_ascii_case("localhost")
+        || name.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback()))
 }
 
 fn literal(host: &str) -> Option<SocketAddr> {
@@ -211,6 +254,8 @@ pub enum Refusal {
     Cancelled,
     Io,
     #[cfg(feature = "announce-https")]
+    Disconnected,
+    #[cfg(feature = "announce-https")]
     Tls(Fault),
 }
 
@@ -227,8 +272,15 @@ impl Refusal {
             Self::Cancelled => "cancelled".into(),
             Self::Io => "connection failed".into(),
             #[cfg(feature = "announce-https")]
+            Self::Disconnected => "Home Assistant is not connected".into(),
+            #[cfg(feature = "announce-https")]
             Self::Tls(fault) => fault.describe().into(),
         }
+    }
+
+    #[cfg(feature = "announce-https")]
+    pub fn of_the_way(self) -> bool {
+        matches!(self, Self::Connect | Self::Io | Self::Tls(_))
     }
 
     pub fn from_io(error: &io::Error) -> Self {
@@ -303,9 +355,13 @@ impl Transport {
     ) -> Result<Self, Refusal> {
         #[cfg(feature = "announce-https")]
         if let Some(identity) = &origin.identity {
-            let clock = order.clock.as_ref().ok_or(Fault::NoTime)?;
+            let attended = origin.watch.as_ref().and_then(Watch::clock);
+            let clock = attended
+                .or_else(|| order.clock.clone())
+                .ok_or(Fault::NoTime)?;
             let sample = clock.sample(cancel).map_err(|missing| match missing {
                 Missing::Cancelled => Refusal::Cancelled,
+                Missing::Unanswered if clock.is_closed() => Refusal::Disconnected,
                 Missing::Unanswered => Fault::NoTime.into(),
                 Missing::Invalid => Fault::BadTime.into(),
             })?;
@@ -450,6 +506,8 @@ enum Framing {
 pub struct Body {
     wire: Wire,
     framing: Framing,
+    #[cfg(feature = "announce-https")]
+    watch: Option<Watch>,
     pub responded: Instant,
 }
 
@@ -464,6 +522,13 @@ impl Body {
         self.wire.stall = Duration::MAX;
         self.wire.deadline = Some(limit);
         self.wire.deadline_kind = late;
+    }
+
+    pub fn delivered(&self) {
+        #[cfg(feature = "announce-https")]
+        if let Some(watch) = &self.watch {
+            watch.delivered();
+        }
     }
 
     pub fn capacity(&self) -> usize {
@@ -497,6 +562,19 @@ impl Body {
 
 impl Read for Body {
     fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let read = self.framed(out);
+        #[cfg(feature = "announce-https")]
+        if let (Err(error), Some(watch)) = (&read, &self.watch)
+            && !self.wire.cancel.load(Ordering::SeqCst)
+        {
+            watch.report(Refusal::from_io(error), true);
+        }
+        read
+    }
+}
+
+impl Body {
+    fn framed(&mut self, out: &mut [u8]) -> io::Result<usize> {
         match &mut self.framing {
             Framing::Close => self.wire.read(out),
             Framing::Length(left) => {
@@ -551,6 +629,21 @@ pub fn fetch(
     cancel: Arc<AtomicBool>,
     order: &Order,
 ) -> Result<Body, Refusal> {
+    let body = request(origin, target, limits, cancel, order);
+    #[cfg(feature = "announce-https")]
+    if let (Err(refusal), Some(watch)) = (&body, &origin.watch) {
+        watch.report(*refusal, false);
+    }
+    body
+}
+
+fn request(
+    origin: &Origin,
+    target: &str,
+    limits: Limits,
+    cancel: Arc<AtomicBool>,
+    order: &Order,
+) -> Result<Body, Refusal> {
     let mut started = Instant::now();
     let mut stream = Transport::open(origin, limits, &cancel, order)?;
     if origin.secured() {
@@ -580,6 +673,8 @@ pub fn fetch(
     Ok(Body {
         wire,
         framing,
+        #[cfg(feature = "announce-https")]
+        watch: origin.watch.clone(),
         responded: Instant::now(),
     })
 }
@@ -796,6 +891,31 @@ pub mod tests {
         sync::mpsc,
         thread::{self, JoinHandle},
     };
+
+    #[test]
+    fn only_plain_http_to_another_machine_counts_as_without_https() {
+        for url in [
+            "http://192.0.2.7:8123/api/tts_proxy/x.wav",
+            "HTTP://ha.example/x.wav",
+            "http://[2001:db8::1]:8123/x.wav",
+            "http://user@192.0.2.7/x.wav",
+            "http://localhost.example/x.wav",
+            "http://127.0.0.1@192.0.2.7/x.wav",
+        ] {
+            assert!(plain_to_another_machine(url), "{url}");
+        }
+        for url in [
+            "http://127.0.0.1:8123/x.wav",
+            "http://localhost/x.wav",
+            "http://[::1]:8123/x.wav",
+            "https://192.0.2.7/x.wav",
+            "media-source://media_source/local/x.wav",
+            "http:/x",
+            "",
+        ] {
+            assert!(!plain_to_another_machine(url), "{url}");
+        }
+    }
 
     pub struct Script {
         pub addr: SocketAddr,

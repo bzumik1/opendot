@@ -1,7 +1,7 @@
 use super::{Attenuated, Device, Player, STOPPING, Shared, State, Target, failed, output_failed};
 use crate::{
     http_source::{self, Limits, MediaOrigin, Refusal},
-    output::{Activity, Order, Transport},
+    output::{Activity, Notice, Order, Transport},
     pcm::{Format, SAMPLE_BYTES, Sink},
     wav::{BLOCK_BYTES, DecodeError, Decoder},
 };
@@ -9,7 +9,7 @@ use std::{
     collections::VecDeque,
     io::Read,
     sync::{
-        Arc, MutexGuard, PoisonError, TryLockError,
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError, TryLockError,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
     },
@@ -64,6 +64,15 @@ struct Entry {
     target: Target,
     order: Order,
     repeatable: bool,
+    unreached: Arc<Mutex<Option<Notice>>>,
+}
+
+impl Entry {
+    fn noticed(&self) -> MutexGuard<'_, Option<Notice>> {
+        self.unreached
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 struct Session {
@@ -114,7 +123,9 @@ impl Player {
         if url.len() > MAX_URL_BYTES {
             return Err("the URL is too long".into());
         }
-        let entry = self.admit_media(url, order)?;
+        let entry = self
+            .admit_media(url, order)
+            .inspect_err(|_| self.report_refused(url))?;
         let mut handles = self.shared.handles();
         super::reap(&mut handles, &self.shared);
         let mut state = self.shared.lock();
@@ -162,12 +173,10 @@ impl Player {
         for origin in &self.desk.origins {
             if let Ok(path) = origin.origin().admit(url) {
                 return Ok(Entry {
-                    target: Target {
-                        origin: origin.origin().clone(),
-                        path: path.to_string(),
-                    },
+                    target: Target::ready(origin.origin(), path),
                     order,
                     repeatable: false,
+                    unreached: Arc::default(),
                 });
             }
         }
@@ -175,6 +184,7 @@ impl Player {
             target: self.admit(url)?,
             order,
             repeatable: true,
+            unreached: Arc::default(),
         })
     }
 
@@ -271,18 +281,34 @@ impl Reader {
         let _ = self.sender.send(last);
     }
 
+    fn unreached(&self, notice: Option<Notice>) {
+        if !self.cancel.load(Ordering::SeqCst) {
+            *self.entry.noticed() = notice;
+        }
+    }
+
     fn read(&self) -> Result<(), String> {
+        let address = self
+            .entry
+            .target
+            .resolve(&self.cancel, &OnceLock::new())
+            .inspect_err(|_| self.unreached(self.entry.target.missing()))?;
         let started = Instant::now();
         let limits = self.desk.limits;
         let late = started + limits.response;
         let mut body = http_source::fetch(
-            &self.entry.target.origin,
-            &self.entry.target.path,
+            &address.origin,
+            &address.path,
             limits,
             Arc::clone(&self.cancel),
             &self.entry.order,
         )
-        .map_err(Refusal::describe)?;
+        .map_err(|refusal| {
+            if address.lost(refusal) {
+                self.unreached(Some(Notice::NoHttps));
+            }
+            refusal.describe()
+        })?;
         body.within(late, Refusal::ResponseTimeout);
         let mut decoder = Decoder::open(body).map_err(failed)?;
         let format = decoder.format();
@@ -311,6 +337,9 @@ impl Reader {
                 return Ok(());
             }
             if let Some(last) = last {
+                if last.is_ok() {
+                    decoder.source().delivered();
+                }
                 return last;
             }
             if started.elapsed() >= self.desk.pace.lifetime {
@@ -452,7 +481,7 @@ impl Item {
     }
 }
 
-fn shape(piece: &mut [u8], frame: usize, gain: impl Fn(u64) -> u64, total: u64) {
+pub(super) fn shape(piece: &mut [u8], frame: usize, gain: impl Fn(u64) -> u64, total: u64) {
     for (index, frame) in piece.chunks_exact_mut(frame).enumerate() {
         let gain = gain(index as u64) as i64;
         for sample in frame.as_chunks_mut::<SAMPLE_BYTES>().0 {
@@ -529,6 +558,9 @@ impl Runner {
                 }
                 Ending::Failed(reason) => {
                     eprintln!("media: ended (failed: {reason})");
+                    if let Some(notice) = entry.noticed().take() {
+                        self.shared.unplayed(notice);
+                    }
                     self.failed(state, &cancel);
                 }
                 Ending::Broken => {
@@ -744,6 +776,9 @@ impl Runner {
                 continue;
             }
             if !open {
+                if item.frames == 0 {
+                    self.shared.output.set_notice(Notice::None);
+                }
                 sink.begin(item.format);
                 open = true;
             }

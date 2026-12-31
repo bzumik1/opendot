@@ -82,6 +82,7 @@ HTTPS = {
     "rustls-webpki 0.103.17": ("LICENSE",),
     "shlex 2.0.1": DUAL,
     "untrusted 0.9.0": ("LICENSE.txt",),
+    "webpki-roots 1.0.12": ("LICENSE",),
     "zeroize 1.9.2": DUAL,
 }
 OBSERVER = {

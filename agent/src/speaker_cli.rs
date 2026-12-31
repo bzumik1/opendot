@@ -149,7 +149,7 @@ pub fn parse(tail: &[OsString]) -> Result<Option<Setup>, String> {
         }
     }
     #[cfg(feature = "announce-https")]
-    sources.extend(secure.sources()?);
+    sources.extend(secure.sources(false)?);
     if sources.is_empty() {
         return Err("--output speaker needs --announce-source".into());
     }

@@ -3,7 +3,7 @@ use crate::{
     ceiling::{Ceiling, PEAK},
     dl2::Dl2,
     http_source::tests::{origin, quick, read_request},
-    output::{Level, Output, Playback},
+    output::{Level, Notice, Output, Playback},
     speech::{Speaker, Ticket},
     timers::{Chimer, Sound},
     wav::tests::header,
@@ -432,6 +432,25 @@ fn a_user_pause_keeps_the_stream_and_play_goes_on_with_the_next_sample() {
     rig.idle();
     close_to_source(&rig.booth.takes(), &source);
     assert_eq!(shop.paths(), ["a.wav"]);
+}
+
+#[test]
+fn new_media_that_is_heard_clears_the_notice_and_media_that_goes_on_does_not() {
+    let source = ramp(RATE);
+    let shop = Shop::new(move |_, mut stream| file(&mut stream, &source));
+    let rig = Rig::new(&shop);
+    let output = &rig.player.shared.output;
+    output.set_notice(Notice::NoHttps);
+    rig.play(&shop.url("a.wav"));
+    rig.sounds(4_800);
+    assert_eq!(output.notice(), Notice::None);
+    rig.player.transport(Transport::Pause);
+    rig.wait("quiet", |rig| rig.player.quiet());
+    output.set_notice(Notice::NoHttps);
+    rig.player.transport(Transport::Play);
+    rig.sounds(FADE_IN);
+    assert_eq!(output.notice(), Notice::NoHttps);
+    rig.idle();
 }
 
 #[test]

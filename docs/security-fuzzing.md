@@ -1,6 +1,6 @@
 # Security fuzzing
 
-Status: [security-fuzz/](../security-fuzz) runs 108 targets over the parsers and state machines that read untrusted input. Every target runs under plain `cargo test` from committed text seeds, and the same targets run under libFuzzer, with or without AddressSanitizer. The suite runs on a build host only. No Echo, Home Assistant, radio or sound device takes part, so it shows nothing about the kernel, U-Boot or the hardware. On x86-64 every target has passed at least 120 s of coverage-guided fuzzing with AddressSanitizer, and `control_loader`, `flasher_fdt`, `uboot_fit`, `pcm_whole`, `ultrasound_session`, `uboot_fdt_tree` and `uboot_receive` 360 s. All 108 targets also passed 35 s each without it on the merged tree.
+Status: [security-fuzz/](../security-fuzz) runs 109 targets over the parsers and state machines that read untrusted input. Every target runs under plain `cargo test` from committed text seeds, and the same targets run under libFuzzer, with or without AddressSanitizer. The suite runs on a build host only. No Echo, Home Assistant, radio or sound device takes part, so it shows nothing about the kernel, U-Boot or the hardware. On x86-64 every target has passed at least 120 s of coverage-guided fuzzing with AddressSanitizer, and `control_loader`, `flasher_fdt`, `uboot_fit`, `pcm_whole`, `ultrasound_session`, `uboot_fdt_tree` and `uboot_receive` 360 s. Every target except the newer `way_named` also passed 35 s without it on the merged tree. The targets that the spoken answers over the connection added or changed (`voice_machine`, `voice_messages`, `way_named`, `http_response`, `http_shaped`, `http_url`, `https_site` and `https_pem`) passed 120 s with AddressSanitizer and 35 s without it after that change.
 
 The inventory describes the tree at `799b3ab6` with the commits of the branch that brought this version of the document.
 
@@ -65,7 +65,7 @@ Put the input into `corpus/TARGET.txt` as `<name> <hex>` with a name that says w
 | [properties.rs](../security-fuzz/tests/properties.rs) | `proptest` with a fixed seed: varints, messages, frames, DNS names, WAV chunks, HTTP heads, DER, text that is not UTF-8, any bytes for every target |
 | [attacks.rs](../security-fuzz/tests/attacks.rs) | every cut and every flipped bit of a seed, varint bombs, declared lengths that allocate nothing, requests that multiply the answer, DNS pointer loops |
 
-The libFuzzer crate [security-fuzz/fuzz](../security-fuzz/fuzz) has one binary. `SECURITY_FUZZ_TARGET` picks the target, so 108 targets need one link. It builds with the stable compiler, because the campaign script passes the coverage flags itself; `cargo-fuzz` is not needed.
+The libFuzzer crate [security-fuzz/fuzz](../security-fuzz/fuzz) has one binary. `SECURITY_FUZZ_TARGET` picks the target, so 109 targets need one link. It builds with the stable compiler, because the campaign script passes the coverage flags itself; `cargo-fuzz` is not needed.
 
 The inputs are deterministic, the runs are not fully so. A Noise handshake uses a fresh ephemeral key, and some targets use local sockets with short timeouts, among them `api_*`. When the ports to one loopback address run out, the `api_*` probe moves to the next address, so all of `127.0.0.0/8` has to be local, as it is on Linux.
 
@@ -87,6 +87,8 @@ The inputs are deterministic, the runs are not fully so. A Noise handshake uses 
 | Noise frames, handshake and transport | anyone who reaches the API port | [noise.rs](../agent/src/noise.rs) | 128-byte handshake frame, 256-byte key file | `noise_*` |
 | API sessions | an API client | [api.rs](../agent/src/api.rs) | 4 clients; per client one incomplete frame plus a 1 KiB read, and no new frame is handled past 4 KiB of waiting replies | `api_*` |
 | Media player and voice messages | Home Assistant | [output.rs](../agent/src/output.rs), [voice.rs](../agent/src/voice.rs) | one run at a time, 937 audio frames | `output_*`, `voice_*` |
+| Sound of an answer sent over the connection | Home Assistant | [stream.rs](../agent/src/voice/stream.rs) | 4 KiB a message, 64 KiB before the answer is ready | `voice_machine`, `voice_messages` |
+| Address of an answer, from which the way of spoken answers is chosen | Home Assistant | [way.rs](../agent/src/way.rs) | 2 KiB URL, 4 addresses of a name | `way_named` |
 | Timer events of a voice session | Home Assistant | [voice.rs](../agent/src/voice.rs), [timers.rs](../agent/src/timers.rs) | name and count limits of the timer set | `timer_events` |
 | Time answer | Home Assistant | [session_time.rs](../agent/src/session_time.rs) | 5 s, not before December 2026 | `time_*` |
 | mDNS queries | any host on the LAN | [mdns.rs](../agent/src/mdns.rs) | 256 questions (32 from a port other than 5353), 16 pointers, 255-byte name | `mdns_*` |

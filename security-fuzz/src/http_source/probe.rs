@@ -143,6 +143,7 @@ fn answer(response: &[u8], step: usize) {
     let mut body = Body {
         wire,
         framing,
+        watch: None,
         responded: Instant::now(),
     };
     let mut out = vec![0; step];

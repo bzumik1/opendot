@@ -110,9 +110,9 @@ class Place:
         await asyncio.sleep(seconds)
         check(self.player.capture.size == size, f"{label}: no sample follows")
 
-    async def exact(self, expected, label, segment=0):
+    async def exact(self, expected, label, segment=0, source=RATE):
         begin, rate, channels = self.heard()[segment]
-        check((rate, channels) == (RATE, 1), f"{label}: 48 kHz mono")
+        check((rate, channels) == (source, 1), f"{label}: {source / 1000:g} kHz mono")
         samples = await self.player.capture.aread(begin)
         check(samples == expected, f"{label}: the output gets it sample for sample ({len(samples)} samples)")
         check(

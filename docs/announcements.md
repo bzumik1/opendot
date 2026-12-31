@@ -5,7 +5,7 @@ Home Assistant speaks through the agent's one media player, `Announcer`: `tts.sp
 Announcements are off by default. The voice workflow enables software output in isolated tests.
 - it is compiled only with the Cargo feature `announce`; a build without it refuses the options and an output only takes volume and mute;
 - an `https` source on another machine needs one more Cargo feature, `announce-https`, and its own options ([below](#home-assistant-on-another-machine)); CI compiles it but never runs it with a source;
-- a feature build plays only with all three of `--output simulated` (or `--output simulated-dl2`, [below](#the-dl2-format), or `simulated-speaker`, the same with [a fixed ceiling](media-player.md#loudness)), `--encryption-key-file` and `--announce-source`;
+- a feature build plays only with all three of `--output simulated` (or `--output simulated-dl2`, [below](#the-dl2-format), or `simulated-speaker`, the same with [a fixed ceiling](media-player.md#loudness)), `--encryption-key-file` and `--announce-source`. A voice satellite may leave the source out: then it [picks](#which-way-an-answer-takes) how the answers come. `--media-source` always needs one;
 - a build with `speaker-output` and without `simulated-output` has no simulated output: its only choice is `--output speaker`.
 
 ```sh
@@ -17,9 +17,10 @@ Both sources are needed for everything: the ffmpeg proxy for `media_player` anno
 
 | Option | Meaning |
 |---|---|
+| `--answer-way auto\|https\|connection` | with `--voice`: [how the answers come](#which-way-an-answer-takes). `auto`, the default, picks; `https` only downloads; `connection` takes the sound from the [encrypted connection](#answers-over-the-connection) and needs an output and `--encryption-key-file` |
 | `--announce-source http://LOOPBACK-IP:PORT/PATH/` | an approved origin and path prefix; can be given more than once |
 | `--announce-source https://HOST[:PORT]/PATH/` | with `announce-https` only: the same for a Home Assistant on another machine |
-| `--announce-ca FILE` | with `announce-https` only, required with an `https` source: the CA certificates it is checked against |
+| `--announce-ca FILE` | with `announce-https` only: the only CA certificates that are trusted. Required with an `https` source; without any source it is used for the address Home Assistant names instead of the public authorities |
 | `--announce-address NAME=IP` | with `announce-https` only, required when `HOST` is a name: the fixed address of that name |
 | `--media-source http://PRIVATE-IP:PORT/PATH/` | plain media only, never announcements or answers, from one server in the home network such as [Music Assistant](media-player.md#music-assistant); up to four paths |
 | `--announce-capture FILE` | for tests: writes the scaled samples that reach the output as raw 16-bit little-endian PCM. The file must not exist, has mode 0600 and ends at 64 MiB; playback goes on without it. It holds whatever was spoken: use it with synthetic speech only. |
@@ -32,7 +33,7 @@ There is one media player, as before: object id `announcer`, name `Announcer`, t
 
 | Message | ID | Use |
 |---|---|---|
-| `ListEntitiesMediaPlayerResponse` | 63 | `feature_flags` and, with a player, `supported_formats`: WAV, 48 kHz, mono, 2 bytes, for the default and the announcement purpose |
+| `ListEntitiesMediaPlayerResponse` | 63 | `feature_flags` and, with a player, `supported_formats`: WAV, mono, 2 bytes, 48 kHz for the default purpose and [no rate](#the-format-that-is-asked-for) for the announcement purpose |
 | `MediaPlayerStateResponse` | 64 | `IDLE`, `PLAYING` or `PAUSED`, volume, mute |
 | `MediaPlayerCommandRequest` | 65 | volume, mute, stop, [play, pause, repeat and queue](media-player.md#the-entity), or one media URL, with `announcement` true (an announcement) or unset or false (plain media) |
 
@@ -102,20 +103,105 @@ A run that waits for the end of plain media goes through the same steps. Announc
 
 ## The voice satellite
 
-With an output and a source the agent also plays what the voice satellite is given: the answer of a run (the URL in `TTS_END`) and `assist_satellite.announce` (message 119: an optional sound, then the message). Decoder, volume, mute, output, source policy, limits and logs are those above. What differs:
+With an output and a source the agent also plays what the voice satellite is given: the answer of a run (the URL in `TTS_END`, or [early](voice-satellite.md#the-end-of-a-spoken-answer) the URL in `RUN_START`) and `assist_satellite.announce` (message 119: an optional sound, then the message). Decoder, volume, mute, output, source policy, limits and logs are those above. What differs:
 
+- **An answer has its own reader.** A second thread fetches and decodes it into a queue of at most 2 s of audio and 256 KiB, and the player writes from the queue. The sound begins when 100 ms are queued, the stream has ended or 100 ms have passed since the first decoded block.
+- **A pause inside an answer** does not end in an underrun. The player always holds back the last 10 ms. When nothing more has come within about 20 ms, it fades them out and writes silence. It goes on with a 10 ms fade in when 300 ms are queued, the stream has ended or 300 ms have passed since data came again. No sample is lost or doubled, only those in the fades change. The silence does not count as audio in the report; the log says once per answer how often it paused and for how long.
+- **Longer limits for an early answer**: 30 s from the request to the first decoded sound and 20 s for a pause, because the model may still think or run a tool. An answer from `TTS_END` has the [limits](#limits) below.
 - **No local cue.** Home Assistant supplies its own announcement sounds. The player opens the next source while draining the previous sound. It starts that sound only after both operations succeed. A slow response can leave silence. A failed drain cancels the fetch and fails the announcement.
 - **Message 120 is the end of the sound.** It is sent once, when the output has played the last sample, with `success` true. After a failure, a refusal, a stop, a new run or a replacement `success` is false, and the output is silent by then. It also waits for the end of the run; only the report of an announcement does not, because Home Assistant has already cancelled that run.
 - **A new run** ends the sound, and its request is sent only after the output is silent and message 120 is out. So the microphone and the output are never open together.
-- **`stop`** on the console, `media_stop`, an error of the pipeline and the loss of the voice client end the sound, also while its source has not answered yet. `mute on` is about the microphone and lets an answer finish; the mute of the output lets it run in silence.
-- **An answer that comes after its run was aborted** is ignored while the run drains. The player accepts at most one answer per request, from the first `TTS_END` after `TTS_START`. See [speech event ordering and limits](voice-satellite.md#the-end-of-a-spoken-answer).
+- **`stop`** on the console, `media_stop`, an error of the pipeline and the loss of the voice client end the sound, even while waiting for the source or for a second try after a silent failure. `mute on` is about the microphone and lets an answer finish, also one that Home Assistant still writes; the mute of the output lets it run in silence.
+- **An answer that comes after its run was aborted** is ignored while the run drains. The player accepts at most one answer per request, the early one or that of the first `TTS_END` after `TTS_START`; only an early one that failed before any sound is followed by the one of `TTS_END`, whichever came first. An answer that was stopped or replaced is never followed by another, even if nothing was heard of it. See [speech event ordering and limits](voice-satellite.md#the-end-of-a-spoken-answer).
 - **An announcement ends an open run.** If it replaces a playing sound, there is one message 120 for both: Home Assistant takes the next one that arrives as the end of the announcement, whichever sound it was for.
-- **Refused**: a conversation after the announcement (`START_CONVERSATION` is not advertised) and an announcement without audio. An announcement from a client that is not the voice client is answered as not played.
+- **Refused**: a conversation after the announcement, unless `--follow-up` offers it ([follow-up conversation](voice-satellite.md#follow-up-conversation)), and an announcement without audio. An announcement from a client that is not the voice client is answered as not played.
 - The log says `answer playing`, `answer reported as played` or `not played`, and the same for an announcement.
+
+### Which way an answer takes
+
+Without `--announce-source`, a voice satellite with an output and an encryption key picks by itself how the answers come (`--answer-way auto`, the default). The build needs `announce-https`; without it the answers come over the connection.
+
+- **Where the address comes from.** `RUN_START` and `TTS_END` name the address of an answer, under `/api/tts_proxy/`. The client of the voice satellite also names addresses when it announces something (message 119: the sound and the chime) and in a media player command, under `/api/tts_proxy/` or `/api/esphome/ffmpeg_proxy/`. These teach only an `https` address, and only while no address is known or the known one was refused by the check: they never replace an address that works, is being checked or is only paused after a failure, and a plain one among them changes nothing. A new connection forgets a plain address, so after Home Assistant changes to `https` an announcement or media can teach it. The agent keeps scheme, host and port in memory, never in a file or the log. So after a start the first answer comes over the connection, unless an announcement or media named the address before; an `https` announcement as the very first thing is played.
+- **The check.** For an `https` address: the name is looked up (at most 5 s, in its own thread; `.local` names are not looked up), then a TCP connection and a whole TLS 1.3 handshake with the certificate check of [Home Assistant on another machine](#home-assistant-on-another-machine). Nothing is requested and no token is sent. The certificate is checked against the public certificate authorities built into the agent ([webpki-roots](upstream.md)), or with `--announce-ca` against that file only. It needs Home Assistant's [time](#the-time). The check runs at once, at every new connection and every 5 minutes. When a later check fails, the address is kept until the way has changed: every download checks the certificate itself, so an answer that starts in that moment is tried instead of being lost.
+- **The way.** HTTPS while the last check passed; otherwise the connection. The addresses that passed are used under `/api/tts_proxy/` and `/api/esphome/ffmpeg_proxy/`, so announcements and media of Home Assistant play too.
+- **A change needs a new connection**, because Home Assistant reads the flags of a device only when it connects. The agent closes the connection when the way it wants differs from the one in use and nothing is running, sounding, ringing or waiting for 1 s; Home Assistant connects again by itself and the satellite is *unavailable* for that moment. It closes the socket without a `DisconnectRequest`. Simulated against Home Assistant 2026.12.2 on the development machine, median of 3 changes each way, the satellite was unavailable for 6–8 ms after a closed socket and 5.008 s after a `DisconnectRequest`, because Home Assistant then waits before it connects again. For the closed socket it logs nothing above debug level. Timers stay. Towards HTTPS this happens at most once in 10 minutes, towards the connection without waiting. Paused media holds back the change to HTTPS, but not the one to the connection: paused media survives the new connection and goes on where it stopped when it is played again, over the download it already had, and a pause of 4 minutes ends it as always. The voice is given up before the socket is closed, so a button or wake word in that moment gets the usual *not connected* signal. While the voice has a second client waiting, nothing changes.
+- **A new address** keeps the way in use until it is checked.
+- **A sound waits for the check.** An answer, announcement or media whose address fits the learned `https` address while its check still runs is not refused. It waits, at most 8 s in all, in the player's own thread, then plays or is reported as not played. A stop, a replacement sound or shutdown ends the wait at once. Muting the microphone closes the input and lets the answer keep waiting. The wait also ends when Home Assistant disconnects, because the check needs its time.
+- **Media across a new connection.** The certificate check of a download takes the time from the connection of the voice client that is in use now, whichever client sent the command, so a second client whose time does not come cannot count against HTTPS. Without a voice client, also when that client has given up the voice and stays connected, it takes the time from the connection the command came on; if that one is closed, the title fails without counting against HTTPS.
+- **A command in the moment of the change is lost**, as with any new connection: what Home Assistant sends in the at most 0.5 s before it notices the closed socket does not arrive.
+- **An answer that HTTPS loses stays lost**: it is reported as not played, and for 10 minutes the answers come over the connection. Each further failure in a row doubles this pause, up to 24 hours. A failure while the pause runs does not count again. A sound that came whole over HTTPS, or a new address, sets it back to 10 minutes; a passed check does not. After *it did not deliver an answer* only a whole sound from `/api/tts_proxy/` does, whatever failed since: an answer, or an announced message, which Home Assistant serves from the same path. A sound from `/api/esphome/ffmpeg_proxy/` does not, because that path can work while the one for answers does not.
+
+Only what speaks for a fault of the way counts as a failure of HTTPS:
+
+| What happened | From `/api/tts_proxy/`: an answer, an announced message | From `/api/esphome/ffmpeg_proxy/`: media, a converted announcement |
+|---|---|---|
+| no TCP or TLS connection | counts | counts |
+| the connection broke before the response | counts | counts |
+| the connection broke inside the sound | counts | does not count |
+| a redirect, a status other than 200 and 500, a response that is not proper HTTP | counts | does not count |
+| status 500, which Home Assistant gives when the speech engine failed | does not count | does not count |
+| no response in time, or the sound stops coming | does not count | does not count |
+| a stop, a replacement | does not count | does not count |
+
+Status 404 counts for answers although Home Assistant also gives it for an address that has expired. A proxy that does not pass on `/api/tts_proxy/` gives the same status for every answer, and would lose all of them if it did not count. An expired address is rare and costs only a pause of 10 minutes, in which the answers come over the connection.
+
+The two rows that do not count for answers are what a slow speech engine or language model looks like. The price is that a way that completes TLS and then never answers is not noticed: its answers are reported as not played and the device stays on HTTPS.
+
+The diagnostic text sensor **Spoken answers** (`spoken_answers`) and the log say which way is in use and, when it is not HTTPS, why:
+
+| Sensor | Meaning |
+|---|---|
+| `over HTTPS` | answers are downloaded |
+| `over the encrypted connection; no https address from Home Assistant yet` | nothing has named an address since the start |
+| `…; HTTPS is being checked` | the check is running |
+| `…; HTTPS works, used soon` | the check passed; the change waits for quiet or for the 10 minutes |
+| `…; HTTPS refused: …` | the check failed, or the address is not `https`: *Home Assistant names no https address*, *the https address Home Assistant names cannot be used*, *its name was not found*, *its name was not found, .local names are not looked up*, *it was not reachable*, *no secure connection could be set up*, *its certificate is not trusted*, *is for another name*, *has expired*, *is not valid yet*, or *the clock is not set, no time from Home Assistant* |
+| `…; HTTPS failed: …` | a download failed; also *it did not deliver an answer* |
+
+When the answers come over the connection because HTTPS was refused or failed, the text ends with `; answers still work`. Neither the sensor nor the log holds an address, token or text. `--answer-way https` only ever downloads and shows the same sensor; `--answer-way connection` only ever uses the connection. With `--announce-source`, `auto` means downloading from those addresses, and there is no sensor.
+
+### Which certificates are trusted
+
+| Home Assistant's address | Options | Trusted |
+|---|---|---|
+| `https`, named by Home Assistant | none | the public certificate authorities built into the agent (Mozilla's list, `webpki-roots`) |
+| `https`, named by Home Assistant | `--announce-ca FILE` | only the certificates in the file, not the public ones |
+| `https`, given with `--announce-source` | `--announce-ca FILE`, required | only the certificates in the file, not the public ones |
+| plain `http` on another machine | any | nothing: speech and announcements are never fetched from it, and answers come over the encrypted connection. Only music from a server given with [`--media-source`](media-player.md) uses plain HTTP |
+| plain `http` on the device itself (loopback) | `--announce-source` | no certificate is involved, nothing leaves the device |
+
+There is no option that accepts any certificate. A home with its own certificate authority chooses it with `--announce-ca`; without that option its address is refused and the answers come over the connection.
+
+**The built-in list ages.** It is part of the agent and changes only with an update of OpenDot. A public authority that was added later is refused, and one that Mozilla has removed stays trusted until then. So [every release](release-readiness.md#checks-that-ci-does-not-run) looks for a newer `webpki-roots`. The version and checksum are pinned in `Cargo.lock`, and the supply-chain check stops at a new version until it has been reviewed. An outdated list does not silence the device: an address it refuses means answers over the connection.
+
+### Answers over the connection
+
+With `--answer-way connection` the agent advertises `SPEAKER`, and Home Assistant sends the sound of an answer itself, as 16 kHz mono 16-bit PCM in message 106 on the encrypted connection. It works with any Home Assistant address, also plain HTTP, because nothing is fetched: the address in `RUN_START` and `TTS_END` only says that there is an answer. Without the option the agent [takes this way by itself](#which-way-an-answer-takes) when HTTPS does not work. Announcements still name an address and follow the rules above.
+
+- **What is taken.** Sound is accepted only from the client that owns the voice, for the current run, from `TTS_START` and event 98 to event 99, in pieces of an even number of bytes, at most 4096. Everything else is discarded, counted in the log and never heard: before 98, after 99 or a stop, from an earlier run or another client.
+- **Nothing sounds before `TTS_END`.** Home Assistant 2026.12.2 starts its sending task before it sends `TTS_END`, so event 98 and up to 384 ms of sound arrive first. The agent holds at most 64 KiB, about 2 s, and drops the whole answer's sound if more comes before `TTS_END` or `TTS_END` never comes.
+- **The same player** as for an address: queue, pauses, volume, mute, output, message 120, ring and follow-up. The microphone stays closed until the last sample, although Home Assistant shows the satellite *idle* before that.
+- **No blocking and no unbounded memory.** The thread of the connection never waits for the output. The queue takes at most 1 MiB, about 32 s of sound that has not been played yet. Home Assistant sends about 384 ms ahead, so this is reached only if the output stands still or a client sends much faster. Then no more is taken, what is queued is played, and the answer is reported as not played.
+- **A Home Assistant that stops** sending ends the answer: after 30 s without a first sound, after 20 s without the next piece, and after 5 minutes in any case. An answer without any sound is reported as not played.
+- **A cut answer can look whole.** Home Assistant ends its stream with event 99 also when the speech engine fails in the middle. The device plays what came and reports the answer as played. An engine that fails before its first sound gives an answer that is reported as not played.
+- **The rate is fixed** by Home Assistant to 16 kHz, and there is no early start: the sound starts when the speech engine's answer is complete enough for Home Assistant to send it, never before `TTS_END`.
+- A stop on the device does not stop Home Assistant from sending; it goes on until the next run or the end of the answer, and the agent discards it.
+
+The log says `voice: answers come over the encrypted connection` at the start, then `sound from the connection starts`, `answer playing from the connection` and `sound from the connection ends` with the run number. It holds no text, address, token or sample.
+
+### An announcement without a working HTTPS address
+
+An announcement or a media command whose address is plain HTTP to another machine is refused as before: nothing is fetched, and message 120 says that it was not played. The log adds `announce: not played, there is no working HTTPS address for it`, and the diagnostic text sensor **Announcement notice** (`announcement_notice`) says `Not played: Home Assistant has no working HTTPS address`. It goes back to `none` when the next announcement has played or new media is heard; media that only goes on after a pause or an interruption leaves it. Loopback is not another machine.
+
+On the connection way there is a second case. Home Assistant 2026.12.2 makes announcements as MP3 until the first run after it has set up the device, and as 16 kHz WAV after it. The agent has no MP3 decoder, so the sensor then says `Not played: the announcement was not WAV audio, talk to the speaker once and try again`.
+
+The same is said, on either way, for an announcement or media from one of the two proxy paths over `https` whose address the check refused, or whose download failed because of the connection or TLS. An `https` address with another path, such as a radio station, does not set it, and neither does a stop, a replacement or a mute. If the address was still being checked when the wait ended, HTTPS may work a moment later. The log then says `announce: not played, the HTTPS address for it was still being checked`, and the sensor `Not played: the HTTPS address of Home Assistant was still being checked, try again`.
+
+The sensor is separate from [Voice notice](voice-satellite.md#checking-a-cancelled-request): that one says that a request was cancelled and may have acted, and the next request clears it, which would hide this reason. It exists on every voice satellite with a player; a player without `--voice` does not have it.
 
 ### Why not `SPEAKER`
 
-Home Assistant can also send the answer itself, as raw PCM in message 106, when the device advertises `SPEAKER` and `API_AUDIO`. It needs no URL, so it would also work without loopback. It is not used because Home Assistant 2026.12.2 then decides the end of the answer: `_stream_tts_audio()` sends the audio 384 ms ahead and calls `tts_response_finished()` right after the last chunk. The satellite is *idle* while the device still plays, also when the device has stopped or failed, and message 120 comes too late to change it. The stream is fixed to 16 kHz, and announcements would still need the URLs.
+Home Assistant can also send the answer itself, as raw PCM in message 106, when the device advertises `SPEAKER` and `API_AUDIO`. It needs no URL, so it also works without HTTPS. `auto` takes it only when HTTPS does not work, because Home Assistant 2026.12.2 then decides the end of the answer: `_stream_tts_audio()` sends the audio 384 ms ahead and calls `tts_response_finished()` right after the last chunk. The satellite is *idle* while the device still plays, also when the device has stopped or failed, and message 120 comes too late to change it. The stream is fixed to 16 kHz, there is no early start, and announcements still need the URLs.
 
 Measured with a throwaway build that advertised `SPEAKER` and sent no message 120: three answers of 3.000 s each left the satellite *idle* 2.593 s after the first chunk, at least 407 ms before the sound could have ended.
 
@@ -133,7 +219,7 @@ opendot-agent serve --encryption-key-file PATH --output simulated \
 ```
 
 - **Source.** `HOST` is an IP address in its canonical form (IPv6 in brackets, without a zone, not link-local) or a lower-case DNS name. The port is 443 when there is none; `:443` written out is refused, because Home Assistant drops it from its URLs. The URL must match the source as in [Source policy and logs](#source-policy-and-logs).
-- **Address.** The agent does no DNS lookup. An address is used as it is; a name needs `--announce-address`, and the agent connects only there, while the certificate and the `Host` header use the name. If Home Assistant's address changes, the options must change: give it a fixed one.
+- **Address.** For an `--announce-source` the agent does no DNS lookup. An address is used as it is; a name needs `--announce-address`, and the agent connects only there, while the certificate and the `Host` header use the name. If Home Assistant's address changes, the options must change: give it a fixed one. Only an address that the agent [learned from Home Assistant](#which-way-an-answer-takes) is looked up.
 - **CA file.** PEM with 1 to 16 certificates and nothing else (a private key is refused), at most 64 KiB, a regular file, not a symbolic link, not writable by group or others. It is read once at start. Only these certificates are trusted.
 - **Check.** rustls with its standard WebPKI verifier: the chain to the chosen CA, the validity of every certificate in it, and the name or IP address in the *subject alternative name*; the common name does not count. The dates of the chosen CA certificates are checked too, which WebPKI leaves out for a trust anchor: one outside its dates is not used.
 - **Connection.** TLS 1.3 only, a new full handshake for every URL, no resumption and no early data. The request with its token is sent only after the certificate has passed. A body must end as HTTP says; a connection cut without the TLS close is an error.
@@ -143,9 +229,9 @@ opendot-agent serve --encryption-key-file PATH --output simulated \
 
 A certificate has dates, and the Echo has no time: on the test bench it starts at 1970-01-01, without an RTC and without an NTP client. The agent therefore never uses the system clock for a certificate and never sets it. It asks Home Assistant over the ESPHome API:
 
-1. Before each `https` URL the agent sends `GetTimeRequest` (36, empty) on the connection that gave the command. aioesphomeapi, and so Home Assistant, answers by itself with `GetTimeResponse` (37): the whole seconds of its own clock in `epoch_seconds`. The time zone in it is ignored.
+1. Before each `https` URL the agent sends `GetTimeRequest` (36, empty) on the connection that gave the command, or, if the [agent picks the way](#which-way-an-answer-takes), on the one of the voice client in use now. aioesphomeapi, and so Home Assistant, answers by itself with `GetTimeResponse` (37): the whole seconds of its own clock in `epoch_seconds`. The time zone in it is ignored.
 2. The answer and the monotonic clock at its arrival give rustls its time (`TimeProvider`), so the time goes on during the handshake without another look at any wall clock.
-3. Each sample belongs to one connection and to a request that is waiting for it. An answer that nobody asked for, that comes after 5 s or from another client is ignored; when the connection ends, its time ends with it. Several URLs of one announcement ask again each.
+3. Each sample belongs to one connection and to a request that is waiting for it. An answer that nobody asked for, that comes after 5 s or from another client is ignored; when the connection ends, its time ends with it. Several URLs of one announcement ask again each. A request that stays unanswered does not stop the later ones: before the next request the agent sends a ping and takes no time until the late answer or the answer to the ping has come, so a late time is never taken for the new request.
 4. Without an answer in 5 s (`no time from Home Assistant`), or with one that cannot be read or is before 2026-12-01 (`invalid time from Home Assistant`), the agent opens no connection and the announcement fails.
 
 So the **clock of the Home Assistant machine must be synchronised** (NTP). If it is wrong, valid certificates fail as expired or not valid yet. The time used can lag behind it by the delay of the answer and the cut fraction, about 6 s at most.
@@ -187,11 +273,26 @@ For an IP address use `subjectAltName=IP:192.0.2.10`. `ha.pem` and `ha.key` go t
 
 ## Formats and Home Assistant's own conversions
 
-Because `supported_formats` is set, Home Assistant sends the URL of its ffmpeg proxy (`/api/esphome/ffmpeg_proxy/DEVICE/ID.wav`), which delivers a chunked WAV of unknown length (`0xFFFFFFFF` sizes). Spoken answers and announced messages come from its TTS proxy (`/api/tts_proxy/TOKEN.wav`) instead, already as 48 kHz mono 16-bit WAV, because Home Assistant takes the format from the same `supported_formats`. The decoder accepts 16-bit PCM WAV, 1 or 2 channels, 8–96 kHz, known or unknown sizes, and `WAVE_FORMAT_EXTENSIBLE` with the PCM subformat.
+Because `supported_formats` is set, Home Assistant sends the URL of its ffmpeg proxy (`/api/esphome/ffmpeg_proxy/DEVICE/ID.wav`), which delivers a chunked WAV of unknown length (`0xFFFFFFFF` sizes). Spoken answers and announced messages come from its TTS proxy (`/api/tts_proxy/TOKEN.wav`) instead, as mono 16-bit WAV at the rate of the speech engine, because Home Assistant takes the format from the same `supported_formats`. The decoder accepts 16-bit PCM WAV, 1 or 2 channels, 8–96 kHz, known or unknown sizes, and `WAVE_FORMAT_EXTENSIBLE` with the PCM subformat.
 
 Home Assistant converts speech to **MP3 by default** before the proxy turns it into WAV, so the samples are then not those of the TTS engine: one second of 48 kHz sound arrives as 49,536 samples. `options: {preferred_format: wav}` in `tts.speak` avoids it, and one second arrives as exactly 48,000 samples.
 
 When Home Assistant cannot read the media, its proxy still answers 200 with an empty body; the agent reports `WAV header truncated`.
+
+### The format that is asked for
+
+For the announcement purpose the agent asks for WAV, mono and 16 bits, and for **no rate**. Home Assistant then hands on what the speech engine makes, and the [filter of the speaker output](#the-dl2-format) is the only rate conversion. If a rate is asked for and the engine has another one, Home Assistant sends the sound through ffmpeg, which collects several kilobytes before it gives out the first.
+
+Time from the engine's first piece of audio to the first audio at the client, median of 20 answers, with a stand-in engine that makes 20 ms or 100 ms at a time. **Simulated**, Home Assistant 2026.12.2 in a container, `sh tools/ha-core-check.sh AGENT conversion`:
+
+| Rate of the engine | 48 kHz asked, 20 / 100 ms pieces | No rate asked |
+|---|---|---|
+| 16 kHz | 63 / 34 ms | 0.6 / 0.6 ms |
+| 22.05 kHz | 84 / 33 ms | 0.7 / 0.6 ms |
+| 24 kHz | 84 / 27 ms | 0.4 / 0.5 ms |
+| 48 kHz | 0.5 / 0.5 ms | 0.5 / 0.4 ms |
+
+An engine that gives MP3, or stereo, still goes through ffmpeg. For media the agent asks for 48 kHz as before.
 
 ## Source policy and logs
 
@@ -253,13 +354,13 @@ opendot-agent serve-ul9 LISTEN MAC KEY_FILE MODEL SKU MIC EVENT CPLD \
 
 `$LINK` are the linker options of [`ci/build.sh`](../tools/player-loop/ci/build.sh). In `serve-ul9` the speaker options come after the eight arguments and start with `--output`. The dedicated button-only mode refuses them. `serve` takes the same options in any order.
 
-- **The source.** The rules of [Home Assistant on another machine](#home-assistant-on-another-machine) apply unchanged. **A Home Assistant that is reachable only over plain HTTP gives no spoken answers and no announcements.** The agent then logs `source not approved`, and voice commands still work.
+- **The source.** The rules of [Home Assistant on another machine](#home-assistant-on-another-machine) apply unchanged. **With these sources, a Home Assistant that is reachable only over plain HTTP gives no spoken answers and no announcements.** The agent then logs `source not approved`, and voice commands still work. Without any source such a home [hears its answers over the connection](#which-way-an-answer-takes), and only its announcements and media are not played.
 - **Ceiling.** Every buffer passes the [speaker DSP](rust-speaker-dsp.md) after the rate conversion: high-pass filter, limiters, volume and a final ceiling, so no input and no volume passes it. The agent compares every sample with the ceiling once more before ALSA. `--speaker-ceiling-dbfs` takes a whole number from −60 to −12; the default is −31. Without a valid speaker profile the engine is flat and the ceiling is at most −31 dBFS, whatever the option says; the log line `output: speaker ceiling N dBFS` names the one in force. What the values mean in volts and watts is in [audio](audio.md#levels-for-the-first-quiet-test).
 - **Volume.** Home Assistant's slider works below the ceiling. **With the speaker it is 0 after every start of the agent**, so nothing sounds until Home Assistant sets it. Set it to 100 % before judging whether anything is audible: a full-scale answer then reaches about −34 dBFS at the default ceiling, because the limiters keep 3 dB of distance.
 - **Start of the agent.** The routes and `Digital Volume` are written to 0 and every control is checked. This does not switch the amplifier on.
 - **Start of a stream.** The amplifier switches on with the first sample, not before: the fault state is read, the controls are checked against the card and the caps (`Speaker Volume` has to be 0 and `Safe Mode` on), `Digital Volume` goes to 67, then the routes `O04 I40` and `O05 I41` open, and the PCM is opened with 960-frame periods and a 7680-frame buffer. Every written control is read back.
 - **End of a stream.** 80 ms of zeros follow the last sample. The PCM is stopped and closed, the driver must report the amplifier off within 200 ms, then the routes close and `Digital Volume` returns to 0. A source that fails in the middle of an answer ends the same way. A stop, a replacement, a failed output and SIGTERM skip the zeros.
-- **Gaps in the source.** The PCM buffers 80 ms. If the source delivers nothing for longer, the stream ends in an underrun. The agent notices that when the next block arrives: it then closes the stream as above, opens it again with the same checks and goes on with that block, up to 8 times in one answer. The gap is audible, and a piece of the block (at most 4 KiB of the source) can sound twice. Until the block arrives the amplifier stays on with its volume and routes set; the 5 s stall limit of the source ends the wait, but a source that sends single bytes can stretch it. The log says `output: speaker underrun, playing on`.
+- **Gaps in the source.** An [answer](#the-voice-satellite) fills its pauses with silence. For announcements and media: the PCM buffers 80 ms. If the source delivers nothing for longer, the stream ends in an underrun. The agent notices that when the next block arrives: it then closes the stream as above, opens it again with the same checks and goes on with that block, up to 8 times in one answer. The gap is audible, and a piece of the block (at most 4 KiB of the source) can sound twice. Until the block arrives the amplifier stays on with its volume and routes set; the 5 s stall limit of the source ends the wait, but a source that sends single bytes can stretch it. The log says `output: speaker underrun, playing on`.
 - **Fault.** `speaker_fault` is read before and after every write. If the amplifier reports a fault, or the stop, the close, the switch-off or the control reset is not confirmed, the speaker stops for the life of the process. In all these cases but a plain fault, for which the driver has already reset the amplifier, the agent also writes `speaker_silence`, which switches the amplifier off without the PCM. The log says `output: speaker stopped for good: REASON`, `output_problem` turns on and voice input is blocked as for [any failed output](#output-health).
 - **Unusable at start.** If the property is missing, a fault is latched or the card and its controls are not exactly the expected ones, `serve-ul9` logs `output: speaker unavailable, continuing without playback: REASON` and runs without spoken answers. `output_problem` is on, media is refused and voice input works. The kernel's fault latch lasts until a reboot or a new probe of the driver, so a restart of the service after a fault ends here and not in a restart loop. `serve` exits with the reason instead.
 
@@ -273,7 +374,7 @@ Not known until the unit is measured:
 
 ## Limits
 
-These are the limits for announcements and answers. Plain media has [its own](media-player.md#limits-and-memory).
+These are the limits for announcements and answers; an [early answer](#the-voice-satellite) waits longer. Plain media has [its own](media-player.md#limits-and-memory).
 
 | Limit | Value |
 |---|---|
@@ -285,6 +386,8 @@ These are the limits for announcements and answers. Plain media has [its own](me
 | chunk size line | 256 bytes |
 | WAV header before the data chunk | 64 KiB, other chunks are skipped without buffering |
 | memory per announcement | one 4 KiB PCM block, a scaled piece of 5 ms, one 1 KiB read buffer, the cue (15 KiB, shared) |
+| memory per answer | in addition the queue: at most 2 s of audio and 256 KiB |
+| [answer over the connection](#answers-over-the-connection) | 64 KiB held before `TTS_END`, then a queue of at most 1 MiB; 30 s to the first sound, 20 s between pieces, 5 minutes in all |
 | concurrent announcements | at most two worker threads (one ending, one starting); more is refused as busy |
 | cancellation | checked in 50 ms slices during TCP connection and while reading and every 10 ms while the output waits |
 
@@ -378,6 +481,14 @@ The test STT supplies "how is the garden" to Assist. A local Home Assistant inte
 
 `simulated-dl2` runs `tools/ha-core-dl2-check.py` against an agent started with `--output simulated-dl2`, whose capture is 96 kHz, 16-bit little-endian, two identical interleaved channels, taken after the software volume and the conversion of the cue. It drives the same Home Assistant and the same test TTS engine as `answers` with a 550 Hz tone and checks only what does not depend on the resampler: the logged format of the segment, the two channels equal sample for sample, the length within 5 ms, the pitch within 0.1 %, the amplitude within 1.5 %, at most 4 % off a pure tone, no period of the tone more than 3 % off its level, and silence for a muted answer. It runs answers at 100 and 35 % and muted; 100 to 20 % and mute in the middle of a 3 s answer (the new level reached within 26 ms and not before the command); `stop` and `media_stop` in an answer, each followed by a whole answer; the satellite is *idle* only after the last sample, and the log has no key, address, text or token as in `answers`. `simulated-dl2:control` runs the same script against `--output simulated` and passes only if the check refuses it for its format. `tools/dl2_audio_test.py` tests the measurements with converters of different quality and with faults (`python3 -B tools/dl2_audio_test.py`, standard library only). The three checks read the capture and run the measurements in a thread (`Capture.aread`, `asyncio.to_thread`), so Home Assistant's loop never opens a file or computes for a whole answer; `tools/announce_audio_test.py` tests that, and the `home-assistant-api` job of `ci.yml` runs both tests. The Docker scenarios are not in CI.
 
+`early-answers` runs `tools/ha-core-early-answer-check.py`, where a stand-in language model streams its text and a stand-in speech engine produces audio gradually, so that [streaming answers](ha-streaming.md) can be checked and measured (simulated); `--only long,pause-1s` after the mode picks cases and measurements, and an unknown name lists them all. A measurement fails when a repeat gives no result or when it misses its [target](ha-streaming.md). `memory-long` follows the agent's memory over an answer of almost 5 minutes and runs only when `--only` names it. The comparisons with the targets are in `tools/early_answer_judge.py`; `python3 -IB tools/early_answer_judge.py --self-test` (also in the `home-assistant-api` job) feeds them made-up sound and times, without a container, and fails if one accepts a wrong agent or refuses a right one. The cases that need the early start fail with an agent that asks for the answer only after `TTS_END`. `conversion` in place of it measures what Home Assistant's conversion adds, 20 times each or `--repeat N`, without starting the agent.
+
+`follow-up MODEL RECORDINGS`, with the wake word model and the recordings of the [wake word check](wake-word.md), runs `tools/ha-core-follow-up-check.py` against an agent with the features `announce`, `simulated-peripherals` and `simulated-voice-input`, started with `--follow-up`, the simulated input, ring, button and mute switch. Home Assistant's own speech detection hears the start and the end of each reply; the language model and the speech engine are the stand-ins of `early-answers`. It covers a question with its reply in the same conversation, silence (the end after 8 s, or 14 s when Home Assistant reported no speech in the run before), the wake word right after an answer that started early, Mute and the button during the answer and during the follow-up, the button held over the end of the answer, whether the ring is lit while the follow-up listens, Mute switched on and off during an answer that started early, the limit of five, `assist_satellite.start_conversation`, and the agent without the option; it also measures the time from the last sample of the question to the open microphone, which must not open before that sample. `--only asks,limit` after the recordings picks cases. All of its results are **simulated**.
+
+`https-choice` runs `tools/ha-core-https-choice-check.py` against a debug build of the agent with every feature and `RUSTFLAGS="--cfg opendot_test_authority"`, which lets the check put its own root certificate in place of the public authorities and shorten the two waiting times; a release build with that flag does not compile. It runs without `--announce-source` and `--answer-way` and covers the [choice](#which-way-an-answer-takes): a chain under an intermediate certificate, the refused certificates and addresses, HTTPS that breaks before and during an answer and comes back, a reconnection and a new address, with a timer running throughout. The new address comes with a reload of Home Assistant's ESPHome integration, which drops Home Assistant's own timer list, so that last step checks the timer on the device only. It then covers announcements (as the very first thing after a restart of the agent, by both ways of announcing; over the learned address; with a refused certificate, which must set the notice), the pauses after a status 502 on several answers in a row, and media that is paused while HTTPS breaks, which must play on after the change. `--measure=N` times the reconnection instead.
+
+`connection-answers` runs `tools/ha-core-connection-answer-check.py` against an agent built with every feature and started with [`--answer-way connection`](#answers-over-the-connection), with the stand-ins of `early-answers` and a Home Assistant that answers over plain HTTP only. It covers the first announcement after a connection, a refused plain HTTP announcement and media command, answers from 2 to 20 s compared sample by sample with what the speech engine made, engines at four rates, pauses, a slow and a failing engine, stop, media stop, mute and a new run during an answer, two answers in a row, a killed and a disabled config entry, 20 delays to the first sound and the memory over an answer of almost 5 minutes. `--only` picks cases. Simulated on an x86_64 host on 2026-12-27: the first sound came 142.6 ms after Home Assistant sent `TTS_END` (median of 20, 141.9 to 144.0) and 81.3 ms after it sent the first piece, and the agent's resident memory stayed at 6.5 MiB over a 295 s answer.
+
 `HA_CPUS` limits the container's CPUs and `HA_NICE` lowers its priority. On a busy host Home Assistant can stand still for more than a second; the agent then aborts the run as `the connection is too slow`, and the check fails with that line in its output.
 
 ## Results
@@ -418,7 +529,10 @@ With Home Assistant the first decoded block came 35–52 ms after the command (d
 - Sound on an Echo. The [speaker output](#the-speaker-output) has run against a virtual ALSA card with stand-in controls only. The amplifier, the level in the room, the echo into the microphones and the real buffer are unmeasured ([audio](audio.md)).
 - HTTPS on a physical Echo. TLS timing and memory use on the device remain unmeasured. The [x86 and ARM checks](assist-https.md) used standalone builds and a temporary CA. The [image and CA import checks](agent-image-https.md) cover the optional Buildroot profile. On-device provisioning remains open.
 - Renewal of certificates, and revocation.
-- Continued conversation (`assist_satellite.start_conversation`, or an answer that asks back).
-- A long answer whose speech engine needs more than 10 s for the first sound: it fails with the limit above. The limit is the same for all sources.
+- [Follow-up conversation](voice-satellite.md#follow-up-conversation) on an Echo; it has run in simulation only.
+- An answer from `TTS_END`, without an early start, whose speech engine needs more than 10 s for the first sound: it fails with the limit above.
+- The pauses of an answer have run against a test sink only. What the amplifier does with them is not measured.
+- The [choice of the way](#which-way-an-answer-takes) has run in simulation only: no public certificate, no home router's name lookup and no Echo.
+- [Answers over the connection](#answers-over-the-connection) have run in simulation only. An Echo on Wi-Fi gets 384 ms of sound ahead, so a gap in the network longer than that is heard as a pause.
 - Ducking and a second stream at the same time. Plain media [pauses and continues](media-player.md) instead.
 - The `core` job in `voice-input.yml` runs `synthetic`, `announcements` and a separate `output-failure` build. The Core checks for spoken answers, DL2 conversion, media and HTTPS remain manual.

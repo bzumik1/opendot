@@ -132,7 +132,10 @@ fn state(status: &voice::Status, volume: Option<Volume>) -> State {
         voice::Capture::Running => scene::Capture::Running,
         voice::Capture::Over | voice::Capture::Lost => scene::Capture::Over,
     };
-    let voice = scene::Voice::from_phase(status.phase, capture);
+    let voice = match status.answering {
+        true => Some(scene::Voice::Idle),
+        false => scene::Voice::from_phase(status.phase, capture),
+    };
     let mute = match status.mute {
         _ if voice.is_none() => Mute::Unknown,
         voice::Mute::Unknown => Mute::Unknown,
@@ -1989,6 +1992,11 @@ mod tests {
         on_both(|panel, link| {
             let request = Payload::default().into_bytes();
             link.receive(SUBSCRIBE_REQUEST, &request).unwrap();
+            panel.step(clock());
+            assert!(!dark(panel));
+            assert_eq!(panel.voice.status().phase, "streaming");
+            std::thread::sleep(Timing::default().hold);
+            link.voice.step(link.id, &mut Open).unwrap();
             panel.step(clock());
             assert!(dark(panel));
             assert_eq!(panel.voice.status().phase, "idle");

@@ -44,6 +44,7 @@ mount! {
     speech: "../../agent/src/speech.rs";
     voice: "../../agent/src/voice.rs" + probe;
     wav: "../../agent/src/wav.rs" + probe;
+    way: "../../agent/src/way.rs" + probe;
     boot_ssh: "../../ota/src/boot_ssh.rs" + probe;
     journal: "../../ota/src/journal.rs" + probe;
     link: "../../ota/src/link.rs" + probe;
@@ -159,6 +160,7 @@ pub const TARGETS: &[Target] = &[
     target("output_commands", output::probe::commands, 256 * KIB, KIB),
     target("voice_messages", voice::probe::messages, 256 * KIB, KIB),
     target("voice_machine", voice::probe::machine, 256 * KIB, KIB),
+    target("way_named", way::probe::named_addresses, 256 * KIB, 4 * KIB),
     target("api_raw", api::probe::raw, 256 * KIB, 2 * KIB),
     target("api_messages", api::probe::messages, 256 * KIB, 2 * KIB),
     target("api_deaf", api::probe::deaf, 64 * KIB, KIB),

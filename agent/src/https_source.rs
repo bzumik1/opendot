@@ -126,6 +126,39 @@ impl Site {
         &self.prefix
     }
 
+    pub fn port(&self) -> u16 {
+        self.port
+    }
+
+    pub fn name(&self) -> Option<&str> {
+        match &self.host {
+            Host::Name(name) => Some(name),
+            Host::Address(_) => None,
+        }
+    }
+
+    pub fn literal(&self) -> Option<IpAddr> {
+        match &self.host {
+            Host::Address(ip) => Some(*ip),
+            Host::Name(_) => None,
+        }
+    }
+
+    pub fn usable(ip: IpAddr) -> bool {
+        address(&ip.to_string()).is_some()
+    }
+
+    pub fn identity(&self, trust: &Arc<Trust>) -> Option<Identity> {
+        let name = match &self.host {
+            Host::Address(ip) => ServerName::from(*ip),
+            Host::Name(name) => ServerName::try_from(name.clone()).ok()?,
+        };
+        Some(Identity {
+            name,
+            trust: Arc::clone(trust),
+        })
+    }
+
     pub fn locate(
         &self,
         pins: &[Pin],
@@ -244,7 +277,10 @@ struct Authority {
 }
 
 #[derive(Debug)]
-pub struct Trust(Vec<Authority>);
+pub struct Trust {
+    chosen: Vec<Authority>,
+    public: bool,
+}
 
 impl Trust {
     pub fn load(path: &Path) -> Result<Self, String> {
@@ -269,6 +305,20 @@ impl Trust {
             return Err("the CA file is too large".into());
         }
         Self::parse(&pem)
+    }
+
+    pub fn public() -> Result<Self, String> {
+        #[cfg(opendot_test_authority)]
+        let chosen = match std::env::var_os("OPENDOT_TEST_AUTHORITY") {
+            Some(path) => Self::load(Path::new(&path))?.chosen,
+            None => Vec::new(),
+        };
+        #[cfg(not(opendot_test_authority))]
+        let chosen = Vec::new();
+        Ok(Self {
+            chosen,
+            public: true,
+        })
     }
 
     pub fn parse(pem: &[u8]) -> Result<Self, String> {
@@ -301,12 +351,18 @@ impl Trust {
         if authorities.len() > MAX_AUTHORITIES {
             return Err("the CA file holds too many certificates".into());
         }
-        Ok(Self(authorities))
+        Ok(Self {
+            chosen: authorities,
+            public: false,
+        })
     }
 
     fn roots(&self, now: u64) -> Result<RootCertStore, Fault> {
         let mut roots = RootCertStore::empty();
-        for authority in &self.0 {
+        if self.public {
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        }
+        for authority in &self.chosen {
             if (authority.not_before..=authority.not_after).contains(&now) {
                 roots
                     .add(authority.der.clone())
@@ -546,13 +602,13 @@ pub mod tests {
         thread,
     };
 
-    const AROUND_NOW: [&str; 2] = ["300101000000Z", "300401000000Z"];
-    const PAST: [&str; 2] = ["260101000000Z", "270101000000Z"];
+    pub const AROUND_NOW: [&str; 2] = ["300101000000Z", "300401000000Z"];
+    pub const PAST: [&str; 2] = ["260101000000Z", "270101000000Z"];
     const FUTURE: [&str; 2] = ["310101000000Z", "320101000000Z"];
-    const LOCAL: &[u8] = &[127, 0, 0, 1];
-    const NAME: &str = "ha.example";
+    pub const LOCAL: &[u8] = &[127, 0, 0, 1];
+    pub const NAME: &str = "ha.example";
 
-    type Tls = StreamOwned<ServerConnection, TcpStream>;
+    pub type Tls = StreamOwned<ServerConnection, TcpStream>;
 
     fn tlv(tag: u8, parts: &[&[u8]]) -> Vec<u8> {
         let body = parts.concat();
@@ -613,18 +669,18 @@ pub mod tests {
         tlv(0x30, &[&signed, &algorithm, &tlv(3, &[&[0], &signature])])
     }
 
-    const CA: (&str, u8) = ("OpenDot Test CA", 1);
+    pub const CA: (&str, u8) = ("OpenDot Test CA", 1);
 
     fn authority(ca: (&str, u8), dates: [&str; 2]) -> Vec<u8> {
         certificate(ca, ca, dates, &extension(19, true, &[0x30, 3, 1, 1, 0xff]))
     }
 
-    fn leaf(issuer: (&str, u8), dates: [&str; 2], name: (u8, &[u8])) -> Vec<u8> {
+    pub fn leaf(issuer: (&str, u8), dates: [&str; 2], name: (u8, &[u8])) -> Vec<u8> {
         let names = tlv(0x30, &[&tlv(name.0, &[name.1])]);
         certificate(("server", 9), issuer, dates, &extension(17, false, &names))
     }
 
-    fn address_leaf(dates: [&str; 2]) -> Vec<u8> {
+    pub fn address_leaf(dates: [&str; 2]) -> Vec<u8> {
         leaf(CA, dates, (0x87, LOCAL))
     }
 
@@ -648,19 +704,19 @@ pub mod tests {
         Arc::new(Trust::parse(text.as_bytes()).unwrap())
     }
 
-    fn usual_trust() -> Arc<Trust> {
+    pub fn usual_trust() -> Arc<Trust> {
         trust(&[authority(CA, AROUND_NOW)])
     }
 
     #[derive(Default)]
-    struct Seen {
+    pub struct Seen {
         connections: AtomicUsize,
         requests: Mutex<Vec<(Option<String>, String)>>,
         closed: AtomicBool,
     }
 
-    struct Home {
-        addr: SocketAddr,
+    pub struct Home {
+        pub addr: SocketAddr,
         seen: Arc<Seen>,
     }
 
@@ -693,7 +749,7 @@ pub mod tests {
             Self { addr, seen }
         }
 
-        fn serving(
+        pub fn serving(
             leaf: Vec<u8>,
             respond: impl Fn(&mut Tls, &str) -> bool + Send + 'static,
         ) -> Self {
@@ -732,11 +788,11 @@ pub mod tests {
             Self::serving(leaf, move |tls, _| tls.write_all(text.as_bytes()).is_ok())
         }
 
-        fn connections(&self) -> usize {
+        pub fn connections(&self) -> usize {
             self.seen.connections.load(Ordering::SeqCst)
         }
 
-        fn requests(&self) -> Vec<(Option<String>, String)> {
+        pub fn requests(&self) -> Vec<(Option<String>, String)> {
             self.seen.requests.lock().unwrap().clone()
         }
 
@@ -1085,7 +1141,13 @@ pub mod tests {
         let ca = authority(CA, AROUND_NOW);
         let good = authority_pem();
         let key = pem("PRIVATE KEY", private_key(1).secret_pkcs8_der());
-        assert_eq!(Trust::parse(good.repeat(2).as_bytes()).unwrap().0.len(), 2);
+        assert_eq!(
+            Trust::parse(good.repeat(2).as_bytes())
+                .unwrap()
+                .chosen
+                .len(),
+            2
+        );
         for bad in [
             String::new(),
             "text".into(),

@@ -37,6 +37,8 @@ These need Docker images, a built kernel or signed fixtures that CI does not hav
 - `tools/ubi-guard-qemu/run.sh` and `tools/userdata-guard-qemu/run.sh`, the guard itself ([update writes](buildroot.md#writes-to-nand), [userdata](writable-userdata.md));
 - `tools/uboot-ota-qemu/run.sh`, on a kernel with the guard and loader updates together ([loader updates](uboot-wifi-ota.md)).
 
+Also look for a newer `webpki-roots` on crates.io, the list of public certificate authorities in the agent. Take it into `Cargo.lock`, the licence tables and the notices after reading what changed ([why](announcements.md#which-certificates-are-trusted)).
+
 ## Checklist
 
 ### 1. Remote trial confirmation, no loops on router loss

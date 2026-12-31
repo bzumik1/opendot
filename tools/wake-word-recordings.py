@@ -9,6 +9,7 @@ SPOKEN = {
     "sentences": "Turn on the light in the kitchen. What is the weather going to be like tomorrow? Okay, so now we have to decide.",
     "other": "hey jarvis",
 }
+CONFUSABLE = {"similar": "okay nana"}
 
 
 def sox(path, *arguments, effects):
@@ -17,7 +18,7 @@ def sox(path, *arguments, effects):
 
 
 def render(directory, voice):
-    for name, text in SPOKEN.items():
+    for name, text in (SPOKEN | CONFUSABLE).items():
         wav = directory / f"{name}.wav"
         subprocess.run(["flite", "-voice", voice, "-o", wav, "-t", text], check=True)
         sox(directory / f"{name}.pcm", wav, effects=["gain", "-n", "-6", *TRIM])

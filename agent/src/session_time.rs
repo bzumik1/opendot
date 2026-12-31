@@ -55,6 +55,8 @@ enum Phase {
     Idle,
     Wanted,
     Sent(Instant),
+    Unanswered,
+    Flushing,
 }
 
 struct State {
@@ -139,8 +141,12 @@ impl Clock {
                         joined = Some(state.round);
                         let _ = (&self.waker).write(&[0]);
                     }
-                    Phase::Sent(sent) if self.expired(sent) => {}
+                    Phase::Sent(sent) if self.expired(sent) => {
+                        state.phase = Phase::Unanswered;
+                        let _ = (&self.waker).write(&[0]);
+                    }
                     Phase::Wanted | Phase::Sent(_) => joined = Some(state.round),
+                    Phase::Unanswered | Phase::Flushing => {}
                 }
             }
             state = self
@@ -237,20 +243,38 @@ impl Clock {
         wanted
     }
 
+    pub fn take_flush(&self) -> bool {
+        let mut state = self.lock();
+        let unanswered = matches!(state.phase, Phase::Unanswered);
+        if unanswered {
+            state.phase = Phase::Flushing;
+        }
+        unanswered
+    }
+
+    pub fn flushed(&self) {
+        let mut state = self.lock();
+        if matches!(state.phase, Phase::Flushing) {
+            state.phase = Phase::Idle;
+            self.changed.notify_all();
+        }
+    }
+
     pub fn receive(&self, payload: &[u8]) {
         let taken = Instant::now();
         let mut state = self.lock();
-        let Phase::Sent(sent) = state.phase else {
-            return;
-        };
-        state.phase = Phase::Idle;
-        if !self.expired(sent) {
-            state.answer = Some((state.round, Sample::parse(payload, taken)));
+        match state.phase {
+            Phase::Idle | Phase::Wanted => return,
+            Phase::Sent(sent) if !self.expired(sent) => {
+                state.answer = Some((state.round, Sample::parse(payload, taken)));
+            }
+            Phase::Sent(_) | Phase::Unanswered | Phase::Flushing => {}
         }
+        state.phase = Phase::Idle;
         self.changed.notify_all();
     }
 
-    #[cfg(feature = "weekly-lab")]
+    #[cfg(feature = "announce-https")]
     pub fn is_closed(&self) -> bool {
         self.lock().closed
     }
@@ -420,6 +444,52 @@ pub mod tests {
         wait_request(&clock);
         clock.receive(&response(NOW as u32 + 9));
         assert_eq!(second.join().unwrap().unwrap().epoch, NOW + 9);
+    }
+
+    #[test]
+    fn a_request_nobody_answers_does_not_stop_the_later_ones() {
+        let clock = clock(100);
+        let first = ask(&clock);
+        wait_request(&clock);
+        assert_eq!(first.join().unwrap().unwrap_err(), Missing::Unanswered);
+        assert!(!clock.take_flush());
+        thread::sleep(Duration::from_millis(30));
+        let second = ask(&clock);
+        let started = Instant::now();
+        while !clock.take_flush() {
+            assert!(started.elapsed() < Duration::from_secs(2), "no flush");
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!clock.take_flush());
+        assert!(!clock.take_request());
+        clock.flushed();
+        wait_request(&clock);
+        clock.flushed();
+        clock.receive(&response(NOW as u32 + 3));
+        assert_eq!(second.join().unwrap().unwrap().epoch, NOW + 3);
+    }
+
+    #[test]
+    fn an_answer_that_comes_while_flushing_is_thrown_away() {
+        let clock = clock(400);
+        let first = ask(&clock);
+        wait_request(&clock);
+        thread::sleep(Duration::from_millis(250));
+        let joined = ask(&clock);
+        assert_eq!(first.join().unwrap().unwrap_err(), Missing::Unanswered);
+        thread::sleep(Duration::from_millis(60));
+        let second = ask(&clock);
+        let started = Instant::now();
+        while !clock.take_flush() {
+            assert!(started.elapsed() < Duration::from_secs(2), "no flush");
+            thread::sleep(Duration::from_millis(1));
+        }
+        clock.receive(&response(NOW as u32 + 900));
+        assert_eq!(joined.join().unwrap().unwrap_err(), Missing::Unanswered);
+        clock.flushed();
+        wait_request(&clock);
+        clock.receive(&response(NOW as u32 + 7));
+        assert_eq!(second.join().unwrap().unwrap().epoch, NOW + 7);
     }
 
     #[test]

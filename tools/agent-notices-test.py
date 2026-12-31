@@ -1006,7 +1006,7 @@ class Observer(Base):
         self.assertNotIn(str(self.base), text)
 
     def test_the_agent_headers_are_unchanged(self):
-        for profile, count in (("0", 25), ("1", 36)):
+        for profile, count in (("0", 25), ("1", 37)):
             text = self.fixture(profile).generate()
             self.assertTrue(text.startswith(f"OpenDot agent third-party notices, profile {profile}\n{count} crates.io packages\n"))
 
@@ -1434,7 +1434,7 @@ class Satellite(Base):
     def test_lists_the_https_packages_and_the_wake_word_notices(self):
         satellite = self.fixture("satellite").generate()
         self.assertEqual(notices.PROFILES["satellite"], notices.PROFILES["1"])
-        self.assertIn("36 crates.io packages", satellite)
+        self.assertIn("37 crates.io packages", satellite)
         self.assertIn("profile satellite", satellite)
         for name in ("ring", "rustls", "rustls-webpki", "untrusted"):
             self.assertIn(f"Package: {name}\n", satellite)

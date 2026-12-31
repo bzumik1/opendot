@@ -19,7 +19,7 @@ media-output = []
 simulated-output = ["media-output"]
 announce = ["media-output"]
 speaker-output = ["announce", "dep:opendot-speaker-dsp"]
-announce-https = ["announce", "dep:rustls"]
+announce-https = ["announce", "dep:rustls", "dep:webpki-roots"]
 simulated-peripherals = ["simulated-output"]
 simulated-ultrasound = []
 
@@ -29,6 +29,7 @@ opendot-bootctl-ubi = { path = "../bootctl-ubi", optional = true }
 base64 = { version = "0.22.1", default-features = false, features = ["std"] }
 libc = { version = "0.2.191", default-features = false }
 rustls = { version = "0.23.49", default-features = false, features = ["std", "ring"], optional = true }
+webpki-roots = { version = "1.0.12", optional = true }
 snow = { version = "0.10.3", default-features = false, features = ["std", "use-chacha20poly1305", "use-sha2", "use-curve25519", "use-getrandom"] }
 micprobe = { path = "../tools/micprobe", optional = true }
 voice-input = { path = "../voice-input", optional = true }
@@ -38,7 +39,7 @@ opendot-ultrasound-presence = { path = "../ultrasound-presence" }
 wake-word = { path = "../wake-word", optional = true }
 
 [lints.rust]
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(opendot_aloop)', 'cfg(opendot_ul9)', 'cfg(opendot_maintenance)'] }
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(opendot_aloop)', 'cfg(opendot_ul9)', 'cfg(opendot_maintenance)', 'cfg(opendot_test_authority)'] }
 
 [dev-dependencies]
 opendot-bootctl = { path = "../bootctl" }

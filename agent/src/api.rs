@@ -1,8 +1,6 @@
 use crate::diagnostics::{self, Diagnostics};
 #[cfg(feature = "media-output")]
 use crate::output::{self, Output};
-#[cfg(feature = "announce-https")]
-use crate::session_time::{self, Clock};
 use crate::{
     ambient::{self, Ambient},
     noise::{NoiseKey, Session, Step},
@@ -11,6 +9,12 @@ use crate::{
     sensors::{self, Sensors},
     telemetry::{self, Telemetry},
     voice::{self, Outlet, Voice, Wait},
+};
+#[cfg(feature = "announce-https")]
+use crate::{
+    output::Activity,
+    session_time::{self, Clock},
+    way::{self, Way},
 };
 use std::{
     collections::VecDeque,
@@ -38,6 +42,10 @@ const MODEL: &str = "Echo Dot (5th Gen)";
 pub const PROJECT_NAME: &str = "opendot.agent";
 const MAX_CLIENTS: usize = 4;
 const MAX_WAITING_BYTES: usize = 4096;
+#[cfg(feature = "announce-https")]
+const WAY_RETRY: Duration = Duration::from_millis(250);
+#[cfg(feature = "announce-https")]
+const HANG_UP_WAIT: Duration = Duration::from_millis(500);
 
 pub const HELLO_REQUEST: u32 = 1;
 pub const HELLO_RESPONSE: u32 = 2;
@@ -355,6 +363,8 @@ struct Connection<'a> {
     outbox: Outbox,
     #[cfg(feature = "announce-https")]
     time: Option<Timekeeper>,
+    #[cfg(feature = "announce-https")]
+    way: Option<way::Link>,
     config: &'a Config,
     noise: Option<Session<'a>>,
     buffer: Vec<u8>,
@@ -367,7 +377,9 @@ struct Connection<'a> {
     accepted: Instant,
     last_received: Instant,
     ping_sent: bool,
-    keepalive_unanswered: bool,
+    pings_owed: u32,
+    #[cfg(feature = "announce-https")]
+    pings_before_flushed: u32,
 }
 
 impl<'a> Connection<'a> {
@@ -381,6 +393,8 @@ impl<'a> Connection<'a> {
             outbox: Outbox::default(),
             #[cfg(feature = "announce-https")]
             time: None,
+            #[cfg(feature = "announce-https")]
+            way: None,
             config,
             noise: config
                 .encryption
@@ -396,7 +410,9 @@ impl<'a> Connection<'a> {
             accepted,
             last_received: accepted,
             ping_sent: false,
-            keepalive_unanswered: false,
+            pings_owed: 0,
+            #[cfg(feature = "announce-https")]
+            pings_before_flushed: 0,
         }
     }
 
@@ -419,6 +435,12 @@ impl<'a> Connection<'a> {
         if let Some(voice) = self.config.voice.as_deref() {
             limit_send_buffer(&self.stream)?;
             self.voice = Some(voice.attach()?);
+            #[cfg(feature = "announce-https")]
+            if let Some(chooser) = voice.chooser() {
+                let streams = self.voice.as_ref().is_some_and(|link| link.streams());
+                self.way =
+                    Some(chooser.attach(if streams { Way::Connection } else { Way::Https })?);
+            }
         }
         #[cfg(feature = "media-output")]
         if let Some(output) = self.config.output.as_deref() {
@@ -470,9 +492,8 @@ impl<'a> Connection<'a> {
             if self.greeted && !self.ping_sent {
                 let ping_due = self.last_received + self.config.keepalive;
                 if now >= ping_due {
-                    self.send(PING_REQUEST, &[])?;
+                    self.ping()?;
                     self.ping_sent = true;
-                    self.keepalive_unanswered = true;
                     continue;
                 }
                 wait = wait.min(ping_due - now);
@@ -506,9 +527,27 @@ impl<'a> Connection<'a> {
             };
             self.flush()?;
             step.writable |= self.report_problem()?;
+            step.writable |= self.report_notice()?;
             step.writable |= self.report_output()?;
             step.writable |= self.report_diagnostics()?;
+            #[cfg(feature = "announce-https")]
+            {
+                step.writable |= self.report_way()?;
+            }
             self.flush()?;
+            #[cfg(feature = "announce-https")]
+            match self.change_of_way() {
+                Some(true) => {
+                    if let Some(time) = &self.time {
+                        time.clock.close();
+                    }
+                    drop(self.voice.take());
+                    self.hang_up();
+                    return Ok("the way of the answers changes");
+                }
+                Some(false) => step = step.or(Wait::until(Instant::now() + WAY_RETRY)),
+                None => {}
+            }
             if let Some((voice, id)) = voice
                 && let Some(deadline) = voice.closing()
             {
@@ -566,6 +605,8 @@ impl<'a> Connection<'a> {
         let voice = voice.chain(self.output.iter().map(|link| &link.wake));
         #[cfg(feature = "announce-https")]
         let voice = voice.chain(self.time.iter().map(|time| &time.wake));
+        #[cfg(feature = "announce-https")]
+        let voice = voice.chain(self.way.iter().map(|way| &way.wake));
         voice
             .chain(self.diagnostics.iter().map(|link| &link.wake))
             .chain(self.ambient.iter().map(|link| &link.wake))
@@ -667,10 +708,33 @@ impl<'a> Connection<'a> {
 
     #[cfg(feature = "announce-https")]
     fn ask_time(&mut self) -> io::Result<()> {
+        if self.time.as_ref().is_some_and(|t| t.clock.take_flush()) {
+            self.ping()?;
+            self.pings_before_flushed = self.pings_owed;
+        }
         if self.time.as_ref().is_some_and(|t| t.clock.take_request()) {
             self.send(session_time::REQUEST, &[])?;
         }
         Ok(())
+    }
+
+    fn ping(&mut self) -> io::Result<()> {
+        self.send(PING_REQUEST, &[])?;
+        self.pings_owed += 1;
+        Ok(())
+    }
+
+    fn pinged_back(&mut self) {
+        self.pings_owed -= 1;
+        #[cfg(feature = "announce-https")]
+        if self.pings_before_flushed > 0 {
+            self.pings_before_flushed -= 1;
+            if self.pings_before_flushed == 0
+                && let Some(time) = &self.time
+            {
+                time.clock.flushed();
+            }
+        }
     }
 
     #[cfg(not(feature = "media-output"))]
@@ -693,6 +757,35 @@ impl<'a> Connection<'a> {
         self.send(output::PROBLEM_STATE_RESPONSE, &state)?;
         if let Some(link) = &mut self.output {
             link.problem_reported(failed);
+        }
+        Ok(false)
+    }
+
+    #[cfg(not(feature = "media-output"))]
+    fn report_notice(&mut self) -> io::Result<bool> {
+        Ok(false)
+    }
+
+    #[cfg(feature = "media-output")]
+    fn tells_notice(&self) -> bool {
+        self.config.player.is_some() && self.config.voice.is_some()
+    }
+
+    #[cfg(feature = "media-output")]
+    fn report_notice(&mut self) -> io::Result<bool> {
+        if !self.tells_notice() {
+            return Ok(false);
+        }
+        let Some(notice) = self.output.as_ref().and_then(output::Link::pending_notice) else {
+            return Ok(false);
+        };
+        if !self.writable()? {
+            return Ok(true);
+        }
+        let state = output::notice_state(fnv1_hash(output::NOTICE_OBJECT_ID), notice);
+        self.send(output::NOTICE_STATE_RESPONSE, &state)?;
+        if let Some(link) = &mut self.output {
+            link.notice_reported(notice);
         }
         Ok(false)
     }
@@ -735,6 +828,57 @@ impl<'a> Connection<'a> {
             link.reported(revision);
         }
         Ok(false)
+    }
+
+    #[cfg(feature = "announce-https")]
+    fn report_way(&mut self) -> io::Result<bool> {
+        let Some(status) = self.way.as_ref().and_then(way::Link::pending) else {
+            return Ok(false);
+        };
+        if !self.writable()? {
+            return Ok(true);
+        }
+        let state = way::Link::state(fnv1_hash(way::OBJECT_ID), &status);
+        self.send(way::STATE_RESPONSE, &state)?;
+        if let Some(link) = &mut self.way {
+            link.reported(status);
+        }
+        Ok(false)
+    }
+
+    #[cfg(feature = "announce-https")]
+    fn change_of_way(&mut self) -> Option<bool> {
+        let (way, link) = self.way.as_mut().zip(self.voice.as_ref())?;
+        if !link.voice.owns(link.id) {
+            return None;
+        }
+        if let Some(time) = &self.time {
+            way.chooser.attend(&time.clock);
+        }
+        let (outbox, config) = (&self.outbox, self.config);
+        let leaving_https = way.serving == Way::Https;
+        way.change(Instant::now(), || {
+            let silent = config
+                .output
+                .as_ref()
+                .is_none_or(|output| match output.activity() {
+                    Activity::Idle => true,
+                    Activity::Paused => leaving_https,
+                    Activity::Playing => false,
+                });
+            silent && outbox.is_empty() && link.voice.settled(link.id)
+        })
+    }
+
+    #[cfg(feature = "announce-https")]
+    fn hang_up(&mut self) {
+        let _ = self.stream.shutdown(std::net::Shutdown::Write);
+        if self.stream.set_read_timeout(Some(HANG_UP_WAIT)).is_err() {
+            return;
+        }
+        let deadline = Instant::now() + HANG_UP_WAIT;
+        let mut chunk = [0u8; 256];
+        while Instant::now() < deadline && matches!(self.stream.read(&mut chunk), Ok(1..)) {}
     }
 
     fn poll(&self, wait: Duration, step: Wait) -> io::Result<bool> {
@@ -808,9 +952,9 @@ impl<'a> Connection<'a> {
             }
             DISCONNECT_RESPONSE => return Ok(Flow::Close("disconnect confirmed")),
             PING_REQUEST => self.send(PING_RESPONSE, &[])?,
-            PING_RESPONSE if self.keepalive_unanswered => self.keepalive_unanswered = false,
+            PING_RESPONSE if self.pings_owed > 0 => self.pinged_back(),
             DEVICE_INFO_REQUEST => {
-                let features = self.voice.as_ref().map_or(0, |link| link.voice.features());
+                let features = self.voice.as_ref().map_or(0, |link| link.features());
                 let response = device_info(&self.config.identity, features);
                 self.send(DEVICE_INFO_RESPONSE, &response)?;
             }
@@ -845,11 +989,20 @@ impl<'a> Connection<'a> {
                         let key = fnv1_hash(output::PROBLEM_OBJECT_ID);
                         self.send(output::LIST_PROBLEM_RESPONSE, &output::problem_entity(key))?;
                     }
+                    if self.tells_notice() {
+                        let key = fnv1_hash(output::NOTICE_OBJECT_ID);
+                        self.send(output::LIST_NOTICE_RESPONSE, &output::notice_entity(key))?;
+                    }
                 }
                 if let Some(link) = &self.diagnostics {
                     for (kind, entity) in link.entities(fnv1_hash) {
                         self.send(kind, &entity)?;
                     }
+                }
+                #[cfg(feature = "announce-https")]
+                if self.way.is_some() {
+                    let key = fnv1_hash(way::OBJECT_ID);
+                    self.send(way::LIST_RESPONSE, &way::Link::entity(key))?;
                 }
                 self.send(LIST_ENTITIES_DONE_RESPONSE, &[])?;
             }
@@ -886,9 +1039,20 @@ impl<'a> Connection<'a> {
                 if let Some(link) = &mut self.presence {
                     link.subscribe();
                 }
+                #[cfg(feature = "announce-https")]
+                if let Some(link) = &mut self.way {
+                    link.subscribe();
+                }
             }
             #[cfg(feature = "media-output")]
             output::COMMAND_REQUEST => {
+                #[cfg(feature = "announce-https")]
+                if let Some(link) = &self.voice {
+                    let key = fnv1_hash(output::OBJECT_ID);
+                    if let Some(url) = output::commanded_url(key, &frame.payload) {
+                        link.voice.hint(link.id, &url, link.clock.as_ref());
+                    }
+                }
                 if let Some(link) = &mut self.output {
                     let player = self.config.player.as_deref();
                     link.receive(fnv1_hash(output::OBJECT_ID), &frame.payload, player)?;
@@ -1979,6 +2143,44 @@ pub(crate) mod tests {
         plain.send(SUBSCRIBE_STATES_REQUEST, &[]);
         plain.expect(SENSOR_STATE_RESPONSE);
         assert!(rx.try_recv().is_err());
+    }
+
+    #[cfg(feature = "announce-https")]
+    #[test]
+    fn a_time_request_nobody_answers_is_fenced_off_by_a_ping() {
+        use std::sync::atomic::AtomicBool;
+        let mut config = noise_config();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        config.maintenance = Some(tx);
+        let (addr, _slots) = start_counted(config);
+        let mut client = NoiseClient::connect(addr);
+        client.session();
+        client.answers_pings = false;
+        let clock = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let ask = || {
+            let clock = Arc::clone(&clock);
+            thread::spawn(move || clock.sample(&AtomicBool::new(false)))
+        };
+        let answer = |client: &mut NoiseClient, epoch| {
+            client.send(
+                session_time::RESPONSE as u16,
+                &session_time::tests::response(epoch),
+            );
+        };
+        let first = ask();
+        client.expect(session_time::REQUEST);
+        assert!(first.join().unwrap().is_err());
+        thread::sleep(Duration::from_millis(30));
+        let second = ask();
+        client.expect(PING_REQUEST);
+        answer(&mut client, 1_800_000_000);
+        client.send(PING_RESPONSE as u16, &[]);
+        client.expect(session_time::REQUEST);
+        answer(&mut client, 1_800_000_007);
+        assert_eq!(
+            second.join().unwrap().unwrap().now().as_secs(),
+            1_800_000_007
+        );
     }
 
     #[cfg(feature = "announce-https")]

@@ -27,8 +27,11 @@ pub const STATE_RESPONSE: u32 = 64;
 pub const COMMAND_REQUEST: u32 = 65;
 pub const LIST_PROBLEM_RESPONSE: u32 = 12;
 pub const PROBLEM_STATE_RESPONSE: u32 = 21;
+pub const LIST_NOTICE_RESPONSE: u32 = 18;
+pub const NOTICE_STATE_RESPONSE: u32 = 27;
 pub const OBJECT_ID: &str = "announcer";
 pub const PROBLEM_OBJECT_ID: &str = "output_problem";
+pub const NOTICE_OBJECT_ID: &str = "announcement_notice";
 pub const STEP: u8 = 5;
 
 const FEATURE_PAUSE: u64 = 1;
@@ -52,7 +55,9 @@ const PLAYER_FEATURES: u64 = FEATURE_PAUSE
     | FEATURE_REPEAT_SET
     | FEATURE_MEDIA_ANNOUNCE
     | FEATURE_MEDIA_ENQUEUE;
-const PURPOSES: [u64; 2] = [0, 1];
+const SOURCE_RATE: u64 = 0;
+const PURPOSE_DEFAULT: u64 = 0;
+const PURPOSE_ANNOUNCEMENT: u64 = 1;
 const PLAYED_FORMAT: pcm::Format = pcm::Format {
     rate: 48_000,
     channels: 1,
@@ -159,12 +164,40 @@ pub trait Playback: Send + Sync {
     fn stop(&self);
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(not(feature = "announce"), allow(dead_code))]
+pub enum Notice {
+    #[default]
+    None,
+    NoHttps,
+    #[cfg(feature = "announce-https")]
+    Checking,
+    NotWav,
+}
+
+impl Notice {
+    pub fn text(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::NoHttps => "Not played: Home Assistant has no working HTTPS address",
+            #[cfg(feature = "announce-https")]
+            Self::Checking => {
+                "Not played: the HTTPS address of Home Assistant was still being checked, try again"
+            }
+            Self::NotWav => {
+                "Not played: the announcement was not WAV audio, talk to the speaker once and try again"
+            }
+        }
+    }
+}
+
 struct Inner {
     level: Level,
     revision: u64,
     activity: Activity,
     reports: u64,
     failed: bool,
+    notice: Notice,
     next_id: u64,
     listeners: Vec<(u64, UnixStream)>,
 }
@@ -188,6 +221,7 @@ impl Default for Output {
                 activity: Activity::Idle,
                 reports: 0,
                 failed: false,
+                notice: Notice::None,
                 next_id: 0,
                 listeners: Vec::new(),
             }),
@@ -290,12 +324,26 @@ impl Output {
         }
     }
 
+    #[cfg(feature = "announce")]
+    pub fn set_notice(&self, notice: Notice) {
+        let mut inner = self.lock();
+        if inner.notice != notice {
+            inner.notice = notice;
+            inner.wake();
+        }
+    }
+
+    #[cfg(all(test, feature = "announce"))]
+    pub fn notice(&self) -> Notice {
+        self.lock().notice
+    }
+
     #[cfg(all(test, feature = "announce"))]
     pub fn playing(&self) -> bool {
         self.activity() == Activity::Playing
     }
 
-    #[cfg(all(test, feature = "announce"))]
+    #[cfg(any(feature = "announce-https", all(test, feature = "announce")))]
     pub fn activity(&self) -> Activity {
         self.lock().activity
     }
@@ -317,6 +365,7 @@ impl Output {
             subscribed: false,
             reported: None,
             problem_reported: None,
+            notice_reported: None,
         })
     }
 }
@@ -434,6 +483,13 @@ impl Request {
     }
 }
 
+#[cfg(feature = "announce-https")]
+pub fn commanded_url(key: u32, payload: &[u8]) -> Option<String> {
+    let request = Request::parse(payload).ok()?;
+    let ours = (request.key, request.device) == (key, 0);
+    String::from_utf8(request.media.filter(|_| ours)?).ok()
+}
+
 pub struct Link<'a> {
     output: &'a Output,
     id: u64,
@@ -443,6 +499,7 @@ pub struct Link<'a> {
     subscribed: bool,
     reported: Option<u64>,
     problem_reported: Option<bool>,
+    notice_reported: Option<Notice>,
 }
 
 impl Link<'_> {
@@ -450,6 +507,16 @@ impl Link<'_> {
         self.subscribed = true;
         self.reported = None;
         self.problem_reported = None;
+        self.notice_reported = None;
+    }
+
+    pub fn pending_notice(&self) -> Option<Notice> {
+        let notice = self.output.lock().notice;
+        (self.subscribed && self.notice_reported != Some(notice)).then_some(notice)
+    }
+
+    pub fn notice_reported(&mut self, notice: Notice) {
+        self.notice_reported = Some(notice);
     }
 
     pub fn pending_problem(&self) -> Option<bool> {
@@ -551,10 +618,13 @@ pub fn entity(key: u32, plays: bool) -> Vec<u8> {
     if plays {
         features |= PLAYER_FEATURES;
         message = message.bool(8, true);
-        for purpose in PURPOSES {
+        for (purpose, rate) in [
+            (PURPOSE_DEFAULT, PLAYED_FORMAT.rate.into()),
+            (PURPOSE_ANNOUNCEMENT, SOURCE_RATE),
+        ] {
             let format = Message::default()
                 .string(1, "wav")
-                .uint(2, PLAYED_FORMAT.rate.into())
+                .uint(2, rate)
                 .uint(3, PLAYED_FORMAT.channels.into())
                 .uint(4, purpose)
                 .uint(5, pcm::SAMPLE_BYTES as u64);
@@ -585,6 +655,22 @@ pub fn problem_entity(key: u32) -> Vec<u8> {
         .string(3, "Output problem")
         .string(5, "problem")
         .uint(9, CATEGORY_DIAGNOSTIC)
+        .into_bytes()
+}
+
+pub fn notice_entity(key: u32) -> Vec<u8> {
+    Message::default()
+        .string(1, NOTICE_OBJECT_ID)
+        .fixed32(2, key)
+        .string(3, "Announcement notice")
+        .uint(7, CATEGORY_DIAGNOSTIC)
+        .into_bytes()
+}
+
+pub fn notice_state(key: u32, notice: Notice) -> Vec<u8> {
+    Message::default()
+        .fixed32(1, key)
+        .string(2, notice.text())
         .into_bytes()
 }
 
@@ -641,9 +727,12 @@ pub fn console(output: Arc<Output>, next: Console) -> Console {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::api::{
-        fnv1_hash,
-        tests::{KEY, NoiseClient, noise_config, start, start_counted, wait_for_free_slots},
+    use crate::{
+        api::{
+            fnv1_hash,
+            tests::{KEY, NoiseClient, noise_config, start, start_counted, wait_for_free_slots},
+        },
+        voice::Voice,
     };
     #[cfg(feature = "announce")]
     use std::sync::atomic::AtomicBool;
@@ -736,10 +825,20 @@ pub(crate) mod tests {
     }
 
     fn subscribed_player(addr: SocketAddr, failed: bool) -> NoiseClient {
+        subscribed_device(addr, failed, false)
+    }
+
+    fn subscribed_device(addr: SocketAddr, failed: bool, voice: bool) -> NoiseClient {
         let mut client = connect(addr);
         client.send(SUBSCRIBE, &[]);
         client.expect(UPTIME);
         assert_eq!(client.receive().unwrap(), problem(failed));
+        if voice {
+            assert_eq!(
+                client.expect(NOTICE_STATE_RESPONSE),
+                notice_state(fnv1_hash(NOTICE_OBJECT_ID), Notice::None)
+            );
+        }
         assert_eq!(
             client.expect(STATE_RESPONSE),
             state(key(), level(50, false))
@@ -1057,7 +1156,7 @@ pub(crate) mod tests {
             formats,
             [
                 b"\x0a\x03wav\x10\x80\xf7\x02\x18\x01\x28\x02".to_vec(),
-                b"\x0a\x03wav\x10\x80\xf7\x02\x18\x01\x20\x01\x28\x02".to_vec(),
+                b"\x0a\x03wav\x18\x01\x20\x01\x28\x02".to_vec(),
             ]
         );
     }
@@ -1095,6 +1194,32 @@ pub(crate) mod tests {
             problem_entity(fnv1_hash(PROBLEM_OBJECT_ID))
         );
         client.expect(DONE);
+    }
+
+    #[test]
+    fn only_a_voice_satellite_with_a_player_has_the_announcement_notice() {
+        for (voice, plays) in [(false, false), (false, true), (true, false), (true, true)] {
+            let mut config = noise_config();
+            config.output = Some(Arc::new(Output::default()));
+            if plays {
+                config.player = Some(Arc::new(Calls::default()));
+            }
+            if voice {
+                config.enable_voice(Arc::new(Voice::synthetic())).unwrap();
+            }
+            let mut client = connect(start(config));
+            let listed = notice_entity(fnv1_hash(NOTICE_OBJECT_ID));
+            let reported = notice_state(fnv1_hash(NOTICE_OBJECT_ID), Notice::None);
+            for (request, last, notice) in [
+                (LIST, DONE, (LIST_NOTICE_RESPONSE, listed)),
+                (SUBSCRIBE, STATE_RESPONSE, (NOTICE_STATE_RESPONSE, reported)),
+            ] {
+                client.send(request, &[]);
+                let messages = std::iter::from_fn(|| client.receive().filter(|m| m.0 != last));
+                let count = messages.filter(|message| *message == notice).count();
+                assert_eq!(count, usize::from(voice && plays));
+            }
+        }
     }
 
     #[test]
@@ -1552,7 +1677,7 @@ pub(crate) mod tests {
         voice_handoff: bool,
         on_playing: impl FnOnce(&mut NoiseClient),
     ) -> NoiseClient {
-        let mut client = subscribed_player(addr, false);
+        let mut client = subscribed_device(addr, false, voice_handoff);
         if voice_handoff {
             expect_notice(&mut client, "none");
         }

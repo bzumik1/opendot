@@ -96,7 +96,10 @@ impl Monitor {
             voice::Capture::Over => scene::Capture::Over,
             voice::Capture::Lost => scene::Capture::NotYet,
         };
-        let mut light = scene::Voice::from_phase(status.phase, capture).unwrap_or_default();
+        let mut light = match status.answering {
+            true => scene::Voice::Idle,
+            false => scene::Voice::from_phase(status.phase, capture).unwrap_or_default(),
+        };
         if self.extended {
             light = self.scene(light, &status, now);
         }

@@ -137,6 +137,8 @@ mod voice_input;
 mod wake;
 #[cfg(feature = "announce")]
 mod wav;
+#[cfg(feature = "announce-https")]
+mod way;
 #[cfg(feature = "weekly-lab")]
 mod weekly;
 
@@ -309,9 +311,24 @@ const OPTIONS: &[(&str, &str)] = &[
         "--wake-audio MS",
         "Offer Home Assistant 2026.12 the last MS milliseconds before the decision, so that it can check the wake word itself. MS is 100-5000, 1500 is typical. The audio stays in memory, Mute erases it, and it is sent only when Home Assistant asked for it and the wake word was detected. Off without this option. Needs --wake-word.",
     ),
+    #[cfg(feature = "announce")]
+    (
+        "--follow-up",
+        "Listen again without the wake word when an answer asks a question or Home Assistant starts a conversation. Only after the sound was played to its end and the ring shows that the microphone is open, at most five times in a row. Takes no value. Off without this option. Needs --voice, --output and a ring.",
+    ),
+    #[cfg(feature = "announce-https")]
+    (
+        "--answer-way auto|https|connection",
+        "How the spoken answers of Home Assistant reach the device. auto (the default): the device picks. It downloads each answer over HTTPS when Home Assistant names an https address whose certificate checks out, and otherwise has the sound sent over the encrypted connection it already has, which needs no address and no certificate. It never downloads over plain HTTP from another machine. https: only ever download. connection: only ever use the connection. With --announce-source, auto means downloading from those addresses. Announcements are always downloaded, whatever is chosen here. Needs --voice; connection also needs --output and --encryption-key-file.",
+    ),
+    #[cfg(all(feature = "announce", not(feature = "announce-https")))]
+    (
+        "--answer-way auto|https|connection",
+        "How the spoken answers of Home Assistant reach the device. auto (the default): from --announce-source when one is given, otherwise over the encrypted connection of the voice satellite. https: only ever download. connection: only ever use the connection. This build cannot download over HTTPS. Needs --voice; connection also needs --output and --encryption-key-file.",
+    ),
     (
         "--timers memory|FILE",
-        "Keep the voice timers of Home Assistant on the device: they count down, ring and light the ring without a connection. FILE holds them over a restart, memory does not. Sounds need --announce-source. Needs --voice.",
+        "Keep the voice timers of Home Assistant on the device: they count down, ring and light the ring without a connection. FILE holds them over a restart, memory does not. Sounds need --output. Needs --voice.",
     ),
     (
         "--playback-disabled",
@@ -382,7 +399,7 @@ const OPTIONS: &[(&str, &str)] = &[
     #[cfg(feature = "announce-https")]
     (
         "--announce-ca PATH",
-        "PEM certificates to trust for HTTPS sources. Needs an HTTPS --announce-source. Once only.",
+        "PEM certificates to trust for HTTPS, and no others. With an HTTPS --announce-source, or without any --announce-source for the address Home Assistant names; without this option that address is checked against the public certificate authorities. Once only.",
     ),
     #[cfg(feature = "announce-https")]
     (
@@ -610,6 +627,7 @@ pub(crate) fn player_with_sink(
         if !voice.set_speaker(speaker) {
             return Err("the voice satellite already has another output".into());
         }
+        player.on_stop(Box::new(move || voice.media_stop()));
     }
     Ok(player)
 }
@@ -782,10 +800,11 @@ struct Secure {
 
 #[cfg(feature = "announce-https")]
 impl Secure {
-    fn sources(&self) -> Result<Vec<http_source::Origin>, String> {
+    fn sources(&self, learns: bool) -> Result<Vec<http_source::Origin>, String> {
         if self.sites.is_empty() {
             return match (&self.ca, self.pins.is_empty()) {
                 (None, true) => Ok(Vec::new()),
+                (Some(_), true) if learns => Ok(Vec::new()),
                 _ => Err(
                     "--announce-ca and --announce-address need an https --announce-source".into(),
                 ),
@@ -805,6 +824,14 @@ impl Secure {
 }
 
 #[cfg(feature = "announce")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AnswerWay {
+    Auto,
+    Https,
+    Connection,
+}
+
+#[cfg(feature = "announce")]
 type Sounder = announce::Player;
 #[cfg(not(feature = "announce"))]
 enum Sounder {}
@@ -819,9 +846,7 @@ fn keep_timers(
         file => Some(timer_state::Store::open(PathBuf::from(file))?),
     };
     #[cfg(feature = "announce")]
-    let chimer = player
-        .clone()
-        .map(|player| player as Arc<dyn timers::Chimer>);
+    let chimer = player.map(|player| player as Arc<dyn timers::Chimer>);
     #[cfg(not(feature = "announce"))]
     let chimer = player.map(|player| match *player {});
     let kept = if store.is_some() { "a file" } else { "memory" };
@@ -835,13 +860,6 @@ fn keep_timers(
     })?;
     if !voice.set_timers(Arc::clone(&timers)) {
         return Err("the voice satellite already has timers".into());
-    }
-    #[cfg(feature = "announce")]
-    if let Some(player) = player {
-        let stopped = Arc::clone(&timers);
-        player.on_stop(Box::new(move || {
-            stopped.dismiss(timers::Dismissal::MediaStop);
-        }));
     }
     eprintln!(
         "timers: kept in {kept}, {sound} sounds; commands on stdin: {}",
@@ -878,6 +896,10 @@ fn serve(args: &[OsString]) -> Result<(), String> {
     let mut acoustic_report = None;
     let mut ultrasound = None;
     let mut playback_disabled = false;
+    #[cfg(feature = "announce")]
+    let mut follow_up = false;
+    #[cfg(feature = "announce")]
+    let mut answer_way = None;
     let mut options = Options::default();
     let mut timers = None;
     #[cfg(any(
@@ -917,6 +939,11 @@ fn serve(args: &[OsString]) -> Result<(), String> {
         let flag = flag.to_str().ok_or("arguments must be UTF-8")?;
         if flag == "--playback-disabled" {
             playback_disabled = true;
+            continue;
+        }
+        #[cfg(feature = "announce")]
+        if flag == "--follow-up" {
+            follow_up = true;
             continue;
         }
         let value = args
@@ -991,6 +1018,19 @@ fn serve(args: &[OsString]) -> Result<(), String> {
             #[cfg(feature = "announce")]
             "--announce-source" => announce_sources.push(http_source::Origin::parse(&value)?),
             #[cfg(feature = "announce")]
+            "--answer-way" => {
+                answer_way = Some(match value.as_str() {
+                    "auto" => AnswerWay::Auto,
+                    "https" => AnswerWay::Https,
+                    "connection" => AnswerWay::Connection,
+                    _ => {
+                        return Err(format!(
+                            "invalid --answer-way {value:?}: use auto, https or connection"
+                        ));
+                    }
+                });
+            }
+            #[cfg(feature = "announce")]
             "--media-source" => http_source::MediaOrigin::add(&mut media_sources, &value)?,
             #[cfg(all(
                 feature = "announce",
@@ -1016,13 +1056,26 @@ fn serve(args: &[OsString]) -> Result<(), String> {
     if sensors.is_none() && ultrasound.is_some() {
         return Err("--ultrasound-presence needs --sensors".into());
     }
+    #[cfg(feature = "announce")]
+    let asked = answer_way.unwrap_or(AnswerWay::Auto);
+    #[cfg(feature = "announce")]
+    let unsourced =
+        announce_sources.is_empty() && voice.is_some() && output.is_some() && key_file.is_some();
     #[cfg(feature = "announce-https")]
-    announce_sources.extend(secure.sources()?);
+    let learns = unsourced && secure.sites.is_empty() && asked != AnswerWay::Connection;
+    #[cfg(all(feature = "announce", not(feature = "announce-https")))]
+    let learns = false;
+    #[cfg(feature = "announce-https")]
+    announce_sources.extend(secure.sources(learns)?);
     let voice = match voice.as_deref() {
         None if options.wake_word.is_some() || !options.speech.is_empty() => {
             return Err("--wake-word and --simulated-speech need --voice".into());
         }
         None if options.wake_audio.is_some() => return Err("--wake-audio needs --voice".into()),
+        #[cfg(feature = "announce")]
+        None if follow_up => return Err("--follow-up needs --voice".into()),
+        #[cfg(feature = "announce")]
+        None if answer_way.is_some() => return Err("--answer-way needs --voice".into()),
         None => None,
         Some(name) => Some((
             choose(name, &options, key_file.is_some(), &mut pending)?,
@@ -1114,12 +1167,26 @@ fn serve(args: &[OsString]) -> Result<(), String> {
     let mut announcing = None;
     #[cfg(feature = "announce")]
     let capture = announce_capture.as_deref();
+    #[cfg(feature = "announce")]
+    let connection = asked == AnswerWay::Connection
+        || (cfg!(not(feature = "announce-https")) && asked == AnswerWay::Auto && unsourced);
+    #[cfg(feature = "announce")]
+    if connection && output.is_none() {
+        return Err(format!(
+            "--answer-way connection needs --output {OUTPUT_CHOICES}"
+        ));
+    }
+    #[cfg(feature = "announce")]
+    if connection && config.encryption.is_none() {
+        return Err("--answer-way connection needs --encryption-key-file".into());
+    }
     #[cfg(all(
         feature = "announce",
         any(feature = "simulated-output", not(feature = "speaker-output")),
         opendot_aloop
     ))]
-    if route == OutputRoute::Loopback && (!listen.ip().is_loopback() || announce_sources.is_empty())
+    if route == OutputRoute::Loopback
+        && (!listen.ip().is_loopback() || (announce_sources.is_empty() && !connection && !learns))
     {
         return Err("aloop-dl2 needs a loopback listener and --announce-source".into());
     }
@@ -1128,12 +1195,23 @@ fn serve(args: &[OsString]) -> Result<(), String> {
         return Err("--speaker-ceiling-dbfs needs --output speaker".into());
     }
     #[cfg(feature = "speaker-output")]
-    if output.is_some() && route == OutputRoute::Speaker && announce_sources.is_empty() {
+    if output.is_some()
+        && route == OutputRoute::Speaker
+        && announce_sources.is_empty()
+        && !connection
+        && !learns
+    {
         return Err("--output speaker needs --announce-source".into());
     }
     #[cfg(feature = "announce")]
-    if !announce_sources.is_empty() || !media_sources.is_empty() || capture.is_some() {
-        if announce_sources.is_empty() {
+    if follow_up && announce_sources.is_empty() && !connection && !learns {
+        return Err("--follow-up needs --announce-source".into());
+    }
+    #[cfg(feature = "announce")]
+    let playing = !announce_sources.is_empty() || connection || learns;
+    #[cfg(feature = "announce")]
+    if playing || !media_sources.is_empty() || capture.is_some() {
+        if !playing || (announce_sources.is_empty() && !media_sources.is_empty()) {
             return Err("--announce-capture and --media-source need --announce-source".into());
         }
         let output = output
@@ -1155,6 +1233,47 @@ fn serve(args: &[OsString]) -> Result<(), String> {
             )?;
             announcing = Some(Arc::clone(&player));
             config.player = Some(player);
+        }
+    }
+    #[cfg(feature = "announce")]
+    if connection
+        && announcing.is_some()
+        && let Some(voice) = &config.voice
+    {
+        voice.stream_answers(true);
+        eprintln!("voice: answers come over the encrypted connection");
+    }
+    #[cfg(feature = "announce-https")]
+    if learns
+        && let Some(player) = &announcing
+        && let Some(voice) = &config.voice
+    {
+        let trust = match &secure.ca {
+            Some(ca) => https_source::Trust::load(ca)?,
+            None => https_source::Trust::public()?,
+        };
+        let forced = asked == AnswerWay::Https;
+        let chooser = way::Chooser::start(forced, Arc::new(trust))
+            .map_err(|e| format!("cannot start the HTTPS check: {e}"))?;
+        player.learn_from(Arc::clone(&chooser));
+        voice.set_chooser(chooser);
+        eprintln!(
+            "{}",
+            if forced {
+                "voice: answers come only over HTTPS, from the address Home Assistant names"
+            } else {
+                "voice: the device picks how the answers come"
+            }
+        );
+    }
+    #[cfg(feature = "announce")]
+    if follow_up && let Some(voice) = &config.voice {
+        if announcing.is_none() {
+            eprintln!("follow-up: off, playback is disabled");
+        } else if voice.offer_follow_up() {
+            eprintln!("follow-up: on, after a question or a started conversation");
+        } else {
+            eprintln!("follow-up: off, there is no ring to show it");
         }
     }
     let proc = proc.unwrap_or_else(|| "/proc".into());
@@ -1519,6 +1638,8 @@ mod tests {
             ("--wake-word", wake),
             ("--simulated-speech", voice_input),
             ("--wake-audio", voice_input || wake),
+            ("--follow-up", announce),
+            ("--answer-way", announce),
             ("--timers", true),
             ("--playback-disabled", true),
             ("--output", output),
@@ -1540,6 +1661,7 @@ mod tests {
         for (flag, supported) in options {
             let refused = match flag {
                 "--playback-disabled" => refusal(&[flag, "--end", "x"]),
+                "--follow-up" if announce => refusal(&[flag, "--end", "x"]),
                 _ => refusal(&[flag, "x", "--end", "x"]),
             };
             let known = refused != format!("unknown option {flag}");
@@ -1646,9 +1768,15 @@ mod tests {
             ("--simulated-speech", "needs --voice simulated-ul9"),
             ("--wake-audio", "needs --wake-word"),
             ("--wake-audio", "off without this option"),
+            ("--follow-up", "needs --voice, --output and a ring"),
+            ("--answer-way", "needs --voice"),
+            ("--answer-way", "--output and --encryption-key-file"),
+            ("--answer-way", "auto (the default)"),
+            ("--follow-up", "off without this option"),
+            ("--follow-up", "takes no value"),
             ("--output", "needs --encryption-key-file"),
             ("--announce-source", "needs --output"),
-            ("--announce-ca", "needs an HTTPS --announce-source"),
+            ("--announce-ca", "with an HTTPS --announce-source"),
             ("--announce-address", "HTTPS --announce-source"),
             ("--announce-capture", "needs --announce-source"),
             ("--peripherals", "needs --voice and --ring-history"),
@@ -1689,6 +1817,15 @@ mod tests {
                 "--wake-audio needs a --voice that can detect a wake word"
             );
         }
+    }
+
+    #[cfg(feature = "announce")]
+    #[test]
+    fn a_follow_up_needs_a_voice_and_an_announcement_source() {
+        let device = ["--mac", "02:00:00:00:00:01", "--follow-up"];
+        assert_eq!(refusal(&device), "--follow-up needs --voice");
+        let options = [&device[..], &["--voice", "synthetic"]].concat();
+        assert_eq!(refusal(&options), "--follow-up needs --announce-source");
     }
 
     #[test]
