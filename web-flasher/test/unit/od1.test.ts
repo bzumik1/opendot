@@ -165,6 +165,15 @@ describe('Od1 answers of several lines', () => {
     await expect(answer(3)).rejects.toMatchObject({ code: 'E_HASH' })
   })
 
+  test('every byte of an answer stays the character with its number', async () => {
+    const name = String.fromCharCode(...Array.from({ length: 128 }, (_, i) => 128 + i))
+    const { port } = make({
+      answer: (words) => (words[0] === 'mtd' ? [`${MTD.slice(0, -1).join(' ')} ${name}`, 'OK'] : undefined),
+      deliver: (data, give) => give(Uint8Array.from(new TextDecoder().decode(data), (char) => char.charCodeAt(0))),
+    })
+    expect((await new Od1(port, { idle: 200 }).mtds())[0]?.name).toBe(name)
+  })
+
   test('no more than 64 MTD lines', async () => {
     const answer = (count: number) => talk({ mtd: [[...lines(count, MTD.join(' ')), 'OK']] }).od1.mtds()
     await expect(answer(64)).resolves.toHaveLength(64)
