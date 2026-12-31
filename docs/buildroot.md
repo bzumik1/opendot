@@ -61,7 +61,7 @@ Set `OPENDOT_UBOOT_UPDATES=1` to build the kernel with `CONFIG_MTD_UBI_OPENDOT_G
 
 Set `OPENDOT_INSTALLER_KERNEL=1` to build the [kernel of the installer system](#the-kernel-of-the-installer-system) as well. The default is `0`. The installed kernel and system are the same with both values. The option requires OpenDot U-Boot.
 
-Set `OPENDOT_RELEASE=1` for a build that leaves the bench. It stops at once while `web-flasher/shared/plan.json` holds USB numbers for private tests. The default is `0`.
+Set `OPENDOT_RELEASE=1` for a build that leaves the bench. It stops at once while `web-flasher/shared/plan.json` holds USB numbers for private tests. The default is `0`, and every value but `0` and `1` is refused. Nothing sets it for you: [it belongs to the release steps](web-flasher.md#before-a-release-key-is-added).
 
 A clean build on the HP Prodesk (10 CPUs, 8 GB, `-j8`) takes about 9 to 12 minutes with the downloads already in `out/dl/`. The `Image` workflow builds the same on GitHub for pull requests that touch the image and uploads its logs, `system-cannoli-base.manifest` and `SHA256SUMS` for 14 days, but [no binary](licensing.md#before-publishing-an-image). For the files themselves, build the reviewed commit locally from a clean checkout.
 
@@ -207,7 +207,8 @@ g_serial.idVendor=0x1209 g_serial.idProduct=0x0002 g_serial.iSerialNumber=OPENDO
 ```
 
 - **One place for the numbers.** They are in `usb` of [`web-flasher/shared/plan.json`](../web-flasher/shared/plan.json), with those of the RAM loader. `tools/usb-ids.py cmdline` makes the entries from them, and `tools/test-usb-ids.py` compares everything else with that file.
-- **Test numbers.** `1209:0001` and `1209:0002` are from the range that pid.codes keeps for private tests, `1209:0000` to `1209:0010`. They must not leave the bench. `tools/usb-ids.py release`, `OPENDOT_RELEASE=1` and the release check of the page (`web-flasher/scripts/check-dist.mjs`, when `plan.json` has a release key or `OPENDOT_RELEASE=1` is set) stop at them, and so does a unit test of the companion.
+- **Test numbers.** `1209:0001` and `1209:0002` are from the range that pid.codes keeps for private tests, `1209:0000` to `1209:0010`. They must not leave the bench. They are placeholders until the project has numbers of its own. `tools/usb-ids.py release`, `OPENDOT_RELEASE=1` and the release check of the page (`web-flasher/scripts/check-dist.mjs`, when `plan.json` has a release key or `OPENDOT_RELEASE=1` is set) stop at them, and so does a unit test of the companion.
+- **Numbers of the installed system.** The loader and the installer must not have the vendor and product pair of the installed system, neither `0525:a4a7` nor the pair in `device.serial` of `plan.json`: the page could not tell them apart. `tools/usb-ids.py`, the check of the page and the unit test refuse such a pair in every build, not only in a release.
 - **How it is built.** After the installed kernel is bound and installed, `opendot-bind-system` copies its finished build tree, `installer-kernel.sh` changes `CONFIG_CMDLINE` in the copy, and `make` builds the `Image` there. The tree of the installed kernel is not touched. The build stops when the two configurations differ in more than that line or the built-in initramfs differs. The copy is deleted afterwards.
 - **Stale files.** Every build deletes an older `cannoli-612-installer-Image` first, so a build without the option cannot leave one behind.
 - **The slot write guard is in this kernel too**, as in every kernel of this tree. The USB flasher kit [refuses a kernel with it](usb-flasher-kit.md#build-and-check).

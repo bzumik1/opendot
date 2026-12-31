@@ -180,6 +180,15 @@ An independent review of the hardware risk, with these results from a bench unit
 7. Three cold starts of slot B, the trial of slot A, the return to B by itself and a later cold start of B; kernel, guard, network address, SSH identity, encrypted API, microphones and speaker limits.
 8. The whole installation with its four plug cycles again, with the program as it is distributed.
 
+**Everything that leaves the bench is built with `OPENDOT_RELEASE=1`**, the image and the page:
+
+```sh
+OPENDOT_RELEASE=1 tools/build-image.sh
+(cd web-flasher && OPENDOT_RELEASE=1 npm run build)
+```
+
+No script and no workflow sets the variable, so it is a step of the person who makes the release. Both builds then stop while `plan.json` holds [numbers for private tests](buildroot.md#the-kernel-of-the-installer-system). Unset means `0`; every value but `0` and `1` is refused, so a typing error cannot pass as a release. The build of the page also stops at these numbers without the variable as soon as `releaseKeys` has a key.
+
 ### The app for macOS
 
 ```sh
@@ -285,7 +294,7 @@ The simple installation needs the companion. It puts the Wi-Fi profile into the 
 
 [`web-flasher/shared/plan.json`](../web-flasher/shared/plan.json) is the only place that holds the order of the expert mode; the simple installation has an engine of its own in `src/core/simple` of the companion, with the same gates and its own journal. The TypeScript engine (direct mode) and the Rust engine (companion) both read it. A session is one position in that list; only the step at that position can run, and neither engine has a way to skip one. Every request names the position it was made for, so a late click or a second tab cannot run the next step.
 
-`usb` in the same file holds the USB numbers and the serial number text of the RAM loader and the installer system. They are [numbers for private tests](buildroot.md#the-kernel-of-the-installer-system), so a release build of the page stops until they are replaced.
+`usb` in the same file holds the USB numbers and the serial number text of the RAM loader and the installer system. They are [numbers for private tests](buildroot.md#the-kernel-of-the-installer-system), so a [release build](#before-a-release-key-is-added) of the page stops until they are replaced.
 
 | Steps | What happens | What must hold to go on |
 |---|---|---|

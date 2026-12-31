@@ -1,12 +1,19 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { here } from './config.ts'
-import { checkDist, releaseProblems } from './check-lib.ts'
+import { checkDist, releaseProblems, releaseSwitch } from './check-lib.ts'
 
 const root = process.argv[2] ? resolve(process.argv[2]) : resolve(here, 'dist')
 const plan = JSON.parse(readFileSync(resolve(here, 'shared/plan.json'), 'utf8'))
+let release
+try {
+  release = releaseSwitch(process.env.OPENDOT_RELEASE)
+} catch (error) {
+  console.error(`check-dist: ${error.message}`)
+  process.exit(1)
+}
 let bad = 0
-for (const problem of releaseProblems(plan, process.env.OPENDOT_RELEASE === '1')) {
+for (const problem of releaseProblems(plan, release)) {
   console.error(`plan: ${problem}`)
   bad += 1
 }

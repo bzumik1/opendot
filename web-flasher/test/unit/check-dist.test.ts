@@ -1,8 +1,9 @@
+import { spawnSync } from 'node:child_process'
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, test } from 'vitest'
-import { checkDist, releaseProblems } from '../../scripts/check-lib'
+import { checkDist, releaseProblems, releaseSwitch } from '../../scripts/check-lib'
 import { HOSTED_CSP } from '../../scripts/config'
 import { plan } from '../../src/core/plan'
 
@@ -30,17 +31,47 @@ const companion = (files: Record<string, string> = {}) => problems({ 'index.html
 
 describe('release check of the USB numbers', () => {
   const free = { vendorId: 0x1209, productId: 0xbee1 }
+  const { device } = plan
 
   test('the development build may carry the test numbers, a release may not', () => {
-    expect(releaseProblems({ releaseKeys: [], usb: plan.usb }, false)).toEqual([])
-    expect(releaseProblems({ releaseKeys: ['00'], usb: plan.usb }, false)).toHaveLength(2)
-    expect(releaseProblems({ releaseKeys: [], usb: plan.usb }, true)).toHaveLength(2)
+    expect(releaseProblems({ device, releaseKeys: [], usb: plan.usb }, false)).toEqual([])
+    expect(releaseProblems({ device, releaseKeys: ['00'], usb: plan.usb }, false)).toHaveLength(2)
+    expect(releaseProblems({ device, releaseKeys: [], usb: plan.usb }, true)).toHaveLength(2)
   })
 
   test('one test number is enough to stop a release', () => {
-    expect(releaseProblems({ releaseKeys: ['00'], usb: { loader: free, installer: plan.usb.installer } }, false)).toHaveLength(1)
-    expect(releaseProblems({ releaseKeys: ['00'], usb: { loader: plan.usb.loader, installer: free } }, false)).toHaveLength(1)
-    expect(releaseProblems({ releaseKeys: ['00'], usb: { loader: free, installer: free } }, false)).toEqual([])
+    expect(releaseProblems({ device, releaseKeys: ['00'], usb: { loader: free, installer: plan.usb.installer } }, false)).toHaveLength(1)
+    expect(releaseProblems({ device, releaseKeys: ['00'], usb: { loader: plan.usb.loader, installer: free } }, false)).toHaveLength(1)
+    expect(releaseProblems({ device, releaseKeys: ['00'], usb: { loader: free, installer: free } }, false)).toEqual([])
+  })
+
+  test('the numbers of the installed system are never right', () => {
+    const kept = { vendorId: 0x0525, productId: 0xa4a7 }
+    const other = { vendorId: 0x1209, productId: 0xbee3 }
+    const moved = { serial: { vendor: other.vendorId, product: other.productId } }
+    expect(device.serial).toEqual({ vendor: kept.vendorId, product: kept.productId })
+    for (const release of [false, true]) {
+      for (const [from, id] of [[device, kept], [moved, kept], [moved, other]] as const) {
+        expect(releaseProblems({ device: from, releaseKeys: [], usb: { loader: id, installer: free } }, release)).toHaveLength(1)
+        expect(releaseProblems({ device: from, releaseKeys: [], usb: { loader: free, installer: id } }, release)).toHaveLength(1)
+      }
+    }
+  })
+
+  test('OPENDOT_RELEASE is 0 or 1 and nothing else', () => {
+    expect([undefined, '0', '1'].map(releaseSwitch)).toEqual([false, false, true])
+    for (const value of ['', 'yes', 'true', '2', '01', ' 1']) {
+      expect(() => releaseSwitch(value), value).toThrow('must be 0 or 1')
+    }
+  })
+
+  test('the check of the build stops at an unknown value and at a release', () => {
+    const script = join(import.meta.dirname, '../../scripts/check-dist.mjs')
+    const run = (value: string): string =>
+      spawnSync(process.execPath, [script, tmpdir()], { env: { ...process.env, OPENDOT_RELEASE: value }, encoding: 'utf8' }).stderr
+    expect(run('yes')).toBe('check-dist: OPENDOT_RELEASE must be 0 or 1\n')
+    expect(run('1')).toContain('plan: the USB numbers of the loader are for private tests')
+    expect(run('0')).not.toContain('plan:')
   })
 
   test('the plan as it is now can be built', () => {

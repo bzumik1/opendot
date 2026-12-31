@@ -8,12 +8,14 @@ from pathlib import Path
 PLAN = Path(__file__).resolve().parent.parent / "web-flasher" / "shared" / "plan.json"
 TEST_VENDOR = 0x1209
 TEST_PRODUCTS = range(0x0000, 0x0011)
+INSTALLED = (0x0525, 0xA4A7)
 SERIAL = re.compile(r"[A-Z0-9][A-Z0-9-]{0,30}")
 PARTS = ("loader", "installer")
 
 
 def load(path):
-    usb = json.loads(Path(path).read_text(encoding="utf-8")).get("usb")
+    plan = json.loads(Path(path).read_text(encoding="utf-8"))
+    usb = plan.get("usb")
     if not isinstance(usb, dict) or set(usb) != {"serial", *PARTS}:
         raise ValueError("usb must have exactly serial, loader and installer")
     if not isinstance(usb["serial"], str) or not SERIAL.fullmatch(usb["serial"]):
@@ -29,6 +31,12 @@ def load(path):
         pairs.add((ids["vendorId"], ids["productId"]))
     if len(pairs) != len(PARTS):
         raise ValueError("the loader and the installer must have different numbers")
+    try:
+        installed = (plan["device"]["serial"]["vendor"], plan["device"]["serial"]["product"])
+    except (KeyError, TypeError):
+        raise ValueError("device.serial must have the numbers of the installed system") from None
+    if pairs & {INSTALLED, installed}:
+        raise ValueError("the loader and the installer must not have the numbers of the installed system")
     return usb
 
 

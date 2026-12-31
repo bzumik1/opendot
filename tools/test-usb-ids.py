@@ -98,8 +98,28 @@ class UsbIds(unittest.TestCase):
             both["usb"]["installer"]["productId"] = product
             self.assertEqual(run("release", both).returncode, int(stopped), hex(product))
 
+    def test_numbers_of_the_installed_system_are_refused(self):
+        self.assertEqual(SHIPPED["device"]["serial"], {"vendor": 0x0525, "product": 0xA4A7})
+        moved = copy.deepcopy(SHIPPED)
+        moved["device"]["serial"] = {"vendor": 0x1209, "product": 0xBEE3}
+        for part in usb_ids.PARTS:
+            for base, vendor, product in (
+                (SHIPPED, 0x0525, 0xA4A7),
+                (moved, 0x0525, 0xA4A7),
+                (moved, 0x1209, 0xBEE3),
+            ):
+                plan = copy.deepcopy(base)
+                for other, number in zip(usb_ids.PARTS, (0xBEE1, 0xBEE2)):
+                    plan["usb"][other] = {"vendorId": 0x1209, "productId": number}
+                self.assertEqual(run("release", plan).returncode, 0)
+                plan["usb"][part] = {"vendorId": vendor, "productId": product}
+                for mode in ("cmdline", "release"):
+                    result = run(mode, plan)
+                    self.assertEqual(result.returncode, 1, (part, mode))
+                    self.assertIn("numbers of the installed system", result.stderr)
+
     def test_bad_values_are_refused(self):
-        plans = [{}, {"usb": None}]
+        plans = [{}, {"usb": None}, {"usb": SHIPPED["usb"]}]
         for serial in ("", "opendot", "OPENDOT INSTALLER", 'A" B', "A" * 32, "-A", 5, "A\n"):
             plans.append(changed("serial", None, serial))
         for value in (0, 65536, -1, 1.0, True, "4617", None):

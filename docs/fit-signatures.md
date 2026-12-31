@@ -265,7 +265,7 @@ Limits:
 
 ### 3.3 Release flow
 
-Release flow (taken from WallView, below): CI builds the unsigned FIT and the system, and Jakub signs exactly that FIT on the Mac, checking the SHA-256 of both against the CI run first, with that run's kernel, DTB and SquashFS as `--image`, `--dtb` and `--system`. The signature says who released an image, not what CI built. Running a FIT on any unit is a separate, approved step outside this work (section 5).
+Release flow (taken from WallView, below): CI builds the unsigned FIT and the system, and Jakub signs exactly that FIT on the Mac, checking the SHA-256 of both against the CI run first, with that run's kernel, DTB and SquashFS as `--image`, `--dtb` and `--system`. The signature says who released an image, not what CI built. The build of a release has [`OPENDOT_RELEASE=1`](web-flasher.md#before-a-release-key-is-added). Running a FIT on any unit is a separate, approved step outside this work (section 5).
 
 ## 4. Keys
 

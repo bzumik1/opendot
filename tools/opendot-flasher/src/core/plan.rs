@@ -439,6 +439,11 @@ mod tests {
         assert_eq!(plan.usb.serial, "OPENDOT-INSTALLER");
         assert_ne!(plan.usb.loader, plan.usb.installer);
         assert!(plan.release_keys.is_empty() || !plan.usb.has_test_numbers());
+        let installed = (plan.device.serial.vendor, plan.device.serial.product);
+        assert_eq!(installed, (0x0525, 0xa4a7));
+        for id in [&plan.usb.loader, &plan.usb.installer] {
+            assert_ne!((id.vendor_id, id.product_id), installed);
+        }
         let mut usb = Usb {
             serial: plan.usb.serial.clone(),
             loader: UsbNumbers {
