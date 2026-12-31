@@ -137,12 +137,21 @@ The agent decodes WAV only: 16-bit PCM, one or two channels, 8 to 96 kHz. MP3, F
 | first audio | 25 s from the request for response head, WAV header and first block together |
 | response head | 8 KiB, status 200 only, no redirect |
 | stall | 15 s for each block of at least 4 KiB, also when data drips in, counted only while reading; what arrived of the last block is still played |
+| a source that went silent | asked again once a second for up to 300 s, see below |
 | length of one stream | 24 h, then a normal end |
 | pause by the user | 1 h |
 | hold by a voice command, an announcement or a timer | 240 s |
 | media streams | one open; the queue holds URLs, not data |
 
 Music Assistant answers before it opens its source and gives itself up to 20 s, hence the 25 s.
+
+**A source that goes silent for 15 s**, for example because the router restarts, no longer ends the item. The agent plays what it has, releases the output and asks for the same URL again:
+
+- While the source cannot be reached, it asks once a second for up to 300 s. The entity stays `PLAYING`; stop, pause, a voice run and announcements work as usual.
+- A file goes on with the next sample. The agent has to read the part that was already played again, about 6 MB per minute of the mono stream from Home Assistant, so the return takes longer late in a long file.
+- A source that gives less than 1.5 times real time for two seconds counts as live and goes on from now. A file from a source this slow starts again near its beginning.
+- The item ends as before when the answer is an error or has another format, when the source goes silent again without new sound or a fourth time with less than 60 s of sound between, when the connection is cut instead of silent, or when the API connection that holds the clock for an `https` URL has closed.
+- Items from `--media-source` end after 15 s as before, because Music Assistant keeps its own position.
 
 | Memory | Bound |
 |---|---|

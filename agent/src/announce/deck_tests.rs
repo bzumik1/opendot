@@ -17,6 +17,9 @@ use std::{
     sync::{Mutex, OnceLock, atomic::AtomicUsize},
 };
 
+#[path = "rejoin_tests.rs"]
+mod rejoin;
+
 const RATE: usize = 48_000;
 const FADE_IN: usize = RATE / 5;
 const FADE_OUT: usize = RATE / 50;
