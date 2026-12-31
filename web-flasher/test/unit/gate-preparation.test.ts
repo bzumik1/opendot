@@ -5,8 +5,9 @@ import { LinkLost, Stop } from '../../src/core/stop'
 import { Od1 } from '../../src/core/od1'
 import { openSerial } from '../../src/host/serial'
 import {
-  accepting, asks, chosen, deferred, flashed, heldAnswer, heldEcho, heldRecord, heldVault, named, opening, outcomeOf, permitting,
-  proving, refused, reopening, restarted, rig, sending, silent, soon, SUM, taking, tick, unit, type Rig,
+  accepting, asks, chosen, deferred, flashed, heldAnswer, heldEcho, heldRecord, heldVault, BOOT_IMAGE, IMAGE, named, opening,
+  outcomeOf, permitting, proving, refused, reopening, restarted, rig, sending, silent, soon, SUM, takingAgain, tick,
+  writingAll, type Rig,
 } from '../../testkit/gate-rig'
 import { knownEcho, knownSoft, SAYS, type Job } from '../../testkit/known-echo'
 import { BOOT, OTHER_BOOT, type SoftEcho } from '../../testkit/vault'
@@ -92,7 +93,7 @@ describe('the attach', () => {
   })
 
   const busy: [string, (r: Rig) => void, string, RegExp][] = [
-    ['the Echo still works', (r) => void (r.state.job = 'running'), 'E_BUSY', /still works/],
+    ['the Echo still works', (r) => void Object.assign(r.state, { job: 'running', stuck: true }), 'E_BUSY', /still works/],
     ['a rollback is open', (r) => void (r.state.rolling = 'system_b factory'), 'E_STATE', /earlier check is still open/],
   ]
 
@@ -115,7 +116,7 @@ describe('the attach', () => {
     expect(r.soft.count('nand')).toBe(read)
     expect(r.record.writes).toEqual([])
     await nothingAsked(r, () => r.session.echo.attach(accepted), 'E_LINK')
-    await r.session.connect(r.soft.od)
+    await r.session.connect(r.soft.od, true)
     await r.session.echo.attach(accepted)
   })
 
@@ -194,21 +195,21 @@ describe('the working copy before the flash is opened or written', () => {
     const r = await rig()
     const { permit } = await permitting(r)
     spoil(r)
-    await nothingAsked(r, () => r.session.echo.write(permit, 'system_b', 'image', SUM), 'E_DISK', GONE)
+    await nothingAsked(r, () => r.session.echo.write(permit, 'system_b', 'image', IMAGE), 'E_DISK', GONE)
     expect(r.record.text).toBe('attached')
-    await nothingAsked(r, () => r.session.echo.write(permit, 'system_b', 'image', SUM), 'E_SESSION')
+    await nothingAsked(r, () => r.session.echo.write(permit, 'system_b', 'image', IMAGE), 'E_SESSION')
   })
 
   test('is not asked again once writing began', async () => {
     const r = await rig()
     const { permit } = await permitting(r)
-    await r.session.echo.write(permit, 'system_b', 'image', SUM)
+    await r.session.echo.write(permit, 'system_b', 'image', IMAGE)
     let asked = 0
     r.store.on.size = (call) => {
       asked++
       return call()
     }
-    await r.session.echo.write(permit, 'boot_b', 'image', SUM)
+    await r.session.echo.write(permit, 'boot_b', 'image', BOOT_IMAGE)
     expect(asked).toBe(0)
   })
 })
@@ -237,9 +238,10 @@ describe('the acceptance of the way back', () => {
     const first = await accepting(r)
     await silent(r, () => r.session.acceptWayBack(first.accepted, r.upload), 'E_STATE', /not opened on this connection/)
     await r.session.echo.attach(first.accepted)
+    r.state.attached = false
     const second = await accepting(r)
     await silent(r, () => r.session.acceptWayBack(second.accepted, r.upload), 'E_STATE', /not opened on this connection/)
-    await silent(r, () => r.session.permit(second.accepted, false), 'E_STATE', /did not accept the way back/)
+    await silent(r, () => r.session.permit(second.accepted), 'E_STATE', /did not accept the way back/)
   })
 
   const statuses: [string, Change][] = [
@@ -315,7 +317,7 @@ describe('the acceptance of the way back', () => {
     await sending(r, () => r.session.acceptWayBack(accepted, r.upload), ['status', ...VERIFIED, 'rollback factory'], 'E_FLASH', /not accepted/)
     await restarted(r)
     await r.session.echo.attach(accepted)
-    await silent(r, () => r.session.permit(accepted, false), 'E_STATE', /did not accept the way back/)
+    await silent(r, () => r.session.permit(accepted), 'E_STATE', /did not accept the way back/)
   })
 
   test.each([
@@ -335,7 +337,7 @@ describe('the acceptance of the way back', () => {
     await refused(r.session.acceptWayBack(accepted, r.upload), 'E_FLASH')
     await restarted(r, THIRD_BOOT)
     await r.session.echo.attach(accepted)
-    await silent(r, () => r.session.permit(accepted, false), 'E_STATE', /did not accept the way back/)
+    await silent(r, () => r.session.permit(accepted), 'E_STATE', /did not accept the way back/)
   })
 
   test('counts although the flash could not be closed after it', async () => {
@@ -345,7 +347,7 @@ describe('the acceptance of the way back', () => {
     await sending(r, () => r.session.acceptWayBack(accepted, r.upload), ['status', ...VERIFIED, 'rollback factory', 'detach'], 'E_FLASH', /could not be closed/)
     await restarted(r)
     await r.session.echo.attach(accepted)
-    await r.session.permit(accepted, false)
+    await r.session.permit(accepted)
   })
 })
 
@@ -359,22 +361,23 @@ describe('the permission to write', () => {
       checked++
       return call()
     }
-    await r.session.permit(accepted, false)
+    await r.session.permit(accepted)
     expect(named(r.soft).slice(sent)).toEqual(VERIFIED)
     expect(checked).toBe(1)
   })
 
-  test.each([true, undefined, null, 0, 'no'])('a start from the flash that was possible (%s) voids everything', async (fromFlash) => {
+  test.each([false, undefined, null, 1, 'yes'])('a new start of the Echo that may have been from the flash (%s) voids everything', async (notFromFlash) => {
     const r = await rig()
-    const { accepted } = await reopening(r)
-    await nothingAsked(r, () => r.session.permit(accepted, fromFlash as boolean), 'E_STATE', /read again/)
-    await nothingAsked(r, () => r.session.permit(accepted, false), 'E_SESSION')
+    const { accepted } = await proving(r)
+    r.restart(OTHER_BOOT)
+    await r.session.connect(r.od, notFromFlash as boolean)
+    await nothingAsked(r, () => r.session.permit(accepted), 'E_SESSION')
     await nothingAsked(r, () => r.session.echo.attach(accepted), 'E_SESSION')
   })
 
   const late: [string, (r: Rig, accepted: Accepted) => Promise<unknown>][] = [
     ['the way back', (r, accepted) => r.session.acceptWayBack(accepted, r.upload)],
-    ['the permission', (r, accepted) => r.session.permit(accepted, false)],
+    ['the permission', (r, accepted) => r.session.permit(accepted)],
   ]
 
   test.each(late)('that is asked for %s after the step is outdated says to go back, not to do an earlier step', async (_, work) => {
@@ -389,35 +392,35 @@ describe('the permission to write', () => {
     const { accepted } = await opening(r)
     await restarted(r)
     await r.session.echo.attach(accepted)
-    await nothingAsked(r, () => r.session.permit(accepted, false), 'E_STATE', /did not accept the way back/)
+    await nothingAsked(r, () => r.session.permit(accepted), 'E_STATE', /did not accept the way back/)
   })
 
   test('is refused when the Echo was not started again', async () => {
     const r = await rig()
     const { accepted } = await proving(r)
     await r.session.echo.attach(accepted).catch(() => {})
-    await nothingAsked(r, () => r.session.permit(accepted, false), 'E_STATE', /not started again/)
+    await nothingAsked(r, () => r.session.permit(accepted), 'E_STATE', /not started again/)
   })
 
   test('is refused when the flash was not opened again on the present connection', async () => {
     const r = await rig()
     const { accepted } = await proving(r)
     await restarted(r)
-    await nothingAsked(r, () => r.session.permit(accepted, false), 'E_STATE', /not opened on this connection/)
+    await nothingAsked(r, () => r.session.permit(accepted), 'E_STATE', /not opened on this connection/)
   })
 
   test('is refused when a rollback is open', async () => {
     const r = await rig()
     const { accepted } = await reopening(r)
     r.state.rolling = 'system_b factory'
-    await silent(r, () => r.session.permit(accepted, false), 'E_STATE', /earlier check is still open/)
+    await silent(r, () => r.session.permit(accepted), 'E_STATE', /earlier check is still open/)
   })
 
   test.each(VOLUMES)('is refused when %s changed', async (name) => {
     const r = await rig()
     const { accepted } = await reopening(r)
     r.state.volumes[name] = SUM
-    await sending(r, () => r.session.permit(accepted, false), VERIFIED.slice(0, VOLUMES.indexOf(name) + 1), 'E_FLASHSTATE')
+    await sending(r, () => r.session.permit(accepted), VERIFIED.slice(0, VOLUMES.indexOf(name) + 1), 'E_FLASHSTATE')
   })
 
   test('is refused when the working copy is damaged, and everything is void', async () => {
@@ -425,7 +428,7 @@ describe('the permission to write', () => {
     const { accepted } = await reopening(r)
     const stored = r.shelf.bytes('backup.tar')
     stored[5000] = (stored[5000] as number) ^ 1
-    await sending(r, () => r.session.permit(accepted, false), VERIFIED, 'E_DISK', /working copy/)
+    await sending(r, () => r.session.permit(accepted), VERIFIED, 'E_DISK', /working copy/)
     await nothingAsked(r, () => r.session.echo.attach(accepted), 'E_SESSION')
   })
 
@@ -436,7 +439,7 @@ describe('the permission to write', () => {
     const r = await rig()
     const { accepted } = await reopening(r)
     r.store.on.check = async (call) => ({ ...((await call()) as object), ...change })
-    await sending(r, () => r.session.permit(accepted, false), VERIFIED, 'E_DISK', /working copy/)
+    await sending(r, () => r.session.permit(accepted), VERIFIED, 'E_DISK', /working copy/)
   })
 
   test('lets nothing be written on a later connection', async () => {
@@ -445,7 +448,7 @@ describe('the permission to write', () => {
     r.session.disconnected()
     await r.session.connect(r.soft.od)
     await r.session.echo.attach(accepted)
-    await nothingAsked(r, () => r.session.echo.write(permit, 'system_b', 'image', SUM), 'E_LINK')
+    await nothingAsked(r, () => r.session.echo.write(permit, 'system_b', 'image', IMAGE), 'E_LINK')
   })
 
   test('lets nothing be written after an attach of this connection failed', async () => {
@@ -453,12 +456,12 @@ describe('the permission to write', () => {
     const { permit, accepted } = await permitting(r)
     wrongly(r, 'attach', code(1))
     await refused(r.session.echo.attach(accepted), 'E_FLASH')
-    await nothingAsked(r, () => r.session.echo.write(permit, 'system_b', 'image', SUM), 'E_STATE', /not opened on this connection/)
+    await nothingAsked(r, () => r.session.echo.write(permit, 'system_b', 'image', IMAGE), 'E_STATE', /not opened on this connection/)
   })
 
   const repeated: [string, (r: Rig, accepted: Accepted) => Promise<unknown>][] = [
     ['the acceptance of the way back', (r, accepted) => r.session.acceptWayBack(accepted, r.upload)],
-    ['the permission', (r, accepted) => r.session.permit(accepted, false)],
+    ['the permission', (r, accepted) => r.session.permit(accepted)],
   ]
 
   test.each(repeated)('lets nothing be written after %s was repeated and failed', async (_, again) => {
@@ -466,46 +469,46 @@ describe('the permission to write', () => {
     const { permit, accepted } = await permitting(r)
     wrongly(r, 'verify', code(1), 'boot_a')
     await refused(again(r, accepted), 'E_FLASHSTATE')
-    await nothingAsked(r, () => r.session.echo.write(permit, 'system_b', 'image', SUM), 'E_SESSION')
+    await nothingAsked(r, () => r.session.echo.write(permit, 'system_b', 'image', IMAGE), 'E_SESSION')
   })
 
   test('of two permissions only the later one counts', async () => {
     const r = await rig()
     const { permit, accepted } = await permitting(r)
-    const later = await r.session.permit(accepted, false)
-    await nothingAsked(r, () => r.session.echo.write(permit, 'system_b', 'image', SUM), 'E_SESSION')
-    await r.session.echo.write(later, 'system_b', 'image', SUM)
+    const later = await r.session.permit(accepted)
+    await nothingAsked(r, () => r.session.echo.write(permit, 'system_b', 'image', IMAGE), 'E_SESSION')
+    await r.session.echo.write(later, 'system_b', 'image', IMAGE)
   })
 
   test('is asked for again after the flash was opened once more before the first write', async () => {
     const r = await rig()
     const { permit, accepted } = await permitting(r)
     await r.session.echo.attach(accepted)
-    await nothingAsked(r, () => r.session.echo.write(permit, 'system_b', 'image', SUM), 'E_SESSION')
-    await r.session.echo.write(await r.session.permit(accepted, false), 'system_b', 'image', SUM)
+    await nothingAsked(r, () => r.session.echo.write(permit, 'system_b', 'image', IMAGE), 'E_SESSION')
+    await r.session.echo.write(await r.session.permit(accepted), 'system_b', 'image', IMAGE)
   })
 
   test('stays when the flash is opened once more after the first write', async () => {
     const r = await rig()
     const { permit, accepted } = await permitting(r)
-    await r.session.echo.write(permit, 'system_b', 'image', SUM)
+    await r.session.echo.write(permit, 'system_b', 'image', IMAGE)
     await r.session.echo.attach(accepted)
-    await r.session.echo.write(permit, 'boot_b', 'image', SUM)
+    await r.session.echo.write(permit, 'boot_b', 'image', BOOT_IMAGE)
   })
 
   test('lets nothing be written after another backup was accepted and opened', async () => {
     const r = await rig()
     const { permit, recognised, file } = await permitting(r)
     await r.session.echo.attach(await r.session.accept(recognised, await chosen(file)))
-    await nothingAsked(r, () => r.session.echo.write(permit, 'system_b', 'image', SUM), 'E_STATE', /not opened on this connection/)
+    await nothingAsked(r, () => r.session.echo.write(permit, 'system_b', 'image', IMAGE), 'E_STATE', /not opened on this connection/)
   })
 
   test('lets nothing be written to an Echo that started again under the page', async () => {
     const r = await rig()
     const { permit } = await permitting(r)
     r.state.boot = THIRD_BOOT
-    await silent(r, () => r.session.echo.write(permit, 'system_b', 'image', SUM), 'E_LINK')
-    await nothingAsked(r, () => r.session.echo.write(permit, 'system_b', 'image', SUM), 'E_LINK')
+    await silent(r, () => r.session.echo.write(permit, 'system_b', 'image', IMAGE), 'E_LINK')
+    await nothingAsked(r, () => r.session.echo.write(permit, 'system_b', 'image', IMAGE), 'E_LINK')
   })
 })
 
@@ -557,7 +560,7 @@ describe('a transport that is not ready for the bytes of a command', () => {
     await r.session.connect(r.od)
     const use = stage === 'attach'
       ? await accepting(r).then(({ accepted }) => () => r.session.echo.attach(accepted))
-      : await permitting(r).then(({ permit }) => () => r.session.echo.write(permit, 'system_b', 'image', SUM))
+      : await permitting(r).then(({ permit }) => () => r.session.echo.write(permit, 'system_b', 'image', IMAGE))
     let hellos = 0
     transport.state.hang = () => ++hellos === hellosInside[stage]
     const sent = flashed(r.soft).length
@@ -609,17 +612,17 @@ describe('one command at a time', () => {
     }],
     ['permit beside an attach', async (r) => {
       const { accepted } = await reopening(r)
-      return { first: () => r.session.echo.attach(accepted), second: () => r.session.permit(accepted, false) }
+      return { first: () => r.session.echo.attach(accepted), second: () => r.session.permit(accepted) }
     }],
     ['write', async (r) => {
       const { permit } = await permitting(r)
-      const write = () => r.session.echo.write(permit, 'system_b', 'image', SUM)
+      const write = () => r.session.echo.write(permit, 'system_b', 'image', IMAGE)
       return { first: write, second: write }
     }],
     ['finish beside a write', async (r) => {
-      const { permit } = await permitting(r)
-      await r.session.echo.write(permit, 'system_b', 'image', SUM)
-      return { first: () => r.session.echo.write(permit, 'boot_b', 'image', SUM), second: () => r.session.finished() }
+      const { permit, accepted } = await permitting(r)
+      await writingAll(r, permit)
+      return { first: () => r.session.echo.write(permit, 'boot_b', 'image', BOOT_IMAGE), second: () => r.session.finished(accepted) }
     }],
   ]
 
@@ -713,10 +716,10 @@ describe('one command at a time', () => {
     const r = await rig()
     const { permit, accepted } = await permitting(r)
     vi.spyOn(r.soft.od, 'flash').mockRejectedValueOnce(new LinkLost())
-    await refused(r.session.echo.write(permit, 'system_b', 'image', SUM), 'E_LINK')
+    await refused(r.session.echo.write(permit, 'system_b', 'image', IMAGE), 'E_LINK')
     await nothingAsked(r, () => r.session.echo.attach(accepted), 'E_LINK')
     await r.session.connect(r.soft.od)
-    await nothingAsked(r, () => r.session.echo.write(permit, 'system_b', 'image', SUM), 'E_LINK')
+    await nothingAsked(r, () => r.session.echo.write(permit, 'system_b', 'image', IMAGE), 'E_LINK')
     await r.session.echo.attach(accepted)
   })
 
@@ -776,7 +779,7 @@ describe('one command at a time', () => {
   test('nothing of a newer reading is left to an accepted backup of before', async () => {
     const r = await rig()
     const { accepted } = await opening(r)
-    await taking(r, async () => unit)
+    await takingAgain(r)
     await nothingAsked(r, () => r.session.echo.status(), 'E_SESSION')
     await nothingAsked(r, () => r.session.echo.attach(accepted), 'E_SESSION')
   })

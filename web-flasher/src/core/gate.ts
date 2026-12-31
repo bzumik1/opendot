@@ -3,12 +3,13 @@ import { layout, type Entry, type Expected, type Signed } from './archive'
 import { partPath } from './backup'
 import { sha, utf8, type Bytes } from './bytes'
 import { capture, type Reading, type Sealed, type Vault } from './capture'
-import { identify, known, wayBack, type VerifiedBackup, type WayBack } from './identify'
+import { identify, known, savedVolume, wayBack, type VerifiedBackup, type WayBack } from './identify'
 import type { Manifest } from './journal'
 import type { Od1, Outcome } from './od1'
+import { FIT, SYSTEM } from './package'
 import type { Plan } from './plan'
 import type { Release } from './release'
-import type { Source } from './store'
+import type { Digest, Source } from './store'
 import { LinkLost, Stop } from './stop'
 import { compareIdme } from './ubi'
 
@@ -28,7 +29,7 @@ export interface Safe extends Vault {
   drop(): void
 }
 
-export type Echo = Pick<Od1, 'hello' | 'mtds' | 'nand' | 'get' | 'remove' | 'flash'>
+export type Echo = Pick<Od1, 'hello' | 'mtds' | 'nand' | 'get' | 'remove' | 'flash' | 'drain'>
 
 export interface Reads {
   signed: Signed
@@ -44,6 +45,13 @@ export type Download = (file: Blob, name: string) => unknown
 export interface Loader {
   file: string
   sum: string
+}
+
+export interface Facts {
+  readonly fingerprint: string
+  readonly sha256: string
+  readonly release: string
+  readonly volumes: Readonly<Record<string, string>>
 }
 
 export interface Binding {
@@ -97,6 +105,8 @@ interface Original extends Copy {
 
 interface Approval extends Original {
   acceptance: string | null
+  ledger: Map<string, string | null>
+  written: Set<string>
 }
 
 interface Grant extends Held {
@@ -110,6 +120,8 @@ const MTD_LINE = 'MTD flags 0x0 for mtd0 to mtd6 and 0x400 for mtd7, no write gu
 const NO_RECORD = 'cache: no valid record, U-Boot starts slot a'
 const ORDER_HEAD = `${SAYS}factory rollback order: `
 const ORDER = `${ORDER_HEAD}system_b, boot_b, system_a, boot_a, the saved cache, uboot_b, uboot_a, userdata`
+const UNTOUCHED = 'VERIFIED userdata has no techo5-linux, the rest of userdata unchanged'
+const IMAGES: Record<string, string> = { system_a: SYSTEM, system_b: SYSTEM, boot_a: FIT, boot_b: FIT }
 const UNSOUND = 'neither uboot_a nor uboot_b'
 const ANOTHER = 'This is not the Echo of this backup, or its memory is not what was read. Connect the Echo of this backup, or read this one again.'
 
@@ -183,6 +195,7 @@ export const openGate = async ({ rules, record, vault, download, opened }: Setup
   let safe: Safe | null = null
   let source: Reading | null = null
   let link: { od: Echo; boot: string } | null = null
+  let seen: string | null = null
   let lost = false
   let confirmed: Approval | null = null
   let granted: Grant | null = null
@@ -355,16 +368,24 @@ export const openGate = async ({ rules, record, vault, download, opened }: Setup
   }
 
   const command = (valid: () => void, od: Echo, boot: string, args: string[], onLine?: (line: string) => void): Promise<Outcome> =>
-    during(valid, () => ask(od, () => od.flash(args, onLine, (seen) => {
+    during(valid, () => ask(od, () => od.flash(args, onLine, (now) => {
       valid()
-      if (seen !== boot) throw new LinkLost()
+      if (now !== boot) throw new LinkLost()
     })))
 
   const greeted = async (valid: () => void, od: Echo, boot: string) => {
-    const hello = await during(valid, () => ask(od, () => od.hello()))
-    if (hello.boot !== boot) {
-      disconnected()
-      throw new LinkLost()
+    const same = async () => {
+      const hello = await during(valid, () => ask(od, () => od.hello()))
+      if (hello.boot !== boot) {
+        disconnected()
+        throw new LinkLost()
+      }
+      return hello
+    }
+    let hello = await same()
+    if (hello.job !== 'none') {
+      await during(valid, () => ask(od, () => od.drain()))
+      hello = await same()
     }
     if (hello.job !== 'none') throw new Stop('E_BUSY', 'The Echo still works on the last command.')
     if (hello.rolling !== null) {
@@ -396,14 +417,31 @@ export const openGate = async ({ rules, record, vault, download, opened }: Setup
     if (confirmed !== held) throw unopened()
   }
 
-  const verified = async (held: Original, valid: () => void, od: Echo, boot: string, onLine?: (line: string) => void): Promise<void> => {
+  const ledgerOf = (held: Approval): Record<string, string> => {
+    const open = [...held.ledger].filter(([, sum]) => sum === null).map(([name]) => name)
+    if (open.length > 0) {
+      throw new Stop('E_STATE', `A write to ${open.join(' and ')} was not confirmed, so only the way back to the original system is possible.`)
+    }
+    return Object.fromEntries(held.ledger) as Record<string, string>
+  }
+
+  const verified = async (volumes: Record<string, string>, valid: () => void, od: Echo, boot: string, onLine?: (line: string) => void): Promise<void> => {
     for (const name of SAVED) {
       const bytes = (rules.volumes.find((volume) => volume.name === name)?.lebs as number) * rules.limits.leb
-      const sum = held.volumes[name] as string
+      const sum = volumes[name] as string
       const outcome = await command(valid, od, boot, ['verify', name, String(bytes), sum], onLine)
       const line = `VERIFIED ${name} ${bytes} bytes ${sum}, upd_marker 0, corrupted 0`
-      passed(outcome, [line], 'E_FLASHSTATE', `The Echo does not hold ${name} as the backup does.`)
+      passed(outcome, [line], 'E_FLASHSTATE', `The Echo does not hold ${name} as it should.`)
     }
+  }
+
+  const grant = async (held: Approval, volumes: Record<string, string>, ticket: Binding, od: Echo, boot: string): Promise<Permit> => {
+    const valid = holds(ticket, held.sealed)
+    await verified(volumes, valid, od, boot)
+    await whole(held, ticket)
+    valid()
+    granted = { sealed: held.sealed, stamp: ticket, approval: held }
+    return mint(permits, granted)
   }
 
   const readOnly = (args: string[], onLine?: (line: string) => void): Promise<Outcome> =>
@@ -413,30 +451,54 @@ export const openGate = async ({ rules, record, vault, download, opened }: Setup
       return command(holds(onPresentLink(confirmed.stamp), confirmed.sealed), od, boot, args, onLine)
     })
 
-  const writing = async (permit: Permit, args: string[], onLine?: (line: string) => void): Promise<Outcome> => {
-    const grant = use(permits, permit)
+  const allowed = (own: Grant) => {
+    if (phase === 'written') throw installed()
+    const { od, boot } = linked()
+    const valid = holds(own.stamp, own.sealed)
+    valid()
+    isConfirmed(own.approval)
+    if (granted !== own) throw outdated()
+    return { od, boot, valid }
+  }
+
+  const writing = async (permit: Permit, args: string[], onLine?: (line: string) => void, targets: Record<string, Digest> = {}): Promise<Outcome> => {
+    const own = use(permits, permit)
+    const { ledger, written } = own.approval
     return alone(async () => {
-      if (phase === 'written') throw installed()
-      const { od, boot } = linked()
-      const valid = holds(grant.stamp, grant.sealed)
-      valid()
-      isConfirmed(grant.approval)
-      if (granted !== grant) throw outdated()
+      const { od, boot, valid } = allowed(own)
       if (phase !== 'writing') {
-        await intact(grant, grant.stamp)
+        await intact(own, own.stamp)
         await during(valid, () => note('writing'))
       }
-      return command(valid, od, boot, args, onLine)
+      for (const name of Object.keys(targets)) ledger.set(name, null)
+      const outcome = await command(valid, od, boot, args, onLine)
+      for (const [name, { bytes, sha256, full }] of Object.entries(targets)) {
+        if (outcome.code !== 0 || !outcome.lines.includes(`${SAYS}VERIFIED ${name} ${bytes} bytes ${sha256}, upd_marker 0, corrupted 0`)) continue
+        ledger.set(name, full)
+        written.add(name)
+      }
+      return outcome
     })
   }
+
+  const released = (permit: Permit, role: string, sum: string): void => {
+    const { release } = use(permits, permit).approval
+    if (!release.files.some((file) => file.role === role && file.sha256 === sum)) throw new Stop('E_RELEASE', 'This image is not the one of the checked release.')
+  }
+
+  const loader = (sum: string): Digest => ({
+    bytes: (rules.volumes.find(({ name }) => name === 'uboot_a')?.lebs as number) * rules.limits.leb, sha256: sum, full: sum,
+  })
 
   const session = {
     phase: (): Phase => phase,
 
-    connect: async (od: Echo): Promise<void> => {
+    connect: async (od: Echo, notFromFlash = false): Promise<void> => {
       disconnected()
       const { connection } = present
       const { boot } = await during(() => connected(connection), () => od.hello())
+      if (seen !== null && seen !== boot && notFromFlash !== true) voided()
+      seen = boot
       link = { od, boot }
     },
 
@@ -458,6 +520,9 @@ export const openGate = async ({ rules, record, vault, download, opened }: Setup
         if (present !== at) throw outdated()
       }
       try {
+        if ((await greeted(valid, od, boot)).attached) {
+          throw new Stop('E_STATE', 'The flash of the Echo is open already, so it cannot be read. Cut its power, plug it in again and start over.')
+        }
         const fresh = await during(valid, () => ask(od, () => capture({ rules, od, boot, vault: mine, signed, open, progress })))
         const unit = fresh.former ?? (await during(valid, draw))
         const taken = await sealing(fresh, unit, valid)
@@ -519,7 +584,7 @@ export const openGate = async ({ rules, record, vault, download, opened }: Setup
       if (!file || file.size !== held.sealed.size) throw differs()
       const { sha256 } = await during(holds(onPresentLink(held.stamp), held.sealed), () => (safe as Safe).digest(file, progress))
       if (sha256 !== held.stamp.sha256 || file.size !== held.sealed.size) throw differs()
-      return mint(approvals, { ...held, acceptance: null })
+      return mint(approvals, { ...held, acceptance: null, ledger: new Map(Object.entries(held.volumes)), written: new Set<string>() })
     },
 
     acceptWayBack: async (given: Accepted, upload: Upload, onLine?: (line: string) => void): Promise<void> => {
@@ -534,7 +599,7 @@ export const openGate = async ({ rules, record, vault, download, opened }: Setup
         granted = null
         factory(await command(valid, od, boot, ['status'], onLine), rules)
         await greeted(valid, od, boot)
-        await verified(held, valid, od, boot, onLine)
+        await verified(held.volumes, valid, od, boot, onLine)
         const list = listOf(held.volumes, held.stamp.fingerprint as string)
         const path = await during(valid, () => ask(od, () => upload(list)))
         const outcome = await command(valid, od, boot, ['rollback', 'factory', path, sha(list)], onLine)
@@ -545,12 +610,8 @@ export const openGate = async ({ rules, record, vault, download, opened }: Setup
       })
     },
 
-    permit: async (given: Accepted, fromFlash: boolean): Promise<Permit> => {
+    permit: async (given: Accepted): Promise<Permit> => {
       const held = use(approvals, given)
-      if (fromFlash !== false) {
-        voided()
-        throw new Stop('E_STATE', 'A start from the memory of the Echo was possible, so everything has to be read again.')
-      }
       return alone(async () => {
         installing()
         const { od, boot } = linked()
@@ -562,11 +623,47 @@ export const openGate = async ({ rules, record, vault, download, opened }: Setup
         isConfirmed(held)
         granted = null
         await greeted(valid, od, boot)
-        await verified(held, valid, od, boot)
-        await whole(held, ticket)
+        return grant(held, held.volumes, ticket, od, boot)
+      })
+    },
+
+    proceed: async (given: Accepted): Promise<Permit> => {
+      const held = use(approvals, given)
+      return alone(async () => {
+        if (phase === 'written') throw installed()
+        if (phase !== 'writing') throw new Stop('E_STATE', 'Nothing was being written, so there is nothing to go on with.')
+        const { od, boot } = linked()
+        const ticket = onPresentLink(held.stamp)
+        const valid = holds(ticket, held.sealed)
         valid()
-        granted = { sealed: held.sealed, stamp: ticket, approval: held }
-        return mint(permits, granted)
+        const volumes = ledgerOf(held)
+        isConfirmed(held)
+        granted = null
+        await greeted(valid, od, boot)
+        return grant(held, volumes, ticket, od, boot)
+      })
+    },
+
+    facts: (given: Accepted): Facts => {
+      const held = use(approvals, given)
+      holds(onPresentLink(held.stamp), held.sealed)()
+      return Object.freeze({
+        fingerprint: held.stamp.fingerprint as string,
+        sha256: held.stamp.sha256 as string,
+        release: held.release.name,
+        volumes: Object.freeze({ ...held.volumes }),
+      })
+    },
+
+    loaders: async (given: Accepted): Promise<Record<'uboot_a' | 'uboot_b', Bytes>> => {
+      const held = use(approvals, given)
+      return during(holds(onPresentLink(held.stamp), held.sealed), async () => {
+        const backup = await pieces(held)
+        const saved = async (name: 'uboot_a' | 'uboot_b'): Promise<Bytes> => {
+          const { data, sha256 } = await savedVolume(backup, name)
+          return sha256 === held.volumes[name] ? data : gone()
+        }
+        return { uboot_a: await saved('uboot_a'), uboot_b: await saved('uboot_b') }
       })
     },
 
@@ -597,21 +694,60 @@ export const openGate = async ({ rules, record, vault, download, opened }: Setup
       verify: (volume: string, bytes: number, sum: string, onLine?: (line: string) => void): Promise<Outcome> =>
         readOnly(['verify', volume, String(bytes), sum], onLine),
 
+      verifyPair: (a: Loader, b: Loader, onLine?: (line: string) => void): Promise<Outcome> =>
+        readOnly(['verify-pair', a.file, a.sum, b.file, b.sum], onLine),
+
+      detach: async (onLine?: (line: string) => void): Promise<void> => {
+        const outcome = await readOnly(['detach'], onLine)
+        confirmed = null
+        granted = null
+        passed(outcome, [], 'E_FLASH', 'The flash of the Echo could not be closed.')
+      },
+
+      access: (permit: Permit, folder: string, onLine?: (line: string) => void): Promise<Outcome> =>
+        writing(permit, ['access', folder], onLine),
+
+      untouched: async (permit: Permit, folder: string, onLine?: (line: string) => void): Promise<void> => {
+        const own = use(permits, permit)
+        return alone(async () => {
+          const { od, boot, valid } = allowed(own)
+          if (phase === 'writing') throw new Stop('E_STATE', 'Writing to the Echo had begun, so its settings are not the original ones any more.')
+          await intact(own, own.stamp)
+          passed(await command(valid, od, boot, ['access', 'undo', folder], onLine), [UNTOUCHED], 'E_FLASHSTATE', 'An earlier installation left its settings on this Echo, so the backup is not one of the original state.')
+        })
+      },
+
+      baseline: (permit: Permit, tar: string, onLine?: (line: string) => void): Promise<Outcome> =>
+        writing(permit, ['baseline', tar], onLine),
+
       provision: (permit: Permit, stage: string, tar: string, onLine?: (line: string) => void): Promise<Outcome> =>
         writing(permit, ['provision', stage, tar], onLine),
 
-      write: (permit: Permit, volume: string, file: string, sum: string, onLine?: (line: string) => void): Promise<Outcome> =>
-        writing(permit, ['write', volume, file, sum], onLine),
+      write: async (permit: Permit, volume: string, file: string, image: Digest, onLine?: (line: string) => void): Promise<Outcome> => {
+        const role = Object.hasOwn(IMAGES, volume) ? IMAGES[volume] : undefined
+        if (role) released(permit, role, image.sha256)
+        else if (volume !== 'cache') throw new Stop('E_ARGS', 'This part of the memory is not written this way.')
+        return writing(permit, ['write', volume, file, image.sha256], onLine, { [volume]: image })
+      },
 
-      writePair: (permit: Permit, a: Loader, b: Loader, onLine?: (line: string) => void): Promise<Outcome> =>
-        writing(permit, ['write-pair', a.file, a.sum, b.file, b.sum], onLine),
+      writePair: async (permit: Permit, a: Loader, b: Loader, onLine?: (line: string) => void): Promise<Outcome> => {
+        released(permit, 'uboot_a', a.sum)
+        released(permit, 'uboot_b', b.sum)
+        return writing(permit, ['write-pair', a.file, a.sum, b.file, b.sum], onLine, { uboot_a: loader(a.sum), uboot_b: loader(b.sum) })
+      },
     },
 
-    finished: async (): Promise<void> =>
-      alone(async () => {
+    finished: async (given: Accepted): Promise<void> => {
+      const held = use(approvals, given)
+      return alone(async () => {
         if (phase !== 'writing') throw new Stop('E_STATE', 'Nothing was being written, so nothing can be finished.')
-        await during(alive, () => note('written'))
-      }),
+        const valid = holds(onPresentLink(held.stamp), held.sealed)
+        valid()
+        ledgerOf(held)
+        if (held.written.size !== SAVED.length) throw new Stop('E_STATE', 'Not everything was written yet, so nothing can be finished.')
+        await during(valid, () => note('written'))
+      })
+    },
   }
 
   return {

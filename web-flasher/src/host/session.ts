@@ -5,24 +5,43 @@ import { fileOf } from './chosen'
 import { takeTab, type LockEnvironment } from './guard'
 import { openVault } from './vault'
 
-const RECORD = 'session'
+const NAME = 'opendot'
+const STORE = 'session'
+const KEY = 'phase'
 
-export const privateRecord = (
-  folder: () => Promise<FileSystemDirectoryHandle> = () => navigator.storage.getDirectory(),
-): SessionRecord => ({
+const answered = <T>(request: IDBRequest<T>): Promise<T> =>
+  new Promise((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result)
+    request.onerror = () => reject(request.error)
+  })
+
+const opened = async (factory: IDBFactory): Promise<IDBDatabase> => {
+  const request = factory.open(NAME, 1)
+  request.onupgradeneeded = () => void request.result.createObjectStore(STORE)
+  return answered(request)
+}
+
+const through = async <T>(factory: IDBFactory, mode: IDBTransactionMode, work: (store: IDBObjectStore) => IDBRequest<T>): Promise<T> => {
+  const database = await opened(factory)
+  try {
+    const transaction = database.transaction(STORE, mode, { durability: 'strict' })
+    const kept = new Promise<void>((resolve, reject) => {
+      transaction.oncomplete = () => resolve()
+      transaction.onabort = () => reject(transaction.error)
+    })
+    const [value] = await Promise.all([answered(work(transaction.objectStore(STORE))), kept])
+    return value
+  } finally {
+    database.close()
+  }
+}
+
+export const privateRecord = (factory: () => IDBFactory = () => indexedDB): SessionRecord => ({
   read: async () => {
-    try {
-      return await (await (await (await folder()).getFileHandle(RECORD)).getFile()).text()
-    } catch (error) {
-      if ((error as Error).name === 'NotFoundError') return null
-      throw error
-    }
+    const value: unknown = await through(factory(), 'readonly', (store) => store.get(KEY))
+    return value === undefined ? null : String(value)
   },
-  write: async (phase) => {
-    const out = await (await (await folder()).getFileHandle(RECORD, { create: true })).createWritable()
-    await out.write(phase)
-    await out.close()
-  },
+  write: async (phase) => void (await through(factory(), 'readwrite', (store) => store.put(phase, KEY))),
 })
 
 export interface Session extends Gate {

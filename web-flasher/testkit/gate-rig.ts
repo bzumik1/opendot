@@ -1,7 +1,8 @@
 import { expect } from 'vitest'
 import type { AccessFiles } from '../src/core/access'
 import type { Bytes } from '../src/core/bytes'
-import type { Phase } from '../src/core/gate'
+import type { Permit, Phase } from '../src/core/gate'
+import { FIT, SYSTEM } from '../src/core/package'
 import type { LockEnvironment } from '../src/host/guard'
 import { chosenFile, droppedFile } from '../src/host/chosen'
 import { openSession } from '../src/host/session'
@@ -16,6 +17,14 @@ export const signature = signedRelease()
 export const unit = unitFiles()
 export const whole = knownEcho()
 export const SUM = 'a'.repeat(64)
+
+const ofRelease = (role: string): string => signature.release.files.find((file) => file.role === role)?.sha256 as string
+const imageOf = (sha256: string) => ({ bytes: 258048, sha256, full: sha256 })
+
+export const IMAGE = imageOf(ofRelease(SYSTEM))
+export const BOOT_IMAGE = imageOf(ofRelease(FIT))
+export const RECORD_IMAGE = imageOf(SUM)
+export const PAIR = [{ file: 'image-a', sum: ofRelease('uboot_a') }, { file: 'image-b', sum: ofRelease('uboot_b') }] as const
 
 export const deferred = () => {
   let open = (): void => {}
@@ -165,6 +174,11 @@ export type Rig = Awaited<ReturnType<typeof make>>
 export const taking = (r: Rig, draw: () => Promise<AccessFiles> = async () => unit, signed: Signature = signature) =>
   r.session.read({ signed: signed.signed, open: releaseFiles(signed), draw })
 
+export const takingAgain = (r: Rig) => {
+  r.state.attached = false
+  return taking(r)
+}
+
 const finishedShelf = async (): Promise<FakeShelf> => {
   finished ??= (async () => {
     const r = await make({})
@@ -208,7 +222,7 @@ export const proving = async (r: Rig) => {
 
 export const restarted = async (r: Rig, boot = OTHER_BOOT): Promise<void> => {
   r.restart(boot)
-  await r.session.connect(r.od)
+  await r.session.connect(r.od, true)
 }
 
 export const reopening = async (r: Rig) => {
@@ -220,7 +234,14 @@ export const reopening = async (r: Rig) => {
 
 export const permitting = async (r: Rig) => {
   const shown = await reopening(r)
-  return { ...shown, permit: await r.session.permit(shown.accepted, false) }
+  return { ...shown, permit: await r.session.permit(shown.accepted) }
+}
+
+export const writingAll = async (r: Rig, permit: Permit): Promise<void> => {
+  for (const [name, image] of [['system_b', IMAGE], ['boot_b', BOOT_IMAGE], ['system_a', IMAGE], ['boot_a', BOOT_IMAGE], ['cache', RECORD_IMAGE]] as const) {
+    await r.session.echo.write(permit, name, 'image', image)
+  }
+  await r.session.echo.writePair(permit, ...PAIR)
 }
 
 export const refused = async (work: Promise<unknown>, code: string, message?: string | RegExp): Promise<void> => {

@@ -349,6 +349,13 @@ const sameBlocks = (copies: Map<string, Block>, map: UbiMap): boolean =>
     Array.from({ length: lebs }, (_, lnum) => lnum).every((lnum) => copies.get(`${id}/${lnum}`)?.peb === map.volumes.get(id)?.get(lnum)?.peb),
   )
 
+export const savedVolume = async (given: VerifiedBackup, name: string): Promise<{ data: Bytes; sha256: string }> => {
+  const source = ubiSource(plan, given)
+  const parts: Bytes[] = []
+  const { sha256 } = await readVolume(source, await scanUbi(source, eccOffsets(plan, given.manifest)), name, async (data) => void parts.push(data.slice()))
+  return { data: concat(...parts), sha256 }
+}
+
 export const wayBack = async (given: VerifiedBackup, identity: Identity): Promise<WayBack> => {
   const seen = judged.get(identity)
   if (seen?.given !== given) {

@@ -1,4 +1,5 @@
 import type { Accepted, Chosen, Phase, Recognised } from '../../src/core/gate'
+import { SYSTEM } from '../../src/core/package'
 import { chosenFile } from '../../src/host/chosen'
 import type { LockEnvironment } from '../../src/host/guard'
 import { openSession, type Session } from '../../src/host/session'
@@ -117,12 +118,13 @@ const lab: Lab = {
   }),
   attach: () => tried(() => session.echo.attach(accepted)),
   write: () => tried(async () => {
+    const { sha256 } = signature.release.files.find(({ role }) => role === SYSTEM) as { sha256: string }
     await session.acceptWayBack(accepted, upload)
     restart(OTHER_BOOT)
-    await session.connect(soft.od)
+    await session.connect(soft.od, true)
     await session.echo.attach(accepted)
-    const permit = await session.permit(accepted, false)
-    await session.echo.write(permit, 'system_b', 'image', 'a'.repeat(64))
+    const permit = await session.permit(accepted)
+    await session.echo.write(permit, 'system_b', 'image', { bytes: 258048, sha256, full: sha256 })
   }),
   phase: () => session.phase(),
   flashed: () => soft.asked.filter(({ name }) => name === 'flash').map(({ words }) => words.slice(1).join(' ')),

@@ -3,8 +3,9 @@ import { capture } from '../../src/core/capture'
 import { LinkLost } from '../../src/core/stop'
 import { unitFiles } from '../../testkit/archive'
 import {
-  accepting, asks, chosen, copying, emptyShelf, flashed, heldAnswer, heldEcho, heldRecord, heldVault, job, opening, outcomeOf,
-  permitting, recognising, reopening, rig, showing, signature, silent, soon, SUM, taking, tick, unit, type Held, type Rig,
+  accepting, asks, chosen, copying, emptyShelf, flashed, heldAnswer, heldEcho, heldRecord, heldVault, IMAGE, job,
+  opening, outcomeOf, permitting, recognising, reopening, rig, showing, signature, silent, soon, PAIR, taking, takingAgain, tick, writingAll,
+  unit, type Held, type Rig,
 } from '../../testkit/gate-rig'
 import { knownSoft } from '../../testkit/known-echo'
 import { BOOT, releaseFiles } from '../../testkit/vault'
@@ -50,7 +51,7 @@ const STAGES: Record<string, (r: Rig) => Promise<Using>> = {
   },
   permit: async (r) => {
     const { accepted } = await reopening(r)
-    return () => r.session.permit(accepted, false)
+    return () => r.session.permit(accepted)
   },
   provision: async (r) => {
     const { permit } = await permitting(r)
@@ -58,11 +59,11 @@ const STAGES: Record<string, (r: Rig) => Promise<Using>> = {
   },
   write: async (r) => {
     const { permit } = await permitting(r)
-    return () => r.session.echo.write(permit, 'system_b', 'image', SUM)
+    return () => r.session.echo.write(permit, 'system_b', 'image', IMAGE)
   },
   writePair: async (r) => {
     const { permit } = await permitting(r)
-    return () => r.session.echo.writePair(permit, { file: 'a', sum: SUM }, { file: 'b', sum: SUM })
+    return () => r.session.echo.writePair(permit, ...PAIR)
   },
 }
 
@@ -105,7 +106,7 @@ const EVENTS: Record<string, Happening> = {
     code: 'E_SESSION',
   },
   'the file was sealed again': { happen: (r) => r.session.reseal(unitFiles(2)), code: 'E_SESSION' },
-  'a newer reading began': { happen: (r) => taking(r), code: 'E_SESSION' },
+  'a newer reading began': { happen: (r) => takingAgain(r), code: 'E_SESSION' },
   'a newer capture used the vault': { happen: external, code: 'E_SESSION' },
 }
 
@@ -223,10 +224,10 @@ const POINTS: Record<string, Point> = {
   'the Echo writes': during('write', echo(job('write'))),
   'the journal notes that everything was written': {
     begin: async (r) => {
-      const { permit } = await permitting(r)
-      await r.session.echo.write(permit, 'system_b', 'image', SUM)
+      const { permit, accepted } = await permitting(r)
+      await writingAll(r, permit)
       const held = heldRecord(r)
-      return { work: r.session.finished(), ...held }
+      return { work: r.session.finished(accepted), ...held }
     },
     events: ['the lock was lost', 'the session was closed'],
   },
@@ -248,7 +249,7 @@ describe.each(Object.entries(POINTS))('a request that does not return, while %s'
     await tick()
     const before = flashed(r.soft)
     const happening = EVENTS[event] as Happening
-    const newer = event === 'a newer reading began' ? outcomeOf(taking(r)) : null
+    const newer = event === 'a newer reading began' ? outcomeOf(takingAgain(r)) : null
     if (!newer) await happening.happen(r)
     if (event === 'a newer capture used the vault') release()
     expect(await soon(outcome)).toBe(codes[event] ?? happening.code)
@@ -286,8 +287,8 @@ describe('the connection', () => {
     const { permit, accepted } = await permitting(r)
     r.session.disconnected()
     for (const work of [
-      () => r.session.echo.attach(accepted), () => r.session.acceptWayBack(accepted, r.upload), () => r.session.permit(accepted, false),
-      () => r.session.echo.write(permit, 'system_b', 'image', SUM), () => r.session.echo.status(),
+      () => r.session.echo.attach(accepted), () => r.session.acceptWayBack(accepted, r.upload), () => r.session.permit(accepted),
+      () => r.session.echo.write(permit, 'system_b', 'image', IMAGE), () => r.session.echo.status(),
     ]) {
       const asked = r.soft.asked.length
       await silent(r, work, 'E_LINK')
@@ -316,7 +317,7 @@ describe('the connection', () => {
   test('lost while the Echo is read, a new one takes over and the old reading does not end it', async () => {
     const r = await rig()
     const held = heldEcho(r, asks('nand'))
-    const outcome = outcomeOf(taking(r))
+    const outcome = outcomeOf(takingAgain(r))
     await held.reached
     r.soft.unplug()
     expect(await outcome).toBe('E_LINK')
@@ -330,7 +331,7 @@ describe('the connection', () => {
   test('an old reading that ends with a lost link leaves the new link alone', async () => {
     const r = await rig()
     const held = heldEcho(r, asks('nand'))
-    const outcome = outcomeOf(taking(r))
+    const outcome = outcomeOf(takingAgain(r))
     await held.reached
     r.session.disconnected()
     await r.session.connect(knownSoft(r.echo).soft.od)
@@ -367,13 +368,13 @@ describe('the connection', () => {
   test('a reading that was ended blocks the next one until the Echo has answered it', async () => {
     const r = await rig()
     const held = heldEcho(r, asks('nand'))
-    const older = outcomeOf(taking(r))
+    const older = outcomeOf(takingAgain(r))
     await held.reached
     r.session.flashStarted()
     expect(await soon(older)).toBe('E_SESSION')
     await silent(r, () => taking(r), 'E_BUSY')
     held.release()
-    await vi.waitFor(async () => expect(await outcomeOf(taking(r))).toBe('passed'))
+    await vi.waitFor(async () => expect(await outcomeOf(takingAgain(r))).toBe('passed'))
   })
 
   test('of two sealings at once only the later one counts', async () => {

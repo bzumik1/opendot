@@ -139,7 +139,8 @@ export interface EchoState {
   attached: boolean
   confirmed: string | null
   rolling: string | null
-  job: 'none' | 'running'
+  job: 'none' | 'running' | 'done'
+  stuck: boolean
   unit: string
   volumes: Record<string, string>
   marks: Record<string, [number, number]>
@@ -176,6 +177,7 @@ export const knownSoft = (echo: KnownEcho) => {
     confirmed: null,
     rolling: null,
     job: 'none',
+    stuck: false,
     unit: echo.fingerprint,
     volumes: { ...echo.volumes },
     marks: {},
@@ -282,12 +284,20 @@ export const knownSoft = (echo: KnownEcho) => {
       confirmed()
       return ['VERIFIED userdata/opendot restored, techo5-linux unchanged']
     }
+    if (command === 'access' || command === 'baseline') {
+      attached()
+      confirmed()
+      return first === 'undo' ? ['VERIFIED userdata has no techo5-linux, the rest of userdata unchanged'] : []
+    }
+    if (command === 'verify-pair') {
+      attached()
+      if (state.volumes.uboot_a !== second || state.volumes.uboot_b !== fourth) broken('the pair is another one')
+      return [`VERIFIED PAIR uboot_a ${second} uboot_b ${fourth}, one build for both slots`]
+    }
     if (command === 'write-pair') {
       attached()
       confirmed()
-      written('uboot_a', second)
-      written('uboot_b', fourth)
-      return [`VERIFIED PAIR uboot_a ${second} uboot_b ${fourth}, one build for both slots`]
+      return [written('uboot_a', second), written('uboot_b', fourth), `VERIFIED PAIR uboot_a ${second} uboot_b ${fourth}, one build for both slots`]
     }
     return die(`unknown command ${command}`)
   }
@@ -313,6 +323,7 @@ export const knownSoft = (echo: KnownEcho) => {
       soft.log = utf8(done.lines.map((line) => `${line}\n`).join(''))
       return ['OK']
     }
+    if (command.name === 'reap' && !state.stuck) state.job = 'none'
     if (command.name === 'poll') return [`OK done ${done.code ?? '-'} ${soft.log.length}`]
     if (command.name === 'log') return [`OK ${soft.log.length} ${sha(soft.log)}`]
     return lines
