@@ -2,7 +2,7 @@ use crate::output::Order;
 #[cfg(feature = "announce-https")]
 use crate::{
     https_source::{Fault, Identity, Pin, Site, Stream, Trust},
-    session_time::Missing,
+    session_time::{Missing, Sample},
 };
 use std::{
     io::{self, ErrorKind, Read, Write},
@@ -318,6 +318,33 @@ pub(crate) fn persist(
     }
 }
 
+#[cfg(feature = "announce-https")]
+pub type Time = Option<Sample>;
+#[cfg(not(feature = "announce-https"))]
+#[derive(Clone, Copy)]
+pub struct Time;
+
+#[cfg(feature = "announce-https")]
+pub fn time(origin: &Origin, cancel: &AtomicBool, order: &Order) -> Result<Time, Refusal> {
+    if !origin.secured() {
+        return Ok(None);
+    }
+    let clock = order.clock.as_ref().ok_or(Fault::NoTime)?;
+    clock
+        .sample(cancel)
+        .map(Some)
+        .map_err(|missing| match missing {
+            Missing::Cancelled => Refusal::Cancelled,
+            Missing::Unanswered => Fault::NoTime.into(),
+            Missing::Invalid => Fault::BadTime.into(),
+        })
+}
+
+#[cfg(not(feature = "announce-https"))]
+pub fn time(_: &Origin, _: &AtomicBool, _: &Order) -> Result<Time, Refusal> {
+    Ok(Time)
+}
+
 enum Transport {
     Plain(TcpStream),
     #[cfg(feature = "announce-https")]
@@ -329,20 +356,15 @@ impl Transport {
         origin: &Origin,
         limits: Limits,
         cancel: &AtomicBool,
-        order: &Order,
+        time: Time,
     ) -> Result<Self, Refusal> {
         #[cfg(feature = "announce-https")]
         if let Some(identity) = &origin.identity {
-            let clock = order.clock.as_ref().ok_or(Fault::NoTime)?;
-            let sample = clock.sample(cancel).map_err(|missing| match missing {
-                Missing::Cancelled => Refusal::Cancelled,
-                Missing::Unanswered => Fault::NoTime.into(),
-                Missing::Invalid => Fault::BadTime.into(),
-            })?;
+            let sample = time.ok_or(Fault::NoTime)?;
             let stream = Stream::open(origin.addr(), identity, sample, limits, cancel)?;
             return Ok(Self::Tls(Box::new(stream)));
         }
-        let _ = order;
+        let _ = time;
         let stream = connect(origin.addr(), limits, cancel)?;
         if origin.foreign && !peer_is_foreign(&stream) {
             return Err(Refusal::NotApproved);
@@ -597,8 +619,20 @@ pub fn fetch(
     cancel: Arc<AtomicBool>,
     order: &Order,
 ) -> Result<Body, Refusal> {
+    let time = time(origin, &cancel, order)?;
+    fetch_at(origin, target, limits, late, cancel, time)
+}
+
+pub fn fetch_at(
+    origin: &Origin,
+    target: &str,
+    limits: Limits,
+    late: Option<Instant>,
+    cancel: Arc<AtomicBool>,
+    time: Time,
+) -> Result<Body, Refusal> {
     let mut started = Instant::now();
-    let mut stream = Transport::open(origin, limits, &cancel, order)?;
+    let mut stream = Transport::open(origin, limits, &cancel, time)?;
     if origin.secured() {
         started = Instant::now();
     }
@@ -900,13 +934,9 @@ pub mod tests {
     fn a_stalled_request_write_ends_at_its_cancel_or_limit() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let cancel = Arc::new(AtomicBool::new(false));
-        let mut stream = Transport::open(
-            &origin(listener.local_addr().unwrap()),
-            Limits::default(),
-            &cancel,
-            &Order::now(),
-        )
-        .unwrap();
+        let origin = origin(listener.local_addr().unwrap());
+        let time = time(&origin, &cancel, &Order::now()).unwrap();
+        let mut stream = Transport::open(&origin, Limits::default(), &cancel, time).unwrap();
         let _held = listener.accept().unwrap();
         #[allow(irrefutable_let_patterns)]
         let Transport::Plain(socket) = &mut stream else {

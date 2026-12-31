@@ -5,6 +5,8 @@ use crate::{
     pcm::{Format, SAMPLE_BYTES, Sink},
     wav::{BLOCK_BYTES, DecodeError, Decoder},
 };
+#[cfg(feature = "announce-https")]
+use std::cell::Cell;
 use std::{
     collections::VecDeque,
     io::{self, Read},
@@ -229,6 +231,8 @@ impl Feed {
             desk: Arc::clone(desk),
             cancel: Arc::clone(&cancel),
             sender,
+            #[cfg(feature = "announce-https")]
+            kept: Cell::default(),
         };
         let thread = thread::Builder::new()
             .name("media-reader".into())
@@ -268,6 +272,8 @@ struct Reader {
     desk: Arc<Desk>,
     cancel: Arc<AtomicBool>,
     sender: SyncSender<Event>,
+    #[cfg(feature = "announce-https")]
+    kept: Cell<http_source::Time>,
 }
 
 impl Reader {
@@ -283,15 +289,10 @@ impl Reader {
         let started = Instant::now();
         let limits = self.desk.limits;
         let late = started + limits.response;
-        let mut body = http_source::fetch(
-            &self.entry.target.origin,
-            &self.entry.target.path,
-            limits,
-            None,
-            Arc::clone(&self.cancel),
-            &self.entry.order,
-        )
-        .map_err(Refusal::describe)?;
+        let mut body = self
+            .time()
+            .and_then(|time| self.fetch(time))
+            .map_err(Refusal::describe)?;
         body.within(late, Refusal::ResponseTimeout);
         let mut decoder = Decoder::open(body).map_err(failed)?;
         let format = decoder.format();
@@ -351,6 +352,25 @@ impl Reader {
                 .within(Instant::now() + limits.stall, Refusal::Stalled);
             (block, last) = gather(&mut decoder);
         }
+    }
+
+    fn time(&self) -> Result<http_source::Time, Refusal> {
+        let entry = &self.entry;
+        let time = http_source::time(&entry.target.origin, &self.cancel, &entry.order)?;
+        #[cfg(feature = "announce-https")]
+        self.kept.set(time);
+        Ok(time)
+    }
+
+    fn fetch(&self, time: http_source::Time) -> Result<http_source::Body, Refusal> {
+        http_source::fetch_at(
+            &self.entry.target.origin,
+            &self.entry.target.path,
+            self.desk.limits,
+            None,
+            Arc::clone(&self.cancel),
+            time,
+        )
     }
 
     fn preroll(
