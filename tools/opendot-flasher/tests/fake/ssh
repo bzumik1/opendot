@@ -13,7 +13,7 @@ case $how in
 line) echo 'OPENDOT-REPORT 1 x' ;;
 two) echo one; echo two ;;
 empty) ;;
-stdin) if read -r anything; then echo open; else echo closed; fi ;;
+stdin) if read -r _; then echo open; else echo closed; fi ;;
 changed)
 	echo '@@@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @@@' >&2
 	echo 'secret-from-ssh' >&2
