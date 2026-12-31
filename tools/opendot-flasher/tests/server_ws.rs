@@ -1,5 +1,6 @@
 mod server;
 
+use opendot_flasher::api::{Simple, Snapshot, Stop};
 use serde_json::json;
 use server::*;
 use std::sync::Arc;
@@ -48,8 +49,24 @@ fn accept_key_is_right() {
 #[test]
 fn good_token_gets_a_snapshot() {
     let fixture = start();
+    let mut wanted = blank();
+    wanted.folder = "a \"quoted\" \\ name\n\u{1}\u{159}".into();
+    wanted.log = vec!["first".into(), String::new(), "last".into()];
+    wanted.error = Some(Stop::new("E_LINK", "The Echo did not answer."));
+    wanted.simple = Some(Simple::default());
+    fixture.mock.edit(|snapshot| {
+        *snapshot = Snapshot {
+            host: "hidden",
+            unconfirmed: vec!["private/path".into()],
+            ..wanted.clone()
+        }
+    });
     let mut client = authed(&fixture);
     let first = next_of(&mut client, "snapshot", LONG);
+    assert_eq!(
+        first.to_string(),
+        json!({ "type": "snapshot", "snapshot": wanted }).to_string()
+    );
     assert_eq!(first["snapshot"]["host"], "companion");
     assert_eq!(first["snapshot"]["unconfirmed"], json!([]));
     assert_eq!(first["snapshot"]["at"], "forward/preflight");
