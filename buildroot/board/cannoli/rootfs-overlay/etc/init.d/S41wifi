@@ -129,10 +129,20 @@ look() {
 	}
 	seen=
 	id=
-	while IFS='=' read -r key value; do
-		case $key in
-		id) id=$value ;;
-		wpa_state) seen=$value ;;
+	name=
+	fields=
+	while IFS= read -r line; do
+		case $line in
+		id=* | ssid=* | wpa_state=*)
+			key=${line%%=*}
+			case " $fields " in *" $key "*) fields="bad $fields" ;; esac
+			fields="$fields $key"
+			case $key in
+			id) id=${line#*=} ;;
+			ssid) name=${line#*=} ;;
+			wpa_state) seen=${line#*=} ;;
+			esac
+			;;
 		esac
 	done << EOF
 $(exec 9>&-; wpa status)
@@ -151,7 +161,13 @@ EOF
 		;;
 	*) link=none ;;
 	esac
-	[ "$link" != fallback ] || strayed=1
+	if [ "$link" = fallback ]; then
+		strayed=1
+		if [ -z "$probed" ] && identified && ! improv_busy; then
+			fallback_id=$id
+			fallback_name=$name
+		fi
+	fi
 	if [ "$link" != unknown ]; then
 		heard=$link
 	elif [ "$heard" = none ]; then
@@ -159,6 +175,26 @@ EOF
 		deadline=$((deadline + now - silent))
 		silent=$now
 	fi
+}
+
+identified() {
+	case "$fields" in bad*) return 1 ;; esac
+	case "$id" in "" | *[!0-9]* | 0?*) return 1 ;; esac
+	[ -n "$name" ]
+}
+
+early_lease() (
+	flock -n 9 || return 1
+	! improv_busy && file_ours || return 0
+	total=$(grep -c '^[[:space:]]*network[[:space:]]*=[[:space:]]*{' "$RUN_CONF") || return 0
+	[ "$fallback_id" -lt "$total" ] || return 0
+	own_joined && identified && [ "$name" != "$fallback_name" ] || return 0
+	new_lease
+	return 0
+)
+
+early_try() {
+	early_lease 9>> "$RUN/recover.lock"
 }
 
 own_joined() {
@@ -356,6 +392,8 @@ connect() {
 	added=
 	written=
 	strayed=
+	fallback_id=
+	fallback_name=
 	link=
 	heard=
 	silent=0
@@ -389,9 +427,13 @@ connect() {
 		give_up
 	fi
 	udhcpc -b -A 3 -i "$IFACE" -p "$DHCP_PID" -x "hostname:$(hostname)" >> "$RUN/udhcpc.log" 2>&1
-	[ -z "$kept" ] || [ -n "$probed" ] || [ "$own" -eq 0 ] || wait_for "$PROBE_SECONDS" own_joined || {
-		probe_after && { wait_for "$MOVE_SECONDS" search_own || give_up; }
-	}
+	if [ -n "$kept" ] && [ -z "$probed" ] && [ "$own" -gt 0 ]; then
+		if wait_for "$PROBE_SECONDS" own_joined; then
+			[ -z "$fallback_id" ] || wait_for "$PROBE_SECONDS" early_try
+		elif probe_after; then
+			wait_for "$MOVE_SECONDS" search_own || give_up
+		fi
+	fi
 	if [ -z "$probed" ] && [ -n "$quick" ] && [ -f "$PROBE_IDS" ]; then
 		added=$(tr '\n' ' ' < "$PROBE_IDS")
 		added=${added% }
