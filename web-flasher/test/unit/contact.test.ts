@@ -4,6 +4,7 @@ import { contact, type Way } from '../../src/core/contact'
 import { plan } from '../../src/core/plan'
 import { offer } from '../../src/core/release'
 import { LOADER, webSerial } from '../../src/host/web-serial'
+import { bl2Loader } from '../../testkit/bl2-loader'
 import { fakeClock } from '../../testkit/fake-clock'
 import { mockSerial, type SerialModel } from '../../testkit/web-serial'
 import { ramImage, release, TEST_KEY } from '../../testkit/web-release'
@@ -14,7 +15,7 @@ const image = found.image
 
 const rig = (browser: SerialModel['browser'], serialNumber = false) => {
   const clock = fakeClock()
-  const echo = mockSerial({ browser, serialNumber, after: (ms, run) => void clock.after(ms, run), now: clock.now })
+  const echo = mockSerial({ browser, serialNumber, after: (ms, run) => void clock.after(ms, run), now: clock.now }, bl2Loader)
   const way: Way = browser === 'firefox' ? 'countin' : 'dialog'
   const hands = webSerial(echo.serial)
   const flow = contact(way, hands, image, clock)

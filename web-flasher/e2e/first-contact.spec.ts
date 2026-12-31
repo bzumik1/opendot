@@ -1,6 +1,7 @@
 import { expect, test, type Page } from '@playwright/test'
 import cs from '../src/ui/lang/cs.json' with { type: 'json' }
 import en from '../src/ui/lang/en.json' with { type: 'json' }
+import { bl2Loader } from '../testkit/bl2-loader'
 import { mockSerial, type MockSerial, type SerialModel } from '../testkit/web-serial'
 import { contrast, focusOnTitle, structure } from './checks'
 
@@ -27,7 +28,7 @@ const open = async (page: Page, model: Partial<SerialModel> = {}, code = 'en', p
   page.on('pageerror', (error) => found.push(error.message))
   page.on('console', (message) => message.type() === 'error' && found.push(message.text()))
   const given: SerialModel = { browser: 'chrome', serialNumber: false, ...model }
-  await page.addInitScript(`window.__echo = (${mockSerial.toString()})(${JSON.stringify(given)}); Object.defineProperty(navigator, 'serial', { configurable: true, value: window.__echo.serial })`)
+  await page.addInitScript(`window.__echo = (${mockSerial.toString()})(${JSON.stringify(given)}, ${bl2Loader.toString()}); Object.defineProperty(navigator, 'serial', { configurable: true, value: window.__echo.serial })`)
   await page.clock.install({ time: 0 })
   await page.goto(`${path}?lang=${code}`)
   await page.clock.pauseAt(60000)
