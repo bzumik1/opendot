@@ -179,7 +179,10 @@ describe('the simulated Echo on USB', { timeout: 180000 }, () => {
     expect(normal.fit).toBe(sha(file(FIT)))
     expect(await shell.type('ls')).toContain('ls: not found')
 
-    await shell.type('/usr/sbin/opendot-ota-restart try-a', '\r\n')
+    const restart = (boot: string): string => `[ "$(cat /proc/sys/kernel/random/boot_id)" = "${boot}" ] && /usr/sbin/opendot-ota-restart try-a; echo OD1R''${NONCE}`
+    await shell.type(restart(normal.boot.replace(/^./, (digit) => (digit === '0' ? '1' : '0'))), `OD1R${NONCE}`)
+    expect(echo.seen()).not.toContain('opendot try-a')
+    await shell.type(restart(normal.boot), '\r\n')
     await next(BL2).then((port) => port.close())
     shell = terminal(await next(OPENDOT))
     await shell.until('login: ')

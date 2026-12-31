@@ -44,6 +44,8 @@ const HELD_LIMIT = 65536
 const LAST_WORDS = 20
 const REPORT = readFileSync(fileURLToPath(new URL('../shared/report.sh', import.meta.url)), 'utf8').trim().split('NONCE') as [string, string]
 const TRY_A = '/usr/sbin/opendot-ota-restart try-a'
+const MARKED = /^(.*); echo OD1R''([0-9a-f]+)$/
+const SAME_START = /^\[ "\$\(cat \/proc\/sys\/kernel\/random\/boot_id\)" = "([0-9a-f-]*)" \] && (.+)$/
 const HELPER = /^sh \S+\/od1\.sh [0-9a-f]+ [0-9a-f]{8} (.+)$/
 
 const reportNonce = (line: string): string | null => {
@@ -210,6 +212,13 @@ export const usbEcho = async (options: EchoOptions = {}): Promise<SimulatedEcho>
     let over = false
     const run = (line: string): string | null => {
       if (over) return null
+      const [, marked, mark] = MARKED.exec(line) ?? []
+      if (marked !== undefined) {
+        const answer = run(marked)
+        return answer === null ? null : `${answer}OD1R${mark}\n`
+      }
+      const [, start, guarded] = SAME_START.exec(line) ?? []
+      if (guarded !== undefined) return start === readFileSync(join(device.base, 'root/proc/sys/kernel/random/boot_id'), 'utf8').trim() ? run(guarded) : ''
       const nonce = reportNonce(line)
       if (nonce) {
         note('opendot report')
