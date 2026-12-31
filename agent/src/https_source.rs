@@ -1,5 +1,5 @@
 use crate::{
-    http_source::{Limits, Refusal, clean_path, connect, split_url},
+    http_source::{Limits, Refusal, clean_path, connect, persist, split_url},
     session_time::Sample,
 };
 use rustls::{
@@ -449,7 +449,7 @@ impl Stream {
         socket
             .set_nodelay(true)
             .and_then(|()| socket.set_read_timeout(Some(READ_SLICE)))
-            .and_then(|()| socket.set_write_timeout(Some(limits.connect)))
+            .and_then(|()| socket.set_write_timeout(Some(READ_SLICE)))
             .map_err(|_| Refusal::Io)?;
         let mut stream = Self { socket, session };
         let deadline = Instant::now() + limits.handshake;
@@ -460,7 +460,11 @@ impl Stream {
             if Instant::now() >= deadline {
                 return Err(Fault::HandshakeTimeout.into());
             }
-            stream.flush().map_err(|_| Fault::Handshake)?;
+            match stream.flush() {
+                Ok(()) => {}
+                Err(e) if passing(&e) => continue,
+                Err(_) => return Err(Fault::Handshake.into()),
+            }
             match stream.session.read_tls(&mut stream.socket) {
                 Ok(0) => return Err(Fault::Handshake.into()),
                 Ok(_) => {}
@@ -472,8 +476,10 @@ impl Stream {
                 return Err(Fault::from_tls(&error).into());
             }
         }
-        stream.flush().map_err(|_| Fault::Handshake)?;
-        Ok(stream)
+        match stream.flush() {
+            Err(e) if !passing(&e) => Err(Fault::Handshake.into()),
+            _ => Ok(stream),
+        }
     }
 
     pub fn socket(&self) -> &TcpStream {
@@ -487,9 +493,14 @@ impl Stream {
         Ok(())
     }
 
-    pub fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+    pub fn write_all(
+        &mut self,
+        bytes: &[u8],
+        limit: Duration,
+        cancel: &AtomicBool,
+    ) -> io::Result<()> {
         self.session.writer().write_all(bytes)?;
-        self.flush()
+        persist(limit, cancel, || self.flush().map(|()| true))
     }
 }
 
@@ -522,6 +533,11 @@ fn passing(error: &io::Error) -> bool {
 pub mod tests {
     use super::*;
     use crate::{
+        announce::{
+            Player, SoftwareSink,
+            alarm_tests::{Alarm, due_pass, ring},
+            tests::ticket,
+        },
         api::tests::{KEY, NoiseClient, noise_config, start},
         http_source::{Origin, fetch},
         output::{Order, Output},
@@ -530,6 +546,7 @@ pub mod tests {
             Clock, REQUEST, RESPONSE,
             tests::{NOW, answering, response, sample},
         },
+        speech::Speaker,
         voice::{Mute, Voice},
         wav::tests::{header, pcm},
     };
@@ -697,6 +714,14 @@ pub mod tests {
             leaf: Vec<u8>,
             respond: impl Fn(&mut Tls, &str) -> bool + Send + 'static,
         ) -> Self {
+            Self::slowed(leaf, Duration::ZERO, respond)
+        }
+
+        fn slowed(
+            leaf: Vec<u8>,
+            pause: Duration,
+            respond: impl Fn(&mut Tls, &str) -> bool + Send + 'static,
+        ) -> Self {
             let key = PrivateKeyDer::Pkcs8(private_key(9));
             let config = ServerConfig::builder_with_details(provider(), Arc::new(sample(NOW)))
                 .with_protocol_versions(&[&TLS13])
@@ -706,6 +731,7 @@ pub mod tests {
                 .unwrap();
             let config = Arc::new(config);
             Self::new(move |socket, seen| {
+                thread::sleep(pause);
                 let session = ServerConnection::new(Arc::clone(&config)).unwrap();
                 let mut tls = StreamOwned::new(session, socket);
                 let mut head = Vec::new();
@@ -773,10 +799,87 @@ pub mod tests {
     fn get(origin: &Origin, order: &Order) -> Result<Vec<u8>, Refusal> {
         let cancel = Arc::new(AtomicBool::new(false));
         let mut out = Vec::new();
-        fetch(origin, "/api/a.wav?token=t", quick(), cancel, order)?
+        fetch(origin, "/api/a.wav?token=t", quick(), None, cancel, order)?
             .read_to_end(&mut out)
             .map_err(|e| Refusal::from_io(&e))?;
         Ok(out)
+    }
+
+    const TOTAL: Duration = Duration::from_secs(2);
+    const SLOW_HANDSHAKE: Duration = Duration::from_millis(1200);
+
+    fn speech_limits() -> Limits {
+        Limits {
+            handshake: Duration::from_secs(3),
+            response: TOTAL,
+            ..quick()
+        }
+    }
+
+    fn talking(after: Duration) -> Home {
+        Home::slowed(address_leaf(AROUND_NOW), SLOW_HANDSHAKE, move |tls, _| {
+            thread::sleep(after - SLOW_HANDSHAKE);
+            let mut reply = b"HTTP/1.1 200 OK\r\n\r\n".to_vec();
+            reply.extend(header(48_000, 1, None));
+            reply.extend(pcm(960));
+            tls.write_all(&reply).is_ok()
+        })
+    }
+
+    fn spoken(home: &Home) -> (bool, Duration) {
+        let output = Arc::new(Output::default());
+        output.set_percent(100, "test");
+        let player = Player::new(
+            vec![home.origin(&usual_trust())],
+            speech_limits(),
+            Box::new(SoftwareSink::default()),
+            output,
+            Box::new(|| false),
+        );
+        let ended = ticket();
+        let began = Instant::now();
+        player
+            .speak(
+                &[&home.url("a.wav")],
+                at(Some(answering(NOW))),
+                ended.completion(),
+            )
+            .unwrap();
+        loop {
+            if let Some(heard) = ended.played() {
+                return (heard, began.elapsed());
+            }
+            assert!(began.elapsed() < Duration::from_secs(10), "not settled");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn speech_counts_the_handshake_and_media_does_not() {
+        let home = talking(TOTAL + Duration::from_millis(600));
+        let (heard, taken) = spoken(&home);
+        assert!(!heard);
+        assert!(
+            taken >= TOTAL && taken < TOTAL + Duration::from_millis(500),
+            "{taken:?}"
+        );
+        let origin = home.origin(&usual_trust());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let order = at(Some(answering(NOW)));
+        let mut body = fetch(&origin, "/api/a.wav", speech_limits(), None, cancel, &order).unwrap();
+        assert_eq!(body.read_to_end(&mut Vec::new()).unwrap(), 44 + 960);
+    }
+
+    #[test]
+    fn speech_whose_first_block_is_just_past_the_limit_is_refused() {
+        let (heard, _) = spoken(&talking(TOTAL + Duration::from_millis(10)));
+        assert!(!heard);
+    }
+
+    #[test]
+    fn speech_whose_first_block_is_just_within_the_limit_is_heard() {
+        let (heard, _) = spoken(&talking(TOTAL - Duration::from_millis(400)));
+        assert!(heard);
     }
 
     fn get_at(origin: &Origin, now: u64) -> Result<Vec<u8>, Refusal> {
@@ -1039,7 +1142,7 @@ pub mod tests {
             receive: crate::http_source::Limits::default().receive,
         };
         let fetching = thread::spawn(move || {
-            let mut body = fetch(&origin, "/api/a.wav", patient, stop, &at(Some(clock)))?;
+            let mut body = fetch(&origin, "/api/a.wav", patient, None, stop, &at(Some(clock)))?;
             let read = body.read_to_end(&mut Vec::new());
             read.map_err(|e| Refusal::from_io(&e))
         });
@@ -1078,6 +1181,74 @@ pub mod tests {
             cancelled(&home.origin(&trust), answering(NOW), wait);
             assert_eq!(home.connections(), 1);
         }
+    }
+
+    fn alarm_over(origin: Origin, url: String, clock: Arc<Clock>, stage: &str) {
+        let limits = Limits {
+            connect: Duration::from_secs(10),
+            handshake: Duration::from_secs(10),
+            response: Duration::from_secs(30),
+            ..Limits::speech()
+        };
+        let alarm = Alarm::new(vec![origin], limits);
+        alarm.engaged.store(true, Ordering::SeqCst);
+        let speech = ticket();
+        alarm
+            .player
+            .speak(&[&url], at(Some(clock)), speech.completion())
+            .unwrap();
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(speech.played(), None, "{stage}");
+        ring(&alarm.timers);
+        let due = due_pass(&alarm.timers, None);
+        alarm.pass_after_due(0, due, stage);
+        assert_eq!(speech.played(), Some(false), "{stage}");
+    }
+
+    #[test]
+    fn an_alarm_is_in_time_over_a_clock_that_does_not_answer() {
+        let home = Home::sending(address_leaf(AROUND_NOW), OK);
+        let unanswered = Arc::new(Clock::pair(Duration::from_secs(10)).unwrap().0);
+        let origin = home.origin(&usual_trust());
+        alarm_over(origin, home.url("a.wav"), unanswered, "https clock");
+        assert_eq!(home.connections(), 0);
+    }
+
+    #[test]
+    fn an_alarm_is_in_time_over_a_connect_that_hangs() {
+        let (listener, held) = full();
+        let url = format!("https://{}/api/", listener.local_addr().unwrap());
+        let origin = Origin::secure(&Site::parse(&url).unwrap(), &[], &usual_trust()).unwrap();
+        alarm_over(
+            origin,
+            format!("{url}a.wav"),
+            answering(NOW),
+            "https connect",
+        );
+        drop((listener, held));
+    }
+
+    #[test]
+    fn an_alarm_is_in_time_over_a_handshake_that_hangs() {
+        for (home, stage) in [
+            (silent(), "https handshake"),
+            (dripping(), "https dripping"),
+        ] {
+            let origin = home.origin(&usual_trust());
+            alarm_over(origin, home.url("a.wav"), answering(NOW), stage);
+            assert_eq!(home.connections(), 1);
+        }
+    }
+
+    #[test]
+    fn an_alarm_is_in_time_over_a_head_that_does_not_come() {
+        let home = Home::serving(address_leaf(AROUND_NOW), |tls, _| {
+            while tls.sock.read(&mut [0; 64]).is_ok_and(|read| read > 0) {}
+            true
+        });
+        let origin = home.origin(&usual_trust());
+        alarm_over(origin, home.url("a.wav"), answering(NOW), "https head");
+        assert_eq!(home.requests().len(), 1);
     }
 
     #[test]

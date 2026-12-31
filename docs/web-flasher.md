@@ -464,6 +464,8 @@ What both engines refuse before the first write, and again on the bytes that are
 - exchanged halves, two files with the same stamp, halves of two builds, or halves that differ in anything but the slot, the id and the hashes that follow from them;
 - a container whose hashes, load address, size or number of parts `opendot-uboot` would not accept.
 
+A pair whose `os` is not `linux` is refused as well, but only when a release is chosen. A pair that was accepted before this rule is still written to the end, in the simple mode only once writing has begun, and the stamped U-Boots of a backup are recognised whatever they name.
+
 Two limits remain. As in the kit, `write-pair` does not look at the public keys that the loader carries; `opendot-uboot describe` does that on the workstation, before the SHA-256 values are published. And a new session starts only from the U-Boot in `knownUboot` of `plan.json`, the same file in both copies: an Echo that already holds a stamped pair is refused as a baseline, and U-Boot updates over Wi-Fi are its way on.
 
 After the cold start the report must name the id of copy A, which the U-Boot leaves in `/chosen/opendot,uboot-build`. Three answers stop the session there, each with its own text: copy B started instead of copy A; another U-Boot started; or, after a single file, a stamped one.

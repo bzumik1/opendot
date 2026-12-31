@@ -384,6 +384,11 @@ impl<S: Sink> Sink for Dl2<S> {
         self.sink.discard();
     }
 
+    #[cfg(feature = "announce")]
+    fn started(&mut self) -> bool {
+        self.sink.started()
+    }
+
     fn healthy(&self) -> bool {
         self.sink.healthy()
     }

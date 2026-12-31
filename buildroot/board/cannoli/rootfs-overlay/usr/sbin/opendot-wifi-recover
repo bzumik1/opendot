@@ -11,6 +11,9 @@ KILL=${OPENDOT_KILL:-kill}
 CALL_SECONDS=${OPENDOT_WIFI_CALL_SECONDS:-10}
 
 RUN_CONF=$RUN/wpa_supplicant.conf
+NAMES=$RUN/names
+RUN_CONF_BYTES=65536
+LIST_HEADER="network id / ssid / bssid / flags"
 WPA_PID=$RUN/wpa_supplicant.pid
 DHCP_PID=$RUN/udhcpc.pid
 CONNECT_PID=$RUN/connect.pid
@@ -33,6 +36,8 @@ CYCLE_AFTER=300
 CYCLE_SPACING=300
 EPISODE_CYCLES=12
 RESTART_AFTER=600
+SILENT_RESTART_AFTER=3900
+SILENT_GAP=120
 RESTART_SPACING=900
 EPISODE_RESTARTS=3
 BOOT_RESTARTS=6
@@ -46,13 +51,20 @@ START_SECONDS=5
 UP_ATTEMPTS=3
 SETTLE_SECONDS=2
 RESTORE_SECONDS=120
+NAMES_AFTER=120
+NAMES_GAP=60
+NAMES_BUDGET=5
 PENDING_SECONDS=600
 
-STATE_KEYS="cls act_since next_scan next_reassociate next_cycle cycles next_restart episode_restarts boot_restarts busy_replies scan_reply assoc lease_since renew_done rebind_done next_dhcp daemons_missing watchdog calls"
+STATE_KEYS="cls act_since next_scan next_reassociate next_cycle cycles next_restart episode_restarts boot_restarts busy_replies scan_reply assoc lease_since renew_done rebind_done next_dhcp daemons_missing watchdog calls silent_restart names_for names_pid names_want names_done names_failed names_key names_generation names_skip names_active names_pending lost_for lost_last"
 
 terminated=0
 pending=
 settle=0
+loaded=0
+silent_since=-1
+silent_seen=-1
+lost_before=-1
 
 if sleep 0.1 2> /dev/null; then
 	TICK=0.1
@@ -78,7 +90,7 @@ bounded() {
 		echo $! > "$base.pid"
 		wait $!
 		result=$?
-		[ -e "$base.pid" ] && echo "$result" > "$base.rc") 9>&- > /dev/null 2>&1 &
+		[ -e "$base.pid" ] && echo "$result" > "$base.rc") 8<&- 9>&- > /dev/null 2>&1 &
 	runner=$!
 	started=$(date +%s)
 	while [ ! -s "$base.rc" ]; do
@@ -178,50 +190,94 @@ networks_all_disabled() {
 	wpa list_networks | awk -F '\t' 'NR > 1 && NF { n++; if ($4 ~ /\[DISABLED\]/) d++ } END { exit !(n > 0 && n == d) }'
 }
 
+runtime_file_readable() {
+	[ -r "$RUN_CONF" ] && [ -n "$(find "$RUN_CONF" -maxdepth 0 -type f -size "-$((RUN_CONF_BYTES + 1))c")" ]
+}
+
+CONF_AWK='
+	function quoted(s) {
+		return s ~ /^"[^"]*"$/ || (s ~ /^".*"$/ && s !~ /#/)
+	}
+	function hexadecimal(s) {
+		return s ~ /^[0-9A-Fa-f]+$/ && length(s) % 2 == 0
+	}
+	function digit(c) {
+		return index("0123456789abcdef",tolower(c)) - 1
+	}
+	function add(n) {
+		if (n in escape) return escape[n]
+		return n < 32 || n > 126 ? sprintf("\\x%02x",n) : sprintf("%c",n)
+	}
+	function printable(s,   i,out) {
+		if (s ~ /^"/) for (i = 2; i < length(s); i++) out = out add(code[substr(s,i,1)])
+		else for (i = 1; i < length(s); i += 2) out = out add(digit(substr(s,i,1))*16 + digit(substr(s,i+1,1)))
+		return out
+	}
+	function valid(field,value) {
+		if (length(value) > 65) return 0
+		if (field == "ssid") return quoted(value) ? length(value) >= 3 && length(value) <= 34 : hexadecimal(value) && length(value) <= 64
+		if (field == "psk") return quoted(value) ? value !~ /\t/ && length(value) >= 10 && length(value) <= 65 : hexadecimal(value) && length(value) == 64
+		if (field == "priority") return value ~ /^(0|-?[1-9][0-9]*)$/ && length(value) <= 11 && value + 0 >= -2147483648 && value + 0 <= 2147483647
+		return field "=" value ~ /^(key_mgmt=(WPA-PSK|SAE|WPA-PSK SAE|SAE WPA-PSK|NONE)|proto=(RSN|WPA|RSN WPA|WPA RSN)|(pairwise|group)=(CCMP|TKIP|CCMP TKIP|TKIP CCMP)|(scan_ssid|disabled)=[01]|mode=0|ieee80211w=[0-2]|max_oper_chwidth=[0-3])$/
+	}
+	function understand(s,   line,equals,field,value) {
+		line = s
+		gsub(/\t/,"",line)
+		if (length(s) > 510 || line ~ /[[:cntrl:]]/) bad = 1
+		line = s
+		sub(/^[ \t]+/,"",line)
+		if (line == "" || line ~ /^#/) return
+		if (!block && line == "network={") { block = ++total; return }
+		if (block && line == "}") {
+			if (!((block,"ssid") in given)) bad = 1
+			block = 0
+			return
+		}
+		equals = index(line,"=")
+		field = substr(line,1,equals-1)
+		value = substr(line,equals+1)
+		if (!equals || (block,field) in given) bad = 1
+		if (block && !valid(field,value)) bad = 1
+		if (!block && line != "ctrl_interface=DIR=" ENVIRON["CTRL"] && line !~ /^(update_config=0|country=[A-Z][A-Z])$/) bad = 1
+		given[block,field] = value
+	}
+	function read_runtime(   i, n, lines) {
+		block = 0
+		for (i = 1; i < 256; i++) code[sprintf("%c",i)] = i
+		escape[34] = "\\\""; escape[92] = "\\\\"; escape[27] = "\\e"
+		escape[10] = "\\n"; escape[13] = "\\r"; escape[9] = "\\t"
+		lines = split(ENVIRON["RUNTIME"],text,"\n")
+		for (n = 1; n <= lines; n++) understand(text[n])
+	}
+'
+
 runtime_matches_file() {
-	listed=$(wpa list_networks) || return 1
-	printf '%s\n' "$listed" | LC_ALL=C awk -F '\t' '
-		function decode(s,   i,n,h,out,digits) {
-			digits = "0123456789abcdef"
-			if (length(s) < 2 || length(s) > 64 || length(s) % 2 || s ~ /[^0-9a-f]/) return ""
-			for (i = 1; i <= length(s); i += 2) {
-				h = substr(s,i,2)
-				n = (index(digits,substr(h,1,1))-1)*16 + index(digits,substr(h,2,1))-1
-				if (n < 32 || n == 127) return ""
-				if (n > 126) out = out "\\x" h
-				else {
-					if (n == 34 || n == 92) out = out "\\"
-					out = out sprintf("%c",n)
-				}
+	listed=$(wpa list_networks) || return 2
+	case "$listed" in *"$LIST_HEADER"*) ;; *) return 2 ;; esac
+	runtime_file_readable || return 3
+	runtime=$(tr '\000' '\001' < "$RUN_CONF") || return 3
+	RUNTIME="$runtime" LISTED="$listed" CTRL="$CTRL" LIST_HEADER="$LIST_HEADER" LC_ALL=C awk "$CONF_AWK"'
+		BEGIN {
+			read_runtime()
+			rows = split(ENVIRON["LISTED"],list,"\n") - 1
+			if (list[1] != ENVIRON["LIST_HEADER"] || bad || block || !total || !((0,"ctrl_interface") in given)) exit 3
+			for (row = 1; row <= rows; row++) {
+				if (split(list[row+1],cell,"\t") != 4 || row > total || printable(given[row,"ssid"]) != cell[2]) differ = 1
+				if ((given[row,"disabled"] == "1") != (cell[4] ~ /\[DISABLED\]/)) differ = 1
 			}
-			return out
+			cut = length(ENVIRON["LISTED"]) + 1 >= 3886
+			if (differ || (rows < total && !cut)) exit 1
+			if (cut) exit 4
 		}
-		FILENAME != "-" {
-			if ($0 ~ /^[[:space:]]*network[[:space:]]*=/) blocks++
-			if ($0 ~ /^[[:space:]]*disabled=1/) disabled++
-			if ($0 ~ /^[[:space:]]*ssid=/) {
-				s = $0
-				sub(/^[[:space:]]*ssid=/,"",s)
-				sub(/[[:space:]]*$/,"",s)
-				if (s ~ /^".*"$/) s = substr(s,2,length(s)-2)
-				else s = decode(tolower(s))
-				if (!length(s)) bad = 1
-				names["s" s]++
-				total++
-			}
-			next
-		}
-		FNR == 1 { if ($0 != "network id / ssid / bssid / flags") bad = 1; next }
-		{
-			if (NF != 4 || --names["s" $2] < 0) bad = 1
-			if ($4 ~ /\[DISABLED\]/) off++
-			seen++
-		}
-		END { exit (bad || !blocks || blocks != total || seen != total || off+0 != disabled+0) }
-	' "$RUN_CONF" -
+	'
+	parsed=$?
+	case $parsed in 0 | 1 | 4) return $parsed ;; esac
+	return 3
 }
 
 load_state() {
+	[ "$loaded" = 0 ] || return 0
+	loaded=1
 	cls=
 	act_since=-1
 	next_scan=0
@@ -241,7 +297,21 @@ load_state() {
 	daemons_missing=0
 	watchdog=
 	calls=0
+	silent_restart=0
+	names_for=unsure
+	names_key=
+	names_generation=
+	names_pending=0
+	names_skip=
+	names_active=0
+	names_pid=
+	names_want=
+	names_done=
+	names_failed=
+	lost_for=0
+	lost_last=-1
 	[ -r "$STATE" ] || return 0
+	silent_restart=
 	while IFS='=' read -r key value; do
 		case " $STATE_KEYS " in
 		*" $key "*)
@@ -250,11 +320,12 @@ load_state() {
 			;;
 		esac
 	done < "$STATE"
+	[ -n "$silent_restart" ] || silent_restart=$((episode_restarts > 0))
 }
 
 save_state() {
 	for key in $STATE_KEYS; do
-		eval "echo \"$key=\$$key\""
+		eval "echo \"$key=\$$key\"" || return 1
 	done > "$STATE.new" && mv "$STATE.new" "$STATE"
 }
 
@@ -481,10 +552,32 @@ resume_link_restore() {
 }
 
 restart_blocker() {
-	command -v wpa_supplicant > /dev/null 2>&1 || { echo "no wpa_supplicant binary"; return 0; }
-	grep -q '^[[:space:]]*network[[:space:]]*=' "$RUN_CONF" 2> /dev/null || { echo "no network in the runtime configuration"; return 0; }
-	[ "$1" = no-answer ] || runtime_matches_file || { echo "networks in memory differ from the runtime file (changed at run time)"; return 0; }
-	pid_of "$WPA_PID" wpa_supplicant > /dev/null || { echo "wpa_supplicant is not running"; return 0; }
+	unverified=0
+	blocker=
+	command -v wpa_supplicant > /dev/null 2>&1 || { blocker="no wpa_supplicant binary"; return 0; }
+	if [ "$1" = no-answer ] && [ -e "$IMPROV_RESTORE" ]; then
+		[ -r "$RUN_CONF" ] && [ -s "$RUN_CONF" ] || { silent_since=-1; blocker="no runtime configuration"; return 0; }
+	else
+		runtime_matches_file
+		matched=$?
+		[ "$matched" = 2 ] || silent_since=-1
+		[ ! -e "$RUN_CONF" ] || runtime_file_readable || { blocker="the runtime file is not a readable regular file of at most $RUN_CONF_BYTES bytes"; return 0; }
+		grep -q '^[[:space:]]*network[[:space:]]*=' "$RUN_CONF" 2> /dev/null || { blocker="no network in the runtime configuration"; return 0; }
+		case $matched in
+		0) ;;
+		1) blocker="networks in memory differ from the runtime file (changed at run time)"; return 0 ;;
+		2)
+			waited=0
+			[ "$1" != no-answer ] || waited=$((now - silent_since))
+			[ "$waited" -ge "$SILENT_RESTART_AFTER" ] || { blocker="networks in memory cannot be read, put off until they can be compared"; return 0; }
+			[ "$silent_restart" = 0 ] || { blocker="networks in memory cannot be read and the one restart without the comparison is used"; return 0; }
+			unverified=1
+			;;
+		4) blocker="the list of networks in memory may be cut"; return 0 ;;
+		*) blocker="the runtime file is not fully understood"; return 0 ;;
+		esac
+	fi
+	pid_of "$WPA_PID" wpa_supplicant > /dev/null || { blocker="wpa_supplicant is not running"; return 0; }
 	return 1
 }
 
@@ -520,7 +613,9 @@ signal_dhcp() {
 }
 
 classify() {
-	state=$(wpa status | sed -n 's/^wpa_state=//p')
+	reply=$(wpa status)
+	state=$(printf '%s\n' "$reply" | sed -n 's/^wpa_state=//p')
+	network=$(printf '%s\n' "$reply" | sed -n 's/^id=//p')
 	results=
 	case "$state" in
 	"") c=no-answer ;;
@@ -556,6 +651,7 @@ reset_episode() {
 	episode_restarts=0
 	busy_replies=0
 	scan_reply=none
+	silent_restart=0
 }
 
 reset_dhcp() {
@@ -587,6 +683,8 @@ restore_improv() {
 	fi
 	[ -f "$IMPROV_RESTORE" ] && [ ! -L "$IMPROV_RESTORE" ] && [ ! -d "$IMPROV_RENEW" ] || return 0
 	if reply=$(wpa reconfigure) && [ "$reply" = OK ] && mv -f "$IMPROV_RESTORE" "$IMPROV_RENEW"; then
+		names_for=unsure
+		names_want=
 		log "reloaded runtime profiles after interrupted Improv"
 	else
 		log "Improv restoration pending"
@@ -655,8 +753,15 @@ restart_allowed() {
 		[ "$episode_restarts" -lt "$EPISODE_RESTARTS" ] && [ "$boot_restarts" -lt "$BOOT_RESTARTS" ]
 }
 
+count_restart() {
+	episode_restarts=$((episode_restarts + 1))
+	boot_restarts=$((boot_restarts + 1))
+	next_restart=$((now + RESTART_SPACING))
+	[ "$unverified" = 0 ] || silent_restart=1
+}
+
 try_restart() {
-	blocker=$(restart_blocker "$1") && {
+	restart_blocker "$1" && {
 		log "$1 for $t s, not restarting wpa_supplicant: $blocker"
 		next_restart=$((now + RESTART_SPACING))
 		return 0
@@ -666,9 +771,12 @@ try_restart() {
 		next_restart=$((now + RESTART_SPACING))
 		return 0
 	fi
-	episode_restarts=$((episode_restarts + 1))
-	boot_restarts=$((boot_restarts + 1))
-	next_restart=$((now + RESTART_SPACING))
+	(count_restart && save_state) || {
+		log "$1 for $t s, not restarting wpa_supplicant: the restart cannot be recorded"
+		return 1
+	}
+	count_restart
+	silent_since=-1
 	if restart_supplicant > "$RUN/act.out" 2>&1; then
 		log "$1 for $t s, restarted wpa_supplicant ($episode_restarts of $EPISODE_RESTARTS): $(head -n 1 "$RUN/act.out")"
 	else
@@ -693,6 +801,11 @@ start_cycle() {
 disassociated_step() {
 	assoc=0
 	reset_dhcp
+	if [ "$1" = no-answer ]; then
+		silent_since=$silent_before
+		[ "$silent_since" -ge 0 ] && [ $((now - silent_seen)) -le "$SILENT_GAP" ] || silent_since=$now
+		silent_seen=$now
+	fi
 	case "$1" in
 	ap-missing | stopped)
 		act_since=-1
@@ -707,8 +820,8 @@ disassociated_step() {
 	[ "$next_scan" = 0 ] && next_scan=$((act_since + SCAN_AFTER))
 	[ "$next_reassociate" = 0 ] && next_reassociate=$((act_since + REASSOCIATE_AFTER))
 	[ "$next_cycle" = 0 ] && next_cycle=$((act_since + CYCLE_AFTER))
-	if restart_allowed "$1"; then
-		try_restart "$1"
+	if restart_allowed "$1" && try_restart "$1"; then
+		return 0
 	elif [ "$1" = no-answer ]; then
 		return 0
 	elif [ "$now" -ge "$next_cycle" ] && [ "$cycles" -lt "$EPISODE_CYCLES" ]; then
@@ -722,14 +835,349 @@ disassociated_step() {
 	fi
 }
 
+read_names() {
+	names_sum='' names_own='' names_ids='' names_quick='' generation=''
+	[ -f "$NAMES" ] && runtime_file_readable || return 1
+	while IFS= read -r line; do
+		case "$line" in *=*) ;; *) return 1 ;; esac
+		value=${line#*=}
+		case ${line%%=*} in
+		sum) names_sum=$value ;;
+		own) names_own=$value ;;
+		ids) names_ids=$value ;;
+		quick) names_quick=$value ;;
+		generation)
+			[ -z "$generation" ] || return 1
+			case "$value" in "" | 0* | *[!0-9]*) return 1 ;; esac
+			[ "${#value}" -le 14 ] || return 1
+			generation=$value
+			;;
+		esac
+	done < "$NAMES"
+	case "$names_quick" in
+	probe) [ -z "$generation" ] || return 1 ;;
+	*[!0-9-]* | *--* | *-) return 1 ;;
+	-*) [ -n "$generation" ] || return 1 ;;
+	*) return 1 ;;
+	esac
+	case "$names_own" in "" | *[!0-9]*) return 1 ;; esac
+	case "$names_ids" in "" | *[!0-9\ ]*) return 1 ;; esac
+	[ -n "$names_sum" ] && [ "$names_sum" = "$(sha256sum < "$RUN_CONF" 2> /dev/null)" ]
+}
+
+set_names() {
+	value=$1
+	shift
+	for one; do
+		case "$names_done-" in *"-$one-"*) continue ;; esac
+		[ "$names_sent" = 0 ] || [ $(($(uptime_now) - names_began)) -lt "$NAMES_BUDGET" ] || return 1
+		[ "$names_quick" = probe ] || ! held || return 1
+		names_sent=1
+		names_done="$names_done-$one"
+		case $(wpa set_network "$one" scan_ssid "$value") in
+		OK) ;;
+		FAIL) names_failed=1 ;;
+		*)
+			names_failed=1
+			return 1
+			;;
+		esac
+	done
+}
+
+names_end() {
+	goal=$1
+	shift
+	for one; do
+		case "$names_done-" in *"-$one-"*) ;; *) return 0 ;; esac
+	done
+	[ -n "$names_failed" ] || names_for=$goal
+	names_done=
+	names_failed=
+}
+
+names_begin() {
+	if [ "$names_want" != "$1" ]; then
+		names_done=
+		names_failed=
+	fi
+	names_want=$1
+	names_for=unsure
+	save_state
+}
+
+names_off() {
+	case "$network" in "" | *[!0-9]*) return 0 ;; esac
+	[ "$names_for" != "$network" ] || return 0
+	runtime_matches_file || return 0
+	printf '%s\n' "$listed" | awk -F '\t' 'NR > 1 && $1 != NR - 2 { exit 1 }' || return 0
+	mine=
+	others=
+	for one in $names_ids; do
+		[ "$one" != "$network" ] || continue
+		if [ "$network" -ge "$names_own" ] && [ "$one" -lt "$names_own" ]; then
+			mine="$mine $one"
+		else
+			others="$others $one"
+		fi
+	done
+	names_begin "$network" || return 0
+	set_names 1 $mine && set_names 0 $others
+	names_end "$network" $mine $others
+}
+
+names_listed() {
+	runtime=$(tr '\000' '\001' < "$RUN_CONF") || return 1
+	RUNTIME="$runtime" LISTED="$listed" IDS="$names_ids" CTRL="$CTRL" LC_ALL=C awk "$CONF_AWK"'
+		BEGIN {
+			read_runtime()
+			rows = split(ENVIRON["LISTED"],list,"\n")
+			for (row = 2; row <= rows; row++) if (split(list[row],cell,"\t") == 4) name[cell[1]] = cell[2]
+			count = split(ENVIRON["IDS"],id," ")
+			for (i = 1; i <= count; i++) {
+				if (!(id[i] in name) || !((id[i] + 1,"ssid") in given)) continue
+				if (name[id[i]] == printable(given[id[i] + 1,"ssid"])) printf " %s", id[i]
+			}
+		}
+	'
+}
+
+names_on() {
+	[ "$names_for" != all ] || return 0
+	listed=$(wpa list_networks) || return 0
+	known=$(names_listed) || return 0
+	names_begin all || return 0
+	for one in $names_ids; do
+		case "$names_done-" in *"-$one-"*) continue ;; esac
+		case "$known " in *" $one "*) continue ;; esac
+		names_done="$names_done-$one"
+		names_failed=1
+	done
+	set_names 1 $known
+	names_end all $names_ids
+}
+
+quick_plan() {
+	runtime=$(tr '\000' '\001' < "$RUN_CONF") || return 1
+	RUNTIME="$runtime" LISTED="$listed" CTRL="$CTRL" LIST_HEADER="$LIST_HEADER" IDS="$names_ids" OWN="$names_own" \
+		FIRST="$names_quick" SKIP="$names_skip" JOINED="$joined" CURRENT="$current" FLAG="$flag" LC_ALL=C awk "$CONF_AWK"'
+		function remember(ids,   i,n,pos) {
+			n = split(ids,pos,"-")
+			for (i = 2; i <= n; i++) {
+				if (pos[i] !~ /^(0|[1-9][0-9]*)$/ || pos[i] + 0 >= total) exit 1
+				if (choice[pos[i]+1] != "1") skip[ssid[pos[i]+1]] = 1
+			}
+		}
+		function matches(   row,rows,cell,found) {
+			rows = split(ENVIRON["LISTED"],list,"\n") - 1
+			if (rows != total || list[1] != ENVIRON["LIST_HEADER"] || length(ENVIRON["LISTED"]) + 1 >= 3886) return 0
+			for (row = 1; row <= rows; row++) {
+				if (split(list[row+1],cell,"\t") != 4 || cell[1] !~ /^(0|[1-9][0-9]*)$/ || cell[1] + 0 > 2147483647) return 0
+				if (row == 1) offset = cell[1] + 0
+				if (cell[1] + 0 != offset + row - 1 || ssid[row] != ":" cell[2]) return 0
+				if (cell[4] !~ /^(\[CURRENT\])?(\[DISABLED\])?(\[TEMP-DISABLED\])?$/) return 0
+				if ((given[row,"disabled"] == "1") != (cell[4] ~ /\[DISABLED\]/)) return 0
+				if (cell[4] ~ /\[CURRENT\]/) {
+					if (found || ":" cell[1] != ":" ENVIRON["JOINED"] || ssid[row] != ":" ENVIRON["CURRENT"]) return 0
+					found = 1
+				}
+			}
+			return found || ENVIRON["JOINED"] == ""
+		}
+		BEGIN {
+			read_runtime()
+			if (bad || block || !total || !((0,"ctrl_interface") in given) || ENVIRON["OWN"] + 0 > total) exit 1
+			for (row = 1; row <= total; row++) {
+				name = ssid[row] = ":" printable(given[row,"ssid"])
+				choice[row] = ((row,"scan_ssid") in given) ? given[row,"scan_ssid"] : "auto"
+				if (copies[name]++ && setting[name] != choice[row]) exit 1
+				setting[name] = choice[row]
+				if (choice[row] == "auto") ids = ids (ids == "" ? "" : " ") (row - 1)
+			}
+			if (":" ids != ":" ENVIRON["IDS"]) exit 1
+			remember(ENVIRON["FIRST"])
+			for (name in skip) initial[name] = 1
+			remember(ENVIRON["SKIP"])
+			if (ENVIRON["FLAG"] == "0" || ENVIRON["FLAG"] == "unknown") skip[":" ENVIRON["CURRENT"]] = 1
+			for (row = 1; row <= total; row++) {
+				if (choice[row] != "auto") continue
+				if (ssid[row] in skip) {
+					seen = seen "-" (row - 1)
+					if (!(ssid[row] in initial)) other = other " off" (row - 1)
+				} else other = other " " (row - 1)
+			}
+			printf "%s %s%s\n", (seen == "" ? "none" : seen), (matches() ? "ok" : "retry"), other
+		}
+	'
+}
+
+current_name() {
+	printf '%s\n' "$reply" | awk '/^ssid=/ { n++; name=substr($0,6) } END { if (n == 1) print name }'
+}
+
+remember_quick() {
+	listed=
+	joined=
+	current=
+	flag=unknown
+	[ "$state" != COMPLETED ] || current=$(current_name)
+	plan=$(quick_plan) || return 0
+	names_skip=${plan%% *}
+}
+
+quick_held() {
+	held || return 1
+	if [ "$state" = COMPLETED ]; then
+		if [ "$names_pending" != 1 ]; then
+			[ "$names_active" != 1 ] || names_pending=1
+			names_want=
+			names_done=
+			names_failed=
+		fi
+		names_active=0
+		names_for=unsure
+		remember_quick
+	elif [ "$fresh" = 1 ]; then
+		remember_quick
+	fi
+	return 0
+}
+
+quick_names() {
+	joined=
+	current=
+	flag=
+	flag_read=0
+	quick_held && return 0
+	listed=$(wpa list_networks) || listed=
+	rows=${listed#*"
+"}
+	offset=${rows%%"	"*}
+	case "$offset" in "" | *[!0-9]*) offset=unknown ;; esac
+	if [ "$state" = COMPLETED ]; then
+		case "$network" in "" | *[!0-9]*) joined=unknown; flag=unknown ;; *) joined=$network ;; esac
+		current=$(current_name)
+	fi
+	if [ "$names_pending" = 1 ]; then
+		goal=quiet-$offset
+		[ -z "$joined" ] || flag=unknown
+	elif [ -n "$joined" ]; then
+		goal=quick-$offset-$joined
+		if [ -z "$flag" ] && [ "$names_want" != "$goal" ]; then
+			quick_held && return 0
+			flag_read=1
+			flag=$(wpa get_network "$joined" scan_ssid) || flag=unknown
+			case "$flag" in 0 | 1) ;; *) flag=unknown ;; esac
+		fi
+	else
+		goal=lost-$offset
+	fi
+	plan=$(quick_plan) || return 0
+	quick_held && return 0
+	set -- $plan
+	[ "$#" -ge 2 ] || return 0
+	if [ "$names_skip" != "$1" ]; then
+		names_skip=$1
+		names_for=unsure
+		[ "$names_pending" = 1 ] || names_want=
+	fi
+	if [ "$2" != ok ]; then
+		names_for=unsure
+		return 0
+	fi
+	[ "$names_for" != "$goal" ] || return 0
+	shift 2
+	mine=
+	others=
+	if [ "$names_pending" = 1 ] || [ "$names_active" = 1 ] || [ -z "$joined" ]; then
+		for pos; do
+			one=$((offset + ${pos#off}))
+			if [ "$names_pending" = 1 ]; then
+				others="$others $one"
+			elif [ "$one" = "$joined" ]; then
+				continue
+			elif [ "$pos" != "${pos#off}" ]; then
+				[ "$names_active" != 1 ] || others="$others $one"
+			elif [ -z "$joined" ] || { [ "$joined" -ge "$((offset + names_own))" ] && [ "$pos" -lt "$names_own" ]; }; then
+				mine="$mine $one"
+			else
+				others="$others $one"
+			fi
+		done
+		[ "$names_pending" = 1 ] || names_active=1
+	fi
+	names_begin "$goal" || return 0
+	[ "$flag_read" = 0 ] || [ $(($(uptime_now) - names_began)) -lt "$NAMES_BUDGET" ] || return 0
+	set_names 1 $mine && set_names 0 $others
+	quick_held && return 0
+	names_end "$goal" $mine $others
+	[ "$names_for" != "$goal" ] || names_pending=0
+}
+
+names_step() {
+	[ "$state" != COMPLETED ] || lost_for=0
+	read_names || return 0
+	record="${names_sum%% *}-$names_own"
+	if [ "$names_quick" = probe ]; then
+		held && return 0
+		record=$record-probe
+	fi
+	fresh=0
+	if [ "$record" != "$names_key" ] || [ "$generation" != "$names_generation" ]; then
+		[ "$record" = "$names_key" ] || names_skip=
+		names_key=$record
+		names_generation=$generation
+		names_active=0
+		names_pending=0
+		names_for=unsure
+		names_want=
+		names_done=
+		names_failed=
+		lost_for=0
+		lost_before=-1
+		lost_last=-1
+		fresh=1
+	fi
+	if [ "$names_quick" != probe ]; then
+		quick_held && return 0
+		if [ "$names_quick" = "-$names_ids" ]; then
+			[ "$fresh" != 1 ] || remember_quick
+			return 0
+		fi
+		[ "$fresh" != 1 ] || [ "$state" = COMPLETED ] || remember_quick
+	fi
+	pid=$(pid_of "$WPA_PID" wpa_supplicant) || return 0
+	names_began=$(uptime_now)
+	names_sent=0
+	[ "$pid" = "$names_pid" ] || { names_pid=$pid; names_for=unsure; names_want=; }
+	case $state in
+	"") ;;
+	COMPLETED)
+		if [ "$names_quick" = probe ]; then names_off; else quick_names; fi
+		;;
+	*)
+		[ "$lost_before" -lt 0 ] || [ $((now - lost_before)) -gt "$NAMES_GAP" ] || lost_for=$((lost_for + now - lost_before))
+		lost_last=$now
+		if [ "$names_pending" = 1 ] || [ "$lost_for" -ge "$NAMES_AFTER" ]; then
+			if [ "$names_quick" = probe ]; then names_on; else quick_names; fi
+		fi
+		;;
+	esac
+}
+
 step() {
 	locked_step 9>> "$RUN/recover.lock"
 }
 
 locked_step() {
-	flock -n 9 || return 0
+	flock -n 9 || { lost_last=-1; return 0; }
 	now=$(uptime_now)
 	load_state
+	lost_before=$lost_last
+	lost_last=-1
+	[ ! -e "$IMPROV_RENEW" ] || names_for=unsure
+	silent_before=$silent_since
+	silent_since=-1
 	if [ -z "$watchdog" ]; then
 		if watchdog_tolerates_outages; then
 			watchdog=ok
@@ -772,6 +1220,7 @@ locked_step() {
 	else
 		disassociated_step "$c"
 	fi
+	names_step
 	save_state
 	leave_if_terminated
 }
@@ -789,7 +1238,7 @@ diag() {
 	echo "boot_id $(cat "$PROC/sys/kernel/random/boot_id" 2> /dev/null)"
 	if watchdog_tolerates_outages; then echo "watchdog PR #22 marker present"; else echo "watchdog PR #22 marker missing"; fi
 	echo "--- recover state"
-	cat "$STATE" 2> /dev/null
+	sed '/^names_key=/d' "$STATE" 2> /dev/null
 	[ -e "$HOLD" ] && echo "hold file present"
 	[ -e "$LINK_RESTORE" ] && echo "link restore unfinished"
 	echo "--- daemons"
@@ -807,7 +1256,14 @@ diag() {
 	wpa status | grep -E '^(wpa_state|freq|key_mgmt|mode|pairwise_cipher)='
 	echo "networks: $(wpa list_networks | awk 'NR > 1 && NF' | wc -l | tr -d ' ')"
 	wpa list_networks | awk -F '\t' 'NR > 1 && NF { print "network " $1 " flags " ($4 == "" ? "none" : $4) }'
-	if runtime_matches_file; then echo "networks in memory match the runtime file"; else echo "networks in memory differ from the runtime file"; fi
+	runtime_matches_file
+	case $? in
+	0) echo "networks in memory match the runtime file" ;;
+	1) echo "networks in memory differ from the runtime file" ;;
+	2) echo "networks in memory cannot be read" ;;
+	4) echo "the list of networks in memory may be cut" ;;
+	*) echo "the runtime file is not fully understood" ;;
+	esac
 	echo "scan results: $(scan_count)"
 	if configured_visible; then echo "configured network visible"; else echo "configured network not visible"; fi
 	echo "--- ip"
@@ -830,18 +1286,19 @@ beat() {
 
 run() {
 	while :; do
-		step
-		beat
-		sleep "$CHECK_SECONDS"
-	done
+		if flock -n 8; then
+			step
+			beat
+		fi
+		sleep "$CHECK_SECONDS" 8<&-
+	done 8< "$RUN"
 }
 
 umask 077
 [ -d "$RUN" ] || mkdir -m 0700 "$RUN"
 case "$1" in
 run) run ;;
-step) step ;;
 diag) calls=0; diag ;;
 redact) redact ;;
-*) echo "Usage: $0 {run|step|diag|redact}"; exit 1 ;;
+*) echo "Usage: $0 {run|diag|redact}"; exit 1 ;;
 esac

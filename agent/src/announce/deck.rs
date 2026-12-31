@@ -281,6 +281,7 @@ impl Reader {
             &self.entry.target.origin,
             &self.entry.target.path,
             limits,
+            None,
             Arc::clone(&self.cancel),
             &self.entry.order,
         )

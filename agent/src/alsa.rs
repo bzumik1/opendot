@@ -289,6 +289,11 @@ impl<P: Pcm> Sink for AlsaSink<P> {
         self.abandon();
     }
 
+    #[cfg(feature = "announce")]
+    fn started(&mut self) -> bool {
+        self.phase == Phase::Running && matches!(self.pcm.state(), State::Running | State::Draining)
+    }
+
     fn healthy(&self) -> bool {
         self.halted.is_none()
     }
@@ -341,6 +346,11 @@ impl<P: Pcm> Sink for Reported<P> {
     fn discard(&mut self) {
         self.sink.discard();
         self.record(true);
+    }
+
+    #[cfg(feature = "announce")]
+    fn started(&mut self) -> bool {
+        self.sink.started()
     }
 
     fn healthy(&self) -> bool {
@@ -1319,6 +1329,26 @@ mod tests {
         );
         let player = Attenuated::new(Dl2::new(sink, Arc::clone(&output)), output);
         (Box::new(player), report)
+    }
+
+    #[cfg(feature = "announce")]
+    #[test]
+    fn the_start_is_told_by_the_write_that_starts_the_device() {
+        for stacked in [stack, captured] {
+            let fake = Arc::new(Mutex::new(Fake::default()));
+            let (mut player, _) = stacked(&fake);
+            let cancel = quiet();
+            player.begin(MONO);
+            let mut pieces = 0;
+            while !player.started() {
+                assert_ne!(fake.lock().unwrap().state, State::Running);
+                assert!(player.write(&[1; 480], &cancel));
+                pieces += 1;
+                assert!(pieces <= 17, "the device starts later than it did");
+            }
+            assert_eq!(fake.lock().unwrap().state, State::Running);
+            assert_eq!(pieces, 17);
+        }
     }
 
     fn captured(fake: &Arc<Mutex<Fake>>) -> Stack {

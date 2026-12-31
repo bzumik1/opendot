@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 pub const O_NONBLOCK: i32 = 0o4000;
 pub const CLOCK_MONOTONIC: i32 = 1;
 
+const INPUT_MAJOR: u64 = 13;
 const TEXT_BYTES: u32 = 256;
 const ID_BYTES: u32 = 8;
 
@@ -26,6 +27,11 @@ pub trait Syscalls {
     fn ioctl(&self, fd: &Self::Fd, request: u64, arg: &mut [u8]) -> io::Result<usize>;
     fn read(&self, fd: &Self::Fd, buf: &mut [u8]) -> io::Result<usize>;
     fn monotonic_ns(&self) -> io::Result<u64>;
+}
+
+pub fn is_event_device(node: Node) -> bool {
+    let EventNode { major, minor } = EventNode::from_rdev(node.rdev);
+    node.char_device && major == INPUT_MAJOR && ((64..96).contains(&minor) || minor >= 256)
 }
 
 pub const fn request_bytes(request: u64) -> usize {
@@ -218,11 +224,12 @@ where
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub mod linux {
-    use super::{CLOCK_MONOTONIC, Node, Syscalls, request_bytes};
-    use std::ffi::{c_int, c_void};
+    use super::{CLOCK_MONOTONIC, Node, Syscalls, is_event_device, request_bytes};
+    use std::ffi::{CString, c_char, c_int, c_void};
     use std::fs::File;
     use std::io::{self, Read};
-    use std::os::fd::AsRawFd;
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::{FileTypeExt, MetadataExt, OpenOptionsExt};
     use std::path::Path;
 
@@ -231,6 +238,9 @@ pub mod linux {
     #[cfg(not(target_env = "musl"))]
     type Request = std::ffi::c_ulong;
 
+    const O_PATH: c_int = 0o10000000;
+    const O_CLOEXEC: c_int = 0o2000000;
+
     #[repr(C)]
     struct Timespec {
         sec: i64,
@@ -238,8 +248,18 @@ pub mod linux {
     }
 
     unsafe extern "C" {
+        fn open(path: *const c_char, flags: c_int, ...) -> c_int;
         fn ioctl(fd: c_int, request: Request, ...) -> c_int;
         fn clock_gettime(clock: c_int, time: *mut Timespec) -> c_int;
+    }
+
+    fn pin(path: &Path) -> io::Result<File> {
+        let path = CString::new(path.as_os_str().as_bytes())?;
+        let fd = unsafe { open(path.as_ptr(), O_PATH | O_CLOEXEC) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(unsafe { File::from_raw_fd(fd) })
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -249,7 +269,22 @@ pub mod linux {
         type Fd = File;
 
         fn open(&self, path: &Path, flags: i32) -> io::Result<File> {
-            File::options().read(true).custom_flags(flags).open(path)
+            let pinned = pin(path)?;
+            let node = self.node(&pinned)?;
+            if !is_event_device(node) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "expected a Linux input event device",
+                ));
+            }
+            let file = File::options()
+                .read(true)
+                .custom_flags(flags)
+                .open(format!("/proc/self/fd/{}", pinned.as_raw_fd()))?;
+            if self.node(&file)? != node {
+                return Err(io::Error::other("the input changed while it was opened"));
+            }
+            Ok(file)
         }
 
         fn node(&self, fd: &File) -> io::Result<Node> {

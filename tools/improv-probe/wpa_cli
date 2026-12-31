@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+test "$*" = '-p /run/wpa_supplicant -i wlan0 list_networks'
+echo 'network id / ssid / bssid / flags'
+printf '0\t%s\tany\t[CURRENT]\n' "$LISTED_SSID"

@@ -19,11 +19,22 @@ pub struct Pair {
     pub b: Vec<u8>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Release {
+    New,
+    Existing,
+}
+
 pub fn pack(payload: &[u8], label: &str, sequence: u32, timestamp: u32) -> Result<Pair, String> {
     let mut payload = payload.to_vec();
     uboot_fit::stamp(&mut payload, Slot::B, sequence, label).map_err(|e| e.to_string())?;
     let b = uboot_fit::pack(&uboot_fit::plain_template(), &payload, timestamp)
         .map_err(|e| e.to_string())?;
+    pair(b)
+}
+
+fn pair(b: Vec<u8>) -> Result<Pair, String> {
+    uboot_fit::require_linux(&b).map_err(|e| e.to_string())?;
     let fit = Fit::open(&b).map_err(|e| e.to_string())?;
     let a = fit.variant(&b, Slot::A).map_err(|e| e.to_string())?;
     let derived = Fit::open(&a).map_err(|e| e.to_string())?;
@@ -116,8 +127,17 @@ pub fn read_bl2_list(text: &str) -> Result<Vec<Bl2Build>, String> {
     Ok(list)
 }
 
-pub fn message(image: &[u8], bl2: Vec<Bl2Build>) -> Result<Vec<u8>, String> {
+fn release(image: &[u8], bl2: Vec<Bl2Build>, kind: Release) -> Result<Manifest, String> {
     let manifest = Manifest::describe(image, bl2).map_err(|e| e.to_string())?;
+    if kind == Release::New {
+        uboot_fit::require_linux(image)
+            .map_err(|e| format!("{e}; only a release that is already out takes --existing"))?;
+    }
+    Ok(manifest)
+}
+
+pub fn message(image: &[u8], bl2: Vec<Bl2Build>, kind: Release) -> Result<Vec<u8>, String> {
+    let manifest = release(image, bl2, kind)?;
     Ok(uboot_bundle::signed_message(&manifest.body()))
 }
 
@@ -126,8 +146,9 @@ pub fn seal(
     bl2: Vec<Bl2Build>,
     signature: &[u8],
     approver: &VerifyingKey,
+    kind: Release,
 ) -> Result<Vec<u8>, String> {
-    let manifest = Manifest::describe(image, bl2).map_err(|e| e.to_string())?;
+    let manifest = release(image, bl2, kind)?;
     let signature: &[u8; SIGNATURE_BYTES] = signature
         .try_into()
         .map_err(|_| "the signature has another length".to_owned())?;
@@ -191,16 +212,39 @@ mod tests {
         let image = pack(&payload(), "2026.10", 4, 1).unwrap().b;
         let bl2 = vec![sample::bl2()];
         let signature = key()
-            .sign(&message(&image, bl2.clone()).unwrap())
+            .sign(&message(&image, bl2.clone(), Release::New).unwrap())
             .to_bytes();
         let public = key().verifying_key();
-        let bundle = seal(&image, bl2.clone(), &signature, &public).unwrap();
+        let bundle = seal(&image, bl2.clone(), &signature, &public, Release::New).unwrap();
         assert!(uboot_bundle::open(&public, &bundle).is_ok());
         let other = SigningKey::from_bytes(&[6; 32]).verifying_key();
-        assert!(seal(&image, bl2.clone(), &signature, &other).is_err());
-        assert!(seal(&image, bl2.clone(), &signature[1..], &public).is_err());
+        assert!(seal(&image, bl2.clone(), &signature, &other, Release::New).is_err());
+        assert!(seal(&image, bl2.clone(), &signature[1..], &public, Release::New).is_err());
         let newer = pack(&payload(), "2026.10", 5, 1).unwrap().b;
-        assert!(seal(&newer, bl2, &signature, &public).is_err());
+        assert!(seal(&newer, bl2, &signature, &public, Release::New).is_err());
+    }
+
+    #[test]
+    fn a_new_release_carries_linux_and_an_existing_one_is_signed_again() {
+        let new = pack(&payload(), "2026.10", 4, 1).unwrap().b;
+        let old = uboot_fit::sample::with_os(&new, b"u-boot\0");
+        let bl2 = vec![sample::bl2()];
+        let public = key().verifying_key();
+        let refused = pair(old.clone()).err().unwrap();
+        assert_eq!(refused, "the os of the image is not linux");
+        assert!(pair(new.clone()).is_ok());
+        let refused = message(&old, bl2.clone(), Release::New).unwrap_err();
+        assert!(refused.contains("--existing"), "{refused}");
+        for image in [&new, &old] {
+            let text = message(image, bl2.clone(), Release::Existing).unwrap();
+            let signature = key().sign(&text).to_bytes();
+            let bundle = seal(image, bl2.clone(), &signature, &public, Release::Existing).unwrap();
+            let (manifest, _, inner) = uboot_bundle::open(&public, &bundle).unwrap();
+            assert_eq!(inner, &image[..]);
+            assert!(manifest.check(image).is_ok());
+            let strict = seal(image, bl2.clone(), &signature, &public, Release::New);
+            assert_eq!(strict.is_ok(), image == &new);
+        }
     }
 
     #[test]

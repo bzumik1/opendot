@@ -19,16 +19,71 @@ docker run --rm --network none --cap-drop ALL --security-opt=no-new-privileges \
     --user "$user" -v "$work:/build" -w /build "$image" sh -euc '
 tar --no-same-owner -xzf source.tar.gz
 cd wpa_supplicant-2.11/wpa_supplicant
-printf "%s\n" CONFIG_DRIVER_NONE=y CONFIG_CTRL_IFACE=y CONFIG_BACKEND=file CONFIG_TLS=openssl >.config
+printf "%s\n" CONFIG_DRIVER_NONE=y CONFIG_CTRL_IFACE=y CONFIG_BACKEND=file CONFIG_TLS=openssl CONFIG_SAE=y >.config
 make -s -j4 wpa_supplicant wpa_cli > /build/log || { tail /build/log; exit 1; }
 cp wpa_cli /build/
 cp wpa_supplicant /build/wpa'
+sh tools/wifi-config-cases.sh "$work/cases"
+sed 's/^run) run ;;$/*) runtime_matches_file ;;/' buildroot/board/cannoli/rootfs-overlay/usr/sbin/opendot-wifi-recover >"$work/compare"
+grep -qxF '*) runtime_matches_file ;;' "$work/compare"
+docker run --rm --network none --cap-drop ALL --cap-add NET_RAW --read-only --tmpfs /run --tmpfs /tmp \
+    --security-opt=no-new-privileges -v "$work/wpa:/wpa:ro" -v "$work/wpa_cli:/usr/bin/wpa_cli:ro" \
+    -v "$work/cases:/cases:ro" -v "$work/compare:/compare:ro" "$image" sh -euc '
+export OPENDOT_WIFI_RUN=/run/client OPENDOT_WIFI_CTRL=/run/ctrl OPENDOT_WIFI_IFACE=lo
+export OPENDOT_PROC=/run/proc OPENDOT_KMSG=/dev/null
+mkdir -p /run/client /run/proc
+echo 100.00 >/run/proc/uptime
+differences=0
+different() {
+    differences=$((differences + 1))
+    echo "$1"
+}
+for file in /cases/*.conf; do
+    name=${file##*/}
+    name=${name%.conf}
+    accepted=1
+    /wpa -B -i lo -D none -c "$file" >/run/log 2>&1 || accepted=0
+    if [ "$accepted" = 0 ]; then
+        echo ctrl_interface=/run/ctrl >/run/other.conf
+        grep -a "^network" "$file" | sed "s/.*/network={\nssid=\"a\"\n}/" >>/run/other.conf
+        /wpa -B -i lo -D none -c /run/other.conf >/run/log 2>&1
+    fi
+    wpa_cli -p /run/ctrl -i lo list_networks | tail -n +2 | sed "s/\[CURRENT\]//" >/run/rows
+    cp "$file" /run/client/wpa_supplicant.conf
+    compared=0
+    sh /compare || compared=$?
+    case $compared in 0) compared=match ;; 1) compared=differ ;; 3) compared=unreadable ;; esac
+    expected=$(cat "/cases/$name.compared")
+    [ "$compared" = "$expected" ] || different "$name: the comparison returns $compared instead of $expected"
+    if [ -e "/cases/$name.list" ]; then
+        [ "$accepted" = 1 ] || different "$name: wpa_supplicant refuses the file"
+        cmp -s /run/rows "/cases/$name.list" || different "$name: wpa_supplicant lists other networks"
+    else
+        [ "$accepted" = 0 ] || different "$name: wpa_supplicant accepts the file"
+    fi
+    wpa_cli -p /run/ctrl -i lo terminate >/dev/null
+    for i in $(seq 1 100); do
+        [ -S /run/ctrl/lo ] || break
+        sleep 0.02
+    done
+    test ! -S /run/ctrl/lo
+done
+test "$differences" = 0
+echo "$(ls /cases/*.conf | wc -l) configuration files read alike"'
+docker run --rm --network none --cap-drop ALL --cap-add NET_RAW --read-only --tmpfs /run --tmpfs /tmp \
+    --security-opt=no-new-privileges --init -v "$work/wpa:/wpa:ro" -v "$work/wpa_cli:/usr/bin/wpa_cli:ro" \
+    -v "$PWD/tools/improv-probe/damage.py:/damage.py:ro" \
+    -v "$PWD/buildroot/board/cannoli/rootfs-overlay/usr/sbin/opendot-wifi-recover:/recover:ro" \
+    "$image" sh -c 'ln -s "$(command -v busybox)" /run/awk
+        PATH=/run:$PATH exec python3 -I /damage.py /recover "$(nproc)"'
 printf 'improv\n' >"$work/marker"
+sed 's/^run) run ;;$/*) step ;;/' buildroot/board/cannoli/rootfs-overlay/usr/sbin/opendot-wifi-recover >"$work/check"
+grep -qxF '*) step ;;' "$work/check"
 docker run --rm --network none --cap-drop ALL --cap-add NET_RAW --read-only --tmpfs /run --tmpfs /tmp \
     --tmpfs /data --tmpfs /etc/wpa_supplicant -v "$agent:/usr/bin/opendot-agent:ro" \
     --security-opt=no-new-privileges -v "$work/wpa:/wpa:ro" -v "$testbin:/test:ro" \
     -v "$work/wpa_cli:/usr/bin/wpa_cli:ro" \
-    -v "$PWD/buildroot/board/cannoli/rootfs-overlay/usr/sbin/opendot-wifi-recover:/recover:ro" \
+    -v "$work/check:/check:ro" \
     -v "$work/marker:/lab-marker:ro" "$image" sh -euc '
 mkdir -m 700 /run/client
 echo "ctrl_interface=/run/ctrl
@@ -66,14 +121,14 @@ for i in $(seq 1 100); do
     sleep 0.05
 done
 test -f /run/selected
-sh /recover step
+sh /check
 test -f /run/client/improv-restore
 kill -KILL "$trial"
 status=0
 wait "$trial" || status=$?
 test "$status" = 137
 wpa_cli -p /run/ctrl -i lo list_networks | grep -q "lab.*CURRENT"
-sh /recover step
+sh /check
 test ! -e /run/client/improv-restore
 test -f /run/client/improv-renew
 wpa_cli -p /run/ctrl -i lo list_networks > /run/restored
@@ -182,7 +237,7 @@ for EMPTY_PUBLICATION in 0 1; do
             [ ! -S /run/wpa_supplicant/lo ] || break
             sleep 0.05
         done
-        sh /recover step >/run/publication-recovery 2>&1 || { cat /run/publication-recovery; exit 1; }
+        sh /check >/run/publication-recovery 2>&1 || { cat /run/publication-recovery; exit 1; }
         test ! -e /run/wifi/improv-publish
         test ! -e /run/wifi/improv-restore
         test -f /run/wifi/improv-renew
