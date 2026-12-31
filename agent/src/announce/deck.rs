@@ -316,30 +316,31 @@ impl Reader {
         if self.sender.send(Event::Format(format)).is_err() {
             return Ok(());
         }
-        let mut sent = 0;
+        let mut heard = 0;
+        let mut position = 0;
         let mut returns = rejoin::Returns::default();
         loop {
-            sent += block.len() as u64;
+            heard += block.len() as u64;
+            position += block.len() as u64;
             if !block.is_empty() && self.sender.send(Event::Block(block)).is_err() {
                 return Ok(());
             }
-            match last {
-                Some(Err(error))
-                    if self.entry.repeatable
-                        && rejoin::stalled(&error)
-                        && returns.allow(format, sent) =>
-                {
-                    drop(decoder);
-                    if self.sender.send(Event::Gap).is_err() {
-                        return Ok(());
-                    }
-                    (decoder, block) = self.rejoin(format, sent)?;
-                    self.preroll(&mut decoder, format);
-                    last = None;
-                    continue;
+            if let Some(Err(error)) = &last
+                && self.entry.repeatable
+                && let Some(since) = returns.since(Refusal::from_io(error), format, heard)
+            {
+                drop(decoder);
+                if self.sender.send(Event::Gap).is_err() {
+                    return Ok(());
                 }
-                Some(last) => return last.map_err(unread),
-                None => {}
+                let back = self.rejoin(format, since, position)?;
+                (decoder, block, position) = (back.decoder, back.block, back.position);
+                self.preroll(&mut decoder, format);
+                last = None;
+                continue;
+            }
+            if let Some(last) = last {
+                return last.map_err(unread);
             }
             if started.elapsed() >= self.desk.pace.lifetime {
                 eprintln!("media: the stream reached its longest playing time");
@@ -440,6 +441,13 @@ impl Item {
         {
             self.accept(event);
         }
+    }
+
+    fn away(&mut self) -> bool {
+        if self.gap {
+            self.fill(TICK);
+        }
+        self.gap
     }
 
     fn piece(&mut self, per_second: u32) -> Vec<u8> {
@@ -618,11 +626,17 @@ impl Runner {
         None
     }
 
-    fn turn(&self, cancel: &AtomicBool, claims: bool, mut held: bool) -> Result<(), Ending> {
+    fn turn(
+        &self,
+        cancel: &AtomicBool,
+        mut item: Option<&mut Item>,
+        mut held: bool,
+    ) -> Result<(), Ending> {
         let pace = self.desk.pace;
         let mut since: Option<(bool, Instant)> = None;
         let mut calm: Option<(Instant, u64)> = None;
         loop {
+            let away = item.as_deref_mut().is_some_and(Item::away);
             let engaged = (self.desk.engaged)();
             let mut state = self.shared.lock();
             if cancel.load(Ordering::SeqCst) {
@@ -642,8 +656,8 @@ impl Runner {
                 calm = Some((now, state.next_id));
             }
             let settled = !held || calm.is_some_and(|(from, _)| now - from >= pace.settle);
-            if !engaged && !speech && settled && !state.deck.paused() {
-                if !claims {
+            if !away && !engaged && !speech && settled && !state.deck.paused() {
+                if item.is_none() {
                     return Ok(());
                 }
                 state.next_id += 1;
@@ -659,8 +673,9 @@ impl Runner {
                 continue;
             }
             let paused = state.deck.paused();
+            let free = away && !paused && !engaged && !speech;
             let from = match since {
-                Some((before, from)) if before == paused => from,
+                Some((before, from)) if before == paused && !free => from,
                 _ => now,
             };
             since = Some((paused, from));
@@ -680,7 +695,7 @@ impl Runner {
     }
 
     fn item(&self, entry: &Entry, cancel: &AtomicBool) -> Ending {
-        if let Err(ending) = self.turn(cancel, false, false) {
+        if let Err(ending) = self.turn(cancel, None, false) {
             return ending;
         }
         let feed = match Feed::start(entry, &self.desk) {
@@ -696,7 +711,7 @@ impl Runner {
             match feed.next(TICK) {
                 Some(Event::Format(format)) => break format,
                 Some(Event::Failed(reason)) => {
-                    return match self.turn(cancel, false, held) {
+                    return match self.turn(cancel, None, held) {
                         Ok(()) => Ending::Failed(reason),
                         Err(ending) => ending,
                     };
@@ -715,14 +730,7 @@ impl Runner {
             rising: None,
         };
         loop {
-            while item.gap {
-                if cancel.load(Ordering::SeqCst) {
-                    return Ending::Cancelled;
-                }
-                held |= (self.desk.engaged)() || self.speaks(&self.shared.lock());
-                item.fill(TICK);
-            }
-            if let Err(ending) = self.turn(cancel, true, held) {
+            if let Err(ending) = self.turn(cancel, Some(&mut item), held) {
                 return ending;
             }
             match self.pass(&mut item, cancel) {
