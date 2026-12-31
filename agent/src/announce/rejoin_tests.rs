@@ -231,6 +231,35 @@ fn a_connection_cut_at_the_place_is_part_of_the_same_return() {
     same_but_for_the_fade(&rig.booth.samples(), &source, PART);
 }
 
+#[test]
+fn a_connection_cut_at_the_place_over_and_over_is_not_asked_without_a_pause() {
+    let source = ramp(RATE / 2);
+    let whole = source.clone();
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&asked);
+    let shop = once_silent(PART, source.clone(), move |_, stream| {
+        let count = {
+            let mut seen = seen.lock().unwrap();
+            seen.push(Instant::now());
+            seen.len()
+        };
+        let sent = if count < 6 { PART } else { whole.len() };
+        let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 99999\r\n\r\n");
+        let _ = stream.write_all(&header(RATE as u32, 1, None));
+        let _ = stream.write_all(&bytes(&whole[..sent]));
+    });
+    let retry = Duration::from_millis(150);
+    let rig = Rig::paced(&shop, Pace { retry, ..patient() });
+    rig.play(&shop.url("a.wav"));
+    rig.idle();
+    let asked = asked.lock().unwrap().clone();
+    assert_eq!(asked.len(), 6);
+    for pair in asked.windows(2) {
+        assert!(pair[1] - pair[0] >= retry, "{:?}", pair[1] - pair[0]);
+    }
+    same_but_for_the_fade(&rig.booth.samples(), &source, PART);
+}
+
 fn slowly(stream: &mut TcpStream, samples: &[i16]) {
     for part in samples.chunks(RATE / 20) {
         if stream.write_all(&bytes(part)).is_err() {
@@ -312,7 +341,7 @@ fn a_minute_of_new_sound_allows_more_returns() {
     };
     let minute = 60 * 96_000;
     let mut returns = step::Returns::default();
-    let mut stalled = |heard| returns.since(Refusal::Stalled, format, heard);
+    let mut stalled = |heard| returns.loss(Refusal::Stalled, format, heard);
     for turn in 1..=20 {
         assert!(stalled(minute * turn).is_some());
     }
@@ -330,15 +359,20 @@ fn a_failure_without_new_sound_keeps_the_first_limit() {
         channels: 1,
     };
     let mut returns = step::Returns::default();
-    assert!(returns.since(Refusal::Io, format, 96).is_none());
-    let since = returns.since(Refusal::Stalled, format, 96).unwrap();
+    assert!(returns.loss(Refusal::Io, format, 96).is_none());
+    let first = returns.loss(Refusal::Stalled, format, 96).unwrap();
+    assert!(!first.again);
+    let more = step::Loss {
+        again: true,
+        ..first
+    };
     for refusal in [Refusal::Stalled, Refusal::Io, Refusal::BadResponse] {
         for _ in 0..5 {
-            assert_eq!(returns.since(refusal, format, 96), Some(since));
+            assert_eq!(returns.loss(refusal, format, 96), Some(more));
         }
     }
-    assert!(returns.since(Refusal::Cancelled, format, 96).is_none());
-    assert!(returns.since(Refusal::Io, format, 192).is_none());
+    assert!(returns.loss(Refusal::Cancelled, format, 96).is_none());
+    assert!(returns.loss(Refusal::Io, format, 192).is_none());
 }
 
 #[test]

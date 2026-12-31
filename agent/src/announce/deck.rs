@@ -327,13 +327,13 @@ impl Reader {
             }
             if let Some(Err(error)) = &last
                 && self.entry.repeatable
-                && let Some(since) = returns.since(Refusal::from_io(error), format, heard)
+                && let Some(loss) = returns.loss(Refusal::from_io(error), format, heard)
             {
                 drop(decoder);
                 if self.sender.send(Event::Gap).is_err() {
                     return Ok(());
                 }
-                let back = self.rejoin(format, since, position)?;
+                let back = self.rejoin(format, loss, position)?;
                 (decoder, block, position) = (back.decoder, back.block, back.position);
                 self.preroll(&mut decoder, format);
                 last = None;
