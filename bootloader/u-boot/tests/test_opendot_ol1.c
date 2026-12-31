@@ -205,6 +205,7 @@ static struct od_ol1_setup setup_of(struct unit *u)
 		.image = u->image,
 		.max = MAX,
 		.lines = u->lines,
+		.lines_size = 2 * LINE,
 		.line = LINE,
 	};
 }
@@ -340,6 +341,15 @@ static void test_setup(struct unit *u)
 	setup = setup_of(u);
 	setup.line = OD_OL1_LINE_MIN - 1;
 	CHECK(!od_ol1_init(&o, &setup), "short line");
+	setup = setup_of(u);
+	setup.lines_size = LINE;
+	CHECK(!od_ol1_init(&o, &setup), "room for one line");
+	setup.lines_size = 2 * LINE - 1;
+	CHECK(!od_ol1_init(&o, &setup), "one byte short of two lines");
+	setup.lines_size = 2 * LINE;
+	CHECK(od_ol1_init(&o, &setup), "room for two lines");
+	setup.line = UINT32_MAX;
+	CHECK(!od_ol1_init(&o, &setup), "a line longer than the buffer");
 	setup = setup_of(u);
 	setup.build = "a b";
 	CHECK(!od_ol1_init(&o, &setup), "space in build");
@@ -820,6 +830,44 @@ static void test_long_lines(struct unit *u)
 	CHECK(is(u, "OL1 " SA " 5 ERR STATE"), "after it: %s", u->answer);
 }
 
+static void test_exact_lines(struct unit *u)
+{
+	size_t sizes[] = { LINE, 2 * LINE - 1, 2 * LINE };
+	struct od_ol1_setup setup;
+	struct od_ol1 o;
+	char line[LINE];
+	unsigned int id;
+	size_t i;
+
+	start(u);
+	setup = setup_of(u);
+	for (i = 0; i < sizeof(sizes) / sizeof(sizes[0]); i++) {
+		setup.lines = malloc(sizes[i]);
+		setup.lines_size = sizes[i];
+		if (!setup.lines)
+			abort();
+		memset(line, 'x', sizeof(line));
+		line[LINE - 1] = '\n';
+		if (od_ol1_init(&o, &setup)) {
+			CHECK(sizes[i] == 2 * LINE, "%zu bytes", sizes[i]);
+			for (id = 1; id < 4; id++) {
+				char text[64];
+				int len = snprintf(text, sizeof(text), "ol1 " SA " %u %s",
+						   id, id == 1 ? "HELLO" : "CHECK");
+
+				len += sprintf(text + len, " %08x\n",
+					       crc32_of(text, (size_t)len));
+				od_ol1_input(&o, (const uint8_t *)text, (size_t)len);
+				CHECK(o.id == id, "request %u", id);
+				od_ol1_input(&o, (const uint8_t *)line, sizeof(line));
+			}
+		} else {
+			CHECK(sizes[i] != 2 * LINE, "%zu bytes", sizes[i]);
+		}
+		free(setup.lines);
+	}
+}
+
 static void test_two_lines(struct unit *u)
 {
 	char text[256];
@@ -975,6 +1023,7 @@ int main(void)
 	test_bytes(&u);
 	test_half_line(&u);
 	test_long_lines(&u);
+	test_exact_lines(&u);
 	test_two_lines(&u);
 	test_random(&u, 100000);
 	stop(&u);

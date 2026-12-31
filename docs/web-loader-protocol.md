@@ -27,6 +27,8 @@ The loader keeps the last request and its answer. The same line again gets the s
 
 A new session drops the stored answer and an unfinished image. It keeps a checked image, the state `failed` or `booting`, `boot`, `nand` and the result of `DRYRUN`. The core is never told that a cable was pulled, and does not need to know: a new `HELLO` always works. A `HELLO` line repeated after a later request gets `ERR ID`, so the page asks for a fresh state with a new session.
 
+The largest ID is 4294967295. After it every new request of the session gets `ERR ID`, and the page opens a new session. A larger number is not an ID, so such a line is dropped without an answer.
+
 ## Commands
 
 | Command | Answer | Errors, in the order of the checks |
@@ -38,21 +40,27 @@ A new session drops the stored answer and an unfinished image. It keeps a checke
 | `BOOT SHA256` | `OK`, then the port goes away | `ARGS`, `POWER`, `STATE`, `HASH`, `BOOT` |
 | `DRYRUN` | `OK` and the fields of `opendot-ab` | `ARGS`, `STATE`, `POWER` |
 
-An unknown command gets `ERR COMMAND`.
+An unknown or empty command gets `ERR COMMAND`.
 
 - `boot` is 32 hex digits: the first half of a SHA-256 over the processor counter at the first bus reset and at the first configuration, and the count of starts. It differs from start to start, so the page can tell a restart from a reconnection. It is not a secret.
 - `state` is `empty`, `loading`, `ready:SHA256`, `booting` or `failed`.
 - `nand` is `untouched`, `busy` or `read`. It leaves `untouched` before the first access to the flash, also when that access fails, and never returns to it. Requests are carried out one after another, so the page does not normally see `busy`.
 - `dryrun` is `-` before `DRYRUN`, `failed` when it ran without a result, and otherwise its fields joined by commas.
-- `LOAD` starts at offset zero. A refused `LOAD` leaves the previous image as it was.
-- `DATA` is accepted only at the next free offset. The decoded length is checked before a byte is copied.
-- `CHECK` hashes the image in RAM. A difference gives `ERR HASH` and the state `failed`, and only `LOAD` leads on. In the state `ready` it hashes again.
+- `LOAD` starts at offset zero. A size of zero, above `max` or too large for any number gives `ERR SIZE`. A refused `LOAD` leaves the previous image as it was.
+- `DATA` is accepted only at the next free offset. The decoded length is checked before a byte is copied: an empty `DATA`, one that goes past the size of `LOAD` and any `DATA` after the last byte give `ERR SIZE`. Without the space before the empty text there is one argument too few, which is `ERR ARGS`.
+- `CHECK` hashes the image in RAM. Before the last byte has arrived it gives `ERR STATE`, and loading goes on. A difference gives `ERR HASH` and the state `failed`, and only `LOAD` leads on. In the state `ready` it hashes again.
 - `BOOT` needs `ready`, the same hash and an untouched flash. If the platform finds that the image cannot be started, the answer is `ERR BOOT` and the state is `failed`.
 - `DRYRUN` runs once. A later one gets the stored result, or `ERR POWER` if there is none. From then on `LOAD` and `BOOT` are `ERR POWER` until the power is cut, because the search for the flash has changed its registers.
 
 ## What the core expects from its platform
 
-`od_ol1_init()` takes a `struct od_ol1_setup` and returns `false` for an exception level other than 3, an image buffer below 16 MiB, a line buffer below 4096 bytes, or a build name that is empty, longer than 64 characters or not printable without spaces. The caller then must not open the port. It is called once, at the first configuration of the USB device, when both counter values are known. A later bus reset or configuration does not call it again.
+`od_ol1_init()` takes a `struct od_ol1_setup` and returns `false` for an exception level other than 3, an image buffer below 16 MiB, a line buffer below 4096 bytes, or a build name that is empty, longer than 64 characters or not printable without spaces. The caller then must not open the port. Those are the reasons in the setup itself; the sizes come from the caller:
+
+- `lines` is one buffer for two lines, the one that arrives and the last request, which is kept for its repetition. `lines_size` is its whole size in bytes and must be at least twice `line`; `od_ol1_init()` returns `false` for a smaller one.
+- `image` has at least `max` bytes.
+- `ops`, `ctx`, `build`, `image` and `lines` must stay valid as long as the core is used. The core copies `struct od_ol1_setup` but not what it points to.
+
+`od_ol1_init()` is called once, at the first configuration of the USB device, when both counter values are known. A later bus reset or configuration does not call it again.
 
 `od_ol1_input()` takes received bytes in pieces of any size and runs complete requests before it returns. `od_ol1_boot_requested()` tells the caller that `BOOT` was accepted.
 

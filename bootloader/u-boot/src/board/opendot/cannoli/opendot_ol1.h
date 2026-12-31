@@ -54,6 +54,7 @@ struct od_ol1_setup {
 	uint8_t *image;
 	uint32_t max;
 	char *lines;
+	size_t lines_size;
 	uint32_t line;
 };
 

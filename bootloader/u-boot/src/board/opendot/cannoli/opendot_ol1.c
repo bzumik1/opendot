@@ -616,7 +616,9 @@ bool od_ol1_init(struct od_ol1 *o, const struct od_ol1_setup *setup)
 {
 	memset(o, 0, sizeof(*o));
 	if (setup->el != 3 || setup->max < OD_OL1_IMAGE_MIN ||
-	    setup->line < OD_OL1_LINE_MIN || !od_ol1_build_fits(setup->build))
+	    setup->line < OD_OL1_LINE_MIN ||
+	    setup->line > setup->lines_size / 2 ||
+	    !od_ol1_build_fits(setup->build))
 		return false;
 
 	o->setup = *setup;
