@@ -1,8 +1,9 @@
 import { defineConfig } from '@playwright/test'
+import parts from './companion-parts.json' with { type: 'json' }
 
 export default defineConfig({
   testDir: 'e2e',
-  testMatch: ['companion.ts', 'demo.ts', 'guided.ts'],
+  testMatch: [...parts.browser.flatMap((part) => part.tests), ...parts.by_hand],
   timeout: 420000,
   expect: { timeout: 30000 },
   workers: 1,

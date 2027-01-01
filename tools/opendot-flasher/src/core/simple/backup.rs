@@ -3,12 +3,14 @@ use super::journal::{self, Back, FILES, Journal, Phase, Second, SecondState};
 use super::start::open_pinned;
 use crate::api::{Outcome, Part, PlugWhy, ProblemKind, SimpleProblem, Stop};
 use crate::core::backup::{
-    ecc_offsets, part_path, read_manifest, run_backup, ubi_source, verify_backup,
+    BackupUbi, ecc_offsets, part_path, read_manifest, run_backup, ubi_source, verify_backup,
 };
 use crate::core::bytes::{nonce, sha};
-use crate::core::identify::{Check, Identity, identify};
+use crate::core::identify::{Check, IDME_VOLUME, Identity, contested, identify};
+use crate::core::journal::Manifest;
+use crate::core::plan::Plan;
 use crate::core::store::{Store, copy_file, plain_digest};
-use crate::core::ubi::{peb_of, read_volume, scan_ubi};
+use crate::core::ubi::{UbiMap, check_ubi, choose_ubi, peb_of, read_volume};
 use std::collections::BTreeSet;
 use std::path::Path;
 
@@ -46,6 +48,38 @@ fn broken_backup() -> Stop {
 
 fn copy_error(stop: Stop) -> Stop {
     Stop::new("E_COPY", stop.text)
+}
+
+fn whole_manifest(dump: &Store) -> Outcome<Manifest> {
+    read_manifest(dump)?
+        .filter(|manifest| manifest.complete)
+        .ok_or_else(|| Stop::new("E_BACKUP", "The backup is not complete."))
+}
+
+enum Doubt {
+    Failed(Stop),
+    Unsure(Vec<String>),
+}
+
+impl From<Stop> for Doubt {
+    fn from(stop: Stop) -> Doubt {
+        if stop.code == "E_UNEXPECTED" {
+            Doubt::Unsure(vec!["flash".to_owned()])
+        } else {
+            Doubt::Failed(stop)
+        }
+    }
+}
+
+fn sound_map(plan: &Plan, source: &BackupUbi, manifest: &Manifest) -> Result<UbiMap, Doubt> {
+    let ecc = ecc_offsets(plan, manifest);
+    let map = choose_ubi(plan, source)?;
+    let volumes = contested(plan, source, &ecc, &map, &SAVED).map_err(Doubt::Failed)?;
+    if !volumes.is_empty() {
+        return Err(Doubt::Unsure(volumes));
+    }
+    check_ubi(plan, source, &map, &ecc)?;
+    Ok(map)
 }
 
 impl Core {
@@ -138,6 +172,105 @@ impl Core {
         )
     }
 
+    fn uncertain(&mut self, checks: Vec<String>) -> Stop {
+        self.view.problem = Some(SimpleProblem {
+            code: "E_BACKUP".to_owned(),
+            kind: ProblemKind::Retry,
+            checks,
+            interrupted: false,
+        });
+        Stop::new(
+            "E_BACKUP",
+            "A part of the flash in the backup has a damaged or doubled block and it is not certain what it holds. Nothing is written.",
+        )
+    }
+
+    fn saved_identity(&self, dump: u32, current: Option<&Store>) -> Option<Identity> {
+        if dump == self.journal.dump
+            && let Some(store) = current
+        {
+            return identify(&self.setup.plan, store, &mut |_, _| {}).ok();
+        }
+        let path = self.store().root().join(format!("dump-{dump}"));
+        if !path.is_dir() {
+            return None;
+        }
+        let store = Store::open_session(&path).ok()?;
+        identify(&self.setup.plan, &store, &mut |_, _| {}).ok()
+    }
+
+    pub(super) fn resume_identity(&mut self) {
+        let state = &self.journal;
+        if state.unit.is_none() || state.unit_locked || state.written {
+            return;
+        }
+        match state.phase {
+            Phase::Read => {
+                let rejected = state.problem.as_ref().is_some_and(|problem| {
+                    problem.code == "E_BACKUP" && !problem.checks.is_empty()
+                });
+                let path = self.store().root().join(self.dump_folder());
+                let pending = path
+                    .symlink_metadata()
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+                if rejected && pending && state.dump > 1 {
+                    self.reconcile_unit(state.dump - 1, None);
+                } else {
+                    self.journal.unit_locked = true;
+                }
+            }
+            Phase::Identify => self.journal.unit_locked = true,
+            _ => {}
+        }
+    }
+
+    fn only_disputed(&self, last: u32, current: Option<&Store>) -> bool {
+        if self.journal.dump_sum.is_some()
+            && (self.journal.phase < Phase::Second
+                || last != self.journal.dump
+                || !current.is_some_and(|dump| self.matches_manifest(dump)))
+        {
+            return false;
+        }
+        last > 0
+            && (1..=last).rev().all(|dump| {
+                self.saved_identity(dump, current).is_some_and(|identity| {
+                    identity.unclear.iter().any(|name| name == IDME_VOLUME)
+                        && !identity.unclear.iter().any(|name| name == "flash")
+                })
+            })
+    }
+
+    fn reconcile_unit(&mut self, last: u32, current: Option<&Store>) {
+        if self.journal.unit.is_none() || self.journal.unit_locked || self.journal.written {
+            return;
+        }
+        if !self.certain && self.only_disputed(last, current) {
+            self.journal.unit = None;
+        } else {
+            self.journal.unit_locked = true;
+        }
+    }
+
+    fn reject_dump<T>(&mut self, dump: &Store, checks: Vec<String>) -> Outcome<T> {
+        self.new_dump(Some(dump))?;
+        Err(self.uncertain(checks))
+    }
+
+    fn certain_map(&mut self, dump: &Store) -> Outcome<UbiMap> {
+        let plan = self.setup.plan.clone();
+        let manifest = whole_manifest(dump)?;
+        let source = ubi_source(&plan, dump, &manifest)?;
+        match sound_map(&plan, &source, &manifest) {
+            Ok(map) => {
+                self.certain = true;
+                Ok(map)
+            }
+            Err(Doubt::Failed(stop)) => Err(stop),
+            Err(Doubt::Unsure(checks)) => self.reject_dump(dump, checks),
+        }
+    }
+
     fn same_unit(&mut self, identity: &Identity) -> Outcome<String> {
         let Some(found) = identity.fingerprint.clone() else {
             return Err(self.differs(vec!["volume-table".to_owned()]));
@@ -158,12 +291,16 @@ impl Core {
         let identity = match self.identity(&store) {
             Ok(identity) => identity,
             Err(stop) => {
+                self.journal.unit_locked = self.journal.unit.is_some();
                 self.advance(Phase::Read)?;
                 return Err(stop);
             }
         };
+        if !identity.unclear.is_empty() {
+            return self.reject_dump(&store, identity.unclear);
+        }
         if !identity.known() {
-            self.new_dump()?;
+            self.new_dump(Some(&store))?;
             let failed = identity
                 .checks
                 .iter()
@@ -173,7 +310,10 @@ impl Core {
             return Err(self.differs(failed));
         }
         self.journal.unit = Some(self.same_unit(&identity)?);
-        self.advance(Phase::Save)
+        self.journal.unit_locked = true;
+        self.advance(Phase::Save)?;
+        self.judged = true;
+        Ok(())
     }
 
     pub(super) fn later_dump(&mut self) -> Outcome<()> {
@@ -183,6 +323,9 @@ impl Core {
         let store = self.folder(&format!("later-{}", self.journal.later))?;
         self.dump(&store)?;
         let identity = self.identity(&store)?;
+        if !identity.unclear.is_empty() && !self.journal.written {
+            return Err(self.uncertain(identity.unclear));
+        }
         let failed: Vec<String> = identity
             .checks
             .iter()
@@ -192,18 +335,22 @@ impl Core {
         if identity.checks.is_empty() || !failed.is_empty() {
             return Err(self.differs(failed));
         }
+        if identity.unclear.iter().any(|name| name == IDME_VOLUME) {
+            return Ok(());
+        }
         self.same_unit(&identity).map(|_| ())
     }
 
     pub(super) fn save(&mut self) -> Outcome<()> {
+        if !std::mem::take(&mut self.judged) {
+            return self.advance(Phase::Identify);
+        }
         let plan = self.setup.plan.clone();
         let store = self.store();
         let dump = self.folder(&self.dump_folder())?;
-        let manifest = read_manifest(&dump)?
-            .filter(|manifest| manifest.complete)
-            .ok_or_else(|| Stop::new("E_BACKUP", "The backup is not complete."))?;
+        let map = self.certain_map(&dump)?;
+        let manifest = whole_manifest(&dump)?;
         let source = ubi_source(&plan, &dump, &manifest)?;
-        let map = scan_ubi(&plan, &source, &ecc_offsets(&plan, &manifest))?;
         let mut list = String::new();
         for (index, name) in SAVED.into_iter().enumerate() {
             self.work(Part::Copying, index as u64, SAVED.len() as u64);
@@ -241,12 +388,14 @@ impl Core {
         self.advance(Phase::Second)
     }
 
-    pub(super) fn new_dump(&mut self) -> Outcome<()> {
+    pub(super) fn new_dump(&mut self, current: Option<&Store>) -> Outcome<()> {
+        self.reconcile_unit(self.journal.dump, current);
         self.journal.second = Second::default();
         self.journal.dump += 1;
         self.journal.acceptance = None;
         self.journal.accepting = None;
         self.journal.nand_start = false;
+        self.certain = false;
         self.advance(Phase::Read)
     }
 
@@ -275,11 +424,15 @@ impl Core {
             .ok_or_else(broken_backup)
     }
 
+    fn matches_manifest(&self, dump: &Store) -> bool {
+        dump.load(MANIFEST, Some(1_048_576))
+            .is_ok_and(|data| self.journal.dump_sum.as_ref() == Some(&sha(&data)))
+    }
+
     fn check_saved(&self, store: &Store, dump: &Store) -> Outcome<()> {
-        dump.load(MANIFEST, None)
-            .ok()
-            .filter(|data| self.journal.dump_sum.as_ref() == Some(&sha(data)))
-            .ok_or_else(broken_backup)?;
+        if !self.matches_manifest(dump) {
+            return Err(broken_backup());
+        }
         verify_backup(&self.setup.plan, dump, &mut |_, _| {}).map_err(|_| broken_backup())?;
         for name in SAVED {
             self.saved_in(store, name)?;
@@ -288,13 +441,18 @@ impl Core {
     }
 
     pub(super) fn verify_saved(&mut self) -> Outcome<()> {
-        let checked = self
-            .folder(&self.dump_folder())
-            .and_then(|dump| self.check_saved(&self.store(), &dump));
+        let checked = self.folder(&self.dump_folder()).and_then(|dump| {
+            self.check_saved(&self.store(), &dump)?;
+            Ok(dump)
+        });
         if checked.is_err() && !self.journal.written {
-            self.new_dump()?;
+            self.new_dump(None)?;
         }
-        checked
+        let dump = checked?;
+        if !self.journal.written && !self.certain {
+            self.certain_map(&dump)?;
+        }
+        Ok(())
     }
 
     pub(super) fn recovery_copy(&mut self) -> Outcome<bool> {

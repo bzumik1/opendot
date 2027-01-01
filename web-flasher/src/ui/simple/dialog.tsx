@@ -56,7 +56,7 @@ export const Confirm = (props: {
   )
 }
 
-export const ExpertConfirm = (props: { demo: boolean; disabled?: boolean; onConfirm: () => void; onCancel: () => void }): JSX.Element => {
+export const ExpertConfirm = (props: { demo?: boolean; disabled?: boolean; onConfirm: () => void; onCancel: () => void }): JSX.Element => {
   const { t } = useLang()
   return (
     <Confirm

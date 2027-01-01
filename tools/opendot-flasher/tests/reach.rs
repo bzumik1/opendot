@@ -2,7 +2,7 @@ use opendot_flasher::core::bytes::nonce;
 use opendot_flasher::core::simple::outside::{Answer, Login, Reach};
 use opendot_flasher::hardware::reach::SshReach;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::symlink;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -12,42 +12,7 @@ const SECRET: &str = "secret-from-ssh";
 const KEY_BYTES: &[u8] = b"the verified key\n";
 const NAMES: [&str; 3] = ["opendot-334455.local", "opendot.local", "opendot"];
 
-const FAKE: &str = r#"#!/bin/sh
-here=${0%/*}
-printf '%s\n' "$@" >> "$here/args"
-echo ---- >> "$here/args"
-printf 'cwd-pin: ' >> "$here/pins"
-cat known_hosts >> "$here/pins"
-ls -ld . known_hosts login >> "$here/modes"
-cat login >> "$here/keys"
-pwd >> "$here/places"
-for word; do case $word in root@*) name=${word#root@} ;; esac; done
-how=$(cat "$here/$name" 2> /dev/null || cat "$here/default")
-case $how in
-line) echo 'OPENDOT-REPORT 1 x' ;;
-two) echo one; echo two ;;
-empty) ;;
-stdin) if read -r anything; then echo open; else echo closed; fi ;;
-changed)
-	echo '@@@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @@@' >&2
-	echo 'secret-from-ssh' >&2
-	printf 'Host key verification failed.\r\n' >&2
-	exit 255
-	;;
-types) echo 'Unable to negotiate with 192.0.2.1 port 22: no matching host key type found. Their offer: ssh-rsa' >&2; exit 255 ;;
-quoted) echo 'Received disconnect: Host key verification failed.' >&2; exit 255 ;;
-remote) echo 'Host key verification failed.' >&2; exit 1 ;;
-unresolved) echo "ssh: Could not resolve hostname $name: secret-from-ssh" >&2; exit 255 ;;
-refused) echo "ssh: connect to host $name port 22: Connection refused" >&2; exit 255 ;;
-closed) echo 'Connection closed by remote host secret-from-ssh' >&2; exit 255 ;;
-denied) echo 'root@x: Permission denied (publickey).' >&2; exit 255 ;;
-failed) echo 'OPENDOT-REPORT 1 x'; exit 1 ;;
-hang) sleep 30 ;;
-quiet-hang) exec >&- 2>&-; sleep 30 ;;
-endless) while :; do echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa; done ;;
-noisy) while :; do echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa >&2; done ;;
-esac
-"#;
+const FAKE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fake/ssh");
 
 struct Fake {
     root: PathBuf,
@@ -57,8 +22,7 @@ impl Fake {
     fn new(how: &str) -> Fake {
         let root = std::env::temp_dir().join(format!("reach-{}", nonce()));
         fs::create_dir_all(&root).unwrap();
-        fs::write(root.join("ssh"), FAKE).unwrap();
-        fs::set_permissions(root.join("ssh"), fs::Permissions::from_mode(0o700)).unwrap();
+        symlink(FAKE, root.join("ssh")).unwrap();
         fs::write(root.join("default"), how).unwrap();
         Fake { root }
     }

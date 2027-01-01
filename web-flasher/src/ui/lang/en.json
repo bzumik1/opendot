@@ -303,6 +303,10 @@
     "back": "The return of the original software stopped",
     "differs": "This Echo has different software than the one OpenDot was tested with.",
     "unchanged": "Nothing was changed.",
+    "uncertain": {
+      "text": "A part of the memory of the Echo is damaged or stored twice, and it is not certain which version is valid. This backup cannot be used.",
+      "next": "Unplug the power of the Echo and leave the USB cable connected. Plug the power in again, let the Echo start normally and wait until it is ready. That may help. Then click “Try again” to make a new backup."
+    },
     "retry": {
       "next": "Check both cables and leave the power connected.",
       "button": "Try again"
@@ -374,8 +378,8 @@
   },
   "expert": {
     "title": "Open expert mode?",
-    "text": "This mode can write to a real Echo, and a mistake can leave the Echo unable to start. It shows every single step, is in English and is meant for people who know the details.",
-    "demo": "In this demo the Echo stays simulated. Outside the demo this mode can write to a real Echo. It shows every single step, is in English and is meant for people who know the details.",
+    "text": "This mode can write to a real Echo, and a mistake can leave the Echo unable to start. It was never tried on a real Echo. It shows every single step, is in English and is meant for people who know the details.",
+    "demo": "In this demo the Echo stays simulated. Outside the demo this mode can write to a real Echo, though it was never tried on one. It shows every single step, is in English and is meant for people who know the details.",
     "confirm": "Open expert mode",
     "cancel": "Stay here"
   },

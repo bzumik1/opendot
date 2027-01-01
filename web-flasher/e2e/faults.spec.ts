@@ -1,4 +1,5 @@
 import { expect, test, type Page } from '@playwright/test'
+import type { Strike } from '../testkit/device'
 import { enter, walk } from './flow'
 import { newRig, prepare, watch, type Rig } from './harness'
 
@@ -19,6 +20,16 @@ const errors = async (page: Page, seen: string[]): Promise<void> => {
   for (const code of await page.locator('.error code').allInnerTexts()) if (!seen.includes(code)) seen.push(code)
 }
 
+const damaged: Strike[] = [
+  ...[1, 400, 800, 1200, 1600, 2000].map((nth) => ({ kind: 'data', nth })),
+  { kind: 'hello', nth: 2 },
+  { kind: 'rm', nth: 1 },
+  { kind: 'stat', nth: 1 },
+  { kind: 'put', nth: 2 },
+  { kind: 'get', nth: 1 },
+  { kind: 'reap', nth: 1 },
+]
+
 test('flipped bits in transit are caught and the install still finishes', async ({ page }) => {
   const rig = await setup(page)
   const seen: string[] = []
@@ -29,14 +40,47 @@ test('flipped bits in transit are caught and the install still finishes', async 
       await errors(page, seen)
       if (heading === attach && !armed) {
         armed = true
-        const base = rig.bench.sent
-        rig.bench.corrupt = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11].map((n) => ({ at: base + 1000 + n * 9000, inbound: false }))
+        rig.bench.strike(damaged)
       }
     },
   })
-  expect(rig.bench.flipped).toBeGreaterThan(10)
+  expect(rig.bench.waiting()).toEqual([])
+  expect(rig.bench.flipped).toBe(damaged.length)
+  expect(seen).toEqual([])
   expect(rig.consoleErrors).toEqual([])
 })
+
+const unanswered = [
+  { name: 'whose words are damaged', place: 'last', code: 'E_LINE' },
+  { name: 'that the Echo cannot run at all', place: 'first', code: 'E_NOJOB' },
+] as const
+
+for (const { name, place, code } of unanswered) {
+  test(`a command to start a write ${name} waits for the person`, async ({ page }) => {
+    const rig = await setup(page)
+    let armed = false
+    await walk(page, rig, {
+      until: () => rig.bench.flipped === 1,
+      onHeading: async (heading) => {
+        if (heading === attach && !armed) {
+          armed = true
+          rig.bench.strike([{ kind: 'flash write', nth: 1, place }])
+        }
+      },
+    })
+    await expect(page.locator('.error code')).toHaveText(code)
+    await expect(page.getByText('A write to the Echo has begun and is not checked yet')).toBeVisible()
+    await page.waitForTimeout(3000)
+    expect(rig.bench.struck('flash write')).toBe(1)
+    expect(rig.bench.volume('system_b').equals(rig.bench.original('system_b'))).toBe(true)
+    expect(rig.bench.torn('system_b')).toBe(false)
+    for (const box of await page.locator('.gate').getByRole('checkbox').all()) await box.check()
+    await page.getByRole('button', { name: 'Run this step', exact: true }).click()
+    await walk(page, rig, { until: (heading) => heading === finish })
+    expect(rig.bench.volume('system_b').equals(rig.bench.original('system_b'))).toBe(false)
+    expect(rig.consoleErrors).toEqual([])
+  })
+}
 
 test('a dropped cable is shown and the step is repeated', async ({ page }) => {
   const rig = await setup(page)

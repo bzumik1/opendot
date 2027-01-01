@@ -5,9 +5,11 @@ use crate::{
     pcm::{Format, SAMPLE_BYTES, Sink},
     wav::{BLOCK_BYTES, DecodeError, Decoder},
 };
+#[cfg(feature = "announce-https")]
+use std::cell::Cell;
 use std::{
     collections::VecDeque,
-    io::Read,
+    io::{self, Read},
     sync::{
         Arc, MutexGuard, PoisonError, TryLockError,
         atomic::{AtomicBool, Ordering},
@@ -16,6 +18,9 @@ use std::{
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
+
+#[path = "rejoin.rs"]
+mod rejoin;
 
 pub const MAX_PENDING: usize = 16;
 const MAX_URL_BYTES: usize = 2048;
@@ -38,6 +43,7 @@ pub struct Pace {
     pub repeat: Duration,
     pub preroll: Duration,
     pub lifetime: Duration,
+    pub rejoin: Duration,
 }
 
 impl Default for Pace {
@@ -50,6 +56,7 @@ impl Default for Pace {
             repeat: Duration::from_secs(1),
             preroll: Duration::from_millis(1500),
             lifetime: Duration::from_secs(24 * 60 * 60),
+            rejoin: Duration::from_secs(300),
         }
     }
 }
@@ -204,6 +211,7 @@ impl Player {
 enum Event {
     Format(Format),
     Block(Vec<u8>),
+    Gap,
     End,
     Failed(String),
 }
@@ -223,6 +231,8 @@ impl Feed {
             desk: Arc::clone(desk),
             cancel: Arc::clone(&cancel),
             sender,
+            #[cfg(feature = "announce-https")]
+            kept: Cell::default(),
         };
         let thread = thread::Builder::new()
             .name("media-reader".into())
@@ -262,6 +272,8 @@ struct Reader {
     desk: Arc<Desk>,
     cancel: Arc<AtomicBool>,
     sender: SyncSender<Event>,
+    #[cfg(feature = "announce-https")]
+    kept: Cell<http_source::Time>,
 }
 
 impl Reader {
@@ -277,15 +289,10 @@ impl Reader {
         let started = Instant::now();
         let limits = self.desk.limits;
         let late = started + limits.response;
-        let mut body = http_source::fetch(
-            &self.entry.target.origin,
-            &self.entry.target.path,
-            limits,
-            None,
-            Arc::clone(&self.cancel),
-            &self.entry.order,
-        )
-        .map_err(Refusal::describe)?;
+        let mut body = self
+            .time()
+            .and_then(|time| self.fetch(time))
+            .map_err(Refusal::describe)?;
         body.within(late, Refusal::ResponseTimeout);
         let mut decoder = Decoder::open(body).map_err(failed)?;
         let format = decoder.format();
@@ -293,6 +300,7 @@ impl Reader {
         if block.is_empty() {
             return last
                 .unwrap_or(Ok(()))
+                .map_err(unread)
                 .and(Err("no audio in the stream".into()));
         }
         let (waited, ahead) = match last {
@@ -309,12 +317,31 @@ impl Reader {
         if self.sender.send(Event::Format(format)).is_err() {
             return Ok(());
         }
+        let mut heard = 0;
+        let mut position = 0;
+        let mut returns = rejoin::Returns::default();
         loop {
+            heard += block.len() as u64;
+            position += block.len() as u64;
             if !block.is_empty() && self.sender.send(Event::Block(block)).is_err() {
                 return Ok(());
             }
+            if let Some(Err(error)) = &last
+                && self.entry.repeatable
+                && let Some(loss) = returns.loss(Refusal::from_io(error), format, heard)
+            {
+                drop(decoder);
+                if self.sender.send(Event::Gap).is_err() {
+                    return Ok(());
+                }
+                let back = self.rejoin(format, loss, position)?;
+                (decoder, block, position) = (back.decoder, back.block, back.position);
+                self.preroll(&mut decoder, format);
+                last = None;
+                continue;
+            }
             if let Some(last) = last {
-                return last;
+                return last.map_err(unread);
             }
             if started.elapsed() >= self.desk.pace.lifetime {
                 eprintln!("media: the stream reached its longest playing time");
@@ -325,6 +352,25 @@ impl Reader {
                 .within(Instant::now() + limits.stall, Refusal::Stalled);
             (block, last) = gather(&mut decoder);
         }
+    }
+
+    fn time(&self) -> Result<http_source::Time, Refusal> {
+        let entry = &self.entry;
+        let time = http_source::time(&entry.target.origin, &self.cancel, &entry.order)?;
+        #[cfg(feature = "announce-https")]
+        self.kept.set(time);
+        Ok(time)
+    }
+
+    fn fetch(&self, time: http_source::Time) -> Result<http_source::Body, Refusal> {
+        http_source::fetch_at(
+            &self.entry.target.origin,
+            &self.entry.target.path,
+            self.desk.limits,
+            None,
+            Arc::clone(&self.cancel),
+            time,
+        )
     }
 
     fn preroll(
@@ -351,13 +397,17 @@ impl Reader {
     }
 }
 
-fn gather<R: Read>(decoder: &mut Decoder<R>) -> (Vec<u8>, Option<Result<(), String>>) {
+fn unread(error: io::Error) -> String {
+    failed(DecodeError::Io(error))
+}
+
+fn gather<R: Read>(decoder: &mut Decoder<R>) -> (Vec<u8>, Option<io::Result<()>>) {
     let mut block = Vec::with_capacity(BLOCK_BYTES);
     while block.len() < BLOCK_BYTES {
         match decoder.next_block() {
             Ok(Some(part)) => block.extend_from_slice(part),
             Ok(None) => return (block, Some(Ok(()))),
-            Err(error) => return (block, Some(Err(failed(DecodeError::Io(error))))),
+            Err(error) => return (block, Some(Err(error))),
         }
     }
     (block, None)
@@ -382,6 +432,7 @@ struct Item {
     block: Vec<u8>,
     offset: usize,
     last: Option<Event>,
+    gap: bool,
     frames: u64,
     rising: Option<u64>,
 }
@@ -392,8 +443,9 @@ impl Item {
     }
 
     fn accept(&mut self, event: Event) {
+        self.gap = matches!(event, Event::Gap);
         match event {
-            Event::Format(_) => {}
+            Event::Format(_) | Event::Gap => {}
             Event::Block(block) => {
                 self.block.drain(..self.offset);
                 self.offset = 0;
@@ -409,6 +461,13 @@ impl Item {
         {
             self.accept(event);
         }
+    }
+
+    fn away(&mut self) -> bool {
+        if self.gap {
+            self.fill(TICK);
+        }
+        self.gap
     }
 
     fn piece(&mut self, per_second: u32) -> Vec<u8> {
@@ -587,11 +646,17 @@ impl Runner {
         None
     }
 
-    fn turn(&self, cancel: &AtomicBool, claims: bool, mut held: bool) -> Result<(), Ending> {
+    fn turn(
+        &self,
+        cancel: &AtomicBool,
+        mut item: Option<&mut Item>,
+        mut held: bool,
+    ) -> Result<(), Ending> {
         let pace = self.desk.pace;
         let mut since: Option<(bool, Instant)> = None;
         let mut calm: Option<(Instant, u64)> = None;
         loop {
+            let away = item.as_deref_mut().is_some_and(Item::away);
             let engaged = (self.desk.engaged)();
             let mut state = self.shared.lock();
             if cancel.load(Ordering::SeqCst) {
@@ -611,8 +676,8 @@ impl Runner {
                 calm = Some((now, state.next_id));
             }
             let settled = !held || calm.is_some_and(|(from, _)| now - from >= pace.settle);
-            if !engaged && !speech && settled && !state.deck.paused() {
-                if !claims {
+            if !away && !engaged && !speech && settled && !state.deck.paused() {
+                if item.is_none() {
                     return Ok(());
                 }
                 state.next_id += 1;
@@ -628,8 +693,9 @@ impl Runner {
                 continue;
             }
             let paused = state.deck.paused();
+            let free = away && !paused && !engaged && !speech;
             let from = match since {
-                Some((before, from)) if before == paused => from,
+                Some((before, from)) if before == paused && !free => from,
                 _ => now,
             };
             since = Some((paused, from));
@@ -649,7 +715,7 @@ impl Runner {
     }
 
     fn item(&self, entry: &Entry, cancel: &AtomicBool) -> Ending {
-        if let Err(ending) = self.turn(cancel, false, false) {
+        if let Err(ending) = self.turn(cancel, None, false) {
             return ending;
         }
         let feed = match Feed::start(entry, &self.desk) {
@@ -665,12 +731,12 @@ impl Runner {
             match feed.next(TICK) {
                 Some(Event::Format(format)) => break format,
                 Some(Event::Failed(reason)) => {
-                    return match self.turn(cancel, false, held) {
+                    return match self.turn(cancel, None, held) {
                         Ok(()) => Ending::Failed(reason),
                         Err(ending) => ending,
                     };
                 }
-                Some(Event::Block(_) | Event::End) | None => {}
+                Some(Event::Block(_) | Event::Gap | Event::End) | None => {}
             }
         };
         let mut item = Item {
@@ -679,11 +745,12 @@ impl Runner {
             block: Vec::new(),
             offset: 0,
             last: None,
+            gap: false,
             frames: 0,
             rising: None,
         };
         loop {
-            if let Err(ending) = self.turn(cancel, true, held) {
+            if let Err(ending) = self.turn(cancel, Some(&mut item), held) {
                 return ending;
             }
             match self.pass(&mut item, cancel) {
@@ -738,6 +805,13 @@ impl Runner {
                 };
             }
             if item.left() == 0 {
+                if item.gap {
+                    return if !open || sink.drain(cancel) {
+                        Pass::Yielded { held: false }
+                    } else {
+                        Self::cut(sink, cancel)
+                    };
+                }
                 match item.last.take() {
                     None => item.fill(TICK),
                     Some(last) => {

@@ -81,11 +81,21 @@ fn be64(data: &[u8], at: usize) -> u64 {
 }
 
 pub fn scan_ubi(plan: &Plan, source: &dyn RawSource, ecc_offsets: &[u64]) -> Outcome<UbiMap> {
+    let map = choose_ubi(plan, source)?;
+    check_ubi(plan, source, &map, ecc_offsets)?;
+    Ok(map)
+}
+
+pub fn choose_ubi(plan: &Plan, source: &dyn RawSource) -> Outcome<UbiMap> {
+    choose_blocks(plan, source, |_, _| true)
+}
+
+pub(super) fn choose_blocks(
+    plan: &Plan,
+    source: &dyn RawSource,
+    include: impl Fn(u32, u32) -> bool,
+) -> Outcome<UbiMap> {
     let geo = Geometry::of(plan);
-    let damaged: BTreeSet<usize> = ecc_offsets
-        .iter()
-        .map(|offset| (*offset / geo.peb as u64) as usize)
-        .collect();
     let mut volumes: BTreeMap<u32, BTreeMap<u32, Leb>> = BTreeMap::new();
     let mut image_seq: Option<u32> = None;
     let mut ignored = 0usize;
@@ -119,6 +129,9 @@ pub fn scan_ubi(plan: &Plan, source: &dyn RawSource, ecc_offsets: &[u64]) -> Out
         }
         let volume = be32(vid, 8);
         let lnum = be32(vid, 12);
+        if !include(volume, lnum) {
+            continue;
+        }
         let sqnum = be64(vid, 40);
         if volume != LAYOUT && !plan.volumes.iter().any(|entry| entry.id == volume) {
             if vid[7] == 5 {
@@ -148,7 +161,25 @@ pub fn scan_ubi(plan: &Plan, source: &dyn RawSource, ecc_offsets: &[u64]) -> Out
     let Some(image_seq) = image_seq else {
         return Err(plain("the dump holds no UBI image"));
     };
-    for (id, lebs) in &volumes {
+    Ok(UbiMap {
+        image_seq,
+        volumes,
+        ignored,
+    })
+}
+
+pub fn check_ubi(
+    plan: &Plan,
+    source: &dyn RawSource,
+    map: &UbiMap,
+    ecc_offsets: &[u64],
+) -> Outcome<()> {
+    let geo = Geometry::of(plan);
+    let damaged: BTreeSet<usize> = ecc_offsets
+        .iter()
+        .map(|offset| (*offset / geo.peb as u64) as usize)
+        .collect();
+    for (id, lebs) in &map.volumes {
         for (lnum, leb) in lebs {
             if damaged.contains(&leb.peb) {
                 return Err(plain(format!(
@@ -157,13 +188,7 @@ pub fn scan_ubi(plan: &Plan, source: &dyn RawSource, ecc_offsets: &[u64]) -> Out
             }
         }
     }
-    let map = UbiMap {
-        image_seq,
-        volumes,
-        ignored,
-    };
-    check_volume_table(plan, source, &map)?;
-    Ok(map)
+    check_volume_table(plan, source, map)
 }
 
 fn check_volume_table(plan: &Plan, source: &dyn RawSource, map: &UbiMap) -> Outcome<()> {

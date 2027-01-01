@@ -42,7 +42,7 @@ export const Entry = (props: { state: Before; onExpert: () => void }): JSX.Eleme
           <Details lines={[t('error.code', { code: state.problem.code })]} />
         </>
       )}
-      {asking && mayLeave ? <ExpertConfirm demo={false} onConfirm={props.onExpert} onCancel={() => setAsking(false)} /> : null}
+      {asking && mayLeave ? <ExpertConfirm onConfirm={props.onExpert} onCancel={() => setAsking(false)} /> : null}
     </Frame>
   )
 }
