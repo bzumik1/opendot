@@ -210,7 +210,7 @@ export class Od1 {
   async logHolds(text: string): Promise<boolean> {
     if (!/^[A-Za-z0-9 ,]+$/.test(text)) throw new Stop('E_ARGS', 'A command holds an unexpected character.')
     const mark = nonce()
-    await this.type(`echo OD1W''${mark}.$(dmesg 2>/dev/null | busybox grep -c '${text}')`)
+    await this.type(`echo OD1W''${mark}.$(busybox dmesg 2>/dev/null | busybox grep -c '${text}')`)
     return decimal((await this.until(`OD1W${mark}.`)).trim()) > 0
   }
 

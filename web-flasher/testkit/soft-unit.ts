@@ -100,7 +100,7 @@ export const softUnit = (echo: KnownEcho) => {
     const mark = (kind: string): string | undefined => new RegExp(`${kind}''([0-9a-f]+)`).exec(line)?.[1]
     if (mark('OD1P')) say(`OD1P${mark('OD1P')}.${faults.tool}`)
     else if (mark('OD1S')) say(`OD1S${mark('OD1S')}.${sha(utf8(helper))}`)
-    else if (mark('OD1W')) say(`OD1W${mark('OD1W')}.${line.includes(`'${faults.log}'`) ? 1 : 0}`)
+    else if (mark('OD1W')) say(`OD1W${mark('OD1W')}.${line.includes('$(busybox dmesg ') && line.includes(`'${faults.log}'`) ? 1 : 0}`)
     else if (mark('OD1C')) say(`OD1C${mark('OD1C')}.0`)
     else return false
     return true

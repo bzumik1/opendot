@@ -756,7 +756,8 @@ def publish(sim, plan, script, loader_before, extra=""):
     wrapper(
         root / "bin/busybox",
         f'''case $1 in
-{extra}timeout) echo "timeout: applet not found" >&2; exit 127 ;;
+{extra}dmesg) cat "$OD1_ROOT/../dmesg"; exit ;;
+timeout) echo "timeout: applet not found" >&2; exit 127 ;;
 sync) exit 0 ;;
 reboot) exec python3 "{Path(__file__).resolve()}" power "$OD1_ROOT/.." ;;
 mount)

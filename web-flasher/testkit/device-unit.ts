@@ -1,4 +1,4 @@
-import { chmodSync, readFileSync, writeFileSync } from 'node:fs'
+import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import type { Bytes } from '../src/core/bytes'
 import type { Port } from '../src/core/od1'
@@ -19,9 +19,7 @@ export class DeviceUnit extends Device implements Unit {
     super(from)
     if (from) return
     this.sim('factory', ...(script ? [fault ?? '-', script] : fault ? [fault] : []))
-    const dmesg = join(this.base, 'root/bin/dmesg')
-    writeFileSync(dmesg, "#!/bin/sh\necho 'no deadman, the watchdog is fed until a reset'\n")
-    chmodSync(dmesg, 0o755)
+    writeFileSync(join(this.base, 'dmesg'), 'no deadman, the watchdog is fed until a reset\n')
   }
 
   get rules(): Plan {

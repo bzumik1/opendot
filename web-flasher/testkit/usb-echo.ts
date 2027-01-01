@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto'
-import { chmodSync, existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { equal, unbase64, utf8, type Bytes } from '../src/core/bytes'
@@ -61,9 +61,7 @@ export const usbEcho = async (options: EchoOptions = {}): Promise<SimulatedEcho>
   const { window = 760, gap = 50, boot = 1000, trial = 20000 } = options
   const release = options.release ?? testRelease()
   const device = options.device ?? new Device(factory)
-  const dmesg = join(device.base, 'root/bin/dmesg')
-  writeFileSync(dmesg, "#!/bin/sh\necho 'no deadman, the watchdog is fed until a reset'\n")
-  chmodSync(dmesg, 0o755)
+  writeFileSync(join(device.base, 'dmesg'), 'no deadman, the watchdog is fed until a reset\n')
   const { usb, device: ids, limits } = release.plan
   const ram = unbase64(release.ramUboot)
   const flasher = release.files.get('file-flasher') as Bytes
