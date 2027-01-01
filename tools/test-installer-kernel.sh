@@ -66,10 +66,30 @@ for wrong in "$cmdline  $entries" "$cmdline $entries quiet" "$cmdline ${entries%
 		check "$cmdline" "$work/installed" "$work/wrong"
 done
 
+slot_guard() {
+	sh "$board/check-slot-guard.sh" "$@"
+}
+printf 'code\0opendot_guard\0more' > "$work/guarded"
+printf 'code\0more' > "$work/unguarded"
+printf 'code\0opendot_guard_x\0more' > "$work/similar"
+accepted "a slot kernel with the guard" slot_guard with "$work/guarded"
+accepted "an installer kernel without the guard" slot_guard without "$work/unguarded"
+refused "a slot kernel without the guard" "has no slot write guard" slot_guard with "$work/unguarded"
+refused "a slot kernel with another name" "has no slot write guard" slot_guard with "$work/similar"
+refused "an installer kernel with the guard" "has the slot write guard" slot_guard without "$work/guarded"
+refused "an installer kernel with a similar name" "has the slot write guard" slot_guard without "$work/similar"
+for mode in with without; do
+	refused "no kernel, $mode" "is missing" slot_guard "$mode" "$work/none"
+done
+
 linux=$work/linux
 copy=$work/copy
 mkdir -p "$linux/usr" "$linux/arch/arm64/boot"
-printf 'CONFIG_A=y\nCONFIG_CMDLINE="%s"\nCONFIG_CMDLINE_FORCE=y\n' "$cmdline" > "$linux/.config"
+guard=CONFIG_MTD_UBI_OPENDOT_GUARD
+{
+	printf 'CONFIG_A=y\nCONFIG_CMDLINE="%s"\nCONFIG_CMDLINE_FORCE=y\nCONFIG_MTD_UBI=y\n' "$cmdline"
+	printf '%s=y\n# %s_USERDATA is not set\n%s_UBOOT=y\nCONFIG_B=y\n' "$guard" "$guard" "$guard"
+} > "$linux/.config"
 printf initramfs > "$linux/usr/initramfs_inc_data"
 printf old > "$linux/arch/arm64/boot/Image"
 (cd "$linux" && find . -type f -exec sha256sum {} + | sort) > "$work/before"
@@ -81,19 +101,32 @@ again() {
 	kernel prepare "$linux" "$copy"
 	printf new > "$copy/arch/arm64/boot/Image"
 }
+{
+	printf 'CONFIG_A=y\nCONFIG_CMDLINE="%s"\nCONFIG_CMDLINE_FORCE=y\nCONFIG_MTD_UBI=y\n' "$cmdline $entries"
+	printf '# %s is not set\nCONFIG_B=y\n' "$guard"
+} > "$work/expected"
 accepted "the copy" again
-[ "$(diff "$linux/.config" "$copy/.config" | grep -c '^>')" = 1 ] || fail "the copy differs in more than one line"
-grep -qxF "CONFIG_CMDLINE=\"$cmdline $entries\"" "$copy/.config" || fail "the copy has another command line"
+cmp -s "$work/expected" "$copy/.config" || fail "the copy differs in more than the command line and the guard"
 refused "a copy over a copy" "exists" kernel prepare "$linux" "$copy"
 accepted "the finished kernel" kernel finish "$linux" "$copy" "$work/Image"
 [ "$(cat "$work/Image")" = new ] || fail "another Image was installed"
 [ ! -e "$copy" ] || fail "the copy was left behind"
 again
-echo CONFIG_B=y >> "$copy/.config"
+echo CONFIG_C=y >> "$copy/.config"
 refused "another option" "more than the command line" kernel finish "$linux" "$copy" "$work/Image"
 again
 cp "$linux/.config" "$copy/.config"
 refused "the old command line" "more than the command line" kernel finish "$linux" "$copy" "$work/Image"
+for line in "$guard=y" "${guard}_UBOOT=y"; do
+	again
+	echo "$line" >> "$copy/.config"
+	refused "$line in the copy" "more than the command line and the slot write guard" \
+		kernel finish "$linux" "$copy" "$work/Image"
+done
+again
+cp "$work/guarded" "$copy/arch/arm64/boot/Image"
+refused "a finished kernel with the guard" "has the slot write guard" kernel finish "$linux" "$copy" "$work/Image"
+[ "$(cat "$work/Image")" = new ] || fail "a refused Image was installed"
 again
 printf other > "$copy/usr/initramfs_inc_data"
 refused "another initramfs" "initramfs differs" kernel finish "$linux" "$copy" "$work/Image"
@@ -101,6 +134,14 @@ refused "another initramfs" "initramfs differs" kernel finish "$linux" "$copy" "
 	fail "the tree of the installed kernel changed"
 echo 'CONFIG_CMDLINE="second"' >> "$linux/.config"
 refused "two command lines" "not exactly one" kernel prepare "$linux" "$work/third"
+for sed in "/^$guard=y$/d" "s/^$guard=y$/# $guard is not set/" "s/^$guard=y$/&\n&/"; do
+	sed -i '/^CONFIG_CMDLINE="second"$/d' "$linux/.config"
+	cp "$linux/.config" "$work/saved"
+	sed -i "$sed" "$linux/.config"
+	rm -rf "$work/third"
+	refused "an installed kernel after $sed" "not exactly one $guard=y" kernel prepare "$linux" "$work/third"
+	cp "$work/saved" "$linux/.config"
+done
 
 for value in "" 2 yes; do
 	refused "OPENDOT_INSTALLER_KERNEL='$value'" "must be 0 or 1" \

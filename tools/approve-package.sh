@@ -126,6 +126,10 @@ cmp -s /tmp/expected /tmp/present || refuse "the package is not complete or hold
 sed 's/^[0-9a-f]\{64\}  //' SHA256SUMS | LC_ALL=C sort >/tmp/listed
 cmp -s /tmp/expected /tmp/listed || refuse "SHA256SUMS does not list exactly the files of the package"
 sha256sum -c --quiet SHA256SUMS >&2 || refuse "a file differs from SHA256SUMS"
+for version in $versions; do
+	python3 -I /handover/check-system-binding.py "$version/cannoli-612-Image" "$version/system-cannoli-base.sqfs" >/dev/null ||
+		refuse "$version does not hold a kernel for a slot with its system"
+done
 
 signature() {
 	configs=$(fdtget -l "$1" /configurations) || refuse "$1 has no configurations"

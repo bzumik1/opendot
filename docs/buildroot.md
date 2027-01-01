@@ -9,7 +9,7 @@
 | `mt8519-amazon-cannoli-ram.dtb` | the same DTB with `ubi0` `read-only` too | nowhere; for Linux started from RAM (`tools/make-ram-linux-fit.sh`) |
 | `system-cannoli-base.sqfs` | zstd SquashFS root file system | `system_a` (checked at 24 MiB; the volume itself holds 508 LEBs of 258048 bytes) |
 | `system-cannoli-base.manifest` | length and SHA-256 of that SquashFS and the slot policy, as built into that `Image` | nowhere; for the FIT signer and the checks of an update |
-| `cannoli-612-installer-Image` | only with `OPENDOT_INSTALLER_KERNEL=1`: the same kernel with [other USB numbers](#the-kernel-of-the-installer-system) | the installer system, which runs from RAM |
+| `cannoli-612-installer-Image` | only with `OPENDOT_INSTALLER_KERNEL=1`: the same kernel with [other USB numbers and without the slot write guard](#the-kernel-of-the-installer-system) | the installer system, which runs from RAM |
 
 `Image` and SquashFS of one build are a pair: stage 1 in the `Image` starts no other SquashFS (see "System binding"). Mixing components from different builds can cause a reset.
 
@@ -200,7 +200,7 @@ The machine is a synthetic QEMU `virt` with a synthetic `/chosen`, a lab kernel 
 
 ### The kernel of the installer system
 
-The installer page finds the Echo by the USB numbers of its serial port. The installed system keeps the kernel's default `0525:a4a7`; the installer system needs numbers of its own. `g_serial` takes them as parameters, but the kernel ignores the command line of the boot image (`CONFIG_CMDLINE_FORCE=y`). So there is a second kernel whose forced command line has three more entries:
+The installer page finds the Echo by the USB numbers of its serial port. The installed system keeps the kernel's default `0525:a4a7`; the installer system needs numbers of its own. `g_serial` takes them as parameters, but the kernel ignores the command line of the boot image (`CONFIG_CMDLINE_FORCE=y`). The installed kernel also has the [slot write guard](#writes-to-nand), and an installer has to write what the guard refuses. So there is a second kernel, without the guard, whose forced command line has three more entries:
 
 ```
 g_serial.idVendor=0x1209 g_serial.idProduct=0x0002 g_serial.iSerialNumber=OPENDOT-INSTALLER
@@ -209,11 +209,23 @@ g_serial.idVendor=0x1209 g_serial.idProduct=0x0002 g_serial.iSerialNumber=OPENDO
 - **One place for the numbers.** They are in `usb` of [`web-flasher/shared/plan.json`](../web-flasher/shared/plan.json), with those of the RAM loader. `tools/usb-ids.py cmdline` makes the entries from them, and `tools/test-usb-ids.py` compares everything else with that file.
 - **Test numbers.** `1209:0001` and `1209:0002` are from the range that pid.codes keeps for private tests, `1209:0000` to `1209:0010`. They must not leave the bench. They are placeholders until the project has numbers of its own. `tools/usb-ids.py release`, `OPENDOT_RELEASE=1` and the release check of the page (`web-flasher/scripts/check-dist.mjs`, when `plan.json` has a release key or `OPENDOT_RELEASE=1` is set) stop at them, and so does a unit test of the companion.
 - **Numbers of the installed system.** The loader and the installer must not have the vendor and product pair of the installed system, neither `0525:a4a7` nor the pair in `device.serial` of `plan.json`: the page could not tell them apart. `tools/usb-ids.py`, the check of the page and the unit test refuse such a pair in every build, not only in a release.
-- **How it is built.** After the installed kernel is bound and installed, `opendot-bind-system` copies its finished build tree, `installer-kernel.sh` changes `CONFIG_CMDLINE` in the copy, and `make` builds the `Image` there. The tree of the installed kernel is not touched. The build stops when the two configurations differ in more than that line or the built-in initramfs differs. The copy is deleted afterwards.
+- **How it is built.** After the installed kernel is bound and installed, `opendot-bind-system` copies its finished build tree, `installer-kernel.sh` changes `CONFIG_CMDLINE` and switches `CONFIG_MTD_UBI_OPENDOT_GUARD` off in the copy, and `make` builds the `Image` there. The tree of the installed kernel is not touched. The build stops when the two configurations differ in more than that, when the built-in initramfs differs, or when the finished `Image` still has the guard. The copy is deleted afterwards.
 - **Stale files.** Every build deletes an older `cannoli-612-installer-Image` first, so a build without the option cannot leave one behind.
-- **The slot write guard is in this kernel too**, as in every kernel of this tree. The USB flasher kit [refuses a kernel with it](usb-flasher-kit.md#build-and-check).
+- **No slot write guard, so only from RAM.** Without the guard nothing in this kernel limits writes to `ubi0`. It must never be in a slot. `mtd0` to `mtd6` stay read-only (MTD flags `0x0`), because that comes from the device trees (`read-only`), not from the kernel. `post-image.sh` checks them, and the option does not change them.
+- **A mix-up is refused.** Both kernels hold the same system manifest, so the manifest does not tell them apart. The text `opendot_guard` of the guard and the `g_serial.` entries do:
 
-`tools/test-installer-kernel.sh` tests both scripts and the options with made-up files. `tools/usb-flasher/lab/run_gadget.py` tests the numbers in QEMU: a small arm64 kernel from the same Linux source has the same forced command line and a software USB controller (`dummy_hcd`), so one virtual machine is the Echo and the host at the same time. The guest reads the device descriptor and the strings of its own USB port, sends 3000 random bytes with `put` of `od1.sh` through `/dev/ttyACM0`, asks for their hash and reads them back. A second kernel without the entries must show the default numbers. Both get other numbers from the boot loader's command line, which must have no effect.
+  | Where | The installer kernel in place of the installed one | A kernel with the guard as the installer |
+  |---|---|---|
+  | The build | `check-slot-guard.sh with` and `check-cmdline.sh` in `post-image.sh` | `check-slot-guard.sh without` in `installer-kernel.sh` and `post-image.sh` |
+  | Signing, OTA package, approval, handover | `check-system-binding.py`, called by `check-cannoli-fit.sh`, `sign-fit.sh --profile`, `make-ota-package.sh`, `approve-package.sh` and `export-handover.sh` | |
+  | USB flasher kit | | `build.sh`, `check_fit.py` |
+  | At run time | Stage 1 attaches no UBI when the partition is writable and the kernel has no guard | `opendot-flash.sh` attaches no UBI and writes nothing, and the page asks for its line `no write guard` |
+
+- **Not for a package.** `make-ota-package.sh` refuses the output of a build with `OPENDOT_INSTALLER_KERNEL=1` on purpose, because it does not hold exactly the four files of a version. Build a release for the slots without the option.
+
+`tools/test-installer-kernel.sh` tests the scripts of the build and the options with made-up files. `tools/test-slot-kernel.sh` tests the refusals after the build: without arguments with made-up kernels, and with the images of a build, the U-Boot tools and the input cache it sends the installer kernel under the name of the installed one, with fresh sums, through every script of the second row. It needs no key.
+
+`tools/usb-flasher/lab/run_gadget.py` tests the numbers in QEMU: a small arm64 kernel from the same Linux source has the same forced command line and a software USB controller (`dummy_hcd`), so one virtual machine is the Echo and the host at the same time. The guest reads the device descriptor and the strings of its own USB port, sends 3000 random bytes with `put` of `od1.sh` through `/dev/ttyACM0`, asks for their hash and reads them back. A second kernel without the entries must show the default numbers. Both get other numbers from the boot loader's command line, which must have no effect.
 
 ```sh
 docker build -t opendot-usb-flasher-tools - < tools/usb-flasher/Dockerfile
@@ -223,7 +235,27 @@ docker run --rm --network none -v "$PWD:/repo:ro" -v "$PWD/out/gadget:/lab" --en
 
 `/lab/linux` is the unpacked `linux-6.12.120.tar.xz`, and `/lab/root` holds `busybox` and `ld-musl-aarch64.so.1` of a finished image.
 
-**Results of 31 December 2026.** Both kernels of the QEMU test passed: the guest read `1209:0002` with the serial number `OPENDOT-INSTALLER`, and `0525:a4a7` without one. Real builds before this change, after it, and with `OPENDOT_INSTALLER_KERNEL=1` gave the same `cannoli-612-Image`, device trees and system image byte for byte. The installer kernel itself has not run on an Echo.
+**Results of 31 December 2026.** Both kernels of the QEMU test passed: the guest read `1209:0002` with the serial number `OPENDOT-INSTALLER`, and `0525:a4a7` without one. Real builds before this change, after it, and with `OPENDOT_INSTALLER_KERNEL=1` gave the same `cannoli-612-Image`, device trees and system image byte for byte.
+
+**The real installer kernel in QEMU.** `tools/usb-flasher/lab/run_installer.py` starts `cannoli-612-installer-Image` itself on QEMU's `virt` board, twice:
+
+```sh
+docker run --rm --network none -v "$PWD:/repo:ro" -v "$PWD/out/build/images:/k:ro" -v /path/to/lab:/lab \
+  --entrypoint python3 opendot-usb-flasher-tools -IB /repo/tools/usb-flasher/lab/run_installer.py \
+  /k/cannoli-612-installer-Image /lab
+```
+
+1. As it is, with its built-in initramfs. Stage 1 starts and then resets, because `virt` has no MediaTek watchdog at `0x10007000`. The test requires exactly this end.
+2. With a test `/init` in place of the built-in one. It reads the running kernel: the forced command line (other numbers from the boot loader have no effect), the parameters of `g_serial`, and that `/sys/class/ubi/opendot_guard` does not exist.
+
+On 1 January 2027 the kernel `8f8e97bc2019817e8d1fb2362f73844c59b81a964b963cb12c6fbebc302309ce`, built without the guard, passed. The installer kernel built before, which still had the guard, failed with `the kernel has the slot write guard`. The builds without and with the option gave the same installed files as before, byte for byte.
+
+`virt` cannot show two things, so they are unverified for this kernel:
+
+- **The USB port.** The only USB device controller in the kernel is MediaTek's (`CONFIG_USB_MTU3`), and it has no `dummy_hcd`. `/sys/class/udc` stays empty and there is no `/dev/ttyGS0`. `run_gadget.py` tests the numbers with another kernel instead.
+- **The MTD flags.** The only way to the NAND is `CONFIG_SPI_MTK_SNFI`, and the kernel has no driver for a flash that QEMU has or for one in RAM. There are no MTD devices. That `mtd0` to `mtd6` are read-only is checked in the device trees, and `opendot-flash.sh` checks the flags on the device before it attaches UBI.
+
+The installer kernel has not run on an Echo.
 
 ### Writes to NAND
 

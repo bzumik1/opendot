@@ -82,11 +82,13 @@ LC_ALL=C grep -aqF 'OpenDot Safe Mode and ramp switches are read-only' "$BINARIE
 
 cp "$BINARIES_DIR/Image" "$IMAGE_OUT"
 sh "$BOARD_DIR/check-cmdline.sh" "$cmdline" "$IMAGE_OUT"
+sh "$BOARD_DIR/check-slot-guard.sh" with "$IMAGE_OUT"
 installer_sums=
 case "${OPENDOT_INSTALLER_KERNEL-0}" in
 0) [ ! -e "$INSTALLER_OUT" ] || fail "$INSTALLER_OUT is left over from another build" ;;
 1)
 	sh "$BOARD_DIR/check-cmdline.sh" "$cmdline" "$IMAGE_OUT" "$INSTALLER_OUT"
+	sh "$BOARD_DIR/check-slot-guard.sh" without "$INSTALLER_OUT"
 	installer_sums=$(basename "$INSTALLER_OUT")
 	;;
 *) fail "OPENDOT_INSTALLER_KERNEL must be 0 or 1" ;;

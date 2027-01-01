@@ -219,6 +219,8 @@ A FIT signature covers the kernel with its built-in initramfs and the DTB, not t
 3. It unpacks it and reads the cpio archive strictly: no path twice, none with `.`, `..` or an empty part, nothing after the trailer, `/init` and the manifest regular files with one link, `/etc` and `/etc/opendot` directories.
 4. The manifest must be, byte for byte, the one computed from the given system with `slot-policy uboot`.
 
+Before all that it refuses a kernel that is not for a slot: one whose command line sets the USB numbers of `g_serial`, or one without the slot write guard. The [kernel of the installer system](buildroot.md#the-kernel-of-the-installer-system) is both, and holds the same manifest as the installed kernel. A kernel from before the guard is refused as well.
+
 It needs Python 3 and `libzstd.so.1`, both in the pinned build container's Ubuntu 24.04. If the library is missing it refuses. A kernel with another initramfs compression is refused too.
 
 Who checks what:

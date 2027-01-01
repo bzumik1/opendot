@@ -169,6 +169,12 @@ manifest="system-cannoli-base.manifest"
 mkdir /private/tmp
 [ "$(stat -f -c %T /private)" = tmpfs ]
 
+while read -r version kind epoch; do
+	python3 -I /handover/check-system-binding.py "/in/$version/$image" "/in/$version/$system" >&2 || {
+		echo "$version does not hold a kernel for a slot with its system" >&2
+		exit 1
+	}
+done </handover/plan
 echo "fingerprint $(/handover/tools/fit-key.sh fingerprint "/keydir/$NAME.crt")"
 while read -r version kind epoch; do
 	in=/in/$version

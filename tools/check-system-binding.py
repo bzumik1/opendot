@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import ctypes
 import hashlib
+import re
 import stat
 import sys
 
@@ -9,6 +10,8 @@ MAX_CPIO_BYTES = 64 * 1024 * 1024
 BLOCK_BYTES = 4096
 MANIFEST = "etc/opendot/system.manifest"
 POLICY = "uboot"
+GUARD = b"\0opendot_guard\0"
+INSTALLER = re.compile(rb"g_serial\.(idVendor|idProduct|iSerialNumber)=")
 
 
 class Refused(Exception):
@@ -109,7 +112,15 @@ def expected_manifest(system):
     return f"format 1\nslot-policy {POLICY}\nbytes {len(system)}\nsha256 {digest}\n"
 
 
+def check_slot_kernel(image):
+    if INSTALLER.search(image):
+        raise Refused("the kernel is the installer's: its command line sets the USB numbers of g_serial")
+    if GUARD not in image:
+        raise Refused("the kernel has no slot write guard, it is not one for a slot")
+
+
 def check(image, system):
+    check_slot_kernel(image)
     expected = expected_manifest(system)
     embedded = embedded_manifest(image)
     if embedded == b"unbound\n":
