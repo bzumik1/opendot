@@ -1,4 +1,4 @@
-#!/bin/busybox sh
+#!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-or-later
 set -u
 export PATH=/bin LC_ALL=C
@@ -16,6 +16,7 @@ finish() {
 }
 
 answer() {
+	# shellcheck disable=SC3045
 	while IFS= read -r -t 20 line <&3; do
 		line=$(printf %s "$line" | busybox tr -d '\r')
 		case $line in
@@ -77,6 +78,7 @@ want "OK 3000 $digest"
 request n3 get probe 0 3000
 want "DATA 3000 $digest"
 : > /run/text
+# shellcheck disable=SC3045
 while IFS= read -r -t 20 line <&3; do
 	line=$(printf %s "$line" | busybox tr -d '\r')
 	[ "$line" != "OD1 n3 OK" ] || break
