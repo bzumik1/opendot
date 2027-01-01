@@ -721,6 +721,7 @@ fn an_item_that_comes_during_the_wait_plays_at_once() {
 
 fn slow_to_answer(shop: &Shop, pace: Pace) -> Rig {
     let mut rig = Rig::paced(shop, pace);
+    let engaged = Arc::clone(&rig.engaged);
     let desk = Desk {
         origins: Vec::new(),
         limits: Limits {
@@ -728,7 +729,7 @@ fn slow_to_answer(shop: &Shop, pace: Pace) -> Rig {
             ..quick()
         },
         pace,
-        engaged: Box::new(|| false),
+        engaged: Box::new(move || engaged.load(Ordering::SeqCst)),
     };
     Arc::get_mut(&mut rig.player).unwrap().desk = Arc::new(desk);
     rig
@@ -806,6 +807,57 @@ fn an_item_that_comes_during_a_pause_plays_before_a_source_that_is_back() {
     rig.idle();
     let expected = [vec![1_000; PART], vec![3_000; 480]].concat();
     assert_eq!(rig.booth.samples(), expected);
+}
+
+#[test]
+fn an_item_that_comes_by_voice_during_the_search_waits_for_the_settle() {
+    let shop = once_heard(PART, |_, path, stream| {
+        if path.ends_with("b.wav") {
+            file(stream, &[3_000; 480]);
+        } else {
+            silence(stream);
+        }
+    });
+    let settle = Duration::from_millis(400);
+    let rig = slow_to_answer(&shop, Pace { settle, ..awake() });
+    rig.play(&shop.url("a.wav"));
+    rig.wait("the second request", |_| shop.paths().len() == 2);
+    rig.wait("the released output", |rig| rig.booth.takes()[0].drained);
+    rig.engaged.store(true, Ordering::SeqCst);
+    rig.enqueue(&shop.url("b.wav"));
+    rig.silent(Duration::from_millis(200));
+    let released = Instant::now();
+    rig.release();
+    rig.idle();
+    let takes = rig.booth.takes();
+    assert_eq!(takes.len(), 2);
+    assert_eq!(takes[1].samples, vec![3_000; 480]);
+    assert!(takes[1].begun - released >= settle);
+    assert_eq!(shop.paths(), ["a.wav", "a.wav", "b.wav"]);
+}
+
+#[test]
+fn an_announcement_during_the_search_plays_and_the_live_source_follows() {
+    let shop = once_heard(PART, |_, path, stream| {
+        if path.ends_with("speech.wav") {
+            file(stream, &[3_000; 4_800]);
+        } else {
+            live(stream, 2_000, 10);
+        }
+    });
+    let rig = Rig::paced(&shop, awake());
+    rig.play(&shop.url("a.wav"));
+    rig.wait("the second request", |_| shop.paths().len() == 2);
+    rig.wait("the released output", |rig| rig.booth.takes()[0].drained);
+    rig.player
+        .announce(&shop.url("speech.wav"), Order::now())
+        .unwrap();
+    heard_again(&rig, 2_000);
+    let takes = rig.booth.takes();
+    assert_eq!(takes.len(), 4, "music, cue, speech, music");
+    assert_eq!(takes[2].samples, vec![3_000; 4_800]);
+    assert_eq!(shop.paths(), ["a.wav", "a.wav", "speech.wav"]);
+    assert_eq!(rig.activity(), Activity::Playing);
 }
 
 #[test]
