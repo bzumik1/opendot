@@ -289,7 +289,7 @@ async def failures(bench, private):
     else:
         await bench.agent.line("media: the source went silent, asking again", mark, 40)
         say(f"   stall: asked again {time.monotonic() - began:.1f} s after the command")
-        await bench.agent.line(r"media: ended \(finished\) after 2\.00 s", mark, 20)
+        await bench.agent.line(r"media: ended \(finished\) after 2\.00 s", mark, 15)
     asked = len(bench.source.seen("stall-3"))
     check(asked == (1 if private else 5), f"stall: {asked} requests")
     await until(lambda: client.states[-1].state == IDLE, "stall: idle", 10)
