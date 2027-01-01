@@ -264,7 +264,7 @@ async def queue(bench, private):
     check(len(bench.source.seen("finite-1")) >= 3, "repeat one: the source was asked again each time")
 
 
-async def failures(bench):
+async def failures(bench, private):
     client = bench.client
     for name, text in (
         ("missing", "failed: HTTP status 404"),
@@ -282,8 +282,15 @@ async def failures(bench):
         await bench.agent.line(r"media: ended \(finished\)", mark, 10)
     mark, began = bench.agent.mark, time.monotonic()
     bench.play("stall")
-    await bench.agent.line(r"media: ended \(failed", mark, 40)
-    say(f"   stall: failed {time.monotonic() - began:.1f} s after the command")
+    if private:
+        await bench.agent.line(r"media: ended \(failed", mark, 40)
+        say(f"   stall: failed {time.monotonic() - began:.1f} s after the command")
+    else:
+        await bench.agent.line("media: the source went silent, asking again", mark, 40)
+        say(f"   stall: asked again {time.monotonic() - began:.1f} s after the command")
+        await bench.agent.line(r"media: ended \(finished\) after 2\.00 s", mark, 10)
+    asked = len(bench.source.seen("stall"))
+    check(asked == (1 if private else 2), f"stall: {asked} requests")
     await until(lambda: client.states[-1].state == IDLE, "stall: idle", 10)
     mark = await bench.go("finite-1", "after stall")
     await bench.agent.line(r"media: ended \(finished\)", mark, 10)
@@ -343,7 +350,7 @@ async def suite(binary, port, directory, private):
     await stop_and_replace(bench)
     await ceiling(bench)
     await queue(bench, private)
-    await failures(bench)
+    await failures(bench, private)
     await unapproved(bench, other)
     if private:
         await media_only(bench)

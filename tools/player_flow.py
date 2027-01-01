@@ -120,6 +120,8 @@ class Flow:
             return web.Response(status=302, headers={"Location": self.url("mono")})
         connection = Connection(name)
         self.connections.append(connection)
+        if kind == "stall" and self.stalls:
+            kind = "finite"
         try:
             if kind == "mp3":
                 return web.Response(body=b"ID3\x04\x00\x00\x00\x00\x00\x00" + bytes(2000), content_type="audio/mpeg")
