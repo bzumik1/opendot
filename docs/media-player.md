@@ -241,7 +241,7 @@ tools/ha-core-check.sh STATIC_AGENT player
 
 The **unit tests** (`agent/src/announce/deck_tests.rs`, `ceiling.rs`, `http_source.rs`, `output.rs`) cover the entity's bytes, commands and states; pause, hold and resume without a lost or repeated sample; a run or an announcement that begins before, during and right after a claim; stalled, dripping, endless, truncated and refused streams; the pause limit; queue and repeat; the source rules; the ceiling with every sample value; and level and mute after each failure.
 
-**`ha-player-check.py`** drives the agent with aioesphomeapi over Noise on loopback and compares the captured samples. It includes a chunked stream like Music Assistant's (endless, stereo, sent faster than real time), a voice run and an announcement over media, and refused sources. With `--media-address` it uses `--media-source`. The agent refuses its own address, so a private address needs a network namespace with two of them and no other network:
+**`ha-player-check.py`** drives the agent with aioesphomeapi over Noise on loopback and compares the captured samples. It includes a chunked stream like Music Assistant's (endless, stereo, sent faster than real time), a source that goes silent and closes three connections before it is back, and refused sources. A voice run and an announcement over media are only in the Home Assistant variant below. With `--media-address` it uses `--media-source`. The agent refuses its own address, so a private address needs a network namespace with two of them and no other network:
 
 ```sh
 unshare -Urn sh -c "ip link set lo up

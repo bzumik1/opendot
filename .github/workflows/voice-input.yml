@@ -84,6 +84,8 @@ on:
       - "tools/wake-word-*"
       - "tools/player-loop/**"
       - "tools/player_flow.py"
+      - "tools/dl2_audio.py"
+      - "speaker-dsp/**"
       - "bootctl-ubi/lab/**"
       - "buildroot/patches/linux/linux.hash"
       - "tools/loopback-pcm.rs"
