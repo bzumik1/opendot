@@ -1,6 +1,6 @@
 use super::echo::{Echo, Runs};
 use super::samples::Samples;
-use crate::api::{Fault, Hardware, LinkKind, Outcome, Port, Stop, UsbPipe};
+use crate::api::{Fault, Hardware, LinkKind, Outcome, Port, Stop, UsbPipe, Watch};
 use crate::core::od1::Tuning;
 use crate::core::plan::Slot;
 use crate::core::release::Fetch;
@@ -163,7 +163,19 @@ impl Port for Download {
     }
 }
 
+struct OneWindow;
+
+impl Watch for OneWindow {
+    fn windows(&self) -> Option<usize> {
+        Some(1)
+    }
+}
+
 impl Hardware for Room {
+    fn watch(&self) -> Box<dyn Watch> {
+        Box::new(OneWindow)
+    }
+
     fn serial(&self) -> Outcome<Box<dyn Port>> {
         self.gate()?;
         self.echo.serial_port()

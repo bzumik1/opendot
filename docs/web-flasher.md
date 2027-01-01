@@ -133,7 +133,7 @@ While `serve` runs, Enter in its terminal shows a new link with a fresh code, fo
 | 3. Back up | one click; second copy or a separate "continue with one copy" | reads the whole NAND twice, checks that this Echo is a [known one](#which-echo-is-accepted) and saves seven volumes; the UBI of the Echo is not attached yet |
 | 4. Install | Wi-Fi, one confirmation; unplugs and plugs in (2), (3) and (4) | compares the volumes with the Echo and has it accept the way back, all before the first write; settings, slot B, slot A, proof of every volume, dry run of the new start, both U-Boot copies, proof; then the first start from the flash and its check |
 
-Leave the USB cable connected all the time. While something is written the page says "Do not disconnect anything". Each unplugging is asked for by the page, with a countdown of 10 seconds. The countdown runs only while the program sees no flasher and no fastboot of OpenDot on USB; if one shows up too early, the page asks to unplug the Echo again. An Echo that starts its original software in that time cannot be told from one that is off. An unplugging after an error comes on top of the four.
+Leave the USB cable connected all the time. While something is written the page says "Do not disconnect anything". Each unplugging is asked for by the page, with a countdown of 10 seconds. The countdown runs only while the program sees no flasher and no fastboot of OpenDot on USB; if one shows up too early, the page asks to unplug the Echo again. The original software itself is not recognised on USB in that time, but the window of BL2 before it is (see "A missed start before the first write"). An unplugging after an error comes on top of the four.
 
 **Wi-Fi is needed.** OpenDot 1.0 does not start without a Wi-Fi profile, so the page asks for it before it writes. The program derives the key of the network from the password on the computer. Only that key goes to the Echo and into the session folder; it still opens this Wi-Fi, so the folder is a secret. A second copy of the backup receives the same Wi-Fi profile and the access keys of the Echo before the installation writes, because without them it could not bring the original software back after the first disk failed. Protect both copies and give them to nobody; the page says so before it copies.
 
@@ -145,7 +145,15 @@ If the computer or its disk failed, the second copy can do the same from another
 
 **After a stop.** The page says in one sentence what happened and offers one next step; the code of the error is under "Details". After an interrupted write it offers "Try again" first and asks not to unplug an Echo that still has power; "The Echo already lost power" asks a second time. A page that lost its link frees the browser for a new link, and a page that another tab replaced says where to go on.
 
-**A missed start before the first write.** If the Echo has accepted the way back and then may have started its original software, the program reads the whole flash once more into a folder of its own and compares it with the backup. The program notices such a start when the flasher does not start in time, or when the program was closed or lost the Echo in between. It does not notice power that came back during the countdown, or an attempt that failed while it waited, when a later attempt in the same wait succeeded. Then nothing is compared here. The seven saved volumes are still compared with the Echo before the first write, the identity is checked when UBI is attached and `userdata` by `access check`, but a change of BL2, `tee*`, `scp_*`, `mcupm_*`, `reserve_*`, `persist` or `misc` stays unseen. What the comparison finds decides. If more than one row fits, the program stops when one of them says so, and otherwise takes the new backup:
+**A missed start before the first write.** If the Echo has accepted the way back and then may have started its original software, the program reads the whole flash once more into a folder of its own and compares it with the backup. The program counts a start as possible when the flasher does not start in time, or when the program was closed or lost the Echo in between. It also watches USB at every planned unplugging, from before the power is cut until the flasher answers, and counts how often the window of BL2 (`0e8d:2000`) appears. One window is the start that the program used. A start also counts as possible when
+
+- another window appeared: the power came back during the countdown, or an attempt failed while the program waited and a later one succeeded,
+- the program could not look for more than 0.3 seconds, for example because the computer slept, was too busy or did not list its devices; a window that nobody answered was visible for about 0.6 seconds on a bench unit,
+- neither the flasher nor the fastboot of OpenDot was on USB when the unplugging began, so the program did not see when the power was cut.
+
+The restart before the dry run is watched in the same way. One start stays unseen, because USB then shows nothing that differs from an Echo without power: the Echo got power and lost it again while the computer had no USB connection to it. Then nothing is compared here. The seven saved volumes are still compared with the Echo before the first write, the identity is checked when UBI is attached and `userdata` by `access check`, but a change of BL2, `tee*`, `scp_*`, `mcupm_*`, `reserve_*`, `persist` or `misc` stays unseen.
+
+What the comparison finds decides. If more than one row fits, the program stops when one of them says so, and otherwise takes the new backup:
 
 | Difference | What the program does |
 |---|---|
@@ -239,7 +247,7 @@ An independent review of the hardware risk, with these results from a bench unit
 
 Known gaps. While one of them is listed here, a unit test refuses any key in `releaseKeys`; the change that closes a gap also removes its line. An empty list does not mean that the eight results above are there.
 
-- **Unseen start.** The program does not notice every start of the original software (see "A missed start before the first write"), and then does not read the whole flash again. This is so at every planned unplugging, also after the first write.
+- **Start without USB.** If the Echo gets power and loses it again while its USB cable is not connected, the program cannot tell this from an Echo that was off, and does not read the whole flash again (see "A missed start before the first write"). This can happen at every planned unplugging, also after the first write.
 - **Old kit image.** The flasher image in `flasherFits` does not know `opendot-flash access check`. The installation stops before it writes, but only after the whole backup and with a text about a failed write. The old image hash and the old script hash in `flashTools` go away together with the new image.
 
 ### The app for macOS

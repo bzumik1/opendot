@@ -39,6 +39,10 @@ impl Hardware for Slow {
     fn bl2(&self, limit: Duration, stop: &AtomicBool) -> Outcome<Box<dyn Port>> {
         self.inner.bl2(limit, stop)
     }
+
+    fn watch(&self) -> Box<dyn Watch> {
+        self.inner.watch()
+    }
 }
 
 #[test]
