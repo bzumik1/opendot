@@ -747,11 +747,18 @@ fn a_live_source_goes_on_from_the_beginning_of_a_new_connection() {
 type Second = fn(&mut TcpStream);
 
 fn relay(silent: bool, second: Second) -> Shop {
+    relay_then(silent, second, |_, stream| {
+        ok(stream, RATE as u32);
+        slowly(stream, &vec![3_000; RATE * 10]);
+    })
+}
+
+fn relay_then(silent: bool, second: Second, then: fn(&str, &mut TcpStream)) -> Shop {
     let first = if silent { RATE * 5 / 2 } else { PART };
     let asked = AtomicUsize::new(0);
     let replaced = AtomicBool::new(false);
     Shop::new(
-        move |_, mut stream| match asked.fetch_add(1, Ordering::SeqCst) {
+        move |path, mut stream| match asked.fetch_add(1, Ordering::SeqCst) {
             0 => {
                 file(&mut stream, &vec![1_000; first]);
                 if silent {
@@ -770,10 +777,7 @@ fn relay(silent: bool, second: Second) -> Shop {
                 thread::sleep(Duration::from_millis(100));
                 second(&mut stream);
             }
-            _ => {
-                ok(&mut stream, RATE as u32);
-                slowly(&mut stream, &vec![3_000; RATE * 10]);
-            }
+            _ => then(path, &mut stream),
         },
     )
 }
@@ -812,9 +816,7 @@ fn asked_again(name: &str, second: Second, silent: bool) {
     let shop = relay(silent, second);
     let rig = Rig::paced(&shop, lasting());
     rig.play(&shop.url("a.wav"));
-    rig.wait("the end of the first part", |rig| {
-        rig.booth.takes().first().is_some_and(|take| take.drained)
-    });
+    wait_for_the_end_of_the_first_part(&rig);
     rig.wait("the new connection", |_| shop.paths().len() == 3);
     rig.wait("the next request", |_| shop.paths().len() == 4);
     heard_again(&rig, 3_000);
@@ -845,36 +847,273 @@ fn a_live_source_goes_on_without_a_new_connection_when_it_is_refused() {
         );
         let rig = Rig::paced(&shop, lasting());
         rig.play(&shop.url("a.wav"));
-        rig.wait("the end of the first part", |rig| {
-            rig.booth.takes().first().is_some_and(|take| take.drained)
-        });
+        wait_for_the_end_of_the_first_part(&rig);
         heard_again(&rig, 2_000);
         assert_eq!(rig.booth.takes().len(), 2, "silent: {silent}");
         assert_eq!(shop.paths().len(), 3, "silent: {silent}");
     }
 }
 
-#[test]
-fn a_new_connection_does_not_make_the_search_longer() {
-    let shop = relay(true, |stream| {
-        ok(stream, RATE as u32);
-        silence(stream);
-    });
-    let pace = Pace {
-        rejoin: Duration::from_secs(4),
-        ..short_pace()
-    };
-    let rig = slow_to_answer(&shop, pace);
-    rig.play(&shop.url("a.wav"));
+fn wait_for_the_end_of_the_first_part(rig: &Rig) {
     rig.wait("the end of the first part", |rig| {
         rig.booth.takes().first().is_some_and(|take| take.drained)
     });
-    let lost = Instant::now();
-    rig.wait("the new connection", |_| shop.paths().len() == 3);
-    rig.idle();
-    let spent = lost.elapsed();
-    assert!(spent < Duration::from_secs(5), "{spent:?}");
-    assert_eq!(rig.booth.takes().len(), 1);
+}
+
+#[test]
+fn a_new_connection_that_fails_late_leaves_time_for_another_request() {
+    thread::scope(|scope| {
+        for silent in [false, true] {
+            scope.spawn(move || {
+                let shop = relay(silent, silence);
+                let pace = Pace {
+                    rejoin: Duration::from_secs(5),
+                    revive: Duration::from_secs(5),
+                    spare: Duration::from_secs(8),
+                    ..short_pace()
+                };
+                let rig = slow_to_answer(&shop, pace);
+                rig.play(&shop.url("a.wav"));
+                wait_for_the_end_of_the_first_part(&rig);
+                rig.wait("the new connection", |_| shop.paths().len() == 3);
+                rig.wait("the next request", |_| shop.paths().len() == 4);
+                heard_again(&rig, 3_000);
+                assert_eq!(rig.booth.takes().len(), 2, "silent: {silent}");
+                assert_eq!(shop.paths().len(), 4, "silent: {silent}");
+            });
+        }
+    });
+}
+
+#[test]
+fn a_new_connection_that_fails_makes_the_search_longer_only_once() {
+    let seconds: [(&str, Second); 2] = [
+        ("no answer", silence),
+        ("silent after the header", |stream| {
+            ok(stream, RATE as u32);
+            silence(stream);
+        }),
+    ];
+    thread::scope(|scope| {
+        for (name, second) in seconds {
+            for silent in [false, true] {
+                scope.spawn(move || {
+                    let shop = relay_then(silent, second, |_, stream| {
+                        ok(stream, RATE as u32);
+                        silence(stream);
+                    });
+                    let pace = Pace {
+                        rejoin: Duration::from_secs(4),
+                        revive: Duration::from_secs(4),
+                        ..short_pace()
+                    };
+                    let rig = slow_to_answer(&shop, pace);
+                    rig.play(&shop.url("a.wav"));
+                    wait_for_the_end_of_the_first_part(&rig);
+                    let lost = Instant::now();
+                    rig.wait("the next request", |_| shop.paths().len() > 3);
+                    rig.idle();
+                    let spent = lost.elapsed().as_secs_f64();
+                    assert!((5.0..7.5).contains(&spent), "{name}, {silent}: {spent}");
+                    assert_eq!(rig.booth.takes().len(), 1, "{name}, {silent}");
+                });
+            }
+        }
+    });
+}
+
+#[test]
+fn what_comes_in_the_longer_search_does_not_wait_for_its_end() {
+    type Action = fn(&Rig, &Shop);
+    let actions: [(&str, Action, usize); 6] = [
+        ("stop", |rig, _| rig.player.stop(), PART),
+        (
+            "next item",
+            |rig, shop| rig.enqueue(&shop.url("b.wav")),
+            PART + 480,
+        ),
+        (
+            "other item",
+            |rig, shop| rig.play(&shop.url("b.wav")),
+            PART + 480,
+        ),
+        (
+            "item by voice",
+            |rig, shop| {
+                rig.engaged.store(true, Ordering::SeqCst);
+                rig.enqueue(&shop.url("b.wav"));
+                rig.silent(Duration::from_millis(200));
+                rig.release();
+            },
+            PART + 480,
+        ),
+        (
+            "announcement",
+            |rig, shop| {
+                let before = rig.booth.count();
+                let url = shop.url("b.wav");
+                rig.player.announce(&url, Order::now()).unwrap();
+                rig.wait("the announcement", |rig| {
+                    rig.booth.count() >= before + 480 && rig.activity() == Activity::Playing
+                });
+                rig.player.stop();
+            },
+            0,
+        ),
+        (
+            "pause",
+            |rig, _| {
+                rig.player.transport(Transport::Pause);
+                rig.silent(Duration::from_millis(200));
+                assert_eq!(rig.activity(), Activity::Paused);
+                rig.player.transport(Transport::Play);
+                rig.wait("the search", |rig| rig.activity() == Activity::Playing);
+                rig.player.stop();
+            },
+            PART,
+        ),
+    ];
+    thread::scope(|scope| {
+        for (name, action, count) in actions {
+            scope.spawn(move || {
+                let shop = relay_then(false, silence, |path, stream| {
+                    if path.ends_with("b.wav") {
+                        file(stream, &[3_000; 480]);
+                    } else {
+                        silence(stream);
+                    }
+                });
+                let pace = Pace {
+                    revive: Duration::from_secs(4),
+                    spare: Duration::from_secs(20),
+                    ..short_pace()
+                };
+                let rig = slow_to_answer(&shop, pace);
+                rig.play(&shop.url("a.wav"));
+                wait_for_the_end_of_the_first_part(&rig);
+                let lost = Instant::now();
+                rig.wait("the next request", |_| shop.paths().len() == 4);
+                rig.silent(Duration::from_millis(4_300).saturating_sub(lost.elapsed()));
+                assert_eq!(rig.activity(), Activity::Playing, "{name}");
+                let asked = Instant::now();
+                action(&rig, &shop);
+                rig.idle();
+                let spent = asked.elapsed();
+                assert!(spent < Duration::from_secs(1), "{name}: {spent:?}");
+                assert!(count == 0 || rig.booth.count() == count, "{name}");
+            });
+        }
+    });
+}
+
+#[test]
+fn a_source_that_is_slow_to_start_is_not_asked_for_a_new_connection() {
+    thread::scope(|scope| {
+        for silent in [false, true] {
+            scope.spawn(move || {
+                let first = if silent { RATE * 5 / 2 } else { PART };
+                let asked = AtomicUsize::new(0);
+                let shop = Shop::new(move |_, mut stream| {
+                    if asked.fetch_add(1, Ordering::SeqCst) == 0 {
+                        file(&mut stream, &vec![1_000; first]);
+                        if silent {
+                            silence(&mut stream);
+                        }
+                    } else {
+                        thread::sleep(Duration::from_millis(10_200));
+                        ok(&mut stream, RATE as u32);
+                        slowly(&mut stream, &vec![2_000; RATE * 10]);
+                    }
+                });
+                let limits = Limits {
+                    response: Duration::from_secs(15),
+                    ..quick()
+                };
+                let rig = limited(&shop, lasting(), limits);
+                rig.play(&shop.url("a.wav"));
+                wait_for_the_end_of_the_first_part(&rig);
+                let lost = Instant::now();
+                while lost.elapsed() < Duration::from_secs(11) {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                heard_again(&rig, 2_000);
+                assert_eq!(rig.booth.takes().len(), 2, "silent: {silent}");
+                assert_eq!(shop.paths().len(), 2, "silent: {silent}");
+            });
+        }
+    });
+}
+
+fn away(feed: &Feed) -> usize {
+    let mut heard = 0;
+    loop {
+        match feed.next(Duration::from_secs(5)).unwrap() {
+            Event::Gap => return heard / 2,
+            Event::Block(block) => heard += block.len(),
+            Event::Format(_) => {}
+            Event::Over | Event::End | Event::Failed(_) => panic!("ended"),
+        }
+    }
+}
+
+#[test]
+fn a_long_file_that_becomes_slow_on_the_way_goes_on_from_there() {
+    const LOW: usize = 8_000;
+    let first = bytes(&vec![1_000; LOW * 105]);
+    let fast = bytes(&vec![2_000; LOW * 100]);
+    let slow = bytes(&[3_000; LOW / 20]);
+    let asked = AtomicUsize::new(0);
+    let shop = Shop::new(move |_, mut stream| {
+        ok(&mut stream, LOW as u32);
+        if asked.fetch_add(1, Ordering::SeqCst) == 0 {
+            let _ = stream.write_all(&first);
+            silence(&mut stream);
+            return;
+        }
+        let _ = stream.write_all(&fast);
+        while stream.write_all(&slow).is_ok() {
+            thread::sleep(Duration::from_millis(50));
+        }
+    });
+    let rig = Rig::paced(&shop, lasting());
+    let entry = rig.player.admit_media(&shop.url("a.wav"), Order::now());
+    let feed = Feed::start(&entry.unwrap(), &rig.player.desk, &rig.player.shared).unwrap();
+    assert_eq!(away(&feed), LOW * 105);
+    let Some(Event::Block(block)) = feed.next(Duration::from_secs(10)) else {
+        panic!("no sound");
+    };
+    assert!(block == bytes(&vec![3_000; block.len() / 2]));
+    assert_eq!(shop.paths().len(), 2);
+}
+
+#[test]
+fn only_a_refusal_before_the_source_answers_leaves_the_first_connection_alone() {
+    let alone = [
+        Refusal::NotApproved,
+        Refusal::Connect,
+        Refusal::Redirect,
+        Refusal::Status(400),
+        Refusal::Status(503),
+        #[cfg(feature = "announce-https")]
+        Refusal::Tls(crate::https_source::Fault::NoTime),
+        #[cfg(feature = "announce-https")]
+        Refusal::Tls(crate::https_source::Fault::Handshake),
+        #[cfg(feature = "announce-https")]
+        Refusal::Tls(crate::https_source::Fault::HandshakeTimeout),
+    ];
+    for refusal in alone {
+        assert!(step::left_the_first_alone(refusal), "{refusal:?}");
+    }
+    let reached = [
+        Refusal::ResponseTimeout,
+        Refusal::Stalled,
+        Refusal::BadResponse,
+        Refusal::Io,
+        Refusal::Cancelled,
+    ];
+    for refusal in reached {
+        assert!(!step::left_the_first_alone(refusal), "{refusal:?}");
+    }
 }
 
 #[test]
@@ -1019,7 +1258,10 @@ fn slow_to_answer(shop: &Shop, pace: Pace) -> Rig {
 }
 
 fn limited(shop: &Shop, pace: Pace, limits: Limits) -> Rig {
-    let mut rig = Rig::paced(shop, pace);
+    with_limits(Rig::paced(shop, pace), pace, limits)
+}
+
+fn with_limits(mut rig: Rig, pace: Pace, limits: Limits) -> Rig {
     let engaged = Arc::clone(&rig.engaged);
     let desk = Desk {
         origins: Vec::new(),
@@ -1417,18 +1659,6 @@ mod over_tls {
         Feed::start(&entry.unwrap(), &rig.player.desk, &rig.player.shared).unwrap()
     }
 
-    fn away(feed: &Feed) -> usize {
-        let mut heard = 0;
-        loop {
-            match feed.next(Duration::from_secs(5)).unwrap() {
-                Event::Gap => return heard / 2,
-                Event::Block(block) => heard += block.len(),
-                Event::Format(_) => {}
-                Event::Over | Event::End | Event::Failed(_) => panic!("ended"),
-            }
-        }
-    }
-
     fn refused(feed: &Feed) -> String {
         match feed.next(Duration::from_secs(5)) {
             Some(Event::Failed(reason)) => reason,
@@ -1463,6 +1693,72 @@ mod over_tls {
             assert_eq!(home.connections(), if closes { 1 } else { 2 });
             assert_eq!(rig.booth.count(), RATE);
         }
+    }
+
+    fn sent_slowly(tls: &mut Tls, sample: i16, seconds: usize) -> bool {
+        let sent = wave(tls, &[]);
+        sent && (0..seconds * 20).all(|_| {
+            thread::sleep(Duration::from_millis(50));
+            tls.write_all(&bytes(&[sample; RATE / 20])).is_ok()
+        })
+    }
+
+    fn live_home() -> Home {
+        Home::with(address_leaf(AROUND_NOW), |tls, asked| match asked {
+            0 => wave(tls, &[1_000; PART]),
+            1 => sent_slowly(tls, 2_000, 3),
+            _ => sent_slowly(tls, 3_000, 4),
+        })
+    }
+
+    fn play_live(home: &Home, clock: &Arc<Clock>, handshake: Duration) -> Rig {
+        let limits = Limits {
+            handshake,
+            response: Duration::from_secs(10),
+            ..quick()
+        };
+        let rig = with_limits(rig(home.usual_origin(), lasting()), lasting(), limits);
+        rig.player.play(&home.url("a.wav"), at(clock)).unwrap();
+        rig
+    }
+
+    #[test]
+    fn a_live_source_goes_on_from_a_new_connection() {
+        let home = live_home();
+        let rig = play_live(&home, &answering(NOW), Duration::from_secs(8));
+        rig.wait("the live source", |_| home.requests().len() == 2);
+        thread::sleep(Duration::from_secs(3));
+        rig.wait("the new connection", |_| home.requests().len() == 3);
+        heard_again(&rig, 3_000);
+        let takes = rig.booth.takes();
+        assert_eq!(takes.len(), 2);
+        assert!(takes[1].samples[FADE_IN..].iter().all(|&s| s == 3_000));
+        assert_eq!(home.connections(), 3);
+    }
+
+    #[test]
+    fn a_live_source_goes_on_when_the_new_handshake_gets_no_answer() {
+        let home = live_home();
+        let rig = play_live(&home, &answering(NOW), Duration::from_millis(400));
+        heard_again(&rig, 2_000);
+        assert_eq!(rig.booth.takes().len(), 2);
+        assert_eq!(home.requests().len(), 2);
+    }
+
+    #[test]
+    fn a_live_source_goes_on_when_there_is_no_time_for_the_new_certificate() {
+        let home = live_home();
+        let asked = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&asked);
+        let clock = answering_in_turn(move |turn| {
+            seen.store(turn + 1, Ordering::SeqCst);
+            (turn < 2).then_some(NOW)
+        });
+        let rig = play_live(&home, &clock, Duration::from_millis(400));
+        heard_again(&rig, 2_000);
+        assert_eq!(rig.booth.takes().len(), 2);
+        assert_eq!(asked.load(Ordering::SeqCst), 3);
+        assert_eq!(home.connections(), 2);
     }
 
     #[test]
