@@ -18,8 +18,8 @@ There are two ways to use it, with one page and one plan:
 | For | an Echo Dot 5th generation with its original software, new or used | the bench, updates of an Echo that already runs OpenDot |
 | Person does | four steps, no files, four times unplug and plug in | every single step, chooses every file |
 | Language | Czech and English | English |
-| Where | companion only | companion and direct mode |
-| State | `simple.json` in the session folder | `session.json` in the session folder |
+| Where | companion; the version [in the browser](#the-simple-installation-in-the-browser) is unfinished | companion and direct mode |
+| State | `simple.json` in the session folder, in the browser the private storage of the page | `session.json` in the session folder |
 
 The program opens in the simple installation. "Expert mode" in the header leads to the other one, as long as the simple installation has written nothing. Outside the demo, a dialog says first that this mode can write to a real Echo. Each of the two refuses a session folder of the other.
 
@@ -88,7 +88,7 @@ For a real installation prefer the companion over the direct mode: it goes on wh
 
 ### Direct mode (a page in the browser)
 
-Expert mode needs Chrome or Edge. It can write to a real Echo, also while `releaseKeys` is empty. The simple installation is being moved here; so far only its [first step](#the-first-step-in-the-browser) exists.
+Expert mode needs Chrome or Edge. It can write to a real Echo, also while `releaseKeys` is empty. The [simple installation](#the-simple-installation-in-the-browser) is being moved here and is not finished.
 
 ```sh
 cd web-flasher
@@ -98,9 +98,21 @@ npm run build
 
 Serve `web-flasher/dist/hosted` from `localhost` or over HTTPS and open it. A hosted copy needs an origin of its own: any other page on the same origin could reach the granted USB and serial devices.
 
+### The simple installation in the browser
+
+The page goes through the whole installation over Web Serial: first contact, two readings, one backup file that the person saves and shows again, both system copies, the loaders and the report of the installed system. Without an official release, which is the case today, it says so and touches no device.
+
+What it has not got yet:
+
+- **Going on after an interruption.** A lost cable, a missed start or a closed tab stops the installation. Nothing more is sent to the Echo.
+- **The way back.** The page cannot write the backup back to the Echo yet.
+- **The gaps of the companion.** A damaged volume header in the backup and a start of the original software that nobody saw stay unnoticed here too.
+
+It has run only against a simulated Echo, never with a real one. [These conditions](#before-the-page-gets-a-public-address) come before a public address.
+
 ### The first step in the browser
 
-The page sends the first program to the Echo over Web Serial and stops there. It changes nothing in the flash. Without an official release, which is the case today, it says so and touches no device.
+The page sends the first program to the Echo over Web Serial. This step changes nothing in the flash.
 
 BL2 shows its port (`0e8d:2000`) only for a moment after power-on, 0.57 to 0.80 s in our measurements, and a browser may use only a port that the person has allowed.
 
@@ -308,6 +320,15 @@ An independent review of the hardware risk, with these results from a bench unit
 6. Interrupted writes, restart of the program, loss of cable and power, stale sessions and a wrong unit.
 7. Three cold starts of slot B, the trial of slot A, the return to B by itself and a later cold start of B; kernel, guard, network address, SSH identity, encrypted API, microphones and speaker limits.
 8. The whole installation with its four plug cycles again, with the program as it is distributed.
+
+#### Before the page gets a public address
+
+These conditions come on top of the ones for a release key:
+
+1. A decision whether the hosted page offers expert mode at all. In direct mode it can write to a prepared real Echo, and an empty `releaseKeys` does not stop it.
+2. The page notices a damaged volume header in the backup and a start of the original software that could have changed the Echo, or it refuses to go on.
+3. Going on after an interruption and the way back work in the page, also from the saved backup file alone in an empty browser.
+4. The whole installation and the whole way back with a real Echo in Chrome and in Firefox.
 
 ### The app for macOS
 
