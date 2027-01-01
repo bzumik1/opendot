@@ -2,11 +2,12 @@ use super::Reader;
 #[cfg(feature = "announce-https")]
 use crate::{http_source, https_source::Fault};
 use crate::{
-    http_source::{Body, Refusal, Time},
+    http_source::{Body, Limits, Refusal, Time},
     pcm::{Format, SAMPLE_BYTES},
     wav::{DecodeError, Decoder, WavError},
 };
 use std::{
+    mem,
     sync::atomic::Ordering,
     thread,
     time::{Duration, Instant},
@@ -22,6 +23,8 @@ const EMPTY_RETRIES: u32 = 5;
 const OPENING_BYTES: usize = 32 * 1024;
 const LONGEST_BURST: Duration = Duration::from_secs(90);
 const FILE_LENGTH: Duration = Duration::from_secs(30);
+const LONGEST_SECOND_START: Duration = Duration::from_secs(10);
+const LEAST_TIME_LEFT: Duration = Duration::from_secs(1);
 const PRINT_PRIME: u64 = 0x100_0000_01b3;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -134,6 +137,26 @@ enum Miss {
     Final(String),
 }
 
+impl Miss {
+    fn once_more(self) -> Self {
+        match self {
+            Self::Final(_) => Self::Empty,
+            miss => miss,
+        }
+    }
+}
+
+fn left_the_first_alone(refusal: Refusal) -> bool {
+    #[cfg(feature = "announce-https")]
+    if matches!(refusal, Refusal::Tls(_)) {
+        return true;
+    }
+    matches!(
+        refusal,
+        Refusal::NotApproved | Refusal::Connect | Refusal::Status(_) | Refusal::Redirect
+    )
+}
+
 impl From<Refusal> for Miss {
     fn from(refusal: Refusal) -> Self {
         #[cfg(feature = "announce-https")]
@@ -168,12 +191,13 @@ impl Reader {
         if loss.again {
             self.rest(self.desk.pace.retry)?;
         }
+        let mut untried = true;
         loop {
             let asked = Instant::now();
             if asked >= until || self.out_of_time(asked) {
                 return Err(Refusal::Stalled.describe());
             }
-            let pause = match self.back(format, position, until) {
+            let pause = match self.back(format, position, until, &mut untried) {
                 Ok(back) => {
                     eprintln!(
                         "media: the source is back after {:.1} s",
@@ -192,12 +216,13 @@ impl Reader {
     pub(super) fn revive(&self, format: Format, opening: &Opening) -> Result<Option<Back>, String> {
         let begun = Instant::now();
         let until = begun + self.desk.pace.revive;
+        let mut untried = true;
         loop {
             let asked = Instant::now();
             if asked >= until || self.clock_closed() {
                 return Ok(None);
             }
-            let pause = match self.live(format, opening, until) {
+            let pause = match self.live(format, opening, until, &mut untried) {
                 Ok(back) => {
                     if back.is_some() {
                         eprintln!(
@@ -220,6 +245,7 @@ impl Reader {
         format: Format,
         opening: &Opening,
         until: Instant,
+        untried: &mut bool,
     ) -> Result<Option<Back>, Miss> {
         let mut decoder = self.open_again(format, Self::time)?;
         let mut start = Opening::default();
@@ -234,7 +260,9 @@ impl Reader {
         }
         let burst = bytes_in(format, LONGEST_BURST);
         match self.skip(decoder, format, burst, until)? {
-            Skipped::Live(back) => Ok(Some(self.afresh(format, Self::time).unwrap_or(back))),
+            Skipped::Live(first) => self
+                .afresh(format, Self::time, first, until, untried)
+                .map(Some),
             Skipped::Ended(position) if position < bytes_in(format, FILE_LENGTH) => {
                 Err(Miss::Empty)
             }
@@ -309,7 +337,11 @@ impl Reader {
     ) -> Result<Decoder<Body>, Miss> {
         let late = Instant::now() + self.desk.limits.response;
         let time = time(self)?;
-        let mut body = self.fetch(time)?;
+        let body = self.fetch(time, self.desk.limits)?;
+        Self::decode(format, body, late)
+    }
+
+    fn decode(format: Format, mut body: Body, late: Instant) -> Result<Decoder<Body>, Miss> {
         body.within(late, Refusal::ResponseTimeout);
         let decoder = Decoder::open(body)?;
         if decoder.format() != format {
@@ -318,11 +350,17 @@ impl Reader {
         Ok(decoder)
     }
 
-    fn back(&self, format: Format, position: u64, until: Instant) -> Result<Back, Miss> {
+    fn back(
+        &self,
+        format: Format,
+        position: u64,
+        until: Instant,
+        untried: &mut bool,
+    ) -> Result<Back, Miss> {
         let decoder = self.open_again(format, Self::time_again)?;
         match self.skip(decoder, format, position, until)? {
             Skipped::Reached(back) => Ok(back),
-            Skipped::Live(back) => Ok(self.afresh(format, Self::time_again).unwrap_or(back)),
+            Skipped::Live(first) => self.afresh(format, Self::time_again, first, until, untried),
             Skipped::Ended(_) => Err(Miss::Empty),
         }
     }
@@ -331,8 +369,32 @@ impl Reader {
         &self,
         format: Format,
         time: impl FnOnce(&Self) -> Result<Time, Refusal>,
+        first: Back,
+        until: Instant,
+        untried: &mut bool,
     ) -> Result<Back, Miss> {
-        let mut decoder = self.open_again(format, time)?;
+        let now = Instant::now();
+        let left = until.saturating_duration_since(now);
+        if !mem::take(untried) || left < LEAST_TIME_LEFT {
+            return Ok(first);
+        }
+        let wait = left.min(LONGEST_SECOND_START);
+        let usual = self.desk.limits;
+        let limits = Limits {
+            connect: usual.connect.min(wait),
+            response: usual.response.min(wait),
+            ..usual
+        };
+        let body = match time(self).and_then(|time| self.fetch(time, limits)) {
+            Err(refusal) if left_the_first_alone(refusal) => return Ok(first),
+            body => body?,
+        };
+        drop(first);
+        let decoder = Self::decode(format, body, now + limits.response);
+        decoder.and_then(Self::beginning).map_err(Miss::once_more)
+    }
+
+    fn beginning(mut decoder: Decoder<Body>) -> Result<Back, Miss> {
         let block = decoder.next_block().map_err(DecodeError::from)?;
         let block = block.ok_or(Miss::Empty)?.to_vec();
         Ok(Back {

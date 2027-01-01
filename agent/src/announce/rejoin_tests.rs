@@ -744,20 +744,137 @@ fn a_live_source_goes_on_from_the_beginning_of_a_new_connection() {
     assert_eq!(shop.paths().len(), 3);
 }
 
+type Second = fn(&mut TcpStream);
+
+fn relay(silent: bool, second: Second) -> Shop {
+    let first = if silent { RATE * 5 / 2 } else { PART };
+    let asked = AtomicUsize::new(0);
+    let replaced = AtomicBool::new(false);
+    Shop::new(
+        move |_, mut stream| match asked.fetch_add(1, Ordering::SeqCst) {
+            0 => {
+                file(&mut stream, &vec![1_000; first]);
+                if silent {
+                    silence(&mut stream);
+                }
+            }
+            1 => {
+                ok(&mut stream, RATE as u32);
+                let part = bytes(&[2_000; RATE / 20]);
+                while !replaced.load(Ordering::SeqCst) && stream.write_all(&part).is_ok() {
+                    thread::sleep(Duration::from_millis(50));
+                }
+            }
+            2 => {
+                replaced.store(true, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(100));
+                second(&mut stream);
+            }
+            _ => {
+                ok(&mut stream, RATE as u32);
+                slowly(&mut stream, &vec![3_000; RATE * 10]);
+            }
+        },
+    )
+}
+
+fn lasting() -> Pace {
+    Pace {
+        rejoin: Duration::from_secs(20),
+        revive: Duration::from_secs(20),
+        ..short_pace()
+    }
+}
+
 #[test]
-fn a_live_source_goes_on_without_a_new_connection_when_it_is_refused() {
-    let shop = once_heard(PART, |count, _, stream| {
-        if count == 1 {
-            live(stream, 2_000, 10);
-        } else {
-            drop(stream.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n"));
+fn a_live_source_whose_new_connection_fails_is_asked_again() {
+    let seconds: [(&str, Second); 4] = [
+        ("closed without an answer", |_| {}),
+        ("a header without sound", |stream| ok(stream, RATE as u32)),
+        ("silent after the header", |stream| {
+            ok(stream, RATE as u32);
+            silence(stream);
+        }),
+        ("no WAV stream", |stream| {
+            drop(stream.write_all(b"HTTP/1.1 200 OK\r\n\r\nno sound at all, only some words here"));
+        }),
+    ];
+    thread::scope(|scope| {
+        for (name, second) in seconds {
+            for silent in [false, true] {
+                scope.spawn(move || asked_again(name, second, silent));
+            }
         }
     });
-    let rig = Rig::paced(&shop, awake());
+}
+
+fn asked_again(name: &str, second: Second, silent: bool) {
+    let shop = relay(silent, second);
+    let rig = Rig::paced(&shop, lasting());
     rig.play(&shop.url("a.wav"));
-    heard_again(&rig, 2_000);
-    assert_eq!(rig.booth.takes().len(), 2);
-    assert_eq!(shop.paths().len(), 3);
+    rig.wait("the end of the first part", |rig| {
+        rig.booth.takes().first().is_some_and(|take| take.drained)
+    });
+    rig.wait("the new connection", |_| shop.paths().len() == 3);
+    rig.wait("the next request", |_| shop.paths().len() == 4);
+    heard_again(&rig, 3_000);
+    let takes = rig.booth.takes();
+    assert_eq!(takes.len(), 2, "{name}, silent: {silent}");
+    let later = &takes[1].samples[FADE_IN..];
+    assert!(later.iter().all(|&s| s == 3_000), "{name}");
+    assert_eq!(shop.paths().len(), 4, "{name}, silent: {silent}");
+}
+
+#[test]
+fn a_live_source_goes_on_without_a_new_connection_when_it_is_refused() {
+    for silent in [false, true] {
+        let asked = AtomicUsize::new(0);
+        let shop = Shop::new(
+            move |_, mut stream| match asked.fetch_add(1, Ordering::SeqCst) {
+                0 if silent => {
+                    file(&mut stream, &vec![1_000; RATE * 5 / 2]);
+                    silence(&mut stream);
+                }
+                0 => file(&mut stream, &vec![1_000; PART]),
+                1 => {
+                    ok(&mut stream, RATE as u32);
+                    slowly(&mut stream, &vec![2_000; RATE * 10]);
+                }
+                _ => drop(stream.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n")),
+            },
+        );
+        let rig = Rig::paced(&shop, lasting());
+        rig.play(&shop.url("a.wav"));
+        rig.wait("the end of the first part", |rig| {
+            rig.booth.takes().first().is_some_and(|take| take.drained)
+        });
+        heard_again(&rig, 2_000);
+        assert_eq!(rig.booth.takes().len(), 2, "silent: {silent}");
+        assert_eq!(shop.paths().len(), 3, "silent: {silent}");
+    }
+}
+
+#[test]
+fn a_new_connection_does_not_make_the_search_longer() {
+    let shop = relay(true, |stream| {
+        ok(stream, RATE as u32);
+        silence(stream);
+    });
+    let pace = Pace {
+        rejoin: Duration::from_secs(4),
+        ..short_pace()
+    };
+    let rig = slow_to_answer(&shop, pace);
+    rig.play(&shop.url("a.wav"));
+    rig.wait("the end of the first part", |rig| {
+        rig.booth.takes().first().is_some_and(|take| take.drained)
+    });
+    let lost = Instant::now();
+    rig.wait("the new connection", |_| shop.paths().len() == 3);
+    rig.idle();
+    let spent = lost.elapsed();
+    assert!(spent < Duration::from_secs(5), "{spent:?}");
+    assert_eq!(rig.booth.takes().len(), 1);
 }
 
 #[test]

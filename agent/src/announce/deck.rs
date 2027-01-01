@@ -303,7 +303,7 @@ impl Reader {
         let late = started + limits.response;
         let mut body = self
             .time()
-            .and_then(|time| self.fetch(time))
+            .and_then(|time| self.fetch(time, limits))
             .map_err(Refusal::describe)?;
         body.within(late, Refusal::ResponseTimeout);
         let mut decoder = Decoder::open(body).map_err(failed)?;
@@ -394,11 +394,11 @@ impl Reader {
         Ok(time)
     }
 
-    fn fetch(&self, time: http_source::Time) -> Result<http_source::Body, Refusal> {
+    fn fetch(&self, time: http_source::Time, limits: Limits) -> Result<http_source::Body, Refusal> {
         http_source::fetch_at(
             &self.entry.target.origin,
             &self.entry.target.path,
-            self.desk.limits,
+            limits,
             None,
             Arc::clone(&self.cancel),
             time,

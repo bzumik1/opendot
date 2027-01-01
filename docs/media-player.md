@@ -185,7 +185,14 @@ The design budget for all of it is 1 MiB. The checks ran before the converter ke
 
 ### A live source that is back
 
-To find out that a source is live, the agent reads and drops its first seconds. Then nothing is left in reserve: a station that sends its sound in segments (HLS) would run dry at each segment that comes a little late, and ffmpeg fetches them a little later each time. So the agent asks for the URL once more and plays this new connection from its beginning, with the reserve that the source gives at every start. The first connection stays open until the new one has sound. If the new one is refused or fails, for example because Home Assistant has forgotten the address after an announcement, the first one plays on without a reserve.
+To find out that a source is live, the agent reads and drops its first seconds. Then nothing is left in reserve. ffmpeg fetches each segment of an HLS station a little later than the one before, by 8 to 25 ms for segments of 4 to 10 s and by about 0.1 s for segments of 6.016 s (measured), so without a reserve the sound stops at every segment. The agent therefore asks for the URL once more and plays this second connection from its beginning, with the reserve that the source gives at every start.
+
+- The request gets at most 10 s, and no more than what is left of the search. With less than 1 s left it is not sent.
+- **Refused before it can have reached the conversion** (no connection, no time for the certificate, an error status such as the one for an address that Home Assistant has forgotten): the first connection plays on, without a reserve.
+- **Failed in any other way:** Home Assistant ends the first conversion as soon as it accepts the second request, so the first connection is given up. The agent goes on asking within the limit of the search. When it finds the source again, it plays that connection at once and does not ask a second time, because some stations admit a second listener only after a while. This return is without a reserve too.
+- If the source was away only shortly after its last return, before about four segments of sound, the agent reaches the old place before it can tell that the source is live, and plays on from there with a smaller reserve.
+
+The delay of the segments grows until ffmpeg is a whole segment late; then it takes two at once and the delay starts again. The reserve of three segments covers this.
 
 ### Logs
 
