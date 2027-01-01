@@ -139,6 +139,7 @@ cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
 	-fno-sanitize-recover=all -I "$bl/src/board/opendot/cannoli" \
 	-o "$work/test_opendot_start" "$bl/tests/test_opendot_start.c"
 "$work/test_opendot_start"
+sh "$bl/tests/test_board_makefile.sh"
 
 board="$bl/src/board/opendot/cannoli"
 {

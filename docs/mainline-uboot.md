@@ -1142,10 +1142,12 @@ The setting is `y` in `phase1-usb`, `phase2-ro-ubi` and `phase3-ram-linux`, and 
 | main (no RAM loader, UBI) | any | the ordinary decision of section 5.5; keys and flash are read only outside EL3, as before |
 | `ram-bringup` (no RAM loader, no UBI) | any | returns after the report |
 | RAM loader with fastboot | any | returns to fastboot, no key and no flash access |
+| fastboot and UBI, no RAM loader | | does not build |
 | RAM loader without fastboot | 3 | returns to the loader, no key and no flash access |
 | RAM loader without fastboot | not 3 | refused: stage `X`, then `bootcmd` is `reset`; no key and no flash access |
 
 - **The fastboot images do not refuse another exception level.** They report it as `opendot-el`, and their bytes had to stay the same.
+- **Fastboot with UBI needs the setting.** Before it existed, such a build returned to fastboot. Without the setting it would now start a slot, so the Makefile of the board stops it. A build with fastboot and without UBI is not affected: it has no slot to start and returns to fastboot as before. `tests/test_board_makefile.sh` runs this Makefile with every combination of the settings. The first version of the setting also refused fastboot without UBI, by mistake.
 - **No way into the ordinary start.** In a RAM loader without fastboot, `opendot_boot` returns a failure before it looks for a slot. The compiler drops the code behind it, so `od_fit_boot()` is not in the image.
 - **`diag.c`** is built for every RAM loader with UBI. The `getvar` and `oem` handlers stay fastboot only. A loader without fastboot gets `od_diag_dryrun()` instead, which checks the exception level first, runs the same code as `oem ab-dryrun`, and has the signature of the `dryrun` hook of the protocol core. The Makefile stops such a build when `MT8519_EL3_LINUX` or another setting that the dry run needs is missing.
 - **Memory map and handover** are those of `phase3-ram-linux`: the image is at `0x47000000`, 16 MiB at most. With fastboot the values come from `FASTBOOT_BUF_ADDR` and `FASTBOOT_BUF_SIZE`; without it they are constants in `cannoli.h`. With fastboot the start command is in `fastboot_bootcmd`, as before. Without it there is no command in the environment and no `opendot_fit_addr`: the loader calls `od_ram_start()` with the size of the checked image ([only the checked bytes start](web-loader-protocol.md#only-the-checked-bytes-start)).
