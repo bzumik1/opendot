@@ -550,6 +550,7 @@ for (const kind of KINDS) {
         await at(other)
         expect(await step(other, 'open')).toEqual({ ok: false, code: 'E_TAB', message: expect.stringMatching(/another tab/) })
         await page.close()
+        await expect.poll(() => other.evaluate(async () => (await navigator.locks.query()).held?.length), { timeout: 5000 }).toBe(0)
         await passed(other, 'open', 'read')
       })
 
