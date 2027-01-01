@@ -16,16 +16,20 @@ loader  OL1 SESSION ID ERR CODE CRC
 - `CRC` is the CRC-32 of zlib over everything before the last space, as 8 lower-case hex digits.
 - `SESSION` is 16 lower-case hex digits that the page picks at random for each connection.
 - Numbers are decimal without leading zeros. A SHA-256 is 64 lower-case hex digits. Base64 is the standard alphabet with padding, and only the canonical text is accepted.
-- A line that is too long, contains any other byte (also `\r`, 0x00 and 0x03) or has a wrong CRC is dropped up to its line feed, without an answer. So is a line with a good CRC whose first three fields are not `ol1`, a session and an ID, because there is nothing to answer to.
+- A line that is too long, contains any other byte (also `\r`, 0x00 and 0x03) or has a wrong CRC is dropped up to its line feed, without an answer. So is a line with a good CRC that does not begin with `ol1`, a session, an ID and the space after it, because there is nothing to answer to. An ID above 4294967295 is no ID, and a line that ends after the ID has no space there. With the space and nothing behind it the command is empty, which gets an answer.
 - Nothing is echoed, and no byte leaves the protocol. The page first sends 0x00 and a line feed, which ends any unfinished line.
 
 ## Sessions and repeated requests
 
 `HELLO` always has the ID 1, takes no arguments and opens the session it names. Its request is always 38 bytes long. Each following request has the next ID.
 
+The page has one request open at a time: it sends the next one only after the answer to the last. The loader keeps one answer, so a page that sent ahead could not get a lost one again. When no answer comes, the page sends the same line again. Both answers may then arrive, so the page ignores every answer whose ID or session is not that of the open request.
+
 The loader keeps the last request and its answer. The same line again gets the same answer and is not carried out twice. This also holds for errors. Another line with the same ID, an older ID or a jump gets `ERR ID`. A command of any other session gets `ERR SESSION`. These two refusals change nothing, and they do not replace the stored answer. Neither does `ERR ARGS` for a `HELLO` with arguments, which opens no session.
 
 A new session drops the stored answer and an unfinished image. It keeps a checked image, the state `failed` or `booting`, `boot`, `nand` and the result of `DRYRUN`. The core is never told that a cable was pulled, and does not need to know: a new `HELLO` always works. A `HELLO` line repeated after a later request gets `ERR ID`, so the page asks for a fresh state with a new session.
+
+The loader does not remember earlier sessions. A `HELLO` line of an older session that arrives late, for example from a queue on the way, therefore opens that session again and drops an unfinished image like any other. The page sees `ERR SESSION` for its next request and starts again with a new session. A checked image stays, and even a late `BOOT` of the older session could start only that one, because it names the hash.
 
 The largest ID is 4294967295. After it every new request of the session gets `ERR ID`, and the page opens a new session. A larger number is not an ID, so such a line is dropped without an answer.
 
