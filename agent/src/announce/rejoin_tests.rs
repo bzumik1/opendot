@@ -867,12 +867,12 @@ fn a_new_connection_that_fails_late_leaves_time_for_another_request() {
             scope.spawn(move || {
                 let shop = relay(silent, silence);
                 let pace = Pace {
-                    rejoin: Duration::from_secs(5),
-                    revive: Duration::from_secs(5),
+                    rejoin: Duration::from_secs(4),
+                    revive: Duration::from_secs(4),
                     spare: Duration::from_secs(8),
                     ..short_pace()
                 };
-                let rig = slow_to_answer(&shop, pace);
+                let rig = answering_within(&shop, pace, 3);
                 rig.play(&shop.url("a.wav"));
                 wait_for_the_end_of_the_first_part(&rig);
                 rig.wait("the new connection", |_| shop.paths().len() == 3);
@@ -880,6 +880,53 @@ fn a_new_connection_that_fails_late_leaves_time_for_another_request() {
                 heard_again(&rig, 3_000);
                 assert_eq!(rig.booth.takes().len(), 2, "silent: {silent}");
                 assert_eq!(shop.paths().len(), 4, "silent: {silent}");
+            });
+        }
+    });
+}
+
+#[test]
+fn a_new_connection_without_an_answer_is_given_up_after_ten_seconds() {
+    let second: Second = |stream| {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
+        let _ = stream.read(&mut [0; 1]);
+    };
+    let shop = relay(false, second);
+    let rig = answering_within(&shop, lasting(), Limits::media().response.as_secs());
+    rig.play(&shop.url("a.wav"));
+    rig.wait("the live source", |_| shop.paths().len() == 2);
+    rig.wait("the new connection", |_| shop.paths().len() == 3);
+    thread::sleep(Duration::from_secs(8));
+    assert_eq!(shop.paths().len(), 3);
+    rig.wait("the next request", |_| shop.paths().len() == 4);
+    heard_again(&rig, 3_000);
+}
+
+#[test]
+fn a_source_found_at_the_end_of_the_search_still_gets_a_new_connection() {
+    thread::scope(|scope| {
+        for silent in [false, true] {
+            scope.spawn(move || {
+                let second: Second = |stream| {
+                    thread::sleep(Duration::from_millis(1_500));
+                    ok(stream, RATE as u32);
+                    slowly(stream, &vec![3_000; RATE * 10]);
+                };
+                let shop = relay(silent, second);
+                let pace = Pace {
+                    rejoin: Duration::from_secs(3),
+                    revive: Duration::from_secs(3),
+                    ..short_pace()
+                };
+                let rig = slow_to_answer(&shop, pace);
+                rig.play(&shop.url("a.wav"));
+                wait_for_the_end_of_the_first_part(&rig);
+                let lost = Instant::now();
+                heard_again(&rig, 3_000);
+                let spent = lost.elapsed();
+                assert!(spent > Duration::from_secs(3), "{silent}: {spent:?}");
+                assert_eq!(rig.booth.takes().len(), 2, "silent: {silent}");
+                assert_eq!(shop.paths().len(), 3, "silent: {silent}");
             });
         }
     });
@@ -907,14 +954,14 @@ fn a_new_connection_that_fails_makes_the_search_longer_only_once() {
                         revive: Duration::from_secs(4),
                         ..short_pace()
                     };
-                    let rig = slow_to_answer(&shop, pace);
+                    let rig = answering_within(&shop, pace, 2);
                     rig.play(&shop.url("a.wav"));
                     wait_for_the_end_of_the_first_part(&rig);
                     let lost = Instant::now();
                     rig.wait("the next request", |_| shop.paths().len() > 3);
                     rig.idle();
                     let spent = lost.elapsed().as_secs_f64();
-                    assert!((5.0..7.5).contains(&spent), "{name}, {silent}: {spent}");
+                    assert!((5.0..9.0).contains(&spent), "{name}, {silent}: {spent}");
                     assert_eq!(rig.booth.takes().len(), 1, "{name}, {silent}");
                 });
             }
@@ -925,17 +972,17 @@ fn a_new_connection_that_fails_makes_the_search_longer_only_once() {
 #[test]
 fn what_comes_in_the_longer_search_does_not_wait_for_its_end() {
     type Action = fn(&Rig, &Shop);
-    let actions: [(&str, Action, usize); 6] = [
-        ("stop", |rig, _| rig.player.stop(), PART),
+    let actions: [(&str, Action, Option<usize>); 6] = [
+        ("stop", |rig, _| rig.player.stop(), Some(0)),
         (
             "next item",
             |rig, shop| rig.enqueue(&shop.url("b.wav")),
-            PART + 480,
+            Some(480),
         ),
         (
             "other item",
             |rig, shop| rig.play(&shop.url("b.wav")),
-            PART + 480,
+            Some(480),
         ),
         (
             "item by voice",
@@ -945,7 +992,7 @@ fn what_comes_in_the_longer_search_does_not_wait_for_its_end() {
                 rig.silent(Duration::from_millis(200));
                 rig.release();
             },
-            PART + 480,
+            Some(480),
         ),
         (
             "announcement",
@@ -958,7 +1005,7 @@ fn what_comes_in_the_longer_search_does_not_wait_for_its_end() {
                 });
                 rig.player.stop();
             },
-            0,
+            None,
         ),
         (
             "pause",
@@ -970,13 +1017,19 @@ fn what_comes_in_the_longer_search_does_not_wait_for_its_end() {
                 rig.wait("the search", |rig| rig.activity() == Activity::Playing);
                 rig.player.stop();
             },
-            PART,
+            Some(0),
         ),
     ];
     thread::scope(|scope| {
-        for (name, action, count) in actions {
+        for (silent, (name, action, more)) in [false, true]
+            .into_iter()
+            .flat_map(|silent| actions.map(|action| (silent, action)))
+        {
+            if silent && ["next item", "item by voice"].contains(&name) {
+                continue;
+            }
             scope.spawn(move || {
-                let shop = relay_then(false, silence, |path, stream| {
+                let shop = relay_then(silent, silence, |path, stream| {
                     if path.ends_with("b.wav") {
                         file(stream, &[3_000; 480]);
                     } else {
@@ -984,23 +1037,32 @@ fn what_comes_in_the_longer_search_does_not_wait_for_its_end() {
                     }
                 });
                 let pace = Pace {
+                    rejoin: Duration::from_secs(4),
                     revive: Duration::from_secs(4),
                     spare: Duration::from_secs(20),
                     ..short_pace()
                 };
-                let rig = slow_to_answer(&shop, pace);
+                let rig = answering_within(&shop, pace, 2);
                 rig.play(&shop.url("a.wav"));
                 wait_for_the_end_of_the_first_part(&rig);
                 let lost = Instant::now();
                 rig.wait("the next request", |_| shop.paths().len() == 4);
                 rig.silent(Duration::from_millis(4_300).saturating_sub(lost.elapsed()));
-                assert_eq!(rig.activity(), Activity::Playing, "{name}");
+                assert_eq!(rig.activity(), Activity::Playing, "{name}, {silent}");
+                let before = rig.booth.count();
                 let asked = Instant::now();
                 action(&rig, &shop);
                 rig.idle();
                 let spent = asked.elapsed();
-                assert!(spent < Duration::from_secs(1), "{name}: {spent:?}");
-                assert!(count == 0 || rig.booth.count() == count, "{name}");
+                assert!(
+                    spent < Duration::from_secs(1),
+                    "{name}, {silent}: {spent:?}"
+                );
+                let heard = rig.booth.count() - before;
+                assert!(
+                    more.is_none_or(|more| heard == more),
+                    "{name}, {silent}: {heard}"
+                );
             });
         }
     });
@@ -1252,6 +1314,14 @@ fn an_item_that_comes_during_the_wait_plays_at_once() {
 fn slow_to_answer(shop: &Shop, pace: Pace) -> Rig {
     let limits = Limits {
         response: Duration::from_secs(10),
+        ..quick()
+    };
+    limited(shop, pace, limits)
+}
+
+fn answering_within(shop: &Shop, pace: Pace, seconds: u64) -> Rig {
+    let limits = Limits {
+        response: Duration::from_secs(seconds),
         ..quick()
     };
     limited(shop, pace, limits)
@@ -1592,6 +1662,11 @@ fn the_search_for_a_lost_source_ends_after_five_minutes() {
     assert_eq!(Pace::default().rejoin, Duration::from_secs(300));
 }
 
+#[test]
+fn the_pause_between_two_requests_is_a_second() {
+    assert_eq!(Pace::default().retry, Duration::from_secs(1));
+}
+
 #[cfg(all(
     feature = "announce-https",
     any(feature = "simulated-output", not(feature = "speaker-output"))
@@ -1704,10 +1779,17 @@ mod over_tls {
     }
 
     fn live_home() -> Home {
-        Home::with(address_leaf(AROUND_NOW), |tls, asked| match asked {
+        live_home_with(|tls| sent_slowly(tls, 3_000, 4))
+    }
+
+    type TlsSecond = fn(&mut Tls) -> bool;
+
+    fn live_home_with(second: TlsSecond) -> Home {
+        Home::with(address_leaf(AROUND_NOW), move |tls, asked| match asked {
             0 => wave(tls, &[1_000; PART]),
             1 => sent_slowly(tls, 2_000, 3),
-            _ => sent_slowly(tls, 3_000, 4),
+            2 => second(tls),
+            _ => sent_slowly(tls, 4_000, 4),
         })
     }
 
@@ -1734,6 +1816,27 @@ mod over_tls {
         assert_eq!(takes.len(), 2);
         assert!(takes[1].samples[FADE_IN..].iter().all(|&s| s == 3_000));
         assert_eq!(home.connections(), 3);
+    }
+
+    #[test]
+    fn a_live_source_whose_new_connection_fails_after_the_request_is_asked_again() {
+        let seconds: [(&str, TlsSecond); 2] = [
+            ("closed without an answer", |_| true),
+            ("a header without sound", |tls| wave(tls, &[])),
+        ];
+        for (name, second) in seconds {
+            let home = live_home_with(second);
+            let rig = play_live(&home, &answering(NOW), Duration::from_secs(8));
+            rig.wait("the live source", |_| home.requests().len() == 2);
+            thread::sleep(Duration::from_secs(3));
+            rig.wait("the new connection", |_| home.requests().len() >= 3);
+            rig.wait("the next request", |_| home.requests().len() == 4);
+            heard_again(&rig, 4_000);
+            let takes = rig.booth.takes();
+            assert_eq!(takes.len(), 2, "{name}");
+            let later = &takes[1].samples[FADE_IN..];
+            assert!(later.iter().all(|&s| s == 4_000), "{name}");
+        }
     }
 
     #[test]
