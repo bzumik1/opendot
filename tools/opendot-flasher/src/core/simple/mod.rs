@@ -2,6 +2,7 @@ mod backup;
 mod install;
 pub mod journal;
 pub mod outside;
+mod reread;
 mod restore;
 mod start;
 
@@ -103,6 +104,7 @@ struct Core {
     absent: bool,
     judged: bool,
     certain: bool,
+    compared: Option<String>,
     bar: (u32, u32),
     restored: u32,
     loading: Option<JoinHandle<()>>,
@@ -289,6 +291,7 @@ impl SimpleEngine {
             absent: false,
             judged: false,
             certain: false,
+            compared: None,
             bar: (0, 0),
             restored: 0,
             loading: None,

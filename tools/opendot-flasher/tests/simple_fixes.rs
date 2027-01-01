@@ -194,6 +194,7 @@ fn started_the_factory_system_again(second: SecondState) -> (Bench, Screen) {
     };
     assert_eq!(bench.journal().second.state, second);
     bench.world().running = None;
+    bench.change_volume("cache", b"used by the original software");
     bench.edit_journal(|state| state.nand_start = true);
     let engine = bench.engine();
     go(&engine, Go::Retry).unwrap();

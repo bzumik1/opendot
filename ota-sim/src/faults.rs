@@ -1,4 +1,4 @@
-use std::fs;
+use std::fs::{self, File};
 use std::io;
 use std::path::Path;
 
@@ -43,7 +43,32 @@ pub enum Loss {
     Reply,
 }
 
+fn hold(path: &Path) -> io::Result<File> {
+    let dir = File::open(path.parent().ok_or_else(bad)?)?;
+    dir.lock()?;
+    Ok(dir)
+}
+
+fn replace(path: &Path, text: &str) -> io::Result<()> {
+    let staged = path.with_extension("new");
+    fs::write(&staged, text)?;
+    fs::rename(&staged, path)
+}
+
+pub fn arm(path: &Path, text: &str) -> io::Result<()> {
+    let _held = hold(path)?;
+    replace(path, text)
+}
+
+pub fn disarm(path: &Path) -> io::Result<()> {
+    let _held = hold(path)?;
+    fs::remove_file(path)
+}
+
 pub fn loss(path: &Path, op: &str) -> Loss {
+    let Ok(_held) = hold(path) else {
+        return Loss::Nothing;
+    };
     let Ok(text) = fs::read_to_string(path) else {
         return Loss::Nothing;
     };
@@ -55,7 +80,7 @@ pub fn loss(path: &Path, op: &str) -> Loss {
     if count == 0 || (on != op && on != "any") {
         return Loss::Nothing;
     }
-    if fs::write(path, format!("{kind} {on} {}", count - 1)).is_err() {
+    if replace(path, &format!("{kind} {on} {}", count - 1)).is_err() {
         return Loss::Nothing;
     }
     match kind {
@@ -149,9 +174,10 @@ pub fn under<T>(
             .iter()
             .map(|l| format!("{} {} {} {}\n", l.on, l.times, l.op, l.name))
             .collect();
-        let staged = path.with_extension("new");
-        fs::write(&staged, left)?;
-        fs::rename(&staged, &path)?;
+        let _held = hold(&path)?;
+        if read(&path)? == text {
+            replace(&path, &left)?;
+        }
     }
     Ok(result)
 }

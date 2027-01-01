@@ -4,11 +4,21 @@ import { describe, expect, test } from 'vitest'
 import { expectedAt, plan, rollbackOrder, stepAt, stepIndex, stepsFor, writesOf } from '../../src/core/plan'
 
 const FORBIDDEN = /^(tee\d|idme_nand|persist|misc|mcupm_|scp_)/
+const KNOWN_GAPS = ['Damaged volume header', 'Unseen start', 'Old kit image']
 const BEFORE = ['backup', 'extract', 'copy', 'package', 'keys']
 
 const writes = plan.forward.map((step, index) => ({ step, index })).filter(({ step }) => step.kind === 'write')
 
 describe('the plan', () => {
+  test('no release key is added while a known gap is open, and the docs name every one', () => {
+    const docs = readFileSync(new URL('../../../docs/web-flasher.md', import.meta.url), 'utf8')
+    const part = docs.split('\nKnown gaps. ')[1]?.split('\n###')[0]
+    expect(part, 'the docs have a list of the known gaps').toBeDefined()
+    const lines = (part as string).split('\n').slice(1).filter((line) => line.trim() !== '')
+    expect(lines.map((line) => /^- \*\*(.+?)\.\*\* /.exec(line)?.[1] ?? line)).toEqual(KNOWN_GAPS)
+    if (KNOWN_GAPS.length > 0) expect(plan.releaseKeys, `close first: ${KNOWN_GAPS.join(', ')}`).toEqual([])
+  })
+
   test('ids are unique and the order of kinds is sane', () => {
     const ids = plan.forward.map((step) => step.id)
     expect(new Set(ids).size).toBe(ids.length)

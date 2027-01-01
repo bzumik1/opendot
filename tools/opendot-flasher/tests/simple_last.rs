@@ -303,17 +303,45 @@ fn a_different_first_backup_does_not_replace_the_saved_one() {
 }
 
 #[test]
-fn the_probe_of_the_settings_differs_from_the_own_address_in_one_digit() {
+fn the_settings_are_sent_and_written_only_after_a_check_that_only_reads() {
     let bench = Bench::at(Phase::Access);
     let own = fs::read(bench.session.join("unit/access/wlan-mac")).unwrap();
-    let mut probe = own.clone();
-    let digit = probe.iter_mut().rev().find(|byte| byte.is_ascii_hexdigit());
-    let digit = digit.unwrap();
-    *digit = if *digit == b'0' { b'1' } else { b'0' };
     let engine = bench.engine();
     let _ = go(&engine, Go::Retry);
-    let upload = format!("put access/wlan-mac 0 {} {}", probe.len(), sha(&probe));
-    assert!(bench.sent().contains(&upload));
+    let sent = bench.sent();
+    let check = sent.find("flash access check").unwrap();
+    let upload = sent.find("put access/").unwrap();
+    let write = sent.find("flash access /").unwrap();
+    assert!(check < upload && upload < write);
+    assert!(!sent.contains("flash access undo"));
+    let address = format!("put access/wlan-mac 0 {} {}", own.len(), sha(&own));
+    assert_eq!(sent.matches(&address).count(), 1);
+    assert_eq!(sent.matches("put access/wlan-mac").count(), 1);
+}
+
+#[test]
+fn a_refused_check_of_the_settings_sends_and_writes_nothing() {
+    for name in ["opendot", "techo5-linux", "techo5-linux.new"] {
+        let bench = Bench::at(Phase::Access);
+        let held = bench.base.join("userdata").join(name);
+        fs::create_dir(&held).unwrap();
+        fs::write(held.join("left"), b"left by another program").unwrap();
+        let engine = bench.engine();
+        assert_eq!(code(go(&engine, Go::Retry)), "E_DEVICE", "{name}");
+        let sent = bench.sent();
+        assert!(sent.contains("flash access check"), "{name}");
+        for refused in [
+            "put access/",
+            "flash access /",
+            "flash access undo",
+            "flash provision",
+        ] {
+            assert!(!sent.contains(refused), "{name}: {refused}");
+        }
+        assert!(!bench.journal().written, "{name}");
+        let left = fs::read(held.join("left")).unwrap();
+        assert_eq!(left, b"left by another program");
+    }
 }
 
 #[test]
