@@ -42,6 +42,7 @@ const rig = async (options: EchoOptions = {}, allowed: 'all' | 'none' = 'all') =
     arrived.push(event.target as SerialPort)
     wake()
   })
+  await serial.getPorts()
 
   const next = async (wanted: SerialPortInfo): Promise<Port> => {
     while (arrived.length === 0) await new Promise<void>((resolve) => (wake = resolve))
