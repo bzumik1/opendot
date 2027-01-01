@@ -299,7 +299,7 @@
     },
     "unnamed": {
       "text": "V paměti Echa jsou data, která program neumí k ničemu přiřadit. Může to být část původního softwaru, která by v záloze chyběla, a proto OpenDot na tohle Echo tímhle programem nejde nainstalovat.",
-      "next": "Nepomůže zkusit to znovu ani nechat Echo normálně spustit. Odpojte napájení i USB kabel, potom napájení znovu zapojte a používejte Echo jako dřív. Zálohu si nechte."
+      "next": "Zkusit to znovu nebo nechat Echo normálně spustit nejspíš nepomůže. Odpojte napájení i USB kabel, potom napájení znovu zapojte a používejte Echo jako dřív. Zálohu si nechte."
     },
     "retry": {
       "next": "Zkontrolujte oba kabely a napájení nechte připojené.",
@@ -422,7 +422,7 @@
     },
     "other": {
       "q": "Echo má jiný software",
-      "a": "OpenDot s ním nebyl vyzkoušený, takže tam nejde nainstalovat. Jen pokud obrazovka píše, že se nic nezměnilo: odpojte napájení i USB kabel, potom napájení znovu zapojte a používejte Echo jako dřív. Zálohu si nechte. Pokud se s touhle zprávou zastavil návrat původního softwaru, tenhle program ho vrátit nedokáže. Oba kabely nechte připojené, zálohu si nechte a požádejte o pomoc s OpenDot."
+      "a": "OpenDot s ním nebyl vyzkoušený, takže tam nejde nainstalovat. Jen pokud obrazovka píše, že se nic nezměnilo: odpojte napájení i USB kabel, potom napájení znovu zapojte a používejte Echo jako dřív. Zálohu si nechte. Pokud to obrazovka nepíše, program už mohl do Echa zapisovat: oba kabely nechte připojené, zálohu si nechte a požádejte o pomoc s OpenDot. Pokud se s touhle zprávou zastavil návrat původního softwaru, tenhle program ho vrátit nedokáže. Pokud se s ní zastavila instalace, může program odmítnout i návrat."
     },
     "unverified": {
       "q": "Nejde ověřit, že se OpenDot spustil",
@@ -438,7 +438,7 @@
     },
     "unnamed": {
       "q": "V paměti Echa jsou data, která nejde přiřadit",
-      "a": "Značka v paměti Echa, která říká, k čemu kus dat patří, je poškozená. Ten kus může být nedůležitý, ale taky to může být část původního softwaru. Program to nepozná a bez úplné zálohy by neexistovala bezpečná cesta zpátky. Proto nic nezapsal a OpenDot na tohle Echo tímhle programem nejde nainstalovat. Nepomůže zkusit to znovu ani nechat Echo normálně spustit. Odpojte napájení i USB kabel, potom napájení znovu zapojte a používejte Echo jako dřív. Zálohu si nechte."
+      "a": "Značka v paměti Echa, která říká, k čemu kus dat patří, je poškozená. Ten kus může být nedůležitý, ale taky to může být část původního softwaru. Program to nepozná a bez úplné zálohy by neexistovala bezpečná cesta zpátky. Proto z OpenDot nic nezapsal a OpenDot na tohle Echo tímhle programem nejde nainstalovat. Zkusit to znovu nebo nechat Echo normálně spustit nejspíš nepomůže. Odpojte napájení i USB kabel, potom napájení znovu zapojte a používejte Echo jako dřív. Zálohu si nechte."
     },
     "stop": {
       "q": "Program se zastavil a nenabízí další krok",

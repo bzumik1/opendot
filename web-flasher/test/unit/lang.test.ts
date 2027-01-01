@@ -167,7 +167,7 @@ describe('stops and results', () => {
     })
   }
 
-  for (const checks of [['flash'], ['flash', 'idme_nand'], ['boot_a']]) {
+  for (const checks of [['flash'], ['flash', 'idme_nand'], ['boot_a'], ['unread-block']]) {
     test(`another uncertain backup keeps its advice (${checks.join(', ')})`, () => {
       expect(stopView({ ...problem('E_BACKUP', checks), kind: 'retry' })).toMatchObject({ next: 'stopped.uncertain.next', action: 'retry', entry: null })
     })
@@ -175,11 +175,13 @@ describe('stops and results', () => {
 
   test('no text promises a return that the program can refuse', () => {
     const refusal: Record<string, RegExp> = { en: /it stops|refuses|cannot bring it back/, cs: /zastaví se|odmítne|vrátit nedokáže/ }
+    const written: Record<string, RegExp> = { en: /already have written.*both cables connected/, cs: /už mohl do Echa zapisovat.*oba kabely nechte připojené/ }
     const promise: Record<string, RegExp> = { en: /restore|original software/i, cs: /obnov|původní/i }
     expect(Object.keys(refusal).sort()).toEqual(Object.keys(languages).sort())
     for (const name of Object.keys(languages)) {
       for (const key of ['restore.text', 'help.back.a', 'help.other.a']) expect(translate(name, key), `${name} ${key}`).toMatch(refusal[name] as RegExp)
       expect(translate(name, 'plug.why.backed-up'), name).not.toMatch(promise[name] as RegExp)
+      expect(translate(name, 'help.other.a'), name).toMatch(written[name] as RegExp)
     }
     expect(stopView(problem('E_DEVICE', ['misc']), true)).toMatchObject({ title: 'stopped.back', action: 'help', entry: 'other' })
   })

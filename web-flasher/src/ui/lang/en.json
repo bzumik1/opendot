@@ -299,7 +299,7 @@
     },
     "unnamed": {
       "text": "The memory of the Echo holds data that the program cannot assign to anything. It may be a part of the original software that the backup would miss, so OpenDot cannot be installed on this Echo with this program.",
-      "next": "Neither trying again nor starting the Echo normally solves this. Unplug the power and the USB cable, then plug the power in and use the Echo as before. Keep the backup."
+      "next": "Trying again or starting the Echo normally will probably not solve this. Unplug the power and the USB cable, then plug the power in and use the Echo as before. Keep the backup."
     },
     "retry": {
       "next": "Check both cables and leave the power connected.",
@@ -422,7 +422,7 @@
     },
     "other": {
       "q": "The Echo has different software",
-      "a": "OpenDot was not tried with it, so it cannot be installed there. Only if the screen says that nothing was changed: unplug the power and the USB cable, then plug the power in and use the Echo as before. Keep the backup. If the return of the original software stopped with this message, this program cannot bring it back. Leave both cables connected, keep the backup and ask for help with OpenDot."
+      "a": "OpenDot was not tried with it, so it cannot be installed there. Only if the screen says that nothing was changed: unplug the power and the USB cable, then plug the power in and use the Echo as before. Keep the backup. If the screen does not say so, the program may already have written to the Echo: leave both cables connected, keep the backup and ask for help with OpenDot. If the return of the original software stopped with this message, this program cannot bring it back. If the installation stopped with it, the program may refuse the return too."
     },
     "unverified": {
       "q": "What if the start of OpenDot could not be verified?",
@@ -438,7 +438,7 @@
     },
     "unnamed": {
       "q": "The memory of the Echo holds data that nobody can assign",
-      "a": "A mark in the memory of the Echo that says what a piece of data belongs to is damaged. The piece may be unimportant, or it may be a part of the original software. The program cannot tell, and without a complete backup there would be no safe way back. So it wrote nothing and OpenDot cannot be installed on this Echo with this program. Neither trying again nor starting the Echo normally solves this. Unplug the power and the USB cable, then plug the power in and use the Echo as before. Keep the backup."
+      "a": "A mark in the memory of the Echo that says what a piece of data belongs to is damaged. The piece may be unimportant, or it may be a part of the original software. The program cannot tell, and without a complete backup there would be no safe way back. So it wrote no part of OpenDot, and OpenDot cannot be installed on this Echo with this program. Trying again or starting the Echo normally will probably not solve this. Unplug the power and the USB cable, then plug the power in and use the Echo as before. Keep the backup."
     },
     "stop": {
       "q": "The program stopped and offers no next step",

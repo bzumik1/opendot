@@ -147,6 +147,14 @@ pub fn begun(flash: &mut [u8], id: u32) {
     copy_unnamed(flash, id, RAW_PAGE);
 }
 
+pub fn interrupted(flash: &mut [u8], id: u32, counted: bool) -> usize {
+    let start = copy_unnamed(flash, id, RAW_PEB);
+    if !counted {
+        flash[start + 60] ^= 1;
+    }
+    start / RAW_PEB
+}
+
 pub fn discarded(flash: &mut [u8], id: u32) {
     let start = copy_unnamed(flash, id, RAW_PEB);
     flash[start + 60] ^= 1;

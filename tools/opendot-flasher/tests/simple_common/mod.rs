@@ -357,6 +357,7 @@ pub struct World {
     pub returns: Vec<usize>,
     pub failed: Vec<usize>,
     pub blind: bool,
+    pub changes: Option<(usize, &'static str)>,
     pub loader: bool,
 }
 
@@ -680,6 +681,14 @@ impl Hardware for Echo {
         let call = self.world.lock().unwrap().bl2_calls;
         if self.unseen_start(|world| &mut world.failed, call) {
             power(&self.base);
+        }
+        if let Some((at, name)) = self.world.lock().unwrap().changes
+            && at == call
+        {
+            let volume = self.base.join("vol").join(name);
+            let mut data = fs::read(&volume).unwrap();
+            data[0] ^= 1;
+            fs::write(volume, data).unwrap();
         }
         if missed {
             return Err(Stop::new("E_BL2", "not seen"));

@@ -2,7 +2,8 @@ mod copies;
 mod simple_common;
 
 use copies::{
-    Change, Kind, RAW_PEB, TABLE, begun, copy, discarded, position, readdress, stale_table, unname,
+    Change, Kind, RAW_PEB, TABLE, begun, copy, discarded, interrupted, position, readdress,
+    stale_table, unname,
 };
 use opendot_flasher::core::backup::{ecc_offsets, part_path, read_manifest, ubi_source};
 use opendot_flasher::core::bytes::{be32, sha};
@@ -24,6 +25,7 @@ enum Plant {
     Unnamed(&'static str),
     Begun(&'static str),
     Discarded(&'static str),
+    Interrupted(&'static str, bool),
     Unreadable(&'static str),
     Readdressed(&'static str),
     StaleTable,
@@ -41,6 +43,7 @@ fn read_with(plants: &'static [Plant]) -> (Bench, Arc<SimpleEngine>, Outcome<Opt
     let path = bench.base.join("root/dev/mtd7");
     let faults = bench.base.join("faults.json");
     let peb = plan_peb(&bench);
+    let page = bench.plan.limits.page;
     let done = AtomicBool::new(false);
     let mut setup = bench.setup();
     let inner = setup.observer.take().unwrap();
@@ -57,6 +60,11 @@ fn read_with(plants: &'static [Plant]) -> (Bench, Arc<SimpleEngine>, Outcome<Opt
                     Plant::Unnamed(name) => unname(&mut flash, id(name)),
                     Plant::Begun(name) => begun(&mut flash, id(name)),
                     Plant::Discarded(name) => discarded(&mut flash, id(name)),
+                    Plant::Interrupted(name, counted) => {
+                        let at = interrupted(&mut flash, id(name), counted) * peb;
+                        let last = at + peb - page;
+                        fs::write(&faults, format!("{{\"ecc\":[[7,{at}],[7,{last}]]}}")).unwrap();
+                    }
                     Plant::Unreadable(name) => {
                         let at = position(&flash, id(name)) * peb;
                         fs::write(&faults, format!("{{\"ecc\":[[7,{at}]]}}")).unwrap();
@@ -92,6 +100,17 @@ fn plant_again(bench: &Bench, name: &str) {
     let mut flash = fs::read(&path).unwrap();
     copy(&mut flash, id, Kind::DamagedHeader, Change::LastByte);
     fs::write(&path, flash).unwrap();
+}
+
+fn erased_by_the_echo(bench: &Bench) {
+    let faults = bench.base.join("faults.json");
+    let list: serde_json::Value = serde_json::from_slice(&fs::read(&faults).unwrap()).unwrap();
+    let at = list["ecc"][0][1].as_u64().unwrap() as usize / plan_peb(bench) * RAW_PEB;
+    let path = bench.base.join("root/dev/mtd7");
+    let mut flash = fs::read(&path).unwrap();
+    flash[at..at + RAW_PEB].fill(0xff);
+    fs::write(&path, flash).unwrap();
+    fs::write(&faults, "{}").unwrap();
 }
 
 fn waits_for_a_new_backup(bench: &Bench, engine: &SimpleEngine, check: &str) {
@@ -264,13 +283,41 @@ fn an_older_part_is_not_saved_for_a_newer_one_without_its_volume_header() {
 
 #[test]
 fn a_saved_part_with_an_unreadable_first_page_is_not_saved_as_empty() {
-    refused_for_good(
+    refused(
         &[
             Plant::Unreadable("boot_a"),
             Plant::DamagedOnly("boot_a"),
             Plant::Unnamed("boot_a"),
         ],
-        &["unnamed-data"],
+        "unread-block",
+    );
+}
+
+#[test]
+fn a_block_whose_erasing_was_interrupted_leads_to_a_normal_start_and_a_new_backup() {
+    const COUNTED: &[Plant] = &[Plant::Interrupted("boot_a", true)];
+    const DAMAGED: &[Plant] = &[Plant::Interrupted("boot_a", false)];
+    for plants in [COUNTED, DAMAGED] {
+        let (bench, engine, result) = read_with(plants);
+        assert_eq!(code(result), "E_BACKUP");
+        waits_for_a_new_backup(&bench, &engine, "unread-block");
+        assert_eq!(code(go(&engine, Go::Retry)), "E_BACKUP");
+        waits_for_a_new_backup(&bench, &engine, "unread-block");
+        erased_by_the_echo(&bench);
+        bench.started_normally();
+        go(&engine, Go::Retry).unwrap();
+        saved_from_a_new_dump(&bench, &engine);
+    }
+}
+
+#[test]
+fn data_without_a_volume_header_outweighs_an_interrupted_erasing() {
+    refused_for_good(
+        &[
+            Plant::Interrupted("boot_a", true),
+            Plant::Unnamed("system_a"),
+        ],
+        &["unnamed-data", "unread-block"],
     );
 }
 

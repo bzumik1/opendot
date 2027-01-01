@@ -241,7 +241,7 @@ describe('a backup that is not certain', () => {
     bench.faults({ ecc: [[plan.device.ubiMtd, held * plan.limits.peb]] })
     bench.strike([])
     const engine = await bench.engine()
-    await expect(bench.drive(engine)).rejects.toMatchObject(unnamed)
+    await expect(bench.drive(engine)).rejects.toMatchObject(refusal('unread-block'))
     expect(bench.struck('flash attach')).toBe(0)
   })
 

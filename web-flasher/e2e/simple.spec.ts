@@ -179,16 +179,18 @@ test('a stop shows one sentence and one next action', async ({ page }) => {
 })
 
 for (const [language, text] of [['en', en], ['cs', cs]] as const) {
-  test(`an uncertain backup says how to make a new one (${language})`, async ({ page }) => {
-    const mock = await mockCompanion(page, state({ screen: 'stopped', stage: 3, problem: stop('E_BACKUP', 'retry', ['boot_a']) }), { lang: language })
-    await mock.open()
-    await look(page, text.stopped.title, 1)
-    await expect(page.locator('main .notice')).toHaveText(`${text.stopped.uncertain.text} ${text.stopped.unchanged}`)
-    await expect(page.locator('main').getByText(text.stopped.uncertain.next)).toBeVisible()
-    await expect(page.getByText(text.stopped.retry.next)).toHaveCount(0)
-    await press(page, text.stopped.retry.button)
-    expect(goes(mock.actions)).toContainEqual({ go: 'retry' })
-  })
+  for (const check of ['boot_a', 'unread-block']) {
+    test(`an uncertain backup says how to make a new one (${language}, ${check})`, async ({ page }) => {
+      const mock = await mockCompanion(page, state({ screen: 'stopped', stage: 3, problem: stop('E_BACKUP', 'retry', [check]) }), { lang: language })
+      await mock.open()
+      await look(page, text.stopped.title, 1)
+      await expect(page.locator('main .notice')).toHaveText(`${text.stopped.uncertain.text} ${text.stopped.unchanged}`)
+      await expect(page.locator('main').getByText(text.stopped.uncertain.next)).toBeVisible()
+      await expect(page.getByText(text.stopped.retry.next)).toHaveCount(0)
+      await press(page, text.stopped.retry.button)
+      expect(goes(mock.actions)).toContainEqual({ go: 'retry' })
+    })
+  }
 }
 
 for (const [language, text] of [['en', en], ['cs', cs]] as const) {

@@ -480,7 +480,7 @@ impl Core {
         }
     }
 
-    fn may_have_started(&mut self) -> Outcome<()> {
+    pub(super) fn may_have_started(&mut self) -> Outcome<()> {
         if self.journal.dump == 0 || self.journal.nand_start {
             return Ok(());
         }
@@ -489,10 +489,14 @@ impl Core {
     }
 
     pub(super) fn count_windows(&mut self, watch: &dyn Watch) -> Outcome<()> {
-        if watch.windows() == Some(1) {
-            return Ok(());
+        match watch.windows() {
+            Some(1) => Ok(()),
+            Some(0) | None if self.volumes_done() => {
+                self.unwatched = true;
+                Ok(())
+            }
+            _ => self.may_have_started(),
         }
-        self.may_have_started()
     }
 
     fn missed(&mut self, stop: Stop) -> Stop {

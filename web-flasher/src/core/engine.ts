@@ -46,7 +46,7 @@ const certain = async (source: RawSource, map: UbiMap, ecc: number[]): Promise<v
   if (volumes.length === 0) return
   const names = volumes.join(', ')
   if (volumes.includes(UNNAMED)) {
-    throw new Stop('E_UNCERTAIN', `The backup is not certain (${names}): the flash holds data, and nothing shows to which volume it belongs. Nothing is written. Neither a new backup nor a normal start of the Echo solves this.`)
+    throw new Stop('E_UNCERTAIN', `The backup is not certain (${names}): the flash holds data, and nothing shows to which volume it belongs. Nothing is written. A new backup or a normal start of the Echo will probably not solve this.`)
   }
   throw new Stop('E_UNCERTAIN', `It is not certain what ${names} holds: the backup has a damaged or doubled block there. Nothing is written. Letting the Echo start normally once may help. Then begin again in a new session folder.`)
 }

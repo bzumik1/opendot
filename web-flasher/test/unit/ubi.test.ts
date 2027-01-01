@@ -232,24 +232,26 @@ describe('the copy that the Echo may read', () => {
     const wiped = used().fill(0xff, 0, page)
     const bad = { badHeader: true }
     const free = peb(7, null, at)
-    const cases: [string, Uint8Array, number[], boolean][] = [
-      ['whole', used(), [], false],
-      ['volume header', used(bad), [], true],
-      ['begun', begun, [], false],
-      ['begun, unread header', begun, [header], false],
-      ['begun, unread data', begun, [last], true],
-      ['unread data', used(bad), [second], true],
-      ['erase header', used({}, true), [], false],
-      ['both', used(bad, true), [], false],
-      ['both, unread', used(bad, true), [header], true],
-      ['no volume header', unnamed, [], false],
-      ['no header, unread', unnamed, [header], true],
-      ['free', free, [], false],
-      ['free, unread', free, [header], false],
-      ['read as blank', wiped, [header], true],
-      ['another block', used(), [header - page, header + size], false],
+    const cases: [string, Uint8Array, number[], string[]][] = [
+      ['whole', used(), [], []],
+      ['volume header', used(bad), [], ['unnamed-data']],
+      ['begun', begun, [], []],
+      ['begun, unread header', begun, [header], []],
+      ['begun, unread data', begun, [last], ['unread-block']],
+      ['unread data', used(bad), [second], ['unread-block']],
+      ['erase header', used({}, true), [], []],
+      ['both', used(bad, true), [], []],
+      ['both, unread', used(bad, true), [header], ['unread-block']],
+      ['no volume header', unnamed, [], []],
+      ['no header, unread', unnamed, [header], ['unnamed-data']],
+      ['free', free, [], []],
+      ['free, unread', free, [header], []],
+      ['read as blank', wiped, [header], ['unread-block']],
+      ['another block', used(), [header - page, header + size], []],
+      ['unread header', used(bad), [header], ['unnamed-data']],
+      ['unread block', used(bad), [header, last], ['unread-block']],
     ]
-    for (const [name, data, ecc, uncertain] of cases) expect(await found([data], [], ecc), name).toEqual(uncertain ? ['unnamed-data'] : [])
+    for (const [name, data, ecc, names] of cases) expect(await found([data], [], ecc), name).toEqual(names)
   })
 
   test('data without a volume header is told together with a contested volume', async () => {

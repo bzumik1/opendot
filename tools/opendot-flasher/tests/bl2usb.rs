@@ -4,7 +4,7 @@ use opendot_flasher::api::{Hardware, Outcome, Port, Stop, UsbPipe};
 use opendot_flasher::core::bl2usb::{self, RamImage, Started};
 use opendot_flasher::core::bytes::sha;
 use opendot_flasher::core::stop::is_link;
-use opendot_flasher::hardware::{ACCESS_HINT, bl2, serial};
+use opendot_flasher::hardware::{ACCESS_HINT, SystemHardware, bl2, serial};
 use server::Temp;
 use std::collections::VecDeque;
 use std::io;
@@ -637,6 +637,11 @@ fn a_watch_looks_by_itself_until_it_is_dropped() {
     let last = looks.load(Ordering::SeqCst);
     std::thread::sleep(SECOND);
     assert_eq!(looks.load(Ordering::SeqCst), last);
+}
+
+#[test]
+fn the_real_hardware_watches_usb() {
+    assert_eq!(SystemHardware.watch().windows(), Some(0));
 }
 
 #[test]

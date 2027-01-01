@@ -311,7 +311,7 @@ fn certain(plan: &Plan, source: &dyn RawSource, ecc: &[u64], map: &UbiMap) -> Ou
     let names = volumes.join(", ");
     let text = if volumes.iter().any(|name| name == UNNAMED) {
         format!(
-            "The backup is not certain ({names}): the flash holds data, and nothing shows to which volume it belongs. Nothing is written. Neither a new backup nor a normal start of the Echo solves this."
+            "The backup is not certain ({names}): the flash holds data, and nothing shows to which volume it belongs. Nothing is written. A new backup or a normal start of the Echo will probably not solve this."
         )
     } else {
         format!(
