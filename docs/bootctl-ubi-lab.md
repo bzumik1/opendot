@@ -4,7 +4,7 @@ The [subsequent QEMU run](ubi-current-results.md) covers the supervised pair pro
 
 `bootctl-ubi/` holds the lab that runs the A/B record code on real UBI in a QEMU guest with a synthetic NAND (`lab/synthnand.c`), plus the pair guest that drives the updater of `ota-sim` over that UBI. It was imported unchanged from `t3-hp/require-bootable-trials` (632db5c) in its own commit. The second commit adapts only the transfer extraction and the pair guest to the integrated updater of `t3-hp/cannoli-integration-evidence` (09126f0). Nothing under `bootctl/`, `ota/` or `ota-sim/` is changed.
 
-Current builds extract the nine transfer sources at `e6771a3` and check the shared approval parser in bootctl against the same revision. Its device code uses `repair_trial` during a trial, reads back the running pair before disabling the fallback and rechecks the disabled record before each volume update. The earlier revisions below identify historical runs.
+Current builds extract the nine transfer sources at `838d973` and check the shared approval parser in bootctl against the same revision. Its device code uses `repair_trial` during a trial, reads back the running pair before disabling the fallback and rechecks the disabled record before each volume update. The earlier revisions below identify historical runs.
 
 ## What was adapted
 

@@ -3,7 +3,7 @@ import parts from './companion-parts.json' with { type: 'json' }
 
 export default defineConfig({
   testDir: 'e2e',
-  testMatch: [...parts.browser.flatMap((part) => part.tests), ...parts.by_hand],
+  testMatch: [...parts.browser.flatMap((part) => part.tests), ...parts.by_hand.map((entry) => entry.file)],
   timeout: 420000,
   expect: { timeout: 30000 },
   workers: 1,

@@ -59,9 +59,12 @@ jobs:
         run: |
           rustup toolchain install 1.100.0 --profile minimal
           rustup default 1.100.0
+      - run: python3 -IB web-flasher/scripts/test-check-parts.py
       - run: python3 -IB web-flasher/scripts/check-parts.py
       - id: parts
-        run: echo "parts=$(jq -c . web-flasher/companion-parts.json)" >> "$GITHUB_OUTPUT"
+        run: |
+          parts=$(python3 -IB web-flasher/scripts/check-parts.py --jobs)
+          echo "parts=$parts" >> "$GITHUB_OUTPUT"
   companion-lint:
     runs-on: ubuntu-26.04
     timeout-minutes: 15
@@ -153,8 +156,8 @@ jobs:
         run: cargo build --locked --bins --example simulated_echo
       - working-directory: web-flasher
         env:
-          TESTS: ${{ join(matrix.tests, ' ') }}
+          TESTS: ${{ matrix.filter }}
           WORKERS: ${{ matrix.workers }}
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          npx playwright test -c playwright.companion.config.ts --workers="$WORKERS" $TESTS
+          npx playwright test -c playwright.companion.config.ts --workers="$WORKERS" "$TESTS"
