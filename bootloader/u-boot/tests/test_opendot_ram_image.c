@@ -80,6 +80,8 @@ static void test_raw(void)
 	static const char *const names[] = { "data-offset", "data-position" };
 	static const char *const others[] = { "data-size", "data-offse",
 					      "data-offsets", "data" };
+	static const uint32_t versions[] = { 0, 1, 15, 16, 18, 19, 32, 33, 273,
+					     0x11000000, UINT32_MAX };
 	uint8_t image[2 * FIT_SIZE] = { 0 };
 	size_t len;
 	size_t i;
@@ -102,18 +104,28 @@ static void test_raw(void)
 	make_fit(image);
 	image[0] ^= 1;
 	CHECK(!fits(image, FIT_SIZE, 0), "magic");
+	for (i = 0; i < sizeof(versions) / sizeof(versions[0]); i++) {
+		make_fit(image);
+		be32(image + 20, versions[i]);
+		CHECK(!fits(image, FIT_SIZE, 0), "version %u", versions[i]);
+	}
 	make_fit(image);
-	be32(image + 20, 16);
-	CHECK(!fits(image, FIT_SIZE, 0), "version 16");
+	be32(image + 4, OD_FDT_HEADER_SIZE);
+	be32(image + 12, OD_FDT_HEADER_SIZE);
+	be32(image + 32, 0);
+	CHECK(fits(image, OD_FDT_HEADER_SIZE, 0), "a header alone");
+	CHECK(!fits(image, OD_FDT_HEADER_SIZE - 1, 0), "a cut header");
 	make_fit(image);
 	be32(image + 12, FIT_SIZE + 1);
 	be32(image + 32, 0);
 	CHECK(!fits(image, FIT_SIZE, 0), "strings after the end");
+	CHECK(!fits(image, sizeof(image), 0), "strings after totalsize");
 	be32(image + 12, FIT_SIZE);
 	CHECK(fits(image, FIT_SIZE, 0), "no strings at the end");
 	make_fit(image);
 	be32(image + 32, FIT_SIZE - STRINGS + 1);
 	CHECK(!fits(image, FIT_SIZE, 0), "strings past the end");
+	CHECK(!fits(image, sizeof(image), 0), "strings past totalsize");
 	be32(image + 32, UINT32_MAX);
 	CHECK(!fits(image, FIT_SIZE, 0), "largest strings");
 
@@ -156,6 +168,19 @@ static void test_boot_image(void)
 		CHECK(!fits(image, whole - 1, 0), "page %u, cut", page);
 		CHECK(!fits(image, page + 40, 0), "page %u, FIT header", page);
 		CHECK(!fits(image, page, 0), "page %u alone", page);
+		make_header(image, page, OD_FDT_HEADER_SIZE);
+		be32(image + page + 4, OD_FDT_HEADER_SIZE);
+		be32(image + page + 12, OD_FDT_HEADER_SIZE);
+		be32(image + page + 32, 0);
+		CHECK(fits(image, page + OD_FDT_HEADER_SIZE, page),
+		      "page %u, a header alone", page);
+		for (i = 1; i < OD_FDT_HEADER_SIZE; i++) {
+			make_header(image, page, i);
+			CHECK(!fits(image, page + i, 0),
+			      "page %u, %zu bytes of a header", page, i);
+		}
+		make_header(image, page, FIT_SIZE);
+		make_fit(image + page);
 		CHECK(!fits(image, 64, 0), "header alone, page %u", page);
 		CHECK(!fits(image, 40, 0), "part of a header, page %u", page);
 

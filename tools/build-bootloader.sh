@@ -149,6 +149,12 @@ board="$bl/src/board/opendot/cannoli"
 cc -std=c11 -O2 -Wall -Wextra -Werror -I "$board" -I "$work" \
 	-o "$work/test_opendot_key" "$bl/tests/test_opendot_key.c" "$board/opendot_ab.c"
 "$work/test_opendot_key"
+sed -n '/^bool od_ram_bootable(/,/^}/p; /^int od_ram_start(/,/^}/p' "$board/cannoli.c" > "$work/ram_start.inc"
+cc -std=c11 -O1 -g -Wall -Wextra -Wno-unused-parameter -Werror -fsanitize=address,undefined \
+	-fno-sanitize-recover=all -I "$board" -I "$work" \
+	-o "$work/test_opendot_ram_start" "$bl/tests/test_opendot_ram_start.c" \
+	"$board/opendot_ram_image.c" "$board/opendot_diag.c" "$board/opendot_ab.c"
+"$work/test_opendot_ram_start"
 
 step "fetch U-Boot $UBOOT_TAG"
 "$repo/tools/fetch-pinned-source.sh" "$out/sources" "$work/src/u-boot" "$uboot_git" \

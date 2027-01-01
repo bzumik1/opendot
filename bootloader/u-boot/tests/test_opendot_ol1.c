@@ -903,8 +903,15 @@ static void test_data(struct unit *u)
 	ask(u, "ol1 " SA " %u DATA 0 YQ==", id);
 	CHECK(is(u, "OL1 " SA " %u ERR OFFSET 1", id), "back: %s", u->answer);
 	id++;
-	ask(u, "ol1 " SA " %u DATA 1 YmM=", id);
-	CHECK(is(u, "OL1 " SA " %u OK 3", id), "two bytes: %s", u->answer);
+	ask(u, "ol1 " SA " %u DATA 1 Yg==", id);
+	CHECK(is(u, "OL1 " SA " %u OK 2", id), "second byte: %s", u->answer);
+	id++;
+	ask(u, "ol1 " SA " %u CHECK", id);
+	CHECK(is(u, "OL1 " SA " %u ERR STATE", id), "one missing: %s",
+	      u->answer);
+	id++;
+	ask(u, "ol1 " SA " %u DATA 2 Yw==", id);
+	CHECK(is(u, "OL1 " SA " %u OK 3", id), "last byte: %s", u->answer);
 	id++;
 	ask(u, "ol1 " SA " %u DATA 3 YQ==", id);
 	CHECK(is(u, "OL1 " SA " %u ERR SIZE", id), "beyond: %s", u->answer);
