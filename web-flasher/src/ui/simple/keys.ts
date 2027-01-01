@@ -1,4 +1,5 @@
 import type { Fault, PlugPhase, PlugWhy, ProblemKind, Simple, Stage, WorkPart } from '../../core/backend'
+import { UNNAMED } from '../../core/ubi'
 import type { Key } from '../lang'
 
 export const POINTS = ['unit', 'cable', 'only', 'power', 'stay', 'loss'] as const
@@ -119,7 +120,7 @@ export const FAULTS: Record<Fault, Key> = {
   'no-start': 'demo.faults.no-start',
 }
 
-export type Entry = 'need' | 'unplug' | 'found' | 'closed' | 'back' | 'dead' | 'other' | 'unverified' | 'address' | 'return' | 'stop'
+export type Entry = 'need' | 'unplug' | 'found' | 'closed' | 'back' | 'dead' | 'other' | 'unverified' | 'address' | 'return' | 'unnamed' | 'stop'
 
 export interface Stop {
   title: Key
@@ -139,6 +140,9 @@ export const stopView = (problem: NonNullable<Simple['problem']>, restoring = fa
   }
   if (problem.kind === 'plug' && problem.interrupted) {
     return { title: 'stopped.interrupted.title', text: 'stopped.interrupted.text', action: 'retry', entry: null, light: 'alarm', key: false, cut: true }
+  }
+  if (problem.code === 'E_BACKUP' && problem.checks.includes(UNNAMED)) {
+    return { title: 'stopped.title', text: 'stopped.unnamed.text', next: 'stopped.unnamed.next', action: 'help', entry: 'unnamed', light: 'alarm', key: false, cut: false }
   }
   if (problem.code === 'E_BACKUP' && problem.checks.length > 0) {
     return { title: 'stopped.title', text: 'stopped.uncertain.text', next: 'stopped.uncertain.next', action: problem.kind, entry: null, light: 'alarm', key: false, cut: false }
@@ -166,5 +170,6 @@ export const QUESTIONS: { id: Entry; q: Key; a: Key }[] = [
   { id: 'unverified', q: 'help.unverified.q', a: 'help.unverified.a' },
   { id: 'address', q: 'help.address.q', a: 'help.address.a' },
   { id: 'return', q: 'help.return.q', a: 'help.return.a' },
+  { id: 'unnamed', q: 'help.unnamed.q', a: 'help.unnamed.a' },
   { id: 'stop', q: 'help.stop.q', a: 'help.stop.a' },
 ]

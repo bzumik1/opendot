@@ -297,6 +297,10 @@
       "text": "Část paměti Echa je poškozená nebo uložená dvakrát a není jisté, která verze platí. Tuhle zálohu nejde použít.",
       "next": "Odpojte napájení Echa, USB kabel nechte připojený. Napájení znovu zapojte, nechte Echo normálně spustit a počkejte, až bude připravené. Mohlo by to pomoct. Potom klikněte na „Zkusit znovu“ a program udělá novou zálohu. Pokud se tahle zpráva objeví znovu, OpenDot na tohle Echo nejde nainstalovat: odpojte napájení i USB kabel, potom napájení znovu zapojte a používejte Echo jako dřív. Zálohu si nechte."
     },
+    "unnamed": {
+      "text": "V paměti Echa jsou data, která program neumí k ničemu přiřadit. Může to být část původního softwaru, která by v záloze chyběla, a proto OpenDot na tohle Echo tímhle programem nejde nainstalovat.",
+      "next": "Nepomůže zkusit to znovu ani nechat Echo normálně spustit. Odpojte napájení i USB kabel, potom napájení znovu zapojte a používejte Echo jako dřív. Zálohu si nechte."
+    },
     "retry": {
       "next": "Zkontrolujte oba kabely a napájení nechte připojené.",
       "button": "Zkusit znovu"
@@ -431,6 +435,10 @@
     "return": {
       "q": "Návrat k běžnému systému se nepotvrdil",
       "a": "Po poslední kontrole se nepodařilo ověřit, že se Echo vrátilo k běžnému systému. Oba kabely nechte připojené. Kontrolu neopakujte. Původní software můžete zkusit obnovit ze zálohy."
+    },
+    "unnamed": {
+      "q": "V paměti Echa jsou data, která nejde přiřadit",
+      "a": "Značka v paměti Echa, která říká, k čemu kus dat patří, je poškozená. Ten kus může být nedůležitý, ale taky to může být část původního softwaru. Program to nepozná a bez úplné zálohy by neexistovala bezpečná cesta zpátky. Proto nic nezapsal a OpenDot na tohle Echo tímhle programem nejde nainstalovat. Nepomůže zkusit to znovu ani nechat Echo normálně spustit. Odpojte napájení i USB kabel, potom napájení znovu zapojte a používejte Echo jako dřív. Zálohu si nechte."
     },
     "stop": {
       "q": "Program se zastavil a nenabízí další krok",

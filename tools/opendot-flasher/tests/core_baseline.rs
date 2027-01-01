@@ -297,7 +297,8 @@ fn data_without_a_volume_header_stops_expert_mode_before_the_attach() {
     let engine = bench.engine().unwrap();
     let stop = bench.drive(&engine, None).unwrap_err();
     assert_eq!(stop.code, "E_UNCERTAIN", "{stop}");
-    assert!(stop.text.contains("what flash holds"), "{stop}");
+    assert!(stop.text.contains("(unnamed-data)"), "{stop}");
+    assert!(!stop.text.contains("may help"), "{stop}");
     assert_eq!(engine.snapshot().at, "forward/extract");
     assert!(!engine.snapshot().can_rollback);
     assert!(!sent(&bench).contains("flash attach"));

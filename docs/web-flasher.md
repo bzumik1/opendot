@@ -157,7 +157,8 @@ What the comparison finds decides. If more than one row fits, the program stops 
 
 | Difference | What the program does |
 |---|---|
-| not certain in the new reading which copy of a block of the volume table, the identity, the firmware of the chip, `misc`, a saved volume or `persist` is valid, a block holds data that no volume header names, or a used block of another volume, `userdata` too, could not be read without errors | stops with `E_BACKUP` (an unreadable block of the identity, `misc`, a loader or the firmware of the chip ends in `E_DEVICE` instead); let the Echo start normally once, then "Try again" reads the flash again. Without a new start of the flasher it judges the same reading again |
+| not certain in the new reading which copy of a block of the volume table, the identity, the firmware of the chip, `misc`, a saved volume or `persist` is valid, or a used block of another volume, `userdata` too, could not be read without errors | stops with `E_BACKUP` (an unreadable block of the identity, `misc`, a loader or the firmware of the chip ends in `E_DEVICE` instead); let the Echo start normally once, then "Try again" reads the flash again. Without a new start of the flasher it judges the same reading again |
+| a block holds data that no volume header names (`unnamed-data`) | stops with `E_BACKUP` and offers no "Try again"; a normal start does not solve this, see [which Echo is accepted](#which-echo-is-accepted) |
 | `misc` does not clearly say that copy A starts first, or holds a command, even if the backup already held the same | stops with `E_DEVICE` |
 | a volume or partition outside the next row, such as `reserve_*`, BL2, the identity or the firmware of the chip | stops with `E_DEVICE`; the first backup stays as it was |
 | a saved volume, `persist` or `misc`, or a `persist` that was not certain in the first backup | the new reading becomes the backup: a new second copy, the way back is accepted again, and one more unplugging is needed |
@@ -177,7 +178,7 @@ The simple installer checks the backup against the software tested with OpenDot.
 
 UBI can keep two copies of one logical block. A damaged erase header can hide the newer copy from one of the two scans. The installer checks that the scans agree on the volume table, the seven volumes saved for recovery and the volumes used to identify the Echo. Within that set, two copies of the same block with the same sequence number are ambiguous in either order. The simple installer checks for ambiguity before it saves the Echo's identity.
 
-A block can also hold data that no volume header names. Such a block can be the missing or the newer part of a saved volume, and nothing shows to which volume it belongs, so the whole backup counts as uncertain (`flash` in the details and in the error text). The rule follows `scan_peb` and `check_corruption` in `drivers/mtd/ubi/attach.c`, which are the same in Linux v4.14 and v6.12, and is stricter where a page could not be read:
+A block can also hold data that no volume header names. Such a block can be the missing or the newer part of a saved volume, and nothing shows to which volume it belongs, so the whole backup counts as uncertain (`unnamed-data` in the details and in the error text), and OpenDot cannot be installed on this Echo with this tool. The rule follows `scan_peb` and `check_corruption` in `drivers/mtd/ubi/attach.c`, which are the same in Linux v4.14 and v6.12, and is stricter where a page could not be read:
 
 | Erase header | Volume header | Data area | What Linux does | The backup |
 |---|---|---|---|---|
@@ -190,8 +191,9 @@ A block can also hold data that no volume header names. Such a block can be the 
 
 "Empty" means only `0xFF` and no page with errors that could not be corrected. A volume header whose checksum is right is used also from a page with such errors, as Linux does; the backup then stops later if that block is the one in use.
 
-- **Simple installation.** If the choice is uncertain, let the Echo start normally once, then choose "Try again". This makes a new backup. Earlier dumps stay on disk, so allow space for each retry. An unreadable block in a volume used for identification or two different volume tables can instead give "This Echo has different software" (`E_DEVICE`).
-- **Expert mode.** If the scans disagree or a block has data without a volume header, the installer stops before attaching UBI with `E_UNCERTAIN`. Start again in a new session folder. If both erase headers are valid and the sequence numbers match, the initial scan stops earlier with `E_BASELINE`.
+- **Data without a volume header.** Neither "Try again" nor a new session folder nor a normal start solves this, so the page offers only the help, and expert mode says the same. Nothing was written: disconnect the power and the USB cable, connect the power again and use the Echo as before. Keep the backup.
+- **Simple installation.** If the choice is uncertain for another reason, let the Echo start normally once, then choose "Try again". This makes a new backup. Earlier dumps stay on disk, so allow space for each retry. An unreadable block in a volume used for identification or two different volume tables can instead give "This Echo has different software" (`E_DEVICE`).
+- **Expert mode.** If the scans disagree or a block has data without a volume header, the installer stops before attaching UBI with `E_UNCERTAIN`. If the scans disagree, let the Echo start normally once and begin again in a new session folder. If both erase headers are valid and the sequence numbers match, the initial scan stops earlier with `E_BASELINE`.
 
 The two-scan comparison excludes `userdata`, and it covers `persist` only after a missed start. After attaching UBI, expert mode compares all volumes with the backup before the first installation write. The simple installer compares the seven recovery volumes and checks `userdata` for existing software with `access check`, which only reads. An unfinished `techo5-linux.new` directory stops it and stays where it is.
 
@@ -211,9 +213,11 @@ After writing has begun, a fresh dump with an ambiguous volume table still has t
 
 This check no longer applies after the first attach step or once a rollback is recorded as started. An interrupted rollback can then resume. An older session can carry that mark even if power failed just before the first rollback write.
 
-A normal start may help because Linux can queue the older copy for erasure and move a block with a damaged erase header. It also erases a block in which both headers are damaged, or whose data cannot be read without errors. This follows from `drivers/mtd/ubi/attach.c` in Linux v4.14 and v6.12. The behavior of the Fire OS kernel has not been verified.
+A normal start may help because Linux can queue the older copy for erasure and move a block with a damaged erase header. It also erases a block in which both headers are damaged. This follows from `drivers/mtd/ubi/attach.c` in Linux v4.14 and v6.12. The behavior of the Fire OS kernel has not been verified.
 
-**A normal start does not help** if the erase header is valid, the volume header is damaged and the data reads without errors. Linux keeps such a block as it is at every start. The installer then refuses this Echo each time, also when the block is an old leftover or a part of `userdata` and the Echo itself is fine, because nothing in the block proves that. The same is true for blocks of two UBI images and for an unknown internal volume that must not be ignored; Linux itself refuses to attach those. There is no way around it in this tool: if the same message comes again after a normal start, leave the original software on the Echo. Nothing was written, and the backup stays on the disk.
+**A normal start does not help** if the erase header is valid, the volume header is damaged and the data is not empty. Linux keeps such a block as it is at every start. The installer then refuses this Echo each time, also when the block is an old leftover or a part of `userdata` and the Echo itself is fine, because nothing in the block proves that. There is no way around it in this tool. Linux does erase such a block when its data has read errors, or when the first page cannot be read and the erase header is damaged too. The installer makes no exception and no promise for that, because it does not know how the kernel of the Echo reads the block.
+
+A normal start also does not help with blocks of two UBI images or with an unknown internal volume that must not be ignored; Linux itself refuses to attach those. They are rare and keep the general advice: if the same message comes again after a normal start, leave the original software on the Echo. Nothing was written, and the backup stays on the disk.
 
 #### The BL2 USB loader
 
@@ -534,7 +538,7 @@ After a power cut the flasher is gone. The host first checks which content the v
 |---|---|
 | Transfer and device | `E_LINE` damaged line, `E_ARGS`, `E_OFFSET` wrong position, `E_SIZE`, `E_HASH`, `E_SPACE` not enough RAM, `E_NOFILE`, `E_READ`, `E_TOOL` tool missing, `E_BUSY`, `E_NOJOB`, `E_TIMEOUT`, `E_LINK` link lost, `E_SHELL` no shell |
 | Session | `E_STATE` not this step, `E_AGAIN` try the step again, `E_CONFIRM` confirmation missing, `E_SESSION`, `E_FILE`, `E_DISK`, `E_COPY` the second folder is missing or not of this session |
-| Safety gates | `E_BACKUP`, `E_BASELINE` this unit cannot be rolled back, `E_UNCERTAIN` not certain which copy of a flash block is valid, `E_PACKAGE`, `E_KEYS`, `E_REPORT`, `E_DEVICE` another unit or content, `E_DRYRUN`, `E_FLASHSTATE`, `E_STAMPED`, `E_BL2`, `E_COPY_B` ([refused](#echos-that-the-tool-refuses)) |
+| Safety gates | `E_BACKUP`, `E_BASELINE` this unit cannot be rolled back, `E_UNCERTAIN` not certain which copy of a flash block is valid, or to which volume its data belongs, `E_PACKAGE`, `E_KEYS`, `E_REPORT`, `E_DEVICE` another unit or content, `E_DRYRUN`, `E_FLASHSTATE`, `E_STAMPED`, `E_BL2`, `E_COPY_B` ([refused](#echos-that-the-tool-refuses)) |
 | Flashing | `E_FLASH` `opendot-flash` failed, `E_POWER` |
 | Other links | `E_USB`, `E_SERIAL`, `E_FASTBOOT`, `E_WIFI`, `E_COMPANION`, `E_CODE` |
 

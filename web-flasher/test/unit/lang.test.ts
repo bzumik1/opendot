@@ -151,6 +151,28 @@ describe('stops and results', () => {
     expect(stopView(problem('E_BACKUP'))).toMatchObject({ text: 'stopped.codes.E_BACKUP', entry: 'stop' })
   })
 
+  for (const checks of [['unnamed-data'], ['unnamed-data', 'boot_a'], ['flash', 'unnamed-data']]) {
+    test(`data that belongs to nothing known offers the help and no retry (${checks.join(', ')})`, () => {
+      const found = { ...problem('E_BACKUP', checks), kind: 'retry' as const }
+      const view = stopView(found)
+      expect(view).toEqual({ title: 'stopped.title', text: 'stopped.unnamed.text', next: 'stopped.unnamed.next', action: 'help', entry: 'unnamed', light: 'alarm', key: false, cut: false })
+      expect(announced({ screen: 'stopped', restoring: false, plug: null, problem: found } as unknown as Simple)).toEqual(['stopped.title', 'stopped.unnamed.text', 'stopped.unnamed.next'])
+      const answer = QUESTIONS.find(({ id }) => id === 'unnamed')
+      for (const name of Object.keys(languages)) {
+        for (const key of ['stopped.unnamed.text', 'stopped.unnamed.next', answer?.q as string, answer?.a as string]) {
+          expect(translate(name, key), `${name} ${key}`).not.toBe(key)
+          expect(translate(name, key), `${name} ${key}`).not.toContain(translate(name, 'stopped.retry.button'))
+        }
+      }
+    })
+  }
+
+  for (const checks of [['flash'], ['flash', 'idme_nand'], ['boot_a']]) {
+    test(`another uncertain backup keeps its advice (${checks.join(', ')})`, () => {
+      expect(stopView({ ...problem('E_BACKUP', checks), kind: 'retry' })).toMatchObject({ next: 'stopped.uncertain.next', action: 'retry', entry: null })
+    })
+  }
+
   test('a missing address opens its help, keeps the key and offers no retry', () => {
     expect(stopView({ ...problem('E_ADDRESS'), kind: 'retry' })).toEqual({
       title: 'stopped.address.title',

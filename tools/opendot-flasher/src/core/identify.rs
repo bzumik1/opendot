@@ -14,6 +14,7 @@ const TABLE_ID: u32 = 0x7fff_efff;
 const TABLE_LEBS: usize = 2;
 const TABLE: &str = "volume-table";
 const WHOLE: &str = "flash";
+pub const UNNAMED: &str = "unnamed-data";
 const RECORD: usize = 172;
 const RECORDS: usize = 128;
 const VID_AT: usize = 2048;
@@ -149,8 +150,11 @@ impl<'a> Flash<'a> {
                 && !self.doubled.contains(&(id, lnum))
         });
         let mut unclear = Vec::new();
-        if map.is_err() || self.unnamed {
+        if map.is_err() {
             unclear.push(WHOLE.to_owned());
+        }
+        if self.unnamed {
+            unclear.push(UNNAMED.to_owned());
         }
         let volumes = identity.map(|volume| (IDME_VOLUME, volume.id, volume.lebs));
         for (name, id, lebs) in std::iter::once((TABLE, TABLE_ID, TABLE_LEBS)).chain(volumes) {
@@ -522,7 +526,7 @@ pub fn contested(
                 .iter()
                 .any(|(_, first, second)| name == *first || name == *second)
     };
-    let whole = flash.unnamed.then(|| WHOLE.to_owned());
+    let unnamed = flash.unnamed.then(|| UNNAMED.to_owned());
     let table = (!flash.agrees(map, TABLE_ID, TABLE_LEBS)).then(|| TABLE.to_owned());
     let volumes = plan
         .volumes
@@ -530,7 +534,7 @@ pub fn contested(
         .filter(|volume| judged(&volume.name) || saved.contains(&volume.name.as_str()))
         .filter(|volume| !flash.agrees(map, volume.id, volume.lebs))
         .map(|volume| volume.name.clone());
-    Ok(whole.into_iter().chain(table).chain(volumes).collect())
+    Ok(unnamed.into_iter().chain(table).chain(volumes).collect())
 }
 
 pub fn identify(

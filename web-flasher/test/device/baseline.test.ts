@@ -194,6 +194,7 @@ const newerCopy = (flash: Buffer, name: string): void => {
 }
 
 const refusal = (name: string) => ({ code: 'E_UNCERTAIN', message: expect.stringContaining(`what ${name} holds`) })
+const unnamed = { code: 'E_UNCERTAIN', message: expect.stringMatching(/\(unnamed-data\)(?!.*may help)/) }
 
 describe('a backup that is not certain', () => {
   for (const name of ['boot_a', 'misc', 'idme_nand', 'volume-table']) {
@@ -224,7 +225,7 @@ describe('a backup that is not certain', () => {
     const before = contents(bench)
     bench.strike([])
     const engine = await bench.engine()
-    await expect(bench.drive(engine)).rejects.toMatchObject(refusal('flash'))
+    await expect(bench.drive(engine)).rejects.toMatchObject(unnamed)
     expect(engine.snapshot()).toMatchObject({ at: 'forward/extract', canRollback: false })
     expect(bench.struck('flash attach')).toBe(0)
     expect(contents(bench)).toEqual(before)
@@ -240,7 +241,7 @@ describe('a backup that is not certain', () => {
     bench.faults({ ecc: [[plan.device.ubiMtd, held * plan.limits.peb]] })
     bench.strike([])
     const engine = await bench.engine()
-    await expect(bench.drive(engine)).rejects.toMatchObject(refusal('flash'))
+    await expect(bench.drive(engine)).rejects.toMatchObject(unnamed)
     expect(bench.struck('flash attach')).toBe(0)
   })
 

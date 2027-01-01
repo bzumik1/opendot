@@ -11,6 +11,7 @@ const LAYOUT = 0x7fffefff
 const VID_AT = 2048
 const EC_MAGIC = '5542492301'
 const VID_MAGIC = '5542492101'
+export const UNNAMED = 'unnamed-data'
 const JUDGED = ['misc', 'idme_nand', 'uboot_a', 'uboot_b', 'tee1', 'tee2', 'scp_a', 'scp_b', 'mcupm_a', 'mcupm_b']
 
 export interface RawSource {
@@ -151,7 +152,7 @@ export const contested = async (source: RawSource, map: UbiMap, saved: readonly 
   const volumes = plan.volumes
     .filter(({ id, name, lebs }) => (JUDGED.includes(name) || saved.includes(name)) && differs(id, lebs))
     .map(({ name }) => name)
-  return [...(unnamed ? ['flash'] : []), ...(differs(LAYOUT, 2) ? ['volume-table'] : []), ...volumes]
+  return [...(unnamed ? [UNNAMED] : []), ...(differs(LAYOUT, 2) ? ['volume-table'] : []), ...volumes]
 }
 
 const RECORD = 172

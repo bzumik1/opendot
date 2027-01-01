@@ -297,6 +297,10 @@
       "text": "A part of the memory of the Echo is damaged or stored twice, and it is not certain which version is valid. This backup cannot be used.",
       "next": "Unplug the power of the Echo and leave the USB cable connected. Plug the power in again, let the Echo start normally and wait until it is ready. That may help. Then click “Try again” to make a new backup. If this message comes back, OpenDot cannot be installed on this Echo: unplug the power and the USB cable, then plug the power in and use the Echo as before. Keep the backup."
     },
+    "unnamed": {
+      "text": "The memory of the Echo holds data that the program cannot assign to anything. It may be a part of the original software that the backup would miss, so OpenDot cannot be installed on this Echo with this program.",
+      "next": "Neither trying again nor starting the Echo normally solves this. Unplug the power and the USB cable, then plug the power in and use the Echo as before. Keep the backup."
+    },
     "retry": {
       "next": "Check both cables and leave the power connected.",
       "button": "Try again"
@@ -431,6 +435,10 @@
     "return": {
       "q": "The return to the normal system was not confirmed",
       "a": "The program could not confirm that the Echo returned to its normal system after the last check. Leave both cables connected. Do not repeat the check. You can try to restore the original software from your backup."
+    },
+    "unnamed": {
+      "q": "The memory of the Echo holds data that nobody can assign",
+      "a": "A mark in the memory of the Echo that says what a piece of data belongs to is damaged. The piece may be unimportant, or it may be a part of the original software. The program cannot tell, and without a complete backup there would be no safe way back. So it wrote nothing and OpenDot cannot be installed on this Echo with this program. Neither trying again nor starting the Echo normally solves this. Unplug the power and the USB cable, then plug the power in and use the Echo as before. Keep the backup."
     },
     "stop": {
       "q": "The program stopped and offers no next step",

@@ -94,10 +94,19 @@ fn plant_again(bench: &Bench, name: &str) {
 }
 
 fn waits_for_a_new_backup(bench: &Bench, engine: &SimpleEngine, check: &str) {
-    let stop = ("E_BACKUP".to_owned(), ProblemKind::Retry);
+    stopped_before_the_save(bench, engine, ProblemKind::Retry, &[check]);
+}
+
+fn stopped_before_the_save(
+    bench: &Bench,
+    engine: &SimpleEngine,
+    kind: ProblemKind,
+    checks: &[&str],
+) {
+    let stop = ("E_BACKUP".to_owned(), kind);
     assert_eq!(stopped(engine), stop);
     let now = view(engine);
-    assert_eq!(now.problem.unwrap().checks, [check]);
+    assert_eq!(now.problem.unwrap().checks, checks);
     assert!(now.untouched);
     let state = bench.journal();
     assert_eq!(state.phase, Phase::Read);
@@ -134,6 +143,19 @@ fn refused(plants: &'static [Plant], check: &str) -> Bench {
     assert_eq!(bench.journal().dump, 2);
     drop(engine);
     waits_for_a_new_backup(&bench, &bench.engine(), check);
+    bench
+}
+
+fn refused_for_good(plants: &'static [Plant], checks: &[&str]) -> Bench {
+    let (bench, engine, result) = read_with(plants);
+    assert_eq!(code(result), "E_BACKUP");
+    stopped_before_the_save(&bench, &engine, ProblemKind::Help, checks);
+    drop(engine);
+    bench.started_normally();
+    let engine = bench.engine();
+    stopped_before_the_save(&bench, &engine, ProblemKind::Help, checks);
+    assert_eq!(code(go(&engine, Go::Retry)), "E_STATE");
+    assert_eq!(bench.journal().dump, 2);
     bench
 }
 
@@ -214,29 +236,40 @@ fn a_single_copy_with_a_damaged_header_is_not_saved_as_empty() {
 
 #[test]
 fn a_saved_part_without_its_volume_header_is_not_saved_as_empty() {
-    refused(&[Plant::Unnamed("boot_a")], "flash");
+    refused_for_good(&[Plant::Unnamed("boot_a")], &["unnamed-data"]);
+}
+
+#[test]
+fn data_without_a_volume_header_is_told_together_with_a_doubled_identity() {
+    refused_for_good(
+        &[
+            Plant::Unnamed("boot_a"),
+            Plant::Copy("idme_nand", Kind::DamagedHeader, Change::Nothing),
+        ],
+        &["unnamed-data", "idme_nand"],
+    );
 }
 
 #[test]
 fn an_older_part_is_not_saved_for_a_newer_one_without_its_volume_header() {
-    refused(
+    refused_for_good(
         &[
             Plant::Unnamed("boot_a"),
             Plant::Copy("boot_a", Kind::Stale, Change::LastByte),
         ],
-        "flash",
+        &["unnamed-data"],
     );
 }
 
 #[test]
 fn a_saved_part_with_an_unreadable_first_page_is_not_saved_as_empty() {
-    refused(
+    refused_for_good(
         &[
             Plant::Unreadable("boot_a"),
             Plant::DamagedOnly("boot_a"),
             Plant::Unnamed("boot_a"),
         ],
-        "flash",
+        &["unnamed-data"],
     );
 }
 
@@ -248,7 +281,7 @@ fn an_identity_without_its_volume_header_is_not_kept_for_the_echo() {
         Plant::Copy("idme_nand", Kind::Stale, Change::Nothing),
     ];
     for plants in [ALONE, OLDER] {
-        let bench = refused(plants, "flash");
+        let bench = refused_for_good(plants, &["unnamed-data"]);
         assert!(bench.journal().unit.is_none());
     }
 }

@@ -249,11 +249,11 @@ describe('the copy that the Echo may read', () => {
       ['read as blank', wiped, [header], true],
       ['another block', used(), [header - page, header + size], false],
     ]
-    for (const [name, data, ecc, uncertain] of cases) expect(await found([data], [], ecc), name).toEqual(uncertain ? ['flash'] : [])
+    for (const [name, data, ecc, uncertain] of cases) expect(await found([data], [], ecc), name).toEqual(uncertain ? ['unnamed-data'] : [])
   })
 
   test('data without a volume header is told together with a contested volume', async () => {
     const blocks = [real('misc', 10n), newer('misc'), peb(7, block('cache', 0, 9n, 0x33, { badHeader: true }), at)]
-    expect(await found(blocks)).toEqual(['flash', 'misc'])
+    expect(await found(blocks)).toEqual(['unnamed-data', 'misc'])
   })
 })

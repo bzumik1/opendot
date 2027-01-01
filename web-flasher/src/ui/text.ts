@@ -558,6 +558,7 @@ export const t = {
       E_COPY_B: 'Do not repeat this step. Open "Go back" and bring the old software back over USB. The way back writes both copies again and compares them.',
       E_WIFI: 'Check the Wi-Fi name and password and try again.',
     } as Record<string, string>,
+    unnamed: 'This tool cannot install OpenDot on this Echo. Neither a new backup nor a normal start of the Echo solves this. Nothing was written. Unplug the power and the USB cable, then plug the power in: the Echo runs as before. Keep the backup.',
     torn: 'A write to U-Boot was interrupted. Keep the power on: the flasher still runs in the memory of the Echo. Reconnect the cable, connect to the running flasher and repeat this step. The tool checks which U-Boot each copy holds. Do not restart the Echo while a copy is not whole.',
     taken: 'This page was closed by the program. Another page took over the session, or the program stopped. Reload this page to connect again. Nothing is lost: the session is on your disk.',
     lost: 'The connection to the program was lost.',
