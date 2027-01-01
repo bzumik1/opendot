@@ -87,6 +87,14 @@ pub fn scan_ubi(plan: &Plan, source: &dyn RawSource, ecc_offsets: &[u64]) -> Out
 }
 
 pub fn choose_ubi(plan: &Plan, source: &dyn RawSource) -> Outcome<UbiMap> {
+    choose_blocks(plan, source, |_, _| true)
+}
+
+pub(super) fn choose_blocks(
+    plan: &Plan,
+    source: &dyn RawSource,
+    include: impl Fn(u32, u32) -> bool,
+) -> Outcome<UbiMap> {
     let geo = Geometry::of(plan);
     let mut volumes: BTreeMap<u32, BTreeMap<u32, Leb>> = BTreeMap::new();
     let mut image_seq: Option<u32> = None;
@@ -121,6 +129,9 @@ pub fn choose_ubi(plan: &Plan, source: &dyn RawSource) -> Outcome<UbiMap> {
         }
         let volume = be32(vid, 8);
         let lnum = be32(vid, 12);
+        if !include(volume, lnum) {
+            continue;
+        }
         let sqnum = be64(vid, 40);
         if volume != LAYOUT && !plan.volumes.iter().any(|entry| entry.id == volume) {
             if vid[7] == 5 {

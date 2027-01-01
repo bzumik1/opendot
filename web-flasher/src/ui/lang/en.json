@@ -293,7 +293,10 @@
     "back": "The return of the original software stopped",
     "differs": "This Echo has different software than the one OpenDot was tested with.",
     "unchanged": "Nothing was changed.",
-    "uncertain": "A part of the memory of the Echo is damaged or stored twice, and it is not certain which version is valid. The installation cannot go on.",
+    "uncertain": {
+      "text": "A part of the memory of the Echo is damaged or stored twice, and it is not certain which version is valid. This backup cannot be used.",
+      "next": "Unplug the power of the Echo and leave the USB cable connected. Plug the power in again, let the Echo start normally and wait until it is ready. That may help. Then click “Try again” to make a new backup."
+    },
     "retry": {
       "next": "Check both cables and leave the power connected.",
       "button": "Try again"

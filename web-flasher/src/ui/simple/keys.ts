@@ -100,7 +100,7 @@ export const announced = (simple: Simple): Key[] => {
   if (simple.screen === 'plug' && simple.plug) return [PHASE[simple.plug.phase].title, PHASE[simple.plug.phase].text, 'plug.usb']
   if (simple.screen !== 'stopped' || !simple.problem) return []
   const view = stopView(simple.problem, simple.restoring)
-  const next = view.action && !view.cut ? KIND[view.action].next : null
+  const next = view.action && !view.cut ? (view.next ?? KIND[view.action].next) : null
   return [view.title, view.text, next].filter((key): key is Key => key !== null)
 }
 
@@ -124,6 +124,7 @@ export type Entry = 'need' | 'unplug' | 'found' | 'closed' | 'back' | 'dead' | '
 export interface Stop {
   title: Key
   text: Key | null
+  next?: Key
   action: ProblemKind | null
   entry: Entry | null
   light: 'alarm' | 'idle'
@@ -140,7 +141,7 @@ export const stopView = (problem: NonNullable<Simple['problem']>, restoring = fa
     return { title: 'stopped.interrupted.title', text: 'stopped.interrupted.text', action: 'retry', entry: null, light: 'alarm', key: false, cut: true }
   }
   if (problem.code === 'E_BACKUP' && problem.checks.length > 0) {
-    return { title: 'stopped.title', text: 'stopped.uncertain', action: problem.kind, entry: 'stop', light: 'alarm', key: false, cut: false }
+    return { title: 'stopped.title', text: 'stopped.uncertain.text', next: 'stopped.uncertain.next', action: problem.kind, entry: null, light: 'alarm', key: false, cut: false }
   }
   const differs = problem.checks.length > 0
   return {

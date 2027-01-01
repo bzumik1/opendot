@@ -402,6 +402,8 @@ impl Core {
     pub(super) fn again(&self) -> PlugWhy {
         if self.journal.restore.is_some() {
             PlugWhy::Restore
+        } else if self.journal.phase == Phase::Read {
+            PlugWhy::Connect
         } else {
             PlugWhy::Again
         }
@@ -717,7 +719,7 @@ impl Core {
             return Ok(true);
         }
         if !self.journal.written {
-            self.new_dump()?;
+            self.new_dump(None)?;
             return Ok(false);
         }
         self.later_dump()?;

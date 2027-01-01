@@ -102,6 +102,7 @@ struct Core {
     given: bool,
     absent: bool,
     judged: bool,
+    certain: bool,
     bar: (u32, u32),
     restored: u32,
     loading: Option<JoinHandle<()>>,
@@ -287,11 +288,21 @@ impl SimpleEngine {
             given: false,
             absent: false,
             judged: false,
+            certain: false,
             bar: (0, 0),
             restored: 0,
             loading: None,
             journal,
         };
+        core.resume_identity();
+        if core.journal.phase == Phase::Save
+            && let Some(problem) = &mut core.journal.problem
+            && problem.code == "E_BACKUP"
+            && !problem.checks.is_empty()
+        {
+            problem.kind = ProblemKind::Retry;
+            core.new_dump(None)?;
+        }
         if core.journal.restart.is_some() && core.journal.dump > 0 {
             if core.journal.restart != Some(Restart::Start) {
                 core.journal.restart = None;
@@ -738,7 +749,7 @@ impl Core {
             interrupted: false,
         };
         let problem = match self.view.problem.take() {
-            Some(found) if !found.checks.is_empty() => found,
+            Some(found) if !found.checks.is_empty() && found.code == stop.code => found,
             _ => problem,
         };
         self.detail(&format!("stopped: {}", stop.code));
@@ -750,6 +761,7 @@ impl Core {
         let lasting = match problem.kind {
             ProblemKind::Restore => true,
             ProblemKind::Help => problem.code != "E_DEVICE" || !problem.checks.is_empty(),
+            ProblemKind::Retry => problem.code == "E_BACKUP" && !problem.checks.is_empty(),
             _ => false,
         };
         self.journal.problem = lasting.then(|| problem.clone());

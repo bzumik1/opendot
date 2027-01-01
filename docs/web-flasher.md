@@ -149,7 +149,32 @@ If the computer or its disk failed, the second copy can do the same from another
 
 #### Which Echo is accepted
 
-The backup decides, not the person. Before anything is written, `src/core/identify.rs` compares the dump with the software that OpenDot was tested with: partition table, equal BL2 copies and their version, `tee`, `scp`, `mcupm`, the U-Boot kind, anti-rollback version 2 in both copies, `misc`, both volume tables and a complete identity volume with a network address. Any difference is a stop with "Nothing was changed". After the UBI of the Echo is attached for the first time, still before the first write, the seven saved volumes are compared with the Echo again, and `userdata` must hold no folder of TECHO5 or OpenDot.
+The simple installer checks the backup against the software tested with OpenDot. It checks the partition table, matching BL2 copies and their version, `tee`, `scp`, `mcupm`, the U-Boot kind, anti-rollback version 2 in both copies, `misc`, both volume tables and a complete identity volume with a network address.
+
+UBI can keep two copies of one logical block. A damaged erase header can hide the newer copy from one of the two scans. The installer checks that the scans agree on the volume table, the seven volumes saved for recovery and the volumes used to identify the Echo. Within that set, two copies of the same block with the same sequence number are ambiguous in either order. The simple installer checks for ambiguity before it saves the Echo's identity.
+
+- **Simple installation.** If the choice is uncertain, let the Echo start normally once, then choose "Try again". This makes a new backup. Earlier dumps stay on disk, so allow space for each retry. An unreadable block in a volume used for identification or two different volume tables can instead give "This Echo has different software" (`E_DEVICE`).
+- **Expert mode.** If the scans disagree, the installer stops before attaching UBI with `E_UNCERTAIN`. Start again in a new session folder. If both erase headers are valid and the sequence numbers match, the initial scan stops earlier with `E_BASELINE`.
+
+The two-scan comparison excludes `persist` and `userdata`. After attaching UBI, expert mode compares all volumes with the backup before the first installation write. The simple installer compares the seven recovery volumes and checks `userdata` for existing software. That check can remove an unfinished `techo5-linux.new` directory.
+
+**Resuming a simple installation.** The installer checks the backup before making the second copy and when you submit the installation form. This includes a session an older version saved after copying the backup to another disk. If the backup is uncertain, the installer stops before saving the form's access keys or creating a recovery record on that disk. It leaves the existing files in place.
+
+If a backup confirmed the Echo's identity and a file later fails verification, choose "Try again" with the same Echo. The installer records the fingerprint as soon as it confirms the identity. It keeps that fingerprint across restarts even if a whole backup folder disappears. Keep the whole session folder together. If you restore it from another disk, use the backup and session record from the same copy. A replacement backup whose manifest differs from the recorded hash cannot change which Echo the session accepts. Use the same or a newer installer to resume. Older versions cannot open a session containing this safeguard.
+
+An older installer may have saved a fingerprint from an ambiguous identity block. To discard it, the installer needs a record of which backup was rejected and must verify that the identity was ambiguous in every relevant backup. An error naming another volume alone is insufficient. A missing folder can mean that the next backup never started or that a completed backup was lost. When the installer cannot tell, it keeps the fingerprint and refuses a different one (`E_DEVICE`). This can also stop the original Echo if the older installer saved the wrong fingerprint.
+
+**Only if you are sure no write to the Echo has started**, you can leave the old session intact and start a separate installation with `opendot-flasher serve --session NEW_FOLDER`. Choose a new, empty private folder outside the old one. If a write may have started, keep using the original session for recovery.
+
+The identity scan compares the volume table and `idme_nand` independently of the recovery volumes. For example, two copies of a `boot_a` block with equal sequence numbers still stop the backup, but they cannot hide a newer identity block with a damaged erase header. If the identity is clear, the next attempt must match it.
+
+After writing has begun, a fresh dump with an ambiguous volume table still has to match the saved identity if the identity block is clear. If the identity block itself is ambiguous, the flasher checks the saved identity when attaching UBI so an interrupted recovery can continue.
+
+**Resuming an older expert session.** At the first attach, the installer checks the backup again before continuing or starting "GO BACK". If the flasher restarted and UBI is closed, continuing can first return `E_AGAIN` and repeat the backup in the same folder. If the backup is uncertain and UBI is already open, the installer tries to close it only after confirming the Echo's identity. Until it can confirm that UBI is closed, the page may still offer "GO BACK", but the installer refuses to start it. Closing UBI cannot undo any blocks UBI moved or erased when it opened.
+
+This check no longer applies after the first attach step or once a rollback is recorded as started. An interrupted rollback can then resume. An older session can carry that mark even if power failed just before the first rollback write.
+
+A normal start may help because Linux can queue the older copy for erasure and move a block with a damaged erase header. This follows from `drivers/mtd/ubi/attach.c` in Linux v4.14 and v6.12. The behavior of the Fire OS kernel has not been verified.
 
 #### The BL2 USB loader
 
@@ -465,7 +490,7 @@ After a power cut the flasher is gone. The host first checks which content the v
 |---|---|
 | Transfer and device | `E_LINE` damaged line, `E_ARGS`, `E_OFFSET` wrong position, `E_SIZE`, `E_HASH`, `E_SPACE` not enough RAM, `E_NOFILE`, `E_READ`, `E_TOOL` tool missing, `E_BUSY`, `E_NOJOB`, `E_TIMEOUT`, `E_LINK` link lost, `E_SHELL` no shell |
 | Session | `E_STATE` not this step, `E_AGAIN` try the step again, `E_CONFIRM` confirmation missing, `E_SESSION`, `E_FILE`, `E_DISK`, `E_COPY` the second folder is missing or not of this session |
-| Safety gates | `E_BACKUP`, `E_BASELINE` this unit cannot be rolled back, `E_PACKAGE`, `E_KEYS`, `E_REPORT`, `E_DEVICE` another unit or content, `E_DRYRUN`, `E_FLASHSTATE`, `E_STAMPED`, `E_BL2`, `E_COPY_B` ([refused](#echos-that-the-tool-refuses)) |
+| Safety gates | `E_BACKUP`, `E_BASELINE` this unit cannot be rolled back, `E_UNCERTAIN` not certain which copy of a flash block is valid, `E_PACKAGE`, `E_KEYS`, `E_REPORT`, `E_DEVICE` another unit or content, `E_DRYRUN`, `E_FLASHSTATE`, `E_STAMPED`, `E_BL2`, `E_COPY_B` ([refused](#echos-that-the-tool-refuses)) |
 | Flashing | `E_FLASH` `opendot-flash` failed, `E_POWER` |
 | Other links | `E_USB`, `E_SERIAL`, `E_FASTBOOT`, `E_WIFI`, `E_COMPANION`, `E_CODE` |
 

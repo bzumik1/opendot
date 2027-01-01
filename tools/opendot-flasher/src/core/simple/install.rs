@@ -408,6 +408,7 @@ impl Core {
     }
 
     pub(super) fn form(&mut self, ssid: &str, password: &str) -> Outcome<()> {
+        self.verify_saved()?;
         let access = Access::make(ssid, password)?;
         let store = self.store();
         access.save(&store, "unit")?;

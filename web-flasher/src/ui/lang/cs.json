@@ -293,7 +293,10 @@
     "back": "Návrat původního softwaru se zastavil",
     "differs": "V tomto Echu je jiný software než ten, se kterým byl OpenDot vyzkoušený.",
     "unchanged": "Nic se nezměnilo.",
-    "uncertain": "Část paměti Echa je poškozená nebo uložená dvakrát a není jisté, která verze platí. Instalace proto nemůže pokračovat.",
+    "uncertain": {
+      "text": "Část paměti Echa je poškozená nebo uložená dvakrát a není jisté, která verze platí. Tuhle zálohu nejde použít.",
+      "next": "Odpojte napájení Echa, USB kabel nechte připojený. Napájení znovu zapojte, nechte Echo normálně spustit a počkejte, až bude připravené. Mohlo by to pomoct. Potom klikněte na „Zkusit znovu“ a program udělá novou zálohu."
+    },
     "retry": {
       "next": "Zkontrolujte oba kabely a napájení nechte připojené.",
       "button": "Zkusit znovu"

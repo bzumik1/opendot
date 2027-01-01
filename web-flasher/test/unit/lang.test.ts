@@ -4,7 +4,8 @@ import { describe, expect, test } from 'vitest'
 import { givenLanguage } from '../../src/host/fragment'
 import { languages, pickLanguage, plural, translate, type Tree } from '../../src/ui/lang/index'
 import { passwordError, ssidError } from '../../src/ui/simple/form'
-import { CODES, codeKey, FAULTS, KIND, outcome, PART, PHASE, POINT_TEXT, QUESTIONS, STAGES, stopView, WHY, workTitle } from '../../src/ui/simple/keys'
+import { announced, CODES, codeKey, FAULTS, KIND, outcome, PART, PHASE, POINT_TEXT, QUESTIONS, STAGES, stopView, WHY, workTitle } from '../../src/ui/simple/keys'
+import type { Simple } from '../../src/core/backend'
 
 const source = fileURLToPath(new URL('../../src', import.meta.url))
 
@@ -139,8 +140,14 @@ describe('stops and results', () => {
     expect(stopView(problem('E_DEVICE'))).toMatchObject({ text: 'stopped.codes.E_DEVICE', entry: 'stop' })
   })
 
-  test('an uncertain part of the backup has its own sentence and offers no retry', () => {
-    expect(stopView(problem('E_BACKUP', ['boot_a']))).toEqual({ title: 'stopped.title', text: 'stopped.uncertain', action: 'help', entry: 'stop', light: 'alarm', key: false, cut: false })
+  test('an uncertain part of the backup says how to make a new one', () => {
+    const view = stopView({ ...problem('E_BACKUP', ['boot_a']), kind: 'retry' })
+    expect(view).toEqual({ title: 'stopped.title', text: 'stopped.uncertain.text', next: 'stopped.uncertain.next', action: 'retry', entry: null, light: 'alarm', key: false, cut: false })
+    for (const name of Object.keys(languages)) {
+      for (const key of [view.text as string, view.next as string]) expect(translate(name, key), `${name} ${key}`).not.toBe(key)
+      expect(translate(name, view.next as string), name).toContain(translate(name, 'stopped.retry.button'))
+    }
+    expect(announced({ screen: 'stopped', restoring: false, plug: null, problem: { ...problem('E_BACKUP', ['boot_a']), kind: 'retry' } } as unknown as Simple)).toEqual(['stopped.title', 'stopped.uncertain.text', 'stopped.uncertain.next'])
     expect(stopView(problem('E_BACKUP'))).toMatchObject({ text: 'stopped.codes.E_BACKUP', entry: 'stop' })
   })
 
