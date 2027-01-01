@@ -42,5 +42,11 @@
     { "part": "companion", "tests": ["companion.ts"], "workers": 1 },
     { "part": "demo", "tests": ["demo.ts"], "workers": 3 }
   ],
-  "by_hand": ["guided.ts"]
+  "by_hand": [
+    {
+      "file": "guided.ts",
+      "reason": "It has never run in CI. docs/web-flasher.md says how to run it by hand."
+    }
+  ],
+  "helpers": ["bench.ts", "checks.ts", "flow.ts", "harness.ts", "mock.ts", "serve.mjs", "setup.ts"]
 }
