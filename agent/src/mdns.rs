@@ -21,6 +21,7 @@ const TYPE_A: u16 = 1;
 const TYPE_PTR: u16 = 12;
 const TYPE_TXT: u16 = 16;
 const TYPE_SRV: u16 = 33;
+const TYPE_NSEC: u16 = 47;
 const TYPE_ANY: u16 = 255;
 const CLASS_IN: u16 = 1;
 const CLASS_ANY: u16 = 255;
@@ -149,6 +150,12 @@ impl Advert {
 
     fn a(&self, address: Ipv4Addr) -> Record {
         Record::unique(&self.host(), TYPE_A, HOST_TTL, address.octets().to_vec())
+    }
+
+    fn nothing_but_a(&self) -> Record {
+        let mut data = name_bytes(&self.host());
+        data.extend([0, 1, 0x80 >> TYPE_A]);
+        Record::unique(&self.host(), TYPE_NSEC, HOST_TTL, data)
     }
 }
 
@@ -295,7 +302,12 @@ fn dedup(records: Vec<Record>, skip: &[Record]) -> Vec<Record> {
     out
 }
 
-fn select(advert: &Advert, address: Ipv4Addr, query: &Query) -> (Vec<Record>, Vec<Record>) {
+fn select(
+    advert: &Advert,
+    address: Ipv4Addr,
+    query: &Query,
+    legacy: bool,
+) -> (Vec<Record>, Vec<Record>) {
     let instance = advert.instance().to_ascii_lowercase();
     let host = advert.host().to_ascii_lowercase();
     let mut answers = Vec::new();
@@ -315,8 +327,12 @@ fn select(advert: &Advert, address: Ipv4Addr, query: &Query) -> (Vec<Record>, Ve
             if wants(kind, TYPE_TXT) {
                 answers.push(advert.text());
             }
-        } else if question.name == host && wants(kind, TYPE_A) {
-            answers.push(advert.a(address));
+        } else if question.name == host {
+            if wants(kind, TYPE_A) {
+                answers.push(advert.a(address));
+            } else if !legacy {
+                answers.push(advert.nothing_but_a());
+            }
         }
     }
     let answers = dedup(answers, &[]);
@@ -326,7 +342,7 @@ fn select(advert: &Advert, address: Ipv4Addr, query: &Query) -> (Vec<Record>, Ve
 
 #[cfg(test)]
 fn answer(advert: &Advert, address: Ipv4Addr, query: &Query, legacy: bool) -> Option<Vec<u8>> {
-    let (answers, additionals) = select(advert, address, query);
+    let (answers, additionals) = select(advert, address, query, legacy);
     if answers.is_empty() {
         return None;
     }
@@ -658,7 +674,7 @@ impl Responder {
             let Some(query) = parse_query(&buffer[..len], legacy) else {
                 continue;
             };
-            let (answers, additionals) = select(&self.advert, network.address, &query);
+            let (answers, additionals) = select(&self.advert, network.address, &query, legacy);
             if answers.is_empty() {
                 continue;
             }
@@ -826,7 +842,8 @@ mod tests {
             })
         };
         assert_eq!(ask("OpenDot-ABCDEF.local", TYPE_A), Some(vec![TYPE_A]));
-        assert_eq!(ask("opendot-abcdef.local", 28), None);
+        assert_eq!(ask("opendot-abcdef.local", TYPE_ANY), Some(vec![TYPE_A]));
+        assert_eq!(ask("opendot-abcdef.local", 28), Some(vec![47]));
         assert_eq!(
             ask("opendot-abcdef._esphomelib._tcp.local", TYPE_ANY),
             Some(vec![TYPE_SRV, TYPE_TXT, TYPE_A])
@@ -835,9 +852,93 @@ mod tests {
             ask("opendot-abcdef._esphomelib._tcp.local", TYPE_TXT),
             Some(vec![TYPE_TXT])
         );
+        assert_eq!(ask("opendot-abcdef._esphomelib._tcp.local", 28), None);
         assert_eq!(ask(SERVICES, TYPE_PTR), Some(vec![TYPE_PTR]));
         assert_eq!(ask("_http._tcp.local", TYPE_PTR), None);
         assert_eq!(ask("other.local", TYPE_A), None);
+        assert_eq!(ask("other.local", 28), None);
+    }
+
+    const HOST: &str = "opendot-abcdef.local";
+    const A_EXISTS: &[u8] =
+        b"\x0eopendot-abcdef\x05local\0\0\x01\x80\x01\0\0\0\x78\0\x04\xc0\0\x02\x0a";
+    const ONLY_A_EXISTS: &[u8] = b"\x0eopendot-abcdef\x05local\0\0\x2f\x80\x01\0\0\0\x78\0\x19\
+        \x0eopendot-abcdef\x05local\0\0\x01\x40";
+
+    fn answer_bytes(packet: &[u8], legacy: bool) -> Option<Vec<u8>> {
+        answer(
+            &advert(),
+            ADDRESS,
+            &parse_query(packet, legacy).unwrap(),
+            legacy,
+        )
+    }
+
+    #[test]
+    fn a_record_the_host_does_not_have_is_denied() {
+        let denial = [b"\0\0\x84\0\0\0\0\x01\0\0\0\0", ONLY_A_EXISTS].concat();
+        for kind in [28, TYPE_TXT, 47, 65, 257] {
+            for class in [CLASS_IN, 0x8001] {
+                let packet = query(0, &[(HOST, kind, class)]);
+                assert_eq!(answer_bytes(&packet, false).unwrap(), denial, "{kind}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_question_for_both_addresses_gets_one_and_the_denial_of_the_other() {
+        let packet = query(0, &[(HOST, TYPE_A, CLASS_IN), (HOST, 28, CLASS_IN)]);
+        let both = [b"\0\0\x84\0\0\0\0\x02\0\0\0\0", A_EXISTS, ONLY_A_EXISTS].concat();
+        assert_eq!(answer_bytes(&packet, false).unwrap(), both);
+        let packet = query(0, &[(HOST, 28, CLASS_IN), (HOST, 65, CLASS_IN)]);
+        let once = [b"\0\0\x84\0\0\0\0\x01\0\0\0\0", ONLY_A_EXISTS].concat();
+        assert_eq!(answer_bytes(&packet, false).unwrap(), once);
+    }
+
+    #[test]
+    fn a_denial_the_querier_already_knows_is_sent_again() {
+        let mut packet = query(0, &[(HOST, 28, CLASS_IN)]);
+        let fresh = answer_bytes(&packet, false);
+        packet[7] = 1;
+        packet.extend(ONLY_A_EXISTS);
+        assert!(fresh.is_some());
+        assert_eq!(answer_bytes(&packet, false), fresh);
+    }
+
+    #[test]
+    fn a_legacy_query_gets_no_denial() {
+        let packet = query(7, &[(HOST, 28, CLASS_IN)]);
+        assert_eq!(answer_bytes(&packet, true), None);
+        let packet = query(7, &[(HOST, TYPE_A, CLASS_IN), (HOST, 28, CLASS_IN)]);
+        let parsed = parse_response(&answer_bytes(&packet, true).unwrap());
+        assert_eq!((parsed.questions, parsed.records.len()), (2, 1));
+        assert_eq!(parsed.records[0].1, TYPE_A);
+    }
+
+    #[test]
+    fn every_record_of_the_longest_name_fits_one_ethernet_frame() {
+        let name = "a".repeat(31);
+        let identity =
+            Identity::new(Some(name.clone()), Mac::parse("02:00:00:ab:cd:ef").unwrap()).unwrap();
+        let packet = query(
+            0,
+            &[
+                (SERVICES, TYPE_ANY, CLASS_IN),
+                (SERVICE, TYPE_ANY, CLASS_IN),
+                (&format!("{name}.{SERVICE}"), TYPE_ANY, CLASS_IN),
+                (&format!("{name}.local"), TYPE_ANY, CLASS_IN),
+                (&format!("{name}.local"), 28, CLASS_IN),
+            ],
+        );
+        let reply = answer(
+            &Advert::new(&identity, 6053),
+            ADDRESS,
+            &parse_query(&packet, false).unwrap(),
+            false,
+        )
+        .unwrap();
+        assert_eq!(parse_response(&reply).records.len(), 6);
+        assert!(reply.len() <= 1500 - 20 - 8, "{}", reply.len());
     }
 
     #[test]
@@ -1201,6 +1302,49 @@ mod tests {
         assert_eq!(ask(&peer, 48), Some(0));
         assert_eq!(ask(&legacy, 32), Some(32));
         assert_eq!(ask(&legacy, 33), None);
+    }
+
+    #[test]
+    fn a_denial_goes_out_at_once_and_never_to_a_legacy_port() {
+        let loopback = Network {
+            address: Ipv4Addr::LOCALHOST,
+            netmask: Ipv4Addr::new(255, 0, 0, 0),
+        };
+        let mut responder = Responder::bind(
+            "127.0.0.1:0".parse().unwrap(),
+            advert(),
+            Box::new(move || Some(loopback)),
+        )
+        .unwrap();
+        let listener = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let legacy = UdpSocket::bind("127.0.0.1:0").unwrap();
+        for socket in [&listener, &peer, &legacy] {
+            socket
+                .set_read_timeout(Some(Duration::from_millis(500)))
+                .unwrap();
+        }
+        responder.group = listener.local_addr().unwrap();
+        responder.port = peer.local_addr().unwrap().port();
+        responder.gaps = [Duration::from_secs(60); 3];
+        let responder_addr = responder.local_addr().unwrap();
+        thread::spawn(move || responder.run());
+        assert_eq!(receive(&listener).unwrap().records.len(), 5);
+
+        let multicast = query(0, &[(HOST, 28, CLASS_IN)]);
+        let unicast = query(0, &[(HOST, 28, 0x8001)]);
+        legacy.send_to(&multicast, responder_addr).unwrap();
+        assert!(receive(&legacy).is_none());
+        peer.send_to(&unicast, responder_addr).unwrap();
+        assert_eq!(receive(&peer).unwrap().records[0].1, 47);
+
+        let sent = Instant::now();
+        peer.send_to(&multicast, responder_addr).unwrap();
+        peer.send_to(&multicast, responder_addr).unwrap();
+        let denial = receive(&listener).unwrap();
+        assert!(sent.elapsed() < Duration::from_millis(200));
+        assert_eq!((denial.records.len(), denial.records[0].1), (1, 47));
+        assert!(receive(&listener).is_none(), "repeated within a second");
     }
 
     #[test]

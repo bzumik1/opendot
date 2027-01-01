@@ -16,11 +16,11 @@ fn skip_record(packet: &[u8], at: usize) -> usize {
 
 fn answer_to(query: &Query, legacy: bool) {
     let advert = advert();
-    let (answers, additionals) = select(&advert, Ipv4Addr::LOCALHOST, query);
+    let (answers, additionals) = select(&advert, Ipv4Addr::LOCALHOST, query, legacy);
     if answers.is_empty() {
         return;
     }
-    assert!(answers.len() + additionals.len() <= 5);
+    assert!(answers.len() + additionals.len() <= 6);
     let questions = if legacy { &query.questions[..] } else { &[] };
     let reply = encode(query.id, questions, &answers, &additionals, legacy);
     let mut at = 12;
