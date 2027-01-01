@@ -1144,7 +1144,7 @@ The setting is `y` in `phase1-usb`, `phase2-ro-ubi` and `phase3-ram-linux`, and 
 | RAM loader with fastboot | any | returns to fastboot, no key and no flash access |
 | fastboot and UBI, no RAM loader | | does not build |
 | RAM loader without fastboot | 3 | returns to the loader, no key and no flash access |
-| RAM loader without fastboot | not 3 | refused: stage `X`, then `bootcmd` is `reset`; no key and no flash access |
+| RAM loader without fastboot | not 3 | refused: stage `z`, then `bootcmd` is `reset`; no key and no flash access |
 
 - **The fastboot images do not refuse another exception level.** They report it as `opendot-el`, and their bytes had to stay the same.
 - **Fastboot with UBI needs the setting.** Before it existed, such a build returned to fastboot. Without the setting it would now start a slot, so the Makefile of the board stops it. A build with fastboot and without UBI is not affected: it has no slot to start and returns to fastboot as before. `tests/test_board_makefile.sh` runs this Makefile with every combination of the settings. The first version of the setting also refused fastboot without UBI, by mistake.

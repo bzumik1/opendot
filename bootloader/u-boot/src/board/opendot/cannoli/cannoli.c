@@ -453,7 +453,7 @@ int board_late_init(void)
 	start = od_start_mode(ram, IS_ENABLED(CONFIG_USB_FUNCTION_FASTBOOT),
 			      IS_ENABLED(CONFIG_MTD_UBI), in.el);
 	if (start == OD_START_REFUSED) {
-		od_stage("refused", 'X');
+		od_stage("refused", 'z');
 		od_stop();
 		return 0;
 	}
