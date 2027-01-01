@@ -1490,7 +1490,6 @@ pub(crate) mod tests {
             retry: Duration::from_millis(20),
             repeat: Duration::from_secs(1),
             preroll: Duration::from_millis(30),
-            cushion: Duration::ZERO,
             lifetime: Duration::from_secs(3600),
             rejoin: Duration::ZERO,
             listened: Duration::from_millis(200),

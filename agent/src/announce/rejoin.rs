@@ -21,6 +21,7 @@ const MAX_SHORT: u32 = 3;
 const EMPTY_RETRIES: u32 = 5;
 const OPENING_BYTES: usize = 32 * 1024;
 const LONGEST_BURST: Duration = Duration::from_secs(90);
+const FILE_LENGTH: Duration = Duration::from_secs(30);
 const PRINT_PRIME: u64 = 0x100_0000_01b3;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -119,6 +120,12 @@ pub(super) struct Back {
     pub(super) decoder: Decoder<Body>,
     pub(super) block: Vec<u8>,
     pub(super) place: Place,
+}
+
+enum Skipped {
+    Reached(Back),
+    Live(Back),
+    Ended(u64),
 }
 
 enum Miss {
@@ -226,8 +233,13 @@ impl Reader {
             return Ok(None);
         }
         let burst = bytes_in(format, LONGEST_BURST);
-        let back = self.skip(decoder, format, burst, until)?;
-        Ok((back.place.position < burst).then_some(back))
+        match self.skip(decoder, format, burst, until)? {
+            Skipped::Live(back) => Ok(Some(self.afresh(format, Self::time).unwrap_or(back))),
+            Skipped::Ended(position) if position < bytes_in(format, FILE_LENGTH) => {
+                Err(Miss::Empty)
+            }
+            Skipped::Ended(_) | Skipped::Reached(_) => Ok(None),
+        }
     }
 
     fn rest(&self, pause: Duration) -> Result<(), String> {
@@ -308,7 +320,26 @@ impl Reader {
 
     fn back(&self, format: Format, position: u64, until: Instant) -> Result<Back, Miss> {
         let decoder = self.open_again(format, Self::time_again)?;
-        self.skip(decoder, format, position, until)
+        match self.skip(decoder, format, position, until)? {
+            Skipped::Reached(back) => Ok(back),
+            Skipped::Live(back) => Ok(self.afresh(format, Self::time_again).unwrap_or(back)),
+            Skipped::Ended(_) => Err(Miss::Empty),
+        }
+    }
+
+    fn afresh(
+        &self,
+        format: Format,
+        time: impl FnOnce(&Self) -> Result<Time, Refusal>,
+    ) -> Result<Back, Miss> {
+        let mut decoder = self.open_again(format, time)?;
+        let block = decoder.next_block().map_err(DecodeError::from)?;
+        let block = block.ok_or(Miss::Empty)?.to_vec();
+        Ok(Back {
+            decoder,
+            block,
+            place: Place::default(),
+        })
     }
 
     fn skip(
@@ -317,7 +348,7 @@ impl Reader {
         format: Format,
         position: u64,
         until: Instant,
-    ) -> Result<Back, Miss> {
+    ) -> Result<Skipped, Miss> {
         let second = f64::from(format.rate) * format.frame_bytes() as f64;
         let stall = self.desk.limits.stall;
         let mut left = position;
@@ -325,13 +356,13 @@ impl Reader {
         let mut slow = 0;
         let mut window = (Instant::now(), left);
         let mut block = Vec::new();
+        let mut live = false;
         while left > 0 {
             let limit = (Instant::now() + stall).min(until);
             decoder.source().within(limit, Refusal::Stalled);
-            let part = decoder
-                .next_block()
-                .map_err(DecodeError::from)?
-                .ok_or(Miss::Empty)?;
+            let Some(part) = decoder.next_block().map_err(DecodeError::from)? else {
+                return Ok(Skipped::Ended(place.position));
+            };
             let known = usize::try_from(left).map_or(part.len(), |left| left.min(part.len()));
             place.add(&part[..known]);
             block = part[known..].to_vec();
@@ -342,16 +373,21 @@ impl Reader {
                 slow = if speed < FILE_SPEED { slow + 1 } else { 0 };
                 if slow == SLOW_WINDOWS {
                     eprintln!("media: the source is live, going on from now");
-                    self.rest(self.desk.pace.cushion).map_err(Miss::Final)?;
+                    live = true;
                     break;
                 }
                 window = (Instant::now(), left);
             }
         }
-        Ok(Back {
+        let back = Back {
             decoder,
             block,
             place,
+        };
+        Ok(if live {
+            Skipped::Live(back)
+        } else {
+            Skipped::Reached(back)
         })
     }
 }

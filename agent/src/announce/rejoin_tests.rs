@@ -283,7 +283,10 @@ fn a_slow_file_that_began_again_goes_on_at_its_new_place() {
             }
             1 => {
                 ok(&mut stream, RATE as u32);
-                slowly(&mut stream, &whole[..RATE * 3]);
+                slowly(&mut stream, &whole);
+            }
+            2 => {
+                file(&mut stream, &whole[..RATE]);
                 silence(&mut stream);
             }
             _ => file(&mut stream, &whole),
@@ -296,10 +299,8 @@ fn a_slow_file_that_began_again_goes_on_at_its_new_place() {
     rig.idle();
     let takes = rig.booth.takes();
     assert_eq!(takes[0].samples, source[..first]);
-    let begun = RATE * 3 - takes[1].samples.len();
-    assert!((RATE..first).contains(&begun), "{begun}");
-    same_but_for_the_fade(&takes[1].samples, &source[begun..RATE * 3], 0);
-    same_but_for_the_fade(&takes[2].samples, &source[RATE * 3..], 0);
+    same_but_for_the_fade(&takes[1].samples, &source[..RATE], 0);
+    same_but_for_the_fade(&takes[2].samples, &source[RATE..], 0);
 }
 
 #[test]
@@ -309,11 +310,11 @@ fn a_slow_file_that_always_goes_silent_at_the_same_place_begins_again_only_once(
     let whole = source.clone();
     let asked = AtomicUsize::new(0);
     let shop = Shop::new(move |_, mut stream| {
-        if asked.fetch_add(1, Ordering::SeqCst) == 0 {
-            file(&mut stream, &whole);
-        } else {
+        if asked.fetch_add(1, Ordering::SeqCst) == 1 {
             ok(&mut stream, RATE as u32);
             slowly(&mut stream, &whole);
+        } else {
+            file(&mut stream, &whole);
         }
         silence(&mut stream);
     });
@@ -324,8 +325,8 @@ fn a_slow_file_that_always_goes_silent_at_the_same_place_begins_again_only_once(
     let takes = rig.booth.takes();
     assert_eq!(takes.len(), 2);
     assert_eq!(takes[0].samples, source);
-    assert!(takes[1].samples.len() < first);
-    assert_eq!(shop.paths().len(), 2);
+    same_but_for_the_fade(&takes[1].samples, &source, 0);
+    assert_eq!(shop.paths().len(), 3);
 }
 
 #[test]
@@ -341,6 +342,9 @@ fn a_live_source_that_goes_silent_twice_at_the_same_byte_goes_on() {
             1 => {
                 ok(&mut stream, RATE as u32);
                 slowly(&mut stream, &vec![2_000; first]);
+            }
+            2 => {
+                file(&mut stream, &vec![2_000; first]);
                 silence(&mut stream);
             }
             _ => live(&mut stream, 3_000, 10),
@@ -350,9 +354,10 @@ fn a_live_source_that_goes_silent_twice_at_the_same_byte_goes_on() {
     rig.play(&shop.url("a.wav"));
     rig.wait("the first part", |rig| rig.booth.count() >= first);
     rig.wait("the second part", |rig| rig.booth.takes().len() == 2);
+    rig.wait("its end", |rig| rig.booth.count() >= 2 * first);
     heard_again(&rig, 3_000);
     assert_eq!(rig.booth.takes().len(), 3);
-    assert_eq!(shop.paths().len(), 3);
+    assert_eq!(shop.paths().len(), 4);
 }
 
 fn at(position: u64) -> step::Place {
@@ -708,12 +713,12 @@ fn a_live_source_that_closed_the_connection_goes_on() {
     assert!(takes[0].drained && !takes[0].discarded);
     assert_eq!(takes[0].samples, vec![1_000; PART]);
     assert_eq!(rig.activity(), Activity::Playing);
-    assert_eq!(shop.paths(), ["a.wav", "a.wav"]);
+    assert_eq!(shop.paths(), ["a.wav"; 3]);
 }
 
 #[test]
 fn a_live_source_that_first_sends_much_at_once_goes_on() {
-    let much = bytes(&vec![2_000; RATE * 50]);
+    let much = bytes(&vec![2_000; RATE * 80]);
     let shop = once_heard(PART, move |_, _, stream| {
         ok(stream, RATE as u32);
         let _ = stream.write_all(&much);
@@ -726,48 +731,49 @@ fn a_live_source_that_first_sends_much_at_once_goes_on() {
 }
 
 #[test]
-fn a_live_source_that_sends_piece_by_piece_goes_on_with_a_cushion() {
-    let cushion = Duration::from_millis(600);
-    let sent = Arc::new(Mutex::new(Vec::new()));
-    let pieces = Arc::clone(&sent);
-    let shop = once_heard(PART, move |_, _, stream| {
-        ok(stream, RATE as u32);
-        for _ in 0..8 {
-            pieces.lock().unwrap().push(Instant::now());
-            let piece = bytes(&vec![2_000; RATE * 6 / 5]);
-            if stream.write_all(&piece).is_err() {
-                return;
-            }
-            thread::sleep(Duration::from_millis(1_200));
-        }
+fn a_live_source_goes_on_from_the_beginning_of_a_new_connection() {
+    let shop = once_heard(PART, |count, _, stream| {
+        live(stream, 1_000 + 1_000 * count as i16, 10);
     });
-    let pace = Pace { cushion, ..awake() };
-    let limits = Limits {
-        stall: Duration::from_secs(3),
-        ..quick()
-    };
-    let rig = limited(&shop, pace, limits);
+    let rig = Rig::paced(&shop, awake());
     rig.play(&shop.url("a.wav"));
-    heard_again(&rig, 2_000);
-    let begun = rig.booth.takes()[1].begun;
-    let sent = sent.lock().unwrap();
-    let last = sent.iter().rfind(|&&at| at < begun).unwrap();
-    assert!(begun - *last >= cushion, "{:?}", begun - *last);
+    heard_again(&rig, 3_000);
+    let takes = rig.booth.takes();
+    assert_eq!(takes.len(), 2);
+    assert!(takes[1].samples[FADE_IN..].iter().all(|&s| s == 3_000));
+    assert_eq!(shop.paths().len(), 3);
 }
 
 #[test]
-fn a_stop_ends_the_wait_for_the_cushion() {
-    let shop = once_heard(PART, |_, _, stream| live(stream, 2_000, 10));
-    let pace = Pace {
-        cushion: Duration::from_secs(8),
-        ..awake()
-    };
-    let rig = Rig::paced(&shop, pace);
+fn a_live_source_goes_on_without_a_new_connection_when_it_is_refused() {
+    let shop = once_heard(PART, |count, _, stream| {
+        if count == 1 {
+            live(stream, 2_000, 10);
+        } else {
+            drop(stream.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n"));
+        }
+    });
+    let rig = Rig::paced(&shop, awake());
     rig.play(&shop.url("a.wav"));
-    rig.wait("the second request", |_| shop.paths().len() == 2);
-    thread::sleep(Duration::from_millis(3_500));
-    let asked = Instant::now();
+    heard_again(&rig, 2_000);
+    assert_eq!(rig.booth.takes().len(), 2);
+    assert_eq!(shop.paths().len(), 3);
+}
+
+#[test]
+fn a_stop_ends_the_wait_for_the_new_connection() {
+    let shop = once_heard(PART, |count, _, stream| {
+        if count == 1 {
+            live(stream, 2_000, 10);
+        } else {
+            silence(stream);
+        }
+    });
+    let rig = slow_to_answer(&shop, awake());
+    rig.play(&shop.url("a.wav"));
+    rig.wait("the new connection", |_| shop.paths().len() == 3);
     rig.player.stop();
+    let asked = Instant::now();
     rig.idle();
     assert!(asked.elapsed() < Duration::from_secs(1));
     assert_eq!(rig.booth.count(), PART);
@@ -776,7 +782,7 @@ fn a_stop_ends_the_wait_for_the_cushion() {
 #[test]
 fn a_live_source_is_asked_until_it_is_back() {
     type Answer = fn(&mut TcpStream);
-    let answers: [(&str, Answer); 4] = [
+    let answers: [(&str, Answer); 5] = [
         ("closed without an answer", |_| {}),
         ("an empty body", |stream| {
             drop(stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n"))
@@ -785,6 +791,9 @@ fn a_live_source_is_asked_until_it_is_back() {
         ("silent before the sound", |stream| {
             ok(stream, RATE as u32);
             silence(stream);
+        }),
+        ("ends after 10 s of sound", |stream| {
+            file(stream, &vec![2_000; RATE * 10])
         }),
     ];
     for (name, answer) in answers {
@@ -798,7 +807,7 @@ fn a_live_source_is_asked_until_it_is_back() {
         let rig = Rig::paced(&shop, awake());
         rig.play(&shop.url("a.wav"));
         heard_again(&rig, 2_000);
-        assert_eq!(shop.paths().len(), 4, "{name}");
+        assert_eq!(shop.paths().len(), 5, "{name}");
     }
 }
 
@@ -825,16 +834,19 @@ fn a_file_that_ended_is_not_played_again() {
 
 #[test]
 fn a_file_with_another_beginning_is_not_played_again() {
-    let other = bytes(&vec![2_000; RATE * 120]);
-    let shop = once_heard(PART, move |_, _, stream| {
-        ok(stream, RATE as u32);
-        let _ = stream.write_all(&other);
-    });
-    let rig = Rig::paced(&shop, awake());
-    rig.play(&shop.url("a.wav"));
-    rig.idle();
-    assert_eq!(rig.booth.samples(), vec![1_000; PART]);
-    assert_eq!(shop.paths().len(), 2);
+    for (seconds, slower) in [(40, 0), (60, 0), (120, 0), (100, 5)] {
+        let other = bytes(&vec![2_000; RATE * seconds]);
+        let shop = once_heard(PART, move |_, _, stream| {
+            ok(stream, RATE as u32);
+            let _ = stream.write_all(&other);
+            slowly(stream, &vec![2_000; RATE * slower]);
+        });
+        let rig = Rig::paced(&shop, awake());
+        rig.play(&shop.url("a.wav"));
+        rig.idle();
+        assert_eq!(rig.booth.samples(), vec![1_000; PART], "{seconds} s");
+        assert_eq!(shop.paths().len(), 2, "{seconds} s");
+    }
 }
 
 #[test]
@@ -1023,7 +1035,7 @@ fn an_announcement_during_the_search_plays_and_the_live_source_follows() {
     let takes = rig.booth.takes();
     assert_eq!(takes.len(), 4, "music, cue, speech, music");
     assert_eq!(takes[2].samples, vec![3_000; 4_800]);
-    assert_eq!(shop.paths(), ["a.wav", "a.wav", "speech.wav"]);
+    assert_eq!(shop.paths(), ["a.wav", "a.wav", "speech.wav", "a.wav"]);
     assert_eq!(rig.activity(), Activity::Playing);
 }
 
@@ -1100,7 +1112,7 @@ fn a_live_source_that_closed_during_a_pause_goes_on_after_it() {
     assert_eq!(shop.paths(), ["a.wav"]);
     rig.player.transport(Transport::Play);
     heard_again(&rig, 2_000);
-    assert_eq!(shop.paths(), ["a.wav", "a.wav"]);
+    assert_eq!(shop.paths(), ["a.wav"; 3]);
 }
 
 #[test]
