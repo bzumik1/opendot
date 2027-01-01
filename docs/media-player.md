@@ -109,7 +109,7 @@ The agent has no echo cancellation, so it never plays into an open microphone. I
   - For a voice command the 240 s include the wait for Home Assistant's answer, up to 180 s, and the spoken answer itself. A very slow and long answer is played to its end, and then the music ends instead of going on.
   - A timer that nobody dismisses rings for 5 minutes. Music that was playing has ended by then and does not come back; music that the user had paused before can still go on.
   - Items added to the queue of a paused player wait with it and do not end the pause.
-- A paused stream keeps its connection and stops reading. If the server has closed it meanwhile, the rest in the buffer still plays. Nothing is fetched again. Home Assistant's own proxy keeps the connection, so a file goes on where it stopped if the server it comes from waits as well. A live radio does not wait: after a pause of some minutes, about one to two minutes of old sound follow and the item ends. A reverse proxy with its default send timeout (nginx: 60 s) closes a paused stream, and after `play` only the buffered seconds are heard.
+- A paused stream keeps its connection and stops reading. If the server has closed it meanwhile, the rest in the buffer still plays. Home Assistant's own proxy keeps the connection, so a file goes on where it stopped if the server it comes from waits as well. A live radio does not wait: after a pause of some minutes, about one to two minutes of old sound follow, and then the agent [asks for the station again](#limits-and-memory) and goes on from now. A reverse proxy with its default send timeout (nginx: 60 s) closes a paused stream without a proper end, and after `play` only the buffered seconds are heard.
 - **The hardware mute switch has nothing to do with the player.** No playback, decoder, stall or time-out path reads or writes the microphone's mute state. Muting the microphone does not stop music, and muting the output does not open the microphone. The unit tests and the checks below compare both states before and after failing, stalled and stopped media.
 
 Media goes on when the API client disconnects, as before. One limit applies to `https` URLs in an `announce-https` build: the clock that checks the certificate comes from the API connection that sent the command and closes with it. The item that is playing goes on, also after its source went silent for a while, but items it left in the queue, and a repeat, fail with a time error once that connection has closed; Home Assistant or Music Assistant has to send them again. Plain `http` items are not affected.
@@ -138,6 +138,7 @@ The agent decodes WAV only: 16-bit PCM, one or two channels, 8 to 96 kHz. MP3, F
 | response head | 8 KiB, status 200 only, no redirect |
 | stall | 15 s for each block of at least 4 KiB, also when data drips in, counted only while reading; what arrived of the last block is still played |
 | a source that went silent | asked again for up to 300 s, see below |
+| a live source that closed the connection | asked again for up to 60 s, see below |
 | length of one stream | 24 h, then a normal end |
 | pause by the user | 1 h |
 | hold by a voice command, an announcement or a timer | 240 s |
@@ -156,10 +157,23 @@ Music Assistant answers before it opens its source and gives itself up to 20 s, 
 - After one return Home Assistant regards the address as used and forgets it at the next announcement or the next item. If the source goes silent once more after that, the answer is an error and the item ends.
 - Items from `--media-source` end after 15 s as before, because Music Assistant keeps its own position.
 
+**A live source that closes the connection**, for example a radio station that restarts, looks to the agent like the end of a file: Home Assistant's conversion ends and closes its answer in the normal way. After at least 60 s of sound, with nothing in the queue and repeat off, the agent therefore plays what it has, releases the output and asks for the same URL once more before the item ends:
+
+- The same first 32 KiB of sound as at the start (0.3 s of mono at 48 kHz) mean a file. So does an answer that gives more than 30 s of sound faster than 1.5 times real time. The item then ends, and nothing of this answer is played.
+- An answer that gives less than 1.5 times real time for two seconds is live and goes on from now.
+- While the source cannot be reached or the answer has no sound, the agent asks again, with the pauses above, for up to 60 s from the end of the sound, and a request that is still open then is dropped. The entity stays `PLAYING` for that time. An error status ends the item at once. So does a new item in the queue, or repeat, also during a request without an answer and until the source is heard again. While the user has paused the search or a voice run or an announcement is on, this waits until it is over.
+- A file whose beginning is another one each time, for example a podcast with inserted advertising, and that arrives slower than 1.5 times real time counts as live. It starts again near its beginning, and can do so at each end until the 24 h of one stream are over.
+- An announcement or another item for this Echo during the search, or after one such return, can make Home Assistant forget the address. The answer is then an error and the item ends.
+- A source that came back once may also end sooner. At the third end in a row after less than 60 s of sound the item ends.
+- **Over `https`** the time for the certificate is asked from the API connection that sent the command. Once it has closed, the item ends as before; the kept time of a source that went silent is not used here.
+- Every item of 60 s or more that plays alone costs one more short request at its end. The state becomes `IDLE` after its first 32 KiB, so on a slow Home Assistant by the start of a conversion later. Items from `--media-source` are not asked for again.
+- A station that starts every connection with the same recording of at least 32 KiB counts as a file, and the item ends as before.
+
 | Memory | Bound |
 |---|---|
 | receive buffer in the kernel, set before the connection | 192 KiB for media, 64 KiB for speech; the log says when the kernel gives less |
 | audio in the agent | the decoder's 4 KiB, one block being collected, one in the channel, and at most two in the media thread; a block is 4 KiB plus at most one read, never more than 8 KiB |
+| beginning of an item, kept to tell a file from a live source | 32 KiB, and 32 KiB more while they are compared |
 | response head and WAV header | 8 KiB; other chunks before the audio are skipped up to 64 KiB without being kept |
 | queue | 16 × 2 KiB |
 | [conversion to 96000 Hz](announcements.md#the-dl2-format) | one table of filter weights, at most 282 KB (22050 Hz), one shared 55 KB filter kernel and per stream a few thousand input samples |

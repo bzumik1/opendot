@@ -16,9 +16,11 @@ const WAIT: Duration = Duration::from_millis(20);
 const WINDOW: Duration = Duration::from_secs(1);
 const SLOW_WINDOWS: u32 = 2;
 const FILE_SPEED: f64 = 1.5;
-const STEADY_SECONDS: u64 = 60;
+const STEADY: Duration = Duration::from_secs(60);
 const MAX_SHORT: u32 = 3;
 const EMPTY_RETRIES: u32 = 5;
+const OPENING_BYTES: usize = 32 * 1024;
+const LONGEST_BURST: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Loss {
@@ -30,6 +32,7 @@ pub(super) struct Loss {
 pub(super) struct Returns {
     last: Option<(u64, Instant)>,
     short: u32,
+    live: bool,
 }
 
 impl Returns {
@@ -44,8 +47,7 @@ impl Returns {
         if refusal != Refusal::Stalled {
             return None;
         }
-        let steady = STEADY_SECONDS * u64::from(format.rate) * format.frame_bytes() as u64;
-        if heard - before >= steady {
+        if heard - before >= bytes_in(format, STEADY) {
             self.short = 0;
         }
         let now = Instant::now();
@@ -56,6 +58,37 @@ impl Returns {
             again: false,
         })
     }
+
+    pub(super) fn ended(&mut self, format: Format, heard: u64, listened: Duration) -> bool {
+        let before = self.last.map_or(0, |(before, _)| before);
+        if heard - before >= bytes_in(format, listened) {
+            self.short = 0;
+        } else if !self.live {
+            return false;
+        }
+        self.last = Some((heard, Instant::now()));
+        self.short += 1;
+        self.short <= MAX_SHORT
+    }
+
+    pub(super) fn revived(&mut self) {
+        self.live = true;
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Opening(Vec<u8>);
+
+impl Opening {
+    pub(super) fn keep(&mut self, block: &[u8]) {
+        let wanted = block.len().min(OPENING_BYTES - self.0.len());
+        self.0.extend_from_slice(&block[..wanted]);
+    }
+}
+
+fn bytes_in(format: Format, time: Duration) -> u64 {
+    let frames = time.as_millis() as u64 * u64::from(format.rate) / 1000;
+    frames * format.frame_bytes() as u64
 }
 
 pub(super) struct Back {
@@ -125,6 +158,54 @@ impl Reader {
         }
     }
 
+    pub(super) fn revive(&self, format: Format, opening: &Opening) -> Result<Option<Back>, String> {
+        let begun = Instant::now();
+        let until = begun + self.desk.pace.revive;
+        loop {
+            let asked = Instant::now();
+            if asked >= until || self.clock_closed() {
+                return Ok(None);
+            }
+            let pause = match self.live(format, opening, until) {
+                Ok(back) => {
+                    if back.is_some() {
+                        eprintln!(
+                            "media: the live source is back after {:.1} s",
+                            begun.elapsed().as_secs_f64()
+                        );
+                    }
+                    return Ok(back);
+                }
+                Err(Miss::Unreachable) => self.desk.pace.retry,
+                Err(Miss::Empty) => self.desk.pace.retry * EMPTY_RETRIES,
+                Err(Miss::Final(_)) => return Ok(None),
+            };
+            self.rest(pause.saturating_sub(asked.elapsed()))?;
+        }
+    }
+
+    fn live(
+        &self,
+        format: Format,
+        opening: &Opening,
+        until: Instant,
+    ) -> Result<Option<Back>, Miss> {
+        let mut decoder = self.open_again(format, Self::time)?;
+        let mut start = Opening::default();
+        while start.0.len() < opening.0.len() {
+            let limit = (Instant::now() + self.desk.limits.stall).min(until);
+            decoder.source().within(limit, Refusal::Stalled);
+            let block = decoder.next_block().map_err(DecodeError::from)?;
+            start.keep(block.ok_or(Miss::Empty)?);
+        }
+        if start.0.starts_with(&opening.0) {
+            return Ok(None);
+        }
+        let burst = bytes_in(format, LONGEST_BURST);
+        let back = self.skip(decoder, format, burst, until)?;
+        Ok((back.position < burst).then_some(back))
+    }
+
     fn rest(&self, pause: Duration) -> Result<(), String> {
         let begun = Instant::now();
         while begun.elapsed() < pause {
@@ -144,11 +225,19 @@ impl Reader {
     }
 
     #[cfg(feature = "announce-https")]
-    fn out_of_time(&self, now: Instant) -> bool {
+    fn clock_closed(&self) -> bool {
         let clock = self.entry.order.clock.as_ref();
-        self.entry.target.origin.secured()
-            && clock.is_none_or(|clock| clock.is_closed())
-            && self.kept_time(now).is_none()
+        self.entry.target.origin.secured() && clock.is_none_or(|clock| clock.is_closed())
+    }
+
+    #[cfg(not(feature = "announce-https"))]
+    fn clock_closed(&self) -> bool {
+        false
+    }
+
+    #[cfg(feature = "announce-https")]
+    fn out_of_time(&self, now: Instant) -> bool {
+        self.clock_closed() && self.kept_time(now).is_none()
     }
 
     #[cfg(not(feature = "announce-https"))]
@@ -177,15 +266,24 @@ impl Reader {
         self.time()
     }
 
-    fn back(&self, format: Format, position: u64, until: Instant) -> Result<Back, Miss> {
+    fn open_again(
+        &self,
+        format: Format,
+        time: impl FnOnce(&Self) -> Result<Time, Refusal>,
+    ) -> Result<Decoder<Body>, Miss> {
         let late = Instant::now() + self.desk.limits.response;
-        let time = self.time_again()?;
+        let time = time(self)?;
         let mut body = self.fetch(time)?;
         body.within(late, Refusal::ResponseTimeout);
         let decoder = Decoder::open(body)?;
         if decoder.format() != format {
             return Err(Miss::Final("the stream came back in another format".into()));
         }
+        Ok(decoder)
+    }
+
+    fn back(&self, format: Format, position: u64, until: Instant) -> Result<Back, Miss> {
+        let decoder = self.open_again(format, Self::time_again)?;
         self.skip(decoder, format, position, until)
     }
 
