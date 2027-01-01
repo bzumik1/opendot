@@ -16,7 +16,7 @@ const wanted = process.env.OPENDOT_VAULT_BROWSERS?.split(',')
 
 export const absent = (kind: Kind): string | null => {
   if (wanted) return wanted.includes(kind) ? null : 'it is not in OPENDOT_VAULT_BROWSERS'
-  return existsSync(TYPES[kind]!.executablePath()) ? null : 'it is not installed'
+  return process.env.CI || existsSync(TYPES[kind]!.executablePath()) ? null : 'it is not installed'
 }
 
 const firefoxHome = fileURLToPath(new URL('../../node_modules/.testkit/firefox-home', import.meta.url))

@@ -38,9 +38,33 @@
       ]
     }
   ],
+  "vitest": ["unit", "device"],
+  "page": [
+    { "part": "faults", "tests": ["faults.spec.ts"], "browsers": ["chromium"] },
+    { "part": "install", "tests": ["install-web.spec.ts"], "browsers": ["chromium"] },
+    { "part": "vault", "tests": ["vault.spec.ts", "vault-real.spec.ts"], "browsers": ["chromium", "firefox"] },
+    {
+      "part": "rest",
+      "tests": [
+        "capability.spec.ts", "downloads.spec.ts", "finish.spec.ts", "first-contact.spec.ts",
+        "install.spec.ts", "pair.spec.ts", "rollback.spec.ts", "safety.spec.ts", "shots.spec.ts",
+        "simple.spec.ts", "usb.spec.ts"
+      ],
+      "browsers": ["chromium"]
+    }
+  ],
   "browser": [
     { "part": "companion", "tests": ["companion.ts"], "workers": 1 },
     { "part": "demo", "tests": ["demo.ts"], "workers": 3 }
   ],
-  "by_hand": ["guided.ts"]
+  "by_hand": [
+    {
+      "file": "guided.ts",
+      "reason": "It has never run in CI. docs/web-flasher.md says how to run it by hand."
+    }
+  ],
+  "helpers": [
+    "bench.ts", "checks.ts", "contact/page.tsx", "flow.ts", "gate/page.ts", "gate/real/page.ts", "harness.ts",
+    "mock.ts", "serve.mjs", "setup.ts", "usb.ts", "usb/page.ts", "vault/browsers.ts", "vault/page.ts"
+  ]
 }
