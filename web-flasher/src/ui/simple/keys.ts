@@ -219,7 +219,8 @@ const EARLIER: Record<string, Key> = { userdata: 'ended.reason.leftover', opendo
 const reasonOf = ({ code, checks }: NonNullable<Simple['problem']>, written: boolean): Key => {
   const earlier = checks.length === 1 ? EARLIER[checks[0] as string] : undefined
   if (earlier) return earlier
-  if (checks.length > 0) return code === 'E_BACKUP' ? 'stopped.uncertain.text' : 'stopped.differs'
+  if (code === 'E_BACKUP' && checks.length > 0) return checks.includes(UNNAMED) ? 'stopped.unnamed.text' : 'stopped.uncertain.text'
+  if (checks.length > 0) return 'stopped.differs'
   if (code === 'E_SESSION' && written) return 'ended.reason.earlier'
   return (written ? undefined : CLEAN[code]) ?? OWN[code] ?? codeKey(code)
 }
@@ -239,7 +240,8 @@ export const endView = (problem: NonNullable<Simple['problem']>, { written, inst
       report: false,
     }
   }
-  const unfit = problem.checks.length > 0 && problem.code !== 'E_BACKUP'
+  const uncertain = problem.code === 'E_BACKUP'
+  const unfit = uncertain ? problem.checks.includes(UNNAMED) : problem.checks.length > 0
   return {
     title: 'ended.title',
     reason: reasonOf(problem, written),
@@ -251,7 +253,7 @@ export const endView = (problem: NonNullable<Simple['problem']>, { written, inst
     entry: unfit ? 'other' : 'stop',
     again: !unfit,
     key: false,
-    report: problem.checks.some((check) => !EARLIER[check]),
+    report: !uncertain && problem.checks.some((check) => !EARLIER[check]),
   }
 }
 

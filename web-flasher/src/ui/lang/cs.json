@@ -649,7 +649,7 @@
       },
       "other": {
         "q": "OpenDot do tohoto Echa nejde nainstalovat",
-        "a": "OpenDot nebyl vyzkoušený se softwarem tohoto Echa, jeho část nešla přečíst, nebo v Echu jsou soubory z dřívější instalace. Řiďte se kroky na obrazovce. Pokud už máte uložený soubor se zálohou, nechte si ho."
+        "a": "OpenDot nebyl vyzkoušený se softwarem tohoto Echa, jeho část nešla přečíst nebo k ničemu přiřadit, nebo v Echu jsou soubory z dřívější instalace. Řiďte se kroky na obrazovce. Pokud už máte uložený soubor se zálohou, nechte si ho."
       },
       "unverified": {
         "q": "Nejde ověřit, že se OpenDot spustil",

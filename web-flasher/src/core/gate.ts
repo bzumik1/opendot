@@ -170,6 +170,15 @@ export class Unsupported extends Stop {
   }
 }
 
+export class Uncertain extends Stop {
+  readonly checks: string[]
+  constructor(checks: string[]) {
+    super('E_BACKUP', 'It is not certain that the backup holds everything. Nothing was changed on the Echo.')
+    this.name = 'Uncertain'
+    this.checks = checks
+  }
+}
+
 export const phaseOf = (text: string | null): Phase => (text === null ? 'nothing' : (PHASES.find((phase) => phase === text) ?? 'writing'))
 
 export const bound = (held: Binding, present: Binding): boolean =>
@@ -707,6 +716,7 @@ export const openGate = async ({ rules, record, vault, download, opened }: Setup
         const backup = await pieces(held)
         const identity = await identify(rules, backup)
         if (!known(identity)) throw new Unsupported(identity.checks.filter((check) => !check.ok).map((check) => check.id))
+        if (identity.unclear.length > 0) throw new Uncertain([...identity.unclear])
         const { volumes, idmePeb, recorded } = await wayBack(backup, identity)
         if (recorded) throw new Unsupported(['opendot'])
         return { fingerprint: identity.fingerprint, volumes, idmePeb }

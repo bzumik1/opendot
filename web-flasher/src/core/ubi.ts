@@ -117,13 +117,11 @@ export const scanUbi = async (source: RawSource, eccOffsets: number[] = []): Pro
 
 const blank = (data: Uint8Array): boolean => data.every((byte) => byte === 0xff)
 
-const nameless = async (source: RawSource, peb: number, page: Uint8Array, eccOffsets: number[]): Promise<string | null> => {
-  const unread = (from: number, to: number): boolean => eccOffsets.some((at) => at >= peb * PEB + from && at < peb * PEB + to)
+export const nameless = async (page: Uint8Array, unread: { headers: boolean; data: boolean }, data: () => Promise<Uint8Array>): Promise<string | null> => {
   const counted = hex(page.subarray(0, 5)) === EC_MAGIC && headerOk(page)
-  if (!unread(0, PEB - LEB) && (!counted || blank(page.subarray(VID_AT, VID_AT + 64)))) return null
-  const dataUnread = unread(PEB - LEB, PEB)
-  if (!dataUnread && blank(await readLeb(source, peb))) return null
-  return counted && !dataUnread ? UNNAMED : UNREAD
+  if (!unread.headers && (!counted || blank(page.subarray(VID_AT, VID_AT + 64)))) return null
+  if (!unread.data && blank(await data())) return null
+  return counted && !unread.data ? UNNAMED : UNREAD
 }
 
 export const contested = async (source: RawSource, map: UbiMap, saved: readonly string[], eccOffsets: number[] = []): Promise<string[]> => {
@@ -135,7 +133,8 @@ export const contested = async (source: RawSource, map: UbiMap, saved: readonly 
     const page = (await source.read(peb * RAW_PEB, PAGE)).subarray(0, PAGE)
     const header = page.subarray(VID_AT, VID_AT + 64)
     if (hex(header.subarray(0, 5)) !== VID_MAGIC || !headerOk(header)) {
-      const name = await nameless(source, peb, page, eccOffsets)
+      const unread = (from: number, to: number): boolean => eccOffsets.some((at) => at >= peb * PEB + from && at < peb * PEB + to)
+      const name = await nameless(page, { headers: unread(0, PEB - LEB), data: unread(PEB - LEB, PEB) }, () => readLeb(source, peb))
       if (name) found.add(name)
       continue
     }

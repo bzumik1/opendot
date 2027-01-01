@@ -649,7 +649,7 @@
       },
       "other": {
         "q": "OpenDot cannot be installed on this Echo",
-        "a": "OpenDot was not tested with the software of this Echo, a part of it could not be read, or files of an earlier installation are on it. Follow the steps on the screen. If you have already saved a backup file, keep it."
+        "a": "OpenDot was not tested with the software of this Echo, a part of it could not be read or assigned to anything, or files of an earlier installation are on it. Follow the steps on the screen. If you have already saved a backup file, keep it."
       },
       "unverified": {
         "q": "What if the start of OpenDot could not be verified?",

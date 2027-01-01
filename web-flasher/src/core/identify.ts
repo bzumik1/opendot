@@ -5,7 +5,7 @@ import type { Manifest } from './journal'
 import { plan, type Plan } from './plan'
 import { decodeRecord } from './record'
 import { Stop } from './stop'
-import { pebOf, readVolume, scanUbi, type RawSource, type UbiMap } from './ubi'
+import { nameless, pebOf, readVolume, scanUbi, type RawSource, type UbiMap } from './ubi'
 
 const TABLE_ID = 0x7fffefff
 const RECORD = 172
@@ -42,6 +42,7 @@ export interface Check {
 export interface Identity {
   readonly checks: readonly Readonly<Check>[]
   readonly fingerprint: string | null
+  readonly unclear: readonly string[]
 }
 
 export interface WayBack {
@@ -108,6 +109,7 @@ interface Flash {
   source: RawSource
   copies: Map<string, Block>
   damaged: Set<number>
+  unclear: string[]
 }
 
 const judged = new WeakMap<Identity, { given: VerifiedBackup; backup: VerifiedBackup; copies: Map<string, Block> }>()
@@ -118,11 +120,18 @@ const readData = async (rules: Plan, source: RawSource, peb: number): Promise<By
 const scan = async (rules: Plan, source: RawSource, ecc: number[]): Promise<Flash> => {
   const dataAt = rules.limits.peb - rules.limits.leb
   const copies = new Map<string, Block>()
+  const unclear = new Set<string>()
   for (let peb = 0; peb < source.pebs; peb++) {
     const data = await readData(rules, source, peb)
     const head = data.subarray(VID_AT, VID_AT + 64)
     const at = view(head)
-    if (!VID_MAGIC.every((byte, i) => head[i] === byte) || crcRaw(head.subarray(0, 60)) !== at.getUint32(60)) continue
+    if (!VID_MAGIC.every((byte, i) => head[i] === byte) || crcRaw(head.subarray(0, 60)) !== at.getUint32(60)) {
+      const start = peb * rules.limits.peb
+      const unread = (from: number, to: number): boolean => ecc.some((offset) => offset >= start + from && offset < start + to)
+      const name = await nameless(data, { headers: unread(0, dataAt), data: unread(dataAt, rules.limits.peb) }, async () => data.subarray(dataAt))
+      if (name) unclear.add(name)
+      continue
+    }
     const size = at.getUint32(20)
     const whole = head[6] === 0 || (size <= data.length - dataAt && crcRaw(data.subarray(dataAt, dataAt + size)) === at.getUint32(32))
     const sqnum = at.getBigUint64(40)
@@ -131,7 +140,7 @@ const scan = async (rules: Plan, source: RawSource, ecc: number[]): Promise<Flas
     if (!have || (whole === have.whole ? sqnum > have.sqnum : whole)) copies.set(key, { peb, sqnum, whole })
   }
   const damaged = new Set(ecc.map((offset) => Math.floor(offset / rules.limits.peb)))
-  return { rules, source, copies, damaged }
+  return { rules, source, copies, damaged, unclear: [...unclear] }
 }
 
 const readLeb = async ({ rules, source }: Flash, block: Block | undefined): Promise<Bytes> =>
@@ -341,7 +350,9 @@ export const identify = async (rules: Plan, given: VerifiedBackup): Promise<Iden
   checks.push(...(await rollback(rules, flash)), await firstLoader(flash))
   const identity = await unitIdentity(flash)
   checks.push(identity.result)
-  const result = Object.freeze({ checks: Object.freeze(checks.map((entry) => Object.freeze(entry))), fingerprint: identity.fingerprint })
+  const result = Object.freeze({
+    checks: Object.freeze(checks.map((entry) => Object.freeze(entry))), fingerprint: identity.fingerprint, unclear: Object.freeze(scanned.unclear),
+  })
   if (known(result)) judged.set(result, { given, backup, copies: scanned.copies })
   return result
 }

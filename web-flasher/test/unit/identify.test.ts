@@ -277,9 +277,9 @@ describe('identification, one refusal at a time', () => {
 
   test('an Echo is known only when there are checks and all of them pass', () => {
     const good = { id: 'misc', ok: true, detail: '' }
-    expect(known({ checks: [], fingerprint: null })).toBe(false)
-    expect(known({ checks: [good, { ...good, ok: false }], fingerprint: null })).toBe(false)
-    expect(known({ checks: [good], fingerprint: null })).toBe(true)
+    expect(known({ checks: [], fingerprint: null, unclear: [] })).toBe(false)
+    expect(known({ checks: [good, { ...good, ok: false }], fingerprint: null, unclear: [] })).toBe(false)
+    expect(known({ checks: [good], fingerprint: null, unclear: [] })).toBe(true)
   })
 
   test('a torn misc volume is not read', async () => {

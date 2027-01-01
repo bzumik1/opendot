@@ -1,6 +1,6 @@
 import { makeAccess } from '../access'
 import type { Action, Simple, SimpleDo, Snapshot } from '../backend'
-import { Unsupported } from '../gate'
+import { Uncertain, Unsupported } from '../gate'
 import { readApiKey } from '../keys'
 import { Stop } from '../stop'
 import { cycle4, firstReport, trial } from './finish'
@@ -148,7 +148,7 @@ class Engine implements WebClient {
 
   private fail(stop: Stop): Stop {
     const { view, held } = this.run
-    const checks = stop instanceof Unsupported ? stop.checks : []
+    const checks = stop instanceof Unsupported || stop instanceof Uncertain ? stop.checks : []
     const problem = { code: stop.code, kind: kindOf(stop.code, view.written, view.writing), checks, interrupted: view.writing }
     view.detail(`stopped: ${stop.code}`)
     if (!moves(view.phase) && !this.stuck && !(view.phase === 'check' && view.written)) {

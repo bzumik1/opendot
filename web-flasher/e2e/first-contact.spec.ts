@@ -310,14 +310,14 @@ for (const [code, t] of [
     const buttons = page.locator('main button')
     for (const stop of [...Object.keys(t.stopped.codes).filter((key) => key.startsWith('E_')), 'E_ADDRESS', 'E_RETURN', 'E_INSTALLED', 'E_TOOL', 'E_DRYRUN', 'E_NEVER_SEEN']) {
       for (const [written, installed] of stop === 'E_INSTALLED' ? [[true, false]] : [[false, false], [true, false], [true, true]]) {
-        for (const checks of [[], ['misc'], ['userdata'], ['opendot']]) {
+        for (const checks of [[], ['misc'], ['userdata'], ['opendot'], ['unnamed-data'], ['unread-block']]) {
           const at = `${stop} ${written} ${installed} ${checks.join()}`
           await page.evaluate(() => (window as unknown as { stopAt: (...values: unknown[]) => void }).stopAt('E_UNEXPECTED', [], false, false))
           await run(page, 50)
           await page.evaluate(([given, names, wrote, whole]) => (window as unknown as { stopAt: (...values: unknown[]) => void }).stopAt(given, names, wrote, whole), [stop, checks, written, installed] as const)
           await run(page, 50)
-          const unfit = !written && checks.length > 0 && stop !== 'E_BACKUP'
-          const report = !written && checks.includes('misc') ? [t.compat.open, t.compat.copy] : []
+          const unfit = !written && (stop === 'E_BACKUP' ? checks.includes('unnamed-data') : checks.length > 0)
+          const report = !written && stop !== 'E_BACKUP' && checks.some((check) => !['userdata', 'opendot'].includes(check)) ? [t.compat.open, t.compat.copy] : []
           await expect(buttons, at).toHaveText([...(installed ? [t.done.key.show] : []), ...(written || unfit ? [] : [t.ended.clean.button]), ...report])
           if (installed) {
             await press(page, t.done.key.show)

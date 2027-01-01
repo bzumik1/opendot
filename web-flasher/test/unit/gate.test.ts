@@ -1,7 +1,7 @@
 import { describe, expect, test, vi } from 'vitest'
 import { concat, crc32, sha, utf8, view, type Bytes } from '../../src/core/bytes'
 import {
-  bound, fileName, listOf, phaseOf, Unsupported, type Binding, type SessionRecord,
+  bound, fileName, listOf, phaseOf, Uncertain, Unsupported, type Binding, type SessionRecord,
 } from '../../src/core/gate'
 import { Stop } from '../../src/core/stop'
 import { chosenFile, droppedFile, fileOf } from '../../src/host/chosen'
@@ -324,6 +324,21 @@ describe('the working copy', () => {
     ['with a valid record in the third block', [2], undefined],
   ])('of an Echo %s is not taken for OpenDot', async (_, records, spoil) => {
     const r = await rig({ echo: knownEcho({ records, spoil }) })
+    await r.session.recognise(await copying(r))
+  })
+
+  test.each([['unnamed-data', 'data'], ['unread-block', 'unread']] as const)('with a block of %s stops before the backup is offered', async (name, headless) => {
+    const r = await rig({ echo: knownEcho({ headless }) })
+    const copied = await copying(r)
+    const stop = await r.session.recognise(copied).catch((error: Uncertain) => error)
+    expect(stop).toBeInstanceOf(Uncertain)
+    expect(stop).toMatchObject({ code: 'E_BACKUP', checks: [name] })
+    expect(r.saved).toEqual([])
+    expect(flashed(r.soft)).toEqual([])
+  })
+
+  test('with a block whose writing had only begun goes on', async () => {
+    const r = await rig({ echo: knownEcho({ headless: 'empty' }) })
     await r.session.recognise(await copying(r))
   })
 

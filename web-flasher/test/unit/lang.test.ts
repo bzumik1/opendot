@@ -241,7 +241,12 @@ describe('the end of an installation in the page', () => {
       expect(endView(problem(code), WRITING).steps, code).toContain('ended.written.again')
     }
     expect(endView(problem('E_BL2'), CLEAN)).toMatchObject({ reason: 'ended.reason.missed', state: 'ended.clean.state', again: true })
-    expect(endView(problem('E_BACKUP', ['boot_a']), CLEAN)).toMatchObject({ reason: 'stopped.uncertain.text', again: true })
+    expect(endView(problem('E_BACKUP', ['unread-block']), CLEAN)).toMatchObject({ reason: 'stopped.uncertain.text', again: true, report: false })
+    for (const checks of [['unnamed-data'], ['unnamed-data', 'unread-block']]) {
+      const end = endView(problem('E_BACKUP', checks), CLEAN)
+      expect(end).toMatchObject({ reason: 'stopped.unnamed.text', entry: 'other', again: false, report: false })
+      expect(end.steps).toEqual(['ended.clean.earlier', 'ended.clean.power', 'ended.clean.unfit'])
+    }
     expect(endView(problem('E_DEVICE', ['misc']), CLEAN)).toMatchObject({ reason: 'stopped.differs', again: false })
   })
 

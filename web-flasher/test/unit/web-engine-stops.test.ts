@@ -27,7 +27,7 @@ const promised = async (r: WebRig): Promise<void> => {
   const end = endView(problem, web)
   expect(WEB_QUESTIONS.map(({ id }) => id)).toContain(end.entry)
   expect(web.installed).toBe(r.record.text === 'written')
-  expect(end.again).toBe(!web.written && !(problem.checks.length > 0 && problem.code !== 'E_BACKUP'))
+  expect(end.again).toBe(!web.written && (problem.checks.length === 0 || problem.checks.join() === 'unread-block'))
   await r.client.close()
   const next = webRig(softUnit(echo), { kept: { shelf: r.shelf, record: r.record } })
   if (end.again) {
@@ -382,6 +382,16 @@ test('OpenDot is not called installed when the note of it cannot be stored', asy
   expect(await codeOf(r.install())).toBe('E_DISK')
   expect(r.record.text).toBe('writing')
   expect(r.simple()).toMatchObject({ screen: 'stopped', web: { written: true, installed: false } })
+  await promised(r)
+})
+
+test.each([['unnamed-data', 'data'], ['unread-block', 'unread']] as const)('a block of %s ends the installation before the backup is offered', async (name, headless) => {
+  const unit = softUnit(knownEcho({ headless }))
+  const r = webRig(unit)
+  expect(await codeOf(r.toSecond())).toBe('E_BACKUP')
+  expect(r.simple()).toMatchObject({ screen: 'stopped', problem: { code: 'E_BACKUP', checks: [name] }, web: { written: false }, canRestore: false })
+  expect(r.saved).toEqual([])
+  expect(unit.commands.some((command) => WRITES.test(command))).toBe(false)
   await promised(r)
 })
 
