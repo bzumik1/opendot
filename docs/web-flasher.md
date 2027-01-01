@@ -2,7 +2,7 @@
 
 A guided host side for the USB installation of OpenDot on an Echo Dot 5th generation (`cannoli`). It drives `opendot-flash`, the tool that runs in the RAM flasher on the Echo, and adds what that tool leaves to the operator: the file transfer, the backup, the order of the session and the proof between the steps.
 
-**Status: nothing here has run on a physical Echo.** All results come from a simulator that runs the device script and either a stand-in or the real `opendot-flash.sh` under BusyBox. A session on a unit writes `uboot_a` and `uboot_b`, so it needs the `risk-reviewer` pass and Jakub's written approval that `CLAUDE.md` asks for.
+**Status: nothing here has run on a physical Echo.** Only a separate test page has [greeted one](#allow-the-echo-in-chrome-on-a-mac-in-advance). All results come from a simulator that runs the device script and either a stand-in or the real `opendot-flash.sh` under BusyBox. A session on a unit writes `uboot_a` and `uboot_b`, so it needs the `risk-reviewer` pass and Jakub's written approval that `CLAUDE.md` asks for.
 
 There are two ways to use it, with one page and one plan:
 
@@ -16,12 +16,12 @@ There are two ways to use it, with one page and one plan:
 | | Simple installation | Expert mode |
 |---|---|---|
 | For | an Echo Dot 5th generation with its original software, new or used | the bench, updates of an Echo that already runs OpenDot |
-| Person does | four steps, no files, four times unplug and plug in | every single step, chooses every file |
+| Person does | four steps and no files, in the browser one backup file; unplug and plug in four times, in the browser [more often](#the-first-step-in-the-browser) | every single step, chooses every file |
 | Language | Czech and English | English |
-| Where | companion only | companion and direct mode |
-| State | `simple.json` in the session folder | `session.json` in the session folder |
+| Where | companion; the version [in the browser](#the-simple-installation-in-the-browser) is unfinished | companion and direct mode |
+| State | `simple.json` in the session folder, in the browser the private storage of the page | `session.json` in the session folder |
 
-The program opens in the simple installation. "Expert mode" in the header leads to the other one, as long as the simple installation has written nothing. Outside the demo, a dialog says first that this mode can write to a real Echo. Each of the two refuses a session folder of the other.
+The program opens in the simple installation. "Expert mode" in the header leads to the other one, as long as the simple installation has written nothing. In the browser this covers only the open page: after it is loaded again, the page knows about an earlier write only when the person presses Continue. Outside the demo, a dialog says first that this mode can write to a real Echo. Each of the two refuses a session folder of the other.
 
 **The simple installation is switched off for real Echos.** It installs only a release that is signed by a key in `releaseKeys` of `web-flasher/shared/plan.json`, and that list is empty. The page then says that there is no official release yet, and no action touches USB, serial or the network. [What must be shown first](#before-a-release-key-is-added) comes before any key. The [demo](#demo) shows the whole way.
 
@@ -56,6 +56,8 @@ The program contains no BootROM exploit, no secure boot bypass, no vendor downlo
 - fastboot of that U-Boot (`18d1:4ee0`),
 - the serial console of our own flasher (`0525:a4a7`).
 
+The simple installation in the browser expects two programs of our own in place of the last two, a loader in the memory of the Echo (`1209:0001`) and an installer system (`1209:0002`). [They are not in this repository yet](#the-simple-installation-in-the-browser).
+
 What is shown and what is not, in the terms of [mainline U-Boot](mainline-uboot.md):
 
 | | |
@@ -86,9 +88,9 @@ The program opens the page in the default browser and prints its link. `--no-ope
 
 For a real installation prefer the companion over the direct mode: it goes on when the tab sleeps or closes, it writes files with `fsync`, and it needs nothing from the browser.
 
-### Direct mode (Chrome or Edge on a computer)
+### Direct mode (a page in the browser)
 
-Expert mode only. It can write to a real Echo, also while `releaseKeys` is empty.
+Expert mode needs Chrome or Edge. It can write to a real Echo, also while `releaseKeys` is empty. The [simple installation](#the-simple-installation-in-the-browser) is being moved here and is not finished.
 
 ```sh
 cd web-flasher
@@ -97,6 +99,139 @@ npm run build
 ```
 
 Serve `web-flasher/dist/hosted` from `localhost` or over HTTPS and open it. A hosted copy needs an origin of its own: any other page on the same origin could reach the granted USB and serial devices.
+
+### The simple installation in the browser
+
+The page goes through the whole installation over Web Serial: first contact, two readings, one backup file that the person saves and shows again, both system copies, the loaders and the report of the installed system. Without an official release, which is the case today, it says so and touches no device.
+
+What it has not got yet:
+
+- **The programs on the side of the Echo.** The page sends a loader into the memory of the Echo and talks to it and to an installer system. Here only the page, its plan and stand-ins for the tests know these two programs. With what this repository builds, the page cannot finish an installation on a real Echo.
+- **Going on after an interruption.** A lost cable, a closed tab or a missed start after the first one ends the installation. Nothing more is sent to the Echo. The last screen says whether the page had reached the part that writes. It counts from the note that the page stores just before the first command that writes, so after a stop at that moment it says that it does not know how much is written. If it had not reached that part, the person can start from the beginning, with a new backup. If it had, this version leads nowhere: the person keeps the cables and the backup file as they are. The note of a written OpenDot is made before its first start. A page that is opened again can therefore only say that OpenDot was written, not whether it runs.
+- **The way back.** The page cannot write the backup back to the Echo yet, and it says so before the first write. Every page compares the text in `INFO.txt` of the backup exactly. A page with the way back has to accept the present text too, or it refuses the files that were saved until then.
+- **A second Echo in the same browser.** The page keeps one note of an installation that wrote to an Echo, also after it was finished. With that note it starts no other installation in the same browser profile.
+- **Damaged volume header.** A damaged volume header in the backup stays unnoticed, as in the companion.
+- **Unseen start.** A start of the original software that nobody saw stays unnoticed, as in the companion. In Chrome it is an ordinary thing: while the browser's list of devices is open, the page has no time limit and does not see that the short window passed and the original software started. When the person then plugs the Echo in again and picks it, the page goes on. Before the first write it still compares the seven saved volumes, but not the other parts of the flash. If such a start changed one of the other parts, the way back may not fit any more, or the Echo may refuse it.
+- **Old kit image.** The flasher image in `flasherFits` does not know `opendot-flash access check`, see "Known gaps" below. The page stops before it writes, but only after the whole backup.
+- **Second write.** If only the small script around a write dies, the Echo accepts a second write while the first one goes on, see "Known gaps" below.
+- **Commands on the Echo.** No test compares the commands of the page with what the installer system has, see "Known gaps" below.
+- **Late port.** After a start the page looks 5 seconds for the port of the loader, 15 for the installer system and 30 for OpenDot. Then it asks for a permission, for 10 minutes at most, in the last check for 25, and says that it does not see the Echo. It does not notice that an allowed port appeared after all. After the system was written, such a stop leaves the Echo half installed.
+- **Report of another Echo.** In the last step the page judges the report before it compares the network address in it. The report of another Echo with OpenDot can then look like a damaged installation, and the page gives the wrong advice.
+- **One damaged report.** The page does not ask again when a report arrives damaged. It stops, although the installation may be fine.
+- **Stalled download.** The download of a release has no time limit.
+- **Two Echos on one computer.** If the browser knows two connected devices with the same USB number, the page takes one of them and does not stop. The comparison with the backup stops it before it writes to another Echo.
+- **Test numbers for USB.** `1209:0001` and `1209:0002` are numbers for tests. Only a unit test refuses them together with a release key; the build does not.
+- **Setting in advance.** The [file for Chrome](#allow-the-echo-in-chrome-on-a-mac-in-advance) allows only the first port of the Echo. The loader and the installer system need entries of their own, with their final numbers.
+- **Tests with the real programs.** The page was not yet tried together with the real code of the loader, nor while the real installer system writes.
+
+The order differs from the companion, because the settings of the new system are part of the one backup file: the page asks for the Wi-Fi first, then reads the Echo twice and saves the file. Choosing the saved file is the last consent; when it matches, the installation begins.
+
+It has run only against a simulated Echo, never with a real one. [These conditions](#before-the-page-gets-a-public-address) come before a public address.
+
+### The first step in the browser
+
+The page sends the first program to the Echo over Web Serial. This step changes nothing in the flash.
+
+BL2 shows its port (`0e8d:2000`) only for a moment after power-on, 0.57 to 0.80 s in our measurements, and a browser may use only a port that the person has allowed.
+
+| | Chrome, Edge (main way) | Firefox 151 or newer |
+|---|---|---|
+| The person | reads what to do with the mouse, opens the browser's window, plugs in, keeps clicking where the line will appear, moves the mouse a little while doing so, and presses Enter when the line is there | plugs in when the page says NOW and allows it without hurry; one more power cycle follows |
+| Window closed too early, first start | Enter opens it again, no new power cycle | – |
+| Too late, first start | nothing is sent until the person asks for the next try; after three misses the page also names Firefox, with the reason | the person asks for the next try |
+| Next power cycles | no click if the Echo reports a USB serial number that stays the same, or on Windows as long as the device instance stays the same; otherwise the same again | no click while the page stays open and the port keeps its name |
+
+**Only the first start can be repeated.** From the end of the backup on, a start that the page did not see could have changed the Echo. So every later start has one try: a closed window, a late click or an Echo that does not appear ends the installation, and the page says so before the person plugs in.
+
+The number of power cycles is four when the browser may use the port of the Echo again without asking, five when it asks at each start, and one more for every miss at the first start. If OpenDot does not report after its first start, the page asks for one more. After the installation the browser may also ask for the running OpenDot more than once.
+
+If the page waits for a known Echo twice in vain, it forgets the permission and asks again.
+
+Safari and phones cannot do it, and the page says what to open instead. The one Echo that was measured reports no USB serial number, so Chrome on a Mac is expected to ask again at every start; [a setting made in advance](#allow-the-echo-in-chrome-on-a-mac-in-advance) avoids that. This page itself was tried with software Echos only. The tests use a mock. A real Chromium and a real Firefox under Linux sent this first program to a USB device made in software; that is a trial of this one step in the browser, not of a whole installation. Windows is not tried. On a Mac, one person needed five tries to allow the Echo by hand in a test page.
+
+### Allow the Echo in Chrome on a Mac in advance
+
+**Status: measured with a test page on one Echo. The page of this repository does not offer the file yet.** An unsigned file is meant only for testers who know what it is, and the way by hand stays next to it. For everybody else it has to be signed first.
+
+Chrome has a setting that lets one web address use one kind of USB serial device without a question: [`SerialAllowUsbDevicesForUrls`](https://chromeenterprise.google/policies/serial-allow-usb-devices-for-urls/). Companies set it for their computers. On a Mac a person can set it for themselves with a small configuration profile, a file that ends in `.mobileconfig`. The page may then open the port of the Echo as soon as it appears. Nobody has to click within a second, and it does not matter that the Echo has no USB serial number.
+
+#### What is in the file
+
+| Part | Value | Meaning |
+|---|---|---|
+| `PayloadType` of the inner part | `com.google.Chrome` | only Chrome reads it |
+| `SerialAllowUsbDevicesForUrls` → `urls` | the exact address of the page | no other page gets anything. Scheme, host and port must match |
+| `SerialAllowUsbDevicesForUrls` → `devices` | vendor 3725, product 8192, which is `0e8d:2000` | the port that BL2 shows at power-on. This is MediaTek's general number for its loader, and phones use it too. The file does not name one Echo |
+| `PayloadScope` | `User` | only the person who installs it, not the whole Mac |
+| `PayloadRemovalDisallowed` | `false` | the person can delete it at any time |
+| [`DurationUntilRemoval`](https://developer.apple.com/documentation/devicemanagement/toplevel) | a number of seconds; 3 days are planned | asks macOS to delete the file after this time. Seen working [once, with 2 hours](#what-was-measured), so still delete it yourself when you are done |
+
+The file holds this one setting and no program. The core of it:
+
+```xml
+<key>SerialAllowUsbDevicesForUrls</key>
+<array>
+  <dict>
+    <key>devices</key>
+    <array>
+      <dict>
+        <key>vendor_id</key><integer>3725</integer>
+        <key>product_id</key><integer>8192</integer>
+      </dict>
+    </array>
+    <key>urls</key>
+    <array><string>https://installer.example</string></array>
+  </dict>
+</array>
+```
+
+Never use `SerialAllowAllPortsForUrls` here, and never a whole vendor: both would allow far more than the Echo.
+
+#### What it costs
+
+- macOS warns that the file is not signed. It is not signed yet. Read the address in it before you go on.
+- The setting goes before your own choices for serial ports in Chrome, as long as it is there.
+- The page may also reach another device with the same number, for example some phones while they start. Disconnect them from the computer first.
+- While the setting is there, Chrome says "Managed by your organization". No organization manages the computer, Chrome shows this for every such setting.
+- Whoever controls the address in the file can talk to these devices while the setting is there. Chrome compares only scheme, host and port, not the path. So the installer needs a host that serves nothing else and loads no scripts of others; a `github.io` host shared with other projects is not enough.
+- On a computer of a company or a school, do not install it. It can clash with their settings.
+
+#### How to delete it
+
+Open **System Settings**, **General**, **Device Management**, choose the profile and click the minus sign ([Apple's guide](https://support.apple.com/guide/mac-help/mh35474/mac)). This is the path of current macOS versions; older ones keep the page elsewhere. The sentence about the organization should then disappear from Chrome, at the latest after a restart of Chrome.
+
+#### What was measured
+
+29 and 30 December 2026: one stock Echo Dot 5, one Apple Silicon Mac with macOS 27.0.1 and without device management, Chrome 159 with a new profile, the page on `localhost`. All times count from the moment when the Mac first listed the Echo, which is known to a few hundredths of a second.
+
+| | Start 1 | Start 2 | Start 3 |
+|---|---|---|---|
+| **First run, port not opened:** Echo visible for | 0.80 s | 0.79 s | 0.79 s |
+| the page knew about it after | 0.29 s | 0.24 s | 0.26 s |
+| **Second run, with the greeting:** the page knew about it after | 0.30 s | 0.34 s | 0.40 s |
+| port open | 0.32 s | 0.35 s | 0.44 s |
+| first answer of the Echo | 0.36 s | 0.39 s | 0.48 s |
+| greeting complete | 0.51 s | 0.54 s | 0.63 s |
+| Echo then stayed on USB for | 98.8 s in all | 152.2 s in all | 362.6 s in all |
+
+- All six starts were caught without a click in Chrome, after 0.24 to 0.40 s.
+- The test file had a limit of 2 hours. macOS deleted it by itself: it disappeared from the list of profiles and from the Chrome policies on that Mac. This was one file on one Mac.
+- The smallest margin was 0.14 s: a greeting complete after 0.63 s, against the 0.76 s for which the port stayed at least when nothing answered it.
+- The greeting is four bytes and carries no image. What BL2 does afterwards is described in [mainline U-Boot](mainline-uboot.md#37-phase-1-usb-build-as-implemented).
+- The page must call `navigator.serial.getPorts()` once before it asks for the plug. Chrome reports a new port only to a page that has done so; an earlier test page without that call missed a start. The page of this repository makes the call as soon as it shows the first step.
+- As soon as a page has sent the first byte, it must not say that nothing happened or that the original system starts again. The person has to unplug the power, wait 10 seconds and plug it in again.
+
+#### What was not verified
+
+- Sending an image from a browser to a real Echo and starting it.
+- How a page can tell the Echo from another device with the same number before it sends an image. The greeting is the same for all of them.
+- The contact after a restart that the page starts itself. All starts here were cold ones.
+- Whether the Echo starts normally after an interrupted greeting and a power cut.
+- Another Echo, another Mac, another version of macOS or Chrome, a busy computer. Three starts say nothing about the slowest case.
+- That macOS also deletes the file after 3 days, or when the Mac sleeps or is off at that moment. When a running Chrome stops using the setting, and what happens to an open connection then.
+- Whether people without technical knowledge manage the steps.
+- Microsoft Edge, which has the same setting but reads it from its own place (`com.microsoft.Edge`), and Chrome on Linux, where the setting is a file that needs the administrator.
+
 
 ### Terminal only
 
@@ -178,6 +313,12 @@ Before the Echo has accepted the way back, a missed start that the program notic
 
 The simple installer checks the backup against the software tested with OpenDot. It checks the partition table, matching BL2 copies and their version, `tee`, `scp`, `mcupm`, the U-Boot kind, anti-rollback version 2 in both copies, `misc`, both volume tables and a complete identity volume with a network address.
 
+An Echo with an OpenDot slot record in `cache` is refused too, because its backup would not hold the original software. The page does this before it offers the backup file. An installation that stopped before the first slot record has no such record, but it can already have overwritten `system_b` and `boot_b`.
+
+- If the writing of a volume was cut, the check of the volume tables refuses the Echo, also before the file is offered.
+- Otherwise the page finds the files of the installation in `userdata`. It looks for them with `access check` after the backup file was saved, and then says that the original software may not be complete any more.
+- If neither a slot record nor these files are left, the page does not notice the installation, because it does not compare `boot_*` and `system_*` with known original content. It is not verified whether a factory reset of the original software removes the files.
+
 UBI can keep two copies of one logical block. A damaged erase header can hide the newer copy from one of the two scans. The installer checks that the scans agree on the volume table, the seven volumes saved for recovery and the volumes used to identify the Echo. Within that set, two copies of the same block with the same sequence number are ambiguous in either order. The simple installer checks for ambiguity before it saves the Echo's identity.
 
 A block can also hold data that no volume header names. Such a block can be the missing or the newer part of a saved volume, and nothing shows to which volume it belongs, so the whole backup counts as uncertain. Whether a normal start can help depends on what Linux does with the block, so the details and the error text use two names:
@@ -199,7 +340,7 @@ The rule follows `scan_peb` and `check_corruption` in `drivers/mtd/ubi/attach.c`
 "Empty" means only `0xFF` and no page with errors that could not be corrected. A volume header whose checksum is right is used also from a page with such errors, as Linux does; the backup then stops later if that block is the one in use.
 
 - **Data without a volume header (`unnamed-data`).** "Try again", a new session folder or a normal start will probably not solve this, so the page offers only the help, and expert mode says the same. Nothing was written: disconnect the power and the USB cable, connect the power again and use the Echo as before. Keep the backup.
-- **Simple installation.** If the choice is uncertain for another reason, let the Echo start normally once, then choose "Try again". This makes a new backup. Earlier dumps stay on disk, so allow space for each retry. An unreadable block in a volume used for identification or two different volume tables can instead give "This Echo has different software" (`E_DEVICE`).
+- **Simple installation.** If the choice is uncertain for another reason, let the Echo start normally once, then choose "Try again". This makes a new backup. Earlier dumps stay on disk, so allow space for each retry. An unreadable block in a volume used for identification or two different volume tables can instead give "The software of this Echo is not the one OpenDot was tested with, or a part of it could not be read" (`E_DEVICE`).
 - **Expert mode.** If the scans disagree or a block has data without a volume header, the installer stops before attaching UBI with `E_UNCERTAIN`. Unless the text names `unnamed-data`, let the Echo start normally once and begin again in a new session folder. If both erase headers are valid and the sequence numbers match, the initial scan stops earlier with `E_BASELINE`.
 
 The two-scan comparison excludes `userdata`, and it covers `persist` only after a missed start. After attaching UBI, expert mode compares all volumes with the backup before the first installation write. The simple installer compares the seven recovery volumes and checks `userdata` for existing software with `access check`, which only reads. An unfinished `techo5-linux.new` directory stops it and stays where it is.
@@ -226,9 +367,11 @@ A normal start may help because Linux can queue the older copy for erasure and m
 
 A normal start also does not help with blocks of two UBI images or with an unknown internal volume that must not be ignored; Linux itself refuses to attach those. They are rare and keep the general advice: if the same message comes again after a normal start, leave the original software on the Echo. Nothing was written, and the backup stays on the disk.
 
+If the backup differs, the page offers a report for the issues of this project. It names the release, the kind of computer and browser, and which checks differ, all from fixed lists (`web-flasher/src/core/compat.ts`); anything else becomes `other`. It holds no hash, address, serial number, path or text from the Echo. The page shows the whole text first and opens GitHub only after a click; the demo only shows it.
+
 #### The BL2 USB loader
 
-`src/core/bl2usb.rs` speaks the plain download protocol of the window at `0e8d:2000`: handshake, address, length, data, checksum, jump. It sends only one image, the `ram-uboot` of the signed release, only to the fixed address `0x200000`, and only after its SHA-256, its FIT header and `anti-rollback-version` 2 were checked. The window is open for about half a second after power-on, so the program waits for the port before the power is connected. Only the first greeting is searched for in what the port sends; every later answer must be exact, and any other byte stops the transfer. If it misses the window, the Echo starts from its flash as usual and the page asks to try again.
+`src/core/bl2usb.rs` speaks the plain download protocol of the window at `0e8d:2000`: handshake, address, length, data, checksum, jump. It sends only one image, the `ram-uboot` of the signed release, only to the fixed address `0x200000`, and only after its SHA-256, its FIT header and `anti-rollback-version` 2 were checked. The window is open for 0.57 to 0.80 s after it appears, so the program waits for the port before the power is connected. Only the first greeting is searched for in what the port sends; every later answer must be exact, and any other byte stops the transfer. If it misses the window, the Echo starts from its flash as usual and the page asks to try again. If the Echo answered the greeting and the transfer then stopped, the one Echo that was measured [waited and did not start by itself](mainline-uboot.md#37-phase-1-usb-build-as-implemented); it needs a power cut.
 
 #### The signed release
 
@@ -256,11 +399,24 @@ An independent review of the hardware risk, with these results from a bench unit
 7. Three cold starts of slot B, the trial of slot A, the return to B by itself and a later cold start of B; kernel, guard, network address, SSH identity, encrypted API, microphones and speaker limits.
 8. The whole installation with its four plug cycles again, with the program as it is distributed.
 
-Known gaps. While one of them is listed here, a unit test refuses any key in `releaseKeys`; the change that closes a gap also removes its line. An empty list does not mean that the eight results above are there.
+Known gaps. While one of them is listed here, a unit test refuses any key in `releaseKeys`; the change that closes a gap also removes its line. The test reads the [gaps of the installation in the browser](#the-simple-installation-in-the-browser) in the same way. An empty list does not mean that the eight results above are there.
 
 - **Start without USB.** If the Echo gets power and loses it again while its USB cable is not connected, the program cannot tell this from an Echo that was off, and does not read the whole flash again (see "A missed start before the first write"). This can happen at every planned unplugging, also after the first write. So a start of the original software before the first write can stay unnoticed. If BL2, `tee*`, `scp_*` or `mcupm_*` changed in such a start, or `misc` does not clearly start copy A any more, the program still writes everything, and refuses the way back with `E_DEVICE` afterwards. It has no other way on for this Echo.
 - **Refused way back after the third unplugging.** At the third planned unplugging, after the dry run, both slots already hold OpenDot and only U-Boot is still the original one. If a start that nobody saw changes `misc` there, so that it does not clearly start copy A any more, the program does not notice it, writes both U-Boot copies and stops only at the first report. It then refuses the way back with `E_DEVICE` and has no other way on for this Echo.
 - **Old kit image.** The flasher image in `flasherFits` does not know `opendot-flash access check`. The installation stops before it writes, but only after the whole backup and with a text about a failed write. The old image hash and the old script hash in `flashTools` go away together with the new image.
+- **Second write.** The helper on the Echo (`od1.sh`) recognises a running write only by the small script around `opendot-flash`. If that script alone dies, the write goes on, but the helper calls the command lost. Once the program has taken the log, the Echo accepts another write at the same time.
+- **Commands on the Echo.** No test compares the commands that the page and the companion use on the Echo with what the installer system has. The simple installation of the companion asks for the kernel log with `dmesg`, and the system only has `busybox dmesg`. It therefore stops before the first write and says that the watchdog is not armed. It also looks only for a line that the system writes even when the watchdog did not open; the page looks for the line of the opened watchdog too.
+- **Older backup.** The way back in expert mode checks that it is the same Echo, but not whether newer software is on it by then. The older backup would overwrite it, and the page does not say so before the confirmation.
+- **Backup of an Echo with OpenDot.** The simple installation of the companion finds an OpenDot slot record only when it checks the factory state, after the second copy. Until then its texts call the backup the original software of the Echo. Without a slot record the factory check passes too. Only `access check`, after one more unplugging, then finds the files of an earlier installation in `userdata`, and its text does not say that the original software may not be complete any more.
+
+#### Before the page gets a public address
+
+These conditions come on top of the ones for a release key:
+
+1. A decision whether the hosted page offers expert mode at all. In direct mode it can write to a prepared real Echo, and an empty `releaseKeys` does not stop it.
+2. The page notices a damaged volume header in the backup and a start of the original software that could have changed the Echo, or it refuses to go on.
+3. Going on after an interruption and the way back work in the page, also from the saved backup file alone in an empty browser.
+4. The whole installation and the whole way back with a real Echo in Chrome and in Firefox.
 
 ### The app for macOS
 
@@ -353,6 +509,7 @@ The demo shows the steps and the texts. It proves nothing about a real Echo, and
 | | Chrome, Edge (computer) | Safari, Firefox | Companion on Linux | Companion on macOS (Apple silicon) | Companion on Windows |
 |---|---|---|---|---|---|
 | Fastboot over USB | yes; Windows needs the WinUSB driver, Linux the udev rule | no | yes, with the udev rule | yes, not run with a device | not supported |
+| First step of the simple installation | yes | Firefox 151 or newer: yes. Safari: no | not needed | not needed | – |
 | Serial console | yes | no | yes | yes, tested with a pseudo terminal only | not supported |
 | Backup to a folder | yes | no | yes, with `fsync` | yes | not supported |
 | Backup by downloads | yes, each file must be chosen again and is hashed | no | not needed | not needed | not supported |
@@ -361,7 +518,7 @@ The demo shows the steps and the texts. It proves nothing about a real Echo, and
 
 Phones are not supported in either mode. On macOS all suites below have run, with the simulator in place of the Echo; the USB, serial and Bluetooth parts have not met a device there. The first use of Bluetooth makes macOS ask for a permission for the terminal program that started the companion.
 
-The simple installation needs the companion. It puts the Wi-Fi profile into the settings of the Echo over USB and does not use Bluetooth; the companion refuses Bluetooth while the simple page is shown. The released image does not start the [Improv service](improv-ble.md) yet, so the Wi-Fi step of the expert mode is optional and says so. The check of the start uses the system `ssh` over the home network and has not met an Echo.
+The simple installation puts the Wi-Fi profile into the settings of the Echo over USB and does not use Bluetooth; the companion refuses Bluetooth while the simple page is shown. The released image does not start the [Improv service](improv-ble.md) yet, so the Wi-Fi step of the expert mode is optional and says so. The check of the start uses the system `ssh` over the home network and has not met an Echo.
 
 ## The plan
 
@@ -569,7 +726,7 @@ Before `fastboot boot` the tool reads `product`, `opendot-build`, `opendot-el` a
 
 A program that runs as you on the same computer is outside of this protection: it could use the USB device without us.
 
-**No telemetry.** Neither mode sends anything about you or the Echo. The companion downloads the signed release from the releases of this repository; the page itself never connects to the internet. The build fails if the page contains an external address, and a hosted build forbids every connection with `connect-src 'none'`. The session folder holds secrets and an image of your Echo: do not share it.
+**No telemetry.** Neither mode sends anything about you or the Echo. The companion downloads the signed release from the releases of this repository; the page of the companion never connects to the internet. The build fails if the page contains an external address, and a hosted build may load only the files of its own release, from beside the page (`connect-src 'self'`). The session folder holds secrets and an image of your Echo: do not share it.
 
 The simple installation does not use Bluetooth. In expert mode the Wi-Fi name and password go over the air in plain form, as the Improv standard defines it. The Echo accepts them only while its setup window is open and after a press on its action button. Both modes offer only a device whose Bluetooth name starts with `OpenDot`. Chrome asks you to choose it. The companion looks at all devices again twice a second for up to 60 seconds, because a name often arrives later than the service, shows the name it connected to and stops if it finds two. A name proves nothing about a device, so do this step at home, near the Echo.
 
@@ -579,6 +736,7 @@ The simple installation does not use Bluetooth. In expert mode the Wi-Fi name an
 cd web-flasher
 npm ci
 npx tsc --noEmit
+node scripts/check-config.mjs
 npx vitest run --project unit
 npx vitest run --project device
 npx playwright test
@@ -599,7 +757,7 @@ npx playwright test -c playwright.companion.config.ts --workers=3 guided.ts
 
 The page must be built before the program, because the program carries it. The last three commands drive the companion's own page in three browsers. `guided.ts` clicks through the simple installation of `--demo` in both languages: the whole way with the way back, and each fault of the table above. With `OPENDOT_SHOTS_DIR` it leaves pictures of the screens it meets there, and `shots.spec.ts` of the main suite leaves one of every screen. `demo.ts` clicks through the program itself with `--demo`: the whole installation, the help page, a power cut in the U-Boot pair, copy B, the refused Echos, a dropped folder that cannot be read, a forced end and a page that is loaded again; `OPENDOT_FLASHER` names another build of it. In Chromium it also leaves pictures of every state, light, dark and 360 pixels wide, in the folder `OPENDOT_SHOTS`. The example `simulated_echo` is the real server and engine with the simulator in place of the USB devices; `OPENDOT_SIMULATED_ECHO` names another build of it. WebKit reports a blocked inline style for every `<select>` a page creates under `style-src 'self'`, also for a bare one. The element looks the same with and without the policy, so the policy stays strict. In WebKit the test accepts exactly this report, and one console message for each. Playwright 1.64 also sometimes never returns from choosing a folder in WebKit (16 of 2000 calls on a bare page), although the page already has the files. There the test stops waiting for that call after 10 s, and the page must still say that the files were read.
 
-In CI, [web-flasher.yml](../.github/workflows/web-flasher.yml) runs the Rust test files and the browser test files of the companion in parallel parts. [`companion-parts.json`](../web-flasher/companion-parts.json) is the only list of the parts; the jobs, `playwright.companion.config.ts` and the check read it. A new test file must join one part there. `python3 -IB web-flasher/scripts/check-parts.py` compares the list with the Rust test targets of `cargo metadata` and with every script in `e2e/` that is not a `.spec.ts`. It fails when a file is not listed or listed more than once, when a listed file does not exist and when a part is empty. A file without tests goes under `helpers` and may load only named things other than `test` from Playwright. The files under `by_hand` do not run in CI; each needs a reason, and the check prints them. The unit tests, the documentation tests and the examples need no entry, because `companion-lint` runs or builds them all.
+In CI, [web-flasher.yml](../.github/workflows/web-flasher.yml) runs the tests of the page, the Rust test files and the browser test files of the companion in parallel parts. [`companion-parts.json`](../web-flasher/companion-parts.json) is the only list of the parts; the jobs, `playwright.companion.config.ts` and the check read it. A new test file must join one part there. `python3 -IB web-flasher/scripts/check-parts.py` compares the list with the Rust test targets of `cargo metadata`, with every script in `e2e/` and with the Vitest projects. The `.spec.ts` files in `e2e/` belong under `page`, where each part also names the browsers it installs; the other scripts belong under `browser`, `by_hand` or `helpers`. Every file with Vitest tests must be a `.test.ts` in the folder of a project that is listed under `vitest`. `node scripts/check-config.mjs` loads the configuration of Vitest and of Playwright outside both of them. It fails when the projects differ from the list, when a project or Playwright does not take its whole folder, and at every option it does not know. The check fails when a file is not listed or listed more than once, when a listed file does not exist and when a part is empty. A file without tests goes under `helpers` and may load only named things other than `test` from Playwright. The files under `by_hand` do not run in CI; each needs a reason, and the check prints them. The unit tests, the documentation tests and the examples of the companion need no entry, because `companion-lint` runs or builds them all.
 
 Both engines must understand the same session folder. The first command leaves one that the TypeScript engine made, the others open it with the Rust engine, once with a single U-Boot file and once with a pair:
 
@@ -612,6 +770,8 @@ OPENDOT_TS_SESSION=DIR/pair/session OPENDOT_TS_PLAN=DIR/pair/plan.json cargo tes
 ```
 
 `testkit/device.py` simulates the Echo: NAND with a real UBI layout, the serial line, reports of a start, and faults such as flipped bits, a lost link and a power cut in the middle of a write. It runs the real `od1.sh` with BusyBox. Input for the shell waits until its prompt has appeared: BusyBox ash prints its banner first, and a Ctrl-C between the two ends it. The simulator reports a shell that ends as a lost link, while the flasher on the Echo starts a new one on the same USB connection. `OPENDOT_BUSYBOX` names the binary, and on Linux `unshare -rm` must work for the browser tests. macOS has no BusyBox: there `od1.sh` runs with `/bin/sh` and the tools of the system, and the few that differ get a stand-in, so a run on Linux stays the reference. Its shell runs there without job control (`+m`), because `dash` on macOS now and then drops a command under load with "Cannot set tty process group". The test of a large backup measures the peak memory of the process on Linux; elsewhere it counts the allocations and allows more time. In place of `unshare`, the test build of the page there names a folder of the simulator as the root of the Echo. If Firefox ends with "Could not find profile folder" on macOS, set `CFFIXED_USER_HOME` to an empty folder that holds `Library/Application Support`. Run only one of the simulator suites at a time in one checkout. The page tests use the ports 4173 and 4174; `OPENDOT_TEST_PORT` names another first port.
+
+`testkit/usb-echo.ts` joins these parts to one simulated Echo on USB, with a memory that lasts over starts. After `plug()` it shows the window of BL2, then our RAM loader, then the installer system; without an answer in the window it starts from the flash, as the original system without any USB device or as the installed OpenDot with its console. `unplug()` cuts the power in any stage, `seen()` lists what happened. `testkit/bus-serial.ts` puts a Web Serial as Chrome has it in front of it, in Node or, through `plugged(page)` in `e2e/usb.ts`, in a real page. `testRelease()` in `testkit/usb-release.ts` gives the signed release and the plan that fit this Echo; the page tests find a page built with them at `/echo/index.html`, with the files of the release beside it in `release/`.
 
 `python3 testkit/device.py fixtures DIR` writes the U-Boot files that both suites judge: good ones, true and false pairs, and one file for each reason to refuse. With the kit's directory as a second argument it adds the fixtures of the kit itself, so that both engines are held to the same files as `check_uboot.py`.
 

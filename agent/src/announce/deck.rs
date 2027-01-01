@@ -11,7 +11,7 @@ use std::{
     collections::VecDeque,
     io::{self, Read},
     sync::{
-        Arc, MutexGuard, PoisonError, TryLockError,
+        Arc, Mutex, MutexGuard, PoisonError, TryLockError,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
     },
@@ -44,6 +44,9 @@ pub struct Pace {
     pub preroll: Duration,
     pub lifetime: Duration,
     pub rejoin: Duration,
+    pub listened: Duration,
+    pub revive: Duration,
+    pub spare: Duration,
 }
 
 impl Default for Pace {
@@ -57,6 +60,9 @@ impl Default for Pace {
             preroll: Duration::from_millis(1500),
             lifetime: Duration::from_secs(24 * 60 * 60),
             rejoin: Duration::from_secs(300),
+            listened: Duration::from_secs(60),
+            revive: Duration::from_secs(60),
+            spare: Duration::from_secs(30),
         }
     }
 }
@@ -114,6 +120,11 @@ impl Deck {
 
     fn paused(&self) -> bool {
         self.session.as_ref().is_some_and(|session| session.paused)
+    }
+
+    fn alone(&self) -> bool {
+        let session = self.session.as_ref();
+        !self.repeats && session.is_some_and(|session| session.queue.is_empty())
     }
 }
 
@@ -212,25 +223,44 @@ enum Event {
     Format(Format),
     Block(Vec<u8>),
     Gap,
+    Over,
     End,
     Failed(String),
 }
 
+#[derive(Clone, Default)]
+struct Deadline(Arc<Mutex<Option<Instant>>>);
+
+impl Deadline {
+    fn set(&self, until: Option<Instant>) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = until;
+    }
+
+    fn passed(&self, now: Instant) -> bool {
+        let until = *self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        until.is_some_and(|until| now >= until)
+    }
+}
+
 struct Feed {
     events: Option<Receiver<Event>>,
+    search: Deadline,
     cancel: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Feed {
-    fn start(entry: &Entry, desk: &Arc<Desk>) -> Result<Self, String> {
+    fn start(entry: &Entry, desk: &Arc<Desk>, shared: &Arc<Shared>) -> Result<Self, String> {
         let (sender, events) = mpsc::sync_channel(1);
         let cancel = Arc::new(AtomicBool::new(false));
+        let search = Deadline::default();
         let reader = Reader {
             entry: entry.clone(),
             desk: Arc::clone(desk),
+            shared: Arc::clone(shared),
             cancel: Arc::clone(&cancel),
             sender,
+            search: search.clone(),
             #[cfg(feature = "announce-https")]
             kept: Cell::default(),
         };
@@ -240,6 +270,7 @@ impl Feed {
             .map_err(|_| "cannot start a thread")?;
         Ok(Self {
             events: Some(events),
+            search,
             cancel,
             thread: Some(thread),
         })
@@ -270,8 +301,10 @@ impl Drop for Feed {
 struct Reader {
     entry: Entry,
     desk: Arc<Desk>,
+    shared: Arc<Shared>,
     cancel: Arc<AtomicBool>,
     sender: SyncSender<Event>,
+    search: Deadline,
     #[cfg(feature = "announce-https")]
     kept: Cell<http_source::Time>,
 }
@@ -291,7 +324,7 @@ impl Reader {
         let late = started + limits.response;
         let mut body = self
             .time()
-            .and_then(|time| self.fetch(time))
+            .and_then(|time| self.fetch(time, limits))
             .map_err(Refusal::describe)?;
         body.within(late, Refusal::ResponseTimeout);
         let mut decoder = Decoder::open(body).map_err(failed)?;
@@ -318,24 +351,44 @@ impl Reader {
             return Ok(());
         }
         let mut heard = 0;
-        let mut position = 0;
+        let mut place = rejoin::Place::default();
         let mut returns = rejoin::Returns::default();
+        let mut opening = rejoin::Opening::default();
         loop {
             heard += block.len() as u64;
-            position += block.len() as u64;
+            place.add(&block);
+            opening.keep(&block);
             if !block.is_empty() && self.sender.send(Event::Block(block)).is_err() {
                 return Ok(());
             }
             if let Some(Err(error)) = &last
                 && self.entry.repeatable
-                && let Some(loss) = returns.loss(Refusal::from_io(error), format, heard)
+                && let Some(loss) = returns.loss(Refusal::from_io(error), format, heard, place)
             {
                 drop(decoder);
                 if self.sender.send(Event::Gap).is_err() {
                     return Ok(());
                 }
-                let back = self.rejoin(format, loss, position)?;
-                (decoder, block, position) = (back.decoder, back.block, back.position);
+                let back = self.rejoin(format, loss, place.position)?;
+                (decoder, block, place) = (back.decoder, back.block, back.place);
+                self.preroll(&mut decoder, format);
+                last = None;
+                continue;
+            }
+            if matches!(last, Some(Ok(())))
+                && self.entry.repeatable
+                && returns.ended(format, heard, self.desk.pace.listened)
+                && self.shared.lock().deck.alone()
+            {
+                drop(decoder);
+                if self.sender.send(Event::Over).is_err() {
+                    return Ok(());
+                }
+                let Some(back) = self.revive(format, &opening)? else {
+                    return Ok(());
+                };
+                returns.revived();
+                (decoder, block, place) = (back.decoder, back.block, back.place);
                 self.preroll(&mut decoder, format);
                 last = None;
                 continue;
@@ -362,11 +415,11 @@ impl Reader {
         Ok(time)
     }
 
-    fn fetch(&self, time: http_source::Time) -> Result<http_source::Body, Refusal> {
+    fn fetch(&self, time: http_source::Time, limits: Limits) -> Result<http_source::Body, Refusal> {
         http_source::fetch_at(
             &self.entry.target.origin,
             &self.entry.target.path,
-            self.desk.limits,
+            limits,
             None,
             Arc::clone(&self.cancel),
             time,
@@ -433,6 +486,7 @@ struct Item {
     offset: usize,
     last: Option<Event>,
     gap: bool,
+    over: bool,
     frames: u64,
     rising: Option<u64>,
 }
@@ -443,9 +497,10 @@ impl Item {
     }
 
     fn accept(&mut self, event: Event) {
-        self.gap = matches!(event, Event::Gap);
+        self.gap = matches!(event, Event::Gap | Event::Over);
         match event {
             Event::Format(_) | Event::Gap => {}
+            Event::Over => self.over = true,
             Event::Block(block) => {
                 self.block.drain(..self.offset);
                 self.offset = 0;
@@ -676,7 +731,16 @@ impl Runner {
                 calm = Some((now, state.next_id));
             }
             let settled = !held || calm.is_some_and(|(from, _)| now - from >= pace.settle);
-            if !away && !engaged && !speech && settled && !state.deck.paused() {
+            let clear = !engaged && !speech && !state.deck.paused();
+            if clear
+                && settled
+                && let Some(item) = item.as_deref()
+                && item.over
+                && (!state.deck.alone() || away && item.feed.search.passed(now))
+            {
+                return Err(Ending::Finished(item.played()));
+            }
+            if !away && clear && settled {
                 if item.is_none() {
                     return Ok(());
                 }
@@ -685,6 +749,9 @@ impl Runner {
                 state.deck.yields = false;
                 drop(state);
                 if !(self.desk.engaged)() {
+                    if let Some(item) = item {
+                        item.over = false;
+                    }
                     return Ok(());
                 }
                 drop(Claim(&self.shared));
@@ -693,7 +760,7 @@ impl Runner {
                 continue;
             }
             let paused = state.deck.paused();
-            let free = away && !paused && !engaged && !speech;
+            let free = away && clear;
             let from = match since {
                 Some((before, from)) if before == paused && !free => from,
                 _ => now,
@@ -718,7 +785,7 @@ impl Runner {
         if let Err(ending) = self.turn(cancel, None, false) {
             return ending;
         }
-        let feed = match Feed::start(entry, &self.desk) {
+        let feed = match Feed::start(entry, &self.desk, &self.shared) {
             Ok(feed) => feed,
             Err(reason) => return Ending::Failed(reason),
         };
@@ -736,7 +803,7 @@ impl Runner {
                         Err(ending) => ending,
                     };
                 }
-                Some(Event::Block(_) | Event::Gap | Event::End) | None => {}
+                Some(Event::Block(_) | Event::Gap | Event::Over | Event::End) | None => {}
             }
         };
         let mut item = Item {
@@ -746,6 +813,7 @@ impl Runner {
             offset: 0,
             last: None,
             gap: false,
+            over: false,
             frames: 0,
             rising: None,
         };

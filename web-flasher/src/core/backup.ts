@@ -7,7 +7,7 @@ import { Stop } from './stop'
 import { RAW_PEB, type RawSource } from './ubi'
 
 const MANIFEST = 'backup/manifest.json'
-const GEOMETRY_LIMIT = 2 ** 32
+export const GEOMETRY_LIMIT = 2 ** 32
 const { nandChunk, peb, page, oob } = plan.limits
 
 export const partPath = (part: { mtd: number; index: number }): string =>
@@ -17,11 +17,15 @@ const whole = (value: unknown): boolean => typeof value === 'number' && Number.i
 
 const wholePart = (part: Partial<Part> | null): boolean =>
   part !== null && typeof part === 'object' && whole(part.mtd) && whole(part.index) && whole(part.offset) && whole(part.length) && whole(part.bytes) &&
-  /^[0-9a-f]{64}$/.test(part.sha256 ?? '') && Array.isArray(part.ecc) && part.ecc.every(whole) && typeof part.boot === 'string'
+  typeof part.sha256 === 'string' && /^[0-9a-f]{64}$/.test(part.sha256) && Array.isArray(part.ecc) && part.ecc.every(whole) && typeof part.boot === 'string'
 
 const wholeMtd = (mtd: Partial<Manifest['mtds'][number]> | null): boolean =>
   mtd !== null && typeof mtd === 'object' && whole(mtd.index) && [mtd.size, mtd.erase, mtd.write, mtd.oob].every((value) => whole(value) && value !== 0) &&
   typeof mtd.name === 'string'
+
+export const shapedManifest = (value: Partial<Manifest> | null): value is Manifest =>
+  value?.version === 1 && Array.isArray(value.parts) && Array.isArray(value.mtds) && value.mtds.every(wholeMtd) && value.parts.every(wholePart) &&
+  typeof value.complete === 'boolean'
 
 export const readManifest = async (store: Store): Promise<Manifest | null> => {
   if (!(await store.open(MANIFEST))) return null
@@ -31,14 +35,13 @@ export const readManifest = async (store: Store): Promise<Manifest | null> => {
   } catch {
     manifest = null
   }
-  if (manifest?.version !== 1 || !Array.isArray(manifest.parts) || !Array.isArray(manifest.mtds) || !manifest.mtds.every(wholeMtd) || !manifest.parts.every(wholePart) || typeof manifest.complete !== 'boolean') {
-    throw new Stop('E_SESSION', 'The backup list is damaged.')
-  }
-  return manifest as Manifest
+  if (!shapedManifest(manifest)) throw new Stop('E_SESSION', 'The backup list is damaged.')
+  return manifest
 }
 
-const geometry = (mtds: Mtd[]): Manifest['mtds'] => {
-  const { mtdCount, ubiMtd } = plan.device
+export const geometry = (mtds: Mtd[], rules: typeof plan = plan): Manifest['mtds'] => {
+  const { mtdCount, ubiMtd } = rules.device
+  const { peb, page, oob } = rules.limits
   if (mtds.length !== mtdCount) throw new Stop('E_DEVICE', `The Echo shows ${mtds.length} flash partitions instead of ${mtdCount}.`)
   let total = 0
   mtds.forEach((mtd, index) => {
@@ -60,13 +63,13 @@ export const backupSize = (mtds: Manifest['mtds']): number =>
 
 const partCount = (mtds: Manifest['mtds']): number => mtds.reduce((sum, mtd) => sum + Math.ceil(mtd.size / nandChunk), 0)
 
-const expectedParts = (mtds: Manifest['mtds']): { mtd: number; index: number; offset: number; length: number }[] =>
+export const expectedParts = (mtds: Manifest['mtds'], rules: typeof plan = plan): { mtd: number; index: number; offset: number; length: number }[] =>
   mtds.flatMap((mtd) =>
-    Array.from({ length: Math.ceil(mtd.size / nandChunk) }, (_, index) => ({
+    Array.from({ length: Math.ceil(mtd.size / rules.limits.nandChunk) }, (_, index) => ({
       mtd: mtd.index,
       index,
-      offset: index * nandChunk,
-      length: Math.min(nandChunk, mtd.size - index * nandChunk),
+      offset: index * rules.limits.nandChunk,
+      length: Math.min(rules.limits.nandChunk, mtd.size - index * rules.limits.nandChunk),
     })),
   )
 

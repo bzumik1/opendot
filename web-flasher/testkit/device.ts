@@ -30,6 +30,12 @@ const kindOf = (line: string): string => {
 
 export const seed = (n: number): Uint8Array<ArrayBuffer> => Uint8Array.from({ length: 32 }, (_, i) => (i * 7 + n) & 255)
 
+export const approvedList = (sequence: number, builds: { version: string; fit: Uint8Array; system: Uint8Array }[], approver: Uint8Array): Uint8Array<ArrayBuffer> => {
+  const lines = builds.map(({ version, fit, system }) => `build ${version} ${fit.length} ${sha(fit)} ${system.length} ${sha(system)}\n`)
+  const body = `opendot-ota-approved 2\nsequence ${sequence}\n${lines.join('')}`
+  return utf8(`${body}signature ${hex(ed25519.sign(concat(utf8('opendot approved builds 1\0'), utf8(body)), approver))}\n`)
+}
+
 export class MockFastboot implements UsbPipe {
   vars: Record<string, string> = {
     product: 'cannoli', 'opendot-build': 'phase3-ram-linux 1', 'opendot-el': '3', 'max-download-size': '0x01000000', 'opendot-ab': '-', 'opendot-oem': '-',
@@ -104,11 +110,11 @@ export class Device {
   private held: Buffer | null = null
   private readonly children: Child[] = []
 
-  constructor(from?: Device) {
+  constructor(from: Device | string = template) {
     this.root = mkdtempSync(join(tmpdir(), 'opendot-bench-'))
     this.base = join(this.root, 'device')
-    if (from) cpSync(from.root, this.root, { recursive: true, verbatimSymlinks: true })
-    else cpSync(template, this.base, { recursive: true, verbatimSymlinks: true })
+    if (typeof from !== 'string') cpSync(from.root, this.root, { recursive: true, verbatimSymlinks: true })
+    else cpSync(from, this.base, { recursive: true, verbatimSymlinks: true })
   }
 
   strike(strikes: Strike[]): void {
@@ -210,8 +216,9 @@ export class Device {
     child.on('exit', gone)
     child.stdin.on('error', gone)
     return {
-      send: async (data) => {
+      send: async (data, ready) => {
         if (!alive) throw new Error('closed')
+        ready?.()
         const copy = Buffer.from(data)
         for (const byte of copy) {
           this.column = byte === 10 ? 0 : this.column + 1
@@ -269,13 +276,8 @@ export class Device {
 
   approved(): Uint8Array {
     const read = (version: string, file: string): Uint8Array => new Uint8Array(readFileSync(join(this.base, 'package', version, file)))
-    const lines = this.versions().map((version) => {
-      const fit = read(version, 'cannoli-612.itb')
-      const system = read(version, 'system-cannoli-base.sqfs')
-      return `build ${version} ${fit.length} ${sha(fit)} ${system.length} ${sha(system)}\n`
-    })
-    const body = `opendot-ota-approved 2\nsequence 7\n${lines.join('')}`
-    return utf8(`${body}signature ${hex(ed25519.sign(concat(utf8('opendot approved builds 1\0'), utf8(body)), seed(1)))}\n`)
+    const builds = this.versions().map((version) => ({ version, fit: read(version, 'cannoli-612.itb'), system: read(version, 'system-cannoli-base.sqfs') }))
+    return approvedList(7, builds, seed(1))
   }
 
   publicKeys(): Record<string, string> {
@@ -295,6 +297,6 @@ export class Device {
 
   dispose(): void {
     for (const child of this.children) child.kill()
-    rmSync(this.root, { recursive: true, force: true })
+    rmSync(this.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
   }
 }

@@ -254,12 +254,20 @@ export const imageLength = (name: string, head: Uint8Array, used: number): numbe
 
 export type IdmeCheck = 'same' | 'moved' | 'different'
 
+const headed = (block: Uint8Array): boolean => hex(block.subarray(0, 4)) === '55424923' && headerOk(block.subarray(0, 64))
+
+const imageOf = (block: Uint8Array): number => view(block).getUint32(24)
+
+export const otherImage = (dump: Uint8Array, now: Uint8Array): boolean => {
+  const [before, after] = [strip(dump), strip(now)]
+  return headed(before) && headed(after) && imageOf(before) !== imageOf(after)
+}
+
 export const compareIdme = (dump: Uint8Array, now: Uint8Array): IdmeCheck => {
   const before = strip(dump)
   const after = strip(now)
-  const magic = hex(after.subarray(0, 4)) === '55424923' && headerOk(after.subarray(0, 64))
-  if (!magic) return 'moved'
-  if (view(after).getUint32(24) !== view(before).getUint32(24)) return 'different'
+  if (!headed(after)) return 'moved'
+  if (imageOf(after) !== imageOf(before)) return 'different'
   const at = view(after).getUint32(16)
   if (at < 64 || at + 64 > PEB - LEB) return 'different'
   const vid = after.subarray(at, at + 64)

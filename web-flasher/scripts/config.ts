@@ -11,7 +11,7 @@ export const HOSTED_CSP = [
   "script-src 'self'",
   "style-src 'self'",
   "img-src 'self'",
-  "connect-src 'none'",
+  "connect-src 'self'",
   "object-src 'none'",
   "base-uri 'none'",
   "form-action 'none'",
@@ -36,6 +36,7 @@ export interface Options {
   root?: string
   outDir?: string
   plan?: string | null
+  release?: object | null
 }
 
 export const makeConfig = (options: Options): InlineConfig => {
@@ -46,7 +47,7 @@ export const makeConfig = (options: Options): InlineConfig => {
     configFile: false,
     base: './',
     logLevel: 'warn',
-    define: { __TARGET__: JSON.stringify(options.target) },
+    define: { __TARGET__: JSON.stringify(options.target), __TEST_RELEASE__: JSON.stringify(options.release ?? null) },
     resolve: { alias },
     plugins: options.target === 'hosted' ? [policy()] : [],
     build: {

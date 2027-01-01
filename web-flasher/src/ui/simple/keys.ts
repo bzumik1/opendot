@@ -1,4 +1,4 @@
-import type { Fault, PlugPhase, PlugWhy, ProblemKind, Simple, Stage, WorkPart } from '../../core/backend'
+import type { Fault, PlugPhase, PlugWhy, ProblemKind, Simple, Stage, WebPart, WorkPart } from '../../core/backend'
 import { UNNAMED } from '../../core/ubi'
 import type { Key } from '../lang'
 
@@ -24,6 +24,8 @@ export const WHY: Record<PlugWhy, Key> = {
   restore: 'plug.why.restore',
 }
 
+export const WEB_WHY: Record<PlugWhy, Key> = { ...WHY, 'backed-up': 'web.why.backed-up' }
+
 export const PHASE: Record<PlugPhase, { title: Key; text: Key }> = {
   unplug: { title: 'plug.unplug.title', text: 'plug.unplug.text' },
   wait: { title: 'plug.wait.title', text: 'plug.wait.text' },
@@ -48,6 +50,9 @@ export const PART: Record<WorkPart, Key> = {
   closing: 'work.part.closing',
   starting: 'work.part.starting',
   restoring: 'work.part.restoring',
+  'stored-copy': 'work.part.stored-copy',
+  'saved-file': 'work.part.saved-file',
+  comparing: 'work.part.comparing',
 }
 
 export const wayBack = (simple: Simple): boolean => simple.restoring || simple.screen === 'restore' || simple.screen === 'restored'
@@ -85,11 +90,17 @@ export const CODES: Record<string, Key> = {
   E_KEYS: 'stopped.codes.E_KEYS',
   E_WIFI: 'stopped.codes.E_WIFI',
   E_SESSION: 'stopped.codes.E_SESSION',
+  E_NOTE: 'stopped.codes.E_NOTE',
   E_STATE: 'stopped.codes.E_STATE',
   E_UNEXPECTED: 'stopped.codes.E_UNEXPECTED',
 }
 
 export const codeKey = (code: string): Key => (Object.hasOwn(CODES, code) ? (CODES[code] as Key) : 'stopped.codes.unknown')
+
+export const refusedKey = (code: string, { web }: Simple): Key => {
+  if (web && code === 'E_STATE') return 'web.behind'
+  return code === 'E_FILE' && web?.file === 'show' ? 'show.wrong' : codeKey(code)
+}
 
 export const outcome = (result: Simple['result']): 'started' | 'unchecked' | 'waiting' | 'unverified' => {
   if (!result?.started) return 'unverified'
@@ -100,6 +111,10 @@ export const announced = (simple: Simple): Key[] => {
   if (simple.screen === 'done') return [`done.${outcome(simple.result)}.title`, `done.${outcome(simple.result)}.text`]
   if (simple.screen === 'plug' && simple.plug) return [PHASE[simple.plug.phase].title, PHASE[simple.plug.phase].text, 'plug.usb']
   if (simple.screen !== 'stopped' || !simple.problem) return []
+  if (simple.web) {
+    const { title, reason, state } = endView(simple.problem, simple.web)
+    return [title, reason, state]
+  }
   const view = stopView(simple.problem, simple.restoring)
   const next = view.action && !view.cut ? (view.next ?? KIND[view.action].next) : null
   return [view.title, view.text, next].filter((key): key is Key => key !== null)
@@ -159,7 +174,110 @@ export const stopView = (problem: NonNullable<Simple['problem']>, restoring = fa
   }
 }
 
-export const QUESTIONS: { id: Entry; q: Key; a: Key }[] = [
+export interface End {
+  title: Key
+  reason: Key
+  state: Key
+  steps: Key[]
+  entry: 'stop' | 'other'
+  again: boolean
+  key: boolean
+  report: boolean
+}
+
+const AFTER: Record<string, Partial<Pick<End, 'title'>> & Pick<End, 'reason'>> = {
+  E_ADDRESS: { title: 'stopped.address.title', reason: 'ended.reason.address' },
+  E_RETURN: { title: 'stopped.unconfirmed.title', reason: 'ended.reason.return' },
+  E_FLASHSTATE: { reason: 'ended.reason.report' },
+}
+
+const FINISHED: End = {
+  title: 'ended.finished.title',
+  reason: 'ended.finished.text',
+  state: 'ended.finished.state',
+  steps: ['ended.finished.open', 'ended.written.backup'],
+  entry: 'stop',
+  again: false,
+  key: false,
+  report: false,
+}
+
+const CLEAN: Record<string, Key> = { E_FLASH: 'ended.reason.before' }
+
+const OWN: Record<string, Key> = {
+  E_BL2: 'ended.reason.missed',
+  E_DEVICE: 'ended.reason.device',
+  E_DISK: 'ended.reason.disk',
+  E_FLASH: 'ended.reason.step',
+  E_HASH: 'ended.reason.data',
+  E_STATE: 'stopped.codes.unknown',
+  E_TAB: 'ended.reason.tab',
+}
+
+const EARLIER: Record<string, Key> = { userdata: 'ended.reason.leftover', opendot: 'ended.reason.present' }
+
+const reasonOf = ({ code, checks }: NonNullable<Simple['problem']>, written: boolean): Key => {
+  const earlier = checks.length === 1 ? EARLIER[checks[0] as string] : undefined
+  if (earlier) return earlier
+  if (checks.length > 0) return code === 'E_BACKUP' ? 'stopped.uncertain.text' : 'stopped.differs'
+  if (code === 'E_SESSION' && written) return 'ended.reason.earlier'
+  return (written ? undefined : CLEAN[code]) ?? OWN[code] ?? codeKey(code)
+}
+
+export const endView = (problem: NonNullable<Simple['problem']>, { written, installed }: Pick<WebPart, 'written' | 'installed'>): End => {
+  if (problem.code === 'E_INSTALLED') return FINISHED
+  if (written) {
+    const after = installed && Object.hasOwn(AFTER, problem.code) ? AFTER[problem.code] : undefined
+    return {
+      title: after?.title ?? 'ended.title',
+      reason: after?.reason ?? reasonOf(problem, written),
+      state: installed ? 'ended.installed.state' : 'ended.written.state',
+      steps: ['ended.written.cables', 'ended.written.backup', 'ended.written.again', 'ended.written.help'],
+      entry: 'stop',
+      again: false,
+      key: installed,
+      report: false,
+    }
+  }
+  const unfit = problem.checks.length > 0 && problem.code !== 'E_BACKUP'
+  return {
+    title: 'ended.title',
+    reason: reasonOf(problem, written),
+    state: 'ended.clean.state',
+    steps: [
+      ...(unfit || problem.code === 'E_FLASHSTATE' ? ['ended.clean.earlier' as const] : []), 'ended.clean.power',
+      unfit ? 'ended.clean.unfit' : 'ended.clean.again',
+    ],
+    entry: unfit ? 'other' : 'stop',
+    again: !unfit,
+    key: false,
+    report: problem.checks.some((check) => !EARLIER[check]),
+  }
+}
+
+export const helpAt = (simple: Simple): Entry | 'all' => {
+  if (simple.web && simple.screen === 'stopped' && simple.problem) return endView(simple.problem, simple.web).entry
+  return simple.web && simple.screen === 'done' && outcome(simple.result) === 'unverified' ? 'unverified' : 'all'
+}
+
+export interface Question {
+  id: string
+  q: Key
+  a: Key
+}
+
+export const WEB_QUESTIONS: Question[] = [
+  { id: 'need', q: 'web.questions.need.q', a: 'web.questions.need.a' },
+  { id: 'changes', q: 'web.questions.changes.q', a: 'web.questions.changes.a' },
+  { id: 'unplug', q: 'web.questions.unplug.q', a: 'web.questions.unplug.a' },
+  { id: 'missing', q: 'web.questions.missing.q', a: 'web.questions.missing.a' },
+  { id: 'closed', q: 'web.questions.closed.q', a: 'web.questions.closed.a' },
+  { id: 'stop', q: 'web.questions.stop.q', a: 'web.questions.stop.a' },
+  { id: 'other', q: 'web.questions.other.q', a: 'web.questions.other.a' },
+  { id: 'unverified', q: 'web.questions.unverified.q', a: 'web.questions.unverified.a' },
+]
+
+export const QUESTIONS: (Question & { id: Entry })[] = [
   { id: 'need', q: 'help.need.q', a: 'help.need.a' },
   { id: 'unplug', q: 'help.unplug.q', a: 'help.unplug.a' },
   { id: 'found', q: 'help.found.q', a: 'help.found.a' },

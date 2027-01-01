@@ -203,6 +203,22 @@ describe('Od1 answers of several lines', () => {
     await expect(endless.od1.get('f', 6, SIX)).rejects.toMatchObject({ code: 'E_HASH' })
   })
 
+  test('a line end that is split between two reads adds no line to a data block', async () => {
+    const { port, sent } = make({
+      answer: (words) => (words[0] === 'get' ? [`DATA 6 ${SIX}`, ':QUJD', ':REVG', 'OK'] : undefined),
+      deliver: (data, give) => {
+        let from = 0
+        for (let at = 1; at <= data.length; at++) {
+          if (at < data.length && data[at] !== 10) continue
+          give(data.subarray(from, at))
+          from = at
+        }
+      },
+    })
+    await expect(new Od1(port, { idle: 200, poll: 1 }).get('f', 6, SIX)).resolves.toEqual(utf8('ABCDEF'))
+    expect(sent.filter((line) => / get f /.test(line))).toHaveLength(1)
+  })
+
   test.each([
     ['before', 1],
     ['inside', 2],

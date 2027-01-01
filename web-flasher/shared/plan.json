@@ -21,6 +21,11 @@
     "mtdCount": 8,
     "ubiMtd": 7
   },
+  "usb": {
+    "serial": "OPENDOT-INSTALLER",
+    "loader": { "vendorId": 4617, "productId": 1 },
+    "installer": { "vendorId": 4617, "productId": 2 }
+  },
   "flasherFits": ["59be50812f25fd544dba6285282bda1526e2f37f0161559d820068514caf09dc"],
   "flashTools": ["d5cc4a593ba54f24fab62de62f2abb744395cb4123bc8cf2c1a3a9b95e60bd31", "76ae0945ddf8f6ced37e2b0f32ae99c38e8ed940d17c21ded14e1062ed09607a"],
   "rebootTools": ["1c0db1456ddb93788e1c7bc4f5fbc16e9649d2356cb881af228436603531bbe0"],

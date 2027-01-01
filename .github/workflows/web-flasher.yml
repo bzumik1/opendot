@@ -21,7 +21,7 @@ concurrency:
 jobs:
   page:
     runs-on: ubuntu-26.04
-    timeout-minutes: 40
+    timeout-minutes: 10
     defaults:
       run:
         working-directory: web-flasher
@@ -35,17 +35,70 @@ jobs:
       - run: |
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends busybox shellcheck
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           shellcheck -S warning shared/od1.sh ../tools/opendot-flasher/install.sh
           shellcheck -s sh -S warning shared/report.sh
           busybox ash -n shared/od1.sh
       - run: npm ci --ignore-scripts
       - run: npx tsc --noEmit
-      - run: npx vitest run --project unit
-      - run: npx vitest run --project device
+      - run: node scripts/check-config.mjs
       - run: npm run build
-      - run: npx playwright install --with-deps chromium
-      - run: npx playwright test
+  page-tests:
+    name: page-tests (${{ matrix.project }})
+    needs: companion-parts
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        project: ${{ fromJSON(needs.companion-parts.outputs.parts).vitest }}
+    defaults:
+      run:
+        working-directory: web-flasher
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: "24"
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends busybox
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: npm ci --ignore-scripts
+      - env:
+          PROJECT: ${{ matrix.project }}
+        run: npx vitest run --project "$PROJECT"
+  page-browser:
+    name: page-browser (${{ matrix.part }})
+    needs: companion-parts
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.companion-parts.outputs.parts).page }}
+    defaults:
+      run:
+        working-directory: web-flasher
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: "24"
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends busybox
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: npm ci --ignore-scripts
+      - env:
+          BROWSERS: ${{ join(matrix.browsers, ' ') }}
+        run: npx playwright install --with-deps $BROWSERS
+      - env:
+          TESTS: ${{ matrix.filter }}
+        run: npx playwright test "$TESTS"
   companion-parts:
     runs-on: ubuntu-26.04
     timeout-minutes: 5

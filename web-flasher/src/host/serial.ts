@@ -17,6 +17,10 @@ export const openSerial = async (serial: Serial): Promise<Port> => {
     if (name(error) === 'NotFoundError') throw new Stop('E_CANCEL', 'No serial port was chosen.')
     throw new Stop('E_SERIAL', 'The browser could not offer the serial port.')
   }
+  return openPort(serial, port)
+}
+
+export const openPort = async (serial: Serial, port: SerialPort): Promise<Port> => {
   try {
     await port.open({ baudRate: 115200, bufferSize: BUFFER, dataBits: 8, stopBits: 1, parity: 'none', flowControl: 'none' })
   } catch (error) {
@@ -27,6 +31,7 @@ export const openSerial = async (serial: Serial): Promise<Port> => {
   const lostListeners: (() => void)[] = []
   let closing = false
   let lost = false
+  let sending = 0
   let reader: ReadableStreamDefaultReader<Uint8Array> | null = null
   let writer: WritableStreamDefaultWriter<Uint8Array> | null = null
   const markLost = (): void => {
@@ -66,18 +71,24 @@ export const openSerial = async (serial: Serial): Promise<Port> => {
     markLost()
   })()
   return {
-    send: async (data) => {
+    send: async (data, ready) => {
       if (lost || closing) throw new Stop('E_LINK', 'The serial connection to the Echo was lost.')
       if (!port.writable) throw new Stop('E_LINK', 'The serial connection to the Echo was lost.')
-      writer ??= port.writable.getWriter()
-      try {
-        for (let at = 0; at < data.length; at += CHUNK) {
-          await writer.ready
-          await writer.write(data.subarray(at, at + CHUNK))
-        }
-      } catch {
+      const out = (writer ??= port.writable.getWriter())
+      const broke = (): never => {
         markLost()
         throw new Stop('E_LINK', 'The serial connection to the Echo was lost.')
+      }
+      sending += 1
+      try {
+        for (let at = 0; at < data.length; at += CHUNK) {
+          await out.ready.catch(broke)
+          if (lost || closing) broke()
+          ready?.()
+          await out.write(data.subarray(at, at + CHUNK)).catch(broke)
+        }
+      } finally {
+        sending -= 1
       }
     },
     onData: (listener) => {
@@ -90,12 +101,14 @@ export const openSerial = async (serial: Serial): Promise<Port> => {
     close: async () => {
       if (closing) return
       closing = true
+      const stuck = sending > 0
+      if (stuck) void writer?.abort().catch(() => {})
       port.removeEventListener('disconnect', onDisconnect)
       serial.removeEventListener('disconnect', onDisconnect)
       await (reader as ReadableStreamDefaultReader<Uint8Array> | null)?.cancel().catch(() => {})
       await loop.catch(() => {})
       if (writer) {
-        await writer.close().catch(() => {})
+        if (!stuck) await writer.close().catch(() => {})
         writer.releaseLock()
         writer = null
       }

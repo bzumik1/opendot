@@ -53,7 +53,7 @@
   {"rule": "pip-unhashed", "path": ".github/workflows/sensors.yml", "subject": "aioesphomeapi==46.35.1", "reason": "Audit E7-12, open: CI installs its test packages by version, without hashes."},
   {"rule": "pip-unhashed", "path": ".github/workflows/voice-input.yml", "subject": "ai-edge-litert==2.5.0 numpy pymicro-features==2.0.2", "reason": "Audit E7-12, open: CI installs its test packages by version, without hashes."},
   {"rule": "pip-unhashed", "path": ".github/workflows/voice-input.yml", "subject": "aioesphomeapi==46.30.0", "reason": "Audit E7-12, open: CI installs its test packages by version, without hashes."},
-  {"rule": "pip-unhashed", "path": ".github/workflows/voice-input.yml", "subject": "aioesphomeapi==46.35.1", "count": 2, "reason": "Audit E7-12, open: CI installs its test packages by version, without hashes."},
+  {"rule": "pip-unhashed", "path": ".github/workflows/voice-input.yml", "subject": "aioesphomeapi==46.35.1", "count": 3, "reason": "Audit E7-12, open: CI installs its test packages by version, without hashes."},
   {"rule": "license-not-allowed", "path": "legal-info/host-manifest.csv", "subject": "autoconf 2.72", "reason": "Runs on the build host only. The exception is the one for the configure scripts that Autoconf writes."},
   {"rule": "license-not-allowed", "path": "legal-info/host-manifest.csv", "subject": "flex 2.6.4", "reason": "Runs on the build host only. The text is a BSD licence with changed wording."},
   {"rule": "license-unknown", "path": "legal-info/host-manifest.csv", "subject": "pkgconf 2.3.0", "reason": "Runs on the build host only. The text is that of the ISC licence."},

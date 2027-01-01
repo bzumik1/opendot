@@ -264,7 +264,7 @@ async def queue(bench, private):
     check(len(bench.source.seen("finite-1")) >= 3, "repeat one: the source was asked again each time")
 
 
-async def failures(bench):
+async def failures(bench, private):
     client = bench.client
     for name, text in (
         ("missing", "failed: HTTP status 404"),
@@ -280,11 +280,21 @@ async def failures(bench):
         check(bench.agent.process.process.poll() is None, f"{name}: the agent is alive")
         mark = await bench.go("finite-1", f"after {name}")
         await bench.agent.line(r"media: ended \(finished\)", mark, 10)
-    mark, began = bench.agent.mark, time.monotonic()
-    bench.play("stall")
-    await bench.agent.line(r"media: ended \(failed", mark, 40)
-    say(f"   stall: failed {time.monotonic() - began:.1f} s after the command")
+    await until(lambda: client.states[-1].state == IDLE, "before stall: idle", 10)
+    seen, mark, began = len(client.states), bench.agent.mark, time.monotonic()
+    bench.play("stall-3")
+    if private:
+        await bench.agent.line(r"media: ended \(failed", mark, 40)
+        say(f"   stall: failed {time.monotonic() - began:.1f} s after the command")
+    else:
+        await bench.agent.line("media: the source went silent, asking again", mark, 40)
+        say(f"   stall: asked again {time.monotonic() - began:.1f} s after the command")
+        await bench.agent.line(r"media: ended \(finished\) after 2\.00 s", mark, 10)
+    asked = len(bench.source.seen("stall-3"))
+    check(asked == (1 if private else 5), f"stall: {asked} requests")
     await until(lambda: client.states[-1].state == IDLE, "stall: idle", 10)
+    states = [state.state for state in client.states[seen:]]
+    check(len(states) > 1 and set(states[:-1]) == {PLAYING}, f"stall: the state stays playing until the end ({states})")
     mark = await bench.go("finite-1", "after stall")
     await bench.agent.line(r"media: ended \(finished\)", mark, 10)
 
@@ -343,7 +353,7 @@ async def suite(binary, port, directory, private):
     await stop_and_replace(bench)
     await ceiling(bench)
     await queue(bench, private)
-    await failures(bench)
+    await failures(bench, private)
     await unapproved(bench, other)
     if private:
         await media_only(bench)
