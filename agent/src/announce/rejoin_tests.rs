@@ -1662,6 +1662,11 @@ fn the_search_for_a_lost_source_ends_after_five_minutes() {
     assert_eq!(Pace::default().rejoin, Duration::from_secs(300));
 }
 
+#[test]
+fn the_pause_between_two_requests_is_a_second() {
+    assert_eq!(Pace::default().retry, Duration::from_secs(1));
+}
+
 #[cfg(all(
     feature = "announce-https",
     any(feature = "simulated-output", not(feature = "speaker-output"))
