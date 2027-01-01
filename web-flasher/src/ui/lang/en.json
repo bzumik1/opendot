@@ -111,7 +111,7 @@
   "plug": {
     "why": {
       "connect": "The Echo needs a fresh start so that this computer can talk to it.",
-      "backed-up": "The backup is complete. The program has checked that it can use it to restore the original software.",
+      "backed-up": "The backup is complete. The program has checked its files.",
       "checked": "One more check is done.",
       "start": "OpenDot is written to the Echo and checked.",
       "again": "The program could not confirm the start. We will try it once more.",
@@ -274,7 +274,7 @@
   },
   "restore": {
     "title": "Return the original software",
-    "text": "The program will try to restore the original software from your backup and remove OpenDot.",
+    "text": "The program will try to restore the original software from your backup and remove OpenDot. If it finds changes in the Echo that the backup cannot undo, it stops, and this program cannot bring the original software back.",
     "button": "Return the original software",
     "cancel": "Cancel",
     "dialog": {
@@ -414,7 +414,7 @@
     },
     "back": {
       "q": "Can I go back to Alexa?",
-      "a": "Once writing has begun, you can try to restore the original software from your backup. Keep the backup, there is no way back without it."
+      "a": "Once writing has begun, you can try to restore the original software from your backup. This is not certain: if the program finds changes in the Echo that the backup cannot undo, it refuses. Keep the backup, there is no way back without it."
     },
     "dead": {
       "q": "The Echo does not start",
@@ -422,7 +422,7 @@
     },
     "other": {
       "q": "The Echo has different software",
-      "a": "OpenDot was not tried with it, so it cannot be installed there. Only if the screen says that nothing was changed: unplug the power and the USB cable, then plug the power in and use the Echo as before. Keep the backup."
+      "a": "OpenDot was not tried with it, so it cannot be installed there. Only if the screen says that nothing was changed: unplug the power and the USB cable, then plug the power in and use the Echo as before. Keep the backup. If the return of the original software stopped with this message, this program cannot bring it back. Leave both cables connected, keep the backup and ask for help with OpenDot."
     },
     "unverified": {
       "q": "What if the start of OpenDot could not be verified?",

@@ -111,7 +111,7 @@
   "plug": {
     "why": {
       "connect": "Aby se počítač s Echem domluvil, musí se Echo znovu zapnout.",
-      "backed-up": "Záloha je hotová. Program ověřil, že ji může použít k obnovení původního softwaru.",
+      "backed-up": "Záloha je hotová. Program zkontroloval její soubory.",
       "checked": "Další kontrola je hotová.",
       "start": "OpenDot je zapsaný v Echu a zkontrolovaný.",
       "again": "Program nemohl ověřit, že se Echo spustilo. Zkusíme to ještě jednou.",
@@ -274,7 +274,7 @@
   },
   "restore": {
     "title": "Vrátit původní software",
-    "text": "Program se pokusí obnovit původní software ze zálohy a odstranit OpenDot.",
+    "text": "Program se pokusí obnovit původní software ze zálohy a odstranit OpenDot. Pokud v Echu najde změny, které záloha nedokáže vrátit, zastaví se a původní software tímhle programem obnovit nepůjde.",
     "button": "Vrátit původní software",
     "cancel": "Zrušit",
     "dialog": {
@@ -414,7 +414,7 @@
     },
     "back": {
       "q": "Můžu se vrátit k Alexe?",
-      "a": "Jakmile začal zápis, můžete zkusit obnovit původní software ze zálohy. Zálohu si nechte, bez ní cesta zpět není."
+      "a": "Jakmile začal zápis, můžete zkusit obnovit původní software ze zálohy. Jisté to není: pokud program v Echu najde změny, které záloha nedokáže vrátit, obnovení odmítne. Zálohu si nechte, bez ní cesta zpět není."
     },
     "dead": {
       "q": "Echo se nespustí",
@@ -422,7 +422,7 @@
     },
     "other": {
       "q": "Echo má jiný software",
-      "a": "OpenDot s ním nebyl vyzkoušený, takže tam nejde nainstalovat. Jen pokud obrazovka píše, že se nic nezměnilo: odpojte napájení i USB kabel, potom napájení znovu zapojte a používejte Echo jako dřív. Zálohu si nechte."
+      "a": "OpenDot s ním nebyl vyzkoušený, takže tam nejde nainstalovat. Jen pokud obrazovka píše, že se nic nezměnilo: odpojte napájení i USB kabel, potom napájení znovu zapojte a používejte Echo jako dřív. Zálohu si nechte. Pokud se s touhle zprávou zastavil návrat původního softwaru, tenhle program ho vrátit nedokáže. Oba kabely nechte připojené, zálohu si nechte a požádejte o pomoc s OpenDot."
     },
     "unverified": {
       "q": "Nejde ověřit, že se OpenDot spustil",

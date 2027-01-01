@@ -173,6 +173,17 @@ describe('stops and results', () => {
     })
   }
 
+  test('no text promises a return that the program can refuse', () => {
+    const refusal: Record<string, RegExp> = { en: /it stops|refuses|cannot bring it back/, cs: /zastaví se|odmítne|vrátit nedokáže/ }
+    const promise: Record<string, RegExp> = { en: /restore|original software/i, cs: /obnov|původní/i }
+    expect(Object.keys(refusal).sort()).toEqual(Object.keys(languages).sort())
+    for (const name of Object.keys(languages)) {
+      for (const key of ['restore.text', 'help.back.a', 'help.other.a']) expect(translate(name, key), `${name} ${key}`).toMatch(refusal[name] as RegExp)
+      expect(translate(name, 'plug.why.backed-up'), name).not.toMatch(promise[name] as RegExp)
+    }
+    expect(stopView(problem('E_DEVICE', ['misc']), true)).toMatchObject({ title: 'stopped.back', action: 'help', entry: 'other' })
+  })
+
   test('a missing address opens its help, keeps the key and offers no retry', () => {
     expect(stopView({ ...problem('E_ADDRESS'), kind: 'retry' })).toEqual({
       title: 'stopped.address.title',

@@ -141,7 +141,9 @@ Leave the USB cable connected all the time. While something is written the page 
 
 **Way back.** Once writing has begun, "Return the original software" is offered whenever the program can stop safely, so not while it works. It writes the seven saved volumes and removes the settings of OpenDot. If the program noticed that the Echo has started from its flash since the backup, the whole NAND is first read again into a folder of its own and checked. The program shows that the bytes are back; it does not see Fire OS start.
 
-If the computer or its disk failed, the second copy can do the same from another computer. Copy its folder to a private place on that computer first, then start `opendot-flasher serve --session FOLDER` with the copied folder. Such a session can only bring the original software back; it never installs.
+**The way back can be refused.** If that reading shows another BL2, `tee*`, `scp_*` or `mcupm_*`, or a `misc` that does not clearly start copy A, the program stops with `E_DEVICE` before it writes anything back. The backup cannot undo such a change, because no tool here writes these parts. This can also happen after everything was written ([known gaps](#before-a-release-key-is-added)). The program then offers no other way on: leave both cables connected and keep the backup and the session folder.
+
+If the computer or its disk failed, the second copy can do the same from another computer, with the same exception. Copy its folder to a private place on that computer first, then start `opendot-flasher serve --session FOLDER` with the copied folder. Such a session can only bring the original software back; it never installs.
 
 **After a stop.** The page says in one sentence what happened and offers one next step; the code of the error is under "Details". After an interrupted write it offers "Try again" first and asks not to unplug an Echo that still has power; "The Echo already lost power" asks a second time. A page that lost its link frees the browser for a new link, and a page that another tab replaced says where to go on.
 
@@ -151,7 +153,7 @@ If the computer or its disk failed, the second copy can do the same from another
 - the program could not look for more than 0.3 seconds, for example because the computer slept, was too busy or did not list its devices; a window that nobody answered was visible for about 0.6 seconds on a bench unit,
 - neither the flasher nor the fastboot of OpenDot was on USB when the unplugging began, so the program did not see when the power was cut.
 
-The restart before the dry run is watched in the same way. One start stays unseen, because USB then shows nothing that differs from an Echo without power: the Echo got power and lost it again while the computer had no USB connection to it. Then nothing is compared here. The seven saved volumes are still compared with the Echo before the first write, the identity is checked when UBI is attached and `userdata` by `access check`, but a change of BL2, `tee*`, `scp_*`, `mcupm_*`, `reserve_*`, `persist` or `misc` stays unseen.
+The restart before the dry run is watched in the same way. One start stays unseen, because USB then shows nothing that differs from an Echo without power: the Echo got power and lost it again while the computer had no USB connection to it. Then nothing is compared here. The seven saved volumes are still compared with the Echo before the first write, the identity is checked when UBI is attached and `userdata` by `access check`, but a change of BL2, `tee*`, `scp_*`, `mcupm_*`, `reserve_*`, `persist` or `misc` stays unseen. Some of these changes make the program refuse the way back later, see "Way back".
 
 What the comparison finds decides. If more than one row fits, the program stops when one of them says so, and otherwise takes the new backup:
 
@@ -251,7 +253,7 @@ An independent review of the hardware risk, with these results from a bench unit
 
 Known gaps. While one of them is listed here, a unit test refuses any key in `releaseKeys`; the change that closes a gap also removes its line. An empty list does not mean that the eight results above are there.
 
-- **Start without USB.** If the Echo gets power and loses it again while its USB cable is not connected, the program cannot tell this from an Echo that was off, and does not read the whole flash again (see "A missed start before the first write"). This can happen at every planned unplugging, also after the first write.
+- **Start without USB and the refused way back.** If the Echo gets power and loses it again while its USB cable is not connected, the program cannot tell this from an Echo that was off, and does not read the whole flash again (see "A missed start before the first write"). This can happen at every planned unplugging, also after the first write. If BL2, `tee*`, `scp_*` or `mcupm_*` changed in such a start, or `misc` does not start copy A any more, the program notices nothing and writes everything. When the original software is then to come back, the program reads the whole flash, finds the change and refuses the way back with `E_DEVICE`, although the Echo was already written. It has no other way on for this Echo.
 - **Old kit image.** The flasher image in `flasherFits` does not know `opendot-flash access check`. The installation stops before it writes, but only after the whole backup and with a text about a failed write. The old image hash and the old script hash in `flashTools` go away together with the new image.
 
 ### The app for macOS

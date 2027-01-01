@@ -4,7 +4,7 @@ import { describe, expect, test } from 'vitest'
 import { expectedAt, plan, rollbackOrder, stepAt, stepIndex, stepsFor, writesOf } from '../../src/core/plan'
 
 const FORBIDDEN = /^(tee\d|idme_nand|persist|misc|mcupm_|scp_)/
-const KNOWN_GAPS = ['Start without USB', 'Old kit image']
+const KNOWN_GAPS = ['Start without USB and the refused way back', 'Old kit image']
 const BEFORE = ['backup', 'extract', 'copy', 'package', 'keys']
 
 const writes = plan.forward.map((step, index) => ({ step, index })).filter(({ step }) => step.kind === 'write')
