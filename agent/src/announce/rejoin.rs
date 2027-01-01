@@ -1,0 +1,232 @@
+use super::Reader;
+#[cfg(feature = "announce-https")]
+use crate::{http_source, https_source::Fault};
+use crate::{
+    http_source::{Body, Refusal, Time},
+    pcm::Format,
+    wav::{DecodeError, Decoder, WavError},
+};
+use std::{
+    sync::atomic::Ordering,
+    thread,
+    time::{Duration, Instant},
+};
+
+const WAIT: Duration = Duration::from_millis(20);
+const WINDOW: Duration = Duration::from_secs(1);
+const SLOW_WINDOWS: u32 = 2;
+const FILE_SPEED: f64 = 1.5;
+const STEADY_SECONDS: u64 = 60;
+const MAX_SHORT: u32 = 3;
+const EMPTY_RETRIES: u32 = 5;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Loss {
+    pub(super) since: Instant,
+    pub(super) again: bool,
+}
+
+#[derive(Default)]
+pub(super) struct Returns {
+    last: Option<(u64, Instant)>,
+    short: u32,
+}
+
+impl Returns {
+    pub(super) fn loss(&mut self, refusal: Refusal, format: Format, heard: u64) -> Option<Loss> {
+        let before = match self.last {
+            Some((before, since)) if before == heard => {
+                return (refusal != Refusal::Cancelled).then_some(Loss { since, again: true });
+            }
+            Some((before, _)) => before,
+            None => 0,
+        };
+        if refusal != Refusal::Stalled {
+            return None;
+        }
+        let steady = STEADY_SECONDS * u64::from(format.rate) * format.frame_bytes() as u64;
+        if heard - before >= steady {
+            self.short = 0;
+        }
+        let now = Instant::now();
+        self.last = Some((heard, now));
+        self.short += 1;
+        (self.short <= MAX_SHORT).then_some(Loss {
+            since: now,
+            again: false,
+        })
+    }
+}
+
+pub(super) struct Back {
+    pub(super) decoder: Decoder<Body>,
+    pub(super) block: Vec<u8>,
+    pub(super) position: u64,
+}
+
+enum Miss {
+    Unreachable,
+    Empty,
+    Final(String),
+}
+
+impl From<Refusal> for Miss {
+    fn from(refusal: Refusal) -> Self {
+        #[cfg(feature = "announce-https")]
+        if let Refusal::Tls(Fault::NoTime | Fault::Handshake | Fault::HandshakeTimeout) = refusal {
+            return Self::Unreachable;
+        }
+        match refusal {
+            Refusal::Connect
+            | Refusal::Io
+            | Refusal::ResponseTimeout
+            | Refusal::Stalled
+            | Refusal::BadResponse => Self::Unreachable,
+            _ => Self::Final(refusal.describe()),
+        }
+    }
+}
+
+impl From<DecodeError> for Miss {
+    fn from(error: DecodeError) -> Self {
+        match error {
+            DecodeError::Io(error) => Refusal::from_io(&error).into(),
+            DecodeError::Wav(WavError::Truncated) => Self::Empty,
+            error => Self::Final(super::failed(error)),
+        }
+    }
+}
+
+impl Reader {
+    pub(super) fn rejoin(&self, format: Format, loss: Loss, position: u64) -> Result<Back, String> {
+        let until = loss.since + self.desk.pace.rejoin;
+        eprintln!("media: the source went silent, asking again");
+        if loss.again {
+            self.rest(self.desk.pace.retry)?;
+        }
+        loop {
+            let asked = Instant::now();
+            if asked >= until || self.out_of_time(asked) {
+                return Err(Refusal::Stalled.describe());
+            }
+            let pause = match self.back(format, position, until) {
+                Ok(back) => {
+                    eprintln!(
+                        "media: the source is back after {:.1} s",
+                        loss.since.elapsed().as_secs_f64()
+                    );
+                    return Ok(back);
+                }
+                Err(Miss::Unreachable) => self.desk.pace.retry,
+                Err(Miss::Empty) => self.desk.pace.retry * EMPTY_RETRIES,
+                Err(Miss::Final(reason)) => return Err(reason),
+            };
+            self.rest(pause.saturating_sub(asked.elapsed()))?;
+        }
+    }
+
+    fn rest(&self, pause: Duration) -> Result<(), String> {
+        let begun = Instant::now();
+        while begun.elapsed() < pause {
+            if self.cancel.load(Ordering::SeqCst) {
+                return Err(Refusal::Cancelled.describe());
+            }
+            thread::sleep(WAIT);
+        }
+        Ok(())
+    }
+
+    #[cfg(feature = "announce-https")]
+    fn kept_time(&self, now: Instant) -> Time {
+        let clock = self.entry.order.clock.as_ref()?;
+        let kept = self.kept.get()?;
+        (clock.is_closed() && kept.usable_at(now)).then_some(kept)
+    }
+
+    #[cfg(feature = "announce-https")]
+    fn out_of_time(&self, now: Instant) -> bool {
+        let clock = self.entry.order.clock.as_ref();
+        self.entry.target.origin.secured()
+            && clock.is_none_or(|clock| clock.is_closed())
+            && self.kept_time(now).is_none()
+    }
+
+    #[cfg(not(feature = "announce-https"))]
+    fn out_of_time(&self, _: Instant) -> bool {
+        false
+    }
+
+    #[cfg(feature = "announce-https")]
+    fn time_again(&self) -> Result<Time, Refusal> {
+        let entry = &self.entry;
+        match http_source::last_time(&entry.target.origin, &self.cancel, &entry.order) {
+            Err(Refusal::Tls(Fault::NoTime)) => {
+                let kept = self.kept_time(Instant::now());
+                kept.map(Some).ok_or(Fault::NoTime.into())
+            }
+            Ok(time) => {
+                self.kept.set(time);
+                Ok(time)
+            }
+            refused => refused,
+        }
+    }
+
+    #[cfg(not(feature = "announce-https"))]
+    fn time_again(&self) -> Result<Time, Refusal> {
+        self.time()
+    }
+
+    fn back(&self, format: Format, position: u64, until: Instant) -> Result<Back, Miss> {
+        let late = Instant::now() + self.desk.limits.response;
+        let time = self.time_again()?;
+        let mut body = self.fetch(time)?;
+        body.within(late, Refusal::ResponseTimeout);
+        let decoder = Decoder::open(body)?;
+        if decoder.format() != format {
+            return Err(Miss::Final("the stream came back in another format".into()));
+        }
+        self.skip(decoder, format, position, until)
+    }
+
+    fn skip(
+        &self,
+        mut decoder: Decoder<Body>,
+        format: Format,
+        position: u64,
+        until: Instant,
+    ) -> Result<Back, Miss> {
+        let second = f64::from(format.rate) * format.frame_bytes() as f64;
+        let stall = self.desk.limits.stall;
+        let mut left = position;
+        let mut slow = 0;
+        let mut window = (Instant::now(), left);
+        let mut block = Vec::new();
+        while left > 0 {
+            let limit = (Instant::now() + stall).min(until);
+            decoder.source().within(limit, Refusal::Stalled);
+            let part = decoder
+                .next_block()
+                .map_err(DecodeError::from)?
+                .ok_or(Miss::Empty)?;
+            let known = usize::try_from(left).map_or(part.len(), |left| left.min(part.len()));
+            block = part[known..].to_vec();
+            left -= known as u64;
+            let spent = window.0.elapsed();
+            if spent >= WINDOW {
+                let speed = (window.1 - left) as f64 / second / spent.as_secs_f64();
+                slow = if speed < FILE_SPEED { slow + 1 } else { 0 };
+                if slow == SLOW_WINDOWS {
+                    eprintln!("media: the source is live, going on from now");
+                    break;
+                }
+                window = (Instant::now(), left);
+            }
+        }
+        Ok(Back {
+            decoder,
+            block,
+            position: position - left,
+        })
+    }
+}
