@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, rmdirSync, statSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -227,13 +227,29 @@ describe('simulated factory unit against opendot-flash.sh', { timeout: 180000 },
     open()
   })
 
+  test('the check of userdata only reads', () => {
+    const before = ours.state()
+    both(word('access', 'check'))
+    both(word('access', 'check', 'access'), 2)
+    for (const name of ['techo5-linux.new', 'techo5-linux', 'opendot', 'opendot.before.tar.new', 'opendot.before.tar']) {
+      for (const unit of [ours, theirs]) mkdirSync(join(unit.base, 'userdata', name))
+      const held = ours.state()
+      expect(both(word('access', 'check'), 1)).toContain(`REFUSED: userdata already holds ${name}`)
+      expect(ours.state()).toEqual(held)
+      for (const unit of [ours, theirs]) rmdirSync(join(unit.base, 'userdata', name))
+    }
+    expect(ours.state()).toEqual(before)
+  })
+
   test('access, its refusals and its undo', () => {
     both(word('access', 'missing'), 1)
     both(word('access', 'stage'), 1)
     both(word('access', 'access/'))
     both(word('access', 'access'))
+    both(word('access', 'check'), 1)
     both(word('access', 'undo', 'access'))
     both(word('access', 'undo', 'access'))
+    both(word('access', 'check'))
     both(word('access', 'access'))
   })
 
@@ -245,6 +261,7 @@ describe('simulated factory unit against opendot-flash.sh', { timeout: 180000 },
     both(word('provision', './stage', 'first.tar'))
     both(word('baseline', 'again.tar'))
     both(word('access', 'undo', 'access'), 1)
+    both(word('access', 'check'), 1)
   })
 
   test('both slots with the same build, cuts and refusals', () => {

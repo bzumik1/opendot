@@ -34,7 +34,7 @@
         "demo_cable", "demo_cable_back", "demo_firmware", "demo_none", "demo_nostart", "demo_power",
         "demo_power_back", "demo_restart", "demo_signal", "demo_window", "disks", "factory_unit",
         "hardware_lookup", "identify", "reach", "real_page", "release", "serve_console", "server_click",
-        "server_files", "server_guard", "server_http", "server_ws", "signal_write"
+        "server_files", "server_guard", "server_http", "server_ws", "signal_write", "simple_missed"
       ]
     }
   ],
