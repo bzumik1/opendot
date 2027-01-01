@@ -569,7 +569,7 @@ pub mod tests {
     const LOCAL: &[u8] = &[127, 0, 0, 1];
     const NAME: &str = "ha.example";
 
-    type Tls = StreamOwned<ServerConnection, TcpStream>;
+    pub type Tls = StreamOwned<ServerConnection, TcpStream>;
 
     fn tlv(tag: u8, parts: &[&[u8]]) -> Vec<u8> {
         let body = parts.concat();
@@ -672,11 +672,12 @@ pub mod tests {
     #[derive(Default)]
     struct Seen {
         connections: AtomicUsize,
+        unanswered: AtomicUsize,
         requests: Mutex<Vec<(Option<String>, String)>>,
         closed: AtomicBool,
     }
 
-    struct Home {
+    pub struct Home {
         addr: SocketAddr,
         seen: Arc<Seen>,
     }
@@ -688,6 +689,21 @@ pub mod tests {
     }
 
     impl Home {
+        pub fn usual(respond: impl Fn(&mut Tls, usize) -> bool + Send + 'static) -> Self {
+            let asked = AtomicUsize::new(0);
+            Self::serving(address_leaf(AROUND_NOW), move |tls, _| {
+                respond(tls, asked.fetch_add(1, Ordering::SeqCst))
+            })
+        }
+
+        pub fn usual_origin(&self) -> Origin {
+            self.origin(&usual_trust())
+        }
+
+        pub fn unanswered(&self, count: usize) {
+            self.seen.unanswered.store(count, Ordering::SeqCst);
+        }
+
         fn new(handle: impl Fn(TcpStream, &Seen) + Send + 'static) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             listener.set_nonblocking(true).unwrap();
@@ -731,6 +747,10 @@ pub mod tests {
                 .unwrap();
             let config = Arc::new(config);
             Self::new(move |socket, seen| {
+                if seen.unanswered.load(Ordering::SeqCst) > 0 {
+                    seen.unanswered.fetch_sub(1, Ordering::SeqCst);
+                    return;
+                }
                 thread::sleep(pause);
                 let session = ServerConnection::new(Arc::clone(&config)).unwrap();
                 let mut tls = StreamOwned::new(session, socket);
@@ -758,7 +778,7 @@ pub mod tests {
             Self::serving(leaf, move |tls, _| tls.write_all(text.as_bytes()).is_ok())
         }
 
-        fn connections(&self) -> usize {
+        pub fn connections(&self) -> usize {
             self.seen.connections.load(Ordering::SeqCst)
         }
 
@@ -776,7 +796,7 @@ pub mod tests {
             Origin::secure(&Site::parse(&url).unwrap(), &pins, trust).unwrap()
         }
 
-        fn url(&self, file: &str) -> String {
+        pub fn url(&self, file: &str) -> String {
             format!("https://{}/api/{file}", self.addr)
         }
     }

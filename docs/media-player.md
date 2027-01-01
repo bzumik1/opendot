@@ -137,12 +137,24 @@ The agent decodes WAV only: 16-bit PCM, one or two channels, 8 to 96 kHz. MP3, F
 | first audio | 25 s from the request for response head, WAV header and first block together |
 | response head | 8 KiB, status 200 only, no redirect |
 | stall | 15 s for each block of at least 4 KiB, also when data drips in, counted only while reading; what arrived of the last block is still played |
+| a source that went silent | asked again for up to 300 s, over `https` only while the API connection lives (70 to 90 s after the loss), see below |
 | length of one stream | 24 h, then a normal end |
 | pause by the user | 1 h |
 | hold by a voice command, an announcement or a timer | 240 s |
 | media streams | one open; the queue holds URLs, not data |
 
 Music Assistant answers before it opens its source and gives itself up to 20 s, hence the 25 s.
+
+**A source that goes silent for 15 s**, for example because the router restarts, no longer ends the item. The agent plays what it has, releases the output and asks for the same URL again:
+
+- While the source cannot be reached, it asks once a second for up to 300 s. The entity stays `PLAYING`; stop, pause, a voice run and announcements work as usual, and the limits for a pause and a hold count during the wait as well.
+- **Over `https` the wait is shorter.** Every new connection needs the time from the API connection that sent the command, so the wait ends when that connection closes. The agent closes it after 90 s without data; Home Assistant sends something every 20 s, so that is 70 to 90 s after the link was lost. A Home Assistant on another machine is always reached over `https`, so 300 s apply only to a Home Assistant on the same machine.
+- An answer without sound counts as unreachable too: a connection that is closed or cut before the place is reached, silence, or a stream that ends early. Home Assistant sends status 200 before it opens the source, so this is what the agent gets while Home Assistant itself has no internet yet. After an empty answer the agent waits 5 s, because each request starts a conversion there.
+- A file goes on with the next sample. The agent has to read the part that was already played again, about 6 MB per minute of the mono stream from Home Assistant, so the return takes longer late in a long file: 50 minutes in, about 290 MB. This time counts towards the 300 s.
+- A source that gives less than 1.5 times real time for two seconds counts as live and goes on from now. A file from a source this slow starts again near its beginning.
+- The item ends as before when the answer is an error status or a redirect, is no WAV or has another format, when the source goes silent a fourth time with less than 60 s of sound between, or when the connection is cut instead of silent while the item plays.
+- After one return Home Assistant regards the address as used and forgets it at the next announcement or the next item. If the source goes silent once more after that, the answer is an error and the item ends.
+- Items from `--media-source` end after 15 s as before, because Music Assistant keeps its own position.
 
 | Memory | Bound |
 |---|---|
