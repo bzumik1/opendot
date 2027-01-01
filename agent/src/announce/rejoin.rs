@@ -20,6 +20,12 @@ const STEADY_SECONDS: u64 = 60;
 const MAX_SHORT: u32 = 3;
 const EMPTY_RETRIES: u32 = 5;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Loss {
+    pub(super) since: Instant,
+    pub(super) again: bool,
+}
+
 #[derive(Default)]
 pub(super) struct Returns {
     last: Option<(u64, Instant)>,
@@ -27,15 +33,10 @@ pub(super) struct Returns {
 }
 
 impl Returns {
-    pub(super) fn since(
-        &mut self,
-        refusal: Refusal,
-        format: Format,
-        heard: u64,
-    ) -> Option<Instant> {
+    pub(super) fn loss(&mut self, refusal: Refusal, format: Format, heard: u64) -> Option<Loss> {
         let before = match self.last {
             Some((before, since)) if before == heard => {
-                return (refusal != Refusal::Cancelled).then_some(since);
+                return (refusal != Refusal::Cancelled).then_some(Loss { since, again: true });
             }
             Some((before, _)) => before,
             None => 0,
@@ -50,7 +51,10 @@ impl Returns {
         let now = Instant::now();
         self.last = Some((heard, now));
         self.short += 1;
-        (self.short <= MAX_SHORT).then_some(now)
+        (self.short <= MAX_SHORT).then_some(Loss {
+            since: now,
+            again: false,
+        })
     }
 }
 
@@ -94,14 +98,12 @@ impl From<DecodeError> for Miss {
 }
 
 impl Reader {
-    pub(super) fn rejoin(
-        &self,
-        format: Format,
-        since: Instant,
-        position: u64,
-    ) -> Result<Back, String> {
-        let until = since + self.desk.pace.rejoin;
+    pub(super) fn rejoin(&self, format: Format, loss: Loss, position: u64) -> Result<Back, String> {
+        let until = loss.since + self.desk.pace.rejoin;
         eprintln!("media: the source went silent, asking again");
+        if loss.again {
+            self.rest(self.desk.pace.retry)?;
+        }
         loop {
             let asked = Instant::now();
             if asked >= until || self.clock_closed() {
@@ -111,7 +113,7 @@ impl Reader {
                 Ok(back) => {
                     eprintln!(
                         "media: the source is back after {:.1} s",
-                        since.elapsed().as_secs_f64()
+                        loss.since.elapsed().as_secs_f64()
                     );
                     return Ok(back);
                 }
@@ -119,13 +121,19 @@ impl Reader {
                 Err(Miss::Empty) => self.desk.pace.retry * EMPTY_RETRIES,
                 Err(Miss::Final(reason)) => return Err(reason),
             };
-            while asked.elapsed() < pause {
-                if self.cancel.load(Ordering::SeqCst) {
-                    return Err(Refusal::Cancelled.describe());
-                }
-                thread::sleep(WAIT);
-            }
+            self.rest(pause.saturating_sub(asked.elapsed()))?;
         }
+    }
+
+    fn rest(&self, pause: Duration) -> Result<(), String> {
+        let begun = Instant::now();
+        while begun.elapsed() < pause {
+            if self.cancel.load(Ordering::SeqCst) {
+                return Err(Refusal::Cancelled.describe());
+            }
+            thread::sleep(WAIT);
+        }
+        Ok(())
     }
 
     #[cfg(feature = "announce-https")]
