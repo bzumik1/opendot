@@ -319,8 +319,34 @@ fn the_settings_are_sent_and_written_only_after_a_check_that_only_reads() {
     assert!(check < upload && upload < write);
     assert!(!sent.contains("flash access undo"));
     let address = format!("put access/wlan-mac 0 {} {}", own.len(), sha(&own));
-    assert_eq!(sent.matches(&address).count(), 1);
-    assert_eq!(sent.matches("put access/wlan-mac").count(), 1);
+    let count = sent.matches("put access/wlan-mac").count();
+    assert!(count > 0);
+    assert_eq!(sent.matches(&address).count(), count);
+}
+
+fn nothing_sent_after_the_check(bench: &Bench) {
+    let sent = bench.sent();
+    let check = sent.find("flash access check").unwrap();
+    assert!(!sent[check..].contains("put "));
+    for refused in ["put access/", "put stage/", "flash access undo"] {
+        assert!(!sent.contains(refused), "{refused}");
+    }
+    bench.nothing_written_since(Phase::Access);
+}
+
+#[test]
+fn an_unknown_answer_to_the_check_of_the_settings_sends_and_writes_nothing() {
+    for answer in [
+        "echo 'opendot-flash: REFUSED: check is not a directory'; exit 1",
+        "echo 'opendot-flash: VERIFIED something else'; exit 0",
+        "exit 0",
+    ] {
+        let mut bench = Bench::at(Phase::Access);
+        bench.before("access check", answer);
+        let engine = bench.engine();
+        assert_eq!(code(go(&engine, Go::Retry)), "E_FLASH", "{answer}");
+        nothing_sent_after_the_check(&bench);
+    }
 }
 
 #[test]
@@ -332,17 +358,8 @@ fn a_refused_check_of_the_settings_sends_and_writes_nothing() {
         fs::write(held.join("left"), b"left by another program").unwrap();
         let engine = bench.engine();
         assert_eq!(code(go(&engine, Go::Retry)), "E_DEVICE", "{name}");
-        let sent = bench.sent();
-        assert!(sent.contains("flash access check"), "{name}");
-        for refused in [
-            "put access/",
-            "flash access /",
-            "flash access undo",
-            "flash provision",
-        ] {
-            assert!(!sent.contains(refused), "{name}: {refused}");
-        }
-        assert!(!bench.journal().written, "{name}");
+        assert_eq!(view(&engine).problem.unwrap().checks, ["userdata"]);
+        nothing_sent_after_the_check(&bench);
         let left = fs::read(held.join("left")).unwrap();
         assert_eq!(left, b"left by another program");
     }

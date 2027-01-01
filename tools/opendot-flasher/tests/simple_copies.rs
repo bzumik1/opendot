@@ -13,6 +13,7 @@ use opendot_flasher::core::ubi::scan_ubi;
 use simple_common::*;
 use std::fs;
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -732,6 +733,30 @@ fn a_backup_saved_by_an_earlier_version_is_judged_before_the_attach() {
     assert_eq!(view(&engine).screen, Screen::Install);
     assert_eq!(code(install_form(&engine)), "E_BACKUP");
     is_read_again(&bench, &engine, dump);
+}
+
+#[test]
+fn an_accepted_backup_of_an_earlier_version_that_is_uncertain_today_is_made_again() {
+    for (phase, missed) in [(Phase::Cycle2, true), (Phase::Open, false)] {
+        let bench = Bench::at(phase);
+        double_in_the_dump(&bench, "boot_a", Change::LastByte);
+        bench.edit_journal(|state| {
+            state.unit_locked = false;
+            state.written = false;
+            state.nand_start = missed;
+        });
+        let old = bench.session.join("dump-1");
+        let copy = bench.root.join("old-dump");
+        common::copy_tree(&old, &copy);
+        assert!(bench.journal().acceptance.is_some());
+        let engine = bench.engine();
+        assert_eq!(code(go(&engine, Go::Retry)), "E_BACKUP", "{phase:?}");
+        assert_eq!(stopped(&engine), ("E_BACKUP".into(), ProblemKind::Retry));
+        assert_eq!(view(&engine).problem.unwrap().checks, ["boot_a"]);
+        is_read_again(&bench, &engine, 1);
+        let same = Command::new("diff").arg("-r").args([&old, &copy]).status();
+        assert!(same.unwrap().success());
+    }
 }
 
 #[test]

@@ -1,7 +1,7 @@
 mod copies;
 mod simple_common;
 
-use copies::{Change, Kind, RAW_PEB, copy, position};
+use copies::{Change, Kind, RAW_PEB, copy, position, renumber};
 use opendot_flasher::core::bytes::sha;
 use opendot_flasher::core::store::Store;
 use simple_common::*;
@@ -266,6 +266,26 @@ fn a_changed_first_reserve_stops() {
 #[test]
 fn a_changed_last_reserve_stops() {
     a_changed_partition_stops(5, "reserve_2");
+}
+
+#[test]
+fn another_image_number_of_the_whole_flash_stops() {
+    let (bench, engine) = missed();
+    change_flash(&bench, |flash| renumber(flash, true));
+    stops(&bench, &engine, &["flash"]);
+}
+
+#[test]
+fn another_image_number_of_some_blocks_is_an_uncertain_reading() {
+    let (bench, engine) = missed();
+    let before = bench.journal();
+    change_flash(&bench, |flash| renumber(flash, false));
+    let sent = bench.sent();
+    assert_eq!(code(go(&engine, Go::Unplugged { sure: false })), "E_BACKUP");
+    assert_eq!(stopped(&engine), ("E_BACKUP".into(), ProblemKind::Retry));
+    assert_eq!(view(&engine).problem.unwrap().checks, ["flash"]);
+    kept(&before, &bench.journal());
+    nothing_touched(&bench, &sent);
 }
 
 #[test]

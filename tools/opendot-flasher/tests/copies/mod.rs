@@ -117,6 +117,16 @@ pub fn readdress(flash: &mut [u8], id: u32) {
     flash[at + place + 11] = b'2';
 }
 
+pub fn renumber(flash: &mut [u8], all: bool) {
+    let blocks = flash.chunks_mut(RAW_PEB);
+    let used = blocks.filter(|block| block.starts_with(b"UBI#"));
+    for block in used.take(if all { usize::MAX } else { 1 }) {
+        block[24] ^= 1;
+        let sum = crc_raw(&block[..60]);
+        block[60..64].copy_from_slice(&sum.to_be_bytes());
+    }
+}
+
 pub fn unname(flash: &mut [u8], id: u32) {
     flash[position(flash, id) * RAW_PEB + 2108] ^= 1;
 }

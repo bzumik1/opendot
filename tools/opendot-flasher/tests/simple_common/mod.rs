@@ -1359,10 +1359,14 @@ impl Bench {
     }
 
     pub fn slow_down(&mut self, command: &str) {
+        self.before(command, "sleep 4");
+    }
+
+    pub fn before(&mut self, command: &str, action: &str) {
         let tool = self.base.join("root/bin/opendot-flash");
         let script = fs::read_to_string(&tool).unwrap();
         let (first, rest) = script.split_once('\n').unwrap();
-        let script = format!("{first}\ncase \"$1 $2\" in \"{command}\") sleep 4 ;; esac\n{rest}");
+        let script = format!("{first}\ncase \"$1 $2\" in \"{command}\") {action} ;; esac\n{rest}");
         fs::write(&tool, &script).unwrap();
         let mut plan = (*self.plan).clone();
         plan.flash_tools.push(sha(script.as_bytes()));
