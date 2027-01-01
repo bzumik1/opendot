@@ -198,7 +198,7 @@ A refusal ends the job with `device_refused:approval-…` before any transfer, s
 | The expected SHA-256 of its modulus | A separate argument. The operator must know it from somewhere other than the package or the place of the certificate; the script cannot check that |
 | The approver's private key | An argument: an unencrypted PEM file with the mode 400 or 600, not from the package |
 | The approver's expected public key and the sequence | Two arguments. The key must be the one that the devices have pinned |
-| `fit-key.sh`, `check-cannoli-fit.sh`, `check-system-binding.py` and what they need | Read with `git archive` from the commit pinned in `tools/handover-tools.sh` (`f7c1206`), or from the commit in `OPENDOT_TOOLS_COMMIT` (40 lower-case hex digits) that the operator gives for a real build, so a changed working tree has no effect. `check-system-binding.py` of the present tree runs in addition, before these, because the pinned one does not know the kernel of the installer system |
+| `fit-key.sh`, `check-cannoli-fit.sh`, `check-system-binding.py` and what they need | Read with `git archive` from the commit pinned in `tools/handover-tools.sh` (`f7c1206`), or from the commit in `OPENDOT_TOOLS_COMMIT` (40 lower-case hex digits) that the operator gives for a real build, so a changed working tree has no effect on these. `check-system-binding.py` of the present tree runs in addition, before them, because the one pinned at `f7c1206` knows neither the slot write guard nor the kernel of the installer system. A change to that file in the working tree does have an effect, so run the script from a clean checkout of a reviewed commit |
 | The commits of the builds | `OPENDOT_BUILD_COMMITS`, full commits separated by spaces; without it, the tools commit. The operator states what he expects; nothing is read from the package for this |
 | `fit_check_sign`, `fdt_add_pubkey` (U-Boot) | A directory; their SHA-256 is pinned in the same file |
 | The container image with `dtc`, OpenSSL and `dumpimage` | Its local ID, pinned in the same file, without a network |
@@ -212,7 +212,7 @@ A refusal ends the job with `device_refused:approval-…` before any transfer, s
 5. `check-cannoli-fit.sh --signed` compares the FIT with the profile of 15 configurations and their default, which the signature does not cover, and the kernel and DTB with the files of the package. It calls `check-system-binding.py`, which reads the length and SHA-256 of the system from the initramfs inside the signed kernel and compares them with the SquashFS.
 6. The manifest, the lengths, that `ORIGIN` holds exactly one line `commit `, naming one of the commits in `OPENDOT_BUILD_COMMITS`, and that no two versions have the same FIT. The report states the commit of each version.
 
-**A package from builds.** `tools/make-ota-package.sh` makes the package from the outputs of `tools/build-image.sh` and signs the FITs with the release key, which is mounted read-only into a container without a network and never copied. A version is either a build directory (`out/build/images`) or a signed version directory of an earlier package, copied unchanged, so that builds in use stay in the list. A build directory without `ORIGIN` needs `OPENDOT_BUILD_COMMIT`. For an encrypted key without `PASS_FILE` the script asks for the passphrase on the terminal, once, without showing it. The passphrase then goes through pipes into the container and to OpenSSL, never to a file, an argument, the environment or a log. That is the way for a release key ([key lifecycle proposal](fit-key-lifecycle.md)); `PASS_FILE` is for tests. Without a terminal and without `PASS_FILE` the script refuses. The key and the output must lie outside any git work tree.
+**A package from builds.** `tools/make-ota-package.sh` makes the package from the outputs of `tools/build-image.sh` and signs the FITs with the release key, which is mounted read-only into a container without a network and never copied. A version is either a build directory (`out/build/images`) or a signed version directory of an earlier package, copied unchanged, so that builds in use stay in the list. Before the copy, `check-cannoli-fit.sh` checks that its FIT holds the kernel and the device tree next to it and signature nodes of this key name; the signature itself is checked only at the approval. A build directory without `ORIGIN` needs `OPENDOT_BUILD_COMMIT`. For an encrypted key without `PASS_FILE` the script asks for the passphrase on the terminal, once, without showing it. The passphrase then goes through pipes into the container and to OpenSSL, never to a file, an argument, the environment or a log. That is the way for a release key ([key lifecycle proposal](fit-key-lifecycle.md)); `PASS_FILE` is for tests. Without a terminal and without `PASS_FILE` the script refuses. The key and the output must lie outside any git work tree.
 
 ```
 OPENDOT_TOOLS_COMMIT=$(git rev-parse HEAD) OPENDOT_BUILD_COMMIT=<40 hex of build B> \
@@ -435,14 +435,19 @@ tools/ha-ota-check.sh $bin/opendot-ota-controller $bin/opendot-ota-sim $bin/ota-
 
 The host CI runs `tools/test-approval-inputs.sh` with empty files. It checks sequence and fingerprint syntax, key permissions and rejection of package-supplied trust files including symlinks. Valid inputs must reach the missing handover repository check. These tests stop before Docker or signing and leave the output directory empty.
 
-The full package approval test runs separately. The real files need a clone with commit `f7c1206`, the three U-Boot tools, the local image, two pairs of kernel and system exported by that commit (`PAIR_1.0`, `PAIR_1.1`) and the cache of FIT inputs. `OPENDOT_CPU` selects the one CPU to use:
+The full package approval test runs separately. It **cannot run with the pairs used so far**. Those were exported by `f7c1206` of 19 December 2026, which is older than the slot write guard (`873bac40`, 22 December 2026). Their kernels have no guard, and `approve-package.sh` and `make-ota-package.sh` now refuse such a kernel. The results of this test further down are from before that refusal.
+
+What is missing is two different pairs of kernel and system (`PAIR_1.0`, `PAIR_1.1`) whose kernels have the guard, both exported by the same commit, `873bac40` or later: `make-ota-test-package.sh` requires that commit in both `ORIGIN` files. No such two pairs are recorded in this repository, and the test has not run with any. With them, it also needs a clone that holds the commit, the three U-Boot tools, the local image and the cache of FIT inputs. `OPENDOT_TOOLS_COMMIT` must name the commit for all the commands, otherwise they expect `f7c1206`. `OPENDOT_CPU` selects the one CPU to use:
 
 ```
+export OPENDOT_TOOLS_COMMIT=COMMIT_OF_BOTH_PAIRS
 tools/make-ota-test-package.sh HANDOVER_REPO UBOOT_TOOLS_DIR FIT_INPUT_CACHE PAIR_1.0 PAIR_1.1 local/two-systems
 tools/test-approve-package.sh local/two-systems HANDOVER_REPO UBOOT_TOOLS_DIR
 tools/make-ota-test-approvals.sh local/two-systems HANDOVER_REPO UBOOT_TOOLS_DIR local/approvals
 tools/ha-ota-check.sh $bin/opendot-ota-controller $bin/opendot-ota-sim $bin/ota-sim-supervisor real local/approvals local/two-systems
 ```
+
+A lab unit that runs a pair from before the guard can get no new approval. Its running build must stay in the list, and a package with that build is refused. This tool gives such a unit no way to an update.
 
 One package is approved with:
 

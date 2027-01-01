@@ -250,10 +250,16 @@ docker run --rm --network none -v "$PWD:/repo:ro" -v "$PWD/out/build/images:/k:r
 
 On 1 January 2027 the kernel `8f8e97bc2019817e8d1fb2362f73844c59b81a964b963cb12c6fbebc302309ce`, built without the guard, passed. The installer kernel built before, which still had the guard, failed with `the kernel has the slot write guard`. The builds without and with the option gave the same installed files as before, byte for byte.
 
-`virt` cannot show two things, so they are unverified for this kernel:
+`virt` cannot show the following, so all of it is unverified for this kernel:
 
 - **The USB port.** The only USB device controller in the kernel is MediaTek's (`CONFIG_USB_MTU3`), and it has no `dummy_hcd`. `/sys/class/udc` stays empty and there is no `/dev/ttyGS0`. `run_gadget.py` tests the numbers with another kernel instead.
 - **The MTD flags.** The only way to the NAND is `CONFIG_SPI_MTK_SNFI`, and the kernel has no driver for a flash that QEMU has or for one in RAM. There are no MTD devices. That `mtd0` to `mtd6` are read-only is checked in the device trees, and `opendot-flash.sh` checks the flags on the device before it attaches UBI.
+- **The watchdog.** Neither the MediaTek watchdog driver nor its feeding has run. Stage 1 stops at the missing watchdog.
+- **The real device tree.** QEMU gives the kernel the device tree of `virt`, not the one for the RAM start of the Echo.
+- **The handover from U-Boot.** QEMU loads the kernel itself. The registers, `/chosen` and the memory that U-Boot leaves, and the exception level at which the kernel starts on the Echo, are not tested.
+- **The NAND driver.** `CONFIG_SPI_MTK_SNFI` and the SPI-NAND layer above it find no device.
+- **UBI without the guard.** No UBI device was attached or written with this kernel. The second start shows only that the guard is absent.
+- **The real init and the flash tools.** In the first start the built-in init gets no further than the watchdog in stage 1, and the second start replaces it. Everything after that point, `opendot-flash.sh` and the UBI tools have not run on this kernel.
 
 The installer kernel has not run on an Echo.
 
