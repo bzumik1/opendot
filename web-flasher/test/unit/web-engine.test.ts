@@ -3,6 +3,7 @@ import { SYSTEM } from '../../src/core/package'
 import { bytesSource } from '../../src/core/store'
 import { noise } from '../../testkit/archive'
 import { knownEcho } from '../../testkit/known-echo'
+import { moving } from '../../testkit/moved-block'
 import { softUnit } from '../../testkit/soft-unit'
 import { codeOf, CONFIRM, webRig, WIFI, type Options } from '../../testkit/web-rig'
 
@@ -104,6 +105,22 @@ describe('the forms on the way', () => {
     await r.client.close()
     expect(await work).toBe('E_STATE')
   })
+})
+
+test('the page shows how far the search for a moved identity block is', async () => {
+  const r = rigWith()
+  await r.toSecond()
+  await r.act({ go: 'save' })
+  moving(r.unit.soft, r.rules)
+  const seen: number[][] = []
+  r.client.subscribe(() => {
+    const { work } = r.simple()
+    if (work?.part === 'preparing' && work.total > 0) seen.push([work.done, work.total])
+  })
+  await r.show()
+  const { size } = echo.manifest.mtds.find(({ index }) => index === r.rules.device.ubiMtd) as { size: number }
+  expect(seen[0]).toEqual([0, size])
+  expect(r.simple().screen).toBe('done')
 })
 
 test('a file of the release that changed after the backup was made is not written', async () => {

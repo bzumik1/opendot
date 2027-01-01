@@ -10,6 +10,7 @@ import {
   whole, writingAll, type Rig,
 } from '../../testkit/gate-rig'
 import { knownEcho, knownSoft, SAYS, type Job } from '../../testkit/known-echo'
+import { erased, moving as movingIn } from '../../testkit/moved-block'
 import { BOOT, OTHER_BOOT, type SoftEcho } from '../../testkit/vault'
 import { unitFiles } from '../../testkit/archive'
 
@@ -82,29 +83,9 @@ describe('the attach', () => {
     await r.session.echo.attach(accepted)
   })
 
-  const erased = (block: Uint8Array): void => void block.fill(0xff)
-
   const spoilt = (at: number) => (block: Uint8Array): void => void (block[at] = (block[at] as number) ^ 1)
 
-  const moving = (soft: SoftEcho, change: (block: Uint8Array) => void = () => {}, old = erased, by = -1) => {
-    const { peb, page, oob } = whole.rules.limits
-    const raw = (peb / page) * (page + oob)
-    let moved: { from: number; to: number; block: Bytes } | null = null
-    soft.reading = (command, data, ecc) => {
-      const [, mtd, offset, length] = command.words.map(Number) as [number, number, number, number]
-      if (mtd !== whole.rules.device.ubiMtd) return { data, ecc }
-      if (!moved) {
-        moved = { from: offset, to: offset + by * peb, block: data.slice() }
-        change(moved.block)
-      }
-      const read = data.slice()
-      for (let at = 0; at < length / peb; at++) {
-        if (offset + at * peb === moved.from) old(read.subarray(at * raw, (at + 1) * raw))
-        if (offset + at * peb === moved.to) read.set(moved.block, at * raw)
-      }
-      return { data: read, ecc }
-    }
-  }
+  const moving = (soft: SoftEcho, ...how: [change?: (block: Uint8Array) => void, old?: (block: Uint8Array) => void, by?: number]): void => movingIn(soft, whole.rules, ...how)
 
   test('goes on when UBI moved the identity block, after it was found by reading alone', async () => {
     const r = await rig()

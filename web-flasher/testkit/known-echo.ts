@@ -144,6 +144,7 @@ export interface EchoState {
   boot: string
   code: number
   attached: boolean
+  access: boolean
   confirmed: string | null
   rolling: string | null
   job: 'none' | 'running' | 'done'
@@ -182,6 +183,7 @@ export const knownSoft = (echo: KnownEcho) => {
     boot: BOOT,
     code: 0,
     attached: false,
+    access: false,
     confirmed: null,
     rolling: null,
     job: 'none',
@@ -304,13 +306,16 @@ export const knownSoft = (echo: KnownEcho) => {
     if (command === 'provision') {
       attached()
       confirmed()
+      if (!state.access) die('userdata has no techo5-linux')
       return ['VERIFIED userdata/opendot/api.key', 'VERIFIED techo5-linux unchanged']
     }
     if (command === 'access' || command === 'baseline') {
       attached()
       confirmed()
       if (first === 'undo') return ['VERIFIED userdata has no techo5-linux, the rest of userdata unchanged']
-      return command === 'access' ? ['VERIFIED the rest of userdata unchanged'] : []
+      if (command === 'baseline') return []
+      state.access = true
+      return ['VERIFIED the rest of userdata unchanged']
     }
     if (command === 'verify-pair') {
       attached()

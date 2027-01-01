@@ -608,12 +608,15 @@ export const openGate = async ({ rules, record, vault, download, opened }: Setup
       if (!BEFORE_VOLUMES.includes(step) && !Object.keys(SETTINGS).every((name) => held.written.has(name))) {
         throw new Stop('E_STATE', 'The settings are written before anything in the memory of the Echo is.')
       }
+      if (step === 'provision' && !held.written.has('access')) throw new Stop('E_STATE', 'The access files are written before the other settings.')
       if (phase !== 'writing') await intact(own, own.stamp)
       const { args, targets } = await work(held, valid, od)
       await during(valid, () => note('writing'))
       const outcome = await command(valid, od, boot, args, onLine, () => {
         for (const name of opens) {
-          held.open.set(name, { step, full: targets[name]?.full ?? null, before: held.open.get(name)?.before ?? held.sure.get(name) ?? null })
+          const full = targets[name]?.full ?? null
+          if (full !== null && full !== held.sure.get(name)) held.written.delete(name)
+          held.open.set(name, { step, full, before: held.open.get(name)?.before ?? held.sure.get(name) ?? null })
           held.sure.delete(name)
         }
       })

@@ -55,6 +55,7 @@ const STAGES: Record<string, (r: Rig) => Promise<Using>> = {
   },
   provision: async (r) => {
     const { permit } = await permitting(r)
+    await r.session.echo.access(permit)
     return () => r.session.echo.provision(permit, 'saved.tar')
   },
   access: async (r) => {
@@ -87,7 +88,7 @@ interface Happening {
 
 const LOCAL = ['check', 'recognise', 'save', 'accept']
 const WRITES = ['access', 'provision', 'write', 'writePair']
-const BEGUN = ['write', 'writePair']
+const BEGUN = ['provision', 'write', 'writePair']
 
 const EVENTS: Record<string, Happening> = {
   'the connection was lost': { happen: (r) => r.session.disconnected(), code: 'E_LINK', keeps: LOCAL },

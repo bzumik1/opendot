@@ -167,7 +167,7 @@ export const softUnit = (echo: KnownEcho) => {
     },
   } satisfies Unit
 
-  return { ...unit, faults, state }
+  return { ...unit, faults, soft, state }
 }
 
 export type SoftUnit = ReturnType<typeof softUnit>

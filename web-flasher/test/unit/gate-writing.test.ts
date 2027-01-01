@@ -181,7 +181,23 @@ describe('a write that the Echo did not confirm', () => {
     await silent(r, () => r.session.echo.access(permit), 'E_LINK')
     await r.session.connect(r.od, true)
     await r.session.echo.attach(accepted)
-    await r.session.echo.provision(await r.session.proceed(accepted), 'saved.tar')
+    await r.session.echo.baseline(await r.session.proceed(accepted), 'first.tar')
+  })
+
+  test('is never a provision without the access files, which the Echo refuses', async () => {
+    const r = await rig()
+    const { accepted, permit } = await permitting(r)
+    const provision = (given: Permit) => r.session.echo.provision(given, 'saved.tar')
+    await silent(r, () => provision(permit), 'E_STATE', /access files are written before/)
+    expect(r.record.text).toBe('attached')
+    const real = r.state.wrong
+    r.state.wrong = (job, args) => (args[0] === 'access' ? { ...job, lines: [] } : job)
+    await r.session.echo.access(permit)
+    r.state.wrong = real
+    await again(r, accepted)
+    const next = await r.session.proceed(accepted)
+    await silent(r, () => provision(next), 'E_STATE', /anything else: access/)
+    await setting(r, next)
   })
 
   test.each(['access', 'provision'] as const)('counts for the settings: %s', async (name) => {
@@ -191,6 +207,7 @@ describe('a write that the Echo did not confirm', () => {
       access: (given: typeof permit) => r.session.echo.access(given),
       provision: (given: typeof permit) => r.session.echo.provision(given, 'saved.tar'),
     }
+    if (name === 'provision') await r.session.echo.access(permit)
     const real = r.state.wrong
     r.state.wrong = (job, args) => (args[0] === name ? { ...job, lines: [] } : job)
     await settings[name](permit)
@@ -266,7 +283,7 @@ describe('a write that the Echo refused before it changed anything', () => {
     await writingAll(r, permit)
     const repeats = [
       (given: Permit) => r.session.echo.write(given, 'system_b', 'image'), (given: Permit) => r.session.echo.write(given, 'boot_a', 'image'),
-      (given: Permit) => r.session.echo.record(given, 'image', RECORDS[0]), (given: Permit) => r.session.echo.writePair(given, ...PAIR),
+      (given: Permit) => r.session.echo.record(given, 'image', RECORDS[1]), (given: Permit) => r.session.echo.writePair(given, ...PAIR),
     ]
     let given = permit
     for (const work of repeats) {
@@ -276,6 +293,21 @@ describe('a write that the Echo refused before it changed anything', () => {
       await again(r, accepted)
       given = await r.session.proceed(accepted)
     }
+    await r.session.finished(accepted)
+  })
+
+  test('does not let the record of the first system stand for the one of both', async () => {
+    const r = await rig()
+    const { accepted, permit } = await ready(r)
+    await slot(r, permit, 'b', RECORDS[0])
+    await r.session.echo.write(permit, 'system_a', 'image')
+    await r.session.echo.write(permit, 'boot_a', 'image')
+    await r.session.echo.writePair(permit, ...PAIR)
+    await refusing(r, () => r.session.echo.record(permit, 'image', RECORDS[1]))
+    await again(r, accepted)
+    const next = await r.session.proceed(accepted)
+    await silent(r, () => r.session.finished(accepted), 'E_STATE', /Not everything was written/)
+    await r.session.echo.record(next, 'image', RECORDS[1])
     await r.session.finished(accepted)
   })
 
@@ -339,7 +371,11 @@ describe('the files for the settings', () => {
       seen[command] = [...r.state.files].filter(([name]) => name.startsWith(`${folder}/`)).map(([name, data]) => `${name.slice('/run/od1/files/'.length)} ${sha(data)}`).sort()
       return job
     }
+    const other = Object.entries(unit).filter(([name]) => ![...names, 'stage/api.key'].includes(name)).map(([, data]) => sha(data))
+    const before = new Set(r.state.files.keys())
     await setting(r, permit)
+    expect(other).toHaveLength(Object.keys(unit).length - 5)
+    expect([...r.state.files].filter(([name, data]) => !before.has(name) || other.includes(sha(data))).map(([name]) => name)).toEqual([])
     expect(seen.access).toEqual(names.map((name) => `${name} ${sha(unit[name])}`))
     expect(seen.provision).toEqual([`stage/api.key ${sha(unit['stage/api.key'])}`])
   })
@@ -670,7 +706,6 @@ describe('the end', () => {
     const r = await rig()
     const { accepted, permit } = await permitting(r)
     if (name === 'provision') await r.session.echo.access(permit)
-    else await r.session.echo.provision(permit, 'saved.tar')
     const volumes = [
       ...(['system_b', 'boot_b', 'system_a', 'boot_a'] as const).map((volume) => () => r.session.echo.write(permit, volume, 'image')),
       () => r.session.echo.record(permit, 'image', RECORDS[0]), () => r.session.echo.writePair(permit, ...PAIR),
