@@ -282,7 +282,7 @@ async def failures(bench, private):
         await bench.agent.line(r"media: ended \(finished\)", mark, 10)
     await until(lambda: client.states[-1].state == IDLE, "before stall: idle", 10)
     seen, mark, began = len(client.states), bench.agent.mark, time.monotonic()
-    bench.play("stall")
+    bench.play("stall-3")
     if private:
         await bench.agent.line(r"media: ended \(failed", mark, 40)
         say(f"   stall: failed {time.monotonic() - began:.1f} s after the command")
@@ -290,8 +290,8 @@ async def failures(bench, private):
         await bench.agent.line("media: the source went silent, asking again", mark, 40)
         say(f"   stall: asked again {time.monotonic() - began:.1f} s after the command")
         await bench.agent.line(r"media: ended \(finished\) after 2\.00 s", mark, 10)
-    asked = len(bench.source.seen("stall"))
-    check(asked == (1 if private else 2), f"stall: {asked} requests")
+    asked = len(bench.source.seen("stall-3"))
+    check(asked == (1 if private else 5), f"stall: {asked} requests")
     await until(lambda: client.states[-1].state == IDLE, "stall: idle", 10)
     states = [state.state for state in client.states[seen:]]
     check(len(states) > 1 and set(states[:-1]) == {PLAYING}, f"stall: the state stays playing until the end ({states})")
