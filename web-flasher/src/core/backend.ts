@@ -76,6 +76,9 @@ export type WorkPart =
   | 'closing'
   | 'starting'
   | 'restoring'
+  | 'stored-copy'
+  | 'saved-file'
+  | 'comparing'
 export type Copied = 'none' | 'done' | 'declined' | 'lost'
 export type ProblemKind = 'retry' | 'plug' | 'help' | 'restore'
 
@@ -84,6 +87,7 @@ export interface WebPart {
   allow: UsbStage | null
   file: 'save' | 'show' | null
   written: boolean
+  installed: boolean
 }
 
 export interface Simple {

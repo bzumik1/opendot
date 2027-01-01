@@ -7,12 +7,14 @@ import { moving } from '../../testkit/moved-block'
 import { softUnit } from '../../testkit/soft-unit'
 import { fakeShelf } from '../../testkit/vault-shelf'
 import { codeOf, CONFIRM, webRig, WIFI, type Options } from '../../testkit/web-rig'
+import { endView } from '../../src/ui/simple/keys'
 
 vi.mock('@noble/hashes/sha2.js', () => import('../../testkit/fast-sha'))
 vi.mock('../../shared/plan.json', async (original) => (await import('../../testkit/small-plan')).small(await original(), { cache: 2 }))
 
 const echo = knownEcho()
 const CHECK = { go: 'check', confirm: CONFIRM } as const
+const CLEAN = { written: false, installed: false }
 
 const rigWith = (options: Options = {}) => {
   const unit = softUnit(echo)
@@ -40,6 +42,27 @@ describe('the straight path', () => {
     expect(r.simple()).toMatchObject({ screen: 'done', result: { started: true, reserve: 'checked' } })
     expect(r.person.seen.filter((at) => at.endsWith('/unplug'))).toEqual(['connect', 'backed-up', 'checked', 'checked', 'start'].map((why) => `plug/${why}/unplug`))
   })
+})
+
+test('what the page says about its work is true at that moment', async () => {
+  const r = rigWith()
+  const said = new Set<string>()
+  const warned: string[] = []
+  r.unit.faults.wrong = (job, args) => {
+    if (r.simple().work?.writing) warned.push(args[0] as string)
+    return job
+  }
+  r.client.subscribe(() => {
+    const { work } = r.simple()
+    if (!work) return
+    said.add(`${r.record.text === 'writing' || r.record.text === 'written' ? 'after' : 'before'} ${work.part}`)
+  })
+  await r.install()
+  expect(said).toContain('after verify')
+  expect(said).not.toContain('before verify')
+  for (const part of ['stored-copy', 'saved-file', 'comparing']) expect(said).toContain(`before ${part}`)
+  expect([...said].filter((line) => /copying|reading-again/.test(line))).toEqual([])
+  expect(warned).toEqual(['access', 'provision', 'baseline', ...Array<string>(6).fill('write'), 'write-pair'])
 })
 
 describe('before the first contact', () => {
@@ -109,6 +132,18 @@ describe('the forms on the way', () => {
     await r.act({ go: 'save' })
     expect(await codeOf(r.show(new Blob(['another file'])))).toBe('E_FILE')
     expect(r.simple()).toMatchObject({ screen: 'second', web: { file: 'show' }, problem: { code: 'E_FILE' }, untouched: true })
+    expect(r.unit.commands).toEqual([])
+  })
+
+  test.each(['save', 'show'] as const)('a working copy that the browser lost at %s ends the installation with a next step', async (at) => {
+    const r = rigWith()
+    await r.toSecond()
+    if (at === 'show') await r.act({ go: 'save' })
+    r.shelf.fail = ({ kind }) => (kind === 'file' ? 'NotReadableError' : null)
+    if (at === 'show') r.shelf.fail = () => 'NotReadableError'
+    expect(await codeOf(at === 'save' ? r.act({ go: 'save' }) : r.show())).toBe('E_DISK')
+    expect(r.simple()).toMatchObject({ screen: 'stopped', problem: { code: 'E_DISK' }, web: { written: false } })
+    expect(endView(r.simple().problem as NonNullable<ReturnType<typeof r.simple>['problem']>, CLEAN)).toMatchObject({ again: true })
     expect(r.unit.commands).toEqual([])
   })
 

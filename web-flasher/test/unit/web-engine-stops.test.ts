@@ -23,8 +23,9 @@ const WRITES = /^(access \/run|provision|write|baseline)/
 const promised = async (r: WebRig): Promise<void> => {
   const { problem, web } = r.simple()
   if (!problem || !web) throw new Error('the page did not stop')
-  const end = endView(problem, web.written)
+  const end = endView(problem, web)
   expect(WEB_QUESTIONS.map(({ id }) => id)).toContain(end.entry)
+  expect(web.installed).toBe(r.record.text === 'written')
   expect(end.again).toBe(!web.written && !(problem.checks.length > 0 && problem.code !== 'E_BACKUP'))
   await r.client.close()
   const next = webRig(softUnit(echo), { kept: { shelf: r.shelf, record: r.record } })

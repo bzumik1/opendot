@@ -1,6 +1,6 @@
 import type { JSX } from 'preact'
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'preact/hooks'
-import type { Simple, SimpleDo } from '../../core/backend'
+import type { Simple, SimpleDo, WebPart } from '../../core/backend'
 import { compatLink, compatReport, type CompatInput } from '../../core/compat'
 import type { Capabilities } from '../../host/types'
 import { copyText, percent } from '../format'
@@ -399,7 +399,7 @@ const Done = ({ simple, busy, reveal, openHelp }: Props): JSX.Element => {
     <Card eyebrow={useEyebrow(simple)} title={t(`done.${kind}.title`)}>
       <p class={good ? 'lead' : 'notice'}>{t(`done.${kind}.text`)}</p>
       {simple.web && kind === 'waiting' ? <p class="keep">{t('web.waiting')}</p> : null}
-      <Echo powered light={good ? 'done' : 'idle'} />
+      <Echo plain={simple.web !== undefined} powered light={good ? 'done' : 'idle'} />
       {simple.result?.name ? <p class="center">{t('done.name', { name: simple.result.name })}</p> : null}
       {simple.copied === 'lost' ? <p class="wrong">{t('copied.lost')}</p> : null}
       {kind === 'unverified' ? (
@@ -550,15 +550,14 @@ const Stopped = ({ simple, busy, send, reveal, openHelp, demo, machine }: Props 
   )
 }
 
-const Ended = ({ simple, busy, reveal, demo, machine }: Props & Wifi): JSX.Element => {
+const Ended = ({ simple, web, busy, reveal, demo, machine }: Props & Wifi & { web: WebPart }): JSX.Element => {
   const { t } = useLang()
   const eyebrow = useEyebrow(simple)
   const problem = simple.problem ?? { code: 'E_UNEXPECTED', kind: 'help' as const, checks: [], interrupted: false }
-  const view = endView(problem, simple.web?.written === true)
+  const view = endView(problem, web)
   return (
     <Card eyebrow={eyebrow} title={t(view.title)}>
       <p class="notice">{t(view.reason)}</p>
-      <Echo powered light={view.light} />
       <p>{t(view.state)}</p>
       <ul>
         {view.steps.map((step) => (
@@ -571,7 +570,7 @@ const Ended = ({ simple, busy, reveal, demo, machine }: Props & Wifi): JSX.Eleme
         </div>
       ) : null}
       {view.key ? <HomeKey key={problem.code} reveal={reveal} busy={busy} secondary once /> : null}
-      {problem.checks.length > 0 && simple.untouched ? (
+      {view.report ? (
         <Compat key={problem.checks.join()} demo={demo} input={{ checks: problem.checks, release: simple.release.name, system: machine.system, browser: machine.browser }} />
       ) : null}
     </Card>
@@ -585,7 +584,7 @@ export const Screens = (props: Props & Wifi): JSX.Element => {
   if (web?.file === 'save') return <Save {...props} />
   if (web?.file === 'show') return <Show {...props} />
   if (web?.contact && view) return <ContactScreen view={view} way={wayOf(props.machine)} flow={web.contact} stage={props.simple.stage} why={props.simple.plug?.why ?? 'connect'} written={web.written} />
-  if (web && props.simple.screen === 'stopped') return <Ended {...props} />
+  if (web && props.simple.screen === 'stopped') return <Ended {...props} web={web} />
   switch (props.simple.screen) {
     case 'check':
       return <Check {...props} />

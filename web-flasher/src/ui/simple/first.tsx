@@ -35,7 +35,7 @@ const Live = (props: { way: Way; machine: Capabilities; onExpert: () => void }):
     }
   }, [props.way])
   if (!client || !snap?.simple) return null
-  if (snap.simple.problem?.code === 'E_TAB') {
+  if (snap.simple.problem?.code === 'E_TAB' && snap.simple.screen === 'check') {
     return (
       <Frame stage={1} pill={null} onExpert={null} help={help} setHelp={setHelp} questions={WEB_QUESTIONS}>
         <Card title={t('web.taken.title')}>

@@ -4,7 +4,7 @@ import { nonce } from '../bytes'
 import { overall, stageOf, type Phase, type Resting } from './phases'
 
 const DETAILS = 100
-const NO_WEB: WebPart = { contact: null, allow: null, file: null, written: false }
+const NO_WEB: WebPart = { contact: null, allow: null, file: null, written: false, installed: false }
 
 const SCREENS: Record<Resting, Screen> = { check: 'check', backup: 'backup', form: 'install', second: 'second', done: 'done' }
 
@@ -31,6 +31,7 @@ export class View {
   phase: Phase = 'check'
   writing = false
   written = false
+  installed = false
   file: 'save' | 'show' = 'save'
   private bar = { stage: 0, at: 0 }
   private readonly listeners = new Set<() => void>()
@@ -62,7 +63,7 @@ export class View {
   }
 
   private blank(): WebPart {
-    return { ...NO_WEB, written: this.written }
+    return { ...NO_WEB, written: this.written, installed: this.installed }
   }
 
   detail(line: string): void {
@@ -85,7 +86,7 @@ export class View {
     this.show({
       screen: 'working', plug: null, problem: null,
       work: { part, done, total, overall: at, writing: this.writing },
-      web: { ...(this.simple.web ?? NO_WEB), contact: null, file: null, written: this.written },
+      web: { ...(this.simple.web ?? NO_WEB), contact: null, file: null, written: this.written, installed: this.installed },
     })
   }
 

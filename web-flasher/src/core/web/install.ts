@@ -78,8 +78,8 @@ export const read = async (run: Run): Promise<void> => {
 }
 
 export const copy = async (run: Run): Promise<void> => {
-  run.view.work('reading-again')
-  run.held.copied = await run.get('session').check(run.get('taken'), (done, total) => run.view.work('reading-again', done, total))
+  run.view.work('stored-copy')
+  run.held.copied = await run.get('session').check(run.get('taken'), (done, total) => run.view.work('stored-copy', done, total))
 }
 
 export const recognise = async (run: Run): Promise<void> => {
@@ -104,7 +104,7 @@ export const cycle2 = (run: Run): Promise<void> => start(run, 'backed-up', true)
 export const open = attach
 
 export const verifyFactory = async (run: Run): Promise<void> => {
-  run.view.work('verify')
+  run.view.work('comparing')
   run.held.permit = await run.get('session').permit(run.get('accepted'))
 }
 
@@ -136,10 +136,9 @@ export const provision = async (run: Run): Promise<void> => {
 
 export const baseline = async (run: Run): Promise<void> => {
   const od = run.get('od')
-  const onLine = (): void => run.view.work('settings')
-  onLine()
+  run.view.work('settings')
   await od.remove('first.tar')
-  passed(await run.get('session').echo.baseline(run.get('permit'), od.path('first.tar'), onLine), [])
+  await write(run, 'settings', [], (onLine) => run.get('session').echo.baseline(run.get('permit'), od.path('first.tar'), onLine))
   const found = await od.stat('first.tar')
   if (!found) throw new Stop('E_FILE', 'The first backup of the settings is missing.')
   await od.get('first.tar', found.size, found.sha256)
@@ -237,12 +236,13 @@ export const writePair = async (run: Run): Promise<void> => {
 }
 
 export const verifyPair = async (run: Run): Promise<void> => {
-  run.view.work('boot-files')
+  run.view.work('verify')
   const { a, b, pair } = await loaderFiles(run)
-  passed(await run.get('session').echo.verifyPair(a.file, b.file, () => run.view.work('boot-files')), [pair])
+  passed(await run.get('session').echo.verifyPair(a.file, b.file, () => run.view.work('verify')), [pair])
 }
 
 export const close = async (run: Run): Promise<void> => {
   await run.get('session').finished(run.get('accepted'))
+  run.view.installed = true
   await detach(run)
 }

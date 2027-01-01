@@ -36,7 +36,7 @@ describe('the first report', () => {
     const { r, tried } = rig()
     r.world.answers.report = (line) => tampered(line, field, value)
     expect(await codeOf(r.install())).toBe(code)
-    expect(r.simple()).toMatchObject({ screen: 'stopped', problem: { code, kind } })
+    expect(r.simple()).toMatchObject({ screen: 'stopped', problem: { code, kind }, web: { installed: true } })
     expect(tried()).toBe(0)
     expect(await codeOf(r.act({ go: 'retry' }))).toBe('E_STATE')
   })

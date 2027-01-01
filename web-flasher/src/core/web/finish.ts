@@ -15,7 +15,7 @@ const SECOND = 1000
 const BOOT_GRACE = 30
 const POLL = 10000
 const REPORT_LIMIT = 600000
-const RETURN_LIMIT = 1500000
+export const RETURN_LIMIT = 1500000
 const MARKER = /OPENDOT-REPORT 1 [0-9a-f]{16} /
 
 interface Heard {

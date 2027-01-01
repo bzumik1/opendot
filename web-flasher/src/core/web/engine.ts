@@ -56,6 +56,7 @@ class Engine implements WebClient {
   private files: Promise<ReleaseFiles> | null = null
   private busy = false
   private halted = false
+  private stuck = false
 
   constructor(outside: Outside<unknown>) {
     this.run = new Run(outside)
@@ -150,7 +151,7 @@ class Engine implements WebClient {
     const checks = stop instanceof Unsupported ? stop.checks : []
     const problem = { code: stop.code, kind: kindOf(stop.code, view.written, view.writing), checks, interrupted: view.writing }
     view.detail(`stopped: ${stop.code}`)
-    if (!moves(view.phase) && !(view.phase === 'check' && view.written)) {
+    if (!moves(view.phase) && !this.stuck && !(view.phase === 'check' && view.written)) {
       view.rest(view.phase, problem)
       return stop
     }
@@ -159,6 +160,15 @@ class Engine implements WebClient {
     held.session?.disconnected()
     view.stopped(problem)
     return stop
+  }
+
+  private async withBackup<T>(work: Promise<T>): Promise<T> {
+    try {
+      return await work
+    } catch (error) {
+      this.stuck = stopOf(error).code !== 'E_FILE'
+      throw error
+    }
   }
 
   private at(phase: Phase, message: string): void {
@@ -187,15 +197,16 @@ class Engine implements WebClient {
     }
     if (wanted.go === 'save') {
       this.at('second', 'There is no backup to save now.')
-      await this.run.get('session').save(this.run.get('recognised'))
+      await this.withBackup(this.run.get('session').save(this.run.get('recognised')))
       view.file = 'show'
       return view.rest('second')
     }
     if (wanted.go === 'show') {
       this.at('second', 'No file is asked for now.')
       if (view.file !== 'show') throw state('Save the backup first.')
-      view.work('copying')
-      held.accepted = await this.run.get('session').accept(this.run.get('recognised'), wanted.file, (done, total) => view.work('copying', done, total))
+      view.work('saved-file')
+      held.accepted = await this.withBackup(
+        this.run.get('session').accept(this.run.get('recognised'), wanted.file, (done, total) => view.work('saved-file', done, total)))
       return this.moving('accept')
     }
     throw state('This is not possible here.')

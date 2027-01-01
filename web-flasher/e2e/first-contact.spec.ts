@@ -309,17 +309,16 @@ for (const [code, t] of [
     const title = page.locator('#stage-title')
     const buttons = page.locator('main button')
     for (const stop of [...Object.keys(t.stopped.codes).filter((key) => key.startsWith('E_')), 'E_ADDRESS', 'E_RETURN', 'E_INSTALLED', 'E_TOOL', 'E_DRYRUN', 'E_NEVER_SEEN']) {
-      for (const written of stop === 'E_INSTALLED' ? [true] : [false, true]) {
-        for (const checks of [[], ['misc']]) {
-          const at = `${stop} ${written} ${checks.length}`
-          await page.evaluate(() => (window as unknown as { stopAt: (...values: unknown[]) => void }).stopAt('E_UNEXPECTED', [], false))
+      for (const [written, installed] of stop === 'E_INSTALLED' ? [[true, false]] : [[false, false], [true, false], [true, true]]) {
+        for (const checks of [[], ['misc'], ['userdata']]) {
+          const at = `${stop} ${written} ${installed} ${checks.join()}`
+          await page.evaluate(() => (window as unknown as { stopAt: (...values: unknown[]) => void }).stopAt('E_UNEXPECTED', [], false, false))
           await run(page, 50)
-          await page.evaluate(([given, names, wrote]) => (window as unknown as { stopAt: (...values: unknown[]) => void }).stopAt(given, names, wrote), [stop, checks, written] as const)
+          await page.evaluate(([given, names, wrote, whole]) => (window as unknown as { stopAt: (...values: unknown[]) => void }).stopAt(given, names, wrote, whole), [stop, checks, written, installed] as const)
           await run(page, 50)
-          const installed = written && ['E_ADDRESS', 'E_RETURN'].includes(stop)
           const unfit = !written && checks.length > 0 && stop !== 'E_BACKUP'
-          const report = checks.length > 0 ? [t.compat.copy] : []
-          await expect(buttons, at).toHaveText([...(installed ? [t.done.key.show] : []), ...(written || unfit ? [] : [t.ended.clean.button]), ...(checks.length > 0 ? [t.compat.open] : []), ...report])
+          const report = !written && checks.includes('misc') ? [t.compat.open, t.compat.copy] : []
+          await expect(buttons, at).toHaveText([...(installed ? [t.done.key.show] : []), ...(written || unfit ? [] : [t.ended.clean.button]), ...report])
           if (installed) {
             await press(page, t.done.key.show)
             await expect(page.locator('main .key'), at).toHaveText('a made-up key')
@@ -331,7 +330,7 @@ for (const [code, t] of [
         }
       }
     }
-    await page.evaluate(() => (window as unknown as { stopAt: (...values: unknown[]) => void }).stopAt('E_BL2', [], false))
+    await page.evaluate(() => (window as unknown as { stopAt: (...values: unknown[]) => void }).stopAt('E_BL2', [], false, false))
     await run(page, 50)
     await page.evaluate(() => Object.assign(window, { before: true }))
     await page.getByRole('button', { name: t.ended.clean.button }).click()

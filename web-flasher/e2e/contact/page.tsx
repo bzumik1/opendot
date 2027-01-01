@@ -27,13 +27,14 @@ if (asked.has('stop')) {
   const checks = asked.getAll('check')
   view.stopped({ code: asked.get('stop') as string, kind: 'retry', checks, interrupted: false })
 } else if (asked.has('done')) {
-  view.show({ screen: 'done', web: { contact: null, allow: null, file: null, written: true }, result: { started: true, reserve: 'waiting', name: 'opendot-000000' } })
+  view.show({ screen: 'done', web: { contact: null, allow: null, file: null, written: true, installed: true }, result: { started: true, reserve: 'waiting', name: 'opendot-000000' } })
 } else {
   const why = (asked.get('why') ?? 'connect') as PlugWhy
   view.plug({ why, phase: 'unplug', seconds: 0 }, contact(way, webSerial(navigator.serial), offered.image))
 }
-Object.assign(window, { stopAt: (code: string, checks: string[], written: boolean) => {
+Object.assign(window, { stopAt: (code: string, checks: string[], written: boolean, installed: boolean) => {
   view.written = written
+  view.installed = installed
   view.stopped({ code, kind: 'retry', checks, interrupted: false })
 } })
 const client: Client = {

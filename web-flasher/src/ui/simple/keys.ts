@@ -1,4 +1,4 @@
-import type { Fault, PlugPhase, PlugWhy, ProblemKind, Simple, Stage, WorkPart } from '../../core/backend'
+import type { Fault, PlugPhase, PlugWhy, ProblemKind, Simple, Stage, WebPart, WorkPart } from '../../core/backend'
 import type { Key } from '../lang'
 
 export const POINTS = ['unit', 'cable', 'only', 'power', 'stay', 'loss'] as const
@@ -49,6 +49,9 @@ export const PART: Record<WorkPart, Key> = {
   closing: 'work.part.closing',
   starting: 'work.part.starting',
   restoring: 'work.part.restoring',
+  'stored-copy': 'work.part.stored-copy',
+  'saved-file': 'work.part.saved-file',
+  comparing: 'work.part.comparing',
 }
 
 export const wayBack = (simple: Simple): boolean => simple.restoring || simple.screen === 'restore' || simple.screen === 'restored'
@@ -93,7 +96,10 @@ export const CODES: Record<string, Key> = {
 
 export const codeKey = (code: string): Key => (Object.hasOwn(CODES, code) ? (CODES[code] as Key) : 'stopped.codes.unknown')
 
-export const refusedKey = (code: string, simple: Simple): Key => (code === 'E_FILE' && simple.web?.file === 'show' ? 'show.wrong' : codeKey(code))
+export const refusedKey = (code: string, { web }: Simple): Key => {
+  if (web && code === 'E_STATE') return 'web.behind'
+  return code === 'E_FILE' && web?.file === 'show' ? 'show.wrong' : codeKey(code)
+}
 
 export const outcome = (result: Simple['result']): 'started' | 'unchecked' | 'waiting' | 'unverified' => {
   if (!result?.started) return 'unverified'
@@ -105,7 +111,7 @@ export const announced = (simple: Simple): Key[] => {
   if (simple.screen === 'plug' && simple.plug) return [PHASE[simple.plug.phase].title, PHASE[simple.plug.phase].text, 'plug.usb']
   if (simple.screen !== 'stopped' || !simple.problem) return []
   if (simple.web) {
-    const { title, reason, state } = endView(simple.problem, simple.web.written)
+    const { title, reason, state } = endView(simple.problem, simple.web)
     return [title, reason, state]
   }
   const view = stopView(simple.problem, simple.restoring)
@@ -171,13 +177,14 @@ export interface End {
   steps: Key[]
   entry: 'stop' | 'other'
   again: boolean
-  light: 'alarm' | 'idle'
   key: boolean
+  report: boolean
 }
 
-const AFTER: Record<string, Pick<End, 'title' | 'reason' | 'light'>> = {
-  E_ADDRESS: { title: 'stopped.address.title', reason: 'ended.reason.address', light: 'idle' },
-  E_RETURN: { title: 'stopped.unconfirmed.title', reason: 'ended.reason.return', light: 'alarm' },
+const AFTER: Record<string, Partial<Pick<End, 'title'>> & Pick<End, 'reason'>> = {
+  E_ADDRESS: { title: 'stopped.address.title', reason: 'ended.reason.address' },
+  E_RETURN: { title: 'stopped.unconfirmed.title', reason: 'ended.reason.return' },
+  E_FLASHSTATE: { reason: 'ended.reason.report' },
 }
 
 const FINISHED: End = {
@@ -187,33 +194,44 @@ const FINISHED: End = {
   steps: ['ended.finished.open', 'ended.written.backup'],
   entry: 'stop',
   again: false,
-  light: 'idle',
   key: false,
+  report: false,
 }
 
 const CLEAN: Record<string, Key> = { E_FLASH: 'ended.reason.before' }
 
-const OWN: Record<string, Key> = { E_BL2: 'ended.reason.missed', E_DEVICE: 'ended.reason.device', E_STATE: 'stopped.codes.unknown' }
+const OWN: Record<string, Key> = {
+  E_BL2: 'ended.reason.missed',
+  E_DEVICE: 'ended.reason.device',
+  E_DISK: 'ended.reason.disk',
+  E_FLASH: 'ended.reason.step',
+  E_HASH: 'ended.reason.data',
+  E_STATE: 'stopped.codes.unknown',
+  E_TAB: 'ended.reason.tab',
+}
+
+const LEFTOVER = 'userdata'
 
 const reasonOf = ({ code, checks }: NonNullable<Simple['problem']>, written: boolean): Key => {
+  if (checks.length === 1 && checks[0] === LEFTOVER) return 'ended.reason.leftover'
   if (checks.length > 0) return code === 'E_BACKUP' ? 'stopped.uncertain.text' : 'stopped.differs'
   if (code === 'E_SESSION' && written) return 'ended.reason.earlier'
   return (written ? undefined : CLEAN[code]) ?? OWN[code] ?? codeKey(code)
 }
 
-export const endView = (problem: NonNullable<Simple['problem']>, written: boolean): End => {
+export const endView = (problem: NonNullable<Simple['problem']>, { written, installed }: Pick<WebPart, 'written' | 'installed'>): End => {
   if (problem.code === 'E_INSTALLED') return FINISHED
-  const installed = Object.hasOwn(AFTER, problem.code) ? AFTER[problem.code] : undefined
   if (written) {
+    const after = installed && Object.hasOwn(AFTER, problem.code) ? AFTER[problem.code] : undefined
     return {
-      title: installed?.title ?? 'ended.title',
-      reason: installed?.reason ?? reasonOf(problem, written),
+      title: after?.title ?? 'ended.title',
+      reason: after?.reason ?? reasonOf(problem, written),
       state: installed ? 'ended.installed.state' : 'ended.written.state',
       steps: ['ended.written.cables', 'ended.written.backup', 'ended.written.again', 'ended.written.help'],
       entry: 'stop',
       again: false,
-      light: installed?.light ?? 'alarm',
-      key: installed !== undefined,
+      key: installed,
+      report: false,
     }
   }
   const unfit = problem.checks.length > 0 && problem.code !== 'E_BACKUP'
@@ -221,16 +239,16 @@ export const endView = (problem: NonNullable<Simple['problem']>, written: boolea
     title: 'ended.title',
     reason: reasonOf(problem, written),
     state: 'ended.clean.state',
-    steps: ['ended.clean.power', unfit ? 'ended.clean.unfit' : 'ended.clean.again'],
+    steps: unfit ? ['ended.clean.earlier', 'ended.clean.power', 'ended.clean.unfit'] : ['ended.clean.power', 'ended.clean.again'],
     entry: unfit ? 'other' : 'stop',
     again: !unfit,
-    light: 'alarm',
     key: false,
+    report: problem.checks.some((check) => check !== LEFTOVER),
   }
 }
 
 export const helpAt = (simple: Simple): Entry | 'all' => {
-  if (simple.web && simple.screen === 'stopped' && simple.problem) return endView(simple.problem, simple.web.written).entry
+  if (simple.web && simple.screen === 'stopped' && simple.problem) return endView(simple.problem, simple.web).entry
   return simple.web && simple.screen === 'done' && outcome(simple.result) === 'unverified' ? 'unverified' : 'all'
 }
 

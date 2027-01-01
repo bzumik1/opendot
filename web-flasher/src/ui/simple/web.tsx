@@ -18,8 +18,10 @@ export const Allow = ({ simple, busy, send }: WebProps): JSX.Element => {
   return (
     <Card eyebrow={useStep(simple)} title={t('allow.title')}>
       <p>{t(simple.web?.allow === 'opendot' ? 'allow.installed' : 'allow.text')}</p>
-      <Echo plain powered light="found" />
-      <p>{t('allow.how')}</p>
+      <Echo plain powered light="idle" />
+      <p>
+        {t('allow.how')} {t(simple.web?.allow === 'opendot' ? 'allow.endInstalled' : 'allow.end')}
+      </p>
       <div class="act">
         <button type="button" class="button primary big" disabled={busy} onClick={() => send({ go: 'allow' })}>
           {t('allow.button')}

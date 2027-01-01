@@ -10,7 +10,7 @@ import type { Outside, ReleaseFiles, Session, Stage } from './parts'
 import { View } from './view'
 import { Wire } from './wire'
 
-const PERMISSION_LIMIT = 600000
+export const PERMISSION_LIMIT = 600000
 
 interface Held {
   files?: ReleaseFiles
