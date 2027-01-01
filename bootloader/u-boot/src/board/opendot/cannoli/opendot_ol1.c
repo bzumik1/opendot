@@ -573,9 +573,9 @@ void od_ol1_input(struct od_ol1 *o, const uint8_t *data, size_t len)
 	}
 }
 
-bool od_ol1_boot_requested(const struct od_ol1 *o)
+uint32_t od_ol1_boot_size(const struct od_ol1 *o)
 {
-	return o->state == OD_OL1_BOOTING;
+	return o->state == OD_OL1_BOOTING ? o->size : 0;
 }
 
 static void od_ol1_le(uint8_t *out, uint64_t v, size_t len)

@@ -5,7 +5,9 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "opendot_diag.h"
 #include "opendot_ol1.h"
+#include "opendot_ram_image.h"
 
 #define LINE 4096
 #define MAX OD_OL1_IMAGE_MIN
@@ -140,6 +142,7 @@ struct unit {
 	size_t boot_size;
 	unsigned int dryruns;
 	bool bootable;
+	bool real;
 	bool dryrun_ok;
 	const char *fields;
 	enum od_ol1_nand seen;
@@ -171,6 +174,12 @@ static bool hook_bootable(void *ctx, const uint8_t *image, size_t size)
 		abort();
 	u->boots++;
 	u->boot_size = size;
+
+	if (u->real) {
+		uint64_t fit;
+
+		return od_ram_image_fit(image, size, &fit);
+	}
 
 	return u->bootable;
 }
@@ -338,10 +347,17 @@ static const char *data(struct unit *u, unsigned int id, size_t offset,
 	return ask(u, "ol1 " SA " %u DATA %zu %s", id, offset, text);
 }
 
+static void hash_of(char *out, const uint8_t *in, size_t len)
+{
+	uint8_t digest[32];
+
+	sha256(in, len, digest);
+	hex(out, digest, sizeof(digest));
+}
+
 static uint8_t *pattern(size_t size, char *hash)
 {
 	uint8_t *image = malloc(size);
-	uint8_t digest[32];
 	uint32_t v = 1;
 	size_t i;
 
@@ -351,8 +367,7 @@ static uint8_t *pattern(size_t size, char *hash)
 		v = v * 1664525 + 1013904223;
 		image[i] = (uint8_t)(v >> 24);
 	}
-	sha256(image, size, digest);
-	hex(hash, digest, sizeof(digest));
+	hash_of(hash, image, size);
 
 	return image;
 }
@@ -499,10 +514,10 @@ static void test_commands(struct unit *u)
 	CHECK(is(u, "OL1 " SA " 9 ERR STATE"), "data ready: %s", u->answer);
 	ask(u, "ol1 " SA " 10 BOOT " ZERO64);
 	CHECK(is(u, "OL1 " SA " 10 ERR HASH"), "other hash: %s", u->answer);
-	CHECK(!u->boots && !od_ol1_boot_requested(&u->o), "nothing booted");
+	CHECK(!u->boots && !od_ol1_boot_size(&u->o), "nothing booted");
 	ask(u, "ol1 " SA " 11 BOOT " ABC);
 	CHECK(is(u, "OL1 " SA " 11 OK"), "boot: %s", u->answer);
-	CHECK(u->boots == 1 && od_ol1_boot_requested(&u->o), "boot asked");
+	CHECK(u->boots == 1 && od_ol1_boot_size(&u->o) == 3, "boot asked");
 	CHECK(u->boot_size == 3, "bootable got %zu bytes", u->boot_size);
 	strcpy(first, u->answer);
 	ask(u, "ol1 " SA " 11 BOOT " ABC);
@@ -516,7 +531,7 @@ static void test_commands(struct unit *u)
 	CHECK(is(u, "OL1 " SA " 14 ERR STATE") && !u->dryruns,
 	      "dryrun booting: %s", u->answer);
 	ask(u, "ol1 " SA " 15 CHECK");
-	CHECK(is(u, "OL1 " SA " 15 ERR STATE") && od_ol1_boot_requested(&u->o),
+	CHECK(is(u, "OL1 " SA " 15 ERR STATE") && od_ol1_boot_size(&u->o),
 	      "check booting: %s", u->answer);
 	ask(u, "ol1 " SA " 16 DATA 3 YWJj");
 	CHECK(is(u, "OL1 " SA " 16 ERR STATE"), "data booting: %s", u->answer);
@@ -695,8 +710,94 @@ static void test_full_image(struct unit *u)
 	CHECK(is(u, "OL1 " SA " %u OK %s", id, hash), "check: %s", u->answer);
 	id++;
 	ask(u, "ol1 " SA " %u BOOT %s", id, hash);
-	CHECK(is(u, "OL1 " SA " %u OK", id) && u->boot_size == MAX,
+	CHECK(is(u, "OL1 " SA " %u OK", id) && u->boot_size == MAX &&
+		      od_ol1_boot_size(&u->o) == MAX,
 	      "boot: %s", u->answer);
+	free(image);
+}
+
+static void put32(uint8_t *out, uint32_t v, bool big)
+{
+	int i;
+
+	for (i = 0; i < 4; i++)
+		out[i] = (uint8_t)(v >> (big ? 24 - 8 * i : 8 * i));
+}
+
+static uint8_t *fit_image(size_t size, size_t page, char *hash)
+{
+	uint8_t *image = pattern(size, hash);
+
+	if (page) {
+		memset(image, 0, page);
+		memcpy(image, OD_BOOTIMG_MAGIC, OD_BOOTIMG_MAGIC_LEN);
+		put32(image + OD_BOOTIMG_KERNEL_SIZE_OFF,
+		      (uint32_t)(size - page), false);
+		put32(image + OD_BOOTIMG_PAGE_SIZE_OFF, (uint32_t)page, false);
+	}
+	memset(image + page, 0, OD_FDT_HEADER_SIZE);
+	put32(image + page, OD_FDT_MAGIC, true);
+	put32(image + page + 4, (uint32_t)(size - page), true);
+	put32(image + page + 20, OD_FDT_VERSION, true);
+	hash_of(hash, image, size);
+
+	return image;
+}
+
+static void test_leftovers(struct unit *u)
+{
+	const size_t long_size = 9000;
+	const size_t short_size = 5000;
+	uint8_t *image;
+	uint64_t fit;
+	char hash[65];
+	unsigned int id = 2;
+	size_t page;
+
+	start(u);
+	u->real = true;
+	hello(u, SA, "empty", "untouched", "-");
+	for (page = 0; page <= 2048; page += 2048) {
+		image = fit_image(long_size, page, hash);
+		id = load_image(u, id, image, long_size, hash);
+		ask(u, "ol1 " SA " %u CHECK", id);
+		CHECK(is(u, "OL1 " SA " %u OK %s", id, hash),
+		      "page %zu, long check: %s", page, u->answer);
+		id++;
+		CHECK(hook_bootable(u, u->image, long_size),
+		      "page %zu, the long image", page);
+
+		hash_of(hash, image, short_size);
+		id = load_image(u, id, image, short_size, hash);
+		ask(u, "ol1 " SA " %u CHECK", id);
+		CHECK(is(u, "OL1 " SA " %u OK %s", id, hash),
+		      "page %zu, short check: %s", page, u->answer);
+		id++;
+		CHECK(od_ram_image_fit(u->image, MAX, &fit) &&
+			      fit == page,
+		      "page %zu: the whole buffer hides the difference", page);
+		ask(u, "ol1 " SA " %u BOOT %s", id, hash);
+		CHECK(is(u, "OL1 " SA " %u ERR BOOT", id) &&
+			      !od_ol1_boot_size(&u->o) &&
+			      u->o.state == OD_OL1_FAILED,
+		      "page %zu, short image with leftovers: %s", page,
+		      u->answer);
+		id++;
+
+		id = load_image(u, id, image, short_size, hash);
+		ask(u, "ol1 " SA " %u BOOT %s", id, hash);
+		CHECK(is(u, "OL1 " SA " %u ERR STATE", id),
+		      "page %zu, not checked: %s", page, u->answer);
+		id++;
+		free(image);
+	}
+	image = fit_image(long_size, 0, hash);
+	id = load_image(u, id, image, long_size, hash);
+	ask(u, "ol1 " SA " %u CHECK", id++);
+	ask(u, "ol1 " SA " %u BOOT %s", id, hash);
+	CHECK(is(u, "OL1 " SA " %u OK", id) &&
+		      od_ol1_boot_size(&u->o) == long_size,
+	      "whole image: %s", u->answer);
 	free(image);
 }
 
@@ -831,7 +932,7 @@ static void test_failed_image(struct unit *u)
 	load_abc(u, SB, 2);
 	u->bootable = false;
 	ask(u, "ol1 " SB " 5 BOOT " ABC);
-	CHECK(is(u, "OL1 " SB " 5 ERR BOOT") && !od_ol1_boot_requested(&u->o),
+	CHECK(is(u, "OL1 " SB " 5 ERR BOOT") && !od_ol1_boot_size(&u->o),
 	      "not bootable: %s", u->answer);
 	ask(u, "ol1 " SB " 6 BOOT " ABC);
 	CHECK(is(u, "OL1 " SB " 6 ERR STATE") && u->boots == 1,
@@ -1283,7 +1384,7 @@ static void test_random(struct unit *u, unsigned int rounds)
 		size_t len = 0;
 		size_t n;
 
-		if (!rnd(400) || (od_ol1_boot_requested(&u->o) && !rnd(4)) ||
+		if (!rnd(400) || (od_ol1_boot_size(&u->o) && !rnd(4)) ||
 		    (u->o.nand != OD_OL1_NAND_UNTOUCHED && !rnd(8))) {
 			start(u);
 			u->bootable = rnd(4);
@@ -1317,13 +1418,13 @@ static void test_random(struct unit *u, unsigned int rounds)
 		    u->o.size > MAX ||
 		    (before == OD_OL1_NAND_READ &&
 		     u->o.nand != OD_OL1_NAND_READ) ||
-		    (od_ol1_boot_requested(&u->o) &&
+		    (od_ol1_boot_size(&u->o) &&
 		     u->o.nand != OD_OL1_NAND_UNTOUCHED))
 			CHECK(0, "round %u: broken state", i);
 		if (!checked(u))
 			CHECK(0, "round %u: ready without a checked image", i);
 		ready += u->o.state == OD_OL1_READY;
-		booted += od_ol1_boot_requested(&u->o);
+		booted += od_ol1_boot_size(&u->o) != 0;
 		read += u->o.nand == OD_OL1_NAND_READ;
 		if (!(i % 1000)) {
 			bytes(u, "\0\n", 2);
@@ -1350,6 +1451,7 @@ int main(void)
 	test_every_digit(&u);
 	test_end_of_image(&u);
 	test_full_image(&u);
+	test_leftovers(&u);
 	test_arguments(&u);
 	test_data(&u);
 	test_failed_image(&u);

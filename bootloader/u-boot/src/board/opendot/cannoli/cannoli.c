@@ -37,6 +37,7 @@
 #include "opendot_ab.h"
 #include "opendot_diag.h"
 #include "opendot_fit.h"
+#include "opendot_ram_image.h"
 #include "opendot_start.h"
 #include "opendot_stamp.h"
 #include "telemetry.h"
@@ -353,7 +354,8 @@ static int od_load(enum od_slot slot)
 }
 #endif
 
-#if IS_ENABLED(CONFIG_MT8519_EL3_LINUX)
+#if IS_ENABLED(CONFIG_MT8519_EL3_LINUX) && \
+	IS_ENABLED(CONFIG_USB_FUNCTION_FASTBOOT)
 static int do_opendot_fit_addr(struct cmd_tbl *cmdtp, int flag, int argc,
 			       char *const argv[])
 {
@@ -378,7 +380,39 @@ U_BOOT_CMD(opendot_fit_addr, 1, 0, do_opendot_fit_addr,
 static void od_ram_bootcmd(void)
 {
 	env_set_hex(OD_FIT_ENV, OD_RAM_IMAGE_ADDR);
-	env_set(OD_RAM_BOOTCMD_ENV, OD_RAM_BOOTCMD);
+	env_set("fastboot_bootcmd", OD_RAM_BOOTCMD);
+}
+#endif
+
+#if IS_ENABLED(CONFIG_MT8519_RAM_LOADER) && \
+	!IS_ENABLED(CONFIG_USB_FUNCTION_FASTBOOT)
+bool od_ram_bootable(void *ctx, const uint8_t *image, size_t size)
+{
+	uint64_t fit;
+
+	return od_ram_image_fit(image, size, &fit);
+}
+
+int od_ram_start(size_t size)
+{
+	const uint8_t *image;
+	char command[32];
+	uint64_t fit;
+	bool ok;
+
+	if (size > OD_RAM_IMAGE_SIZE)
+		return -EINVAL;
+
+	image = map_sysmem(OD_RAM_IMAGE_ADDR, OD_RAM_IMAGE_SIZE);
+	ok = od_ram_image_fit(image, size, &fit);
+	unmap_sysmem(image);
+	if (!ok)
+		return -ENOEXEC;
+
+	snprintf(command, sizeof(command), "bootm %lx",
+		 (ulong)(OD_RAM_IMAGE_ADDR + fit));
+
+	return run_command(command, 0) ? -EIO : 0;
 }
 #endif
 
@@ -407,7 +441,8 @@ int board_late_init(void)
 		od_telemetry_late();
 	else
 		od_stage("late", 'l');
-#if IS_ENABLED(CONFIG_MT8519_EL3_LINUX)
+#if IS_ENABLED(CONFIG_MT8519_EL3_LINUX) && \
+	IS_ENABLED(CONFIG_USB_FUNCTION_FASTBOOT)
 	od_ram_bootcmd();
 #endif
 

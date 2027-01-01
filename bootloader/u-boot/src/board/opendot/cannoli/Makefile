@@ -15,6 +15,7 @@ obj-y += cannoli.o
 obj-y += opendot_ab.o
 obj-y += opendot_diag.o
 obj-y += opendot_fit.o
+obj-$(if $(CONFIG_USB_FUNCTION_FASTBOOT),,$(CONFIG_MT8519_RAM_LOADER)) += opendot_ram_image.o
 obj-y += opendot_stamp.o
 obj-$(CONFIG_MTD_UBI) += fit_boot.o
 obj-y += telemetry.o

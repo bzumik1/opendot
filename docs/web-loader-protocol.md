@@ -62,7 +62,7 @@ An unknown or empty command gets `ERR COMMAND`.
 
 `od_ol1_init()` is called once, at the first configuration of the USB device, when both counter values are known. A later bus reset or configuration does not call it again.
 
-`od_ol1_input()` takes received bytes in pieces of any size and runs complete requests before it returns. `od_ol1_boot_requested()` tells the caller that `BOOT` was accepted.
+`od_ol1_input()` takes received bytes in pieces of any size and runs complete requests before it returns. `od_ol1_boot_size()` is zero until `BOOT` was accepted, and then the size of the image to start.
 
 The caller provides four functions:
 
@@ -70,12 +70,24 @@ The caller provides four functions:
 | --- | --- |
 | `sha256` | Hash a buffer, and feed the watchdog while it does: an image has up to 16 MiB. |
 | `send` | Take one complete answer, line feed included, of at most 512 bytes. It copies the text, because the core may reuse its buffer at once, and it may be called again before the previous answer has left. |
-| `bootable` | Say whether the image in RAM can be started. It has no side effects. |
+| `bootable` | Say whether the image in RAM can be started. It gets the size of `LOAD` and must refuse an image that does not end within it. It has no side effects. |
 | `dryrun` | Run the dry run once and write its fields as printable text without commas, shorter than 64 characters with the final zero. `false` means no result. |
 
 None of them may call `od_ol1_input()`.
 
-After `od_ol1_boot_requested()` returns `true`, the caller waits a bounded time for the answer to leave, while it still passes input on, so that a repeated `BOOT` line gets its stored `OK`. Then it closes the port and starts the image. If the start returns, it resets the device.
+After `od_ol1_boot_size()` returns a size, the caller waits a bounded time for the answer to leave, while it still passes input on, so that a repeated `BOOT` line gets its stored `OK`. Then it closes the port and starts the image of this size. If the start returns, it resets the device.
+
+## Only the checked bytes start
+
+`CHECK` hashes the bytes of the image and nothing behind them. `LOAD` does not clear the buffer, so the bytes of an earlier, longer image stay there. An image whose header claims more than was sent would then run into bytes that nobody checked. This is why the size goes with the image all the way to the start.
+
+On the board, `od_ram_bootable()` and `od_ram_start()` in `cannoli.c` are the check and the start. Both use `od_ram_image_fit()` in `opendot_ram_image.c`, which accepts a FIT, or an Android boot image with a FIT as its kernel, and requires that
+
+- the kernel of a boot image ends within the size, else the header is not used;
+- the FIT has the header version 17, and its total size and its strings block end within the size;
+- the strings block holds neither `data-offset` nor `data-position`. With these properties a FIT keeps its data behind its total size. The FIT files of OpenDot do not use them.
+
+`od_ram_start()` repeats the check just before `bootm`. Only the kernel of a boot image is used, so its header may describe other parts, and nothing reads them. The images with fastboot keep their old path, `opendot_fit_addr` over the whole buffer, byte for byte.
 
 The receive path must not lose bytes silently. A lost byte only costs a repeated request, since the CRC drops the line, but a queue that overwrites old data under load makes every line fail.
 
@@ -84,3 +96,5 @@ The receive path must not lose bytes silently. A lost byte only costs a repeated
 `bootloader/u-boot/tests/test_opendot_ol1.c` runs on the host with the address and undefined behaviour sanitizers, as part of `tools/build-bootloader.sh`. Its image and line buffers are separate heap blocks of the exact size, so a write past either ends the test. It has its own CRC-32 and SHA-256, checked against published values. The last part feeds 100,000 random inputs, mostly valid requests that are damaged, cut or out of order, and checks the state after each.
 
 The main property is that nothing starts that was not received and checked. After every random input the test computes it for itself: in `ready` and `booting` all bytes have arrived, and their SHA-256 is the one of `LOAD`. Fixed tests cover what random input seldom reaches: a hash that differs in any one of its 64 digits, a wrong last byte and one byte too many for sizes around the block and line limits, an image of the full 16 MiB, `LOAD` and `CHECK` in `ready`, and refusals that must leave the image, the session and the stored answer alone.
+
+One test uses the real `od_ram_image_fit()`: a long image, then a short one whose header claims the bytes that the long one left. `CHECK` accepts the short image, because its hash is right, and `BOOT` gives `ERR BOOT`. `test_opendot_ram_image.c` checks the function alone, in heap blocks of the exact size, with every length from nothing to the full image and every limit of the header one byte to each side.

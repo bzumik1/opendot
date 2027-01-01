@@ -124,8 +124,17 @@ cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
 	-fno-sanitize-recover=all -I "$bl/src/board/opendot/cannoli" \
 	-o "$work/test_opendot_ol1" "$bl/tests/test_opendot_ol1.c" \
 	"$bl/src/board/opendot/cannoli/opendot_ol1.c" \
+	"$bl/src/board/opendot/cannoli/opendot_ram_image.c" \
+	"$bl/src/board/opendot/cannoli/opendot_diag.c" \
 	"$bl/src/board/opendot/cannoli/opendot_ab.c"
 "$work/test_opendot_ol1"
+cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+	-fno-sanitize-recover=all -I "$bl/src/board/opendot/cannoli" \
+	-o "$work/test_opendot_ram_image" "$bl/tests/test_opendot_ram_image.c" \
+	"$bl/src/board/opendot/cannoli/opendot_ram_image.c" \
+	"$bl/src/board/opendot/cannoli/opendot_diag.c" \
+	"$bl/src/board/opendot/cannoli/opendot_ab.c"
+"$work/test_opendot_ram_image"
 cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
 	-fno-sanitize-recover=all -I "$bl/src/board/opendot/cannoli" \
 	-o "$work/test_opendot_start" "$bl/tests/test_opendot_start.c"
