@@ -1462,6 +1462,8 @@ pub(crate) mod tests {
             preroll: Duration::from_millis(30),
             lifetime: Duration::from_secs(3600),
             rejoin: Duration::ZERO,
+            listened: Duration::from_millis(200),
+            revive: Duration::ZERO,
         }
     }
 

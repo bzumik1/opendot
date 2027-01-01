@@ -138,6 +138,7 @@ The agent decodes WAV only: 16-bit PCM, one or two channels, 8 to 96 kHz. MP3, F
 | response head | 8 KiB, status 200 only, no redirect |
 | stall | 15 s for each block of at least 4 KiB, also when data drips in, counted only while reading; what arrived of the last block is still played |
 | a source that went silent | asked again for up to 300 s, see below |
+| a live source that closed the connection | asked again for up to 60 s, see below |
 | length of one stream | 24 h, then a normal end |
 | pause by the user | 1 h |
 | hold by a voice command, an announcement or a timer | 240 s |
@@ -155,6 +156,15 @@ Music Assistant answers before it opens its source and gives itself up to 20 s, 
 - The item ends as before when the answer is an error status or a redirect, is no WAV or has another format, when the source goes silent a fourth time with less than 60 s of sound between, or when the connection is cut instead of silent while the item plays.
 - After one return Home Assistant regards the address as used and forgets it at the next announcement or the next item. If the source goes silent once more after that, the answer is an error and the item ends.
 - Items from `--media-source` end after 15 s as before, because Music Assistant keeps its own position.
+
+**A live source that closes the connection**, for example a radio station that restarts, looks to the agent like the end of a file: Home Assistant's conversion ends and closes its answer in the normal way. After at least 60 s of sound, with nothing in the queue and repeat off, the agent therefore plays what it has, releases the output and asks for the same URL once more before the item ends:
+
+- The same first 32 KiB of sound as at the start (0.3 s of mono at 48 kHz) mean a file. So does an answer that gives more than 30 s of sound faster than 1.5 times real time. The item then ends, and nothing of this answer is played.
+- An answer that gives less than 1.5 times real time for two seconds is live and goes on from now.
+- While the source cannot be reached or the answer has no sound, the agent asks again, with the pauses above, for up to 60 s. The entity stays `PLAYING` for that time. An error status ends the item at once, and so does a new item in the queue.
+- A source that came back once may also end sooner. At the third end in a row after less than 60 s of sound the item ends.
+- Every item of 60 s or more that plays alone costs one more short request at its end. Items from `--media-source` are not asked for again.
+- A station that starts every connection with the same recording of at least 32 KiB counts as a file, and the item ends as before.
 
 | Memory | Bound |
 |---|---|

@@ -445,7 +445,7 @@ fn a_source_of_music_assistant_is_not_asked_again() {
         .admit_media(&shop.url("a.wav"), Order::now())
         .unwrap();
     entry.repeatable = false;
-    let feed = Feed::start(&entry, &rig.player.desk).unwrap();
+    let feed = Feed::start(&entry, &rig.player.desk, &rig.player.shared).unwrap();
     let last = loop {
         match feed.next(Duration::from_secs(5)).unwrap() {
             Event::Format(_) | Event::Block(_) => {}
@@ -562,6 +562,276 @@ fn an_announcement_during_the_wait_plays_and_the_music_follows() {
     same_but_for_the_fade(&heard, &source, PART);
 }
 
+fn awake() -> Pace {
+    Pace {
+        revive: Duration::from_secs(8),
+        ..short_pace()
+    }
+}
+
+fn once_heard(
+    first: usize,
+    then: impl Fn(usize, &str, &mut TcpStream) + Send + Sync + 'static,
+) -> Shop {
+    let asked = AtomicUsize::new(0);
+    Shop::new(
+        move |path, mut stream| match asked.fetch_add(1, Ordering::SeqCst) {
+            0 => file(&mut stream, &vec![1_000; first]),
+            count => then(count, path, &mut stream),
+        },
+    )
+}
+
+fn live(stream: &mut TcpStream, sample: i16, seconds: usize) {
+    ok(stream, RATE as u32);
+    let _ = stream.write_all(&bytes(&vec![sample; RATE]));
+    slowly(stream, &vec![sample; RATE * seconds]);
+}
+
+fn heard_again(rig: &Rig, sample: i16) {
+    rig.wait("the live source", |rig| {
+        rig.booth
+            .takes()
+            .iter()
+            .any(|take| take.samples.last() == Some(&sample))
+    });
+}
+
+#[test]
+fn a_live_source_that_closed_the_connection_goes_on() {
+    let shop = once_heard(PART, |_, _, stream| live(stream, 2_000, 10));
+    let rig = Rig::paced(&shop, awake());
+    rig.play(&shop.url("a.wav"));
+    heard_again(&rig, 2_000);
+    let takes = rig.booth.takes();
+    assert_eq!(takes.len(), 2);
+    assert!(takes[0].drained && !takes[0].discarded);
+    assert_eq!(takes[0].samples, vec![1_000; PART]);
+    assert_eq!(rig.activity(), Activity::Playing);
+    assert_eq!(shop.paths(), ["a.wav", "a.wav"]);
+}
+
+#[test]
+fn a_live_source_is_asked_until_it_is_back() {
+    type Answer = fn(&mut TcpStream);
+    let answers: [(&str, Answer); 4] = [
+        ("closed without an answer", |_| {}),
+        ("an empty body", |stream| {
+            drop(stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n"))
+        }),
+        ("a header without sound", |stream| ok(stream, RATE as u32)),
+        ("silent before the sound", |stream| {
+            ok(stream, RATE as u32);
+            silence(stream);
+        }),
+    ];
+    for (name, answer) in answers {
+        let shop = once_heard(PART, move |count, _, stream| {
+            if count < 3 {
+                answer(stream);
+            } else {
+                live(stream, 2_000, 10);
+            }
+        });
+        let rig = Rig::paced(&shop, awake());
+        rig.play(&shop.url("a.wav"));
+        heard_again(&rig, 2_000);
+        assert_eq!(shop.paths().len(), 4, "{name}");
+    }
+}
+
+#[test]
+fn a_file_that_ended_is_not_played_again() {
+    for slow in [false, true] {
+        let shop = once_heard(PART, move |_, _, stream| {
+            if slow {
+                live(stream, 1_000, 10);
+            } else {
+                file(stream, &vec![1_000; PART]);
+            }
+        });
+        let rig = Rig::paced(&shop, awake());
+        rig.play(&shop.url("a.wav"));
+        rig.wait("the end", |rig| rig.booth.count() == PART);
+        let asked = Instant::now();
+        rig.idle();
+        assert!(asked.elapsed() < Duration::from_secs(1), "slow: {slow}");
+        assert_eq!(rig.booth.count(), PART, "slow: {slow}");
+        assert_eq!(shop.paths().len(), 2, "slow: {slow}");
+    }
+}
+
+#[test]
+fn a_file_with_another_beginning_is_not_played_again() {
+    let other = bytes(&vec![2_000; RATE * 60]);
+    let shop = once_heard(PART, move |_, _, stream| {
+        ok(stream, RATE as u32);
+        let _ = stream.write_all(&other);
+    });
+    let rig = Rig::paced(&shop, awake());
+    rig.play(&shop.url("a.wav"));
+    rig.idle();
+    assert_eq!(rig.booth.samples(), vec![1_000; PART]);
+    assert_eq!(shop.paths().len(), 2);
+}
+
+#[test]
+fn a_source_that_played_only_shortly_is_not_asked_again() {
+    let shop = once_heard(PART - 1, |_, _, stream| live(stream, 2_000, 10));
+    let rig = Rig::paced(&shop, awake());
+    rig.play(&shop.url("a.wav"));
+    rig.idle();
+    assert_eq!(rig.booth.count(), PART - 1);
+    assert_eq!(shop.paths(), ["a.wav"]);
+}
+
+#[test]
+fn a_source_with_a_next_item_is_not_asked_again() {
+    let shop = once_heard(PART, |_, _, stream| file(stream, &[3_000; 480]));
+    let rig = Rig::paced(&shop, awake());
+    rig.play(&shop.url("a.wav"));
+    rig.enqueue(&shop.url("b.wav"));
+    rig.idle();
+    assert_eq!(rig.booth.count(), PART + 480);
+    assert_eq!(shop.paths(), ["a.wav", "b.wav"]);
+}
+
+#[test]
+fn an_item_that_comes_during_the_wait_plays_at_once() {
+    let shop = once_heard(PART, |_, path, stream| {
+        if path.ends_with("b.wav") {
+            file(stream, &[3_000; 480]);
+        }
+    });
+    let pace = Pace {
+        retry: Duration::from_secs(3),
+        ..awake()
+    };
+    let rig = Rig::paced(&shop, pace);
+    rig.play(&shop.url("a.wav"));
+    rig.wait("the second request", |_| shop.paths().len() == 2);
+    rig.wait("the released output", |rig| rig.booth.takes()[0].drained);
+    let asked = Instant::now();
+    rig.enqueue(&shop.url("b.wav"));
+    rig.idle();
+    assert!(asked.elapsed() < Duration::from_secs(1));
+    assert_eq!(rig.booth.count(), PART + 480);
+    assert_eq!(shop.paths(), ["a.wav", "a.wav", "b.wav"]);
+}
+
+#[test]
+fn a_live_source_that_stays_away_ends_like_a_file() {
+    let shop = once_heard(PART, |_, _, _| {});
+    let pace = Pace {
+        revive: Duration::from_millis(300),
+        ..awake()
+    };
+    let rig = Rig::paced(&shop, pace);
+    rig.play(&shop.url("a.wav"));
+    rig.wait("the end", |rig| rig.booth.count() == PART);
+    let begun = Instant::now();
+    rig.idle();
+    assert!(begun.elapsed() < Duration::from_secs(1));
+    assert_eq!(rig.booth.count(), PART);
+    assert!(shop.paths().len() > 2);
+}
+
+#[test]
+fn an_error_after_the_end_ends_the_item() {
+    let shop = once_heard(PART, |_, _, stream| {
+        drop(stream.write_all(b"HTTP/1.1 404 Not Found\r\n\r\n"))
+    });
+    let rig = Rig::paced(&shop, awake());
+    rig.play(&shop.url("a.wav"));
+    rig.idle();
+    assert_eq!(rig.booth.count(), PART);
+    assert_eq!(shop.paths().len(), 2);
+}
+
+#[test]
+fn a_stop_ends_the_wait_for_a_live_source() {
+    let shop = once_heard(PART, |_, _, stream| silence(stream));
+    let rig = Rig::paced(&shop, awake());
+    rig.play(&shop.url("a.wav"));
+    rig.wait("the second request", |_| shop.paths().len() == 2);
+    rig.wait("the released output", |rig| rig.booth.takes()[0].drained);
+    rig.player.stop();
+    let asked = Instant::now();
+    rig.idle();
+    assert!(asked.elapsed() < Duration::from_millis(200));
+}
+
+#[test]
+fn only_a_source_that_was_live_may_end_soon_again() {
+    let format = Format {
+        rate: 48_000,
+        channels: 1,
+    };
+    let minute = 60 * 96_000;
+    let ended =
+        |returns: &mut step::Returns, heard| returns.ended(format, heard, Duration::from_secs(60));
+    let mut returns = step::Returns::default();
+    assert!(!ended(&mut returns, minute - 2));
+    assert!(ended(&mut returns, minute));
+    assert!(!ended(&mut returns, minute + 2));
+    returns.revived();
+    assert!(ended(&mut returns, minute + 4));
+    assert!(ended(&mut returns, minute + 6));
+    assert!(!ended(&mut returns, minute + 8));
+    for turn in 3..=20 {
+        assert!(ended(&mut returns, minute * turn));
+    }
+}
+
+#[test]
+fn a_source_of_music_assistant_that_ended_is_not_asked_again() {
+    let shop = Shop::new(|path, mut stream| {
+        if path.ends_with("other.wav") {
+            endless(stream);
+        } else {
+            file(&mut stream, &vec![1_000; PART]);
+        }
+    });
+    let rig = Rig::paced(&shop, awake());
+    rig.play(&shop.url("other.wav"));
+    rig.sounds(1);
+    let mut entry = rig
+        .player
+        .admit_media(&shop.url("a.wav"), Order::now())
+        .unwrap();
+    entry.repeatable = false;
+    let feed = Feed::start(&entry, &rig.player.desk, &rig.player.shared).unwrap();
+    let last = loop {
+        match feed.next(Duration::from_secs(5)).unwrap() {
+            Event::Format(_) | Event::Block(_) => {}
+            last => break last,
+        }
+    };
+    assert!(matches!(last, Event::End));
+    assert_eq!(shop.paths(), ["other.wav", "a.wav"]);
+}
+
+#[test]
+fn an_item_that_repeats_is_not_asked_for_live_sound() {
+    let shop = once_heard(PART, |_, _, stream| live(stream, 2_000, 10));
+    let pace = Pace {
+        repeat: Duration::from_secs(60),
+        ..awake()
+    };
+    let rig = Rig::paced(&shop, pace);
+    rig.player.transport(Transport::RepeatOne);
+    rig.play(&shop.url("a.wav"));
+    rig.idle();
+    assert_eq!(rig.booth.count(), PART);
+    assert_eq!(shop.paths(), ["a.wav"]);
+}
+
+#[test]
+fn the_search_for_a_live_source_needs_a_minute_of_sound_and_lasts_a_minute() {
+    assert_eq!(Pace::default().listened, Duration::from_secs(60));
+    assert_eq!(Pace::default().revive, Duration::from_secs(60));
+}
+
 #[test]
 fn the_search_for_a_lost_source_ends_after_five_minutes() {
     assert_eq!(Pace::default().rejoin, Duration::from_secs(300));
@@ -631,7 +901,7 @@ mod over_tls {
 
     fn read(rig: &Rig, home: &Home, clock: &Arc<Clock>) -> Feed {
         let entry = rig.player.admit_media(&home.url("a.wav"), at(clock));
-        Feed::start(&entry.unwrap(), &rig.player.desk).unwrap()
+        Feed::start(&entry.unwrap(), &rig.player.desk, &rig.player.shared).unwrap()
     }
 
     fn away(feed: &Feed) -> usize {
