@@ -60,7 +60,7 @@ printf 'code\0opendot_guard_x\0more' >"$work/bytes/similar"
 passes "a kernel with the guard" "holds 0 built-in zstd initramfs" binding "$work/bytes/slot" "$work/bytes/system"
 ends "a kernel without the guard" "$unguarded" binding "$work/bytes/plain" "$work/bytes/system"
 ends "a kernel with a similar name" "$unguarded" binding "$work/bytes/similar" "$work/bytes/system"
-for entry in idVendor=0x1209 idProduct=2 iSerialNumber=TEXT; do
+for entry in idVendor=0x1234 idProduct=2 iSerialNumber=TEXT; do
 	printf 'code\0opendot_guard\0quiet g_serial.%s\0more' "$entry" >"$work/bytes/installer"
 	ends "a kernel with the guard and $entry" "$numbers" binding "$work/bytes/installer" "$work/bytes/system"
 done

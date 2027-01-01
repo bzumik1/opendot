@@ -234,7 +234,7 @@ else:
     head = struct.pack("<IIQQQQQQ", 0, 0, 0, 0x2000000, 0xa, 0, 0, 0)
     marks = b"" if variant == "no-guard" else b"\0opendot_guard\0"
     if variant == "installer":
-        marks += b"quiet g_serial.idVendor=0x1209\0"
+        marks += b"quiet g_serial.idVendor=0x1234\0"
     body = head + b"ARMdbase" + bytes(4032) + marks + bytes(-len(marks) % 8) + image(variant, sqfs)
     assert len(body) <= size
     open(path, "wb").write(body.ljust(size, b"\0"))
