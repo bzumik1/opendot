@@ -83,6 +83,7 @@ on:
       - "tools/ring_release*.py"
       - "tools/wake-word-*"
       - "tools/player-loop/**"
+      - "tools/player_flow.py"
       - "bootctl-ubi/lab/**"
       - "buildroot/patches/linux/linux.hash"
       - "tools/loopback-pcm.rs"
@@ -296,6 +297,25 @@ jobs:
         run: HA_PULL=never sh tools/ha-core-check.sh target/x86_64-unknown-linux-gnu/release/opendot-agent loss
       - name: Check output failure and recovery with a modified copy of the agent
         run: HA_PULL=never sh tools/test-ha-output-failure.sh
+  player:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Select Rust
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal
+          rustup default 1.100.0
+      - name: Build a static agent for isolated Home Assistant Core
+        run: |
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C target-feature=+crt-static"
+          cargo build --locked --target x86_64-unknown-linux-gnu --release -p opendot-agent --all-features
+      - name: Check the media player with stock Core
+        run: sh tools/ha-core-check.sh target/x86_64-unknown-linux-gnu/release/opendot-agent player
+      - name: Check the media player with its client alone
+        run: HA_PULL=never sh tools/ha-core-check.sh target/x86_64-unknown-linux-gnu/release/opendot-agent player-client
   lab:
     runs-on: ubuntu-26.04
     timeout-minutes: 30
