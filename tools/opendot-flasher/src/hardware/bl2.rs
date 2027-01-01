@@ -12,13 +12,18 @@ pub const BAUD: u32 = 921_600;
 const POLL: Duration = Duration::from_millis(10);
 const DENIED_GRACE: Duration = Duration::from_millis(300);
 const DRAIN_LIMIT: Duration = Duration::from_secs(10);
+const WANTED: [serial::Wanted; 1] = [serial::Wanted {
+    vendor: VENDOR,
+    product: PRODUCT,
+    serial: None,
+}];
 
 pub fn find_in_sysfs(sys: &Path, dev: &Path) -> io::Result<Vec<PathBuf>> {
-    serial::find_usb_in_sysfs(sys, dev, VENDOR, PRODUCT)
+    serial::find_usb_in_sysfs(sys, dev, &WANTED)
 }
 
 fn find_system() -> io::Result<Vec<PathBuf>> {
-    serial::find_usb(VENDOR, PRODUCT)
+    serial::find_usb(&WANTED)
 }
 
 struct Download(serial::Serial);

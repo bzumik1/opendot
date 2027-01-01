@@ -3,7 +3,7 @@ mod server;
 use opendot_flasher::api::{Backend, Hardware, LinkKind, Outcome, Port, UsbPipe};
 use opendot_flasher::core::engine::Engine;
 use opendot_flasher::core::od1::Tuning;
-use opendot_flasher::core::plan::Plan;
+use opendot_flasher::core::plan::{Plan, UsbNumbers};
 use opendot_flasher::hardware::usb::{self, Candidate};
 use opendot_flasher::hardware::{ACCESS_HINT, serial};
 use server::*;
@@ -39,7 +39,7 @@ fn serial_port_is_found_through_sysfs() {
     device(&temp, "1-2", "ttyACM0", "0525", "a4a7");
     device(&temp, "1-3", "ttyACM1", "1234", "5678");
     device(&temp, "1-4", "ttyACM2", "0525", "a4a8");
-    let found = serial::find_in_sysfs(&temp.path("sys"), &PathBuf::from("/dev")).unwrap();
+    let found = ttys(&temp).unwrap();
     assert_eq!(found, vec![PathBuf::from("/dev/ttyACM0")]);
     assert_eq!(
         serial::choose(found).unwrap(),
@@ -51,13 +51,9 @@ fn serial_port_is_found_through_sysfs() {
 fn serial_lookup_without_a_device() {
     let temp = Temp::new();
     std::fs::create_dir_all(temp.path("sys/class/tty")).unwrap();
-    assert!(
-        serial::find_in_sysfs(&temp.path("sys"), &PathBuf::from("/dev"))
-            .unwrap()
-            .is_empty()
-    );
+    assert!(ttys(&temp).unwrap().is_empty());
     device(&temp, "1-3", "ttyACM1", "1234", "5678");
-    let found = serial::find_in_sysfs(&temp.path("sys"), &PathBuf::from("/dev")).unwrap();
+    let found = ttys(&temp).unwrap();
     let error = serial::choose(found).unwrap_err();
     assert_eq!(error.code, "E_LINK");
     assert!(error.text.contains(ACCESS_HINT));
@@ -65,7 +61,121 @@ fn serial_lookup_without_a_device() {
 }
 
 fn ttys(temp: &Temp) -> std::io::Result<Vec<PathBuf>> {
-    serial::find_in_sysfs(&temp.path("sys"), &PathBuf::from("/dev"))
+    fits(temp, &Plan::shipped())
+}
+
+fn fits(temp: &Temp, plan: &Plan) -> std::io::Result<Vec<PathBuf>> {
+    serial::find_in_sysfs(&temp.path("sys"), &PathBuf::from("/dev"), plan)
+}
+
+fn numbered(temp: &Temp, bus: &str, tty: &str, id: &UsbNumbers, serial: Option<&[u8]>) {
+    let [vendor, product] = [id.vendor_id, id.product_id].map(|value| format!("{value:04x}"));
+    device(temp, bus, tty, &vendor, &product);
+    if let Some(serial) = serial {
+        let path = temp.path(&format!("sys/devices/pci0/{bus}/serial"));
+        std::fs::write(path, serial).unwrap();
+    }
+}
+
+fn port(number: u32) -> PathBuf {
+    PathBuf::from(format!("/dev/ttyACM{number}"))
+}
+
+#[test]
+fn the_installer_system_is_found_by_its_old_and_its_new_numbers() {
+    let plan = Plan::shipped();
+    let text = format!("{}\n", plan.usb.serial);
+    let old = Temp::new();
+    device(&old, "1-2", "ttyACM0", "0525", "a4a7");
+    assert_eq!(ttys(&old).unwrap(), [port(0)]);
+    let new = Temp::new();
+    numbered(
+        &new,
+        "1-2",
+        "ttyACM0",
+        &plan.usb.installer,
+        Some(text.as_bytes()),
+    );
+    assert_eq!(ttys(&new).unwrap(), [port(0)]);
+    let loader = Temp::new();
+    numbered(
+        &loader,
+        "1-2",
+        "ttyACM0",
+        &plan.usb.loader,
+        Some(text.as_bytes()),
+    );
+    assert!(ttys(&loader).unwrap().is_empty());
+}
+
+#[test]
+fn an_old_and_a_new_flasher_together_are_an_error() {
+    let plan = Plan::shipped();
+    let temp = Temp::new();
+    device(&temp, "1-2", "ttyACM0", "0525", "a4a7");
+    numbered(
+        &temp,
+        "1-3",
+        "ttyACM1",
+        &plan.usb.installer,
+        Some(plan.usb.serial.as_bytes()),
+    );
+    let found = ttys(&temp).unwrap();
+    assert_eq!(found, [port(0), port(1)]);
+    assert_eq!(serial::choose(found).unwrap_err().code, "E_LINK");
+}
+
+#[test]
+fn the_new_numbers_with_another_serial_text_are_not_the_installer_system() {
+    let plan = Plan::shipped();
+    let text = plan.usb.serial.as_str();
+    let wrong = [
+        None,
+        Some(b"".to_vec()),
+        Some(b"\xff\n".to_vec()),
+        Some(text.to_lowercase().into_bytes()),
+        Some(format!("{text}2\n").into_bytes()),
+        Some(format!(" {text}\n").into_bytes()),
+        Some(text[1..].into()),
+    ];
+    for serial in wrong {
+        let temp = Temp::new();
+        numbered(
+            &temp,
+            "1-2",
+            "ttyACM0",
+            &plan.usb.installer,
+            serial.as_deref(),
+        );
+        assert!(ttys(&temp).unwrap().is_empty(), "{serial:?}");
+    }
+    let temp = Temp::new();
+    numbered(&temp, "1-2", "ttyACM0", &plan.usb.installer, None);
+    std::fs::create_dir(temp.path("sys/devices/pci0/1-2/serial")).unwrap();
+    assert!(ttys(&temp).is_err());
+}
+
+#[test]
+fn changed_numbers_in_the_plan_change_what_is_looked_for() {
+    let shipped = Plan::shipped();
+    let mut plan = shipped.clone();
+    plan.usb.installer.product_id = 0xbee2;
+    plan.usb.serial = "ANOTHER".into();
+    plan.device.serial.product = 0xbee3;
+    let temp = Temp::new();
+    let text = Some(shipped.usb.serial.as_bytes());
+    numbered(&temp, "1-1", "ttyACM0", &shipped.usb.installer, text);
+    device(&temp, "1-2", "ttyACM1", "0525", "a4a7");
+    numbered(
+        &temp,
+        "1-3",
+        "ttyACM2",
+        &plan.usb.installer,
+        Some(b"ANOTHER\n"),
+    );
+    device(&temp, "1-4", "ttyACM3", "0525", "bee3");
+    assert_eq!(fits(&temp, &shipped).unwrap(), [port(0), port(1)]);
+    assert_eq!(fits(&temp, &plan).unwrap(), [port(2), port(3)]);
 }
 
 #[test]
@@ -151,7 +261,7 @@ fn two_flashers_are_an_error() {
     let temp = Temp::new();
     device(&temp, "1-2", "ttyACM0", "0525", "a4a7");
     device(&temp, "2-2", "ttyACM1", "0525", "a4a7");
-    let found = serial::find_in_sysfs(&temp.path("sys"), &PathBuf::from("/dev")).unwrap();
+    let found = ttys(&temp).unwrap();
     assert_eq!(found.len(), 2);
     assert_eq!(serial::choose(found).unwrap_err().code, "E_LINK");
 }

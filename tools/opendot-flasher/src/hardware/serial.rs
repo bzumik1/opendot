@@ -1,14 +1,37 @@
 use super::ACCESS_HINT;
 use crate::api::{Outcome, Port, Stop};
+use crate::core::plan::Plan;
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-pub const VENDOR: u16 = 0x0525;
-pub const PRODUCT: u16 = 0xa4a7;
 pub const BAUD: u32 = 115_200;
+
+static PLAN: LazyLock<Plan> = LazyLock::new(Plan::shipped);
+
+pub(super) struct Wanted<'a> {
+    pub vendor: u16,
+    pub product: u16,
+    pub serial: Option<&'a str>,
+}
+
+fn systems(plan: &Plan) -> [Wanted<'_>; 2] {
+    [
+        Wanted {
+            vendor: plan.device.serial.vendor,
+            product: plan.device.serial.product,
+            serial: None,
+        },
+        Wanted {
+            vendor: plan.usb.installer.vendor_id,
+            product: plan.usb.installer.product_id,
+            serial: Some(&plan.usb.serial),
+        },
+    ]
+}
 
 fn read_id(path: &Path) -> io::Result<Option<u16>> {
     let text = match fs::read_to_string(path) {
@@ -38,14 +61,32 @@ pub(super) fn device_ids(device: &Path) -> io::Result<Option<(u16, u16)>> {
     }
 }
 
-fn owner_ids(entry: &Path) -> io::Result<(u16, u16)> {
+fn has_serial(device: &Path, wanted: &str) -> io::Result<bool> {
+    match fs::read(device.join("serial")) {
+        Ok(text) => Ok(text.strip_suffix(b"\n").unwrap_or(&text) == wanted.as_bytes()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+fn owner_fits(entry: &Path, wanted: &[Wanted]) -> io::Result<bool> {
     let path = fs::canonicalize(entry)?;
     let interface = path.ancestors().find(|part| {
         part.file_name()
             .is_some_and(|name| name.as_encoded_bytes().contains(&b':'))
     });
     let device = interface.and_then(Path::parent).ok_or_else(unknown)?;
-    device_ids(device)?.ok_or_else(unknown)
+    let ids = device_ids(device)?.ok_or_else(unknown)?;
+    for one in wanted {
+        if ids == (one.vendor, one.product)
+            && one
+                .serial
+                .map_or(Ok(true), |text| has_serial(device, text))?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub(super) fn still_listed<T>(entry: &Path, read: io::Result<T>) -> io::Result<Option<T>> {
@@ -58,15 +99,14 @@ pub(super) fn still_listed<T>(entry: &Path, read: io::Result<T>) -> io::Result<O
     }
 }
 
-pub fn find_in_sysfs(sys: &Path, dev: &Path) -> io::Result<Vec<PathBuf>> {
-    find_usb_in_sysfs(sys, dev, VENDOR, PRODUCT)
+pub fn find_in_sysfs(sys: &Path, dev: &Path, plan: &Plan) -> io::Result<Vec<PathBuf>> {
+    find_usb_in_sysfs(sys, dev, &systems(plan))
 }
 
 pub(super) fn find_usb_in_sysfs(
     sys: &Path,
     dev: &Path,
-    wanted_vendor: u16,
-    wanted_product: u16,
+    wanted: &[Wanted],
 ) -> io::Result<Vec<PathBuf>> {
     let mut found = Vec::new();
     for entry in fs::read_dir(sys.join("class/tty"))? {
@@ -77,7 +117,7 @@ pub(super) fn find_usb_in_sysfs(
             continue;
         }
         let path = entry.path();
-        if still_listed(&path, owner_ids(&path))? == Some((wanted_vendor, wanted_product)) {
+        if still_listed(&path, owner_fits(&path, wanted))? == Some(true) {
             found.push(dev.join(name));
         }
     }
@@ -86,12 +126,16 @@ pub(super) fn find_usb_in_sysfs(
 }
 
 #[cfg(target_os = "macos")]
-pub(super) fn find_usb(vendor: u16, product: u16) -> io::Result<Vec<PathBuf>> {
+pub(super) fn find_usb(wanted: &[Wanted]) -> io::Result<Vec<PathBuf>> {
     let mut found = Vec::new();
     for port in serialport::available_ports().map_err(io::Error::other)? {
         if let serialport::SerialPortType::UsbPort(info) = port.port_type
-            && info.vid == vendor
-            && info.pid == product
+            && wanted.iter().any(|one| {
+                (info.vid, info.pid) == (one.vendor, one.product)
+                    && one
+                        .serial
+                        .is_none_or(|text| info.serial_number.as_deref() == Some(text))
+            })
             && port.port_name.contains("/cu.")
         {
             found.push(PathBuf::from(port.port_name));
@@ -102,12 +146,12 @@ pub(super) fn find_usb(vendor: u16, product: u16) -> io::Result<Vec<PathBuf>> {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub(super) fn find_usb(vendor: u16, product: u16) -> io::Result<Vec<PathBuf>> {
-    find_usb_in_sysfs(Path::new("/sys"), Path::new("/dev"), vendor, product)
+pub(super) fn find_usb(wanted: &[Wanted]) -> io::Result<Vec<PathBuf>> {
+    find_usb_in_sysfs(Path::new("/sys"), Path::new("/dev"), wanted)
 }
 
 fn find_system() -> io::Result<Vec<PathBuf>> {
-    find_usb(VENDOR, PRODUCT)
+    find_usb(&systems(&PLAN))
 }
 
 pub fn is_present() -> Option<bool> {

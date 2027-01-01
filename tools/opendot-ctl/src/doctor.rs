@@ -57,7 +57,7 @@ pub struct Known {
     pub meaning: &'static str,
 }
 
-pub const KNOWN: [Known; 3] = [
+pub const KNOWN: [Known; 4] = [
     Known {
         id: UsbId {
             vendor: 0x18d1,
@@ -72,7 +72,15 @@ pub const KNOWN: [Known; 3] = [
             product: 0xa4a7,
         },
         name: "serial",
-        meaning: "a Linux USB serial gadget, which is how the OpenDot flasher shows up",
+        meaning: "a Linux USB serial gadget, which is how the OpenDot flasher, an installed OpenDot and many other devices show up",
+    },
+    Known {
+        id: UsbId {
+            vendor: 0x1209,
+            product: 0x0002,
+        },
+        name: "installer",
+        meaning: "probably the OpenDot installer system; the numbers alone do not prove it",
     },
     Known {
         id: UsbId {
@@ -332,7 +340,7 @@ fn udev(rules: &[String]) -> Finding {
         return Finding::new(
             Level::Ok,
             "udev",
-            "udev rules name all three USB devices of the Echo",
+            "udev rules name all USB devices of the Echo",
         );
     }
     Finding::new(
@@ -351,9 +359,11 @@ fn udev(rules: &[String]) -> Finding {
 fn usb(devices: Option<Vec<UsbId>>, os: Os) -> Finding {
     let Some(devices) = devices else {
         let fix = match os {
-            Os::Macos => "Look for 18d1:4ee0 or 0525:a4a7 in: ioreg -p IOUSB -l -w 0",
-            Os::Windows => "Look for VID_18D1&PID_4EE0 or VID_0525&PID_A4A7 in Device Manager",
-            _ => "Look for 18d1:4ee0 or 0525:a4a7 in the output of lsusb",
+            Os::Macos => "Look for 18d1:4ee0 or 0525:a4a7 or 1209:0002 in: ioreg -p IOUSB -l -w 0",
+            Os::Windows => {
+                "Look for VID_18D1&PID_4EE0, VID_0525&PID_A4A7 or VID_1209&PID_0002 in Device Manager"
+            }
+            _ => "Look for 18d1:4ee0 or 0525:a4a7 or 1209:0002 in the output of lsusb",
         };
         return Finding::new(
             Level::Info,
@@ -521,6 +531,43 @@ mod tests {
             assert!(rule_names(&[UDEV_RULES.into()], known.id), "{}", known.name);
         }
         assert!(UDEV_RULES.lines().all(|l| l.contains("uaccess")));
+    }
+
+    #[test]
+    fn the_known_devices_and_the_hints_follow_the_plan() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../web-flasher/shared/plan.json"
+        );
+        let plan: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        let id = |place: &str, vendor: &str, product: &str| {
+            let number = |name: &str| {
+                let value = plan.pointer(&format!("{place}/{name}")).unwrap();
+                u16::try_from(value.as_u64().unwrap()).unwrap()
+            };
+            UsbId {
+                vendor: number(vendor),
+                product: number(product),
+            }
+        };
+        let planned = [
+            id("/device/fastboot", "vendor", "product"),
+            id("/device/serial", "vendor", "product"),
+            id("/usb/installer", "vendorId", "productId"),
+        ];
+        let known: Vec<_> = KNOWN.iter().map(|k| k.id).collect();
+        assert_eq!(known[..3], planned);
+        assert_eq!(KNOWN[3].name, "bl2");
+        for os in [Os::Linux, Os::Macos, Os::Windows] {
+            let hint = usb(None, os).fix.unwrap().to_lowercase();
+            for id in planned {
+                let text = match os {
+                    Os::Windows => format!("vid_{:04x}&pid_{:04x}", id.vendor, id.product),
+                    _ => format!("{:04x}:{:04x}", id.vendor, id.product),
+                };
+                assert!(hint.contains(&text), "{hint}");
+            }
+        }
     }
 
     #[cfg(unix)]
