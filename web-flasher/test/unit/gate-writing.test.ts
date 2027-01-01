@@ -566,7 +566,7 @@ describe('an image', () => {
 
 describe('the settings of an earlier installation', () => {
   const found = (r: Rig): void => {
-    r.state.wrong = (job, args) => (args[0] === 'access' ? { code: 1, lines: ['opendot-flash: REFUSED: userdata holds other access files'] } : job)
+    r.state.wrong = (job, args) => (args[0] === 'access' ? { code: 1, lines: ['opendot-flash: REFUSED: userdata already holds techo5-linux'] } : job)
   }
 
   const writes: [string, (r: Rig, permit: Permit) => Promise<unknown>][] = [
@@ -600,6 +600,15 @@ describe('the settings of an earlier installation', () => {
     await silent(r, () => work(r, next), 'E_STATE', /not checked yet/)
     expect(r.record.text).toBe('attached')
   })
+
+  test.each(['has an upd_marker or is corrupted', 'cannot be read in full', 'does not mount read-only, it may never have been formatted'])(
+    'are not named when userdata %s', async (reason) => {
+      const r = await rig()
+      const { permit } = await permitting(r)
+      r.state.wrong = (job, args) => (args[0] === 'access' ? { code: 1, lines: [`opendot-flash: REFUSED: userdata ${reason}`] } : job)
+      await refused(r.session.echo.untouched(permit), 'E_FLASH', /could not be checked/)
+      expect(r.record.text).toBe('attached')
+    })
 
   test('are looked for again with every new permission', async () => {
     const r = await rig()

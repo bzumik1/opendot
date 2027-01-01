@@ -127,6 +127,47 @@ describe('the Echo stays on the cable but takes no more data', () => {
   })
 })
 
+describe('a stop between the last check and the first write', () => {
+  test('the browser cannot note that writing begins', async () => {
+    const { unit, r } = await stops((_, rig) => {
+      let kept = rig.record.text
+      Object.defineProperty(rig.record, 'text', {
+        get: () => kept,
+        set: (text: string) => {
+          if (text === 'writing') throw new Error('full')
+          kept = text
+        },
+      })
+    }, 'E_DISK', 'retry')
+    expect(unit.commands.at(-1)).toBe('access check')
+    expect(r.record.text).toBe('attached')
+    expect(r.simple().problem?.interrupted).toBe(false)
+  })
+
+  test('the cable goes while the access files are sent', async () => {
+    const { unit, r } = await stops((soft, rig) => {
+      let checked = false
+      const next = rig.world.cable.next
+      rig.world.cable.next = async (stage, limit) => {
+        const port = await next(stage, limit)
+        return {
+          ...port,
+          send: (data, ready) => {
+            if (checked && text(data).includes('access')) rig.world.cut()
+            return port.send(data, ready)
+          },
+        }
+      }
+      soft.faults.wrong = (job, args) => {
+        checked ||= args.join(' ') === 'access check'
+        return job
+      }
+    }, 'E_LINK', 'retry')
+    expect(unit.commands.at(-1)).toBe('access check')
+    expect(r.record.text).toBe('attached')
+  })
+})
+
 const atPlug = (r: WebRig, why: string, phase: string, run: () => void): void => {
   let done = false
   r.client.subscribe(() => {
@@ -207,9 +248,11 @@ describe('the loader takes the start, but the original software comes up instead
     [4, 'not answered', 'detach'],
   ] as const)('start %i, the command was %s', async (time, answer, last) => {
     let seen: string[] = []
+    const asked = new Set<string | null | undefined>()
     const { unit, r } = await stops((_, rig) => {
       const back = (): void => {
         seen.length = 0
+        rig.client.subscribe(() => asked.add(rig.simple().web?.allow))
         rig.world.cut()
         rig.world.give()
       }
@@ -220,6 +263,7 @@ describe('the loader takes the start, but the original software comes up instead
     expect(r.world.log.filter((line) => !line.startsWith('ask')).slice(-3)).toEqual(['cut', 'power', 'flash'])
     expect(seen.filter((part) => part !== 'flasher')).toEqual(['stopped'])
     expect(r.simple().web?.written).toBe(time === 4)
+    expect(asked).toContain('installer')
   })
 })
 

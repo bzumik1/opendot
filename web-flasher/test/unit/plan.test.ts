@@ -7,7 +7,7 @@ const FORBIDDEN = /^(tee\d|idme_nand|persist|misc|mcupm_|scp_)/
 const KNOWN_GAPS = ['Damaged volume header', 'Unseen start', 'Old kit image']
 const BROWSER_GAPS = [
   'The programs on the side of the Echo', 'Going on after an interruption', 'The way back', 'A second Echo in the same browser', 'Damaged volume header',
-  'Unseen start', 'Late port', 'Report of another Echo', 'One damaged report', 'Stalled download', 'Two Echos on one computer', 'Test numbers for USB',
+  'Unseen start', 'Old kit image', 'Late port', 'Report of another Echo', 'One damaged report', 'Stalled download', 'Two Echos on one computer', 'Test numbers for USB',
   'Setting in advance', 'Tests with the real programs',
 ]
 const BEFORE = ['backup', 'extract', 'copy', 'package', 'keys']

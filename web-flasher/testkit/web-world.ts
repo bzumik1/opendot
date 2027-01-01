@@ -12,6 +12,7 @@ import { mockSerial, type SerialModel } from './web-serial'
 
 const WINDOW_OVER = 5700
 const COMES = 1000
+const APPEARS = 5000
 
 export interface Unit {
   readonly rules: Plan
@@ -54,6 +55,7 @@ export class World {
   private opendot: (() => void) | null = null
   private present: { stage: Stage; port: Port } | null = null
   private waiting: Waiting | null = null
+  private watching: ((stage: Stage) => void) | null = null
   private readonly granted = new Set<Stage>()
   private readonly unit: Unit
   private readonly clock: FakeClock
@@ -64,11 +66,11 @@ export class World {
     this.serial = mockSerial({ browser, serialNumber, after: (ms, run) => void clock.after(ms, run), now: clock.now }, bl2Loader)
     this.cable = {
       factory: webSerial(this.serial.serial),
-      allowed: async (stage) => this.granted.has(stage),
+      allowed: (stage) => this.allowed(stage),
       ask: async (stage) => {
         this.log.push(`ask ${stage}`)
         this.granted.add(stage)
-        return true
+        return this.present?.stage === stage
       },
       next: (stage, limit) => this.next(stage, limit),
     }
@@ -76,6 +78,26 @@ export class World {
 
   get talking(): boolean {
     return this.installer !== null
+  }
+
+  private allowed(stage: Stage): Promise<boolean> {
+    if (this.shows(stage)) return Promise.resolve(this.granted.has(stage))
+    return new Promise((resolve) => {
+      const cancel = this.clock.after(APPEARS, () => {
+        this.watching = null
+        resolve(false)
+      })
+      this.watching = (come) => {
+        if (come !== stage) return
+        cancel()
+        this.watching = null
+        resolve(this.granted.has(stage))
+      }
+    })
+  }
+
+  shows(stage: Stage): boolean {
+    return this.present?.stage === stage
   }
 
   private next(stage: Stage, limit: number): Promise<Port> {
@@ -105,6 +127,7 @@ export class World {
   private arrive(stage: Stage, port: Port): void {
     this.log.push(stage)
     this.present = { stage, port }
+    this.watching?.(stage)
     if (this.waiting?.stage !== stage) return
     const { resolve } = this.waiting
     this.waiting = null

@@ -23,6 +23,8 @@ export const WHY: Record<PlugWhy, Key> = {
   restore: 'plug.why.restore',
 }
 
+export const WEB_WHY: Record<PlugWhy, Key> = { ...WHY, 'backed-up': 'web.why.backed-up' }
+
 export const PHASE: Record<PlugPhase, { title: Key; text: Key }> = {
   unplug: { title: 'plug.unplug.title', text: 'plug.unplug.text' },
   wait: { title: 'plug.wait.title', text: 'plug.wait.text' },
@@ -84,6 +86,7 @@ export const CODES: Record<string, Key> = {
   E_KEYS: 'stopped.codes.E_KEYS',
   E_WIFI: 'stopped.codes.E_WIFI',
   E_SESSION: 'stopped.codes.E_SESSION',
+  E_NOTE: 'stopped.codes.E_NOTE',
   E_STATE: 'stopped.codes.E_STATE',
   E_UNEXPECTED: 'stopped.codes.E_UNEXPECTED',
 }
@@ -181,17 +184,21 @@ const FINISHED: End = {
   title: 'ended.finished.title',
   reason: 'ended.finished.text',
   state: 'ended.finished.state',
-  steps: ['ended.written.backup'],
+  steps: ['ended.finished.open', 'ended.written.backup'],
   entry: 'stop',
   again: false,
   light: 'idle',
   key: false,
 }
 
+const CLEAN: Record<string, Key> = { E_FLASH: 'ended.reason.before' }
+
+const OWN: Record<string, Key> = { E_BL2: 'ended.reason.missed', E_DEVICE: 'ended.reason.device', E_STATE: 'stopped.codes.unknown' }
+
 const reasonOf = ({ code, checks }: NonNullable<Simple['problem']>, written: boolean): Key => {
   if (checks.length > 0) return code === 'E_BACKUP' ? 'stopped.uncertain.text' : 'stopped.differs'
   if (code === 'E_SESSION' && written) return 'ended.reason.earlier'
-  return code === 'E_BL2' ? 'ended.reason.missed' : codeKey(code)
+  return (written ? undefined : CLEAN[code]) ?? OWN[code] ?? codeKey(code)
 }
 
 export const endView = (problem: NonNullable<Simple['problem']>, written: boolean): End => {

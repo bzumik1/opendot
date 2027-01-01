@@ -208,6 +208,7 @@ class Engine implements WebClient {
     await (this.files ?? this.load())
     this.run.alive()
     held.session ??= await outside.session()
+    if (!held.session.readable()) throw new Stop('E_NOTE', 'The note of an earlier installation in this browser cannot be read.')
     const noted = held.session.phase()
     if (noted === 'writing' || noted === 'written') {
       this.run.view.written = true

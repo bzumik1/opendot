@@ -5,6 +5,7 @@ import { noise } from '../../testkit/archive'
 import { knownEcho } from '../../testkit/known-echo'
 import { moving } from '../../testkit/moved-block'
 import { softUnit } from '../../testkit/soft-unit'
+import { fakeShelf } from '../../testkit/vault-shelf'
 import { codeOf, CONFIRM, webRig, WIFI, type Options } from '../../testkit/web-rig'
 
 vi.mock('@noble/hashes/sha2.js', () => import('../../testkit/fast-sha'))
@@ -76,6 +77,20 @@ describe('before the first contact', () => {
     expect(await codeOf(r.act(CHECK))).toBe(code)
     expect(r.simple()).toMatchObject({ screen: 'stopped', problem: { code }, web: { written: true } })
     expect(await codeOf(r.act(CHECK))).toBe('E_STATE')
+    expect(r.world.log).toEqual([])
+  })
+})
+
+describe('a note that the page cannot read', () => {
+  const notes: [string, { text: string | null }][] = [
+    ['the browser refuses it', { get text(): string { throw new Error('blocked') } }],
+    ['it has an unknown word', { text: 'a later version' }],
+  ]
+
+  test.each(notes)('%s: nothing begins, and no earlier installation is claimed', async (_, record) => {
+    const r = rigWith({ kept: { shelf: fakeShelf(), record } })
+    expect(await codeOf(r.act(CHECK))).toBe('E_NOTE')
+    expect(r.simple()).toMatchObject({ screen: 'check', problem: { code: 'E_NOTE' }, web: { written: false } })
     expect(r.world.log).toEqual([])
   })
 })

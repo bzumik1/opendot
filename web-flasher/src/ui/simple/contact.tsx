@@ -7,7 +7,7 @@ import { percent } from '../format'
 import { useLang, type Key } from '../lang'
 import { Countdown, Echo, type Light } from './art'
 import { Card } from './frame'
-import { WHY } from './keys'
+import { WEB_WHY } from './keys'
 
 const FIREFOX_AFTER = 3
 
@@ -87,7 +87,7 @@ const Off = (props: { why: PlugWhy; flow: Contact }): JSX.Element => {
   }
   return (
     <>
-      <p class="why">{t(WHY[props.why])}</p>
+      <p class="why">{t(WEB_WHY[props.why])}</p>
       <p>{t('web.off.text')}</p>
       <Art powered light="idle" />
       <Primary onClick={gone}>{t('web.off.button')}</Primary>

@@ -346,7 +346,8 @@
       "E_WIFI": "The Wi-Fi details could not be used.",
       "E_SESSION": "The saved progress cannot be used.",
       "E_STATE": "The page was behind the program.",
-      "E_UNEXPECTED": "Something unexpected happened."
+      "E_UNEXPECTED": "Something unexpected happened.",
+      "E_NOTE": "The page cannot read its note about earlier installations in this browser. If you have never started an installation here, allow the page to save data and load it again. If you have, do not start another one, not even in another browser."
     },
     "address": {
       "title": "OpenDot runs, but Home Assistant may not find it",
@@ -374,7 +375,9 @@
       "missed": "The page did not reach the Echo while it was starting.",
       "earlier": "In this browser an installation had already begun to write to an Echo.",
       "address": "The Echo is using a different network address than expected.",
-      "return": "The page could not confirm that the Echo returned to its normal system after the last check."
+      "return": "The page could not confirm that the Echo returned to its normal system after the last check.",
+      "before": "The Echo could not finish a step that comes before the writing.",
+      "device": "Another Echo answered, or this one is not in the state that the page expected."
     },
     "clean": {
       "state": "The page had not begun to write OpenDot to the Echo.",
@@ -394,9 +397,10 @@
       "state": "OpenDot is written to the Echo. This version of the page cannot repeat the last check, and it cannot return the original software."
     },
     "finished": {
-      "title": "This browser has already installed OpenDot",
-      "text": "From this browser OpenDot was already written to an Echo.",
-      "state": "This version of the page can neither install another Echo from the same browser nor return the original software."
+      "title": "OpenDot was already written from this browser",
+      "text": "From this browser OpenDot was written to an Echo. The page does not know whether it started, or whether its last check was finished.",
+      "state": "This version of the page can neither install another Echo from the same browser nor return the original software.",
+      "open": "If that installation ended early, leave the cables of that Echo as they are and do not start it again, not even in another browser."
     }
   },
   "error": {
@@ -637,10 +641,10 @@
       "title": "This page is open in another tab",
       "text": "Go on in the other tab. Or close it and load this page again."
     },
-    "begin": "You need a USB data cable soldered inside the Echo. The installation takes about 90 minutes. When the screen asks, you unplug the power, at least four times. After the first time each start has only one try. The USB cable stays connected.",
+    "begin": "You need a USB data cable soldered inside the Echo. The installation takes about 90 minutes. When the screen asks, you unplug the power, at least four times. After the first time each start has only one try. The USB cable stays connected. This version of the page cannot bring the original software back.",
     "waiting": "Stay at the computer. The Echo restarts during the check, and the browser may ask you to allow it again.",
     "once": {
-      "clean": "This start has only one try. If the page misses the Echo, the installation ends and you start from the beginning. Nothing has been written to the Echo yet.",
+      "clean": "This start has only one try. If the page misses the Echo, the installation ends and you start from the beginning. The page has not begun to write OpenDot to the Echo yet.",
       "written": "This start has only one try. If the page misses the Echo, the installation ends here. OpenDot is then only partly written, and this page cannot go on or return the original software yet."
     },
     "backup": {
@@ -655,18 +659,21 @@
         "text": "The page reads the software of the Echo twice. You then save the backup and show the saved file. Only after that the page replaces the original software with OpenDot. Do not unplug anything until the screen asks for it.",
         "confirm": "Make the backup"
       }
+    },
+    "why": {
+      "backed-up": "The saved backup file is complete and matches the copy that the page made."
     }
   },
   "allow": {
     "title": "Allow the Echo once more",
-    "text": "The Echo now runs the program that this page sent, and the browser sees it as a new device. That is why it asks again.",
-    "installed": "The Echo now runs OpenDot, and the browser sees it as a new device. That is why it asks again. The Echo restarts during the last check, so this can come more than once.",
-    "how": "Press the button. In the small window choose the only line and confirm it. Take your time, it does not disappear.",
+    "text": "The page cannot see the Echo yet. Usually the browser only needs your permission again, because the Echo shows up as a new device after this step.",
+    "installed": "The page cannot see the Echo yet. OpenDot should be starting on it now. The browser sees it as a new device and may need your permission again. The Echo restarts during the last check, so this can come more than once.",
+    "how": "Press the button. If the small window shows a line, choose it and confirm it. Take your time. If the window stays empty, close it and leave everything connected: the Echo may have started other software than the page expected. The page then ends this step by itself, after 10 minutes at the latest.",
     "button": "Open the window"
   },
   "save": {
     "title": "Save the backup",
-    "text": "The copy of the original software is complete and checked. Save the file where it stays safe, best on another disk. Without it there is no way back.",
+    "text": "The copy of the original software is complete and checked. Save the file where it stays safe, best on another disk. Without it the original software can never come back. This version of the page cannot write it back yet.",
     "secret": "The file contains keys that give access to your Wi-Fi and Echo. Do not share it.",
     "button": "Save the file"
   },
@@ -675,7 +682,7 @@
     "text": "The page reads the saved file and compares it with the copy that it made. Wait until the browser has finished saving it, then choose the file here. Nothing is sent anywhere.",
     "button": "Choose the saved file",
     "again": "Save the file again",
-    "next": "When the file matches, the installation starts at once: the page replaces the original software with OpenDot, and Alexa is gone.",
+    "next": "When the file matches, the installation starts at once: the page replaces the original software with OpenDot, and Alexa is gone. This version of the page cannot undo that.",
     "wrong": "This is not the backup that the page saved, or the file is not complete. Choose the file again, or save it again."
   }
 }

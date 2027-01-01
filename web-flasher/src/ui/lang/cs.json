@@ -334,7 +334,7 @@
       "E_DEVICE": "Ozvalo se jiné Echo, než se čekalo.",
       "E_BL2": "Echo nepřijalo start z tohoto počítače.",
       "E_FASTBOOT": "Echo se nespustilo tak, jak mělo.",
-      "E_POWER": "Echo se znovu nezapnulo.",
+      "E_POWER": "Echo se nezapnulo úplně od začátku.",
       "E_SILENT": "Echo se neozvalo.",
       "E_HASH": "Některý soubor není ten, který se čekal.",
       "E_FILE": "Některý soubor chybí nebo nejde přečíst.",
@@ -346,7 +346,8 @@
       "E_WIFI": "Údaje k Wi-Fi nejde použít.",
       "E_SESSION": "Uložený postup nejde použít.",
       "E_STATE": "Stránka byla pozadu za programem.",
-      "E_UNEXPECTED": "Stalo se něco nečekaného."
+      "E_UNEXPECTED": "Stalo se něco nečekaného.",
+      "E_NOTE": "Stránka nemůže přečíst svůj záznam o dřívějších instalacích v tomto prohlížeči. Pokud jste tady žádnou instalaci nezačali, povolte stránce ukládat data a načtěte ji znovu. Pokud ano, další nezačínejte, ani v jiném prohlížeči."
     },
     "address": {
       "title": "OpenDot běží, ale Home Assistant ho možná nenajde",
@@ -374,7 +375,9 @@
       "missed": "Stránka se s Echem při jeho zapnutí nespojila.",
       "earlier": "V tomto prohlížeči už nějaká instalace začala do Echa zapisovat.",
       "address": "Echo používá jinou síťovou adresu, než se čekalo.",
-      "return": "Stránka nemohla ověřit, že se Echo po poslední kontrole vrátilo k běžnému systému."
+      "return": "Stránka nemohla ověřit, že se Echo po poslední kontrole vrátilo k běžnému systému.",
+      "before": "Echo nedokončilo krok, který je potřeba před zápisem.",
+      "device": "Ozvalo se jiné Echo, nebo tohle není ve stavu, který stránka čekala."
     },
     "clean": {
       "state": "Stránka ještě nezačala OpenDot do Echa zapisovat.",
@@ -394,9 +397,10 @@
       "state": "OpenDot je v Echu zapsaný. Tahle verze stránky neumí poslední kontrolu zopakovat ani vrátit původní software."
     },
     "finished": {
-      "title": "Tenhle prohlížeč už OpenDot nainstaloval",
-      "text": "Z tohoto prohlížeče už se OpenDot do Echa zapsal.",
-      "state": "Tahle verze stránky neumí ze stejného prohlížeče nainstalovat další Echo ani vrátit původní software."
+      "title": "Z tohoto prohlížeče už se OpenDot zapsal",
+      "text": "Z tohoto prohlížeče se OpenDot do nějakého Echa zapsal. Stránka neví, jestli se spustil a jestli poslední kontrola doběhla.",
+      "state": "Tahle verze stránky neumí ze stejného prohlížeče nainstalovat další Echo ani vrátit původní software.",
+      "open": "Jestli tehdy instalace skončila předčasně, nechte kabely toho Echa tak, jak jsou, a nezačínejte ji znovu, ani v jiném prohlížeči."
     }
   },
   "error": {
@@ -515,7 +519,7 @@
       "button": "Spustit odpočet"
     },
     "count": {
-      "title": "Zapojte, až zazní TEĎ",
+      "title": "Zapojte, až se ukáže TEĎ",
       "text": "Mějte adaptér připravený.",
       "now": "TEĎ"
     },
@@ -637,10 +641,10 @@
       "title": "Stránka je otevřená v jiné záložce",
       "text": "Pokračujte v té druhé záložce. Nebo ji zavřete a načtěte tuto stránku znovu."
     },
-    "begin": "Potřebujete datový USB kabel připájený uvnitř Echa. Instalace trvá asi hodinu a půl. Na výzvu obrazovky odpojíte napájení, nejméně čtyřikrát. Po prvním zapnutí má každé další jen jeden pokus. USB kabel zůstane připojený.",
+    "begin": "Potřebujete datový USB kabel připájený uvnitř Echa. Instalace trvá asi hodinu a půl. Na výzvu obrazovky odpojíte napájení, nejméně čtyřikrát. Po prvním zapnutí má každé další jen jeden pokus. USB kabel zůstane připojený. Tahle verze stránky původní software vrátit neumí.",
     "waiting": "Zůstaňte u počítače. Echo se při kontrole restartuje a prohlížeč se může znovu zeptat na povolení.",
     "once": {
-      "clean": "Tohle zapnutí má jen jeden pokus. Když stránka Echo nezachytí, instalace skončí a začnete znovu od začátku. Do Echa se zatím nic nezapsalo.",
+      "clean": "Tohle zapnutí má jen jeden pokus. Když stránka Echo nezachytí, instalace skončí a začnete znovu od začátku. Stránka ještě nezačala OpenDot do Echa zapisovat.",
       "written": "Tohle zapnutí má jen jeden pokus. Když stránka Echo nezachytí, instalace tady skončí. OpenDot pak bude zapsaný jen zčásti a tahle stránka zatím neumí pokračovat ani vrátit původní software."
     },
     "backup": {
@@ -655,18 +659,21 @@
         "text": "Stránka dvakrát přečte software Echa. Potom zálohu uložíte a uložený soubor ukážete. Teprve pak stránka nahradí původní software OpenDotem. Dokud vás obrazovka nevyzve, nic neodpojujte.",
         "confirm": "Vytvořit zálohu"
       }
+    },
+    "why": {
+      "backed-up": "Uložený soubor se zálohou je celý a shoduje se s kopií, kterou stránka vytvořila."
     }
   },
   "allow": {
     "title": "Povolte Echo ještě jednou",
-    "text": "V Echu teď běží program, který tato stránka poslala, a prohlížeč ho vidí jako nové zařízení. Proto se ptá znovu.",
-    "installed": "V Echu teď běží OpenDot a prohlížeč ho vidí jako nové zařízení. Proto se ptá znovu. Echo se při poslední kontrole restartuje, takže se to může opakovat.",
-    "how": "Stiskněte tlačítko. V malém okně vyberte jediný řádek a potvrďte ho. Nespěchejte, tentokrát nezmizí.",
+    "text": "Stránka Echo zatím nevidí. Většinou jen prohlížeč potřebuje vaše povolení znovu, protože se Echo po tomto kroku hlásí jako nové zařízení.",
+    "installed": "Stránka Echo zatím nevidí. Teď by se v něm měl spouštět OpenDot. Prohlížeč ho vidí jako nové zařízení a může znovu potřebovat vaše povolení. Echo se při poslední kontrole restartuje, takže se to může opakovat.",
+    "how": "Stiskněte tlačítko. Pokud malé okno ukáže řádek, vyberte ho a potvrďte. Nespěchejte. Pokud okno zůstane prázdné, zavřete ho a všechno nechte zapojené: v Echu se možná spustil jiný software, než stránka čekala. Stránka pak tento krok sama ukončí, nejpozději za 10 minut.",
     "button": "Otevřít okno"
   },
   "save": {
     "title": "Uložte si zálohu",
-    "text": "Kopie původního softwaru je hotová a zkontrolovaná. Uložte soubor tam, kde bude v bezpečí, nejlépe na jiný disk. Bez něj není cesta zpět.",
+    "text": "Kopie původního softwaru je hotová a zkontrolovaná. Uložte soubor tam, kde bude v bezpečí, nejlépe na jiný disk. Bez něj se původní software už nikdy nevrátí. Tahle verze stránky ho zatím zpátky zapsat neumí.",
     "secret": "Soubor obsahuje klíče pro přístup k vaší Wi-Fi a k Echu. Nikomu ho nedávejte.",
     "button": "Uložit soubor"
   },
@@ -675,7 +682,7 @@
     "text": "Stránka uložený soubor přečte a porovná ho s kopií, kterou vytvořila. Počkejte, až ho prohlížeč celý uloží, a potom ho tady vyberte. Nikam se neposílá.",
     "button": "Vybrat uložený soubor",
     "again": "Uložit soubor znovu",
-    "next": "Když soubor souhlasí, instalace hned začne: stránka nahradí původní software OpenDotem a Alexa zmizí.",
+    "next": "Když soubor souhlasí, instalace hned začne: stránka nahradí původní software OpenDotem a Alexa zmizí. Tahle verze stránky to neumí vrátit.",
     "wrong": "Tohle není záloha, kterou stránka uložila, nebo soubor není celý. Vyberte soubor znovu, nebo ho znovu uložte."
   }
 }

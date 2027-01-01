@@ -230,7 +230,9 @@ export interface Setup {
 }
 
 export const openGate = async ({ rules, record, vault, download, opened }: Setup) => {
-  let phase = phaseOf(await record.read().catch(() => ''))
+  const kept = await record.read().catch(() => '')
+  const readable = kept === null || PHASES.some((name) => name === kept)
+  let phase = phaseOf(kept)
   let present = blank(0)
   let safe: Safe | null = null
   let source: Reading | null = null
@@ -629,6 +631,8 @@ export const openGate = async ({ rules, record, vault, download, opened }: Setup
 
   const session = {
     phase: (): Phase => phase,
+    readable: (): boolean => readable,
+    begun: (): boolean => noting || phase === 'writing' || phase === 'written',
 
     connect: async (od: Echo, notFromFlash = false): Promise<void> => {
       disconnected()
@@ -859,7 +863,7 @@ export const openGate = async ({ rules, record, vault, download, opened }: Setup
           granted = null
           await intact(own, own.stamp)
           const outcome = await command(valid, od, boot, ['access', 'check'], onLine)
-          if (outcome.lines.some((line) => line.startsWith(`${SAYS}REFUSED: userdata`))) {
+          if (outcome.lines.some((line) => line.startsWith(`${SAYS}REFUSED: userdata already holds `))) {
             throw new Stop('E_FLASHSTATE', 'An earlier installation left its settings on this Echo, so the backup is not one of the original state.')
           }
           passed(outcome, [UNTOUCHED], 'E_FLASH', 'The settings on the Echo could not be checked, so nothing is written.')

@@ -4,7 +4,7 @@ import { describe, expect, test } from 'vitest'
 import { givenLanguage } from '../../src/host/fragment'
 import { languages, pickLanguage, plural, translate, type Tree } from '../../src/ui/lang/index'
 import { passwordError, ssidError } from '../../src/ui/simple/form'
-import { announced, CODES, codeKey, FAULTS, KIND, outcome, PART, endView, PHASE, POINT_TEXT, QUESTIONS, refusedKey, STAGES, stopView, WEB_QUESTIONS, WHY, workTitle } from '../../src/ui/simple/keys'
+import { announced, CODES, codeKey, FAULTS, KIND, outcome, PART, endView, PHASE, POINT_TEXT, QUESTIONS, refusedKey, STAGES, stopView, WEB_QUESTIONS, WEB_WHY, WHY, workTitle } from '../../src/ui/simple/keys'
 import type { Simple } from '../../src/core/backend'
 
 const source = fileURLToPath(new URL('../../src', import.meta.url))
@@ -202,6 +202,13 @@ describe('the end of an installation in the page', () => {
     expect(endView(problem('E_BL2'), false)).toMatchObject({ reason: 'ended.reason.missed', state: 'ended.clean.state', again: true })
     expect(endView(problem('E_BACKUP', ['boot_a']), false)).toMatchObject({ reason: 'stopped.uncertain.text', again: true })
     expect(endView(problem('E_DEVICE', ['misc']), false)).toMatchObject({ reason: 'stopped.differs', again: false })
+  })
+
+  test('no text tells more than the page knows', () => {
+    expect(endView(problem('E_FLASH'), false).reason).toBe('ended.reason.before')
+    expect(endView(problem('E_FLASH'), true).reason).toBe('stopped.codes.E_FLASH')
+    expect(endView(problem('E_INSTALLED'), true).steps).toEqual(['ended.finished.open', 'ended.written.backup'])
+    expect(WEB_WHY['backed-up']).not.toBe(WHY['backed-up'])
   })
 
   test('the key stays at hand once OpenDot has answered', () => {

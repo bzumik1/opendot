@@ -76,6 +76,7 @@ export const webRig = (unit: Unit, { way = 'countin', serialNumber = true, note 
 
   const person = { presses: true, plugs: true, cuts: true, allows: true, seen: [] as string[] }
   let handled = ''
+  let tried = false
   let turn = 0
 
   const byHand = (contact: Contact): boolean => {
@@ -108,7 +109,9 @@ export const webRig = (unit: Unit, { way = 'countin', serialNumber = true, note 
 
   const attend = (): boolean => {
     const { plug, web } = simple()
-    if (web?.allow && person.allows) {
+    if (!web?.allow) tried = false
+    if (web?.allow && person.allows && (!tried || world.shows(web.allow))) {
+      tried = true
       void go({ go: 'allow' })
       return true
     }

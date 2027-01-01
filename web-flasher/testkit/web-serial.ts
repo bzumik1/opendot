@@ -112,7 +112,8 @@ export const mockSerial = (model: SerialModel, loader: typeof bl2Loader): MockSe
     const device = make()
     present = device
     last = device
-    if (granted) after(0, () => present === device && fire('connect', device))
+    const told = model.browser === 'firefox' || calls.getPorts + calls.requests > 0
+    if (granted && told) after(0, () => present === device && fire('connect', device))
     after(window, () => {
       if (present === device && !device.greeted) unplug()
     })

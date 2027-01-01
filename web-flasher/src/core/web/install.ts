@@ -45,7 +45,13 @@ const write = async (run: Run, part: WorkPart, wanted: string[], work: (onLine: 
   run.view.written = true
   run.view.writing = true
   run.view.work(part)
-  passed(await work(() => run.view.work(part)), wanted)
+  try {
+    passed(await work(() => run.view.work(part)), wanted)
+  } catch (error) {
+    run.view.written = run.get('session').begun()
+    run.view.writing = run.view.written
+    throw error
+  }
   run.view.writing = false
   run.view.work(part)
 }
