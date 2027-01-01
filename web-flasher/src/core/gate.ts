@@ -707,7 +707,8 @@ export const openGate = async ({ rules, record, vault, download, opened }: Setup
         const backup = await pieces(held)
         const identity = await identify(rules, backup)
         if (!known(identity)) throw new Unsupported(identity.checks.filter((check) => !check.ok).map((check) => check.id))
-        const { volumes, idmePeb } = await wayBack(backup, identity)
+        const { volumes, idmePeb, recorded } = await wayBack(backup, identity)
+        if (recorded) throw new Unsupported(['opendot'])
         return { fingerprint: identity.fingerprint, volumes, idmePeb }
       })
       present = { ...present, fingerprint: found.fingerprint }

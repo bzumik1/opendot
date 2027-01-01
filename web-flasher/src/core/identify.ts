@@ -3,6 +3,7 @@ import { concat, crcRaw, equal, hasher, hex, padded, sha, utf8, view, type Bytes
 import { antiRollback } from './fdt'
 import type { Manifest } from './journal'
 import { plan, type Plan } from './plan'
+import { decodeRecord } from './record'
 import { Stop } from './stop'
 import { pebOf, readVolume, scanUbi, type RawSource, type UbiMap } from './ubi'
 
@@ -46,6 +47,7 @@ export interface Identity {
 export interface WayBack {
   volumes: Record<string, string>
   idmePeb: number
+  recorded: boolean
 }
 
 export const known = ({ checks }: Identity): boolean => checks.length > 0 && checks.every((check) => check.ok)
@@ -370,8 +372,16 @@ export const wayBack = async (given: VerifiedBackup, identity: Identity): Promis
     }
     const idmePeb = pebOf(map, IDME_VOLUME, 0) as number
     const volumes: Record<string, string> = {}
-    for (const name of plan.writable) volumes[name] = (await readVolume(source, map, name)).sha256
-    return { volumes, idmePeb }
+    const records = new Uint8Array(2 * plan.limits.leb)
+    let filled = 0
+    const keep = async (data: Uint8Array): Promise<void> => {
+      const part = data.subarray(0, records.length - filled)
+      records.set(part, filled)
+      filled += part.length
+    }
+    for (const name of plan.writable) volumes[name] = (await readVolume(source, map, name, name === 'cache' ? keep : undefined)).sha256
+    const recorded = [0, plan.limits.leb].some((at) => decodeRecord(records.subarray(at)) !== null)
+    return { volumes, idmePeb, recorded }
   } catch (error) {
     if (error instanceof Stop) throw error
     throw new Stop('E_BASELINE', `This Echo cannot be brought back with this kit, so nothing is written: ${(error as Error).message}.`)

@@ -305,7 +305,7 @@
   "stopped": {
     "title": "The installation stopped",
     "back": "The return of the original software stopped",
-    "differs": "This Echo has different software than the one OpenDot was tested with.",
+    "differs": "The software of this Echo is not the one OpenDot was tested with, or a part of it could not be read.",
     "unchanged": "Nothing was changed.",
     "uncertain": {
       "text": "A part of the memory of the Echo is damaged or stored twice, and it is not certain which version is valid. This backup cannot be used.",
@@ -376,7 +376,7 @@
     "title": "The installation has ended early",
     "reason": {
       "missed": "The page did not reach the Echo while it was starting.",
-      "earlier": "In this browser an earlier installation had already reached the part that writes to an Echo.",
+      "earlier": "In this browser an installation had already reached the part that writes to an Echo.",
       "address": "The Echo is using a different network address than expected.",
       "return": "The page could not confirm that the Echo returned to its normal system after the last check.",
       "before": "The Echo could not finish a step that comes before the writing.",
@@ -386,6 +386,7 @@
       "data": "Some data is not what the page expected.",
       "tab": "This tab may not work with the Echo any more. Another tab may have taken over.",
       "leftover": "Files of an earlier installation are already on this Echo.",
+      "present": "OpenDot was already written to this Echo, completely or in part.",
       "report": "The report of the Echo is not the one that the page expected."
     },
     "clean": {
@@ -640,7 +641,7 @@
       },
       "other": {
         "q": "OpenDot cannot be installed on this Echo",
-        "a": "OpenDot was not tested with the software of this Echo, or files of an earlier installation are on it. Follow the steps on the screen. Keep the backup."
+        "a": "OpenDot was not tested with the software of this Echo, a part of it could not be read, or files of an earlier installation are on it. Follow the steps on the screen. If you have already saved a backup file, keep it."
       },
       "unverified": {
         "q": "What if the start of OpenDot could not be verified?",
@@ -679,14 +680,14 @@
     "title": "Allow the Echo once more",
     "text": "The page cannot see the Echo yet. The browser may need your permission again, because the Echo shows up as a new device after this step.",
     "installed": "The page cannot see the Echo yet. OpenDot should be starting on it now. The browser sees it as a new device and may need your permission again. The Echo restarts during the last check, so this can come more than once.",
-    "how": "Press the button. If the small window shows a line, choose it and confirm it. Take your time. If the window stays empty, close it and leave everything connected: the Echo may have started other software than the page expected.",
+    "how": "Press the button. If the small window shows a line, choose it and confirm it. Take your time. If the window stays empty, close it and leave everything connected. The Echo may need more time, so press the button again after a minute. If the window is still empty then, the Echo may have started other software than the page expected.",
     "button": "Open the window",
-    "end": "The page then ends this step by itself, after 10 minutes at the latest.",
+    "end": "If the Echo does not show up, the page ends the installation by itself, after 10 minutes at the latest.",
     "endInstalled": "The page then ends this step by itself, after 25 minutes at the latest."
   },
   "save": {
     "title": "Save the backup",
-    "text": "The copy of the original software is complete and checked. Save the file where it stays safe, best on another disk. Without it the original software can never come back. This version of the page cannot write it back yet.",
+    "text": "The copy of the software that is in this Echo now is complete and checked. Save the file where it stays safe, best on another disk. Without it this software can never come back. This version of the page cannot write it back yet.",
     "secret": "The file contains keys that give access to your Wi-Fi and Echo. Do not share it.",
     "button": "Save the file"
   },

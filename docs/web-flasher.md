@@ -302,9 +302,11 @@ Before the Echo has accepted the way back, a missed start that the program notic
 
 The simple installer checks the backup against the software tested with OpenDot. It checks the partition table, matching BL2 copies and their version, `tee`, `scp`, `mcupm`, the U-Boot kind, anti-rollback version 2 in both copies, `misc`, both volume tables and a complete identity volume with a network address.
 
+An Echo with an OpenDot slot record in `cache` is refused too, because its backup would not hold the original software. The page does this before it offers the backup file. The companion does it after the second copy is made, when it checks the factory state.
+
 UBI can keep two copies of one logical block. A damaged erase header can hide the newer copy from one of the two scans. The installer checks that the scans agree on the volume table, the seven volumes saved for recovery and the volumes used to identify the Echo. Within that set, two copies of the same block with the same sequence number are ambiguous in either order. The simple installer checks for ambiguity before it saves the Echo's identity.
 
-- **Simple installation.** If the choice is uncertain, let the Echo start normally once, then choose "Try again". This makes a new backup. Earlier dumps stay on disk, so allow space for each retry. An unreadable block in a volume used for identification or two different volume tables can instead give "This Echo has different software" (`E_DEVICE`).
+- **Simple installation.** If the choice is uncertain, let the Echo start normally once, then choose "Try again". This makes a new backup. Earlier dumps stay on disk, so allow space for each retry. An unreadable block in a volume used for identification or two different volume tables can instead give "The software of this Echo is not the one OpenDot was tested with, or a part of it could not be read" (`E_DEVICE`).
 - **Expert mode.** If the scans disagree, the installer stops before attaching UBI with `E_UNCERTAIN`. Start again in a new session folder. If both erase headers are valid and the sequence numbers match, the initial scan stops earlier with `E_BASELINE`.
 
 The two-scan comparison excludes `userdata`, and it covers `persist` only after a missed start. After attaching UBI, expert mode compares all volumes with the backup before the first installation write. The simple installer compares the seven recovery volumes and checks `userdata` for existing software with `access check`, which only reads. An unfinished `techo5-linux.new` directory stops it and stays where it is.
@@ -366,6 +368,7 @@ Known gaps. While one of them is listed here, a unit test refuses any key in `re
 - **Old kit image.** The flasher image in `flasherFits` does not know `opendot-flash access check`. The installation stops before it writes, but only after the whole backup and with a text about a failed write. The old image hash and the old script hash in `flashTools` go away together with the new image.
 - **Second write.** The helper on the Echo (`od1.sh`) recognises a running write only by the small script around `opendot-flash`. If that script alone dies, the write goes on, but the helper calls the command lost. Once the program has taken the log, the Echo accepts another write at the same time.
 - **Commands on the Echo.** No test compares the commands that the page and the companion use on the Echo with what the installer system has. The simple installation of the companion asks for the kernel log with `dmesg`, and the system only has `busybox dmesg`. It therefore stops before the first write and says that the watchdog is not armed. It also looks only for a line that the system writes even when the watchdog did not open; the page looks for the line of the opened watchdog too.
+- **Older backup.** The way back in expert mode checks that it is the same Echo, but not whether newer software is on it by then. The older backup would overwrite it, and the page does not say so before the confirmation.
 
 #### Before the page gets a public address
 

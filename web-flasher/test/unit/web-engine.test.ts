@@ -147,6 +147,16 @@ describe('the forms on the way', () => {
     expect(r.unit.commands).toEqual([])
   })
 
+  test('a storage that stopped before the saved file is shown ends the installation', async () => {
+    const r = rigWith()
+    await r.toSecond()
+    await r.act({ go: 'save' })
+    r.breakStorage()
+    expect(await codeOf(r.show())).not.toBe('passed')
+    expect(r.simple()).toMatchObject({ screen: 'stopped', web: { written: false } })
+    expect(r.unit.commands).toEqual([])
+  })
+
   test('closing the page ends the waiting', async () => {
     const r = rigWith()
     r.person.cuts = false

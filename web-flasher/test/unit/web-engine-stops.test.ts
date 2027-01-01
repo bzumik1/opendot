@@ -297,10 +297,90 @@ describe('an installer system that is not the known one', () => {
     expect(unit.commands).toEqual([])
   })
 
+  test('the flash is not even read when the answer about the watchdog stays damaged', async () => {
+    const asked: string[] = []
+    const { unit } = await stops((soft) => {
+      soft.faults.count = (wanted, count) => {
+        asked.push(wanted)
+        return wanted === 'watchdog not fed' ? '' : `${count}`
+      }
+    }, 'E_HASH', 'retry')
+    expect(unit.commands).toEqual([])
+    expect(asked.filter((wanted) => wanted === 'watchdog not fed').length).toBeGreaterThan(1)
+  })
+
+  test('one damaged answer about the watchdog is asked for again', async () => {
+    const unit = softUnit(echo)
+    const r = webRig(unit)
+    let damaged = 0
+    unit.faults.count = (wanted, count) => (wanted === 'watchdog not fed' && damaged++ === 0 ? '' : `${count}`)
+    await r.toSecond()
+    expect(r.simple()).toMatchObject({ screen: 'second', problem: null })
+    expect(damaged).toBeGreaterThan(1)
+    await r.client.close()
+  })
+
   test('without its write guard the flash is not even read', async () => {
     const { unit } = await stops((soft) => (soft.faults.flags = '0x800'), 'E_DEVICE', 'help')
     expect(unit.commands).toEqual([])
   })
+})
+
+test.each(['reading', 'stored-copy', 'saved-file'])('a cable lost during the step %s leaves the end on the screen', async (part) => {
+  const unit = softUnit(echo)
+  const r = webRig(unit)
+  let cut = false
+  r.client.subscribe(() => {
+    const { work } = r.simple()
+    if (cut || work?.part !== part || work.done === 0) return
+    cut = true
+    queueMicrotask(() => r.world.cut())
+  })
+  expect(await codeOf(r.install())).toBe('E_LINK')
+  await new Promise((resolve) => setTimeout(resolve, 500))
+  expect(r.simple()).toMatchObject({ screen: 'stopped', work: null, problem: { code: 'E_LINK' } })
+  await promised(r)
+})
+
+test('a cable lost while the note of the writing is stored counts as written, and nothing is sent', async () => {
+  const unit = softUnit(echo)
+  const r = webRig(unit)
+  let store = (): void => {}
+  r.storing.before = (phase) => {
+    if (phase !== 'writing') return Promise.resolve()
+    r.world.cut()
+    return new Promise((resolve) => (store = resolve))
+  }
+  expect(await codeOf(r.install())).toBe('E_LINK')
+  expect(r.simple()).toMatchObject({ screen: 'stopped', web: { written: true, installed: false } })
+  store()
+  await new Promise((resolve) => setTimeout(resolve, 50))
+  expect(r.record.text).toBe('writing')
+  expect(unit.commands.some((command) => WRITES.test(command))).toBe(false)
+  await promised(r)
+})
+
+test('OpenDot is not called installed when the note of it cannot be stored', async () => {
+  const unit = softUnit(echo)
+  const r = webRig(unit)
+  r.storing.before = async (phase) => {
+    if (phase === 'written') throw new Error('full')
+  }
+  expect(await codeOf(r.install())).toBe('E_DISK')
+  expect(r.record.text).toBe('writing')
+  expect(r.simple()).toMatchObject({ screen: 'stopped', web: { written: true, installed: false } })
+  await promised(r)
+})
+
+test('an Echo that already holds a part of OpenDot gets no backup called its own software', async () => {
+  const unit = softUnit(knownEcho({ records: [0] }))
+  const r = webRig(unit)
+  expect(await codeOf(r.toSecond())).toBe('E_DEVICE')
+  const { problem, web } = r.simple()
+  expect(problem?.checks).toEqual(['opendot'])
+  expect(r.saved).toEqual([])
+  expect(unit.commands).toEqual([])
+  expect(endView(problem as NonNullable<typeof problem>, web as NonNullable<typeof web>)).toMatchObject({ reason: 'ended.reason.present', again: false })
 })
 
 test('a dry run that chooses the other slot keeps the loaders as they are', async () => {

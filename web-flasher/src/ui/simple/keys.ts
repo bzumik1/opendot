@@ -210,10 +210,11 @@ const OWN: Record<string, Key> = {
   E_TAB: 'ended.reason.tab',
 }
 
-const LEFTOVER = 'userdata'
+const EARLIER: Record<string, Key> = { userdata: 'ended.reason.leftover', opendot: 'ended.reason.present' }
 
 const reasonOf = ({ code, checks }: NonNullable<Simple['problem']>, written: boolean): Key => {
-  if (checks.length === 1 && checks[0] === LEFTOVER) return 'ended.reason.leftover'
+  const earlier = checks.length === 1 ? EARLIER[checks[0] as string] : undefined
+  if (earlier) return earlier
   if (checks.length > 0) return code === 'E_BACKUP' ? 'stopped.uncertain.text' : 'stopped.differs'
   if (code === 'E_SESSION' && written) return 'ended.reason.earlier'
   return (written ? undefined : CLEAN[code]) ?? OWN[code] ?? codeKey(code)
@@ -239,11 +240,14 @@ export const endView = (problem: NonNullable<Simple['problem']>, { written, inst
     title: 'ended.title',
     reason: reasonOf(problem, written),
     state: 'ended.clean.state',
-    steps: unfit ? ['ended.clean.earlier', 'ended.clean.power', 'ended.clean.unfit'] : ['ended.clean.power', 'ended.clean.again'],
+    steps: [
+      ...(unfit || problem.code === 'E_FLASHSTATE' ? ['ended.clean.earlier' as const] : []), 'ended.clean.power',
+      unfit ? 'ended.clean.unfit' : 'ended.clean.again',
+    ],
     entry: unfit ? 'other' : 'stop',
     again: !unfit,
     key: false,
-    report: problem.checks.some((check) => check !== LEFTOVER),
+    report: problem.checks.some((check) => !EARLIER[check]),
   }
 }
 

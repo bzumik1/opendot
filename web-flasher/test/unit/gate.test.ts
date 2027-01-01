@@ -299,6 +299,13 @@ describe('the working copy', () => {
     expect(flashed(r.soft)).toEqual([])
   })
 
+  test.each([[[0, 1]], [[0]], [[1]]])('of an Echo with an OpenDot slot record in the copies %j stops before the backup is offered', async (records) => {
+    const r = await rig({ echo: knownEcho({ records }) })
+    const copied = await copying(r)
+    await expect(r.session.recognise(copied)).rejects.toMatchObject({ code: 'E_DEVICE', checks: ['opendot'] })
+    expect(flashed(r.soft)).toEqual([])
+  })
+
   test('from which no way back can be made is refused', async () => {
     const r = await rig({ echo: knownEcho({ second: true }) })
     const copied = await copying(r)

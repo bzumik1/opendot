@@ -310,7 +310,7 @@ for (const [code, t] of [
     const buttons = page.locator('main button')
     for (const stop of [...Object.keys(t.stopped.codes).filter((key) => key.startsWith('E_')), 'E_ADDRESS', 'E_RETURN', 'E_INSTALLED', 'E_TOOL', 'E_DRYRUN', 'E_NEVER_SEEN']) {
       for (const [written, installed] of stop === 'E_INSTALLED' ? [[true, false]] : [[false, false], [true, false], [true, true]]) {
-        for (const checks of [[], ['misc'], ['userdata']]) {
+        for (const checks of [[], ['misc'], ['userdata'], ['opendot']]) {
           const at = `${stop} ${written} ${installed} ${checks.join()}`
           await page.evaluate(() => (window as unknown as { stopAt: (...values: unknown[]) => void }).stopAt('E_UNEXPECTED', [], false, false))
           await run(page, 50)

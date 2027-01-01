@@ -2,6 +2,7 @@ import { expectedParts, partPath } from '../src/core/backup'
 import { concat, crcRaw, padded, sha, utf8, view, type Bytes } from '../src/core/bytes'
 import type { Manifest } from '../src/core/journal'
 import { LEB, plan, type Plan } from '../src/core/plan'
+import { encodeRecord } from '../src/core/record'
 import { RAW_PEB } from '../src/core/ubi'
 import { be, uboot } from '../test/unit/fit'
 import { idOf, LAYOUT, peb, toRaw, volumeTable } from '../test/unit/ubi-image'
@@ -21,6 +22,7 @@ export interface Options {
   system?: number
   second?: boolean
   version?: number
+  records?: number[]
 }
 
 interface Copy {
@@ -61,6 +63,9 @@ const content = (address: string, system: number, version: number): [string, num
   ]
 }
 
+const recordAt = (lnum: number): [string, number, Uint8Array] =>
+  ['cache', lnum, encodeRecord({ seq: 4, active: 'b', flags: 7, maxFail: 3, buildA: '0123456789abcdef', buildB: 'fedcba9876543210' })]
+
 const flashBlock = ({ volume, lnum, data, sqnum, torn }: Copy): Uint8Array => {
   const out = peb(7, { volume: volume === 'layout' ? LAYOUT : idOf(volume), lnum, sqnum, data })
   out.copyWithin(2048, 64, 128)
@@ -81,11 +86,11 @@ const volumeData = (copies: Copy[], name: string): Bytes => {
 
 const volumeSha = (copies: Copy[], name: string): string => sha(volumeData(copies, name))
 
-export const knownEcho = ({ address = '020000000001', system = 0x63, second = false, version = 2 }: Options = {}): KnownEcho => {
+export const knownEcho = ({ address = '020000000001', system = 0x63, second = false, version = 2, records = [] }: Options = {}): KnownEcho => {
   const copies: Copy[] = [
     { volume: 'layout', lnum: 0, data: volumeTable(), sqnum: 1n },
     { volume: 'layout', lnum: 1, data: volumeTable(), sqnum: 2n },
-    ...content(address, system, version).map(([volume, lnum, data], i) => ({ volume, lnum: Math.min(lnum, lebsOf(volume) - 1), data, sqnum: BigInt(100 + i) })),
+    ...[...content(address, system, version).filter(([name]) => name !== 'cache' || records.length === 0), ...records.map(recordAt)].map(([volume, lnum, data], i) => ({ volume, lnum: Math.min(lnum, lebsOf(volume) - 1), data, sqnum: BigInt(100 + i) })),
   ]
   const blocks = second
     ? [...copies, { ...(copies.find((copy) => copy.volume === 'boot_a') as Copy), sqnum: 1000n, torn: true }]

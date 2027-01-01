@@ -190,7 +190,7 @@ describe('the end of an installation in the page', () => {
   test('every code says what happened and what to do, in both languages', () => {
     for (const code of [...Object.keys(CODES), 'E_ADDRESS', 'E_RETURN', 'E_INSTALLED', 'E_NEVER_SEEN']) {
       for (const at of [CLEAN, WRITING, INSTALLED]) {
-        for (const checks of [[], ['misc'], ['userdata']]) {
+        for (const checks of [[], ['misc'], ['userdata'], ['opendot']]) {
           const { title, reason, state, steps } = endView(problem(code, checks), at)
           for (const key of [title, reason, state, ...steps]) {
             for (const name of Object.keys(languages)) expect(translate(name, key), `${name} ${key}`).not.toBe(key)
@@ -233,6 +233,11 @@ describe('the end of an installation in the page', () => {
     expect(left).toMatchObject({ reason: 'ended.reason.leftover', report: false, again: false, entry: 'other' })
     expect(endView(problem('E_DEVICE', ['misc']), CLEAN)).toMatchObject({ reason: 'stopped.differs', report: true })
     expect(left.steps[0]).toBe('ended.clean.earlier')
+    const present = endView(problem('E_DEVICE', ['opendot']), CLEAN)
+    expect(present).toMatchObject({ reason: 'ended.reason.present', report: false, again: false, entry: 'other' })
+    expect(present.steps[0]).toBe('ended.clean.earlier')
+    expect(endView(problem('E_FLASHSTATE'), CLEAN).steps).toEqual(['ended.clean.earlier', 'ended.clean.power', 'ended.clean.again'])
+    expect(endView(problem('E_BL2'), CLEAN).steps).toEqual(['ended.clean.power', 'ended.clean.again'])
   })
 
   test('the limits in the texts are the ones of the program', () => {

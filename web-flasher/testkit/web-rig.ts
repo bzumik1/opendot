@@ -54,14 +54,20 @@ export const webRig = (unit: Unit, { way = 'countin', serialNumber = true, note 
   const shelf = kept?.shelf ?? fakeShelf()
   const saved: Blob[] = []
   const record = kept?.record ?? { text: note as string | null }
+  let keeping: ReturnType<typeof channelTo> | null = null
+  const storing = { before: async (_phase: string): Promise<void> => {} }
   const env = { navigator: { locks: { request: async (_name: string, _options: unknown, run: (lock: object) => Promise<void> | void) => run({}) } } }
   const session = () => openSession(env, {
     rules,
     download: (file) => void saved.push(file),
-    record: { read: async () => record.text, write: async (phase) => void (record.text = phase) },
+    record: { read: async () => record.text, write: async (phase) => {
+      await storing.before(phase)
+      record.text = phase
+    } },
     vault: () => openVault(() => {
       const view = shelf.view()
-      return channelTo(keeper(view, rules), view.release)
+      keeping = channelTo(keeper(view, rules), view.release)
+      return keeping
     }),
   })
   const client: WebClient = openWeb({
@@ -176,7 +182,9 @@ export const webRig = (unit: Unit, { way = 'countin', serialNumber = true, note 
     await show()
   }
 
-  return { unit, world, clock, client, simple, go, act, drive, person, saved, record, shelf, toSecond, show, install, rules }
+  const breakStorage = (): void => keeping?.onerror?.({})
+
+  return { unit, world, clock, client, simple, go, act, drive, person, saved, record, storing, breakStorage, shelf, toSecond, show, install, rules }
 }
 
 export type WebRig = ReturnType<typeof webRig>

@@ -70,16 +70,23 @@ export class View {
     this.show({ details: [...this.simple.details, line].slice(-DETAILS) })
   }
 
+  private get ended(): boolean {
+    return this.simple.screen === 'stopped'
+  }
+
   rest(phase: Resting, problem: Simple['problem'] = null): void {
+    if (this.ended) return
     const file = phase === 'second' ? this.file : null
     this.show({ screen: SCREENS[phase], plug: null, work: null, problem, web: { ...this.blank(), file } })
   }
 
   plug(plug: NonNullable<Simple['plug']>, contact: Contact | null = null): void {
+    if (this.ended) return
     this.show({ screen: 'plug', plug, work: null, problem: null, web: { ...this.blank(), contact } })
   }
 
   work(part: WorkPart, done = 0, total = 0): void {
+    if (this.ended) return
     const stage = stageOf(this.phase)
     const at = Math.max(overall(this.phase, done, total), this.bar.stage === stage ? this.bar.at : 0)
     this.bar = { stage, at }
