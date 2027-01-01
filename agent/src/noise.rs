@@ -1,4 +1,7 @@
-use crate::api::Mac;
+use crate::{
+    api::Mac,
+    wiped::{Wiped, with_clean_stack},
+};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use snow::{HandshakeState, TransportState};
 use std::{
@@ -366,13 +369,10 @@ impl<'a> Session<'a> {
             return Err(invalid("message too large"));
         }
         let length = payload.len() as u16;
-        let mut plain = Vec::with_capacity(DATA_HEADER_LEN + payload.len());
-        plain.extend_from_slice(&kind.to_be_bytes());
-        plain.extend_from_slice(&length.to_be_bytes());
-        plain.extend_from_slice(payload);
-        let mut sealed = vec![0u8; plain.len() + TAG_LEN];
-        let written = transport
-            .write_message(&plain, &mut sealed)
+        let plain = [&kind.to_be_bytes()[..], &length.to_be_bytes(), payload].concat();
+        let plain = Wiped::new(plain);
+        let mut sealed = Wiped::new(vec![0u8; plain.len() + TAG_LEN]);
+        let written = with_clean_stack(|| transport.write_message(&plain, sealed.as_mut()))
             .map_err(|_| invalid("cannot encrypt a message"))?;
         Ok(encode_frame(&sealed[..written]))
     }

@@ -28,7 +28,7 @@ cp "$here/../led-probe/probe.c" "$tree/lib/led-probe.c"
 cp "$here/../led-probe/bus.c" "$tree/lib/led-bus.c"
 sed -n '/^#define LP50XX_DEV_CFG0/,/^static int lp50xx_set_banks(/{ /^static int lp50xx_set_banks(/!p; }' "$tree/drivers/leds/leds-lp50xx.c" >"$tree/lib/lp.inc"
 sed -n '/^#define IS31FL3246_I2C_NAME/,/^static int is31fl3246_frame_brightness_set(/{ /^static int is31fl3246_frame_brightness_set(/!p; }' "$tree/drivers/leds/leds-is31fl3246.c" >"$tree/lib/is.inc"
-mkdir -p "$tree/root/dev" "$tree/root/sys"
+mkdir -p "$tree/root/dev" "$tree/root/proc" "$tree/root/sys"
 target=aarch64-unknown-linux-musl
 cargo build --locked --target "$target" --target-dir "$work/rust" --release -p opendot-peripherals --features ring-write --lib --bin opendot-peripherals --message-format=json >"$work/peripheral-build-$$.json"
 deps=$(python3 "$here/../improv-probe/libc-dir.py" <"$work/peripheral-build-$$.json")
@@ -64,7 +64,7 @@ docker run --rm --network=none --cap-drop ALL --security-opt=no-new-privileges \
 	grep -qx CONFIG_REGMAP=y .config
 	grep -qx CONFIG_LEDS_CLASS_MULTICOLOR=y .config
 	make -s -j4 Image
-	(cd root; printf "%s\n" dev sys init ring keys registers thermal bench-ring opendot-peripherals | cpio --quiet -o -H newc -R 0:0 > /linux/initrd)
+	(cd root; printf "%s\n" dev proc sys init ring keys registers thermal bench-ring opendot-peripherals | cpio --quiet -o -H newc -R 0:0 > /linux/initrd)
 	for panel in lp5036 is31fl3246; do
 		issi=0
 		if [ "$panel" = is31fl3246 ]; then issi=1; fi

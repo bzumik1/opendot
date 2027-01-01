@@ -1,4 +1,4 @@
-import { hex, hasher, padded, type Bytes } from './bytes'
+import { hex, hasher, padded, sha, type Bytes } from './bytes'
 import { Stop } from './stop'
 
 export interface Source {
@@ -184,15 +184,33 @@ const parseName = (name: string): { path: string; number: number } | null => {
   return numbered ? { path: `${numbered[1]}.json`, number: Number(numbered[2]) } : { path, number: 0 }
 }
 
-export const isSessionFile = (file: File): boolean => parseName(file.name)?.path === 'session.json'
+export const downloadPath = (file: File): string | undefined => parseName(file.name)?.path
 
-export const isManifestFile = (file: File): boolean => parseName(file.name)?.path === 'backup/manifest.json'
+export const isSessionFile = (file: File): boolean => downloadPath(file) === 'session.json'
+
+export const isManifestFile = (file: File): boolean => downloadPath(file) === 'backup/manifest.json'
 
 interface Kept {
   blob: Blob
   sha256: string
   confirmed: boolean
   offered: boolean
+}
+
+const PART_DIGEST_LIMIT = 5 * 1024 * 1024
+
+const downloadDigest = async (path: string, file: File): Promise<string> => {
+  const source = blobSource(file)
+  const subtle = globalThis.crypto?.subtle
+  if (!subtle || source.size === 0 || source.size > PART_DIGEST_LIMIT || !/^backup\/mtd\d+\/\d{4}$/.test(path)) {
+    return (await digestSource(source)).sha256
+  }
+  const data = await source.read(0, source.size)
+  try {
+    return hex(new Uint8Array(await subtle.digest('SHA-256', data)))
+  } catch {
+    return sha(data)
+  }
 }
 
 export class DownloadStore implements Store {
@@ -274,7 +292,7 @@ export class DownloadStore implements Store {
       const target = entry?.sha256 ?? wanted.get(path)
       let pick: { file: File; sha256: string } | null = null
       for (const { file } of group) {
-        const { sha256 } = await digestSource(blobSource(file))
+        const sha256 = await downloadDigest(path, file)
         if (target === undefined || sha256 === target) {
           pick = { file, sha256 }
           break

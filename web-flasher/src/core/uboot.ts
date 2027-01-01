@@ -172,3 +172,12 @@ export const inspectPair = (first: Bytes, second: Bytes): { a: Stamp; b: Stamp }
   }
   return { a, b }
 }
+
+export const inspectNewPair = (first: Bytes, second: Bytes): { a: Stamp; b: Stamp } => {
+  const pair = inspectPair(first, second)
+  for (const data of [first, second]) {
+    const os = field(strictTree(data), KERNEL, 'os')
+    if (!os || !equal(os, utf8('linux\0'))) refuse('The U-Boot files do not name linux as their system, so they are no new release.')
+  }
+  return pair
+}

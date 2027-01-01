@@ -44,6 +44,7 @@ mod console;
 mod diagnostics;
 #[cfg(feature = "announce")]
 mod dl2;
+mod dumps;
 #[cfg(all(test, feature = "announce", opendot_aloop))]
 #[path = "../../tools/player-loop/src/encrypted.rs"]
 mod encrypted_loop;
@@ -125,6 +126,8 @@ mod stop;
 ))]
 mod tap_voice;
 mod telemetry;
+#[cfg(test)]
+mod test_memory;
 mod timer_state;
 mod timers;
 mod voice;
@@ -139,6 +142,7 @@ mod wake;
 mod wav;
 #[cfg(feature = "weekly-lab")]
 mod weekly;
+mod wiped;
 
 #[cfg(feature = "simulated-peripherals")]
 use opendot_peripherals::health::Health;
@@ -572,7 +576,7 @@ pub(crate) fn player_with_sink(
     let assist = voice.clone();
     let player = announce::Player::new(
         sources,
-        http_source::Limits::default(),
+        http_source::Limits::speech(),
         sink,
         output,
         Box::new(move || input.as_ref().is_some_and(|voice| voice.input_open())),
@@ -803,9 +807,11 @@ fn keep_timers(
     let kept = if store.is_some() { "a file" } else { "memory" };
     let sound = if chimer.is_some() { "with" } else { "without" };
     let assist = Arc::clone(voice);
+    let commands = Arc::clone(voice);
     let timers = timers::Timers::start(timers::Parts {
         chimer,
         busy: Box::new(move || assist.occupied()),
+        command: Box::new(move |player, revision| commands.commanding(player, revision)),
         store,
         limit: timers::RING_LIMIT,
     })?;
@@ -1282,6 +1288,10 @@ fn serve(args: &[OsString]) -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
+    if let Err(e) = dumps::disable() {
+        eprintln!("opendot-agent: cannot switch off core dumps: {e}");
+        return ExitCode::FAILURE;
+    }
     let args: Vec<_> = env::args_os().skip(1).collect();
     let help = |arg: &OsString| arg == "--help" || arg == "-h";
     match args.as_slice() {
@@ -1373,6 +1383,21 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "announce")]
+    #[test]
+    fn the_announce_player_gives_speech_its_time() {
+        let player = player_with_sink(
+            Vec::new(),
+            Vec::new(),
+            Box::new(announce::SoftwareSink::default()),
+            Arc::default(),
+            None,
+            false,
+        )
+        .unwrap();
+        let speech = http_source::Limits::speech();
+        assert_eq!(player.limits().response, speech.response);
+    }
     #[test]
     fn linux_snapshot() {
         let mem = "MemFree:  12 kB\nMemTotal:  512000 kB\nMemAvailable:  123456 kB\n";

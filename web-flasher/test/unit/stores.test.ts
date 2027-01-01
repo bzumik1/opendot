@@ -1,4 +1,5 @@
-import { describe, expect, test, vi } from 'vitest'
+import { afterEach, describe, expect, test, vi } from 'vitest'
+import { sha } from '../../src/core/bytes'
 import { DownloadStore, FolderStore, MemoryStore, flatName, load, save } from '../../src/core/store'
 import { GuardedStore, offerDownload, pickFolder, separateFolders } from '../../src/host/storage'
 
@@ -69,6 +70,78 @@ describe('download store', () => {
     expect(result).toEqual({ accepted: 0, refused: ['backup/a.bin'] })
     expect(store.unconfirmed()).toEqual(['backup/a.bin'])
     expect([...(await load(store, 'backup/a.bin'))]).toEqual([1, 2, 3])
+  })
+
+  describe('backup part verification', () => {
+    const path = 'backup/mtd7/0001'
+    const name = flatName(path)
+    const limit = 5 * 1024 * 1024
+
+    afterEach(() => {
+      vi.restoreAllMocks()
+      vi.unstubAllGlobals()
+    })
+
+    test('checks the entire part with Web Crypto through the size limit', async () => {
+      const { store } = make()
+      const digest = vi.spyOn(crypto.subtle, 'digest')
+      const data = new Uint8Array(limit)
+      data[limit - 1] = 1
+      const wanted = new Map([[path, sha(data)]])
+      expect(await store.confirm([file(name, data)], wanted)).toEqual({ accepted: 1, refused: [] })
+      expect(digest).toHaveBeenCalledTimes(1)
+      expect(digest).toHaveBeenCalledWith('SHA-256', expect.objectContaining({ byteLength: limit }))
+    })
+
+    test('refuses an altered part without replacing the pending download', async () => {
+      const { store } = make()
+      await save(store, path, bytes(1, 2))
+      const digest = vi.spyOn(crypto.subtle, 'digest')
+      expect(await store.confirm([file(name, bytes(1, 3))])).toEqual({ accepted: 0, refused: [path] })
+      expect(digest).toHaveBeenCalledTimes(1)
+      expect(store.unconfirmed()).toEqual([path])
+      expect(await load(store, path)).toEqual(bytes(1, 2))
+    })
+
+    test('streams larger parts and unrelated files', async () => {
+      const { store } = make()
+      const digest = vi.spyOn(crypto.subtle, 'digest')
+      const large = file(name, new Uint8Array(limit + 1))
+      const slice = vi.spyOn(large, 'slice')
+      const other = file(flatName('backup/mtd7/info'), bytes(1))
+      expect(await store.confirm([large, other])).toEqual({ accepted: 2, refused: [] })
+      expect(slice).toHaveBeenCalledTimes(2)
+      expect(digest).not.toHaveBeenCalled()
+    })
+
+    test('still checks the digest without SubtleCrypto', async () => {
+      const { store } = make()
+      await save(store, path, bytes(1))
+      vi.stubGlobal('crypto', {})
+      expect(await store.confirm([file(name, bytes(2))])).toEqual({ accepted: 0, refused: [path] })
+      expect(await store.confirm([file(name, bytes(1))])).toEqual({ accepted: 1, refused: [] })
+    })
+
+    test('checks the same bytes without rereading if Web Crypto rejects', async () => {
+      const { store } = make()
+      await save(store, path, bytes(1))
+      const part = file(name, bytes(2))
+      const slice = vi.spyOn(part, 'slice')
+      const digest = vi.spyOn(crypto.subtle, 'digest').mockRejectedValue(new Error('unavailable'))
+      expect(await store.confirm([part])).toEqual({ accepted: 0, refused: [path] })
+      expect(await store.confirm([file(name, bytes(1))])).toEqual({ accepted: 1, refused: [] })
+      expect(digest).toHaveBeenCalledTimes(2)
+      expect(slice).toHaveBeenCalledTimes(1)
+    })
+
+    test('propagates a failed read without retrying it', async () => {
+      const { store } = make()
+      const part = file(name, bytes(1))
+      const failure = new DOMException('unreadable', 'NotReadableError')
+      vi.spyOn(part, 'slice').mockImplementationOnce(() => { throw failure })
+      await expect(store.confirm([part])).rejects.toBe(failure)
+      expect(await store.open(path)).toBeNull()
+    })
   })
 
   test('the copy that a browser renamed is found by its content', async () => {

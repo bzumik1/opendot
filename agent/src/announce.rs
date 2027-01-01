@@ -7,7 +7,7 @@ use crate::{
     output::{Activity, Order, Output, Playback, Transport},
     pcm::{Attenuated, Format, Sink},
     speech::{Completion, Speaker},
-    timers::{Chimer, Sound, Started},
+    timers::{ALARM_WAIT, Chimer, Declined, Heard, INSIST, Listener, Pass, Sound, Speech, Started},
     wav::{DecodeError, Decoder},
 };
 use std::{
@@ -31,6 +31,9 @@ const MAX_WORKERS: usize = 2;
 const REAP_STEP: Duration = Duration::from_millis(2);
 const STOPPING: &str = "the agent is stopping";
 const CHIME_BLOCK: usize = 1920;
+const CHIME_PIECE: usize = CHIME_BLOCK / 4;
+const PIECES_PER_SECOND: usize = 200;
+const ALARM_FIRST: &str = "the alarm that is due goes first";
 const CUE_FORMAT: Format = Format {
     rate: 48_000,
     channels: 1,
@@ -108,6 +111,10 @@ impl Default for SoftwareSink {
 }
 
 impl Sink for SoftwareSink {
+    fn started(&mut self) -> bool {
+        self.frames > 0
+    }
+
     fn begin(&mut self, format: Format) {
         self.base = self.end().max(Instant::now());
         self.rate = format.rate;
@@ -198,6 +205,10 @@ impl<S: Sink> Sink for Capture<S> {
         self.sink.discard();
     }
 
+    fn started(&mut self) -> bool {
+        self.sink.started()
+    }
+
     fn healthy(&self) -> bool {
         self.sink.healthy()
     }
@@ -278,6 +289,11 @@ struct State {
     next_id: u64,
     current: Option<Job>,
     speaking: bool,
+    drained: Option<u64>,
+    audible: Option<(u64, Instant)>,
+    hushed: Option<Instant>,
+    armed: (u64, Option<Pass>),
+    pending: Option<(u64, Option<Instant>, u64)>,
     deck: deck::Deck,
     closed: bool,
     #[cfg(test)]
@@ -285,6 +301,58 @@ struct State {
     #[cfg(test)]
     reported: u64,
 }
+
+impl State {
+    fn waiting(&self) -> bool {
+        !self.deck.sounding
+            && self
+                .current
+                .as_ref()
+                .is_some_and(|job| self.drained == Some(job.id))
+    }
+
+    fn overdue(&self, now: Instant) -> bool {
+        match (self.speech(), self.armed.1) {
+            (Speech::Silent(quiet), Some(pass)) => pass.overdue(quiet, now),
+            _ => false,
+        }
+    }
+
+    fn guarded(&self, now: Instant) -> bool {
+        self.pending.is_some_and(|(id, from, _)| {
+            from.is_some_and(|from| now >= from)
+                && self.current.as_ref().is_some_and(|job| job.id == id)
+        })
+    }
+
+    fn outranked(&self, began: Instant) -> bool {
+        self.armed.1.is_some_and(|pass| {
+            let quiet = self
+                .hushed
+                .map_or(Duration::ZERO, |since| began.duration_since(since));
+            pass.due <= began && pass.overdue(quiet, began)
+        })
+    }
+
+    fn speech(&self) -> Speech {
+        match &self.current {
+            Some(job)
+                if job.part == Part::Speech
+                    && self
+                        .audible
+                        .is_some_and(|(id, began)| id == job.id && !self.outranked(began)) =>
+            {
+                Speech::Sounding
+            }
+            Some(job) if job.part == Part::Speech => {
+                Speech::Silent(self.hushed.map_or(Duration::ZERO, |since| since.elapsed()))
+            }
+            _ => Speech::None,
+        }
+    }
+}
+
+type Lost = Option<(u64, Heard)>;
 
 struct Shared {
     output: Arc<Output>,
@@ -294,6 +362,7 @@ struct Shared {
     workers: AtomicUsize,
     unhealthy: AtomicBool,
     handles: Mutex<Vec<JoinHandle<()>>>,
+    listener: OnceLock<Listener>,
 }
 
 fn reap(handles: &mut Vec<JoinHandle<()>>, shared: &Shared) {
@@ -348,6 +417,83 @@ impl Shared {
         }
     }
 
+    fn drained(&self, id: u64) {
+        let mut state = self.lock();
+        if state.current.as_ref().is_some_and(|job| job.id == id) {
+            state.drained = Some(id);
+            if state.audible.take().is_some_and(|(heard, _)| heard == id) {
+                state.hushed = Some(Instant::now());
+            }
+            self.changed.notify_all();
+        }
+    }
+
+    fn sounding(&self, id: u64) -> bool {
+        let mut state = self.lock();
+        if state.current.as_ref().is_none_or(|job| job.id != id) {
+            return false;
+        }
+        if state.overdue(Instant::now()) {
+            let lost = self.take(&mut state, |_| true, Outcome::Replaced);
+            drop(state);
+            self.tell(lost);
+            return false;
+        }
+        state.drained = None;
+        state.next_id += 1;
+        state.speaking = true;
+        self.publish(&state);
+        true
+    }
+
+    fn playing(&self, id: u64) {
+        let mut state = self.lock();
+        if state.current.as_ref().is_none_or(|job| job.id != id) {
+            return;
+        }
+        if state.overdue(Instant::now()) {
+            let lost = self.take(&mut state, |_| true, Outcome::Replaced);
+            drop(state);
+            self.tell(lost);
+            return;
+        }
+        state.audible = Some((id, Instant::now()));
+    }
+
+    fn begun(&self, id: u64) {
+        let mut state = self.lock();
+        if state.current.as_ref().is_some_and(|job| job.id == id)
+            && let Some((_, _, revision)) = state.pending.take_if(|pending| pending.0 == id)
+        {
+            if state.armed.0 == revision {
+                state.armed.1 = None;
+            }
+            drop(state);
+            self.tell(Some((id, Heard::Begun)));
+        }
+    }
+
+    fn ended(&self, id: u64, outcome: &Outcome) {
+        let lost = Self::lose(&mut self.lock(), id, outcome);
+        self.tell(lost);
+    }
+
+    fn lose(state: &mut State, id: u64, why: &Outcome) -> Lost {
+        state.pending.take_if(|pending| pending.0 == id)?;
+        let heard = match why {
+            Outcome::Replaced => Heard::Replaced,
+            Outcome::Interrupted => Heard::Interrupted,
+            _ => Heard::Ended,
+        };
+        Some((id, heard))
+    }
+
+    fn tell(&self, lost: Lost) {
+        if let (Some((id, heard)), Some(listener)) = (lost, self.listener.get()) {
+            listener(id, heard);
+        }
+    }
+
     fn finished(&self, id: u64) {
         let mut state = self.lock();
         if state.current.as_ref().is_some_and(|job| job.id == id) {
@@ -357,16 +503,19 @@ impl Shared {
         }
     }
 
-    fn end_job(&self, id: u64, why: Outcome) {
-        self.take(&mut self.lock(), |job| job.id == id, why);
+    #[must_use]
+    fn end_job(&self, id: u64, why: Outcome) -> Lost {
+        self.take(&mut self.lock(), |job| job.id == id, why)
     }
 
-    fn take(&self, state: &mut State, wanted: impl FnOnce(&Job) -> bool, why: Outcome) {
-        if let Some(job) = state.current.take_if(|job| wanted(job)) {
-            job.end(why);
-            state.speaking = false;
-            self.publish(state);
-        }
+    #[must_use]
+    fn take(&self, state: &mut State, wanted: impl FnOnce(&Job) -> bool, why: Outcome) -> Lost {
+        let job = state.current.take_if(|job| wanted(job))?;
+        let lost = Self::lose(state, job.id, &why);
+        job.end(why);
+        state.speaking = false;
+        self.publish(state);
+        lost
     }
 }
 
@@ -417,6 +566,7 @@ impl Player {
                 state: Mutex::new(State::default()),
                 changed: Condvar::new(),
                 workers: AtomicUsize::new(0),
+                listener: OnceLock::new(),
                 unhealthy: AtomicBool::new(false),
                 handles: Mutex::default(),
             }),
@@ -452,11 +602,13 @@ impl Player {
         }
     }
 
-    fn worker(&self) -> Result<Worker, String> {
-        if self.shared.workers.fetch_add(1, Ordering::SeqCst) >= MAX_WORKERS {
-            self.shared.workers.fetch_sub(1, Ordering::SeqCst);
-            return Err("busy with earlier announcements".into());
-        }
+    fn worker(&self, slots: usize) -> Result<Worker, String> {
+        self.shared
+            .workers
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |workers| {
+                (workers < slots).then_some(workers + 1)
+            })
+            .map_err(|_| "busy with earlier announcements")?;
         Ok(Worker(Arc::clone(&self.shared)))
     }
 
@@ -469,7 +621,8 @@ impl Player {
                 let shared = &worker.0;
                 let report = task.run(shared);
                 log_end(&report);
-                let played = report.outcome == Outcome::Finished;
+                let outcome = report.outcome.clone();
+                let played = outcome == Outcome::Finished;
                 #[cfg(test)]
                 {
                     let mut state = shared.lock();
@@ -479,13 +632,14 @@ impl Player {
                     }
                 }
                 shared.finished(task.job.id);
+                shared.ended(task.job.id, &outcome);
                 if let Some(done) = done {
                     done.finish(played);
                 }
             });
         let Ok(handle) = spawned else {
             drop(handles);
-            self.shared.end_job(job.id, Outcome::Stopped);
+            let _ = self.shared.end_job(job.id, Outcome::Stopped);
             return Err("cannot start a thread".into());
         };
         reap(&mut handles, &self.shared);
@@ -517,15 +671,27 @@ impl Player {
         let mut state = self.shared.lock();
         state.closed = true;
         state.deck.end();
-        self.shared.take(&mut state, |_| true, Outcome::Stopped);
+        let lost = self.shared.take(&mut state, |_| true, Outcome::Stopped);
         self.shared.publish(&state);
+        drop(state);
+        self.shared.tell(lost);
     }
 
-    fn replace(&self, part: Part) -> Option<Job> {
-        self.replace_locked(&mut self.shared.lock(), part)
+    fn take_over(&self) -> Result<(Worker, Job), String> {
+        let mut state = self.shared.lock();
+        if state.guarded(Instant::now()) {
+            return Err(ALARM_FIRST.into());
+        }
+        let worker = self.worker(MAX_WORKERS)?;
+        let (job, lost) = self
+            .replace_locked(&mut state, Part::Speech)
+            .ok_or(STOPPING)?;
+        drop(state);
+        self.shared.tell(lost);
+        Ok((worker, job))
     }
 
-    fn replace_locked(&self, state: &mut State, part: Part) -> Option<Job> {
+    fn replace_locked(&self, state: &mut State, part: Part) -> Option<(Job, Lost)> {
         if state.closed {
             return None;
         }
@@ -537,20 +703,27 @@ impl Player {
             fetch: Arc::default(),
             why: Arc::default(),
         };
+        state.hushed = Some(Instant::now());
+        let mut lost = None;
         if let Some(previous) = state.current.replace(job.clone()) {
+            lost = Shared::lose(state, previous.id, &Outcome::Replaced);
             previous.end(Outcome::Replaced);
         }
         self.shared.changed.notify_all();
-        Some(job)
+        Some((job, lost))
     }
 }
 
 impl Player {
+    #[cfg(test)]
+    pub(crate) fn limits(&self) -> Limits {
+        self.limits
+    }
+
     fn begin(&self, url: &str, order: Order) -> Result<(), String> {
         self.refuse_broken()?;
         let target = self.admit(url)?;
-        let worker = self.worker()?;
-        let job = self.replace(Part::Speech).ok_or(STOPPING)?;
+        let (worker, job) = self.take_over()?;
         if (self.listening)() {
             self.interrupt();
             return Err("the voice input is open".into());
@@ -587,39 +760,80 @@ impl Playback for Player {
     fn stop(&self) {
         let mut state = self.shared.lock();
         state.deck.end();
-        self.shared
+        let lost = self
+            .shared
             .take(&mut state, |job| job.part != Part::Chime, Outcome::Stopped);
         self.shared.publish(&state);
+        drop(state);
+        self.shared.tell(lost);
     }
 }
 
 impl Chimer for Player {
-    fn chime(&self, sound: Sound, insist: bool) -> Result<Started, String> {
-        self.refuse_broken()?;
-        if (self.listening)() {
-            return Err("the voice input is open".into());
+    fn hold(&self, revision: u64) -> Option<Instant> {
+        let mut state = self.shared.lock();
+        if revision != state.armed.0 || state.speech() != Speech::None {
+            return None;
         }
-        let worker = self.worker()?;
-        let job = {
+        let pass = state.armed.1.as_mut()?;
+        let now = Instant::now();
+        if now >= pass.due + INSIST {
+            return None;
+        }
+        pass.held = pass.held.max(now);
+        Some(now)
+    }
+
+    fn chime(&self, sound: Sound, insist: bool, busy: bool) -> Result<Started, Declined> {
+        let refused = |speech, reason: &str| Declined {
+            speech,
+            reason: reason.into(),
+        };
+        let input = || refused(Speech::Input, "the voice input is open");
+        if !self.shared.healthy() {
+            return Err(refused(Speech::None, &output_failed()));
+        }
+        if (self.listening)() {
+            return Err(input());
+        }
+        let (worker, job, lost) = {
             let mut state = self.shared.lock();
+            let speech = state.speech();
+            let refused = |reason: &str| refused(speech, reason);
             let alarm = matches!(sound, Sound::Finished(_));
+            let overdue = alarm && state.overdue(Instant::now());
+            if busy && !overdue {
+                return Err(refused("Assist is active"));
+            }
             match state.current.as_ref().map(|job| job.part) {
                 None if alarm || !state.deck.sounding => {}
-                Some(Part::Chime) => return Err("another sound is playing".into()),
-                Some(Part::Speech) if alarm && insist => {}
-                _ => return Err("the output is in use".into()),
+                Some(Part::Chime) => return Err(refused("another sound is playing")),
+                Some(Part::Speech) if alarm && (insist || overdue) => {}
+                _ => return Err(refused("the output is in use")),
             }
-            let job = self
+            let slots = MAX_WORKERS + usize::from(alarm);
+            let worker = self.worker(slots).map_err(|reason| refused(&reason))?;
+            let (job, lost) = self
                 .replace_locked(&mut state, Part::Chime)
-                .ok_or(STOPPING)?;
+                .ok_or_else(|| refused(STOPPING))?;
             state.speaking = false;
+            state.pending = alarm.then(|| {
+                let from = if insist || overdue {
+                    Some(Instant::now())
+                } else {
+                    let deadline = |pass: Pass| (pass.held + ALARM_WAIT).min(pass.due + INSIST);
+                    state.armed.1.map(deadline)
+                };
+                (job.id, from, state.armed.0)
+            });
             self.shared.publish(&state);
-            job
+            (worker, job, lost)
         };
+        self.shared.tell(lost);
         let id = job.id;
         if (self.listening)() {
-            self.shared.end_job(id, Outcome::Interrupted);
-            return Err("the voice input is open".into());
+            let _ = self.shared.end_job(id, Outcome::Interrupted);
+            return Err(input());
         }
         let task = Task {
             sound: Some(sound),
@@ -629,15 +843,29 @@ impl Chimer for Player {
             order: Order::now(),
             job,
         };
-        self.spawn(worker, task, None)?;
+        self.spawn(worker, task, None)
+            .map_err(|reason| refused(Speech::None, &reason))?;
         Ok(Started {
             id,
             length: chime::length(sound),
+            pending: matches!(sound, Sound::Finished(_)),
         })
     }
 
     fn silence(&self, id: u64) {
-        self.shared.end_job(id, Outcome::Stopped);
+        let lost = self.shared.end_job(id, Outcome::Stopped);
+        self.shared.tell(lost);
+    }
+
+    fn listen(&self, listener: Listener) {
+        let _ = self.shared.listener.set(listener);
+    }
+
+    fn arm(&self, revision: u64, pass: Option<Pass>) {
+        let mut state = self.shared.lock();
+        if revision > state.armed.0 {
+            state.armed = (revision, pass);
+        }
     }
 }
 
@@ -648,8 +876,7 @@ impl Speaker for Player {
             .iter()
             .map(|url| self.admit(url))
             .collect::<Result<Vec<_>, _>>()?;
-        let worker = self.worker()?;
-        let job = self.replace(Part::Speech).ok_or(STOPPING)?;
+        let (worker, job) = self.take_over()?;
         let id = job.id;
         let task = Task {
             sound: None,
@@ -664,13 +891,16 @@ impl Speaker for Player {
     }
 
     fn hush(&self, id: u64) {
-        self.shared.end_job(id, Outcome::Stopped);
+        let lost = self.shared.end_job(id, Outcome::Stopped);
+        self.shared.tell(lost);
     }
 
     fn interrupt(&self) {
         let mut state = self.shared.lock();
         state.deck.interrupt();
-        self.shared.take(&mut state, |_| true, Outcome::Interrupted);
+        let lost = self.shared.take(&mut state, |_| true, Outcome::Interrupted);
+        drop(state);
+        self.shared.tell(lost);
     }
 
     fn generation(&self) -> u64 {
@@ -689,6 +919,26 @@ impl Speaker for Player {
 
     fn healthy(&self) -> bool {
         self.shared.healthy()
+    }
+
+    fn hearing(&self) -> Option<(u64, bool)> {
+        let state = self.shared.lock();
+        let waiting = state.waiting();
+        let quiet = state.current.is_none()
+            && !state.deck.sounding
+            && self.shared.workers.load(Ordering::SeqCst) == 0;
+        (waiting || quiet).then_some((state.next_id, waiting))
+    }
+
+    fn claim(&self, generation: u64) -> bool {
+        let mut state = self.shared.lock();
+        let claimed = state.next_id == generation && state.waiting();
+        let lost = claimed
+            .then(|| self.shared.take(&mut state, |_| true, Outcome::Interrupted))
+            .flatten();
+        drop(state);
+        self.shared.tell(lost);
+        claimed
     }
 }
 
@@ -778,7 +1028,7 @@ impl Task {
         pending: &mut bool,
     ) -> Result<(), String> {
         if let Some(sound) = self.sound {
-            return self.synthesized(sink, report, pending, sound);
+            return self.synthesized(shared, sink, report, pending, sound);
         }
         let mut targets = self.targets.iter();
         if self.cue
@@ -796,8 +1046,9 @@ impl Task {
                 return Ok(());
             }
             let opened = if *pending {
-                self.drained(sink, report, target, pending)?
+                self.drained(shared, sink, report, target, pending)?
             } else {
+                shared.drained(self.job.id);
                 self.open(report, target)?
             };
             *pending = true;
@@ -808,6 +1059,7 @@ impl Task {
 
     fn synthesized(
         &self,
+        shared: &Shared,
         sink: &mut (dyn Sink + Send),
         report: &mut Report,
         pending: &mut bool,
@@ -820,11 +1072,20 @@ impl Task {
         sink.begin(chime::FORMAT);
         *pending = true;
         report.format = Some(chime::FORMAT);
-        for block in pcm.chunks(CHIME_BLOCK) {
+        let mut rest = pcm.as_slice();
+        let mut silent = matches!(sound, Sound::Finished(_));
+        while !rest.is_empty() {
+            let size = if silent { CHIME_PIECE } else { CHIME_BLOCK };
+            let (block, left) = rest.split_at(rest.len().min(size));
+            rest = left;
             if !sink.write(block, &self.job.cancel) {
                 return Err(output_failed());
             }
             report.frames += (block.len() / chime::FORMAT.frame_bytes()) as u64;
+            if silent && sink.started() {
+                silent = false;
+                shared.begun(self.job.id);
+            }
         }
         report.seconds = report.frames as f64 / f64::from(chime::FORMAT.rate);
         Ok(())
@@ -846,12 +1107,17 @@ impl Task {
         self.alongside(report, target, || {
             let written = sink.write(cue(), cancel);
             *pending = !written;
-            written && sink.drain(cancel)
+            let drained = written && sink.drain(cancel);
+            if drained {
+                shared.drained(self.job.id);
+            }
+            drained
         })
     }
 
     fn drained(
         &self,
+        shared: &Shared,
         sink: &mut (dyn Sink + Send),
         report: &mut Report,
         target: &Target,
@@ -861,6 +1127,9 @@ impl Task {
         self.alongside(report, target, || {
             let drained = sink.drain(cancel);
             *pending = false;
+            if drained {
+                shared.drained(self.job.id);
+            }
             drained
         })
     }
@@ -910,37 +1179,61 @@ impl Task {
     ) -> Result<(), String> {
         let cancel = &*self.job.cancel;
         let format = decoder.format();
+        if !shared.sounding(self.job.id) {
+            return Ok(());
+        }
         sink.begin(format);
-        shared.started(self.job.id);
-        let mut write = |block: &[u8]| {
+        let piece = format.rate as usize / PIECES_PER_SECOND * format.frame_bytes();
+        let mut silent = true;
+        let mut write = |mut block: &[u8]| -> Result<(), String> {
             let frames = block.len() / format.frame_bytes();
             report.frames += frames as u64;
             report.seconds += frames as f64 / f64::from(format.rate);
-            sink.write(block, cancel)
-                .then_some(())
-                .ok_or_else(output_failed)
+            while !block.is_empty() {
+                let size = if silent { piece } else { block.len() };
+                let (now, later) = block.split_at(block.len().min(size));
+                block = later;
+                if !sink.write(now, cancel) {
+                    return Err(output_failed());
+                }
+                if silent && sink.started() {
+                    silent = false;
+                    shared.playing(self.job.id);
+                }
+            }
+            Ok(())
         };
-        write(&first)?;
-        while let Some(block) = decoder
-            .next_block()
-            .map_err(|e| failed(DecodeError::Io(e)))?
-        {
-            write(block)?;
+        let mut rest = || -> Result<(), String> {
+            write(&first)?;
+            while let Some(block) = decoder
+                .next_block()
+                .map_err(|e| failed(DecodeError::Io(e)))?
+            {
+                write(block)?;
+            }
+            Ok(())
+        };
+        let written = rest();
+        if silent {
+            shared.playing(self.job.id);
         }
-        Ok(())
+        written
     }
 
     fn open(&self, report: &mut Report, target: &Target) -> Result<Opened, String> {
         let cancel = Arc::clone(&self.job.fetch);
-        let body = http_source::fetch(
+        let late = Instant::now() + self.limits.response;
+        let mut body = http_source::fetch(
             &target.origin,
             &target.path,
             self.limits,
+            Some(late),
             cancel,
             &self.order,
         )
         .map_err(Refusal::describe)?;
         report.response = Some(body.responded - self.order.received);
+        body.within(late, Refusal::ResponseTimeout);
         let mut decoder = Decoder::open(body).map_err(failed)?;
         report.format = Some(decoder.format());
         let first = decoder
@@ -948,6 +1241,10 @@ impl Task {
             .map_err(|e| failed(DecodeError::Io(e)))?
             .ok_or("no audio in the stream")?
             .to_vec();
+        if Instant::now() >= late {
+            return Err(Refusal::ResponseTimeout.describe());
+        }
+        decoder.source().stalls_after(self.limits.stall);
         report.first_block = Some(self.order.received.elapsed());
         log_start(report, self.cue);
         Ok((decoder, first))
@@ -1006,6 +1303,10 @@ fn log_end(report: &Report) {
         report.seconds
     );
 }
+
+#[cfg(test)]
+#[path = "announce/alarm_tests.rs"]
+pub(crate) mod alarm_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {
@@ -1160,6 +1461,7 @@ pub(crate) mod tests {
             repeat: Duration::from_secs(1),
             preroll: Duration::from_millis(30),
             lifetime: Duration::from_secs(3600),
+            rejoin: Duration::ZERO,
         }
     }
 
@@ -1382,6 +1684,37 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn speech_may_start_later_than_the_stall_limit() {
+        let script = serve(|mut s| {
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+            thread::sleep(Duration::from_millis(700));
+            let _ = s.write_all(&header(48_000, 1, None));
+            let _ = s.write_all(&pcm(960));
+        });
+        let mut h = harness(script.addr);
+        h.player.limits.response = Duration::from_secs(2);
+        h.player.announce(&url(script.addr), Order::now()).unwrap();
+        assert_eq!(settle(&h.player).outcome, Outcome::Finished);
+    }
+
+    #[test]
+    fn a_stop_ends_the_wait_for_the_first_sound() {
+        let (hold, release) = mpsc::channel::<()>();
+        let script = serve(move |mut s| {
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+            let _ = release.recv_timeout(Duration::from_secs(5));
+        });
+        let mut h = harness(script.addr);
+        h.player.limits.response = Duration::from_secs(5);
+        h.player.announce(&url(script.addr), Order::now()).unwrap();
+        thread::sleep(Duration::from_millis(700));
+        assert!(!h.player.quiet());
+        h.player.stop();
+        assert_eq!(settle(&h.player).outcome, Outcome::Stopped);
+        drop(hold);
+    }
+
+    #[test]
     fn a_closed_player_goes_quiet_and_stays_quiet() {
         let (hold, release) = mpsc::channel::<()>();
         let script = serve(move |mut s| {
@@ -1548,6 +1881,31 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_refused_message_never_takes_the_place_of_the_alarm() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let h = harness(listener.local_addr().unwrap());
+        let held: Vec<_> = (0..MAX_WORKERS)
+            .map(|_| h.player.worker(MAX_WORKERS).unwrap())
+            .collect();
+        let over = AtomicBool::new(false);
+        thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| {
+                    while !over.load(Ordering::SeqCst) {
+                        drop(h.player.worker(MAX_WORKERS));
+                    }
+                });
+            }
+            let refused = (0..200_000)
+                .filter(|_| h.player.worker(MAX_WORKERS + 1).is_err())
+                .count();
+            over.store(true, Ordering::SeqCst);
+            assert_eq!(refused, 0, "the alarm got no worker");
+        });
+        drop(held);
+    }
+
+    #[test]
     fn worker_count_is_bounded() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -1555,7 +1913,7 @@ pub(crate) mod tests {
         let h = harness(listener.local_addr().unwrap());
         let busy = Err("busy with earlier announcements".into());
         let held: Vec<_> = (0..MAX_WORKERS)
-            .map(|_| h.player.worker().unwrap())
+            .map(|_| h.player.worker(MAX_WORKERS).unwrap())
             .collect();
         let refused = ticket();
         assert_eq!(h.player.announce(&source, Order::now()), busy);
@@ -1967,7 +2325,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn the_generation_counts_accepted_playback_and_keeps_it_after_the_playback_has_ended() {
+    fn the_generation_counts_accepted_playback_and_first_blocks_and_keeps_it() {
         let addr = serve_all(pcm(4800));
         let h = harness(addr);
         let source = url(addr);
@@ -1988,17 +2346,17 @@ pub(crate) mod tests {
         assert!(played(&spoken));
         wait_quiet(&h.player);
         assert!(!h.player.playing() && h.player.quiet());
-        assert_eq!(h.player.generation(), before + 1);
+        assert_eq!(h.player.generation(), before + 2);
         h.player.play(&source, Order::now()).unwrap();
         wait_media_idle(&h.player);
         assert!(!h.player.playing());
-        assert_eq!(h.player.generation(), before + 2);
+        assert_eq!(h.player.generation(), before + 3);
         h.player.announce(&source, Order::now()).unwrap();
         wait_quiet(&h.player);
-        assert_eq!(h.player.generation(), before + 3);
+        assert_eq!(h.player.generation(), before + 5);
         h.player.interrupt();
         h.player.hush(0);
-        assert_eq!(h.player.generation(), before + 3);
+        assert_eq!(h.player.generation(), before + 5);
     }
 
     #[test]
@@ -2008,12 +2366,12 @@ pub(crate) mod tests {
         let before = h.player.generation();
         h.player.announce(&url(script.addr), Order::now()).unwrap();
         h.first_block.recv_timeout(Duration::from_secs(2)).unwrap();
-        assert_eq!(h.player.generation(), before + 1);
+        assert_eq!(h.player.generation(), before + 2);
         h.player.stop();
-        assert_eq!(h.player.generation(), before + 1);
+        assert_eq!(h.player.generation(), before + 2);
         assert_eq!(settle(&h.player).outcome, Outcome::Stopped);
         h.player.announce(&url(script.addr), Order::now()).unwrap();
-        assert_eq!(h.player.generation(), before + 2);
+        assert_eq!(h.player.generation(), before + 3);
         drop(hold);
     }
 
@@ -2291,7 +2649,7 @@ pub(crate) mod tests {
             let h = harness(dead_origin());
             h.plain();
             h.output.set_percent(percent, "test");
-            let started = h.player.chime(Sound::Finished(9), false).unwrap();
+            let started = h.player.chime(Sound::Finished(9), false, false).unwrap();
             assert!(h.player.playing());
             let report = settle(&h.player);
             assert_eq!(report.outcome, Outcome::Finished);
@@ -2323,7 +2681,7 @@ pub(crate) mod tests {
         let h = harness(dead_origin());
         h.plain();
         h.output.set_muted(true, "test");
-        h.player.chime(Sound::Finished(9), true).unwrap();
+        h.player.chime(Sound::Finished(9), true, false).unwrap();
         assert_eq!(settle(&h.player).outcome, Outcome::Finished);
         assert!(h.samples().iter().all(|sample| *sample == 0));
     }
@@ -2334,7 +2692,9 @@ pub(crate) mod tests {
         h.listening.store(true, Ordering::SeqCst);
         for insist in [false, true] {
             assert_eq!(
-                h.player.chime(Sound::Finished(0), insist),
+                h.player
+                    .chime(Sound::Finished(0), insist, false)
+                    .map_err(|refusal| refusal.reason),
                 Err("the voice input is open".into())
             );
         }
@@ -2353,11 +2713,13 @@ pub(crate) mod tests {
             .unwrap();
         h.first_block.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(
-            h.player.chime(Sound::Finished(0), false),
+            h.player
+                .chime(Sound::Finished(0), false, false)
+                .map_err(|refusal| refusal.reason),
             Err("the output is in use".into())
         );
         assert_eq!(spoken.played(), None);
-        h.player.chime(Sound::Finished(0), true).unwrap();
+        h.player.chime(Sound::Finished(0), true, false).unwrap();
         assert!(!played(&spoken));
         assert_eq!(settle(&h.player).outcome, Outcome::Finished);
         drop(hold);
@@ -2368,7 +2730,7 @@ pub(crate) mod tests {
         let (script, hold) = held(constant(10_000, 48_000));
         let h = harness(script.addr);
         h.plain();
-        let sound = h.player.chime(Sound::Finished(9), false).unwrap();
+        let sound = h.player.chime(Sound::Finished(9), false, false).unwrap();
         h.first_block.recv_timeout(Duration::from_secs(2)).unwrap();
         h.player.silence(sound.id + 1);
         assert!(h.player.playing());
@@ -2393,7 +2755,7 @@ pub(crate) mod tests {
     fn a_closed_player_refuses_the_timer_sound() {
         let h = harness(dead_origin());
         h.player.close();
-        assert!(h.player.chime(Sound::Finished(0), true).is_err());
+        assert!(h.player.chime(Sound::Finished(0), true, false).is_err());
     }
 
     #[test]
@@ -2471,7 +2833,7 @@ pub(crate) mod tests {
         let h = harness(script.addr);
         h.plain();
         let held: Vec<_> = (0..MAX_WORKERS)
-            .map(|_| h.player.worker().unwrap())
+            .map(|_| h.player.worker(MAX_WORKERS).unwrap())
             .collect();
         h.player.play(&url(script.addr), Order::now()).unwrap();
         thread::sleep(Duration::from_millis(250));
@@ -2803,7 +3165,7 @@ pub(crate) mod tests {
         patient_player(origins, sink, quick())
     }
 
-    fn patient_player(origins: &[SocketAddr], sink: Device, limits: Limits) -> Player {
+    pub(crate) fn patient_player(origins: &[SocketAddr], sink: Device, limits: Limits) -> Player {
         let output = Arc::new(Output::default());
         output.set_percent(100, "test");
         Player::new(

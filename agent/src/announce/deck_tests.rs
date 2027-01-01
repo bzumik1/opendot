@@ -2,7 +2,10 @@ use super::{super::tests::*, *};
 use crate::{
     ceiling::{Ceiling, PEAK},
     dl2::Dl2,
-    http_source::tests::{origin, quick, read_request},
+    http_source::{
+        Origin,
+        tests::{origin, quick, read_request},
+    },
     output::{Level, Output, Playback},
     proto::Message,
     speech::{Speaker, Ticket},
@@ -16,6 +19,9 @@ use std::{
     net::{SocketAddr, TcpListener, TcpStream},
     sync::{Mutex, OnceLock, atomic::AtomicUsize},
 };
+
+#[path = "rejoin_tests.rs"]
+mod rejoin;
 
 const RATE: usize = 48_000;
 const FADE_IN: usize = RATE / 5;
@@ -219,12 +225,16 @@ impl Rig {
     }
 
     fn with(shop: &Shop, pace: Pace, engaged: Arc<AtomicBool>, asks: Engaged) -> Self {
+        Self::over(origin(shop.addr), pace, engaged, asks)
+    }
+
+    fn over(origin: Origin, pace: Pace, engaged: Arc<AtomicBool>, asks: Engaged) -> Self {
         let output = Arc::new(Output::default());
         output.set_percent(100, "test");
         let booth = Arc::new(Booth::default());
         let input = Arc::clone(&engaged);
         let player = Player::new(
-            vec![origin(shop.addr)],
+            vec![origin],
             quick(),
             Box::new(Stage::new(&booth)),
             Arc::clone(&output),
@@ -637,14 +647,18 @@ fn only_a_finished_timer_interrupts_media_and_the_media_goes_on_after_it() {
     rig.sounds(9_600);
     for sound in [Sound::Ack, Sound::Started, Sound::Cancelled] {
         assert_eq!(
-            rig.player.chime(sound, false),
+            rig.player
+                .chime(sound, false, false)
+                .map_err(|refusal| refusal.reason),
             Err("the output is in use".into())
         );
     }
-    rig.player.chime(Sound::Finished(0), false).unwrap();
+    rig.player.chime(Sound::Finished(0), false, false).unwrap();
     assert_eq!(rig.activity(), Activity::Playing);
     assert_eq!(
-        rig.player.chime(Sound::Finished(0), true),
+        rig.player
+            .chime(Sound::Finished(0), true, false)
+            .map_err(|refusal| refusal.reason),
         Err("another sound is playing".into())
     );
     rig.idle();
@@ -666,7 +680,7 @@ fn a_timer_cue_plays_over_paused_media_and_leaves_it_paused() {
     rig.player.transport(Transport::Pause);
     rig.wait("quiet", |rig| rig.player.quiet());
     let count = rig.booth.takes().len();
-    rig.player.chime(Sound::Started, false).unwrap();
+    rig.player.chime(Sound::Started, false, false).unwrap();
     rig.wait("quiet", |rig| rig.player.quiet());
     assert_eq!(rig.booth.takes().len(), count + 1);
     rig.silent(Duration::from_millis(150));
@@ -1031,7 +1045,7 @@ fn an_alarm_that_nobody_dismisses_ends_playing_music_and_keeps_paused_music() {
         let mut rings = 0;
         while rings < 3 || started.elapsed() < pace.hold * 2 {
             rings += 1;
-            let ring = rig.player.chime(Sound::Finished(0), false).unwrap();
+            let ring = rig.player.chime(Sound::Finished(0), false, false).unwrap();
             thread::sleep(Duration::from_millis(300));
             rig.player.silence(ring.id);
             rig.wait("the end of a ring", |rig| {
@@ -1550,6 +1564,7 @@ impl Alarm {
         let timers = Timers::start(Parts {
             chimer: Some(chimer),
             busy: Box::new(|| false),
+            command: Box::new(|_, _| (false, None)),
             store: None,
             limit: RING_LIMIT,
         })

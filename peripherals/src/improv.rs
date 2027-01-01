@@ -24,6 +24,9 @@ use crate::input::{Action, Button, Event};
 pub use packet::Settings;
 use std::{sync::Arc, time::Duration};
 
+#[cfg(all(test, target_os = "linux"))]
+static FORK: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
 const MAX_INPUT_AGE: Duration = Duration::from_millis(250);
 const WINDOW: Duration = Duration::from_secs(300);
 const AUTHORIZATION: Duration = Duration::from_secs(60);

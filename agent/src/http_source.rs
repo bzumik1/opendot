@@ -2,7 +2,7 @@ use crate::output::Order;
 #[cfg(feature = "announce-https")]
 use crate::{
     https_source::{Fault, Identity, Pin, Site, Stream, Trust},
-    session_time::Missing,
+    session_time::{Clock, Missing, Sample},
 };
 use std::{
     io::{self, ErrorKind, Read, Write},
@@ -273,6 +273,13 @@ impl Limits {
             ..Self::default()
         }
     }
+
+    pub fn speech() -> Self {
+        Self {
+            response: Duration::from_secs(30),
+            ..Self::default()
+        }
+    }
 }
 
 impl Default for Limits {
@@ -288,6 +295,67 @@ impl Default for Limits {
     }
 }
 
+pub(crate) fn persist(
+    limit: Duration,
+    cancel: &AtomicBool,
+    mut step: impl FnMut() -> io::Result<bool>,
+) -> io::Result<()> {
+    let deadline = Instant::now() + limit;
+    loop {
+        if cancel.load(Ordering::SeqCst) || Instant::now() >= deadline {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        match step() {
+            Ok(true) => return Ok(()),
+            Ok(false) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                ) => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+#[cfg(feature = "announce-https")]
+pub type Time = Option<Sample>;
+#[cfg(not(feature = "announce-https"))]
+#[derive(Clone, Copy)]
+pub struct Time;
+
+#[cfg(feature = "announce-https")]
+pub fn time(origin: &Origin, cancel: &AtomicBool, order: &Order) -> Result<Time, Refusal> {
+    ask(origin, order, |clock| clock.sample(cancel))
+}
+
+#[cfg(feature = "announce-https")]
+pub fn last_time(origin: &Origin, cancel: &AtomicBool, order: &Order) -> Result<Time, Refusal> {
+    ask(origin, order, |clock| clock.last_sample(cancel))
+}
+
+#[cfg(feature = "announce-https")]
+fn ask(
+    origin: &Origin,
+    order: &Order,
+    sample: impl FnOnce(&Clock) -> Result<Sample, Missing>,
+) -> Result<Time, Refusal> {
+    if !origin.secured() {
+        return Ok(None);
+    }
+    let clock = order.clock.as_ref().ok_or(Fault::NoTime)?;
+    sample(clock).map(Some).map_err(|missing| match missing {
+        Missing::Cancelled => Refusal::Cancelled,
+        Missing::Unanswered => Fault::NoTime.into(),
+        Missing::Invalid => Fault::BadTime.into(),
+    })
+}
+
+#[cfg(not(feature = "announce-https"))]
+pub fn time(_: &Origin, _: &AtomicBool, _: &Order) -> Result<Time, Refusal> {
+    Ok(Time)
+}
+
 enum Transport {
     Plain(TcpStream),
     #[cfg(feature = "announce-https")]
@@ -299,20 +367,15 @@ impl Transport {
         origin: &Origin,
         limits: Limits,
         cancel: &AtomicBool,
-        order: &Order,
+        time: Time,
     ) -> Result<Self, Refusal> {
         #[cfg(feature = "announce-https")]
         if let Some(identity) = &origin.identity {
-            let clock = order.clock.as_ref().ok_or(Fault::NoTime)?;
-            let sample = clock.sample(cancel).map_err(|missing| match missing {
-                Missing::Cancelled => Refusal::Cancelled,
-                Missing::Unanswered => Fault::NoTime.into(),
-                Missing::Invalid => Fault::BadTime.into(),
-            })?;
+            let sample = time.ok_or(Fault::NoTime)?;
             let stream = Stream::open(origin.addr(), identity, sample, limits, cancel)?;
             return Ok(Self::Tls(Box::new(stream)));
         }
-        let _ = order;
+        let _ = time;
         let stream = connect(origin.addr(), limits, cancel)?;
         if origin.foreign && !peer_is_foreign(&stream) {
             return Err(Refusal::NotApproved);
@@ -320,16 +383,26 @@ impl Transport {
         stream
             .set_nodelay(true)
             .and_then(|()| stream.set_read_timeout(Some(READ_SLICE)))
-            .and_then(|()| stream.set_write_timeout(Some(limits.connect)))
+            .and_then(|()| stream.set_write_timeout(Some(READ_SLICE)))
             .map_err(|_| Refusal::Io)?;
         Ok(Self::Plain(stream))
     }
 
-    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+    fn write_all(&mut self, bytes: &[u8], limit: Duration, cancel: &AtomicBool) -> io::Result<()> {
         match self {
-            Self::Plain(stream) => stream.write_all(bytes),
+            Self::Plain(stream) => {
+                let mut rest = bytes;
+                persist(limit, cancel, || {
+                    let written = stream.write(rest)?;
+                    if written == 0 {
+                        return Err(ErrorKind::WriteZero.into());
+                    }
+                    rest = &rest[written..];
+                    Ok(rest.is_empty())
+                })
+            }
             #[cfg(feature = "announce-https")]
-            Self::Tls(stream) => stream.write_all(bytes),
+            Self::Tls(stream) => stream.write_all(bytes, limit, cancel),
         }
     }
 
@@ -466,6 +539,11 @@ impl Body {
         self.wire.deadline_kind = late;
     }
 
+    pub fn stalls_after(&mut self, stall: Duration) {
+        self.wire.stall = stall;
+        self.wire.deadline = None;
+    }
+
     pub fn capacity(&self) -> usize {
         receive_buffer(self.wire.stream.socket()).unwrap_or(0)
     }
@@ -548,11 +626,24 @@ pub fn fetch(
     origin: &Origin,
     target: &str,
     limits: Limits,
+    late: Option<Instant>,
     cancel: Arc<AtomicBool>,
     order: &Order,
 ) -> Result<Body, Refusal> {
+    let time = time(origin, &cancel, order)?;
+    fetch_at(origin, target, limits, late, cancel, time)
+}
+
+pub fn fetch_at(
+    origin: &Origin,
+    target: &str,
+    limits: Limits,
+    late: Option<Instant>,
+    cancel: Arc<AtomicBool>,
+    time: Time,
+) -> Result<Body, Refusal> {
     let mut started = Instant::now();
-    let mut stream = Transport::open(origin, limits, &cancel, order)?;
+    let mut stream = Transport::open(origin, limits, &cancel, time)?;
     if origin.secured() {
         started = Instant::now();
     }
@@ -562,13 +653,19 @@ pub fn fetch(
         env!("CARGO_PKG_VERSION")
     );
     stream
-        .write_all(request.as_bytes())
-        .map_err(|_| Refusal::Io)?;
+        .write_all(request.as_bytes(), limits.connect, &cancel)
+        .map_err(|_| {
+            if cancel.load(Ordering::SeqCst) {
+                Refusal::Cancelled
+            } else {
+                Refusal::Io
+            }
+        })?;
     let mut wire = Wire {
         stream,
         cancel,
         stall: limits.response,
-        deadline: Some(started + limits.response),
+        deadline: Some(late.unwrap_or(started + limits.response)),
         deadline_kind: Refusal::ResponseTimeout,
         buffer: Box::new([0; 1024]),
         start: 0,
@@ -803,6 +900,13 @@ pub mod tests {
     }
 
     pub fn serve(respond: impl FnOnce(TcpStream) + Send + 'static) -> Script {
+        serve_within(Duration::from_secs(3), respond)
+    }
+
+    pub fn serve_within(
+        wait: Duration,
+        respond: impl FnOnce(TcpStream) + Send + 'static,
+    ) -> Script {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let handle = thread::spawn(move || {
@@ -811,7 +915,7 @@ pub mod tests {
             let mut stream = loop {
                 match listener.accept() {
                     Ok((stream, _)) => break stream,
-                    Err(_) if started.elapsed() < Duration::from_secs(3) => {
+                    Err(_) if started.elapsed() < wait => {
                         thread::sleep(Duration::from_millis(5));
                     }
                     Err(_) => return None,
@@ -837,6 +941,49 @@ pub mod tests {
         String::from_utf8(head).unwrap()
     }
 
+    #[test]
+    fn a_stalled_request_write_ends_at_its_cancel_or_limit() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let origin = origin(listener.local_addr().unwrap());
+        let time = time(&origin, &cancel, &Order::now()).unwrap();
+        let mut stream = Transport::open(&origin, Limits::default(), &cancel, time).unwrap();
+        let _held = listener.accept().unwrap();
+        #[allow(irrefutable_let_patterns)]
+        let Transport::Plain(socket) = &mut stream else {
+            panic!("not plain");
+        };
+        socket.set_nonblocking(true).unwrap();
+        for _ in 0..3 {
+            while socket.write(&[0; 65_536]).is_ok() {}
+            thread::sleep(Duration::from_millis(100));
+        }
+        socket.set_nonblocking(false).unwrap();
+        let request = vec![0; 8 << 20];
+        let began = Instant::now();
+        let limit = Duration::from_millis(300);
+        assert!(stream.write_all(&request, limit, &cancel).is_err());
+        assert!(
+            began.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            began.elapsed()
+        );
+        let stop = Arc::clone(&cancel);
+        let stopper = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(200));
+            stop.store(true, Ordering::SeqCst);
+        });
+        let began = Instant::now();
+        let limit = Duration::from_secs(10);
+        assert!(stream.write_all(&request, limit, &cancel).is_err());
+        assert!(
+            began.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            began.elapsed()
+        );
+        stopper.join().unwrap();
+    }
+
     pub fn origin(addr: SocketAddr) -> Origin {
         Origin::parse(&format!("http://{addr}/announce/")).unwrap()
     }
@@ -857,6 +1004,7 @@ pub mod tests {
             &origin(addr),
             "/announce/a.wav",
             limits,
+            None,
             Arc::new(AtomicBool::new(false)),
             &Order::now(),
         )?;
@@ -1068,6 +1216,7 @@ pub mod tests {
             &origin(script.addr),
             "/announce/a.wav",
             limits,
+            None,
             Arc::clone(&cancel),
             &Order::now(),
         )
@@ -1118,6 +1267,7 @@ pub mod tests {
                 &origin(addr),
                 "/announce/a.wav",
                 patient,
+                None,
                 stop,
                 &Order::now(),
             )
@@ -1285,10 +1435,18 @@ pub mod tests {
             &origin(addr),
             "/announce/a.wav",
             limits,
+            None,
             Arc::new(AtomicBool::new(false)),
             &Order::now(),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn speech_gets_half_a_minute_for_its_first_sound() {
+        assert_eq!(Limits::speech().response, Duration::from_secs(30));
+        assert_eq!(Limits::speech().stall, Duration::from_secs(5));
+        assert_eq!(Limits::speech().connect, Limits::default().connect);
     }
 
     #[test]
@@ -1500,6 +1658,7 @@ pub mod tests {
             &foreign,
             "/announce/a.wav",
             quick(),
+            None,
             Arc::new(AtomicBool::new(false)),
             &Order::now(),
         )
@@ -1528,6 +1687,7 @@ pub mod tests {
             &foreign,
             "/announce/a.wav",
             quick(),
+            None,
             Arc::new(AtomicBool::new(false)),
             &Order::now(),
         )
@@ -1551,6 +1711,7 @@ pub mod tests {
             &origin(listener.local_addr().unwrap()),
             "/announce/a.wav",
             quick(),
+            None,
             Arc::new(AtomicBool::new(true)),
             &Order::now(),
         )

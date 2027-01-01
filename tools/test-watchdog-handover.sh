@@ -257,10 +257,13 @@ handover_tree() {
 	cat > "$H/init" <<'EOF'
 #!/busybox sh
 PATH=/bin
-/busybox mkdir -p /bin /newroot
+/busybox mkdir -p /bin /newroot /layers
 /busybox --install -s /bin
 /watchdogd || exit 1
-mount -t tmpfs tmpfs /newroot || exit 1
+mount -t tmpfs tmpfs /layers || exit 1
+mkdir -p /layers/lower/run/opendot /layers/upper /layers/work
+: > /layers/lower/run/opendot/reachable
+mount -t overlay overlay -o lowerdir=/layers/lower,upperdir=/layers/upper,workdir=/layers/work /newroot || exit 1
 mkdir -p /newroot/bin /newroot/proc /newroot/sys /newroot/dev /newroot/run /newroot/out
 for f in /busybox $LIBS; do
 	mkdir -p "/newroot$(dirname "$f")"
@@ -304,8 +307,14 @@ report_after() {
 	cat /run/opendot/supervisor
 }
 sleep 6
+[ -f /run/opendot/reachable ] && [ ! -s /run/opendot/reachable ] && [ ! -e /run/opendot/supervisor ] && echo kept > /out/overlay
 mount -t tmpfs tmpfs /run
 report '^confirmed never$' > /out/first
+mkdir /stale
+: > /stale/reachable
+mount -o bind /stale /run/opendot && [ -f /run/opendot/reachable ] && sleep 11 && [ ! -e /run/opendot/supervisor ] && echo kept > /out/bound
+umount /run/opendot
+report_after "$(checked_centis)" > /out/unbound
 : > /run/opendot/reachable-file
 ln -s reachable-file /run/opendot/reachable &&
 	[ -L /run/opendot/reachable ] && [ -f /run/opendot/reachable ] &&
@@ -357,6 +366,10 @@ handover_tests() {
 	[ "$(wc -l < "$first")" = 17 ] && grep -qx 'slot b' "$first" && grep -qx 'trial 1' "$first" &&
 		grep -qx "boot-id $(cat "$H/out/boot-id")" "$first" && grep -qx 'end' "$first"
 	handed_over $? "after switch_root the supervisor reports this boot to the new /run"
+	[ -s "$H/out/overlay" ] && grep -qx 'confirmed never' "$first"
+	handed_over $? "a marker left in the image while /run is not mounted confirms nothing"
+	[ -s "$H/out/bound" ] && grep -qx 'confirmed never' "$H/out/unbound"
+	handed_over $? "a marker in a folder that is not on the tmpfs of /run confirms nothing"
 	grep -qx 'feed 1' "$first" && grep -qx 'alive 0' "$first" && grep -qx 'keepalive failed' "$first" &&
 		grep -qx 'fed never' "$first" && grep -q 'refused a keepalive' "$H/kmsg"
 	handed_over $? "a device that refuses the keepalive ioctl is reported as a failed feed"
@@ -373,7 +386,21 @@ handover_tests() {
 	handed_over $? "the report goes away when the supervisor is killed"
 }
 
+marker_tests() {
+	removal=$(sed -n '/^rm -f "\$NEWROOT\/run\/opendot\/reachable"/,/^$/p' "$BOARD/stage1/init")
+	printf 'log() {\n\techo "$*"\n}\nNEWROOT=$1\n%s\necho continued\n' "$removal" > "$WORK/removal"
+	mkdir -p "$WORK/marker/run/opendot"
+	: > "$WORK/marker/run/opendot/reachable"
+	[ -n "$removal" ] && sh "$WORK/removal" "$WORK/marker" > "$WORK/out" 2>&1 && [ ! -e "$WORK/marker/run/opendot/reachable" ] && echo continued | cmp -s - "$WORK/out"
+	result $? "stage 1 removes a marker below the new /run without a word"
+	mkdir -p "$WORK/marker/run/opendot/reachable/kept"
+	sh "$WORK/removal" "$WORK/marker" > "$WORK/out" 2> /dev/null
+	[ "$(wc -l < "$WORK/out")" = 2 ] && grep -q 'reachability marker .* was not removed' "$WORK/out" && tail -n 1 "$WORK/out" | grep -qx continued
+	result $? "stage 1 logs a marker it could not remove and goes on"
+}
+
 supervisor_tests() {
+	marker_tests
 	${CC:-cc} -O2 -Wall -o "$WORK/watchdogd" "$BOARD/stage1/opendot-watchdogd.c" 2> "$WORK/out"
 	result $? "the supervisor compiles for the host"
 	timeout 10 bwrap --unshare-all --die-with-parent --ro-bind / / --dev /dev --proc /proc --bind "$WORK" "$WORK" "$WORK/watchdogd"

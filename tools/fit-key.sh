@@ -17,8 +17,21 @@ fail() {
 OPENSSL=${OPENSSL:-openssl}
 
 fingerprint() {
-	"$OPENSSL" x509 -noout -modulus -in "$1" | sed 's/^Modulus=//' | tr 'A-F' 'a-f' | tr -d '\n' |
-		"$OPENSSL" dgst -sha256 -r | cut -d' ' -f1
+	modulus=$("$OPENSSL" x509 -noout -modulus -in "$1") || fail "cannot read the certificate $1"
+	modulus=${modulus#Modulus=}
+	case $modulus in
+	*[!0-9A-F]*) fail "$1 has no RSA key" ;;
+	esac
+	[ ${#modulus} -eq 1024 ] || fail "$1 has no RSA-4096 key"
+	case $modulus in
+	[89A-F]*) ;;
+	*) fail "$1 has no RSA-4096 key" ;;
+	esac
+	modulus=$(printf '%s' "$modulus" | tr 'A-F' 'a-f') || fail "cannot hash the modulus of $1"
+	digest=$(printf '%s' "$modulus" | "$OPENSSL" dgst -sha256 -r) || fail "cannot hash the modulus of $1"
+	digest=${digest%% *}
+	[ ${#digest} -eq 64 ] || fail "cannot hash the modulus of $1"
+	echo "$digest"
 }
 
 [ $# -ge 2 ] || usage
@@ -46,9 +59,9 @@ case $name in
 '' | *[!A-Za-z0-9_-]*) fail "NAME must match [A-Za-z0-9_-]+" ;;
 esac
 
-repo=$(cd "$(dirname "$0")/.." && pwd)
+repo=$(cd "$(dirname "$0")/.." && pwd -P)
 mkdir -p "$dir"
-dir=$(cd "$dir" && pwd)
+dir=$(cd "$dir" && pwd -P)
 case $dir/ in
 "$repo"/*) fail "$dir is inside the repository" ;;
 esac
@@ -56,24 +69,47 @@ chmod 0700 "$dir"
 key=$dir/$name.key
 crt=$dir/$name.crt
 for f in "$key" "$crt"; do
-	[ ! -e "$f" ] || fail "$f exists, not overwriting"
+	[ ! -e "$f" ] && [ ! -L "$f" ] || fail "$f exists, not overwriting"
 done
 
 umask 077
+tmp=$(mktemp -d "$dir/.fit-key.XXXXXX")
+complete=no
+inode() {
+	ls -di "$1" 2>/dev/null | awk 'NR == 1 { print $1 }'
+}
+placed() {
+	staged=$(inode "$2")
+	[ -n "$staged" ] && [ "$(inode "$1")" = "$staged" ]
+}
+cleanup() {
+	trap '' HUP INT TERM
+	if [ "$complete" = no ]; then
+		! placed "$crt" "$tmp/crt" || rm -f "$crt"
+	fi
+	rm -rf "$tmp"
+}
+trap cleanup EXIT
+trap 'exit 1' HUP INT TERM
 if [ "$temporary" = yes ]; then
-	"$OPENSSL" genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:4096 -out "$key"
+	"$OPENSSL" genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:4096 -out "$tmp/key"
 	passin=
 elif [ -n "${PASS_FILE:-}" ]; then
-	"$OPENSSL" genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:4096 -aes-256-cbc -pass "file:$PASS_FILE" -out "$key"
+	"$OPENSSL" genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:4096 -aes-256-cbc -pass "file:$PASS_FILE" -out "$tmp/key"
 	passin=file:$PASS_FILE
 else
-	"$OPENSSL" genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:4096 -aes-256-cbc -out "$key"
+	"$OPENSSL" genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:4096 -aes-256-cbc -out "$tmp/key"
 	passin=
 fi
-chmod 0400 "$key"
-"$OPENSSL" req -batch -new -x509 -key "$key" ${passin:+-passin "$passin"} -sha256 -days 36500 \
-	-subj "/O=OpenDot/CN=$name" -out "$crt"
-chmod 0444 "$crt"
+chmod 0400 "$tmp/key"
+"$OPENSSL" req -batch -new -x509 -key "$tmp/key" ${passin:+-passin "$passin"} -sha256 -days 36500 \
+	-subj "/O=OpenDot/CN=$name" -out "$tmp/crt"
+chmod 0444 "$tmp/crt"
+sha=$(fingerprint "$tmp/crt")
+ln "$tmp/crt" "$crt"
+trap '' HUP INT TERM
+ln "$tmp/key" "$key"
+complete=yes
 echo "$key"
 echo "$crt"
-echo "modulus SHA-256 $(fingerprint "$crt")"
+echo "modulus SHA-256 $sha"

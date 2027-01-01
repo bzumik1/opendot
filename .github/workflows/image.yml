@@ -180,7 +180,7 @@ jobs:
           LAB_QEMU_IMAGE=$(cat target/ci-ota-tools.id)
           export LAB_QEMU_IMAGE
           sh bootctl-ubi/lab/prepare-kernel-net.sh out/dl/linux/linux-6.12.120.tar.xz
-          LAB_KERNEL_TREE="$LAB_NET_OUT/linux" LAB_KERNEL_IMAGE="$LAB_QEMU_IMAGE" sh bootctl-ubi/lab/build-kernel-net.sh
+          LAB_KERNEL_JOBS=$(nproc) LAB_KERNEL_TREE="$LAB_NET_OUT/linux" LAB_KERNEL_IMAGE="$LAB_QEMU_IMAGE" sh bootctl-ubi/lab/build-kernel-net.sh
           busybox=busybox:1.37.0-musl@sha256:ab3c17bffe320906cb217e1ef8d840a2c188a4a133b53216f6f10acb6360981d
           docker pull --platform=linux/arm64 "$busybox"
           id=$(docker create --pull=never --platform=linux/arm64 --network=none "$busybox")

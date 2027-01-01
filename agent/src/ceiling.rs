@@ -84,6 +84,11 @@ impl<S: Sink> Sink for Ceiling<S> {
         self.sink.discard();
     }
 
+    #[cfg(feature = "announce")]
+    fn started(&mut self) -> bool {
+        self.sink.started()
+    }
+
     fn healthy(&self) -> bool {
         !self.broken && self.sink.healthy()
     }
@@ -125,6 +130,30 @@ mod tests {
         fn discard(&mut self) {
             *self.discards.lock().unwrap() += 1;
         }
+    }
+
+    #[cfg(feature = "announce")]
+    #[test]
+    fn the_ceiling_passes_on_that_the_output_has_not_started() {
+        struct Idle;
+
+        impl Sink for Idle {
+            fn begin(&mut self, _: Format) {}
+
+            fn write(&mut self, _: &[u8], _: &AtomicBool) -> bool {
+                true
+            }
+
+            fn drain(&mut self, _: &AtomicBool) -> bool {
+                true
+            }
+
+            fn started(&mut self) -> bool {
+                false
+            }
+        }
+
+        assert!(!Ceiling::new(Idle).started());
     }
 
     fn bytes(samples: &[i16]) -> Vec<u8> {

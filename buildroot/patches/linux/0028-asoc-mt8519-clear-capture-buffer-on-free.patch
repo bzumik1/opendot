@@ -1,0 +1,61 @@
+Subject: [PATCH] ASoC: mt8519: clear the capture buffer when it is released
+
+snd_pcm_hw_params() clears the DMA buffer only for drivers without a copy
+operation. This driver registers one, so the clear is skipped. The buffer
+is normally preallocated once for each stream, and hw_free and close only
+detach it, so the end of a recording stays in memory until the next
+capture overwrites it.
+
+Clear the buffer of a capture stream before it is released, over its whole
+allocated size. runtime->dma_bytes is the size of the last configuration
+and can be smaller. A second release finds no buffer and clears nothing.
+Playback is unchanged.
+
+snd_pcm_lib_malloc_pages() also releases a buffer, when a second hw_params
+asks for more than it holds. Clear it before that call, so that it does not
+matter whether the larger allocation succeeds.
+
+The AFE SRAM branch is not cleared. No front end selects it today. SRAM is
+mapped with ioremap and needs memset_io() before anybody does.
+
+---
+--- a/sound/soc/mediatek/mt8519/mt8519-afe-pcm.c
++++ b/sound/soc/mediatek/mt8519/mt8519-afe-pcm.c
+@@ -1471,6 +1471,14 @@
+ 	return irq_fs;
+ }
+ 
++static void mt8519_clear_capture_dmabuf(struct snd_pcm_substream *substream)
++{
++	struct snd_dma_buffer *dma_buf = substream->runtime->dma_buffer_p;
++
++	if (substream->stream == SNDRV_PCM_STREAM_CAPTURE && dma_buf)
++		memset(dma_buf->area, 0, dma_buf->bytes);
++}
++
+ static int mt8519_alloc_dmabuf(struct snd_pcm_substream *substream,
+ 			       struct snd_pcm_hw_params *params,
+ 			       struct snd_soc_dai *dai)
+@@ -1483,9 +1491,13 @@
+ 	const struct mtk_base_memif_data *data = memif->data;
+ 	struct mt8519_fe_dai_data *fe_data = &afe_priv->fe_data[dai_id];
+ 	const size_t request_size = params_buffer_bytes(params);
++	struct snd_dma_buffer *old_buf = substream->runtime->dma_buffer_p;
+ 	int ret;
+ 
+ 	if (request_size > fe_data->sram_size) {
++		if (!fe_data->use_sram && old_buf && old_buf->bytes < request_size)
++			mt8519_clear_capture_dmabuf(substream);
++
+ 		ret = snd_pcm_lib_malloc_pages(substream, request_size);
+ 		if (ret < 0) {
+ 			dev_info(afe->dev,
+@@ -1527,6 +1539,8 @@
+ 	if (fe_data->use_sram) {
+ 		snd_pcm_set_runtime_buffer(substream, NULL);
+ 	} else {
++		mt8519_clear_capture_dmabuf(substream);
++
+ 		ret = snd_pcm_lib_free_pages(substream);
+ 
+ 		mt8519_afe_unblock_dpidle(afe);
