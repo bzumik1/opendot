@@ -2,7 +2,7 @@ mod common;
 mod copies;
 
 use common::*;
-use copies::{Change, Kind, TABLE, copy};
+use copies::{Change, Kind, TABLE, copy, unname};
 use opendot_flasher::api::{Action, Back, Backend, LinkKind, Outcome, Stamped, StepInput};
 use opendot_flasher::core::backup::part_path;
 use opendot_flasher::core::bl2::First;
@@ -278,6 +278,32 @@ fn a_doubled_identity_stops_expert_mode_before_the_attach() {
 #[test]
 fn a_doubled_volume_table_stops_expert_mode_before_the_attach() {
     refused_before_the_attach("volume-table");
+}
+
+#[test]
+fn data_without_a_volume_header_stops_expert_mode_before_the_attach() {
+    let bench = Bench::new();
+    let path = bench.base.join("root/dev/mtd7");
+    let mut flash = fs::read(&path).unwrap();
+    let id = bench
+        .plan
+        .volumes
+        .iter()
+        .find(|volume| volume.name == "system_a")
+        .map_or(TABLE, |volume| volume.id);
+    unname(&mut flash, id);
+    fs::write(&path, flash).unwrap();
+    let before = contents(&bench);
+    let engine = bench.engine().unwrap();
+    let stop = bench.drive(&engine, None).unwrap_err();
+    assert_eq!(stop.code, "E_UNCERTAIN", "{stop}");
+    assert!(stop.text.contains("(unnamed-data)"), "{stop}");
+    assert!(!stop.text.contains("may help"), "{stop}");
+    assert_eq!(engine.snapshot().at, "forward/extract");
+    assert!(!engine.snapshot().can_rollback);
+    assert!(!sent(&bench).contains("flash attach"));
+    assert_eq!(contents(&bench), before);
+    assert!(!bench.session.join("old").exists());
 }
 
 fn saved_before_the_check(bench: &Bench, name: &str) {

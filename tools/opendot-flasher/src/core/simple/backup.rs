@@ -7,7 +7,7 @@ use crate::core::backup::{
     BackupUbi, ecc_offsets, part_path, read_manifest, run_backup, ubi_source, verify_backup,
 };
 use crate::core::bytes::{nonce, sha};
-use crate::core::identify::{Check, IDME_VOLUME, Identity, contested, identify};
+use crate::core::identify::{Check, IDME_VOLUME, Identity, UNNAMED, contested, identify};
 use crate::core::journal::Manifest;
 use crate::core::plan::Plan;
 use crate::core::store::{Store, copy_file, plain_digest};
@@ -184,9 +184,14 @@ impl Core {
     }
 
     fn uncertain(&mut self, checks: Vec<String>) -> Stop {
+        let kind = if checks.iter().any(|check| check == UNNAMED) {
+            ProblemKind::Help
+        } else {
+            ProblemKind::Retry
+        };
         self.view.problem = Some(SimpleProblem {
             code: "E_BACKUP".to_owned(),
-            kind: ProblemKind::Retry,
+            kind,
             checks,
             interrupted: false,
         });

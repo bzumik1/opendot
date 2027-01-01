@@ -13,6 +13,9 @@ use std::collections::{BTreeMap, BTreeSet};
 const TABLE_ID: u32 = 0x7fff_efff;
 const TABLE_LEBS: usize = 2;
 const TABLE: &str = "volume-table";
+const WHOLE: &str = "flash";
+pub const UNNAMED: &str = "unnamed-data";
+const UNREAD: &str = "unread-block";
 const RECORD: usize = 172;
 const RECORDS: usize = 128;
 const VID_AT: usize = 2048;
@@ -59,6 +62,7 @@ struct Flash<'a> {
     copies: BTreeMap<(u32, u32), Block>,
     doubled: BTreeSet<(u32, u32)>,
     damaged: BTreeSet<usize>,
+    nameless: BTreeSet<&'static str>,
 }
 
 fn data_of(geometry: &Geometry, raw: &[u8]) -> Vec<u8> {
@@ -68,6 +72,21 @@ fn data_of(geometry: &Geometry, raw: &[u8]) -> Vec<u8> {
         .collect()
 }
 
+fn nameless(data: &[u8], data_at: usize, unread: [bool; 2]) -> Option<&'static str> {
+    let blank = |part: &[u8]| part.iter().all(|byte| *byte == 0xff);
+    let counted = data[..5] == *b"UBI#\x01" && crc_raw(&data[..60]) == be32(data, 60);
+    let [header_unread, data_unread] = unread;
+    let empty = !data_unread && blank(&data[data_at..]);
+    let used = header_unread || counted && !blank(&data[VID_AT..VID_AT + 64]);
+    if empty || !used {
+        None
+    } else if counted && !data_unread {
+        Some(UNNAMED)
+    } else {
+        Some(UNREAD)
+    }
+}
+
 impl<'a> Flash<'a> {
     fn scan(plan: &Plan, source: &'a dyn RawSource, ecc: &[u64]) -> Outcome<Flash<'a>> {
         let geometry = Geometry::of(plan);
@@ -75,11 +94,19 @@ impl<'a> Flash<'a> {
         let mut copies: BTreeMap<(u32, u32), Block> = BTreeMap::new();
         let mut numbers = BTreeSet::new();
         let mut doubled = BTreeSet::new();
+        let mut nameless_blocks = BTreeSet::new();
+        let unread = |peb: usize, from: usize, to: usize| {
+            let start = (peb * geometry.peb) as u64;
+            let area = start + from as u64..start + to as u64;
+            ecc.iter().any(|offset| area.contains(offset))
+        };
         for peb in 0..source.pebs() {
             let raw = source.read(peb as u64 * geometry.raw_peb() as u64, geometry.raw_peb())?;
             let data = data_of(&geometry, &raw);
             let head = &data[VID_AT..VID_AT + 64];
             if head[..5] != *b"UBI!\x01" || crc_raw(&head[..60]) != be32(head, 60) {
+                let errors = [unread(peb, 0, data_at), unread(peb, data_at, geometry.peb)];
+                nameless_blocks.extend(nameless(&data, data_at, errors));
                 continue;
             }
             let size = be32(head, 20) as usize;
@@ -112,6 +139,7 @@ impl<'a> Flash<'a> {
             copies,
             doubled,
             damaged,
+            nameless: nameless_blocks,
         })
     }
 
@@ -131,8 +159,9 @@ impl<'a> Flash<'a> {
         });
         let mut unclear = Vec::new();
         if map.is_err() {
-            unclear.push("flash".to_owned());
+            unclear.push(WHOLE.to_owned());
         }
+        unclear.extend(self.nameless.iter().map(|name| (*name).to_owned()));
         let volumes = identity.map(|volume| (IDME_VOLUME, volume.id, volume.lebs));
         for (name, id, lebs) in std::iter::once((TABLE, TABLE_ID, TABLE_LEBS)).chain(volumes) {
             let disputed = match &map {
@@ -503,6 +532,7 @@ pub fn contested(
                 .iter()
                 .any(|(_, first, second)| name == *first || name == *second)
     };
+    let nameless = flash.nameless.iter().map(|name| (*name).to_owned());
     let table = (!flash.agrees(map, TABLE_ID, TABLE_LEBS)).then(|| TABLE.to_owned());
     let volumes = plan
         .volumes
@@ -510,7 +540,7 @@ pub fn contested(
         .filter(|volume| judged(&volume.name) || saved.contains(&volume.name.as_str()))
         .filter(|volume| !flash.agrees(map, volume.id, volume.lebs))
         .map(|volume| volume.name.clone());
-    Ok(table.into_iter().chain(volumes).collect())
+    Ok(nameless.chain(table).chain(volumes).collect())
 }
 
 pub fn identify(
@@ -537,4 +567,109 @@ pub fn identify(
         fingerprint,
         unclear,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EC: usize = 60;
+    const VID: usize = VID_AT + 60;
+
+    struct One(Vec<u8>);
+
+    impl RawSource for One {
+        fn pebs(&self) -> usize {
+            1
+        }
+
+        fn read(&self, offset: u64, length: usize) -> Outcome<Vec<u8>> {
+            Ok(self.0[offset as usize..offset as usize + length].to_vec())
+        }
+    }
+
+    fn block(plan: &Plan, volume: bool, filled: bool) -> Vec<u8> {
+        let geometry = Geometry::of(plan);
+        let mut raw = vec![0xff; geometry.raw_peb()];
+        let mut header = |at: usize, magic: &[u8; 5]| {
+            raw[at..at + 64].fill(0);
+            raw[at..at + 5].copy_from_slice(magic);
+            let sum = crc_raw(&raw[at..at + 60]);
+            raw[at + 60..at + 64].copy_from_slice(&sum.to_be_bytes());
+        };
+        header(0, b"UBI#\x01");
+        if volume {
+            header(VID_AT, b"UBI!\x01");
+        }
+        if filled {
+            let last = geometry.raw_peb() - geometry.oob - 1;
+            raw[last] = 0;
+        }
+        raw
+    }
+
+    #[test]
+    fn data_that_no_volume_header_names_makes_the_backup_uncertain() {
+        let plan = Plan::shipped();
+        let page = plan.limits.page as u64;
+        let last = plan.limits.peb as u64 - page;
+        let wiped = |mut raw: Vec<u8>| {
+            raw[..plan.limits.page].fill(0xff);
+            raw
+        };
+        let broken = |mut raw: Vec<u8>, places: &[usize]| {
+            for at in places {
+                raw[*at] ^= 1;
+            }
+            raw
+        };
+        let used = || block(&plan, true, true);
+        let begun = || block(&plan, true, false);
+        let free = || block(&plan, false, false);
+        type Case<'a> = (&'a str, Vec<u8>, &'a [u64], Option<&'a str>);
+        let cases: [Case; 17] = [
+            ("whole", used(), &[], None),
+            ("volume header", broken(used(), &[VID]), &[], Some(UNNAMED)),
+            ("begun", broken(begun(), &[VID]), &[], None),
+            ("begun, unread header", broken(begun(), &[VID]), &[0], None),
+            (
+                "begun, unread data",
+                broken(begun(), &[VID]),
+                &[last],
+                Some(UNREAD),
+            ),
+            ("unread data", broken(used(), &[VID]), &[page], Some(UNREAD)),
+            ("erase header", broken(used(), &[EC]), &[], None),
+            ("both", broken(used(), &[EC, VID]), &[], None),
+            (
+                "both, unread",
+                broken(used(), &[EC, VID]),
+                &[0],
+                Some(UNREAD),
+            ),
+            ("no volume header", block(&plan, false, true), &[], None),
+            (
+                "no header, unread",
+                block(&plan, false, true),
+                &[0],
+                Some(UNNAMED),
+            ),
+            ("free", free(), &[], None),
+            ("free, unread", free(), &[0], None),
+            ("read as blank", wiped(used()), &[0], Some(UNREAD)),
+            ("another block", used(), &[last + page], None),
+            ("unread header", broken(used(), &[VID]), &[0], Some(UNNAMED)),
+            (
+                "unread block",
+                broken(used(), &[VID]),
+                &[0, last],
+                Some(UNREAD),
+            ),
+        ];
+        for (name, raw, ecc, found) in cases {
+            let source = One(raw);
+            let flash = Flash::scan(&plan, &source, ecc).unwrap();
+            assert_eq!(flash.nameless, found.into_iter().collect(), "{name}");
+        }
+    }
 }

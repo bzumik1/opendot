@@ -173,6 +173,12 @@ describe('the choice of BL2 before U-Boot is written', () => {
   })
 })
 
+const heldAt = (flash: Buffer, name: string): number => {
+  const id = plan.volumes.find((volume) => volume.name === name)?.id
+  return Array.from({ length: flash.length / RAW_PEB }, (_, peb) => peb * RAW_PEB).findIndex((at) =>
+    flash.toString('latin1', at + 2048, at + 2052) === 'UBI!' && flash.readUInt32BE(at + 2056) === id && flash.readUInt32BE(at + 2060) === 0)
+}
+
 const newerCopy = (flash: Buffer, name: string): void => {
   const id = plan.volumes.find((volume) => volume.name === name)?.id ?? 0x7fffefff
   const blocks = Array.from({ length: flash.length / RAW_PEB }, (_, peb) => flash.subarray(peb * RAW_PEB, (peb + 1) * RAW_PEB))
@@ -188,6 +194,7 @@ const newerCopy = (flash: Buffer, name: string): void => {
 }
 
 const refusal = (name: string) => ({ code: 'E_UNCERTAIN', message: expect.stringContaining(`what ${name} holds`) })
+const unnamed = { code: 'E_UNCERTAIN', message: expect.stringMatching(/\(unnamed-data\)(?!.*may help)/) }
 
 describe('a backup that is not certain', () => {
   for (const name of ['boot_a', 'misc', 'idme_nand', 'volume-table']) {
@@ -207,6 +214,36 @@ describe('a backup that is not certain', () => {
       expect(contents(bench)).toEqual(before)
     })
   }
+
+  test('data without a volume header stops before the attach', async () => {
+    const bench = stages().make()
+    const path = join(bench.base, 'root/dev/mtd7')
+    const flash = readFileSync(path)
+    const at = heldAt(flash, 'system_a') * RAW_PEB + 2108
+    flash[at] = (flash[at] as number) ^ 1
+    writeFileSync(path, flash)
+    const before = contents(bench)
+    bench.strike([])
+    const engine = await bench.engine()
+    await expect(bench.drive(engine)).rejects.toMatchObject(unnamed)
+    expect(engine.snapshot()).toMatchObject({ at: 'forward/extract', canRollback: false })
+    expect(bench.struck('flash attach')).toBe(0)
+    expect(contents(bench)).toEqual(before)
+  })
+
+  test('an unreadable first page of a saved volume stops before the attach', async () => {
+    const bench = stages().make()
+    const path = join(bench.base, 'root/dev/mtd7')
+    const flash = readFileSync(path)
+    const held = heldAt(flash, 'boot_a')
+    flash.fill(0, held * RAW_PEB, held * RAW_PEB + plan.limits.page)
+    writeFileSync(path, flash)
+    bench.faults({ ecc: [[plan.device.ubiMtd, held * plan.limits.peb]] })
+    bench.strike([])
+    const engine = await bench.engine()
+    await expect(bench.drive(engine)).rejects.toMatchObject(refusal('unread-block'))
+    expect(bench.struck('flash attach')).toBe(0)
+  })
 
   const { from } = stages('attach-1', 'attach-4')
 

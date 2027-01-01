@@ -1,4 +1,5 @@
 import type { Fault, PlugPhase, PlugWhy, ProblemKind, Simple, Stage, WebPart, WorkPart } from '../../core/backend'
+import { UNNAMED } from '../../core/ubi'
 import type { Key } from '../lang'
 
 export const POINTS = ['unit', 'cable', 'only', 'power', 'stay', 'loss'] as const
@@ -134,7 +135,7 @@ export const FAULTS: Record<Fault, Key> = {
   'no-start': 'demo.faults.no-start',
 }
 
-export type Entry = 'need' | 'unplug' | 'found' | 'closed' | 'back' | 'dead' | 'other' | 'unverified' | 'address' | 'return' | 'stop'
+export type Entry = 'need' | 'unplug' | 'found' | 'closed' | 'back' | 'dead' | 'other' | 'unverified' | 'address' | 'return' | 'unnamed' | 'stop'
 
 export interface Stop {
   title: Key
@@ -154,6 +155,9 @@ export const stopView = (problem: NonNullable<Simple['problem']>, restoring = fa
   }
   if (problem.kind === 'plug' && problem.interrupted) {
     return { title: 'stopped.interrupted.title', text: 'stopped.interrupted.text', action: 'retry', entry: null, light: 'alarm', key: false, cut: true }
+  }
+  if (problem.code === 'E_BACKUP' && problem.checks.includes(UNNAMED)) {
+    return { title: 'stopped.title', text: 'stopped.unnamed.text', next: 'stopped.unnamed.next', action: 'help', entry: 'unnamed', light: 'alarm', key: false, cut: false }
   }
   if (problem.code === 'E_BACKUP' && problem.checks.length > 0) {
     return { title: 'stopped.title', text: 'stopped.uncertain.text', next: 'stopped.uncertain.next', action: problem.kind, entry: null, light: 'alarm', key: false, cut: false }
@@ -215,7 +219,8 @@ const EARLIER: Record<string, Key> = { userdata: 'ended.reason.leftover', opendo
 const reasonOf = ({ code, checks }: NonNullable<Simple['problem']>, written: boolean): Key => {
   const earlier = checks.length === 1 ? EARLIER[checks[0] as string] : undefined
   if (earlier) return earlier
-  if (checks.length > 0) return code === 'E_BACKUP' ? 'stopped.uncertain.text' : 'stopped.differs'
+  if (code === 'E_BACKUP' && checks.length > 0) return checks.includes(UNNAMED) ? 'stopped.unnamed.text' : 'stopped.uncertain.text'
+  if (checks.length > 0) return 'stopped.differs'
   if (code === 'E_SESSION' && written) return 'ended.reason.earlier'
   return (written ? undefined : CLEAN[code]) ?? OWN[code] ?? codeKey(code)
 }
@@ -235,7 +240,8 @@ export const endView = (problem: NonNullable<Simple['problem']>, { written, inst
       report: false,
     }
   }
-  const unfit = problem.checks.length > 0 && problem.code !== 'E_BACKUP'
+  const uncertain = problem.code === 'E_BACKUP'
+  const unfit = uncertain ? problem.checks.includes(UNNAMED) : problem.checks.length > 0
   return {
     title: 'ended.title',
     reason: reasonOf(problem, written),
@@ -247,7 +253,7 @@ export const endView = (problem: NonNullable<Simple['problem']>, { written, inst
     entry: unfit ? 'other' : 'stop',
     again: !unfit,
     key: false,
-    report: problem.checks.some((check) => !EARLIER[check]),
+    report: !uncertain && problem.checks.some((check) => !EARLIER[check]),
   }
 }
 
@@ -284,5 +290,6 @@ export const QUESTIONS: (Question & { id: Entry })[] = [
   { id: 'unverified', q: 'help.unverified.q', a: 'help.unverified.a' },
   { id: 'address', q: 'help.address.q', a: 'help.address.a' },
   { id: 'return', q: 'help.return.q', a: 'help.return.a' },
+  { id: 'unnamed', q: 'help.unnamed.q', a: 'help.unnamed.a' },
   { id: 'stop', q: 'help.stop.q', a: 'help.stop.a' },
 ]

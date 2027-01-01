@@ -633,6 +633,7 @@ impl Core {
         let mut od = self.link.take().ok_or_else(link_lost)?;
         let hardware = self.setup.outside.hardware.clone();
         let stop = self.stop.clone();
+        let watch = hardware.watch();
         let port = std::thread::scope(|scope| {
             let waiter = scope.spawn(|| hardware.bl2(RAM_LIMIT, &stop));
             let asked = od.reboot();
@@ -648,6 +649,7 @@ impl Core {
         match pipe {
             Ok(pipe) => {
                 self.pipe = Some(pipe);
+                self.count_windows(watch.as_ref())?;
                 self.advance(Phase::DryRun)
             }
             Err(_) => {

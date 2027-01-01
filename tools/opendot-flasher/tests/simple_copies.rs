@@ -1,7 +1,10 @@
 mod copies;
 mod simple_common;
 
-use copies::{Change, Kind, RAW_PEB, TABLE, copy, position, readdress, stale_table};
+use copies::{
+    Change, Kind, RAW_PEB, TABLE, begun, copy, discarded, interrupted, position, readdress,
+    stale_table, unname,
+};
 use opendot_flasher::core::backup::{ecc_offsets, part_path, read_manifest, ubi_source};
 use opendot_flasher::core::bytes::{be32, sha};
 use opendot_flasher::core::identify::contested;
@@ -11,6 +14,7 @@ use opendot_flasher::core::ubi::scan_ubi;
 use simple_common::*;
 use std::fs;
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -18,6 +22,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 enum Plant {
     Copy(&'static str, Kind, Change),
     DamagedOnly(&'static str),
+    Unnamed(&'static str),
+    Begun(&'static str),
+    Discarded(&'static str),
+    Interrupted(&'static str, bool),
     Unreadable(&'static str),
     Readdressed(&'static str),
     StaleTable,
@@ -35,6 +43,7 @@ fn read_with(plants: &'static [Plant]) -> (Bench, Arc<SimpleEngine>, Outcome<Opt
     let path = bench.base.join("root/dev/mtd7");
     let faults = bench.base.join("faults.json");
     let peb = plan_peb(&bench);
+    let page = bench.plan.limits.page;
     let done = AtomicBool::new(false);
     let mut setup = bench.setup();
     let inner = setup.observer.take().unwrap();
@@ -47,6 +56,14 @@ fn read_with(plants: &'static [Plant]) -> (Bench, Arc<SimpleEngine>, Outcome<Opt
                     Plant::DamagedOnly(name) => {
                         let at = position(&flash, id(name));
                         flash[at * RAW_PEB + 60] ^= 1;
+                    }
+                    Plant::Unnamed(name) => unname(&mut flash, id(name)),
+                    Plant::Begun(name) => begun(&mut flash, id(name)),
+                    Plant::Discarded(name) => discarded(&mut flash, id(name)),
+                    Plant::Interrupted(name, counted) => {
+                        let at = interrupted(&mut flash, id(name), counted) * peb;
+                        let last = at + peb - page;
+                        fs::write(&faults, format!("{{\"ecc\":[[7,{at}],[7,{last}]]}}")).unwrap();
                     }
                     Plant::Unreadable(name) => {
                         let at = position(&flash, id(name)) * peb;
@@ -85,11 +102,31 @@ fn plant_again(bench: &Bench, name: &str) {
     fs::write(&path, flash).unwrap();
 }
 
+fn erased_by_the_echo(bench: &Bench) {
+    let faults = bench.base.join("faults.json");
+    let list: serde_json::Value = serde_json::from_slice(&fs::read(&faults).unwrap()).unwrap();
+    let at = list["ecc"][0][1].as_u64().unwrap() as usize / plan_peb(bench) * RAW_PEB;
+    let path = bench.base.join("root/dev/mtd7");
+    let mut flash = fs::read(&path).unwrap();
+    flash[at..at + RAW_PEB].fill(0xff);
+    fs::write(&path, flash).unwrap();
+    fs::write(&faults, "{}").unwrap();
+}
+
 fn waits_for_a_new_backup(bench: &Bench, engine: &SimpleEngine, check: &str) {
-    let stop = ("E_BACKUP".to_owned(), ProblemKind::Retry);
+    stopped_before_the_save(bench, engine, ProblemKind::Retry, &[check]);
+}
+
+fn stopped_before_the_save(
+    bench: &Bench,
+    engine: &SimpleEngine,
+    kind: ProblemKind,
+    checks: &[&str],
+) {
+    let stop = ("E_BACKUP".to_owned(), kind);
     assert_eq!(stopped(engine), stop);
     let now = view(engine);
-    assert_eq!(now.problem.unwrap().checks, [check]);
+    assert_eq!(now.problem.unwrap().checks, checks);
     assert!(now.untouched);
     let state = bench.journal();
     assert_eq!(state.phase, Phase::Read);
@@ -126,6 +163,19 @@ fn refused(plants: &'static [Plant], check: &str) -> Bench {
     assert_eq!(bench.journal().dump, 2);
     drop(engine);
     waits_for_a_new_backup(&bench, &bench.engine(), check);
+    bench
+}
+
+fn refused_for_good(plants: &'static [Plant], checks: &[&str]) -> Bench {
+    let (bench, engine, result) = read_with(plants);
+    assert_eq!(code(result), "E_BACKUP");
+    stopped_before_the_save(&bench, &engine, ProblemKind::Help, checks);
+    drop(engine);
+    bench.started_normally();
+    let engine = bench.engine();
+    stopped_before_the_save(&bench, &engine, ProblemKind::Help, checks);
+    assert_eq!(code(go(&engine, Go::Retry)), "E_STATE");
+    assert_eq!(bench.journal().dump, 2);
     bench
 }
 
@@ -202,6 +252,99 @@ fn a_volume_that_is_only_saved_is_compared() {
 #[test]
 fn a_single_copy_with_a_damaged_header_is_not_saved_as_empty() {
     refused(&[Plant::DamagedOnly("boot_a")], "boot_a");
+}
+
+#[test]
+fn a_saved_part_without_its_volume_header_is_not_saved_as_empty() {
+    refused_for_good(&[Plant::Unnamed("boot_a")], &["unnamed-data"]);
+}
+
+#[test]
+fn data_without_a_volume_header_is_told_together_with_a_doubled_identity() {
+    refused_for_good(
+        &[
+            Plant::Unnamed("boot_a"),
+            Plant::Copy("idme_nand", Kind::DamagedHeader, Change::Nothing),
+        ],
+        &["unnamed-data", "idme_nand"],
+    );
+}
+
+#[test]
+fn an_older_part_is_not_saved_for_a_newer_one_without_its_volume_header() {
+    refused_for_good(
+        &[
+            Plant::Unnamed("boot_a"),
+            Plant::Copy("boot_a", Kind::Stale, Change::LastByte),
+        ],
+        &["unnamed-data"],
+    );
+}
+
+#[test]
+fn a_saved_part_with_an_unreadable_first_page_is_not_saved_as_empty() {
+    refused(
+        &[
+            Plant::Unreadable("boot_a"),
+            Plant::DamagedOnly("boot_a"),
+            Plant::Unnamed("boot_a"),
+        ],
+        "unread-block",
+    );
+}
+
+#[test]
+fn a_block_whose_erasing_was_interrupted_leads_to_a_normal_start_and_a_new_backup() {
+    const COUNTED: &[Plant] = &[Plant::Interrupted("boot_a", true)];
+    const DAMAGED: &[Plant] = &[Plant::Interrupted("boot_a", false)];
+    for plants in [COUNTED, DAMAGED] {
+        let (bench, engine, result) = read_with(plants);
+        assert_eq!(code(result), "E_BACKUP");
+        waits_for_a_new_backup(&bench, &engine, "unread-block");
+        assert_eq!(code(go(&engine, Go::Retry)), "E_BACKUP");
+        waits_for_a_new_backup(&bench, &engine, "unread-block");
+        erased_by_the_echo(&bench);
+        bench.started_normally();
+        go(&engine, Go::Retry).unwrap();
+        saved_from_a_new_dump(&bench, &engine);
+    }
+}
+
+#[test]
+fn data_without_a_volume_header_outweighs_an_interrupted_erasing() {
+    refused_for_good(
+        &[
+            Plant::Interrupted("boot_a", true),
+            Plant::Unnamed("system_a"),
+        ],
+        &["unnamed-data", "unread-block"],
+    );
+}
+
+#[test]
+fn an_identity_without_its_volume_header_is_not_kept_for_the_echo() {
+    const ALONE: &[Plant] = &[Plant::Unnamed("idme_nand")];
+    const OLDER: &[Plant] = &[
+        Plant::Unnamed("idme_nand"),
+        Plant::Copy("idme_nand", Kind::Stale, Change::Nothing),
+    ];
+    for plants in [ALONE, OLDER] {
+        let bench = refused_for_good(plants, &["unnamed-data"]);
+        assert!(bench.journal().unit.is_none());
+    }
+}
+
+#[test]
+fn blocks_that_the_echo_erases_by_itself_do_not_stop_the_backup() {
+    let (bench, engine, result) =
+        read_with(&[Plant::Begun("boot_a"), Plant::Discarded("system_a")]);
+    result.unwrap();
+    assert_eq!(view(&engine).screen, Screen::Second);
+    assert_eq!(bench.journal().dump, 1);
+    for name in VOLUMES {
+        let saved = fs::read(bench.session.join(format!("factory/{name}.bin"))).unwrap();
+        assert!(saved == bench.factory(name), "{name} differs");
+    }
 }
 
 #[test]
@@ -637,6 +780,30 @@ fn a_backup_saved_by_an_earlier_version_is_judged_before_the_attach() {
     assert_eq!(view(&engine).screen, Screen::Install);
     assert_eq!(code(install_form(&engine)), "E_BACKUP");
     is_read_again(&bench, &engine, dump);
+}
+
+#[test]
+fn an_accepted_backup_of_an_earlier_version_that_is_uncertain_today_is_made_again() {
+    for (phase, missed) in [(Phase::Cycle2, true), (Phase::Open, false)] {
+        let bench = Bench::at(phase);
+        double_in_the_dump(&bench, "boot_a", Change::LastByte);
+        bench.edit_journal(|state| {
+            state.unit_locked = false;
+            state.written = false;
+            state.nand_start = missed;
+        });
+        let old = bench.session.join("dump-1");
+        let copy = bench.root.join("old-dump");
+        common::copy_tree(&old, &copy);
+        assert!(bench.journal().acceptance.is_some());
+        let engine = bench.engine();
+        assert_eq!(code(go(&engine, Go::Retry)), "E_BACKUP", "{phase:?}");
+        assert_eq!(stopped(&engine), ("E_BACKUP".into(), ProblemKind::Retry));
+        assert_eq!(view(&engine).problem.unwrap().checks, ["boot_a"]);
+        is_read_again(&bench, &engine, 1);
+        let same = Command::new("diff").arg("-r").args([&old, &copy]).status();
+        assert!(same.unwrap().success());
+    }
 }
 
 #[test]

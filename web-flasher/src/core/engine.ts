@@ -19,7 +19,7 @@ import { COPY_B, judgeReport, parseReport, type Report } from './report'
 import { OPTIONAL, PUBLIC, sized } from './roles'
 import { LinkLost, Stop } from './stop'
 import { copyFile, digestSource, load, save, type Source, type Store } from './store'
-import { checkUbi, chooseUbi, compareIdme, contested, imageLength, pebOf, RAW_PEB, readVolume, scanUbi, type RawSource, type UbiMap } from './ubi'
+import { checkUbi, chooseUbi, compareIdme, contested, imageLength, pebOf, RAW_PEB, readVolume, scanUbi, type RawSource, type UbiMap, UNNAMED } from './ubi'
 import { inspectPair, inspectSingle } from './uboot'
 
 const DEVICE_KINDS = ['attach', 'presave', 'provision', 'write', 'write-pair', 'verify-pair', 'leave']
@@ -41,10 +41,14 @@ const bare = (value: string): string => value.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g
 
 const hide = (line: string): string => line.replace(/\b(unit|fingerprint is|idme_nand \d+ bytes) [0-9a-f]{64}/g, '$1 (not shown)')
 
-const certain = async (source: RawSource, map: UbiMap): Promise<void> => {
-  const volumes = await contested(source, map, plan.writable)
+const certain = async (source: RawSource, map: UbiMap, ecc: number[]): Promise<void> => {
+  const volumes = await contested(source, map, plan.writable, ecc)
   if (volumes.length === 0) return
-  throw new Stop('E_UNCERTAIN', `It is not certain what ${volumes.join(', ')} holds: the backup has a damaged or doubled block there. Nothing is written. Letting the Echo start normally once may help. Then begin again in a new session folder.`)
+  const names = volumes.join(', ')
+  if (volumes.includes(UNNAMED)) {
+    throw new Stop('E_UNCERTAIN', `The backup is not certain (${names}): the flash holds data, and nothing shows to which volume it belongs. Nothing is written. A new backup or a normal start of the Echo will probably not solve this.`)
+  }
+  throw new Stop('E_UNCERTAIN', `It is not certain what ${names} holds: the backup has a damaged or doubled block there. Nothing is written. Letting the Echo start normally once may help. Then begin again in a new session folder.`)
 }
 
 export const helperLines = (tool: Uint8Array): string[] => {
@@ -729,7 +733,7 @@ export class Engine implements Backend {
     let first: First = 'unclear'
     try {
       const map = await chooseUbi(source)
-      await certain(source, map)
+      await certain(source, map, eccOffsets(manifest))
       await checkUbi(source, map, eccOffsets(manifest))
       const shapes = new Map<string, { head: Bytes; used: number }>()
       for (const [i, { name }] of plan.volumes.entries()) {
@@ -1043,7 +1047,7 @@ export class Engine implements Backend {
 
   private async verdict(manifest: Manifest): Promise<void> {
     const source = ubiSource(this.host.store, manifest)
-    await certain(source, await chooseUbi(source))
+    await certain(source, await chooseUbi(source), eccOffsets(manifest))
   }
 
   private async doubt(manifest: Manifest): Promise<unknown> {

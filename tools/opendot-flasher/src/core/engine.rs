@@ -9,7 +9,7 @@ use crate::core::bl2::{First, first_copy};
 use crate::core::bytes::{clean, hex, is_hex, random, sha, text};
 use crate::core::fastboot::Fastboot;
 use crate::core::fdt::fdt_size;
-use crate::core::identify::contested;
+use crate::core::identify::{UNNAMED, contested};
 use crate::core::journal::{
     CopyState, FileEntry, Journal, KeysChoice, Manifest, PackageChoice, Presaved, Provision,
     ReportEntry, StageFile, new_journal, read_journal, write_journal,
@@ -308,13 +308,17 @@ fn certain(plan: &Plan, source: &dyn RawSource, ecc: &[u64], map: &UbiMap) -> Ou
     if volumes.is_empty() {
         return Ok(());
     }
-    Err(Stop::new(
-        "E_UNCERTAIN",
+    let names = volumes.join(", ");
+    let text = if volumes.iter().any(|name| name == UNNAMED) {
         format!(
-            "It is not certain what {} holds: the backup has a damaged or doubled block there. Nothing is written. Letting the Echo start normally once may help. Then begin again in a new session folder.",
-            volumes.join(", ")
-        ),
-    ))
+            "The backup is not certain ({names}): the flash holds data, and nothing shows to which volume it belongs. Nothing is written. A new backup or a normal start of the Echo will probably not solve this."
+        )
+    } else {
+        format!(
+            "It is not certain what {names} holds: the backup has a damaged or doubled block there. Nothing is written. Letting the Echo start normally once may help. Then begin again in a new session folder."
+        )
+    };
+    Err(Stop::new("E_UNCERTAIN", text))
 }
 
 impl Engine {

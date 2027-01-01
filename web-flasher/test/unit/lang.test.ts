@@ -153,6 +153,41 @@ describe('stops and results', () => {
     expect(stopView(problem('E_BACKUP'))).toMatchObject({ text: 'stopped.codes.E_BACKUP', entry: 'stop' })
   })
 
+  for (const checks of [['unnamed-data'], ['unnamed-data', 'boot_a'], ['flash', 'unnamed-data']]) {
+    test(`data that belongs to nothing known offers the help and no retry (${checks.join(', ')})`, () => {
+      const found = { ...problem('E_BACKUP', checks), kind: 'retry' as const }
+      const view = stopView(found)
+      expect(view).toEqual({ title: 'stopped.title', text: 'stopped.unnamed.text', next: 'stopped.unnamed.next', action: 'help', entry: 'unnamed', light: 'alarm', key: false, cut: false })
+      expect(announced({ screen: 'stopped', restoring: false, plug: null, problem: found } as unknown as Simple)).toEqual(['stopped.title', 'stopped.unnamed.text', 'stopped.unnamed.next'])
+      const answer = QUESTIONS.find(({ id }) => id === 'unnamed')
+      for (const name of Object.keys(languages)) {
+        for (const key of ['stopped.unnamed.text', 'stopped.unnamed.next', answer?.q as string, answer?.a as string]) {
+          expect(translate(name, key), `${name} ${key}`).not.toBe(key)
+          expect(translate(name, key), `${name} ${key}`).not.toContain(translate(name, 'stopped.retry.button'))
+        }
+      }
+    })
+  }
+
+  for (const checks of [['flash'], ['flash', 'idme_nand'], ['boot_a'], ['unread-block']]) {
+    test(`another uncertain backup keeps its advice (${checks.join(', ')})`, () => {
+      expect(stopView({ ...problem('E_BACKUP', checks), kind: 'retry' })).toMatchObject({ next: 'stopped.uncertain.next', action: 'retry', entry: null })
+    })
+  }
+
+  test('no text promises a return that the program can refuse', () => {
+    const refusal: Record<string, RegExp> = { en: /it stops|refuses|cannot bring it back/, cs: /zastaví se|odmítne|vrátit nedokáže/ }
+    const written: Record<string, RegExp> = { en: /already have written.*both cables connected/, cs: /už mohl do Echa zapisovat.*oba kabely nechte připojené/ }
+    const promise: Record<string, RegExp> = { en: /restore|original software/i, cs: /obnov|původní/i }
+    expect(Object.keys(refusal).sort()).toEqual(Object.keys(languages).sort())
+    for (const name of Object.keys(languages)) {
+      for (const key of ['restore.text', 'help.back.a', 'help.other.a']) expect(translate(name, key), `${name} ${key}`).toMatch(refusal[name] as RegExp)
+      expect(translate(name, 'plug.why.backed-up'), name).not.toMatch(promise[name] as RegExp)
+      expect(translate(name, 'help.other.a'), name).toMatch(written[name] as RegExp)
+    }
+    expect(stopView(problem('E_DEVICE', ['misc']), true)).toMatchObject({ title: 'stopped.back', action: 'help', entry: 'other' })
+  })
+
   test('a missing address opens its help, keeps the key and offers no retry', () => {
     expect(stopView({ ...problem('E_ADDRESS'), kind: 'retry' })).toEqual({
       title: 'stopped.address.title',
@@ -206,7 +241,12 @@ describe('the end of an installation in the page', () => {
       expect(endView(problem(code), WRITING).steps, code).toContain('ended.written.again')
     }
     expect(endView(problem('E_BL2'), CLEAN)).toMatchObject({ reason: 'ended.reason.missed', state: 'ended.clean.state', again: true })
-    expect(endView(problem('E_BACKUP', ['boot_a']), CLEAN)).toMatchObject({ reason: 'stopped.uncertain.text', again: true })
+    expect(endView(problem('E_BACKUP', ['unread-block']), CLEAN)).toMatchObject({ reason: 'stopped.uncertain.text', again: true, report: false })
+    for (const checks of [['unnamed-data'], ['unnamed-data', 'unread-block']]) {
+      const end = endView(problem('E_BACKUP', checks), CLEAN)
+      expect(end).toMatchObject({ reason: 'stopped.unnamed.text', entry: 'other', again: false, report: false })
+      expect(end.steps).toEqual(['ended.clean.earlier', 'ended.clean.power', 'ended.clean.unfit'])
+    }
     expect(endView(problem('E_DEVICE', ['misc']), CLEAN)).toMatchObject({ reason: 'stopped.differs', again: false })
   })
 

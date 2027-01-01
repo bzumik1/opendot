@@ -1,7 +1,7 @@
 mod copies;
 mod simple_common;
 
-use copies::{Change, Kind, RAW_PEB, copy, position};
+use copies::{Change, Kind, RAW_PEB, copy, position, renumber};
 use opendot_flasher::core::bytes::sha;
 use opendot_flasher::core::store::Store;
 use simple_common::*;
@@ -266,6 +266,26 @@ fn a_changed_first_reserve_stops() {
 #[test]
 fn a_changed_last_reserve_stops() {
     a_changed_partition_stops(5, "reserve_2");
+}
+
+#[test]
+fn another_image_number_of_the_whole_flash_stops() {
+    let (bench, engine) = missed();
+    change_flash(&bench, |flash| renumber(flash, true));
+    stops(&bench, &engine, &["flash"]);
+}
+
+#[test]
+fn another_image_number_of_some_blocks_is_an_uncertain_reading() {
+    let (bench, engine) = missed();
+    let before = bench.journal();
+    change_flash(&bench, |flash| renumber(flash, false));
+    let sent = bench.sent();
+    assert_eq!(code(go(&engine, Go::Unplugged { sure: false })), "E_BACKUP");
+    assert_eq!(stopped(&engine), ("E_BACKUP".into(), ProblemKind::Retry));
+    assert_eq!(view(&engine).problem.unwrap().checks, ["flash"]);
+    kept(&before, &bench.journal());
+    nothing_touched(&bench, &sent);
 }
 
 #[test]
@@ -733,4 +753,91 @@ fn a_missed_session_of_the_earlier_program_stops_at_a_changed_reserve() {
         change_partition(&bench, 1);
         stops_after(&bench, &engine, Go::Retry, &["reserve_0"]);
     }
+}
+
+fn unseen(prepare: impl FnOnce(&mut World)) -> (Bench, Arc<SimpleEngine>) {
+    let bench = Bench::at(Phase::Cycle2);
+    prepare(&mut bench.world());
+    let engine = bench.engine();
+    (bench, engine)
+}
+
+const UNSEEN: [fn(&mut World); 3] = [
+    |world| world.returns = vec![1],
+    |world| world.failed = vec![1],
+    |world| world.blind = true,
+];
+
+#[test]
+fn a_start_that_passed_in_the_same_cycle_does_not_hide_a_changed_reserve() {
+    for prepare in UNSEEN {
+        let (bench, engine) = unseen(prepare);
+        change_partition(&bench, 1);
+        stops_after(&bench, &engine, Go::Retry, &["reserve_0"]);
+        assert_eq!(bench.world().bl2_calls, 1);
+    }
+}
+
+#[test]
+fn a_start_that_passed_in_the_same_cycle_costs_one_reading() {
+    for prepare in UNSEEN {
+        let (bench, engine) = unseen(prepare);
+        goes_on_with_the_first_backup(&bench, &engine);
+        assert_eq!(bench.world().reads, one_reading(&bench));
+        assert_eq!(bench.world().bl2_calls, 1);
+    }
+}
+
+#[test]
+fn a_power_cut_out_of_sight_is_read_too() {
+    let bench = Bench::at(Phase::Cycle3);
+    bench.world().stays = true;
+    let engine = bench.engine();
+    assert_eq!(code(go(&engine, Go::Retry)), "E_POWER");
+    let before = bench.journal();
+    assert!(!before.nand_start && before.later == 0);
+    bench.started_normally();
+    bench.world().stays = false;
+    bench.kill(Phase::VerifyAgain);
+    let _ = go(&engine, Go::Unplugged { sure: false });
+    assert_eq!(bench.journal().later, 1, "{:?}", view(&engine));
+}
+
+#[test]
+fn a_run_without_a_fault_never_reads_the_flash_again() {
+    let bench = Bench::new();
+    let engine = bench.engine();
+    to_form(&engine);
+    let calls = bench.world().bl2_calls;
+    install_form(&engine).unwrap();
+    assert_eq!(view(&engine).screen, Screen::Done);
+    assert_eq!(bench.world().bl2_calls, calls + 3);
+    let now = bench.journal();
+    assert_eq!((now.dump, now.later), (1, 0));
+    for name in ["dump-2", "later-1"] {
+        assert!(!bench.session.join(name).exists(), "{name}");
+    }
+}
+
+fn is_read_after_the_first_write(phase: Phase, prepare: fn(&mut World)) {
+    let bench = Bench::at(phase);
+    prepare(&mut bench.world());
+    let engine = bench.engine();
+    bench.kill(Phase::VerifyAgain);
+    let _ = go(&engine, Go::Retry);
+    let now = bench.journal();
+    assert_eq!(now.later, 1, "{:?}", view(&engine));
+    assert!(!now.nand_start);
+}
+
+#[test]
+fn a_start_that_passed_after_the_first_write_is_read_too() {
+    for prepare in UNSEEN {
+        is_read_after_the_first_write(Phase::Cycle3, prepare);
+    }
+}
+
+#[test]
+fn a_start_that_passed_at_the_dry_run_is_read_too() {
+    is_read_after_the_first_write(Phase::RamUboot, |world| world.failed = vec![1]);
 }

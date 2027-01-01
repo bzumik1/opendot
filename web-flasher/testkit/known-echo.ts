@@ -24,6 +24,7 @@ export interface Options {
   version?: number
   records?: number[]
   spoil?: (record: Bytes) => Bytes
+  headless?: 'data' | 'unread' | 'empty'
 }
 
 interface Copy {
@@ -32,6 +33,7 @@ interface Copy {
   data: Uint8Array
   sqnum: bigint
   torn?: boolean
+  headless?: boolean
 }
 
 const { peb: PEB, page, oob, nandChunk } = wideRules.limits
@@ -74,12 +76,13 @@ const withinVolume = ([volume, lnum, data]: [string, number, Uint8Array]): [stri
 
 const unspoiled = (record: Bytes): Bytes => record
 
-const flashBlock = ({ volume, lnum, data, sqnum, torn }: Copy): Uint8Array => {
+const flashBlock = ({ volume, lnum, data, sqnum, torn, headless }: Copy): Uint8Array => {
   const out = peb(7, { volume: volume === 'layout' ? LAYOUT : idOf(volume), lnum, sqnum, data })
   out.copyWithin(2048, 64, 128)
   out.fill(0xff, 64, 128)
   view(out).setUint32(16, 2048)
   view(out).setUint32(60, crcRaw(out.subarray(0, 60)) ^ (torn ? 1 : 0))
+  if (headless) out.set([0], 2048)
   return out
 }
 
@@ -94,7 +97,7 @@ const volumeData = (copies: Copy[], name: string): Bytes => {
 
 const volumeSha = (copies: Copy[], name: string): string => sha(volumeData(copies, name))
 
-export const knownEcho = ({ address = '020000000001', system = 0x63, second = false, version = 2, records = [], spoil = unspoiled }: Options = {}): KnownEcho => {
+export const knownEcho = ({ address = '020000000001', system = 0x63, second = false, version = 2, records = [], spoil = unspoiled, headless }: Options = {}): KnownEcho => {
   const copies: Copy[] = [
     { volume: 'layout', lnum: 0, data: volumeTable(), sqnum: 1n },
     { volume: 'layout', lnum: 1, data: volumeTable(), sqnum: 2n },
@@ -103,9 +106,12 @@ export const knownEcho = ({ address = '020000000001', system = 0x63, second = fa
       ...records.map(recordAt).map(([volume, lnum, data]): [string, number, Uint8Array] => [volume, lnum, spoil(data)]),
     ].map(([volume, lnum, data], i) => ({ volume, lnum, data, sqnum: BigInt(100 + i) })),
   ]
-  const blocks = second
-    ? [...copies, { ...(copies.find((copy) => copy.volume === 'boot_a') as Copy), sqnum: 1000n, torn: true }]
-    : copies
+  const boot = { ...(copies.find((copy) => copy.volume === 'boot_a') as Copy), sqnum: 1000n }
+  const blocks = [
+    ...copies, ...(second ? [{ ...boot, torn: true }] : []),
+    ...(headless ? [{ ...boot, headless: true, ...(headless === 'empty' ? { data: new Uint8Array(LEB).fill(0xff) } : {}) }] : []),
+  ]
+  const unread = headless === 'unread' ? [blocks.length * PEB - page] : []
   const raw = toRaw(blocks.map(flashBlock))
   const mtds: Manifest['mtds'] = plan.known.partitions.map(({ name }, index) => ({
     index, size: index === ubiMtd ? blocks.length * PEB : PEB, erase: PEB, write: page, oob, name,
@@ -116,7 +122,8 @@ export const knownEcho = ({ address = '020000000001', system = 0x63, second = fa
   const parts = expectedParts(mtds, wideRules).map((want) => {
     const data = want.mtd === ubiMtd ? new Uint8Array(raw.subarray(want.index * step, (want.index + 1) * step)) : loader.slice()
     pieces.set(partPath(want), data)
-    return { ...want, bytes: data.length, sha256: sha(data), ecc: [], boot: BOOT }
+    const ecc = want.mtd === ubiMtd ? unread.filter((at) => at >= want.offset && at < want.offset + want.length) : []
+    return { ...want, bytes: data.length, sha256: sha(data), ecc, boot: BOOT }
   })
   const asked = parts.map((part) => ({ ...part, index: part.offset / rules.limits.nandChunk }))
   return {

@@ -8,7 +8,7 @@ use common::{DEVICE, Hw, Mock, MockPipe, Usb, Wire, copy_tree};
 use ed25519_dalek::{Signer, SigningKey};
 pub use opendot_flasher::api::{
     Action, Backend, Go, Hardware, LinkKind, Outcome, PlugPhase, PlugWhy, Port, ProblemKind,
-    ReleaseState, Screen, Simple, Stop, UsbPipe,
+    ReleaseState, Screen, Simple, Stop, UsbPipe, Watch,
 };
 use opendot_flasher::core::access::Access;
 use opendot_flasher::core::bytes::{hex, nonce, sha};
@@ -353,6 +353,24 @@ pub struct World {
     pub tamper_until: Option<usize>,
     pub reads: usize,
     pub cut_after_reads: Option<(usize, Cut)>,
+    pub windows: usize,
+    pub returns: Vec<usize>,
+    pub failed: Vec<usize>,
+    pub blind: bool,
+    pub changes: Option<(usize, &'static str)>,
+    pub loader: bool,
+}
+
+struct Windows {
+    world: Arc<Mutex<World>>,
+    before: usize,
+}
+
+impl Watch for Windows {
+    fn windows(&self) -> Option<usize> {
+        let world = self.world.lock().unwrap();
+        (!world.blind).then(|| world.windows - self.before)
+    }
 }
 
 pub struct Echo {
@@ -553,6 +571,17 @@ impl Port for Cable {
 }
 
 impl Echo {
+    fn unseen_start(&self, planned: fn(&mut World) -> &mut Vec<usize>, call: usize) -> bool {
+        let mut world = self.world.lock().unwrap();
+        let calls = planned(&mut world);
+        let Some(at) = calls.iter().position(|planned| *planned == call) else {
+            return false;
+        };
+        calls.remove(at);
+        world.windows += 1;
+        true
+    }
+
     fn flasher_alive(&self) -> bool {
         let world = self.world.lock().unwrap();
         world.running.as_deref() == Some(generation(&self.base).as_str())
@@ -560,6 +589,13 @@ impl Echo {
 }
 
 impl Hardware for Echo {
+    fn watch(&self) -> Box<dyn Watch> {
+        Box::new(Windows {
+            world: self.world.clone(),
+            before: self.world.lock().unwrap().windows,
+        })
+    }
+
     fn serial(&self) -> Outcome<Box<dyn Port>> {
         finish_power_cut(&self.base);
         if self.world.lock().unwrap().console {
@@ -569,6 +605,7 @@ impl Hardware for Echo {
         if booted {
             self.usb.lock().unwrap().lock().unwrap().booted = false;
             let mut world = self.world.lock().unwrap();
+            world.loader = false;
             if !world.no_flasher {
                 world.running = Some(generation(&self.base));
             }
@@ -598,11 +635,18 @@ impl Hardware for Echo {
         if self.world.lock().unwrap().stays {
             return Some(LinkKind::Serial);
         }
+        if std::mem::take(&mut self.world.lock().unwrap().loader) {
+            return Some(LinkKind::Fastboot);
+        }
         let there = self.flasher_alive();
         if there {
             power(&self.base);
         }
         self.world.lock().unwrap().running = None;
+        let next = self.world.lock().unwrap().bl2_calls + 1;
+        if !there && self.unseen_start(|world| &mut world.returns, next) {
+            power(&self.base);
+        }
         Some(if there {
             LinkKind::Serial
         } else {
@@ -614,6 +658,7 @@ impl Hardware for Echo {
         let missed = {
             let mut world = self.world.lock().unwrap();
             world.bl2_calls += 1;
+            world.windows += 1;
             world.miss.contains(&world.bl2_calls)
         };
         if limit == Duration::from_secs(60) {
@@ -633,12 +678,25 @@ impl Hardware for Echo {
             world.running = None;
             world.console = false;
         }
+        let call = self.world.lock().unwrap().bl2_calls;
+        if self.unseen_start(|world| &mut world.failed, call) {
+            power(&self.base);
+        }
+        if let Some((at, name)) = self.world.lock().unwrap().changes
+            && at == call
+        {
+            let volume = self.base.join("vol").join(name);
+            let mut data = fs::read(&volume).unwrap();
+            data[0] ^= 1;
+            fs::write(volume, data).unwrap();
+        }
         if missed {
             return Err(Stop::new("E_BL2", "not seen"));
         }
         let mut mock = Mock::new();
         let mut world = self.world.lock().unwrap();
         world.cycles += 1;
+        world.loader = limit == Duration::from_secs(60);
         mock.dry = world.dry.clone().unwrap_or_else(|| DRY.to_owned());
         *self.usb.lock().unwrap() = Arc::new(Mutex::new(mock));
         Ok(Box::new(Bl2 {
@@ -1310,10 +1368,14 @@ impl Bench {
     }
 
     pub fn slow_down(&mut self, command: &str) {
+        self.before(command, "sleep 4");
+    }
+
+    pub fn before(&mut self, command: &str, action: &str) {
         let tool = self.base.join("root/bin/opendot-flash");
         let script = fs::read_to_string(&tool).unwrap();
         let (first, rest) = script.split_once('\n').unwrap();
-        let script = format!("{first}\ncase \"$1 $2\" in \"{command}\") sleep 4 ;; esac\n{rest}");
+        let script = format!("{first}\ncase \"$1 $2\" in \"{command}\") {action} ;; esac\n{rest}");
         fs::write(&tool, &script).unwrap();
         let mut plan = (*self.plan).clone();
         plan.flash_tools.push(sha(script.as_bytes()));

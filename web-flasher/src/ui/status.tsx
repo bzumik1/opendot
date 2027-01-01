@@ -1,5 +1,6 @@
 import type { JSX } from 'preact'
 import { stepAt, writesOf } from '../core/plan'
+import { UNNAMED } from '../core/ubi'
 import { Button, Progress } from './kit'
 import { size, percent } from './format'
 import { useApp, useSpeed, useThrottled, type Problem } from './hooks'
@@ -58,7 +59,8 @@ export const ErrorBox = (props: { problem: Problem | null; position: number; pai
   if (!problem) return null
   const step = stepAt(props.position, props.pair)
   const uboot = props.started && problem.code !== 'E_CONFIRM' && (props.rollback ? /uboot/.test(problem.text) : writesOf(step).some((volume) => volume.startsWith('uboot_')))
-  const next = uboot ? t.error.torn : (t.error.byCode[problem.code] ?? t.error.default)
+  const unnamed = problem.code === 'E_UNCERTAIN' && problem.text.includes(UNNAMED)
+  const next = uboot ? t.error.torn : unnamed ? t.error.unnamed : (t.error.byCode[problem.code] ?? t.error.default)
   return (
     <div class="error" role="alert">
       <p class="error-title">{t.error.title}</p>

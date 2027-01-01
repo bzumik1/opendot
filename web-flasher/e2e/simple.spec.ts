@@ -169,7 +169,7 @@ test('a stop shows one sentence and one next action', async ({ page }) => {
   await page.getByText('Details', { exact: true }).click()
   await expect(page.locator('.technical pre')).toContainText('misc, volume-table')
   await press(page, 'Open help')
-  await expect(page.getByRole('dialog').locator('details')).toHaveCount(11)
+  await expect(page.getByRole('dialog').locator('details')).toHaveCount(12)
   await expect(page.getByRole('dialog').locator('details[open]')).toHaveAttribute('data-entry', 'other')
   await expect(page.locator('details[data-entry=other] summary')).toBeFocused()
   await press(page, 'Close')
@@ -179,16 +179,36 @@ test('a stop shows one sentence and one next action', async ({ page }) => {
 })
 
 for (const [language, text] of [['en', en], ['cs', cs]] as const) {
-  test(`an uncertain backup says how to make a new one (${language})`, async ({ page }) => {
-    const mock = await mockCompanion(page, state({ screen: 'stopped', stage: 3, problem: stop('E_BACKUP', 'retry', ['boot_a']) }), { lang: language })
-    await mock.open()
-    await look(page, text.stopped.title, 1)
-    await expect(page.locator('main .notice')).toHaveText(`${text.stopped.uncertain.text} ${text.stopped.unchanged}`)
-    await expect(page.locator('main').getByText(text.stopped.uncertain.next)).toBeVisible()
-    await expect(page.getByText(text.stopped.retry.next)).toHaveCount(0)
-    await press(page, text.stopped.retry.button)
-    expect(goes(mock.actions)).toContainEqual({ go: 'retry' })
-  })
+  for (const check of ['boot_a', 'unread-block']) {
+    test(`an uncertain backup says how to make a new one (${language}, ${check})`, async ({ page }) => {
+      const mock = await mockCompanion(page, state({ screen: 'stopped', stage: 3, problem: stop('E_BACKUP', 'retry', [check]) }), { lang: language })
+      await mock.open()
+      await look(page, text.stopped.title, 1)
+      await expect(page.locator('main .notice')).toHaveText(`${text.stopped.uncertain.text} ${text.stopped.unchanged}`)
+      await expect(page.locator('main').getByText(text.stopped.uncertain.next)).toBeVisible()
+      await expect(page.getByText(text.stopped.retry.next)).toHaveCount(0)
+      await press(page, text.stopped.retry.button)
+      expect(goes(mock.actions)).toContainEqual({ go: 'retry' })
+    })
+  }
+}
+
+for (const [language, text] of [['en', en], ['cs', cs]] as const) {
+  for (const checks of [['unnamed-data'], ['unnamed-data', 'boot_a']]) {
+    test(`data that belongs to nothing known offers only the help (${language}, ${checks.join(', ')})`, async ({ page }) => {
+      const mock = await mockCompanion(page, state({ screen: 'stopped', stage: 3, problem: stop('E_BACKUP', 'help', checks) }), { lang: language })
+      await mock.open()
+      await look(page, text.stopped.title, 1)
+      await expect(page.locator('main .notice')).toHaveText(`${text.stopped.unnamed.text} ${text.stopped.unchanged}`)
+      await expect(page.locator('main').getByText(text.stopped.unnamed.next)).toBeVisible()
+      await expect(page.getByText(text.stopped.uncertain.next)).toHaveCount(0)
+      await expect(page.getByRole('button', { name: text.stopped.retry.button })).toHaveCount(0)
+      await press(page, text.stopped.help.button)
+      const open = page.getByRole('dialog').locator('details[open]')
+      await expect(open).toHaveAttribute('data-entry', 'unnamed')
+      await expect(open).toContainText(text.help.unnamed.a)
+    })
+  }
 }
 
 test('a result that was not verified leads to the help and hides the next steps', async ({ page }) => {
@@ -588,6 +608,18 @@ test('expert mode says what helps after a backup that is not certain', async ({ 
   await expect(box).toContainText('a new session folder, with a new backup')
   await expect(box).toContainText('Nothing was written')
   await expect(box).not.toContainText('Do not go on')
+})
+
+test('expert mode offers no new try for data that belongs to nothing known', async ({ page }) => {
+  const mock = await mockCompanion(page, state({ screen: 'check', stage: 1 }))
+  await mock.open()
+  mock.expert({ error: { code: 'E_UNCERTAIN', text: 'The backup is not certain (unnamed-data, boot_a).' } })
+  const box = page.locator('.error')
+  await expect(box.locator('code')).toHaveText('E_UNCERTAIN')
+  await expect(box).toContainText('This tool cannot install OpenDot on this Echo')
+  await expect(box).toContainText('Nothing was written')
+  await expect(box).not.toContainText('let the Echo start normally once')
+  await expect(box).not.toContainText('new session folder')
 })
 
 test('the expert log keeps the reading position during progress and follows new lines', async ({ page }) => {

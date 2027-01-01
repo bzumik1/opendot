@@ -1,4 +1,4 @@
-use crate::api::{Hardware, LinkKind, Outcome, Port, UsbPipe};
+use crate::api::{Hardware, LinkKind, Outcome, Port, UsbPipe, Watch};
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
@@ -17,6 +17,10 @@ pub const ACCESS_HINT: &str = "On a Mac allow the accessory if macOS asks, use a
 
 pub struct SystemHardware;
 
+fn find_window() -> std::io::Result<bool> {
+    bl2::find_system().map(|found| !found.is_empty())
+}
+
 impl Hardware for SystemHardware {
     fn serial(&self) -> Outcome<Box<dyn Port>> {
         serial::open_system()
@@ -28,6 +32,10 @@ impl Hardware for SystemHardware {
 
     fn bl2(&self, limit: Duration, stop: &AtomicBool) -> Outcome<Box<dyn Port>> {
         bl2::wait(limit, stop)
+    }
+
+    fn watch(&self) -> Box<dyn Watch> {
+        bl2::watch(find_window)
     }
 
     fn seen(&self) -> Option<LinkKind> {
