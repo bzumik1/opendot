@@ -33,10 +33,17 @@ pub(super) struct Returns {
     last: Option<(u64, Instant)>,
     short: u32,
     live: bool,
+    place: Option<u64>,
 }
 
 impl Returns {
-    pub(super) fn loss(&mut self, refusal: Refusal, format: Format, heard: u64) -> Option<Loss> {
+    pub(super) fn loss(
+        &mut self,
+        refusal: Refusal,
+        format: Format,
+        heard: u64,
+        position: u64,
+    ) -> Option<Loss> {
         let before = match self.last {
             Some((before, since)) if before == heard => {
                 return (refusal != Refusal::Cancelled).then_some(Loss { since, again: true });
@@ -44,7 +51,7 @@ impl Returns {
             Some((before, _)) => before,
             None => 0,
         };
-        if refusal != Refusal::Stalled {
+        if refusal != Refusal::Stalled || self.place.replace(position) == Some(position) {
             return None;
         }
         if heard - before >= bytes_in(format, STEADY) {

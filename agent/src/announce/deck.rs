@@ -342,7 +342,7 @@ impl Reader {
             }
             if let Some(Err(error)) = &last
                 && self.entry.repeatable
-                && let Some(loss) = returns.loss(Refusal::from_io(error), format, heard)
+                && let Some(loss) = returns.loss(Refusal::from_io(error), format, heard, position)
             {
                 drop(decoder);
                 if self.sender.send(Event::Gap).is_err() {
