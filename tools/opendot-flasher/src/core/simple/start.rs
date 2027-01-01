@@ -718,6 +718,9 @@ impl Core {
         if !self.journal.nand_start || self.journal.dump == 0 {
             return Ok(true);
         }
+        if !self.journal.written && self.journal.acceptance.is_some() {
+            return self.read_again();
+        }
         if !self.journal.written {
             self.new_dump(None)?;
             return Ok(false);

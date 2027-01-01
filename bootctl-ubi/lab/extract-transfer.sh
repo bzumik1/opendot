@@ -2,7 +2,7 @@
 set -eu
 repo=$(cd "$(dirname "$0")/../.." && pwd)
 from=${1:?usage: extract-transfer.sh OPENDOT_OTA_REPOSITORY [--head]}
-commit=e6771a3b6880565631dac7f08f6033e66a6eac7a
+commit=838d973630d703fcaaa3ec043c3d335abec63fc9
 case $# in
 1) ;;
 2) [ "$2" = --head ] || exit 2
@@ -30,7 +30,7 @@ while read -r blob path; do
 done <<'FILES'
 942bea6c0e80b85ed6297637f9cd0ded3c1ca5d2 ota-sim/src/conditions.rs
 70cabc78920d7b54c164d047107a59692d6096cb ota-sim/src/device.rs
-49d44a1939f7920bd3bbce8f9f3bd469efd56d2d ota-sim/src/faults.rs
+345f59bf3507df135f613232bae67d6cba67555f ota-sim/src/faults.rs
 8d93f0e5e662ed29bc61d7c337e48cf1d0140890 ota-sim/src/server.rs
 81533d80e25f96a5188586bdadb4c799e348ff49 ota-sim/src/supervision.rs
 2b99cfe3170757487d2a9ba83dd540881c44a263 ota-sim/src/volumes.rs

@@ -3,7 +3,7 @@ use super::Reader;
 use crate::{http_source, https_source::Fault};
 use crate::{
     http_source::{Body, Refusal, Time},
-    pcm::Format,
+    pcm::{Format, SAMPLE_BYTES},
     wav::{DecodeError, Decoder, WavError},
 };
 use std::{
@@ -16,9 +16,28 @@ const WAIT: Duration = Duration::from_millis(20);
 const WINDOW: Duration = Duration::from_secs(1);
 const SLOW_WINDOWS: u32 = 2;
 const FILE_SPEED: f64 = 1.5;
-const STEADY_SECONDS: u64 = 60;
+const STEADY: Duration = Duration::from_secs(60);
 const MAX_SHORT: u32 = 3;
 const EMPTY_RETRIES: u32 = 5;
+const OPENING_BYTES: usize = 32 * 1024;
+const LONGEST_BURST: Duration = Duration::from_secs(30);
+const PRINT_PRIME: u64 = 0x100_0000_01b3;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Place {
+    pub(super) position: u64,
+    pub(super) print: u64,
+}
+
+impl Place {
+    pub(super) fn add(&mut self, block: &[u8]) {
+        self.position += block.len() as u64;
+        for sample in block.as_chunks::<SAMPLE_BYTES>().0 {
+            let sample = u64::from(u16::from_le_bytes(*sample));
+            self.print = (self.print ^ sample).wrapping_mul(PRINT_PRIME);
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Loss {
@@ -30,10 +49,18 @@ pub(super) struct Loss {
 pub(super) struct Returns {
     last: Option<(u64, Instant)>,
     short: u32,
+    live: bool,
+    place: Option<Place>,
 }
 
 impl Returns {
-    pub(super) fn loss(&mut self, refusal: Refusal, format: Format, heard: u64) -> Option<Loss> {
+    pub(super) fn loss(
+        &mut self,
+        refusal: Refusal,
+        format: Format,
+        heard: u64,
+        place: Place,
+    ) -> Option<Loss> {
         let before = match self.last {
             Some((before, since)) if before == heard => {
                 return (refusal != Refusal::Cancelled).then_some(Loss { since, again: true });
@@ -41,11 +68,10 @@ impl Returns {
             Some((before, _)) => before,
             None => 0,
         };
-        if refusal != Refusal::Stalled {
+        if refusal != Refusal::Stalled || self.place.replace(place) == Some(place) {
             return None;
         }
-        let steady = STEADY_SECONDS * u64::from(format.rate) * format.frame_bytes() as u64;
-        if heard - before >= steady {
+        if heard - before >= bytes_in(format, STEADY) {
             self.short = 0;
         }
         let now = Instant::now();
@@ -56,12 +82,43 @@ impl Returns {
             again: false,
         })
     }
+
+    pub(super) fn ended(&mut self, format: Format, heard: u64, listened: Duration) -> bool {
+        let before = self.last.map_or(0, |(before, _)| before);
+        if heard - before >= bytes_in(format, listened) {
+            self.short = 0;
+        } else if !self.live {
+            return false;
+        }
+        self.last = Some((heard, Instant::now()));
+        self.short += 1;
+        self.short <= MAX_SHORT
+    }
+
+    pub(super) fn revived(&mut self) {
+        self.live = true;
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Opening(Vec<u8>);
+
+impl Opening {
+    pub(super) fn keep(&mut self, block: &[u8]) {
+        let wanted = block.len().min(OPENING_BYTES - self.0.len());
+        self.0.extend_from_slice(&block[..wanted]);
+    }
+}
+
+fn bytes_in(format: Format, time: Duration) -> u64 {
+    let frames = time.as_millis() as u64 * u64::from(format.rate) / 1000;
+    frames * format.frame_bytes() as u64
 }
 
 pub(super) struct Back {
     pub(super) decoder: Decoder<Body>,
     pub(super) block: Vec<u8>,
-    pub(super) position: u64,
+    pub(super) place: Place,
 }
 
 enum Miss {
@@ -125,6 +182,54 @@ impl Reader {
         }
     }
 
+    pub(super) fn revive(&self, format: Format, opening: &Opening) -> Result<Option<Back>, String> {
+        let begun = Instant::now();
+        let until = begun + self.desk.pace.revive;
+        loop {
+            let asked = Instant::now();
+            if asked >= until || self.clock_closed() {
+                return Ok(None);
+            }
+            let pause = match self.live(format, opening, until) {
+                Ok(back) => {
+                    if back.is_some() {
+                        eprintln!(
+                            "media: the live source is back after {:.1} s",
+                            begun.elapsed().as_secs_f64()
+                        );
+                    }
+                    return Ok(back);
+                }
+                Err(Miss::Unreachable) => self.desk.pace.retry,
+                Err(Miss::Empty) => self.desk.pace.retry * EMPTY_RETRIES,
+                Err(Miss::Final(_)) => return Ok(None),
+            };
+            self.rest(pause.saturating_sub(asked.elapsed()))?;
+        }
+    }
+
+    fn live(
+        &self,
+        format: Format,
+        opening: &Opening,
+        until: Instant,
+    ) -> Result<Option<Back>, Miss> {
+        let mut decoder = self.open_again(format, Self::time)?;
+        let mut start = Opening::default();
+        while start.0.len() < opening.0.len() {
+            let limit = (Instant::now() + self.desk.limits.stall).min(until);
+            decoder.source().within(limit, Refusal::Stalled);
+            let block = decoder.next_block().map_err(DecodeError::from)?;
+            start.keep(block.ok_or(Miss::Empty)?);
+        }
+        if start.0.starts_with(&opening.0) {
+            return Ok(None);
+        }
+        let burst = bytes_in(format, LONGEST_BURST);
+        let back = self.skip(decoder, format, burst, until)?;
+        Ok((back.place.position < burst).then_some(back))
+    }
+
     fn rest(&self, pause: Duration) -> Result<(), String> {
         let begun = Instant::now();
         while begun.elapsed() < pause {
@@ -144,11 +249,19 @@ impl Reader {
     }
 
     #[cfg(feature = "announce-https")]
-    fn out_of_time(&self, now: Instant) -> bool {
+    fn clock_closed(&self) -> bool {
         let clock = self.entry.order.clock.as_ref();
-        self.entry.target.origin.secured()
-            && clock.is_none_or(|clock| clock.is_closed())
-            && self.kept_time(now).is_none()
+        self.entry.target.origin.secured() && clock.is_none_or(|clock| clock.is_closed())
+    }
+
+    #[cfg(not(feature = "announce-https"))]
+    fn clock_closed(&self) -> bool {
+        false
+    }
+
+    #[cfg(feature = "announce-https")]
+    fn out_of_time(&self, now: Instant) -> bool {
+        self.clock_closed() && self.kept_time(now).is_none()
     }
 
     #[cfg(not(feature = "announce-https"))]
@@ -177,15 +290,24 @@ impl Reader {
         self.time()
     }
 
-    fn back(&self, format: Format, position: u64, until: Instant) -> Result<Back, Miss> {
+    fn open_again(
+        &self,
+        format: Format,
+        time: impl FnOnce(&Self) -> Result<Time, Refusal>,
+    ) -> Result<Decoder<Body>, Miss> {
         let late = Instant::now() + self.desk.limits.response;
-        let time = self.time_again()?;
+        let time = time(self)?;
         let mut body = self.fetch(time)?;
         body.within(late, Refusal::ResponseTimeout);
         let decoder = Decoder::open(body)?;
         if decoder.format() != format {
             return Err(Miss::Final("the stream came back in another format".into()));
         }
+        Ok(decoder)
+    }
+
+    fn back(&self, format: Format, position: u64, until: Instant) -> Result<Back, Miss> {
+        let decoder = self.open_again(format, Self::time_again)?;
         self.skip(decoder, format, position, until)
     }
 
@@ -199,6 +321,7 @@ impl Reader {
         let second = f64::from(format.rate) * format.frame_bytes() as f64;
         let stall = self.desk.limits.stall;
         let mut left = position;
+        let mut place = Place::default();
         let mut slow = 0;
         let mut window = (Instant::now(), left);
         let mut block = Vec::new();
@@ -210,6 +333,7 @@ impl Reader {
                 .map_err(DecodeError::from)?
                 .ok_or(Miss::Empty)?;
             let known = usize::try_from(left).map_or(part.len(), |left| left.min(part.len()));
+            place.add(&part[..known]);
             block = part[known..].to_vec();
             left -= known as u64;
             let spent = window.0.elapsed();
@@ -226,7 +350,7 @@ impl Reader {
         Ok(Back {
             decoder,
             block,
-            position: position - left,
+            place,
         })
     }
 }

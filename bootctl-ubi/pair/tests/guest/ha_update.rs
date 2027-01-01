@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use crate::{
     common::{controller_key, oracle::c_boot},
-    groups,
+    faults, groups,
     lab::{self, Rig},
     nand, server, trust,
     volumes::{self, Part},
@@ -326,7 +326,7 @@ pub fn refusal() -> String {
     ] {
         let id = format!("{number:032x}");
         let hold = format!("lose-request {op} 100000");
-        fs::write(&fault, &hold).unwrap();
+        faults::arm(&fault, &hold).unwrap();
         let (service, workers) = start();
         if number == 1 {
             volumes::announce(&new, true);
@@ -350,7 +350,7 @@ pub fn refusal() -> String {
         nand::ctl(&format!("mark {peb} 1 127"));
         let failures = errors();
         damaged.push(peb);
-        fs::remove_file(&fault).unwrap();
+        faults::disarm(&fault).unwrap();
         let (service, workers) = start();
         nand::wait_for("signed refusal", || {
             matches!(service.progress(&id), Some(Progress::Finished(_)))

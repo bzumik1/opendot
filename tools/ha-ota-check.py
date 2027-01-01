@@ -1,5 +1,6 @@
 import asyncio
 import contextlib
+import fcntl
 import functools
 import hashlib
 import inspect
@@ -209,7 +210,7 @@ class Lab:
         process.wait()
 
     def fault(self, name, text):
-        (self.root / name / "fault").write_text(text)
+        self.replace(name, "fault", text)
 
     async def lost_power(self, name):
         process = self.processes.pop(name)
@@ -217,11 +218,21 @@ class Lab:
             while process.poll() is None:
                 await asyncio.sleep(0.02)
 
+    @contextlib.contextmanager
+    def locked(self, name):
+        directory = os.open(self.root / name, os.O_RDONLY)
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(directory)
+
     def replace(self, name, file, text):
         path = self.root / name / file
         staged = path.with_suffix(".staged")
         staged.write_text(text)
-        staged.rename(path)
+        with self.locked(name):
+            staged.rename(path)
 
     def record_faults(self, name, text):
         self.replace(name, "record-faults", text)
@@ -251,7 +262,8 @@ class Lab:
         return int((self.root / name / "boots").read_text() or 0)
 
     def heal(self, name):
-        (self.root / name / "fault").unlink(missing_ok=True)
+        with self.locked(name):
+            (self.root / name / "fault").unlink(missing_ok=True)
 
     def stalled(self, name):
         mark = self.root / name / "stalled"
