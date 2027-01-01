@@ -24,7 +24,6 @@ const OPENING_BYTES: usize = 32 * 1024;
 const LONGEST_BURST: Duration = Duration::from_secs(90);
 const FILE_LENGTH: Duration = Duration::from_secs(30);
 const LONGEST_SECOND_START: Duration = Duration::from_secs(10);
-const LEAST_TIME_LEFT: Duration = Duration::from_secs(1);
 const PRINT_PRIME: u64 = 0x100_0000_01b3;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -415,13 +414,11 @@ impl Reader {
         first: Back,
         search: &mut Search,
     ) -> Result<Back, Miss> {
-        let now = Instant::now();
-        let left = search.until.saturating_duration_since(now);
-        if search.slow_to_start() || left < LEAST_TIME_LEFT || !mem::take(&mut search.untried) {
+        if search.slow_to_start() || !mem::take(&mut search.untried) {
             return Ok(first);
         }
         let longest = self.desk.limits.response.min(LONGEST_SECOND_START);
-        let late = now + left.min(longest);
+        let late = Instant::now() + longest;
         search.lasts_to(late + self.desk.pace.spare);
         let body = match time(self).and_then(|time| self.fetch(time, self.limits_to(late))) {
             Err(refusal) if left_the_first_alone(refusal) => return Ok(first),
