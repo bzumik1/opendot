@@ -330,26 +330,26 @@ impl Reader {
             return Ok(());
         }
         let mut heard = 0;
-        let mut position = 0;
+        let mut place = rejoin::Place::default();
         let mut returns = rejoin::Returns::default();
         let mut opening = rejoin::Opening::default();
         loop {
             heard += block.len() as u64;
-            position += block.len() as u64;
+            place.add(&block);
             opening.keep(&block);
             if !block.is_empty() && self.sender.send(Event::Block(block)).is_err() {
                 return Ok(());
             }
             if let Some(Err(error)) = &last
                 && self.entry.repeatable
-                && let Some(loss) = returns.loss(Refusal::from_io(error), format, heard, position)
+                && let Some(loss) = returns.loss(Refusal::from_io(error), format, heard, place)
             {
                 drop(decoder);
                 if self.sender.send(Event::Gap).is_err() {
                     return Ok(());
                 }
-                let back = self.rejoin(format, loss, position)?;
-                (decoder, block, position) = (back.decoder, back.block, back.position);
+                let back = self.rejoin(format, loss, place.position)?;
+                (decoder, block, place) = (back.decoder, back.block, back.place);
                 self.preroll(&mut decoder, format);
                 last = None;
                 continue;
@@ -367,7 +367,7 @@ impl Reader {
                     return Ok(());
                 };
                 returns.revived();
-                (decoder, block, position) = (back.decoder, back.block, back.position);
+                (decoder, block, place) = (back.decoder, back.block, back.place);
                 self.preroll(&mut decoder, format);
                 last = None;
                 continue;

@@ -3,7 +3,7 @@ use super::Reader;
 use crate::{http_source, https_source::Fault};
 use crate::{
     http_source::{Body, Refusal, Time},
-    pcm::Format,
+    pcm::{Format, SAMPLE_BYTES},
     wav::{DecodeError, Decoder, WavError},
 };
 use std::{
@@ -21,6 +21,23 @@ const MAX_SHORT: u32 = 3;
 const EMPTY_RETRIES: u32 = 5;
 const OPENING_BYTES: usize = 32 * 1024;
 const LONGEST_BURST: Duration = Duration::from_secs(30);
+const PRINT_PRIME: u64 = 0x100_0000_01b3;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Place {
+    pub(super) position: u64,
+    pub(super) print: u64,
+}
+
+impl Place {
+    pub(super) fn add(&mut self, block: &[u8]) {
+        self.position += block.len() as u64;
+        for sample in block.as_chunks::<SAMPLE_BYTES>().0 {
+            let sample = u64::from(u16::from_le_bytes(*sample));
+            self.print = (self.print ^ sample).wrapping_mul(PRINT_PRIME);
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Loss {
@@ -33,7 +50,7 @@ pub(super) struct Returns {
     last: Option<(u64, Instant)>,
     short: u32,
     live: bool,
-    place: Option<u64>,
+    place: Option<Place>,
 }
 
 impl Returns {
@@ -42,7 +59,7 @@ impl Returns {
         refusal: Refusal,
         format: Format,
         heard: u64,
-        position: u64,
+        place: Place,
     ) -> Option<Loss> {
         let before = match self.last {
             Some((before, since)) if before == heard => {
@@ -51,7 +68,7 @@ impl Returns {
             Some((before, _)) => before,
             None => 0,
         };
-        if refusal != Refusal::Stalled || self.place.replace(position) == Some(position) {
+        if refusal != Refusal::Stalled || self.place.replace(place) == Some(place) {
             return None;
         }
         if heard - before >= bytes_in(format, STEADY) {
@@ -101,7 +118,7 @@ fn bytes_in(format: Format, time: Duration) -> u64 {
 pub(super) struct Back {
     pub(super) decoder: Decoder<Body>,
     pub(super) block: Vec<u8>,
-    pub(super) position: u64,
+    pub(super) place: Place,
 }
 
 enum Miss {
@@ -210,7 +227,7 @@ impl Reader {
         }
         let burst = bytes_in(format, LONGEST_BURST);
         let back = self.skip(decoder, format, burst, until)?;
-        Ok((back.position < burst).then_some(back))
+        Ok((back.place.position < burst).then_some(back))
     }
 
     fn rest(&self, pause: Duration) -> Result<(), String> {
@@ -304,6 +321,7 @@ impl Reader {
         let second = f64::from(format.rate) * format.frame_bytes() as f64;
         let stall = self.desk.limits.stall;
         let mut left = position;
+        let mut place = Place::default();
         let mut slow = 0;
         let mut window = (Instant::now(), left);
         let mut block = Vec::new();
@@ -315,6 +333,7 @@ impl Reader {
                 .map_err(DecodeError::from)?
                 .ok_or(Miss::Empty)?;
             let known = usize::try_from(left).map_or(part.len(), |left| left.min(part.len()));
+            place.add(&part[..known]);
             block = part[known..].to_vec();
             left -= known as u64;
             let spent = window.0.elapsed();
@@ -331,7 +350,7 @@ impl Reader {
         Ok(Back {
             decoder,
             block,
-            position: position - left,
+            place,
         })
     }
 }

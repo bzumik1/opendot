@@ -329,7 +329,38 @@ fn a_slow_file_that_always_goes_silent_at_the_same_place_begins_again_only_once(
 }
 
 #[test]
-fn only_the_same_place_twice_in_a_row_ends_the_item() {
+fn a_live_source_that_goes_silent_twice_at_the_same_byte_goes_on() {
+    let first = RATE * 5 / 2;
+    let asked = AtomicUsize::new(0);
+    let shop = Shop::new(
+        move |_, mut stream| match asked.fetch_add(1, Ordering::SeqCst) {
+            0 => {
+                file(&mut stream, &vec![1_000; first]);
+                silence(&mut stream);
+            }
+            1 => {
+                ok(&mut stream, RATE as u32);
+                slowly(&mut stream, &vec![2_000; first]);
+                silence(&mut stream);
+            }
+            _ => live(&mut stream, 3_000, 10),
+        },
+    );
+    let rig = Rig::paced(&shop, patient());
+    rig.play(&shop.url("a.wav"));
+    rig.wait("the first part", |rig| rig.booth.count() >= first);
+    rig.wait("the second part", |rig| rig.booth.takes().len() == 2);
+    heard_again(&rig, 3_000);
+    assert_eq!(rig.booth.takes().len(), 3);
+    assert_eq!(shop.paths().len(), 3);
+}
+
+fn at(position: u64) -> step::Place {
+    step::Place { position, print: 0 }
+}
+
+#[test]
+fn only_the_same_sound_up_to_the_same_place_twice_in_a_row_ends_the_item() {
     let format = Format {
         rate: 48_000,
         channels: 1,
@@ -338,11 +369,33 @@ fn only_the_same_place_twice_in_a_row_ends_the_item() {
     let mut returns = step::Returns::default();
     let mut stalled =
         |turn: u64, place| returns.loss(Refusal::Stalled, format, minute * turn, place);
-    assert!(stalled(1, 500).is_some());
-    assert!(stalled(1, 500).is_some_and(|loss| loss.again));
-    assert!(stalled(2, 502).is_some());
-    assert!(stalled(3, 500).is_some());
-    assert!(stalled(4, 500).is_none());
+    assert!(stalled(1, at(500)).is_some());
+    assert!(stalled(1, at(500)).is_some_and(|loss| loss.again));
+    assert!(stalled(2, at(502)).is_some());
+    assert!(stalled(3, at(500)).is_some());
+    let other = step::Place {
+        print: 1,
+        ..at(500)
+    };
+    assert!(stalled(4, other).is_some());
+    assert!(stalled(5, other).is_none());
+}
+
+#[test]
+fn a_place_depends_on_the_sound_and_not_on_its_blocks() {
+    let sound = bytes(&ramp(480));
+    let place = |blocks: &[&[u8]]| {
+        let mut place = step::Place::default();
+        blocks.iter().for_each(|block| place.add(block));
+        place
+    };
+    let whole = place(&[&sound]);
+    assert_eq!(whole.position, sound.len() as u64);
+    assert_eq!(place(&[&sound[..2], &[], &sound[2..]]), whole);
+    let mut other = sound.clone();
+    other[100] ^= 1;
+    assert_ne!(place(&[&other]), whole);
+    assert_ne!(place(&[&sound[2..], &sound[..2]]), whole);
 }
 
 fn a_bit_more_each_time(whole: Vec<i16>) -> Shop {
@@ -384,7 +437,7 @@ fn a_minute_of_new_sound_allows_more_returns() {
     };
     let minute = 60 * 96_000;
     let mut returns = step::Returns::default();
-    let mut stalled = |heard| returns.loss(Refusal::Stalled, format, heard, heard);
+    let mut stalled = |heard| returns.loss(Refusal::Stalled, format, heard, at(heard));
     for turn in 1..=20 {
         assert!(stalled(minute * turn).is_some());
     }
@@ -402,8 +455,8 @@ fn a_failure_without_new_sound_keeps_the_first_limit() {
         channels: 1,
     };
     let mut returns = step::Returns::default();
-    assert!(returns.loss(Refusal::Io, format, 96, 96).is_none());
-    let first = returns.loss(Refusal::Stalled, format, 96, 96).unwrap();
+    assert!(returns.loss(Refusal::Io, format, 96, at(96)).is_none());
+    let first = returns.loss(Refusal::Stalled, format, 96, at(96)).unwrap();
     assert!(!first.again);
     let more = step::Loss {
         again: true,
@@ -411,11 +464,15 @@ fn a_failure_without_new_sound_keeps_the_first_limit() {
     };
     for refusal in [Refusal::Stalled, Refusal::Io, Refusal::BadResponse] {
         for _ in 0..5 {
-            assert_eq!(returns.loss(refusal, format, 96, 96), Some(more));
+            assert_eq!(returns.loss(refusal, format, 96, at(96)), Some(more));
         }
     }
-    assert!(returns.loss(Refusal::Cancelled, format, 96, 96).is_none());
-    assert!(returns.loss(Refusal::Io, format, 192, 192).is_none());
+    assert!(
+        returns
+            .loss(Refusal::Cancelled, format, 96, at(96))
+            .is_none()
+    );
+    assert!(returns.loss(Refusal::Io, format, 192, at(192)).is_none());
 }
 
 #[test]
