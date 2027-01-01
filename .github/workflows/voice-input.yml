@@ -161,6 +161,30 @@ jobs:
           cargo build --locked -p opendot-agent --target-dir target/default
           cargo build --locked -p opendot-agent --target-dir target/all --all-features
           sudo "$(command -v python)" -I tools/ha-combined-check.py target/all/debug/opendot-agent --default-build target/default/debug/opendot-agent
+      - name: Whole chain, simulated time, the aioesphomeapi of Home Assistant
+        run: |
+          pip install aioesphomeapi==46.30.0
+          python -I tools/ha-voice-input-check.py target/debug/opendot-agent --part simulated-time
+  wake:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Select Rust
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal
+          rustup default 1.100.0
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: "3.13"
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends espeak-ng flite sox
+          tools/wake-word-models.sh local/wake-word
+          cargo build --locked -p opendot-agent --all-features
+          pip install aioesphomeapi==46.35.1
       - name: Wake word against the reference implementation
         run: |
           pip install ai-edge-litert==2.5.0 pymicro-features==2.0.2 numpy
@@ -172,10 +196,6 @@ jobs:
         run: python -I tools/ha-wake-word-check.py target/debug/opendot-agent local/wake-word/okay_nabu.tflite
       - name: From the wake word to the first audio, and everything that can come between
         run: python -I tools/ha-wake-latency-check.py target/debug/opendot-agent local/wake-word/okay_nabu.tflite
-      - name: Whole chain, simulated time, the aioesphomeapi of Home Assistant
-        run: |
-          pip install aioesphomeapi==46.30.0
-          python -I tools/ha-voice-input-check.py target/debug/opendot-agent --part simulated-time
   aarch64:
     runs-on: ubuntu-26.04
     timeout-minutes: 30
