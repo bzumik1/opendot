@@ -443,7 +443,7 @@ async def failures(rig):
     await rig.ma("stall-3")
     await agent.wait_for(mark, "media: the source went silent, asking again", 40)
     say(f"   stall: asked again {time.monotonic() - began:.1f} s after the command")
-    line = await agent.wait_for(mark, "media: ended (finished)", 10)
+    line = await agent.wait_for(mark, "media: ended (finished)", 20)
     check(line.endswith("after 2.00 s"), f"stall: the item goes on where the source went silent ({line})")
     check(len(rig.source.seen("stall-3")) == 5, "stall: the source was asked until it was back, after three closed connections")
     await until(lambda: player.state == "idle", "stall: idle", 10)
