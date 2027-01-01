@@ -6,7 +6,7 @@ import { Od1 } from '../../src/core/od1'
 import { openSerial } from '../../src/host/serial'
 import {
   accepting, asks, chosen, deferred, flashed, heldAnswer, heldEcho, heldRecord, heldVault, named, opening,
-  outcomeOf, permitting, proving, refused, reopening, restarted, rig, sending, silent, soon, SUM, takingAgain, tick,
+  outcomeOf, permitting, proving, ready, refused, reopening, restarted, rig, sending, silent, soon, SUM, takingAgain, tick,
   whole, writingAll, type Rig,
 } from '../../testkit/gate-rig'
 import { knownEcho, knownSoft, SAYS, type Job } from '../../testkit/known-echo'
@@ -86,24 +86,21 @@ describe('the attach', () => {
 
   const spoilt = (at: number) => (block: Uint8Array): void => void (block[at] = (block[at] as number) ^ 1)
 
-  const moving = (soft: SoftEcho, change: (block: Uint8Array) => void = () => {}) => {
+  const moving = (soft: SoftEcho, change: (block: Uint8Array) => void = () => {}, old = erased, by = -1) => {
     const { peb, page, oob } = whole.rules.limits
     const raw = (peb / page) * (page + oob)
-    let identity = -1
+    let moved: { from: number; to: number; block: Bytes } | null = null
     soft.reading = (command, data, ecc) => {
       const [, mtd, offset, length] = command.words.map(Number) as [number, number, number, number]
       if (mtd !== whole.rules.device.ubiMtd) return { data, ecc }
-      if (length === peb) {
-        identity = offset
-        return { data: new Uint8Array(raw).fill(0xff), ecc }
+      if (!moved) {
+        moved = { from: offset, to: offset + by * peb, block: data.slice() }
+        change(moved.block)
       }
       const read = data.slice()
-      const at = ((identity - offset) / peb) * raw
-      if (at >= 0 && at < read.length) {
-        const block = read.slice(at, at + raw)
-        read.fill(0xff, at, at + raw)
-        change(block)
-        read.set(block, at + raw < read.length ? at + raw : at - raw)
+      for (let at = 0; at < length / peb; at++) {
+        if (offset + at * peb === moved.from) old(read.subarray(at * raw, (at + 1) * raw))
+        if (offset + at * peb === moved.to) read.set(moved.block, at * raw)
       }
       return { data: read, ecc }
     }
@@ -119,6 +116,43 @@ describe('the attach', () => {
     expect(names.filter((name) => name === 'nand').length).toBeGreaterThan(1)
     expect(names.lastIndexOf('nand')).toBeLessThan(names.indexOf('flash'))
     expect(flashed(r.soft)).toEqual([`attach ${r.echo.fingerprint}`])
+  })
+
+  test.each([-1, 2])('searches once, says how far it is, and finds the block moved by %i at once the next time', async (by) => {
+    const r = await rig()
+    const { accepted } = await accepting(r)
+    moving(r.soft, undefined, undefined, by)
+    const seen: [number, number][] = []
+    await r.session.echo.attach(accepted, undefined, (done, total) => void seen.push([done, total]))
+    const { size } = whole.manifest.mtds.find(({ index }) => index === whole.rules.device.ubiMtd) as { size: number }
+    expect(seen.length).toBeGreaterThan(0)
+    expect(seen).toEqual(seen.map((_, i) => [i * whole.rules.limits.nandChunk, size]))
+    r.state.attached = false
+    const before = r.soft.count('nand')
+    await r.session.echo.attach(accepted, undefined, () => void seen.push([-1, -1]))
+    expect(r.soft.count('nand')).toBe(before + 1)
+    expect(seen).not.toContainEqual([-1, -1])
+  })
+
+  test('goes on when the old identity block holds other data and a whole one is elsewhere', async () => {
+    const r = await rig()
+    const { accepted } = await accepting(r)
+    moving(r.soft, undefined, spoilt(2 * (whole.rules.limits.page + whole.rules.limits.oob) + 20))
+    await r.session.echo.attach(accepted)
+    expect(flashed(r.soft)).toEqual([`attach ${r.echo.fingerprint}`])
+  })
+
+  test('is refused at once for a flash of another image, without a search', async () => {
+    const r = await rig()
+    const { accepted } = await accepting(r)
+    r.soft.reading = (_, data, ecc) => {
+      const read = data.slice()
+      for (let at = 0; at < read.length; at += (PEB / whole.rules.limits.page) * (whole.rules.limits.page + whole.rules.limits.oob)) reimaged(read.subarray(at))
+      return { data: read, ecc }
+    }
+    const before = r.soft.count('nand')
+    await silent(r, () => r.session.echo.attach(accepted), 'E_DEVICE', /Connect the Echo of this backup/)
+    expect(r.soft.count('nand')).toBe(before + 1)
   })
 
   const reimaged = (block: Uint8Array): void => {
@@ -282,14 +316,14 @@ describe('the working copy before the flash is opened or written', () => {
     const r = await rig()
     const { permit } = await permitting(r)
     spoil(r)
-    await nothingAsked(r, () => r.session.echo.write(permit, 'system_b', 'image'), 'E_DISK', GONE)
+    await nothingAsked(r, () => r.session.echo.access(permit), 'E_DISK', GONE)
     expect(r.record.text).toBe('attached')
-    await nothingAsked(r, () => r.session.echo.write(permit, 'system_b', 'image'), 'E_SESSION')
+    await nothingAsked(r, () => r.session.echo.access(permit), 'E_SESSION')
   })
 
   test('is not asked again once writing began', async () => {
     const r = await rig()
-    const { permit } = await permitting(r)
+    const { permit } = await ready(r)
     await r.session.echo.write(permit, 'system_b', 'image')
     let asked = 0
     r.store.on.size = (call) => {
@@ -535,7 +569,7 @@ describe('the permission to write', () => {
     r.session.disconnected()
     await r.session.connect(r.soft.od)
     await r.session.echo.attach(accepted)
-    await nothingAsked(r, () => r.session.echo.write(permit, 'system_b', 'image'), 'E_LINK')
+    await nothingAsked(r, () => r.session.echo.access(permit), 'E_LINK')
   })
 
   test('lets nothing be written after an attach of this connection failed', async () => {
@@ -543,7 +577,7 @@ describe('the permission to write', () => {
     const { permit, accepted } = await permitting(r)
     wrongly(r, 'attach', code(1))
     await refused(r.session.echo.attach(accepted), 'E_FLASH')
-    await nothingAsked(r, () => r.session.echo.write(permit, 'system_b', 'image'), 'E_STATE', /not opened on this connection/)
+    await nothingAsked(r, () => r.session.echo.access(permit), 'E_STATE', /not opened on this connection/)
   })
 
   const repeated: [string, (r: Rig, accepted: Accepted) => Promise<unknown>][] = [
@@ -556,31 +590,31 @@ describe('the permission to write', () => {
     const { permit, accepted } = await permitting(r)
     wrongly(r, 'verify', code(1), 'boot_a')
     await refused(again(r, accepted), 'E_FLASHSTATE')
-    await nothingAsked(r, () => r.session.echo.write(permit, 'system_b', 'image'), 'E_SESSION')
+    await nothingAsked(r, () => r.session.echo.access(permit), 'E_SESSION')
   })
 
   test('of two permissions only the later one counts', async () => {
     const r = await rig()
     const { permit, accepted } = await permitting(r)
     const later = await r.session.permit(accepted)
-    await nothingAsked(r, () => r.session.echo.write(permit, 'system_b', 'image'), 'E_SESSION')
+    await nothingAsked(r, () => r.session.echo.access(permit), 'E_SESSION')
     await r.session.echo.untouched(later)
-    await r.session.echo.write(later, 'system_b', 'image')
+    await r.session.echo.access(later)
   })
 
   test('is asked for again after the flash was opened once more before the first write', async () => {
     const r = await rig()
     const { permit, accepted } = await permitting(r)
     await r.session.echo.attach(accepted)
-    await nothingAsked(r, () => r.session.echo.write(permit, 'system_b', 'image'), 'E_SESSION')
+    await nothingAsked(r, () => r.session.echo.access(permit), 'E_SESSION')
     const next = await r.session.permit(accepted)
     await r.session.echo.untouched(next)
-    await r.session.echo.write(next, 'system_b', 'image')
+    await r.session.echo.access(next)
   })
 
   test('stays when the flash is opened once more after the first write', async () => {
     const r = await rig()
-    const { permit, accepted } = await permitting(r)
+    const { permit, accepted } = await ready(r)
     await r.session.echo.write(permit, 'system_b', 'image')
     await r.session.echo.attach(accepted)
     await r.session.echo.write(permit, 'boot_b', 'image')
@@ -590,15 +624,15 @@ describe('the permission to write', () => {
     const r = await rig()
     const { permit, recognised, file } = await permitting(r)
     await r.session.echo.attach(await r.session.accept(recognised, await chosen(file)))
-    await nothingAsked(r, () => r.session.echo.write(permit, 'system_b', 'image'), 'E_STATE', /not opened on this connection/)
+    await nothingAsked(r, () => r.session.echo.access(permit), 'E_STATE', /not opened on this connection/)
   })
 
   test('lets nothing be written to an Echo that started again under the page', async () => {
     const r = await rig()
     const { permit } = await permitting(r)
     r.state.boot = THIRD_BOOT
-    await silent(r, () => r.session.echo.write(permit, 'system_b', 'image'), 'E_LINK')
-    await nothingAsked(r, () => r.session.echo.write(permit, 'system_b', 'image'), 'E_LINK')
+    await silent(r, () => r.session.echo.access(permit), 'E_LINK')
+    await nothingAsked(r, () => r.session.echo.access(permit), 'E_LINK')
   })
 })
 
@@ -650,7 +684,7 @@ describe('a transport that is not ready for the bytes of a command', () => {
     await r.session.connect(r.od)
     const use = stage === 'attach'
       ? await accepting(r).then(({ accepted }) => () => r.session.echo.attach(accepted))
-      : await permitting(r).then(({ permit }) => () => r.session.echo.write(permit, 'system_b', 'image'))
+      : await ready(r).then(({ permit }) => () => r.session.echo.write(permit, 'system_b', 'image'))
     let hellos = 0
     transport.state.hang = () => ++hellos === hellosInside[stage]
     const sent = flashed(r.soft).length
@@ -716,7 +750,7 @@ describe('one command at a time', () => {
       return { first: () => r.session.echo.attach(accepted), second: () => r.session.permit(accepted) }
     }],
     ['write', async (r) => {
-      const { permit } = await permitting(r)
+      const { permit } = await ready(r)
       const write = () => r.session.echo.write(permit, 'system_b', 'image')
       return { first: write, second: write }
     }],
@@ -817,10 +851,10 @@ describe('one command at a time', () => {
     const r = await rig()
     const { permit, accepted } = await permitting(r)
     vi.spyOn(r.soft.od, 'flash').mockRejectedValueOnce(new LinkLost())
-    await refused(r.session.echo.write(permit, 'system_b', 'image'), 'E_LINK')
+    await refused(r.session.echo.access(permit), 'E_LINK')
     await nothingAsked(r, () => r.session.echo.attach(accepted), 'E_LINK')
     await r.session.connect(r.soft.od)
-    await nothingAsked(r, () => r.session.echo.write(permit, 'system_b', 'image'), 'E_LINK')
+    await nothingAsked(r, () => r.session.echo.access(permit), 'E_LINK')
     await r.session.echo.attach(accepted)
   })
 

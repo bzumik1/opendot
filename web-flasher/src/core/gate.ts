@@ -11,7 +11,7 @@ import type { Plan } from './plan'
 import type { Release } from './release'
 import { bytesSource, digestSource, type Digest, type Source } from './store'
 import { LinkLost, Stop } from './stop'
-import { compareIdme } from './ubi'
+import { compareIdme, otherImage } from './ubi'
 
 export type Phase = 'nothing' | 'attached' | 'writing' | 'written'
 
@@ -98,11 +98,18 @@ interface Original extends Copy {
   idmePeb: number
 }
 
+interface Opened {
+  step: Step
+  full: string | null
+  before: string | null
+}
+
 interface Approval extends Original {
+  identityAt: number
   acceptance: string | null
   original: boolean
   sure: Map<string, string>
-  open: Map<string, string | null>
+  open: Map<string, Opened>
   written: Set<string>
   images: Map<string, Digest>
 }
@@ -117,6 +124,8 @@ interface Target {
 }
 
 type Step = keyof typeof OPENS
+
+type Search = (done: number, total: number) => void
 
 interface Work {
   args: string[]
@@ -137,6 +146,7 @@ const IMAGES = { system_a: SYSTEM, system_b: SYSTEM, boot_a: FIT, boot_b: FIT } 
 const PROBE = 'untouched'
 const SETTINGS = { access: 'VERIFIED the rest of userdata unchanged', provision: 'VERIFIED techo5-linux unchanged' }
 const WRITTEN = [...SAVED, ...Object.keys(SETTINGS)]
+const BEFORE_VOLUMES: Step[] = ['access', 'provision', 'baseline']
 const UNSOUND = 'neither uboot_a nor uboot_b'
 const ANOTHER = 'This is not the Echo of this backup, or its memory is not what was read. Connect the Echo of this backup, or read this one again.'
 
@@ -453,28 +463,33 @@ export const openGate = async ({ rules, record, vault, download, opened }: Setup
     return now
   }
 
-  const identityMoved = async (held: Original, saved: Uint8Array, valid: () => void, od: Echo): Promise<boolean> => {
+  const identityMoved = async (held: Original, saved: Uint8Array, valid: () => void, od: Echo, onSearch?: Search): Promise<number | null> => {
     const { ubiMtd } = rules.device
-    const { nandChunk } = rules.limits
+    const { nandChunk, peb } = rules.limits
     const { size } = held.manifest.mtds.find(({ index }) => index === ubiMtd) as Manifest['mtds'][number]
     for (let offset = 0; offset < size; offset += nandChunk) {
+      onSearch?.(offset, size)
       const now = await during(valid, () => ask(od, () => chunkNow(od, offset, Math.min(nandChunk, size - offset))))
       for (let at = 0; at < now.length; at += saved.length) {
-        if (compareIdme(saved, now.subarray(at, at + saved.length)) === 'same') return true
+        if (compareIdme(saved, now.subarray(at, at + saved.length)) === 'same') return offset / peb + at / saved.length
       }
     }
-    return false
+    return null
   }
 
-  const sameFlash = async (held: Original, valid: () => void, od: Echo): Promise<void> => {
+  const sameFlash = async (held: Approval, valid: () => void, od: Echo, onSearch?: Search): Promise<void> => {
     const { peb, page, oob, nandChunk } = rules.limits
     const perPiece = nandChunk / peb
     const rawPeb = (peb / page) * (page + oob)
     const start = (held.idmePeb % perPiece) * rawPeb
     const piece = await during(valid, async () => (await pieces(held)).piece(rules.device.ubiMtd, Math.floor(held.idmePeb / perPiece)))
     const saved = piece.subarray(start, start + rawPeb)
-    const found = compareIdme(saved, await during(valid, () => ask(od, () => chunkNow(od, held.idmePeb * peb, peb))))
-    if (found === 'different' || (found === 'moved' && !(await identityMoved(held, saved, valid, od)))) throw new Stop('E_DEVICE', ANOTHER)
+    const now = await during(valid, () => ask(od, () => chunkNow(od, held.identityAt * peb, peb)))
+    if (compareIdme(saved, now) === 'same') return
+    if (otherImage(saved, now)) throw new Stop('E_DEVICE', ANOTHER)
+    const at = await identityMoved(held, saved, valid, od, onSearch)
+    if (at === null) throw new Stop('E_DEVICE', ANOTHER)
+    held.identityAt = at
   }
 
   const capacity = (name: string): number => (rules.volumes.find((volume) => volume.name === name)?.lebs as number) * rules.limits.leb
@@ -550,7 +565,38 @@ export const openGate = async ({ rules, record, vault, download, opened }: Setup
     return { od, boot, valid }
   }
 
-  const writing = async (permit: Permit, step: Step, work: (held: Approval, valid: () => void) => Promise<Work> | Work, onLine?: (line: string) => void): Promise<Outcome> => {
+  const reconcile = async (held: Approval, valid: () => void, od: Echo, boot: string): Promise<void> => {
+    const has = async (name: string, sum: string | null): Promise<boolean> => sum !== null && holding(name, sum, valid, od, boot)
+    for (const step of new Set([...held.open.values()].map((entry) => entry.step))) {
+      const found: { name: string; entry: Opened; full: boolean; before: boolean }[] = []
+      for (const [name, entry] of [...held.open].filter(([, opened]) => opened.step === step)) {
+        const full = await has(name, entry.full)
+        found.push({ name, entry, full, before: full ? entry.full === entry.before : await has(name, entry.before) })
+      }
+      const unchanged = found.every(({ before }) => before)
+      for (const { name, entry, full } of found) {
+        if (full) {
+          settle(held, name, entry.full)
+        } else if (unchanged) {
+          held.open.delete(name)
+          held.sure.set(name, entry.before as string)
+        } else {
+          entry.before = null
+        }
+      }
+    }
+  }
+
+  const uploaded = (valid: () => void, od: Echo, folder: string, files: AccessFiles): Promise<string> =>
+    during(valid, () => ask(od, async () => {
+      await od.remove(folder)
+      for (const name of ACCESS_FILES.filter((file) => file.startsWith('access/'))) {
+        await od.put(name.replace('access', folder), bytesSource(files[name]))
+      }
+      return od.path(folder)
+    }))
+
+  const writing = async (permit: Permit, step: Step, work: (held: Approval, valid: () => void, od: Echo) => Promise<Work> | Work, onLine?: (line: string) => void): Promise<Outcome> => {
     const own = use(permits, permit)
     const held = own.approval
     const opens: readonly string[] = OPENS[step]
@@ -559,18 +605,22 @@ export const openGate = async ({ rules, record, vault, download, opened }: Setup
       proven(held)
       const left = [...held.open.keys()].filter((name) => !opens.includes(name))
       if (left.length > 0) throw unfinished([...held.open.keys()])
+      if (!BEFORE_VOLUMES.includes(step) && !Object.keys(SETTINGS).every((name) => held.written.has(name))) {
+        throw new Stop('E_STATE', 'The settings are written before anything in the memory of the Echo is.')
+      }
       if (phase !== 'writing') await intact(own, own.stamp)
-      const { args, targets } = await work(held, valid)
+      const { args, targets } = await work(held, valid, od)
       await during(valid, () => note('writing'))
       const outcome = await command(valid, od, boot, args, onLine, () => {
         for (const name of opens) {
-          held.open.set(name, targets[name]?.full ?? null)
+          held.open.set(name, { step, full: targets[name]?.full ?? null, before: held.open.get(name)?.before ?? held.sure.get(name) ?? null })
           held.sure.delete(name)
         }
       })
       for (const [name, { line, full }] of Object.entries(targets)) {
         if (outcome.code === 0 && outcome.lines.includes(`${SAYS}${line}`)) settle(held, name, full)
       }
+      if (opens.some((name) => !held.open.has(name))) for (const entry of held.open.values()) entry.before = null
       return outcome
     })
   }
@@ -673,8 +723,8 @@ export const openGate = async ({ rules, record, vault, download, opened }: Setup
       const { sha256 } = await during(holds(onPresentLink(held.stamp), held.sealed), () => (safe as Safe).digest(file, progress))
       if (sha256 !== held.stamp.sha256 || file.size !== held.sealed.size) throw differs()
       return mint(approvals, {
-        ...held, acceptance: null, original: false, sure: new Map(SAVED.map((name) => [name, held.volumes[name] as string])),
-        open: new Map<string, string | null>(), written: new Set<string>(), images: new Map<string, Digest>(),
+        ...held, identityAt: held.idmePeb, acceptance: null, original: false, sure: new Map(SAVED.map((name) => [name, held.volumes[name] as string])),
+        open: new Map<string, Opened>(), written: new Set<string>(), images: new Map<string, Digest>(),
       })
     },
 
@@ -732,9 +782,7 @@ export const openGate = async ({ rules, record, vault, download, opened }: Setup
         proven(held)
         granted = null
         await greeted(valid, od, boot)
-        for (const [name, full] of [...held.open]) {
-          if (full !== null && (await holding(name, full, valid, od, boot))) settle(held, name, full)
-        }
+        await reconcile(held, valid, od, boot)
         return grant(held, ticket, od, boot)
       })
     },
@@ -761,7 +809,7 @@ export const openGate = async ({ rules, record, vault, download, opened }: Setup
     },
 
     echo: {
-      attach: async (given: Accepted, onLine?: (line: string) => void): Promise<void> => {
+      attach: async (given: Accepted, onLine?: (line: string) => void, onSearch?: Search): Promise<void> => {
         const held = use(approvals, given)
         return alone(async () => {
           if (phase === 'written') throw installed()
@@ -772,7 +820,7 @@ export const openGate = async ({ rules, record, vault, download, opened }: Setup
           confirmed = null
           if (phase !== 'writing') granted = null
           const hello = await greeted(valid, od, boot)
-          if (!hello.attached) await sameFlash(held, valid, od)
+          if (!hello.attached) await sameFlash(held, valid, od, onSearch)
           await during(valid, () => note('attached'))
           const fingerprint = held.stamp.fingerprint as string
           const outcome = await command(valid, od, boot, ['attach', fingerprint], onLine)
@@ -809,23 +857,27 @@ export const openGate = async ({ rules, record, vault, download, opened }: Setup
           granted = null
           await intact(own, own.stamp)
           const strange = await during(valid, () => makeAccess('opendot', hex(random(16))))
-          await during(valid, () => ask(od, async () => {
-            await od.remove(PROBE)
-            for (const name of ACCESS_FILES.filter((file) => file.startsWith('access/'))) {
-              await od.put(name.replace('access', PROBE), bytesSource(strange[name]))
-            }
-          }))
-          passed(await command(valid, od, boot, ['access', 'undo', od.path(PROBE)], onLine), [UNTOUCHED], 'E_FLASHSTATE', 'An earlier installation left its settings on this Echo, so the backup is not one of the original state.')
+          const folder = await uploaded(valid, od, PROBE, strange)
+          passed(await command(valid, od, boot, ['access', 'undo', folder], onLine), [UNTOUCHED], 'E_FLASHSTATE', 'An earlier installation left its settings on this Echo, so the backup is not one of the original state.')
           own.approval.original = true
           granted = own
         })
       },
 
-      access: (permit: Permit, folder: string, onLine?: (line: string) => void): Promise<Outcome> =>
-        writing(permit, 'access', () => ({ args: ['access', folder], targets: { access: { line: SETTINGS.access, full: null } } }), onLine),
+      access: (permit: Permit, onLine?: (line: string) => void): Promise<Outcome> =>
+        writing(permit, 'access', async (held, valid, od) => {
+          const folder = await uploaded(valid, od, 'access', held.sealed.expected.unit)
+          return { args: ['access', folder], targets: { access: { line: SETTINGS.access, full: null } } }
+        }, onLine),
 
-      provision: (permit: Permit, stage: string, tar: string, onLine?: (line: string) => void): Promise<Outcome> =>
-        writing(permit, 'provision', () => ({ args: ['provision', stage, tar], targets: { provision: { line: SETTINGS.provision, full: null } } }), onLine),
+      provision: (permit: Permit, tar: string, onLine?: (line: string) => void): Promise<Outcome> =>
+        writing(permit, 'provision', async (held, valid, od) => {
+          await during(valid, () => ask(od, async () => {
+            await od.remove('stage')
+            await od.put('stage/api.key', bytesSource(held.sealed.expected.unit['stage/api.key']))
+          }))
+          return { args: ['provision', od.path('stage'), tar], targets: { provision: { line: SETTINGS.provision, full: null } } }
+        }, onLine),
 
       baseline: (permit: Permit, tar: string, onLine?: (line: string) => void): Promise<Outcome> =>
         writing(permit, 'baseline', () => ({ args: ['baseline', tar], targets: {} }), onLine),

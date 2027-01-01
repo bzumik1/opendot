@@ -4,7 +4,7 @@ import { LinkLost } from '../../src/core/stop'
 import { unitFiles } from '../../testkit/archive'
 import {
   accepting, asks, chosen, copying, emptyShelf, flashed, heldAnswer, heldEcho, heldRecord, heldVault, job,
-  opening, outcomeOf, permitting, recognising, reopening, rig, showing, signature, silent, soon, PAIR, taking, takingAgain, tick, writingAll,
+  opening, outcomeOf, permitting, ready, recognising, reopening, rig, showing, signature, silent, soon, PAIR, taking, takingAgain, tick, writingAll,
   unit, type Held, type Rig,
 } from '../../testkit/gate-rig'
 import { knownSoft } from '../../testkit/known-echo'
@@ -55,14 +55,18 @@ const STAGES: Record<string, (r: Rig) => Promise<Using>> = {
   },
   provision: async (r) => {
     const { permit } = await permitting(r)
-    return () => r.session.echo.provision(permit, 'stage', 'saved.tar')
+    return () => r.session.echo.provision(permit, 'saved.tar')
+  },
+  access: async (r) => {
+    const { permit } = await permitting(r)
+    return () => r.session.echo.access(permit)
   },
   write: async (r) => {
-    const { permit } = await permitting(r)
+    const { permit } = await ready(r)
     return () => r.session.echo.write(permit, 'system_b', 'image')
   },
   writePair: async (r) => {
-    const { permit } = await permitting(r)
+    const { permit } = await ready(r)
     return () => r.session.echo.writePair(permit, ...PAIR)
   },
 }
@@ -77,11 +81,13 @@ interface Happening {
   happen: (r: Rig) => unknown
   code: string
   keeps?: string[]
+  never?: string[]
   codes?: Record<string, string>
 }
 
 const LOCAL = ['check', 'recognise', 'save', 'accept']
-const WRITES = ['provision', 'write', 'writePair']
+const WRITES = ['access', 'provision', 'write', 'writePair']
+const BEGUN = ['write', 'writePair']
 
 const EVENTS: Record<string, Happening> = {
   'the connection was lost': { happen: (r) => r.session.disconnected(), code: 'E_LINK', keeps: LOCAL },
@@ -105,13 +111,13 @@ const EVENTS: Record<string, Happening> = {
     },
     code: 'E_SESSION',
   },
-  'the file was sealed again': { happen: (r) => r.session.reseal(unitFiles(2)), code: 'E_SESSION' },
-  'a newer reading began': { happen: (r) => takingAgain(r), code: 'E_SESSION' },
+  'the file was sealed again': { happen: (r) => r.session.reseal(unitFiles(2)), code: 'E_SESSION', never: BEGUN },
+  'a newer reading began': { happen: (r) => takingAgain(r), code: 'E_SESSION', never: BEGUN },
   'a newer capture used the vault': { happen: external, code: 'E_SESSION' },
 }
 
-describe.each(Object.entries(EVENTS))('after %s', (_, { happen, code, keeps = [], codes = {} }) => {
-  test.each(Object.keys(STAGES))('the step %s', async (stage) => {
+describe.each(Object.entries(EVENTS))('after %s', (_, { happen, code, keeps = [], never = [], codes = {} }) => {
+  test.each(Object.keys(STAGES).filter((stage) => !never.includes(stage)))('the step %s', async (stage) => {
     const r = await rig()
     const use = await (STAGES[stage] as (r: Rig) => Promise<Using>)(r)
     await happen(r)
@@ -219,8 +225,10 @@ const POINTS: Record<string, Point> = {
   'the Echo verifies a volume': during('verify', echo(job('verify'))),
   'the Echo verifies before the permission': during('permit', echo(job('verify'))),
   'the working copy is read back before the permission': during('permit', vault('check')),
-  'the size of the working copy is asked before the first write': during('write', vault('size')),
-  'the journal notes a write': during('write', heldRecord),
+  'the size of the working copy is asked before the first write': during('access', vault('size')),
+  'the files for the settings are uploaded': during('access', echo(asks('put'))),
+  'the journal notes a write': during('access', heldRecord),
+  'the Echo writes the settings': during('access', echo(job('access'))),
   'the Echo writes': during('write', echo(job('write'))),
   'the journal notes that everything was written': {
     begin: async (r) => {

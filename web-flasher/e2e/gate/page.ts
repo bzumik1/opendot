@@ -126,6 +126,8 @@ const lab: Lab = {
     await session.echo.attach(accepted)
     const permit = await session.permit(accepted)
     await session.echo.untouched(permit)
+    await session.echo.access(permit)
+    await session.echo.provision(permit, 'saved.tar')
     await session.echo.write(permit, 'system_b', 'image')
   }),
   phase: () => session.phase(),

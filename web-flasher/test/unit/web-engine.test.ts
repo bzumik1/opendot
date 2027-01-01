@@ -22,8 +22,8 @@ describe('the straight path', () => {
     const r = rigWith({ way })
     await r.install()
     expect(r.simple()).toMatchObject({ screen: 'done', problem: null, result: { started: true, reserve: 'checked', name: expect.stringMatching(/^opendot-[0-9a-f]{6}$/) } })
-    expect(r.person.seen).toEqual([
-      ...['connect', 'backed-up', 'checked', 'start'].flatMap((why) => [`plug/${why}/unplug`, `plug/${why}/wait`, `plug/${why}/replug`, 'working']),
+    expect(r.person.seen.filter((at) => at === 'done' || at.startsWith('plug/'))).toEqual([
+      ...['connect', 'backed-up', 'checked', 'start'].flatMap((why) => [`plug/${why}/unplug`, `plug/${why}/wait`, `plug/${why}/replug`]),
       'done',
     ])
     expect(r.unit.commands.filter((line) => line.startsWith('write')).map((line) => line.split(' ').slice(0, 2).join(' '))).toEqual([

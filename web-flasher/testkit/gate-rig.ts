@@ -247,6 +247,17 @@ export const permitting = async (r: Rig) => {
   return { ...shown, permit }
 }
 
+export const setting = async (r: Rig, permit: Permit): Promise<void> => {
+  await r.session.echo.access(permit)
+  await r.session.echo.provision(permit, 'saved.tar')
+}
+
+export const ready = async (r: Rig) => {
+  const shown = await permitting(r)
+  await setting(r, shown.permit)
+  return shown
+}
+
 export const slot = async (r: Rig, permit: Permit, name: 'a' | 'b', record: Bytes): Promise<void> => {
   await r.session.echo.write(permit, `system_${name}`, 'image')
   await r.session.echo.write(permit, `boot_${name}`, 'image')
@@ -254,8 +265,7 @@ export const slot = async (r: Rig, permit: Permit, name: 'a' | 'b', record: Byte
 }
 
 export const writingAll = async (r: Rig, permit: Permit): Promise<void> => {
-  await r.session.echo.access(permit, 'access')
-  await r.session.echo.provision(permit, 'stage', 'saved.tar')
+  await setting(r, permit)
   await slot(r, permit, 'b', RECORDS[0])
   await slot(r, permit, 'a', RECORDS[1])
   await r.session.echo.writePair(permit, ...PAIR)
