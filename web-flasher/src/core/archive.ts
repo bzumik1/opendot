@@ -56,11 +56,11 @@ const TOO_LONG = 'The list of the pieces is too long: too many places of the fla
 
 const INFO = `OpenDot: záloha vašeho Echo
 
-Tento soubor je záloha vašeho Echo z doby před instalací OpenDot.
+Tento soubor je záloha softwaru, který byl ve vašem Echo před touto instalací OpenDot.
 Nikomu ho neposílejte a nikam ho nenahrávejte. Je v něm i heslo k vaší Wi-Fi,
 sériové číslo a adresy vašeho Echo a klíče nového systému.
 
-Bez tohoto souboru se k původnímu systému vrátit nedá, proto si ho nechte.
+Bez tohoto souboru se k tomuto softwaru vrátit nedá, proto si ho nechte.
 Stránka instalátoru OpenDot, která ho vytvořila, ho ale do Echa zatím vrátit neumí.
 Jestli to umí její novější verze, zjistíte na stránce instalátoru.
 
@@ -72,11 +72,11 @@ do které se rozbalily.
 
 OpenDot: the backup of your Echo
 
-This file is the backup of your Echo from before OpenDot was installed.
+This file is the backup of the software that was in your Echo before this installation of OpenDot.
 Do not send it to anybody and do not upload it anywhere. It also holds the password
 of your Wi-Fi, the serial number and addresses of your Echo and the keys of the new system.
 
-Without this file there is no way back to the original system, so keep it.
+Without this file there is no way back to that software, so keep it.
 The page of the OpenDot installer that made it cannot write it back to the Echo yet.
 Whether a newer version of the page can, you will find on the page of the installer.
 

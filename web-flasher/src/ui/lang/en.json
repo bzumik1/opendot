@@ -160,7 +160,7 @@
       "reading": "Copying the software of the Echo to this computer",
       "reading-again": "Reading it a second time to be sure",
       "identify": "Checking that this Echo is a supported one",
-      "way-back": "Checking that the original software could be restored",
+      "way-back": "Checking that the software from the backup could be restored",
       "copying": "Making the second copy",
       "preparing": "Getting the Echo ready",
       "settings": "Saving your Wi-Fi settings",
@@ -385,8 +385,8 @@
       "disk": "The browser could not keep the files of this installation. Check that this computer has enough free space.",
       "data": "Some data is not what the page expected.",
       "tab": "This tab may not work with the Echo any more. Another tab may have taken over.",
-      "leftover": "Files of an earlier installation are already on this Echo.",
-      "present": "OpenDot was already written to this Echo, completely or in part.",
+      "leftover": "Files of an earlier installation are already on this Echo. Its original software may not be complete any more, so do not throw away an older backup.",
+      "present": "OpenDot was already written to this Echo, completely or in part. If you have a backup from before that, keep it: a new one would not hold the original software.",
       "report": "The report of the Echo is not the one that the page expected."
     },
     "clean": {
@@ -621,7 +621,7 @@
       },
       "changes": {
         "q": "Does this change anything on the Echo?",
-        "a": "Not before you choose the saved backup file. Until then the page only reads the Echo. When the file matches, the page starts to replace the original software with OpenDot."
+        "a": "Not before you choose the saved backup file. Until then the page only reads the Echo. When the file matches, the page starts to replace the software of the Echo with OpenDot."
       },
       "unplug": {
         "q": "When may I unplug the Echo?",
@@ -667,7 +667,7 @@
       "button": "Continue",
       "dialog": {
         "title": "Make the backup now?",
-        "text": "The page reads the software of the Echo twice. You then save the backup and show the saved file. Only after that the page replaces the original software with OpenDot. Do not unplug anything until the screen asks for it.",
+        "text": "The page reads the software of the Echo twice. You then save the backup and show the saved file. Only after that the page replaces this software with OpenDot. Do not unplug anything until the screen asks for it.",
         "confirm": "Make the backup"
       }
     },
@@ -696,7 +696,7 @@
     "text": "The page reads the saved file and compares it with the copy that it made. Wait until the browser has finished saving it, then choose the file here. Nothing is sent anywhere.",
     "button": "Choose the saved file",
     "again": "Save the file again",
-    "next": "When the file matches, the installation starts at once: the page replaces the original software with OpenDot, and Alexa is gone. This version of the page cannot undo that.",
+    "next": "When the file matches, the installation starts at once: the page replaces the software of the Echo with OpenDot, and Alexa is gone. This version of the page cannot undo that.",
     "wrong": "This is not the backup that the page saved, or the file is not complete. Choose the file again, or save it again."
   }
 }

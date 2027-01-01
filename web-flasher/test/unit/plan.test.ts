@@ -4,7 +4,7 @@ import { describe, expect, test } from 'vitest'
 import { expectedAt, plan, rollbackOrder, stepAt, stepIndex, stepsFor, writesOf } from '../../src/core/plan'
 
 const FORBIDDEN = /^(tee\d|idme_nand|persist|misc|mcupm_|scp_)/
-const KNOWN_GAPS = ['Damaged volume header', 'Unseen start', 'Old kit image', 'Second write', 'Commands on the Echo', 'Older backup']
+const KNOWN_GAPS = ['Damaged volume header', 'Unseen start', 'Old kit image', 'Second write', 'Commands on the Echo', 'Older backup', 'Backup of an Echo with OpenDot']
 const BROWSER_GAPS = [
   'The programs on the side of the Echo', 'Going on after an interruption', 'The way back', 'A second Echo in the same browser', 'Damaged volume header',
   'Unseen start', 'Old kit image', 'Second write', 'Commands on the Echo', 'Late port', 'Report of another Echo', 'One damaged report', 'Stalled download',

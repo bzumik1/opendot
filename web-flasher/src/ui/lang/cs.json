@@ -160,7 +160,7 @@
       "reading": "Kopíruji software Echa do počítače",
       "reading-again": "Pro jistotu ho čtu podruhé",
       "identify": "Kontroluji, že je toto Echo podporované",
-      "way-back": "Ověřuji, že by šlo obnovit původní software",
+      "way-back": "Ověřuji, že by šel obnovit software ze zálohy",
       "copying": "Vytvářím druhou kopii",
       "preparing": "Připravuji Echo",
       "settings": "Ukládám nastavení Wi-Fi",
@@ -385,8 +385,8 @@
       "disk": "Prohlížeč nemohl uchovat soubory této instalace. Zkontrolujte, že je v počítači dost volného místa.",
       "data": "Některá data nejsou taková, jaká stránka čekala.",
       "tab": "Tahle záložka už s Echem pracovat nesmí. Možná ji nahradila jiná.",
-      "leftover": "V tomto Echu už jsou soubory z dřívější instalace.",
-      "present": "Do tohoto Echa se už OpenDot zapisoval, celý nebo jeho část.",
+      "leftover": "V tomto Echu už jsou soubory z dřívější instalace. Jeho původní software už nemusí být úplný, proto starší zálohu nevyhazujte.",
+      "present": "Do tohoto Echa se už OpenDot zapisoval, celý nebo jeho část. Pokud máte zálohu z doby předtím, nechte si ji: v nové by původní software nebyl.",
       "report": "Hlášení z Echa není takové, jaké stránka čekala."
     },
     "clean": {
@@ -621,7 +621,7 @@
       },
       "changes": {
         "q": "Změní se tím něco na Echu?",
-        "a": "Ne, dokud nevyberete uložený soubor se zálohou. Do té doby stránka Echo jen čte. Když soubor souhlasí, začne nahrazovat původní software OpenDotem."
+        "a": "Ne, dokud nevyberete uložený soubor se zálohou. Do té doby stránka Echo jen čte. Když soubor souhlasí, začne nahrazovat software v Echu OpenDotem."
       },
       "unplug": {
         "q": "Kdy smím Echo odpojit?",
@@ -667,7 +667,7 @@
       "button": "Pokračovat",
       "dialog": {
         "title": "Vytvořit teď zálohu?",
-        "text": "Stránka dvakrát přečte software Echa. Potom zálohu uložíte a uložený soubor ukážete. Teprve pak stránka nahradí původní software OpenDotem. Dokud vás obrazovka nevyzve, nic neodpojujte.",
+        "text": "Stránka dvakrát přečte software Echa. Potom zálohu uložíte a uložený soubor ukážete. Teprve pak stránka tento software nahradí OpenDotem. Dokud vás obrazovka nevyzve, nic neodpojujte.",
         "confirm": "Vytvořit zálohu"
       }
     },
@@ -696,7 +696,7 @@
     "text": "Stránka uložený soubor přečte a porovná ho s kopií, kterou vytvořila. Počkejte, až ho prohlížeč celý uloží, a potom ho tady vyberte. Nikam se neposílá.",
     "button": "Vybrat uložený soubor",
     "again": "Uložit soubor znovu",
-    "next": "Když soubor souhlasí, instalace hned začne: stránka nahradí původní software OpenDotem a Alexa zmizí. Tahle verze stránky to neumí vrátit.",
+    "next": "Když soubor souhlasí, instalace hned začne: stránka nahradí software v Echu OpenDotem a Alexa zmizí. Tahle verze stránky to neumí vrátit.",
     "wrong": "Tohle není záloha, kterou stránka uložila, nebo soubor není celý. Vyberte soubor znovu, nebo ho znovu uložte."
   }
 }

@@ -123,6 +123,7 @@ describe('the file', () => {
     for (const words of ['heslo', 'password', 'zatím vrátit neumí', 'cannot write it back to the Echo yet', 'za který napíšete jméno tohoto souboru', 'followed by the name of this file', 've složce', 'in the folder']) {
       expect(text).toContain(words)
     }
+    for (const words of ['původní', 'original']) expect(text).not.toContain(words)
   })
 
   test.each(['manifest', 'release.json', 'release.sig', 'unit'])('is judged against the %s the page had when the check began', async (what) => {

@@ -302,7 +302,7 @@ Before the Echo has accepted the way back, a missed start that the program notic
 
 The simple installer checks the backup against the software tested with OpenDot. It checks the partition table, matching BL2 copies and their version, `tee`, `scp`, `mcupm`, the U-Boot kind, anti-rollback version 2 in both copies, `misc`, both volume tables and a complete identity volume with a network address.
 
-An Echo with an OpenDot slot record in `cache` is refused too, because its backup would not hold the original software. The page does this before it offers the backup file. The companion does it after the second copy is made, when it checks the factory state.
+An Echo with an OpenDot slot record in `cache` is refused too, because its backup would not hold the original software. The page does this before it offers the backup file. An installation that stopped before the first slot record leaves only its files in `userdata`. The page finds them with `access check` after the backup file was saved, and then says that the original software may not be complete any more.
 
 UBI can keep two copies of one logical block. A damaged erase header can hide the newer copy from one of the two scans. The installer checks that the scans agree on the volume table, the seven volumes saved for recovery and the volumes used to identify the Echo. Within that set, two copies of the same block with the same sequence number are ambiguous in either order. The simple installer checks for ambiguity before it saves the Echo's identity.
 
@@ -369,6 +369,7 @@ Known gaps. While one of them is listed here, a unit test refuses any key in `re
 - **Second write.** The helper on the Echo (`od1.sh`) recognises a running write only by the small script around `opendot-flash`. If that script alone dies, the write goes on, but the helper calls the command lost. Once the program has taken the log, the Echo accepts another write at the same time.
 - **Commands on the Echo.** No test compares the commands that the page and the companion use on the Echo with what the installer system has. The simple installation of the companion asks for the kernel log with `dmesg`, and the system only has `busybox dmesg`. It therefore stops before the first write and says that the watchdog is not armed. It also looks only for a line that the system writes even when the watchdog did not open; the page looks for the line of the opened watchdog too.
 - **Older backup.** The way back in expert mode checks that it is the same Echo, but not whether newer software is on it by then. The older backup would overwrite it, and the page does not say so before the confirmation.
+- **Backup of an Echo with OpenDot.** The simple installation of the companion finds an OpenDot slot record only when it checks the factory state, after the second copy. Until then its texts call the backup the original software of the Echo.
 
 #### Before the page gets a public address
 
