@@ -15,6 +15,8 @@ pub const PATIENCE: Duration = Duration::from_secs(5);
 
 const EARLIEST: u64 = 1_796_083_200;
 const SLICE: Duration = Duration::from_millis(50);
+#[cfg(feature = "announce-https")]
+const KEPT_LIMIT: Duration = Duration::from_secs(24 * 3600);
 
 #[derive(Debug, Clone, Copy)]
 pub struct Sample {
@@ -25,6 +27,11 @@ pub struct Sample {
 impl Sample {
     pub fn now(&self) -> Duration {
         Duration::from_secs(self.epoch) + self.taken.elapsed()
+    }
+
+    #[cfg(feature = "announce-https")]
+    pub fn usable_at(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.taken) < KEPT_LIMIT
     }
 
     fn parse(payload: &[u8], taken: Instant) -> Option<Self> {
@@ -296,12 +303,24 @@ pub mod tests {
         allow(dead_code)
     )]
     pub fn answering(epoch: u64) -> Arc<Clock> {
+        answering_in_turn(move |_| Some(epoch))
+    }
+
+    #[cfg_attr(
+        all(feature = "speaker-output", not(feature = "simulated-output")),
+        allow(dead_code)
+    )]
+    pub fn answering_in_turn(epoch: impl Fn(usize) -> Option<u64> + Send + 'static) -> Arc<Clock> {
         let clock = Arc::new(Clock::pair(Duration::from_secs(1)).unwrap().0);
         let home = Arc::downgrade(&clock);
         thread::spawn(move || {
+            let mut asked = 0;
             while let Some(clock) = home.upgrade() {
                 if clock.take_request() {
-                    clock.receive(&response(epoch as u32));
+                    if let Some(epoch) = epoch(asked) {
+                        clock.receive(&response(epoch as u32));
+                    }
+                    asked += 1;
                 }
                 drop(clock);
                 thread::sleep(Duration::from_millis(2));
@@ -354,6 +373,17 @@ pub mod tests {
                 .maintenance_sample([0; 16], || Some(Duration::from_secs(1)), &cancel)
                 .map(|_| ())
         })
+    }
+
+    #[cfg(feature = "announce-https")]
+    #[test]
+    fn a_kept_sample_is_usable_for_a_day_from_its_arrival() {
+        let kept = sample(NOW);
+        let day = Duration::from_secs(24 * 3600);
+        assert!(kept.usable_at(kept.taken));
+        assert!(kept.usable_at(kept.taken + day - Duration::from_millis(1)));
+        assert!(!kept.usable_at(kept.taken + day));
+        assert!(!kept.usable_at(kept.taken + day * 2));
     }
 
     #[test]

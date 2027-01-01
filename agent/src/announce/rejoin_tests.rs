@@ -574,12 +574,17 @@ fn the_search_for_a_lost_source_ends_after_five_minutes() {
 mod over_tls {
     use super::*;
     use crate::{
-        https_source::tests::{Home, Tls},
+        https_source::tests::{
+            AROUND_NOW, CA, Home, LOCAL, Tls, address_leaf, authority, leaf, trust,
+        },
         session_time::{
             Clock,
-            tests::{NOW, answering},
+            tests::{NOW, answering, answering_in_turn},
         },
     };
+
+    const FOR_TWO_SECONDS: [&str; 2] = ["300101000000Z", "300317174641Z"];
+    const PAST_TWO_SECONDS: Duration = Duration::from_millis(2_100);
 
     fn wave(tls: &mut Tls, samples: &[i16]) -> bool {
         let head = header(RATE as u32, 1, None);
@@ -589,30 +594,63 @@ mod over_tls {
             .is_ok()
     }
 
-    fn silent_once(whole: Vec<i16>) -> Home {
-        Home::usual(move |tls, asked| {
-            if asked > 0 {
-                return wave(tls, &whole);
-            }
-            wave(tls, &whole[..PART]);
-            let _ = tls.read(&mut [0; 1]);
-            false
+    fn wave_then_silence(tls: &mut Tls, samples: &[i16]) -> bool {
+        wave(tls, samples);
+        let _ = tls.read(&mut [0; 1]);
+        false
+    }
+
+    fn silent_once_with(leaf: Vec<u8>, whole: Vec<i16>) -> Home {
+        Home::with(leaf, move |tls, asked| match asked {
+            0 => wave_then_silence(tls, &whole[..PART]),
+            _ => wave(tls, &whole),
         })
     }
 
-    fn play(home: &Home, clock: &Arc<Clock>) -> Rig {
-        let rig = Rig::over(
-            home.usual_origin(),
-            patient(),
-            Arc::default(),
-            Box::new(|| false),
-        );
-        let order = Order {
+    fn silent_once(whole: Vec<i16>) -> Home {
+        silent_once_with(address_leaf(AROUND_NOW), whole)
+    }
+
+    fn at(clock: &Arc<Clock>) -> Order {
+        Order {
             clock: Some(Arc::clone(clock)),
             ..Order::now()
-        };
-        rig.player.play(&home.url("a.wav"), order).unwrap();
+        }
+    }
+
+    fn rig(origin: Origin, pace: Pace) -> Rig {
+        Rig::over(origin, pace, Arc::default(), Box::new(|| false))
+    }
+
+    fn play(home: &Home, clock: &Arc<Clock>) -> Rig {
+        let rig = rig(home.usual_origin(), patient());
+        rig.player.play(&home.url("a.wav"), at(clock)).unwrap();
         rig
+    }
+
+    fn read(rig: &Rig, home: &Home, clock: &Arc<Clock>) -> Feed {
+        let entry = rig.player.admit_media(&home.url("a.wav"), at(clock));
+        Feed::start(&entry.unwrap(), &rig.player.desk).unwrap()
+    }
+
+    fn away(feed: &Feed) -> usize {
+        let mut heard = 0;
+        loop {
+            match feed.next(Duration::from_secs(5)).unwrap() {
+                Event::Gap => return heard / 2,
+                Event::Block(block) => heard += block.len(),
+                Event::Format(_) => {}
+                Event::End | Event::Failed(_) => panic!("ended"),
+            }
+        }
+    }
+
+    fn refused(feed: &Feed) -> String {
+        match feed.next(Duration::from_secs(5)) {
+            Some(Event::Failed(reason)) => reason,
+            Some(_) => panic!("another event"),
+            None => panic!("no end"),
+        }
     }
 
     #[test]
@@ -638,22 +676,20 @@ mod over_tls {
     }
 
     #[test]
-    fn a_clock_that_closed_before_the_wait_ends_the_item_without_a_request() {
+    fn a_file_goes_on_when_the_clock_closed_before_the_wait() {
         let source = ramp(RATE / 2);
         let home = silent_once(source.clone());
         let clock = answering(NOW);
         let rig = play(&home, &clock);
         rig.sounds(1);
         clock.close();
-        let closed = Instant::now();
         rig.idle();
-        assert!(closed.elapsed() < Duration::from_millis(1_500));
-        assert_eq!(home.connections(), 1);
-        assert_eq!(rig.booth.samples(), source[..PART]);
+        assert_eq!(home.connections(), 2);
+        same_but_for_the_fade(&rig.booth.samples(), &source, PART);
     }
 
     #[test]
-    fn a_clock_that_closes_during_the_wait_ends_it() {
+    fn a_file_goes_on_when_the_clock_closes_during_the_wait() {
         let source = ramp(RATE / 2);
         let home = silent_once(source.clone());
         let clock = answering(NOW);
@@ -662,9 +698,204 @@ mod over_tls {
         home.unanswered(usize::MAX);
         rig.wait("three requests", |_| home.connections() >= 3);
         clock.close();
-        let closed = Instant::now();
+        let before = home.connections();
+        rig.wait("more requests", |_| home.connections() >= before + 3);
+        home.unanswered(0);
         rig.idle();
-        assert!(closed.elapsed() < Duration::from_millis(500));
-        assert_eq!(rig.booth.samples(), source[..PART]);
+        same_but_for_the_fade(&rig.booth.samples(), &source, PART);
+    }
+
+    #[test]
+    fn a_file_goes_on_when_the_clock_closes_during_a_request_for_the_time() {
+        let source = ramp(RATE / 2);
+        let home = silent_once(source.clone());
+        let asked = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&asked);
+        let clock = answering_in_turn(move |turn| {
+            seen.store(turn + 1, Ordering::SeqCst);
+            (turn == 0).then_some(NOW)
+        });
+        let rig = play(&home, &clock);
+        rig.wait("the second request for the time", |_| {
+            asked.load(Ordering::SeqCst) == 2
+        });
+        clock.close();
+        rig.idle();
+        assert_eq!(home.connections(), 2);
+        same_but_for_the_fade(&rig.booth.samples(), &source, PART);
+    }
+
+    #[test]
+    fn a_certificate_or_authority_that_expired_meanwhile_is_refused() {
+        for (leaf, ca, reason) in [
+            (FOR_TWO_SECONDS, AROUND_NOW, "the certificate has expired"),
+            (
+                AROUND_NOW,
+                FOR_TWO_SECONDS,
+                "no CA certificate is valid at this time",
+            ),
+        ] {
+            let home = silent_once_with(address_leaf(leaf), ramp(RATE / 2));
+            let rig = rig(home.origin(&trust(&[authority(CA, ca)])), patient());
+            let clock = answering(NOW);
+            let begun = Instant::now();
+            let feed = read(&rig, &home, &clock);
+            home.unanswered(0);
+            rig.wait("the first request", |_| home.requests().len() == 1);
+            home.unanswered(usize::MAX);
+            clock.close();
+            assert_eq!(away(&feed), PART);
+            thread::sleep(PAST_TWO_SECONDS.saturating_sub(begun.elapsed()));
+            home.unanswered(0);
+            assert_eq!(refused(&feed), reason);
+            assert!(begun.elapsed() < Duration::from_secs(4));
+            assert_eq!(home.requests().len(), 1);
+        }
+    }
+
+    #[test]
+    fn another_name_or_authority_at_the_return_is_refused() {
+        for (leaf, reason) in [
+            (
+                leaf(CA, AROUND_NOW, (0x87, &[127, 0, 0, 2])),
+                "the certificate is for another name",
+            ),
+            (
+                leaf(("Another CA", 2), AROUND_NOW, (0x87, LOCAL)),
+                "the certificate is not from the chosen CA",
+            ),
+        ] {
+            let home = silent_once(ramp(RATE / 2));
+            let rig = rig(home.usual_origin(), patient());
+            let clock = answering(NOW);
+            let feed = read(&rig, &home, &clock);
+            rig.wait("the first request", |_| home.requests().len() == 1);
+            home.present(leaf);
+            clock.close();
+            assert_eq!(away(&feed), PART);
+            assert_eq!(refused(&feed), reason);
+            assert_eq!((home.connections(), home.requests().len()), (2, 1));
+        }
+    }
+
+    #[test]
+    fn a_newer_time_replaces_the_older_one_although_its_handshake_was_cut() {
+        let home = silent_once_with(address_leaf(FOR_TWO_SECONDS), ramp(RATE / 2));
+        let pace = Pace {
+            retry: Duration::from_millis(200),
+            ..patient()
+        };
+        let rig = rig(home.usual_origin(), pace);
+        let clock = answering_in_turn(|turn| Some(if turn == 0 { NOW } else { NOW + 10 }));
+        let begun = Instant::now();
+        let feed = read(&rig, &home, &clock);
+        rig.wait("the first request", |_| home.requests().len() == 1);
+        home.unanswered(1);
+        assert_eq!(away(&feed), PART);
+        rig.wait("the cut handshake", |_| home.connections() == 2);
+        clock.close();
+        assert_eq!(refused(&feed), "the certificate has expired");
+        assert!(begun.elapsed() < Duration::from_millis(1_900));
+        assert_eq!((home.connections(), home.requests().len()), (3, 1));
+    }
+
+    #[test]
+    fn an_open_clock_that_fails_is_not_replaced_by_the_kept_time() {
+        for (second, reason) in [
+            (Some(60), "invalid time from Home Assistant"),
+            (None, "stream stalled"),
+        ] {
+            let home = silent_once(ramp(RATE / 2));
+            let pace = Pace {
+                rejoin: Duration::from_millis(1_500),
+                ..patient()
+            };
+            let rig = rig(home.usual_origin(), pace);
+            let clock = answering_in_turn(move |turn| if turn == 0 { Some(NOW) } else { second });
+            let feed = read(&rig, &home, &clock);
+            assert_eq!(away(&feed), PART);
+            assert_eq!(refused(&feed), reason);
+            assert_eq!(home.connections(), 1);
+        }
+    }
+
+    #[test]
+    fn a_return_does_not_renew_the_kept_time() {
+        let whole = ramp(RATE / 2);
+        let home = Home::with(address_leaf(FOR_TWO_SECONDS), move |tls, asked| {
+            wave_then_silence(tls, &whole[..PART * (asked + 1)])
+        });
+        let rig = rig(home.usual_origin(), patient());
+        let clock = answering(NOW);
+        let begun = Instant::now();
+        let feed = read(&rig, &home, &clock);
+        rig.wait("the first request", |_| home.requests().len() == 1);
+        clock.close();
+        assert_eq!(away(&feed), PART);
+        rig.wait("the second request", |_| home.requests().len() == 2);
+        assert!(begun.elapsed() < Duration::from_millis(1_500));
+        home.unanswered(usize::MAX);
+        assert_eq!(away(&feed), PART);
+        thread::sleep(PAST_TWO_SECONDS.saturating_sub(begun.elapsed()));
+        home.unanswered(0);
+        assert_eq!(refused(&feed), "the certificate has expired");
+        assert_eq!(home.requests().len(), 2);
+    }
+
+    #[test]
+    fn the_kept_time_does_not_make_the_wait_longer() {
+        let home = silent_once(ramp(RATE / 2));
+        let pace = Pace {
+            rejoin: Duration::from_millis(600),
+            ..patient()
+        };
+        let rig = rig(home.usual_origin(), pace);
+        let clock = answering(NOW);
+        let feed = read(&rig, &home, &clock);
+        rig.wait("the first request", |_| home.requests().len() == 1);
+        home.unanswered(usize::MAX);
+        clock.close();
+        assert_eq!(away(&feed), PART);
+        let lost = Instant::now();
+        assert_eq!(refused(&feed), "stream stalled");
+        assert!(lost.elapsed() < Duration::from_millis(900));
+        let connections = home.connections();
+        assert!(connections > 3, "{connections}");
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(home.connections(), connections);
+    }
+
+    #[test]
+    fn a_stop_ends_a_wait_with_the_kept_time_at_once() {
+        let home = silent_once(ramp(RATE / 2));
+        let clock = answering(NOW);
+        let rig = play(&home, &clock);
+        rig.sounds(1);
+        home.unanswered(usize::MAX);
+        clock.close();
+        rig.wait("three requests", |_| home.connections() >= 3);
+        rig.player.stop();
+        let asked = Instant::now();
+        rig.idle();
+        assert!(asked.elapsed() < Duration::from_millis(200));
+    }
+
+    #[test]
+    fn the_kept_time_is_not_for_the_queue_a_repeat_or_an_announcement() {
+        let source = ramp(RATE + RATE / 4);
+        let home = silent_once(source.clone());
+        let clock = answering(NOW);
+        let rig = play(&home, &clock);
+        rig.player.transport(Transport::RepeatOne);
+        rig.player.enqueue(&home.url("b.wav"), at(&clock)).unwrap();
+        rig.sounds(1);
+        clock.close();
+        rig.idle();
+        same_but_for_the_fade(&rig.booth.samples(), &source, PART);
+        rig.player.announce(&home.url("c.wav"), at(&clock)).unwrap();
+        rig.idle();
+        assert_eq!(home.connections(), 2);
+        let paths = home.requests();
+        assert!(paths.iter().all(|(_, head)| head.contains("a.wav")));
     }
 }

@@ -145,12 +145,23 @@ A certificate has dates, and the Echo has no time: on the test bench it starts a
 
 1. Before each `https` URL the agent sends `GetTimeRequest` (36, empty) on the connection that gave the command. aioesphomeapi, and so Home Assistant, answers by itself with `GetTimeResponse` (37): the whole seconds of its own clock in `epoch_seconds`. The time zone in it is ignored.
 2. The answer and the monotonic clock at its arrival give rustls its time (`TimeProvider`), so the time goes on during the handshake without another look at any wall clock.
-3. Each sample belongs to one connection and to a request that is waiting for it. An answer that nobody asked for, that comes after 5 s or from another client is ignored; when the connection ends, its time ends with it. Several URLs of one announcement ask again each.
+3. Each sample belongs to one connection and to a request that is waiting for it. An answer that nobody asked for, that comes after 5 s or from another client is ignored; when the connection ends, its time ends with it, with [one exception for music](#the-time-of-an-item-that-returns). Several URLs of one announcement ask again each.
 4. Without an answer in 5 s (`no time from Home Assistant`), or with one that cannot be read or is before 2026-12-01 (`invalid time from Home Assistant`), the agent opens no connection and the announcement fails.
 
 So the **clock of the Home Assistant machine must be synchronised** (NTP). If it is wrong, valid certificates fail as expired or not valid yet. The time used can lag behind it by the delay of the answer and the cut fraction, about 6 s at most.
 
 **What is trusted.** The time is as good as the Noise session: whoever holds the API key is believed. Such a client could already make the agent play any approved URL; with a false time it could also make an expired certificate of the *chosen CA* pass. It cannot do without a certificate from that CA for the right name, and someone on the network without the key can neither give the time nor change it. There is no revocation check (no CRL, no OCSP): if the key of a server certificate leaks, replace the CA as well, or keep certificates short.
+
+#### The time of an item that returns
+
+Music whose source went silent is [asked for again](media-player.md#limits-and-memory). A long loss also ends the API connection, and with it the time. For this case alone the item uses the last valid time that its own connection gave it:
+
+- Only an item that already played, only for its own URL, address and CA, only while it waits for its source, and only after the API connection has closed. While the connection is open, it is always asked, and its failure counts.
+- The answer is kept in the memory of the thread that reads the item, as soon as it comes, and each newer answer replaces it. The monotonic clock carries it on. It is not used 24 h after its arrival, and using it does not renew it.
+- The certificate is checked in the same way. One that expired meanwhile is refused.
+- The first request of an item, the queue, a repeat and announcements get no time after the close, as before.
+
+Accepted risk: if the clock of Home Assistant was wrong at that answer and is corrected later, the error stays with this item. A certificate of the chosen CA is still needed. The monotonic clock stands still while a system sleeps. Nothing in OpenDot puts the system to sleep; if that changes, this exception has to be decided again.
 
 ### Setting up Home Assistant
 

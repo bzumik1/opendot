@@ -2,12 +2,12 @@ use super::Reader;
 #[cfg(feature = "announce-https")]
 use crate::https_source::Fault;
 use crate::{
-    http_source::{self, Body, Refusal},
+    http_source::{Body, Refusal, Time},
     pcm::Format,
     wav::{DecodeError, Decoder, WavError},
 };
 use std::{
-    sync::{Arc, atomic::Ordering},
+    sync::atomic::Ordering,
     thread,
     time::{Duration, Instant},
 };
@@ -106,7 +106,7 @@ impl Reader {
         }
         loop {
             let asked = Instant::now();
-            if asked >= until || self.clock_closed() {
+            if asked >= until || self.out_of_time(asked) {
                 return Err(Refusal::Stalled.describe());
             }
             let pause = match self.back(format, position, until) {
@@ -137,27 +137,45 @@ impl Reader {
     }
 
     #[cfg(feature = "announce-https")]
-    fn clock_closed(&self) -> bool {
+    fn kept_time(&self, now: Instant) -> Time {
+        let clock = self.entry.order.clock.as_ref()?;
+        let kept = self.kept.get()?;
+        (clock.is_closed() && kept.usable_at(now)).then_some(kept)
+    }
+
+    #[cfg(feature = "announce-https")]
+    fn out_of_time(&self, now: Instant) -> bool {
         let clock = self.entry.order.clock.as_ref();
-        self.entry.target.origin.secured() && clock.is_none_or(|clock| clock.is_closed())
+        self.entry.target.origin.secured()
+            && clock.is_none_or(|clock| clock.is_closed())
+            && self.kept_time(now).is_none()
     }
 
     #[cfg(not(feature = "announce-https"))]
-    fn clock_closed(&self) -> bool {
+    fn out_of_time(&self, _: Instant) -> bool {
         false
     }
 
+    #[cfg(feature = "announce-https")]
+    fn time_again(&self) -> Result<Time, Refusal> {
+        match self.time() {
+            Err(Refusal::Tls(Fault::NoTime)) => {
+                let kept = self.kept_time(Instant::now());
+                kept.map(Some).ok_or(Fault::NoTime.into())
+            }
+            time => time,
+        }
+    }
+
+    #[cfg(not(feature = "announce-https"))]
+    fn time_again(&self) -> Result<Time, Refusal> {
+        self.time()
+    }
+
     fn back(&self, format: Format, position: u64, until: Instant) -> Result<Back, Miss> {
-        let limits = self.desk.limits;
-        let late = Instant::now() + limits.response;
-        let mut body = http_source::fetch(
-            &self.entry.target.origin,
-            &self.entry.target.path,
-            limits,
-            None,
-            Arc::clone(&self.cancel),
-            &self.entry.order,
-        )?;
+        let late = Instant::now() + self.desk.limits.response;
+        let time = self.time_again()?;
+        let mut body = self.fetch(time)?;
         body.within(late, Refusal::ResponseTimeout);
         let decoder = Decoder::open(body)?;
         if decoder.format() != format {
