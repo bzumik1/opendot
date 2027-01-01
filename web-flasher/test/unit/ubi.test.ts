@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'vitest'
 import { hex, padded, sha, view } from '../../src/core/bytes'
 import { LEB, plan } from '../../src/core/plan'
-import { compareIdme, imageLength, pebOf, readVolume, scanUbi, RAW_PEB } from '../../src/core/ubi'
+import { compareIdme, imageLength, otherImage, pebOf, readVolume, scanUbi, RAW_PEB } from '../../src/core/ubi'
 import { squashfs } from './vectors'
 import { LAYOUT, dumpOf, idOf, layoutPebs, padLeb, peb, source, toRaw, volumeTable, type Block } from './ubi-image'
 
@@ -143,6 +143,25 @@ describe('UBI extraction', () => {
     expect(compareIdme(raw(before), raw(peb(9, block('idme_nand', 0, 10n, 0x11))))).toBe('different')
     expect(compareIdme(raw(before), raw(peb(7, block('cache', 0, 11n, 0x11))))).toBe('moved')
     expect(compareIdme(raw(before), new Uint8Array(RAW_PEB).fill(0xff))).toBe('moved')
+  })
+
+  test('an identity block counts only while the checksum of its volume header is right', () => {
+    const before = peb(7, block('idme_nand', 0, 10n, 0x11))
+    const at = view(before).getUint32(16)
+    const spoilt = before.slice()
+    spoilt[at + 13] = (spoilt[at + 13] as number) ^ 1
+    expect(compareIdme(toRaw([before]), toRaw([spoilt]))).toBe('moved')
+  })
+
+  test('another image of the flash is told only by whole first headers', () => {
+    const [mine, theirs] = [7, 9].map((image) => peb(image, block('idme_nand', 0, 10n, 0x11))) as [Uint8Array, Uint8Array]
+    const spoilt = theirs.slice()
+    spoilt[60] = (spoilt[60] as number) ^ 1
+    expect(otherImage(toRaw([mine]), toRaw([theirs]))).toBe(true)
+    expect(otherImage(toRaw([mine]), toRaw([mine]))).toBe(false)
+    expect(otherImage(toRaw([mine]), toRaw([spoilt]))).toBe(false)
+    expect(otherImage(toRaw([spoilt]), toRaw([mine]))).toBe(false)
+    expect(otherImage(toRaw([mine]), new Uint8Array(RAW_PEB).fill(0xff))).toBe(false)
   })
 
   test('an identity block that is cut off is not compared', () => {

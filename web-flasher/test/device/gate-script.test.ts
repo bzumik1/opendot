@@ -110,14 +110,11 @@ class Installation {
   async write(step: Step, at = 0): Promise<{ code: number | null; lines: string[] }> {
     const { session: { echo }, permit, od } = this
     if (step === 'access') {
-      await od.remove('access')
-      for (const [name, data] of this.files) if (name.startsWith('access/')) await this.put(name, data)
-      return echo.access(permit, od.path('access'))
+      return echo.access(permit)
     }
     if (step === 'provision') {
       await od.remove('saved.tar')
-      await this.put('stage/api.key', this.files.get('stage/api.key') as Bytes)
-      return echo.provision(permit, od.path('stage'), od.path('saved.tar'))
+      return echo.provision(permit, od.path('saved.tar'))
     }
     if (step === 'baseline') {
       await od.remove('first.tar')

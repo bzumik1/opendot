@@ -53,7 +53,8 @@ const write = async (run: Run, part: WorkPart, wanted: string[], work: (onLine: 
 const attach = async (run: Run): Promise<void> => {
   run.view.work('preparing')
   run.view.show({ untouched: false })
-  await run.get('session').echo.attach(run.get('accepted'), () => run.view.work('preparing'))
+  await run.get('session').echo.attach(
+    run.get('accepted'), () => run.view.work('preparing'), (done, total) => run.view.work('preparing', done, total))
 }
 
 export const read = async (run: Run): Promise<void> => {
@@ -101,14 +102,6 @@ export const verifyFactory = async (run: Run): Promise<void> => {
   run.held.permit = await run.get('session').permit(run.get('accepted'))
 }
 
-const uploadAccess = async (run: Run): Promise<string> => {
-  const od = run.get('od')
-  const access = run.get('access')
-  await od.remove('access')
-  for (const [name] of ACCESS) await run.upload(`access/${name}`, bytesSource(access[`access/${name}`]))
-  return od.path('access')
-}
-
 const factoryUserdata = async (run: Run): Promise<void> => {
   try {
     await run.get('session').echo.untouched(run.get('permit'), () => run.view.work('preparing'))
@@ -120,20 +113,17 @@ const factoryUserdata = async (run: Run): Promise<void> => {
 export const access = async (run: Run): Promise<void> => {
   run.view.work('preparing')
   await factoryUserdata(run)
-  const folder = await uploadAccess(run)
   const wanted = [...ACCESS.map(([, path]) => `VERIFIED userdata/techo5-linux/${path}`), 'VERIFIED the rest of userdata unchanged']
-  await write(run, 'settings', wanted, (onLine) => run.get('session').echo.access(run.get('permit'), folder, onLine))
+  await write(run, 'settings', wanted, (onLine) => run.get('session').echo.access(run.get('permit'), onLine))
 }
 
 export const provision = async (run: Run): Promise<void> => {
   const od = run.get('od')
   run.view.work('settings')
-  await od.remove('stage')
   await od.remove('backup.tar')
-  await run.upload('stage/api.key', bytesSource(run.get('access')['stage/api.key']))
   const wanted = ['VERIFIED userdata/opendot/api.key', 'VERIFIED techo5-linux unchanged']
   await write(run, 'settings', wanted, (onLine) =>
-    run.get('session').echo.provision(run.get('permit'), od.path('stage'), od.path('backup.tar'), onLine))
+    run.get('session').echo.provision(run.get('permit'), od.path('backup.tar'), onLine))
   await od.remove('stage')
   await od.remove('backup.tar')
 }
