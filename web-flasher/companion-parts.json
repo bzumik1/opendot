@@ -1,0 +1,46 @@
+{
+  "rust": [
+    {
+      "part": "core",
+      "tests": [
+        "core_back", "core_backup_large", "core_baseline", "core_cable", "core_fastboot", "core_gates",
+        "core_improv", "core_install", "core_interop", "core_journal", "core_pair", "core_power",
+        "core_record", "core_session", "core_store", "core_uboot"
+      ]
+    },
+    {
+      "part": "copies",
+      "tests": [
+        "simple_copies", "simple_inert", "simple_report", "simple_restore"
+      ]
+    },
+    {
+      "part": "review",
+      "tests": [
+        "simple_cuts_a", "simple_cuts_b", "simple_cuts_c", "simple_review"
+      ]
+    },
+    {
+      "part": "way",
+      "tests": [
+        "simple_final", "simple_fixes", "simple_gates", "simple_guards", "simple_kill", "simple_last",
+        "simple_way"
+      ]
+    },
+    {
+      "part": "rest",
+      "tests": [
+        "access", "app", "bl2usb", "cli_commands", "cli_flow", "demo", "demo_back_done", "demo_back_pair",
+        "demo_cable", "demo_cable_back", "demo_firmware", "demo_none", "demo_nostart", "demo_power",
+        "demo_power_back", "demo_restart", "demo_signal", "demo_window", "disks", "factory_unit",
+        "hardware_lookup", "identify", "reach", "real_page", "release", "serve_console", "server_click",
+        "server_files", "server_guard", "server_http", "server_ws", "signal_write"
+      ]
+    }
+  ],
+  "browser": [
+    { "part": "companion", "tests": ["companion.ts"], "workers": 1 },
+    { "part": "demo", "tests": ["demo.ts"], "workers": 3 }
+  ],
+  "by_hand": ["guided.ts"]
+}
