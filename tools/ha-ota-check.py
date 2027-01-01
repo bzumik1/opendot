@@ -219,7 +219,7 @@ class Lab:
                 await asyncio.sleep(0.02)
 
     @contextlib.contextmanager
-    def held(self, name):
+    def locked(self, name):
         directory = os.open(self.root / name, os.O_RDONLY)
         try:
             fcntl.flock(directory, fcntl.LOCK_EX)
@@ -231,7 +231,7 @@ class Lab:
         path = self.root / name / file
         staged = path.with_suffix(".staged")
         staged.write_text(text)
-        with self.held(name):
+        with self.locked(name):
             staged.rename(path)
 
     def record_faults(self, name, text):
@@ -262,7 +262,7 @@ class Lab:
         return int((self.root / name / "boots").read_text() or 0)
 
     def heal(self, name):
-        with self.held(name):
+        with self.locked(name):
             (self.root / name / "fault").unlink(missing_ok=True)
 
     def stalled(self, name):
