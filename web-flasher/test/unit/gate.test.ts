@@ -1,5 +1,5 @@
 import { describe, expect, test, vi } from 'vitest'
-import { concat, sha, utf8, type Bytes } from '../../src/core/bytes'
+import { concat, crc32, sha, utf8, view, type Bytes } from '../../src/core/bytes'
 import {
   bound, fileName, listOf, phaseOf, Unsupported, type Binding, type SessionRecord,
 } from '../../src/core/gate'
@@ -16,7 +16,7 @@ import {
 import { knownEcho, type KnownEcho } from '../../testkit/known-echo'
 
 vi.mock('@noble/hashes/sha2.js', () => import('../../testkit/fast-sha'))
-vi.mock('../../shared/plan.json', async (original) => (await import('../../testkit/small-plan')).small(await original()))
+vi.mock('../../shared/plan.json', async (original) => (await import('../../testkit/small-plan')).small(await original(), { cache: 3 }))
 
 const bytes = async (file: Blob): Promise<Bytes> => new Uint8Array(await file.arrayBuffer())
 
@@ -304,6 +304,27 @@ describe('the working copy', () => {
     const copied = await copying(r)
     await expect(r.session.recognise(copied)).rejects.toMatchObject({ code: 'E_DEVICE', checks: ['opendot'] })
     expect(flashed(r.soft)).toEqual([])
+  })
+
+  const wrongChecksum = (record: Bytes): Bytes => {
+    record.set([(record[60] as number) ^ 1], 60)
+    return record
+  }
+
+  const noStartsAllowed = (record: Bytes): Bytes => {
+    record.set([0], 14)
+    view(record).setUint32(60, crc32(record.subarray(0, 60)), true)
+    return record
+  }
+
+  test.each([
+    ['with other content in both copies', [0, 1], () => new Uint8Array(1000).fill(0x31)],
+    ['with a record of a wrong checksum', [0, 1], wrongChecksum],
+    ['with a record that allows no start', [0, 1], noStartsAllowed],
+    ['with a valid record in the third block', [2], undefined],
+  ])('of an Echo %s is not taken for OpenDot', async (_, records, spoil) => {
+    const r = await rig({ echo: knownEcho({ records, spoil }) })
+    await r.session.recognise(await copying(r))
   })
 
   test('from which no way back can be made is refused', async () => {

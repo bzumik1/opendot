@@ -23,6 +23,7 @@ export interface Options {
   second?: boolean
   version?: number
   records?: number[]
+  spoil?: (record: Bytes) => Bytes
 }
 
 interface Copy {
@@ -63,8 +64,15 @@ const content = (address: string, system: number, version: number): [string, num
   ]
 }
 
-const recordAt = (lnum: number): [string, number, Uint8Array] =>
-  ['cache', lnum, encodeRecord({ seq: 4, active: 'b', flags: 7, maxFail: 3, buildA: '0123456789abcdef', buildB: 'fedcba9876543210' })]
+const recordAt = (lnum: number): [string, number, Bytes] => {
+  if (lnum >= lebsOf('cache')) throw new Error(`cache has no block ${lnum} for a record`)
+  return ['cache', lnum, encodeRecord({ seq: 4, active: 'b', flags: 7, maxFail: 3, buildA: '0123456789abcdef', buildB: 'fedcba9876543210' })]
+}
+
+const withinVolume = ([volume, lnum, data]: [string, number, Uint8Array]): [string, number, Uint8Array] =>
+  [volume, Math.min(lnum, lebsOf(volume) - 1), data]
+
+const unspoiled = (record: Bytes): Bytes => record
 
 const flashBlock = ({ volume, lnum, data, sqnum, torn }: Copy): Uint8Array => {
   const out = peb(7, { volume: volume === 'layout' ? LAYOUT : idOf(volume), lnum, sqnum, data })
@@ -86,11 +94,14 @@ const volumeData = (copies: Copy[], name: string): Bytes => {
 
 const volumeSha = (copies: Copy[], name: string): string => sha(volumeData(copies, name))
 
-export const knownEcho = ({ address = '020000000001', system = 0x63, second = false, version = 2, records = [] }: Options = {}): KnownEcho => {
+export const knownEcho = ({ address = '020000000001', system = 0x63, second = false, version = 2, records = [], spoil = unspoiled }: Options = {}): KnownEcho => {
   const copies: Copy[] = [
     { volume: 'layout', lnum: 0, data: volumeTable(), sqnum: 1n },
     { volume: 'layout', lnum: 1, data: volumeTable(), sqnum: 2n },
-    ...[...content(address, system, version).filter(([name]) => name !== 'cache' || records.length === 0), ...records.map(recordAt)].map(([volume, lnum, data], i) => ({ volume, lnum: Math.min(lnum, lebsOf(volume) - 1), data, sqnum: BigInt(100 + i) })),
+    ...[
+      ...content(address, system, version).map(withinVolume).filter(([name, lnum]) => name !== 'cache' || !records.includes(lnum)),
+      ...records.map(recordAt).map(([volume, lnum, data]): [string, number, Uint8Array] => [volume, lnum, spoil(data)]),
+    ].map(([volume, lnum, data], i) => ({ volume, lnum, data, sqnum: BigInt(100 + i) })),
   ]
   const blocks = second
     ? [...copies, { ...(copies.find((copy) => copy.volume === 'boot_a') as Copy), sqnum: 1000n, torn: true }]

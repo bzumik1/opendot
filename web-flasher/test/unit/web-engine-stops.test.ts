@@ -5,6 +5,7 @@ import { knownEcho, SAYS, type Job } from '../../testkit/known-echo'
 import { LinkLost } from '../../src/core/stop'
 import type { LoaderModel } from '../../testkit/soft-loader'
 import { softUnit } from '../../testkit/soft-unit'
+import { View } from '../../src/core/web/view'
 import { codeOf, CONFIRM, webRig, type WebRig } from '../../testkit/web-rig'
 import { endView, WEB_QUESTIONS } from '../../src/ui/simple/keys'
 
@@ -340,6 +341,18 @@ test.each(['reading', 'stored-copy', 'saved-file'])('a cable lost during the ste
   await new Promise((resolve) => setTimeout(resolve, 500))
   expect(r.simple()).toMatchObject({ screen: 'stopped', work: null, problem: { code: 'E_LINK' } })
   await promised(r)
+})
+
+test.each<[string, (view: View) => void]>([
+  ['work', (view) => view.work('reading', 1, 2)],
+  ['unplugging', (view) => view.plug({ why: 'backed-up', phase: 'unplug', seconds: 0 })],
+  ['rest', (view) => view.rest('second')],
+])('late %s leaves the end on the screen', (_, late) => {
+  const view = new View()
+  view.stopped({ code: 'E_LINK', kind: 'help', checks: [], interrupted: false })
+  const end = view.simple
+  late(view)
+  expect(view.simple).toEqual(end)
 })
 
 test('a cable lost while the note of the writing is stored counts as written, and nothing is sent', async () => {
