@@ -850,6 +850,26 @@ fn an_item_that_comes_while_the_search_is_paused_waits_for_play() {
 }
 
 #[test]
+fn a_pause_during_the_search_is_kept_after_its_end() {
+    let shop = once_heard(PART, |_, _, stream| silence(stream));
+    let pace = Pace {
+        revive: Duration::from_millis(500),
+        ..awake()
+    };
+    let rig = slow_to_answer(&shop, pace);
+    rig.play(&shop.url("a.wav"));
+    rig.wait("the released output", |rig| {
+        rig.booth.takes().first().is_some_and(|take| take.drained)
+    });
+    rig.player.transport(Transport::Pause);
+    rig.silent(Duration::from_secs(1));
+    assert_eq!(rig.activity(), Activity::Paused);
+    rig.player.transport(Transport::Play);
+    rig.idle();
+    assert_eq!(rig.booth.count(), PART);
+}
+
+#[test]
 fn a_live_source_that_closed_during_a_pause_goes_on_after_it() {
     let shop = once_heard(RATE, |_, _, stream| live(stream, 2_000, 10));
     let rig = Rig::paced(&shop, awake());
