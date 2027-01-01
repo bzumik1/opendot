@@ -161,13 +161,15 @@ Music Assistant answers before it opens its source and gives itself up to 20 s, 
 
 - The same first 32 KiB of sound as at the start (0.3 s of mono at 48 kHz) mean a file. So does an answer that gives more than 30 s of sound faster than 1.5 times real time. The item then ends, and nothing of this answer is played.
 - An answer that gives less than 1.5 times real time for two seconds is live and goes on from now.
-- While the source cannot be reached or the answer has no sound, the agent asks again, with the pauses above, for up to 60 s from the end of the sound, and a request that is still open then is dropped. The entity stays `PLAYING` for that time. An error status ends the item at once. So does a new item in the queue, or repeat, also during a request without an answer and until the source is heard again. While the user has paused the search or a voice run or an announcement is on, this waits until it is over.
+- While the source cannot be reached or the answer has no sound, the agent asks again, with the pauses above, for up to 60 s from the end of the sound, and a request that is still open then is dropped. The entity stays `PLAYING` for that time. An error status ends the item at once. So does a new item in the queue, or repeat, also during a request without an answer and until the source is heard again. While the user has paused the search or a voice run or an announcement is on, this waits until it is over, and after a voice run or an announcement for the usual 500 ms more.
 - A file whose beginning is another one each time, for example a podcast with inserted advertising, and that arrives slower than 1.5 times real time counts as live. It starts again near its beginning, and can do so at each end until the 24 h of one stream are over.
 - An announcement or another item for this Echo during the search, or after one such return, can make Home Assistant forget the address. The answer is then an error and the item ends.
+- The 60 s of sound that an item needs count from the last time the source went silent or came back, not from the start of the item.
+- A long file that can no longer be reached at its end, for example because its server was switched off meanwhile, keeps the entity `PLAYING` without sound until the search ends, up to 60 s.
 - A source that came back once may also end sooner. At the third end in a row after less than 60 s of sound the item ends.
 - **Over `https`** the time for the certificate is asked from the API connection that sent the command. Once it has closed, the item ends as before; the kept time of a source that went silent is not used here.
 - Every item of 60 s or more that plays alone costs one more short request at its end. The state becomes `IDLE` after its first 32 KiB, so on a slow Home Assistant by the start of a conversion later. Items from `--media-source` are not asked for again.
-- A station that starts every connection with the same recording of at least 32 KiB counts as a file, and the item ends as before.
+- A station that starts every connection with the same recording of at least 32 KiB counts as a file, and the item ends as before. So does a station that sends more than 30 s of sound at once at the start, which an HLS station with segments of more than about 6 s can do (calculated, not measured).
 
 | Memory | Bound |
 |---|---|
@@ -241,7 +243,7 @@ tools/ha-core-check.sh STATIC_AGENT player
 
 The **unit tests** (`agent/src/announce/deck_tests.rs`, `ceiling.rs`, `http_source.rs`, `output.rs`) cover the entity's bytes, commands and states; pause, hold and resume without a lost or repeated sample; a run or an announcement that begins before, during and right after a claim; stalled, dripping, endless, truncated and refused streams; the pause limit; queue and repeat; the source rules; the ceiling with every sample value; and level and mute after each failure.
 
-**`ha-player-check.py`** drives the agent with aioesphomeapi over Noise on loopback and compares the captured samples. It includes a chunked stream like Music Assistant's (endless, stereo, sent faster than real time), a voice run and an announcement over media, and refused sources. With `--media-address` it uses `--media-source`. The agent refuses its own address, so a private address needs a network namespace with two of them and no other network:
+**`ha-player-check.py`** drives the agent with aioesphomeapi over Noise on loopback and compares the captured samples. It includes a chunked stream like Music Assistant's (endless, stereo, sent faster than real time), a source that goes silent and closes three connections before it is back, and refused sources. A voice run and an announcement over media are only in the Home Assistant variant below. With `--media-address` it uses `--media-source`. The agent refuses its own address, so a private address needs a network namespace with two of them and no other network:
 
 ```sh
 unshare -Urn sh -c "ip link set lo up
@@ -251,7 +253,7 @@ ip route replace local 10.77.0.1 dev lo src 10.77.0.2 table local
 python -B tools/ha-player-check.py AGENT --port 16274 --media-address 10.77.0.1"
 ```
 
-**`ha-core-check.sh … player`** runs the same flow through a real Home Assistant Core 2026.12.2 in a container with `--network none`: its own actions, its entity state and its ffmpeg proxy, and `bypass_proxy` with a simulated Music Assistant stream. There Home Assistant and the source share the container's loopback, so `--media-source` is not part of it.
+**`ha-core-check.sh … player`** runs the same flow through a real Home Assistant Core 2026.12.2 in a container with `--network none`: its own actions, its entity state and its ffmpeg proxy, and `bypass_proxy` with a simulated Music Assistant stream. There Home Assistant and the source share the container's loopback, so `--media-source` is not part of it. `ha-core-check.sh … player-client` runs `ha-player-check.py` in the same container without Home Assistant. The `player` job in `voice-input.yml` runs both; the run with `--media-source` remains manual.
 
 ### Results
 

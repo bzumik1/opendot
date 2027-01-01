@@ -712,6 +712,7 @@ impl Runner {
             let settled = !held || calm.is_some_and(|(from, _)| now - from >= pace.settle);
             let clear = !engaged && !speech && !state.deck.paused();
             if clear
+                && settled
                 && let Some(item) = item.as_deref()
                 && let Some(over) = item.over
                 && (!state.deck.alone() || away && now - over >= pace.revive)

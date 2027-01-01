@@ -146,6 +146,9 @@ impl Clock {
             if now >= deadline {
                 return Err(Missing::Unanswered);
             }
+            if joined == Some(state.round) && matches!(state.phase, Phase::Idle) {
+                joined = None;
+            }
             if joined.is_none() {
                 match state.phase {
                     Phase::Idle => {
@@ -505,6 +508,19 @@ pub mod tests {
         wait_request(&clock);
         clock.receive(&response(NOW as u32 + 9));
         assert_eq!(second.join().unwrap().unwrap().epoch, NOW + 9);
+    }
+
+    #[test]
+    fn who_waits_for_an_answer_that_came_too_late_asks_again() {
+        let clock = clock(3000);
+        let asked = ask(&clock);
+        wait_request(&clock);
+        let long_ago = Instant::now().checked_sub(Duration::from_secs(10)).unwrap();
+        clock.lock().phase = Phase::Sent(long_ago);
+        clock.receive(&response(NOW as u32));
+        wait_request(&clock);
+        clock.receive(&response(NOW as u32 + 9));
+        assert_eq!(asked.join().unwrap().unwrap().epoch, NOW + 9);
     }
 
     #[test]
