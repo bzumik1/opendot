@@ -1494,6 +1494,7 @@ pub(crate) mod tests {
             rejoin: Duration::ZERO,
             listened: Duration::from_millis(200),
             revive: Duration::ZERO,
+            spare: Duration::from_secs(2),
         }
     }
 

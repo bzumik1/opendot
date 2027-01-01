@@ -1,12 +1,13 @@
-use super::Reader;
+use super::{Deadline, Reader};
 #[cfg(feature = "announce-https")]
 use crate::{http_source, https_source::Fault};
 use crate::{
-    http_source::{Body, Refusal, Time},
+    http_source::{Body, Limits, Refusal, Time},
     pcm::{Format, SAMPLE_BYTES},
     wav::{DecodeError, Decoder, WavError},
 };
 use std::{
+    mem,
     sync::atomic::Ordering,
     thread,
     time::{Duration, Instant},
@@ -20,7 +21,10 @@ const STEADY: Duration = Duration::from_secs(60);
 const MAX_SHORT: u32 = 3;
 const EMPTY_RETRIES: u32 = 5;
 const OPENING_BYTES: usize = 32 * 1024;
-const LONGEST_BURST: Duration = Duration::from_secs(30);
+const LONGEST_BURST: Duration = Duration::from_secs(90);
+const FILE_LENGTH: Duration = Duration::from_secs(30);
+const LONGEST_SECOND_START: Duration = Duration::from_secs(10);
+const LEAST_TIME_LEFT: Duration = Duration::from_secs(1);
 const PRINT_PRIME: u64 = 0x100_0000_01b3;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -121,10 +125,88 @@ pub(super) struct Back {
     pub(super) place: Place,
 }
 
+struct Search<'a> {
+    until: Instant,
+    shared: Option<&'a Deadline>,
+    untried: bool,
+    asked: Instant,
+    start: Option<Duration>,
+}
+
+impl<'a> Search<'a> {
+    fn new(until: Instant, shared: Option<&'a Deadline>) -> Self {
+        if let Some(shared) = shared {
+            shared.set(Some(until));
+        }
+        Self {
+            until,
+            shared,
+            untried: true,
+            asked: Instant::now(),
+            start: None,
+        }
+    }
+
+    fn ask(&mut self) -> Instant {
+        self.asked = Instant::now();
+        self.start = None;
+        self.asked
+    }
+
+    fn lasts_to(&mut self, until: Instant) {
+        self.until = self.until.max(until);
+        if let Some(shared) = self.shared {
+            shared.set(Some(self.until));
+        }
+    }
+
+    fn sounds(&mut self) {
+        self.start.get_or_insert(self.asked.elapsed());
+    }
+
+    fn slow_to_start(&self) -> bool {
+        self.start.is_none_or(|start| start >= LONGEST_SECOND_START)
+    }
+}
+
+impl Drop for Search<'_> {
+    fn drop(&mut self) {
+        if let Some(shared) = self.shared {
+            shared.set(None);
+        }
+    }
+}
+
+enum Skipped {
+    Reached(Back),
+    Live(Back),
+    Ended(u64),
+}
+
 enum Miss {
     Unreachable,
     Empty,
     Final(String),
+}
+
+impl Miss {
+    fn once_more(self) -> Self {
+        match self {
+            Self::Final(_) => Self::Empty,
+            miss => miss,
+        }
+    }
+}
+
+pub(super) fn left_the_first_alone(refusal: Refusal) -> bool {
+    #[cfg(feature = "announce-https")]
+    if matches!(refusal, Refusal::Tls(_)) {
+        return true;
+    }
+    matches!(
+        refusal,
+        Refusal::NotApproved | Refusal::Connect | Refusal::Status(_) | Refusal::Redirect
+    )
 }
 
 impl From<Refusal> for Miss {
@@ -156,17 +238,17 @@ impl From<DecodeError> for Miss {
 
 impl Reader {
     pub(super) fn rejoin(&self, format: Format, loss: Loss, position: u64) -> Result<Back, String> {
-        let until = loss.since + self.desk.pace.rejoin;
+        let mut search = Search::new(loss.since + self.desk.pace.rejoin, None);
         eprintln!("media: the source went silent, asking again");
         if loss.again {
             self.rest(self.desk.pace.retry)?;
         }
         loop {
-            let asked = Instant::now();
-            if asked >= until || self.out_of_time(asked) {
+            let asked = search.ask();
+            if asked >= search.until || self.out_of_time(asked) {
                 return Err(Refusal::Stalled.describe());
             }
-            let pause = match self.back(format, position, until) {
+            let pause = match self.back(format, position, &mut search) {
                 Ok(back) => {
                     eprintln!(
                         "media: the source is back after {:.1} s",
@@ -184,13 +266,13 @@ impl Reader {
 
     pub(super) fn revive(&self, format: Format, opening: &Opening) -> Result<Option<Back>, String> {
         let begun = Instant::now();
-        let until = begun + self.desk.pace.revive;
+        let mut search = Search::new(begun + self.desk.pace.revive, Some(&self.search));
         loop {
-            let asked = Instant::now();
-            if asked >= until || self.clock_closed() {
+            let asked = search.ask();
+            if asked >= search.until || self.clock_closed() {
                 return Ok(None);
             }
-            let pause = match self.live(format, opening, until) {
+            let pause = match self.live(format, opening, &mut search) {
                 Ok(back) => {
                     if back.is_some() {
                         eprintln!(
@@ -212,22 +294,28 @@ impl Reader {
         &self,
         format: Format,
         opening: &Opening,
-        until: Instant,
+        search: &mut Search,
     ) -> Result<Option<Back>, Miss> {
         let mut decoder = self.open_again(format, Self::time)?;
         let mut start = Opening::default();
         while start.0.len() < opening.0.len() {
-            let limit = (Instant::now() + self.desk.limits.stall).min(until);
+            let limit = (Instant::now() + self.desk.limits.stall).min(search.until);
             decoder.source().within(limit, Refusal::Stalled);
             let block = decoder.next_block().map_err(DecodeError::from)?;
             start.keep(block.ok_or(Miss::Empty)?);
+            search.sounds();
         }
         if start.0.starts_with(&opening.0) {
             return Ok(None);
         }
         let burst = bytes_in(format, LONGEST_BURST);
-        let back = self.skip(decoder, format, burst, until)?;
-        Ok((back.place.position < burst).then_some(back))
+        match self.skip(decoder, format, burst, search)? {
+            Skipped::Live(first) => self.afresh(format, Self::time, first, search).map(Some),
+            Skipped::Ended(position) if position < bytes_in(format, FILE_LENGTH) => {
+                Err(Miss::Empty)
+            }
+            Skipped::Ended(_) | Skipped::Reached(_) => Ok(None),
+        }
     }
 
     fn rest(&self, pause: Duration) -> Result<(), String> {
@@ -297,7 +385,11 @@ impl Reader {
     ) -> Result<Decoder<Body>, Miss> {
         let late = Instant::now() + self.desk.limits.response;
         let time = time(self)?;
-        let mut body = self.fetch(time)?;
+        let body = self.fetch(time, self.desk.limits)?;
+        Self::decode(format, body, late)
+    }
+
+    fn decode(format: Format, mut body: Body, late: Instant) -> Result<Decoder<Body>, Miss> {
         body.within(late, Refusal::ResponseTimeout);
         let decoder = Decoder::open(body)?;
         if decoder.format() != format {
@@ -306,9 +398,62 @@ impl Reader {
         Ok(decoder)
     }
 
-    fn back(&self, format: Format, position: u64, until: Instant) -> Result<Back, Miss> {
+    fn back(&self, format: Format, position: u64, search: &mut Search) -> Result<Back, Miss> {
         let decoder = self.open_again(format, Self::time_again)?;
-        self.skip(decoder, format, position, until)
+        match self.skip(decoder, format, position, search)? {
+            Skipped::Reached(back) => Ok(back),
+            Skipped::Live(far) if far.place.position >= bytes_in(format, LONGEST_BURST) => Ok(far),
+            Skipped::Live(first) => self.afresh(format, Self::time_again, first, search),
+            Skipped::Ended(_) => Err(Miss::Empty),
+        }
+    }
+
+    fn afresh(
+        &self,
+        format: Format,
+        time: impl FnOnce(&Self) -> Result<Time, Refusal>,
+        first: Back,
+        search: &mut Search,
+    ) -> Result<Back, Miss> {
+        let now = Instant::now();
+        let left = search.until.saturating_duration_since(now);
+        if search.slow_to_start() || left < LEAST_TIME_LEFT || !mem::take(&mut search.untried) {
+            return Ok(first);
+        }
+        let longest = self.desk.limits.response.min(LONGEST_SECOND_START);
+        let late = now + left.min(longest);
+        search.lasts_to(late + self.desk.pace.spare);
+        let body = match time(self).and_then(|time| self.fetch(time, self.limits_to(late))) {
+            Err(refusal) if left_the_first_alone(refusal) => return Ok(first),
+            body => body,
+        };
+        drop(first);
+        body.map_err(Miss::from)
+            .and_then(|body| Self::decode(format, body, late))
+            .and_then(Self::beginning)
+            .map_err(Miss::once_more)
+    }
+
+    fn limits_to(&self, late: Instant) -> Limits {
+        let left = late.saturating_duration_since(Instant::now());
+        let usual = self.desk.limits;
+        Limits {
+            connect: usual.connect.min(left),
+            #[cfg(feature = "announce-https")]
+            handshake: usual.handshake.min(left),
+            response: usual.response.min(left),
+            ..usual
+        }
+    }
+
+    fn beginning(mut decoder: Decoder<Body>) -> Result<Back, Miss> {
+        let block = decoder.next_block().map_err(DecodeError::from)?;
+        let block = block.ok_or(Miss::Empty)?.to_vec();
+        Ok(Back {
+            decoder,
+            block,
+            place: Place::default(),
+        })
     }
 
     fn skip(
@@ -316,8 +461,8 @@ impl Reader {
         mut decoder: Decoder<Body>,
         format: Format,
         position: u64,
-        until: Instant,
-    ) -> Result<Back, Miss> {
+        search: &mut Search,
+    ) -> Result<Skipped, Miss> {
         let second = f64::from(format.rate) * format.frame_bytes() as f64;
         let stall = self.desk.limits.stall;
         let mut left = position;
@@ -325,13 +470,14 @@ impl Reader {
         let mut slow = 0;
         let mut window = (Instant::now(), left);
         let mut block = Vec::new();
+        let mut live = false;
         while left > 0 {
-            let limit = (Instant::now() + stall).min(until);
+            let limit = (Instant::now() + stall).min(search.until);
             decoder.source().within(limit, Refusal::Stalled);
-            let part = decoder
-                .next_block()
-                .map_err(DecodeError::from)?
-                .ok_or(Miss::Empty)?;
+            let Some(part) = decoder.next_block().map_err(DecodeError::from)? else {
+                return Ok(Skipped::Ended(place.position));
+            };
+            search.sounds();
             let known = usize::try_from(left).map_or(part.len(), |left| left.min(part.len()));
             place.add(&part[..known]);
             block = part[known..].to_vec();
@@ -342,15 +488,21 @@ impl Reader {
                 slow = if speed < FILE_SPEED { slow + 1 } else { 0 };
                 if slow == SLOW_WINDOWS {
                     eprintln!("media: the source is live, going on from now");
+                    live = true;
                     break;
                 }
                 window = (Instant::now(), left);
             }
         }
-        Ok(Back {
+        let back = Back {
             decoder,
             block,
             place,
+        };
+        Ok(if live {
+            Skipped::Live(back)
+        } else {
+            Skipped::Reached(back)
         })
     }
 }
