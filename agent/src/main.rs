@@ -313,7 +313,7 @@ const OPTIONS: &[(&str, &str)] = &[
         "--playback-disabled",
         "Play nothing: no announcement, answer, timer sound or ultrasound reaches the output. Takes no value and wins over --announce-source and --ultrasound-presence.",
     ),
-    #[cfg(all(feature = "simulated-output", not(feature = "announce")))]
+    #[cfg(all(feature = "media-output", not(feature = "announce")))]
     (
         "--output simulated",
         "Simulated output with volume and mute only, no sound. Needs --encryption-key-file.",
@@ -2086,7 +2086,7 @@ mod tests {
         }
         assert!(meaning("--media-source").is_none());
         let refused = refusal(&["--output", "simulated-speaker"]);
-        if cfg!(feature = "simulated-output") {
+        if cfg!(feature = "media-output") {
             assert!(refused.starts_with("unknown output"), "{refused}");
         } else {
             assert_eq!(refused, "unknown option --output");
