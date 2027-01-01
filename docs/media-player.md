@@ -123,7 +123,7 @@ URL ─ source policy ─ media thread ─┬─ reader thread: HTTP ─ WAV ─
 
 - The **media thread** lives as long as there is media. It alone holds the output for media, and takes it only when no speech is current, no voice run is engaged and the user has not paused. It marks its claim first and then asks the voice input once more; if a run began in between, it gives the claim back without a sample.
 - The **reader thread** belongs to one item. It blocks on the full channel while the media is held, TCP then stops the server, and the decoder keeps its position. An error or the end of the stream counts only when playback reaches it. The next reader starts after the previous one has ended.
-- **Before the first sample** the agent waits until 500 ms of audio are in the receive buffer (at most half of it), the server has finished, or 1.5 s have passed. After an underrun it does not wait again, because the output does not report one.
+- **Before the first sample** the agent waits until 500 ms of audio are in the receive buffer (at most half of it), the server has finished, or 1.5 s have passed. After an underrun it does not wait again, because the output does not report one. When a live source comes back, as described below, the agent first waits 1 s more, so that a station that sends its sound piece by piece has a reserve when its next piece comes a little late.
 
 ### Formats
 
@@ -159,7 +159,7 @@ Music Assistant answers before it opens its source and gives itself up to 20 s, 
 
 **A live source that closes the connection**, for example a radio station that restarts, looks to the agent like the end of a file: Home Assistant's conversion ends and closes its answer in the normal way. After at least 60 s of sound, with nothing in the queue and repeat off, the agent therefore plays what it has, releases the output and asks for the same URL once more before the item ends:
 
-- The same first 32 KiB of sound as at the start (0.3 s of mono at 48 kHz) mean a file. So does an answer that gives more than 30 s of sound faster than 1.5 times real time. The item then ends, and nothing of this answer is played.
+- The same first 32 KiB of sound as at the start (0.3 s of mono at 48 kHz) mean a file. So does an answer that gives more than 90 s of sound faster than 1.5 times real time. The item then ends, and nothing of this answer is played.
 - An answer that gives less than 1.5 times real time for two seconds is live and goes on from now.
 - While the source cannot be reached or the answer has no sound, the agent asks again, with the pauses above, for up to 60 s from the end of the sound, and a request that is still open then is dropped. The entity stays `PLAYING` for that time. An error status ends the item at once. So does a new item in the queue, or repeat, also during a request without an answer and until the source is heard again. While the user has paused the search or a voice run or an announcement is on, this waits until it is over, and after a voice run or an announcement for the usual 500 ms more.
 - A file whose beginning is another one each time, for example a podcast with inserted advertising, and that arrives slower than 1.5 times real time counts as live. It starts again near its beginning, and can do so at each end until the 24 h of one stream are over.
@@ -169,7 +169,7 @@ Music Assistant answers before it opens its source and gives itself up to 20 s, 
 - A source that came back once may also end sooner. At the third end in a row after less than 60 s of sound the item ends.
 - **Over `https`** the time for the certificate is asked from the API connection that sent the command. Once it has closed, the item ends as before; the kept time of a source that went silent is not used here.
 - Every item of 60 s or more that plays alone costs one more short request at its end. The state becomes `IDLE` after its first 32 KiB, so on a slow Home Assistant by the start of a conversion later. Items from `--media-source` are not asked for again.
-- A station that starts every connection with the same recording of at least 32 KiB counts as a file, and the item ends as before. So does a station that sends more than 30 s of sound at once at the start, which an HLS station with segments of more than about 6 s can do (calculated, not measured).
+- A station that starts every connection with the same recording of at least 32 KiB counts as a file, and the item ends as before. So does a station that sends more than 90 s of sound at once at the start. An HLS station starts with three segments and is recognised after two or three more, so its segments may last up to about 15 s (measured up to 10 s).
 
 | Memory | Bound |
 |---|---|

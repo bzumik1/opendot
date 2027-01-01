@@ -20,7 +20,7 @@ const STEADY: Duration = Duration::from_secs(60);
 const MAX_SHORT: u32 = 3;
 const EMPTY_RETRIES: u32 = 5;
 const OPENING_BYTES: usize = 32 * 1024;
-const LONGEST_BURST: Duration = Duration::from_secs(30);
+const LONGEST_BURST: Duration = Duration::from_secs(90);
 const PRINT_PRIME: u64 = 0x100_0000_01b3;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -342,6 +342,7 @@ impl Reader {
                 slow = if speed < FILE_SPEED { slow + 1 } else { 0 };
                 if slow == SLOW_WINDOWS {
                     eprintln!("media: the source is live, going on from now");
+                    self.rest(self.desk.pace.cushion).map_err(Miss::Final)?;
                     break;
                 }
                 window = (Instant::now(), left);
