@@ -151,7 +151,7 @@ If the computer or its disk failed, the second copy can do the same from another
 |---|---|
 | not certain in the new reading which copy of a block of the volume table, the identity, the firmware of the chip, `misc`, a saved volume or `persist` is valid, or a used block of another volume, `userdata` too, could not be read without errors | stops with `E_BACKUP` (an unreadable block of the identity, `misc`, a loader or the firmware of the chip ends in `E_DEVICE` instead); let the Echo start normally once, then "Try again" reads the flash again. Without a new start of the flasher it judges the same reading again |
 | `misc` does not clearly say that copy A starts first, or holds a command, even if the backup already held the same | stops with `E_DEVICE` |
-| a volume or partition outside the next row, such as `reserve_*`, BL2, the identity or the firmware of the chip | stops with `E_DEVICE`; the first backup stays as it was |
+| a volume or partition outside the next row, such as `reserve_*`, BL2, the identity or the firmware of the chip, or another image sequence number of UBI | stops with `E_DEVICE`; the first backup stays as it was |
 | a saved volume, `persist` or `misc`, or a `persist` that was not certain in the first backup | the new reading becomes the backup: a new second copy, the way back is accepted again, and one more unplugging is needed |
 | none of these | goes on with the backup and the way back that the Echo accepted |
 
@@ -159,7 +159,7 @@ The comparison leaves out the content of `userdata`, bad blocks and the places o
 
 The comparison counts only for the start at which it was made. If the Echo loses its power before the next step is saved, it is read and compared again. The program compares with the dump of the first backup, not with the files taken out of it. If one of those files is damaged, the program takes it out of the dump again. If the dump itself is damaged, the program stops with `E_BACKUP` and keeps the session as it is: put the damaged file back from the second copy, or start with a new session folder.
 
-Before the Echo has accepted the way back, a missed start leads to a new backup without a comparison. After the first write a start that the program noticed makes it read and check the whole flash again, as described under "Way back"; after one that it did not notice only the seven saved volumes are compared.
+Before the Echo has accepted the way back, a missed start that the program noticed leads to a new backup without a comparison. The same happens to a session of an older version whose accepted backup is not certain by today's check: the program stops with `E_BACKUP`, keeps the old dump on disk, and the next try makes a new backup that has to be accepted again. After the first write a start that the program noticed makes it read and check the whole flash again, as described under "Way back"; after one that it did not notice only the seven saved volumes are compared.
 
 **What does not work after it.** No voice control and no sound yet ([status](../README.md#status)). The simple installation makes no update keys, so later updates need the USB cable.
 
