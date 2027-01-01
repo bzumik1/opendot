@@ -2,7 +2,7 @@ use crate::output::Order;
 #[cfg(feature = "announce-https")]
 use crate::{
     https_source::{Fault, Identity, Pin, Site, Stream, Trust},
-    session_time::{Missing, Sample},
+    session_time::{Clock, Missing, Sample},
 };
 use std::{
     io::{self, ErrorKind, Read, Write},
@@ -326,18 +326,29 @@ pub struct Time;
 
 #[cfg(feature = "announce-https")]
 pub fn time(origin: &Origin, cancel: &AtomicBool, order: &Order) -> Result<Time, Refusal> {
+    ask(origin, order, |clock| clock.sample(cancel))
+}
+
+#[cfg(feature = "announce-https")]
+pub fn last_time(origin: &Origin, cancel: &AtomicBool, order: &Order) -> Result<Time, Refusal> {
+    ask(origin, order, |clock| clock.last_sample(cancel))
+}
+
+#[cfg(feature = "announce-https")]
+fn ask(
+    origin: &Origin,
+    order: &Order,
+    sample: impl FnOnce(&Clock) -> Result<Sample, Missing>,
+) -> Result<Time, Refusal> {
     if !origin.secured() {
         return Ok(None);
     }
     let clock = order.clock.as_ref().ok_or(Fault::NoTime)?;
-    clock
-        .sample(cancel)
-        .map(Some)
-        .map_err(|missing| match missing {
-            Missing::Cancelled => Refusal::Cancelled,
-            Missing::Unanswered => Fault::NoTime.into(),
-            Missing::Invalid => Fault::BadTime.into(),
-        })
+    sample(clock).map(Some).map_err(|missing| match missing {
+        Missing::Cancelled => Refusal::Cancelled,
+        Missing::Unanswered => Fault::NoTime.into(),
+        Missing::Invalid => Fault::BadTime.into(),
+    })
 }
 
 #[cfg(not(feature = "announce-https"))]

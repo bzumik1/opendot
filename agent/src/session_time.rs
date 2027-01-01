@@ -71,6 +71,11 @@ struct State {
     answer: Option<(u64, Option<Sample>)>,
 }
 
+struct Answer {
+    sample: Option<Sample>,
+    closed: bool,
+}
+
 pub struct Clock {
     state: Mutex<State>,
     changed: Condvar,
@@ -106,14 +111,19 @@ impl Clock {
     }
 
     pub fn sample(&self, cancel: &AtomicBool) -> Result<Sample, Missing> {
-        self.await_sample(cancel, false)
+        let answer = self.answer(cancel)?;
+        if answer.closed {
+            return Err(Missing::Unanswered);
+        }
+        answer.sample.ok_or(Missing::Invalid)
     }
 
-    fn await_sample(
-        &self,
-        cancel: &AtomicBool,
-        invalid_outlives_close: bool,
-    ) -> Result<Sample, Missing> {
+    #[cfg(feature = "announce-https")]
+    pub fn last_sample(&self, cancel: &AtomicBool) -> Result<Sample, Missing> {
+        self.answer(cancel)?.sample.ok_or(Missing::Invalid)
+    }
+
+    fn answer(&self, cancel: &AtomicBool) -> Result<Answer, Missing> {
         let deadline = Instant::now() + self.patience;
         let mut joined = None;
         let mut state = self.lock();
@@ -125,14 +135,12 @@ impl Clock {
                 .answer
                 .filter(|(round, _)| joined.is_some_and(|joined| *round >= joined))
                 .map(|(_, sample)| sample);
-            if state.closed {
-                return Err(match answer {
-                    Some(None) if invalid_outlives_close => Missing::Invalid,
-                    _ => Missing::Unanswered,
-                });
-            }
+            let closed = state.closed;
             if let Some(sample) = answer {
-                return sample.ok_or(Missing::Invalid);
+                return Ok(Answer { sample, closed });
+            }
+            if closed {
+                return Err(Missing::Unanswered);
             }
             let now = Instant::now();
             if now >= deadline {
@@ -165,7 +173,11 @@ impl Clock {
         uptime: impl FnOnce() -> Option<Duration>,
         cancel: &AtomicBool,
     ) -> Result<bootctl_ubi::maintenance::TimeSample, Missing> {
-        let sample = self.await_sample(cancel, true)?;
+        let answer = self.answer(cancel)?;
+        let sample = answer.sample.ok_or(Missing::Invalid)?;
+        if answer.closed {
+            return Err(Missing::Unanswered);
+        }
         let uptime = uptime().ok_or(Missing::Invalid)?;
         let epoch_seconds = sample
             .now()
@@ -311,15 +323,58 @@ pub mod tests {
         allow(dead_code)
     )]
     pub fn answering_in_turn(epoch: impl Fn(usize) -> Option<u64> + Send + 'static) -> Arc<Clock> {
+        driven(move |clock, asked| {
+            if let Some(epoch) = epoch(asked) {
+                clock.receive(&response(epoch as u32));
+            }
+        })
+    }
+
+    #[cfg(feature = "announce-https")]
+    #[cfg_attr(
+        all(feature = "speaker-output", not(feature = "simulated-output")),
+        allow(dead_code)
+    )]
+    pub fn closing_with_answer(last: usize, epoch: u64) -> Arc<Clock> {
+        driven(move |clock, asked| {
+            if asked < last {
+                clock.receive(&response(NOW as u32));
+            } else {
+                answer_then_close(clock, &response(epoch as u32));
+            }
+        })
+    }
+
+    #[cfg(feature = "announce-https")]
+    #[cfg_attr(
+        all(feature = "speaker-output", not(feature = "simulated-output")),
+        allow(dead_code)
+    )]
+    pub fn answered_long_ago(age: Duration) -> Arc<Clock> {
+        driven(move |clock, _| {
+            let sample = Sample {
+                epoch: NOW - age.as_secs(),
+                taken: Instant::now().checked_sub(age).unwrap(),
+            };
+            let mut state = clock.lock();
+            state.phase = Phase::Idle;
+            state.answer = Some((state.round, Some(sample)));
+            clock.changed.notify_all();
+        })
+    }
+
+    #[cfg_attr(
+        all(feature = "speaker-output", not(feature = "simulated-output")),
+        allow(dead_code)
+    )]
+    fn driven(answer: impl Fn(&Clock, usize) + Send + 'static) -> Arc<Clock> {
         let clock = Arc::new(Clock::pair(Duration::from_secs(1)).unwrap().0);
         let home = Arc::downgrade(&clock);
         thread::spawn(move || {
             let mut asked = 0;
             while let Some(clock) = home.upgrade() {
                 if clock.take_request() {
-                    if let Some(epoch) = epoch(asked) {
-                        clock.receive(&response(epoch as u32));
-                    }
+                    answer(&clock, asked);
                     asked += 1;
                 }
                 drop(clock);
@@ -483,6 +538,20 @@ pub mod tests {
             wait_joined(&public, 1);
             answer_then_close(&public, &payload);
             assert_eq!(asked.join().unwrap().unwrap_err(), Missing::Unanswered);
+
+            #[cfg(feature = "announce-https")]
+            {
+                let returning = clock(1000);
+                let asking = Arc::clone(&returning);
+                let asked = thread::spawn(move || asking.last_sample(&AtomicBool::new(false)));
+                wait_joined(&returning, 1);
+                answer_then_close(&returning, &payload);
+                let epoch = asked.join().unwrap().map(|sample| sample.epoch);
+                let valid = maintenance == Missing::Unanswered;
+                assert_eq!(epoch, valid.then_some(NOW).ok_or(Missing::Invalid));
+                let after = returning.last_sample(&AtomicBool::new(false));
+                assert_eq!(after.unwrap_err(), Missing::Unanswered);
+            }
 
             let weekly = clock(1000);
             let asked = ask_maintenance(&weekly, &Arc::default());

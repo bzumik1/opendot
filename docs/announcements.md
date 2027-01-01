@@ -156,7 +156,7 @@ So the **clock of the Home Assistant machine must be synchronised** (NTP). If it
 
 Music whose source went silent is [asked for again](media-player.md#limits-and-memory). A long loss also ends the API connection, and with it the time. For this case alone the item uses the last valid time that its own connection gave it:
 
-- Only an item that already played, only for its own URL, address and CA, only while it waits for its source, and only after the API connection has closed. While the connection is open, it is always asked, and its failure counts.
+- Only an item that already played, only for its own URL, address and CA, only while it waits for its source, and only after the API connection has closed. While the connection is open, it is always asked, and its failure counts. An answer that arrives just before the close counts too: an invalid one ends the item, a valid one is used.
 - The answer is kept in the memory of the thread that reads the item, as soon as it comes, and each newer answer replaces it. The monotonic clock carries it on. It is not used 24 h after its arrival, and using it does not renew it.
 - The certificate is checked in the same way. One that expired meanwhile is refused.
 - The first request of an item, the queue, a repeat and announcements get no time after the close, as before.
