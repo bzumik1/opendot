@@ -180,6 +180,11 @@ while read -r version kind epoch; do
 	in=/in/$version
 	mkdir "/out/$version"
 	if [ "$kind" = signed ]; then
+		/handover/tools/check-cannoli-fit.sh --signed "$NAME" "$in/cannoli-612.itb" "$in/$image" "$in/$dtb" "$in/$system" \
+			</dev/null >&2 || {
+			echo "the FIT of $version is not one of $NAME with the kernel and the device tree next to it" >&2
+			exit 1
+		}
 		for file in ORIGIN "$image" cannoli-612.itb "$dtb" "$manifest" "$system"; do
 			cp "$in/$file" "/out/$version/"
 		done

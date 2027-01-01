@@ -192,7 +192,10 @@ count=$((count + 2))
 passes "sign-fit.sh with the slot kernel" "$key" sign slot
 passes "make-ota-package.sh with the slot kernel" "sign" package "$work/slot"
 passes "approve-package.sh with the slot kernel" "does not verify" approve slot
-passes "export-handover.sh with the slot kernel" "" export_handover slot
+passes "export-handover.sh with the slot kernel" "system binding: slot-policy uboot" export_handover slot
+passes "make-ota-package.sh with a signed version and its own kernel" "holds the nodes '', not 'signature-1'" signed_package slot
+cp "$work/no-guard.itb" "$work/package-slot/1.0/cannoli-612.itb"
+passes "make-ota-package.sh with a signed version and another kernel" "/images/kernel-1 data is not" package "$work/package-slot/1.0"
 rm -rf "$work/out" "$work/export"
 mkdir "$work/out"
 
