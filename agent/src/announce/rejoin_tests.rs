@@ -886,6 +886,23 @@ fn a_new_connection_that_fails_late_leaves_time_for_another_request() {
 }
 
 #[test]
+fn a_new_connection_without_an_answer_is_given_up_after_ten_seconds() {
+    let second: Second = |stream| {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
+        let _ = stream.read(&mut [0; 1]);
+    };
+    let shop = relay(false, second);
+    let rig = answering_within(&shop, lasting(), Limits::media().response.as_secs());
+    rig.play(&shop.url("a.wav"));
+    rig.wait("the live source", |_| shop.paths().len() == 2);
+    rig.wait("the new connection", |_| shop.paths().len() == 3);
+    thread::sleep(Duration::from_secs(8));
+    assert_eq!(shop.paths().len(), 3);
+    rig.wait("the next request", |_| shop.paths().len() == 4);
+    heard_again(&rig, 3_000);
+}
+
+#[test]
 fn a_source_found_at_the_end_of_the_search_still_gets_a_new_connection() {
     thread::scope(|scope| {
         for silent in [false, true] {
@@ -1760,7 +1777,9 @@ mod over_tls {
         live_home_with(|tls| sent_slowly(tls, 3_000, 4))
     }
 
-    fn live_home_with(second: fn(&mut Tls) -> bool) -> Home {
+    type TlsSecond = fn(&mut Tls) -> bool;
+
+    fn live_home_with(second: TlsSecond) -> Home {
         Home::with(address_leaf(AROUND_NOW), move |tls, asked| match asked {
             0 => wave(tls, &[1_000; PART]),
             1 => sent_slowly(tls, 2_000, 3),
@@ -1796,7 +1815,7 @@ mod over_tls {
 
     #[test]
     fn a_live_source_whose_new_connection_fails_after_the_request_is_asked_again() {
-        let seconds: [(&str, fn(&mut Tls) -> bool); 2] = [
+        let seconds: [(&str, TlsSecond); 2] = [
             ("closed without an answer", |_| true),
             ("a header without sound", |tls| wave(tls, &[])),
         ];
