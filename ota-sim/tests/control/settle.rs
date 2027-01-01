@@ -11,7 +11,7 @@ fn sockets() -> Vec<String> {
 
 impl Bench {
     fn supervisor_fault(&self, text: &str) {
-        fs::write(self.dir.join("one/supervisor-fault"), text).unwrap();
+        faults::arm(&self.dir.join("one/supervisor-fault"), text).unwrap();
     }
 
     fn supervisor_fault_left(&self) -> String {

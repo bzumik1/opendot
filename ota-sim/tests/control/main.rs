@@ -38,7 +38,7 @@ use otactl::registry::Registry;
 use otactl::service::{Denied, DeviceStatus, Progress, Service, Settings};
 use otasim::device::{Behaviour, Device, Trust};
 use otasim::volumes::Part;
-use otasim::{conditions, lab, server};
+use otasim::{conditions, faults, lab, server};
 
 const BUILDS: [(&str, Behaviour); 5] = [
     ("1.0", Behaviour::Good),
@@ -209,10 +209,7 @@ impl Bench {
     }
 
     fn record_faults(&self, name: &str, text: &str) {
-        let path = self.dir.join(name).join("record-faults");
-        let staged = path.with_extension("staged");
-        fs::write(&staged, text).unwrap();
-        fs::rename(&staged, &path).unwrap();
+        faults::arm(&self.dir.join(name).join("record-faults"), text).unwrap();
     }
 
     fn record_faults_left(&self, name: &str) -> String {
@@ -247,7 +244,7 @@ impl Bench {
     }
 
     fn fault(&self, name: &str, text: &str) {
-        fs::write(self.dir.join(name).join("fault"), text).unwrap();
+        faults::arm(&self.dir.join(name).join("fault"), text).unwrap();
     }
 
     fn stalled(&self, name: &str) {
@@ -270,7 +267,7 @@ impl Bench {
     }
 
     fn release(&self, name: &str) {
-        fs::remove_file(self.dir.join(name).join("fault")).unwrap();
+        faults::disarm(&self.dir.join(name).join("fault")).unwrap();
     }
 
     fn crash_controller(&mut self, name: &str) {

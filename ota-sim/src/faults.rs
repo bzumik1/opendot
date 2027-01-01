@@ -1,4 +1,4 @@
-use std::fs;
+use std::fs::{self, File};
 use std::io;
 use std::path::Path;
 
@@ -43,7 +43,32 @@ pub enum Loss {
     Reply,
 }
 
+fn hold(path: &Path) -> io::Result<File> {
+    let dir = File::open(path.parent().ok_or_else(bad)?)?;
+    dir.lock()?;
+    Ok(dir)
+}
+
+fn replace(path: &Path, text: &str) -> io::Result<()> {
+    let staged = path.with_extension("new");
+    fs::write(&staged, text)?;
+    fs::rename(&staged, path)
+}
+
+pub fn arm(path: &Path, text: &str) -> io::Result<()> {
+    let _held = hold(path)?;
+    replace(path, text)
+}
+
+pub fn disarm(path: &Path) -> io::Result<()> {
+    let _held = hold(path)?;
+    fs::remove_file(path)
+}
+
 pub fn loss(path: &Path, op: &str) -> Loss {
+    let Ok(_held) = hold(path) else {
+        return Loss::Nothing;
+    };
     let Ok(text) = fs::read_to_string(path) else {
         return Loss::Nothing;
     };
@@ -55,7 +80,7 @@ pub fn loss(path: &Path, op: &str) -> Loss {
     if count == 0 || (on != op && on != "any") {
         return Loss::Nothing;
     }
-    if fs::write(path, format!("{kind} {on} {}", count - 1)).is_err() {
+    if replace(path, &format!("{kind} {on} {}", count - 1)).is_err() {
         return Loss::Nothing;
     }
     match kind {
@@ -149,9 +174,93 @@ pub fn under<T>(
             .iter()
             .map(|l| format!("{} {} {} {}\n", l.on, l.times, l.op, l.name))
             .collect();
-        let staged = path.with_extension("new");
-        fs::write(&staged, left)?;
-        fs::rename(&staged, &path)?;
+        let _held = hold(&path)?;
+        if read(&path)? == text {
+            replace(&path, &left)?;
+        }
     }
     Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Barrier;
+    use std::thread;
+
+    struct Home(std::path::PathBuf);
+
+    impl Home {
+        fn new(name: &str) -> Home {
+            let dir = std::env::temp_dir().join(format!("faults-{name}-{}", std::process::id()));
+            fs::create_dir(&dir).unwrap();
+            Home(dir)
+        }
+    }
+
+    impl Drop for Home {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_count_in_use_never_comes_back_after_a_new_one() {
+        let home = Home::new("count");
+        let path = home.0.join("fault");
+        for _ in 0..300 {
+            arm(&path, "lose-reply any 1000000").unwrap();
+            let ready = Barrier::new(2);
+            thread::scope(|s| {
+                s.spawn(|| {
+                    ready.wait();
+                    for _ in 0..20 {
+                        loss(&path, "check");
+                    }
+                });
+                ready.wait();
+                arm(&path, "lose-reply any 0").unwrap();
+            });
+            assert_eq!(fs::read_to_string(&path).unwrap(), "lose-reply any 0");
+        }
+    }
+
+    #[test]
+    fn a_count_in_use_never_brings_a_removed_file_back() {
+        let home = Home::new("removed");
+        let path = home.0.join("fault");
+        for _ in 0..300 {
+            arm(&path, "lose-reply any 1000000").unwrap();
+            let ready = Barrier::new(2);
+            thread::scope(|s| {
+                s.spawn(|| {
+                    ready.wait();
+                    for _ in 0..20 {
+                        loss(&path, "check");
+                    }
+                });
+                ready.wait();
+                disarm(&path).unwrap();
+            });
+            assert!(!path.exists());
+        }
+    }
+
+    #[test]
+    fn faults_changed_during_the_work_stay_as_they_are() {
+        let home = Home::new("work");
+        let path = home.0.join("record-faults");
+        let mut store = FileStore::create(&home.0.join("record")).unwrap();
+        for (new, left) in [(None, "boot 8 0 read-fails\n"), (Some(""), "")] {
+            arm(&path, "boot 9 0 read-fails\n").unwrap();
+            under(&home.0, Stage::Boot, &mut store, |store| {
+                if let Some(new) = new {
+                    arm(&path, new).unwrap();
+                }
+                let _ = bootctl::snapshot::Snapshot::load(store);
+            })
+            .unwrap();
+            assert_eq!(fs::read_to_string(&path).unwrap(), left);
+        }
+    }
 }
