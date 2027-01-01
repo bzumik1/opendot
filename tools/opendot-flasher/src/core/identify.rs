@@ -626,7 +626,8 @@ mod tests {
         let used = || block(&plan, true, true);
         let begun = || block(&plan, true, false);
         let free = || block(&plan, false, false);
-        let cases: [(&str, Vec<u8>, &[u64], Option<&str>); 17] = [
+        type Case<'a> = (&'a str, Vec<u8>, &'a [u64], Option<&'a str>);
+        let cases: [Case; 17] = [
             ("whole", used(), &[], None),
             ("volume header", broken(used(), &[VID]), &[], Some(UNNAMED)),
             ("begun", broken(begun(), &[VID]), &[], None),
