@@ -544,7 +544,7 @@ export const t = {
       E_PACKAGE: 'Choose the files of the release again, or another release. This step wrote nothing.',
       E_KEYS: 'Check the keys and the Wi-Fi address and try again. This step wrote nothing.',
       E_BASELINE: 'This Echo cannot be brought back with this kit. Do not go on. Nothing was written.',
-      E_UNCERTAIN: 'Unplug the power of the Echo, plug it in again, let the Echo start normally once and wait until it is ready. That may help. Then begin again in a new session folder, with a new backup. Nothing was written.',
+      E_UNCERTAIN: 'Unplug the power of the Echo, plug it in again, let the Echo start normally once and wait until it is ready. That may help. Then begin again in a new session folder, with a new backup. If this message comes back, this tool cannot install OpenDot on this Echo: leave its software as it is. Nothing was written.',
       E_AGAIN: 'The tool needs to compare the flash with the backup again. Connect again and repeat the step. Your files stay.',
       E_FLASHSTATE: 'The Echo is not in the state this step expects. Use the way back.',
       E_SESSION: 'Use a new folder, or choose the folder with the session.json of your session.',

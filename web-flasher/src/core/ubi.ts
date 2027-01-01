@@ -9,6 +9,7 @@ export const RAW_PAGE = PAGE + OOB
 export const RAW_PEB = PAGES * RAW_PAGE
 const LAYOUT = 0x7fffefff
 const VID_AT = 2048
+const EC_MAGIC = '5542492301'
 const VID_MAGIC = '5542492101'
 const JUDGED = ['misc', 'idme_nand', 'uboot_a', 'uboot_b', 'tee1', 'tee2', 'scp_a', 'scp_b', 'mcupm_a', 'mcupm_b']
 
@@ -55,7 +56,7 @@ export const chooseUbi = async (source: RawSource): Promise<UbiMap> => {
     const page = (await source.read(peb * RAW_PEB, PAGE)).subarray(0, PAGE)
     if (page.every((byte) => byte === 0xff)) continue
     const ec = page.subarray(0, 64)
-    if (hex(ec.subarray(0, 5)) !== '5542492301' || !headerOk(ec)) {
+    if (hex(ec.subarray(0, 5)) !== EC_MAGIC || !headerOk(ec)) {
       ignored++
       continue
     }
@@ -112,13 +113,27 @@ export const scanUbi = async (source: RawSource, eccOffsets: number[] = []): Pro
   return map
 }
 
-export const contested = async (source: RawSource, map: UbiMap, saved: readonly string[]): Promise<string[]> => {
+const blank = (data: Uint8Array): boolean => data.every((byte) => byte === 0xff)
+
+const holdsUnnamedData = async (source: RawSource, peb: number, page: Uint8Array, eccOffsets: number[]): Promise<boolean> => {
+  const unread = (from: number, to: number): boolean => eccOffsets.some((at) => at >= peb * PEB + from && at < peb * PEB + to)
+  const counted = hex(page.subarray(0, 5)) === EC_MAGIC && headerOk(page)
+  if (!unread(0, PEB - LEB) && (!counted || blank(page.subarray(VID_AT, VID_AT + 64)))) return false
+  return unread(PEB - LEB, PEB) || !blank(await readLeb(source, peb))
+}
+
+export const contested = async (source: RawSource, map: UbiMap, saved: readonly string[], eccOffsets: number[] = []): Promise<string[]> => {
   const copies = new Map<string, Leb & { whole: boolean }>()
   const numbers = new Set<string>()
   const doubled = new Set<string>()
+  let unnamed = false
   for (let peb = 0; peb < source.pebs; peb++) {
-    const header = (await source.read(peb * RAW_PEB, PAGE)).subarray(VID_AT, VID_AT + 64)
-    if (hex(header.subarray(0, 5)) !== VID_MAGIC || !headerOk(header)) continue
+    const page = (await source.read(peb * RAW_PEB, PAGE)).subarray(0, PAGE)
+    const header = page.subarray(VID_AT, VID_AT + 64)
+    if (hex(header.subarray(0, 5)) !== VID_MAGIC || !headerOk(header)) {
+      unnamed ||= await holdsUnnamedData(source, peb, page, eccOffsets)
+      continue
+    }
     const at = view(header)
     const key = `${at.getUint32(8)}/${at.getUint32(12)}`
     const copy = { peb, sqnum: at.getBigUint64(40), whole: header[6] === 0 || whole(header, await readLeb(source, peb)) }
@@ -136,7 +151,7 @@ export const contested = async (source: RawSource, map: UbiMap, saved: readonly 
   const volumes = plan.volumes
     .filter(({ id, name, lebs }) => (JUDGED.includes(name) || saved.includes(name)) && differs(id, lebs))
     .map(({ name }) => name)
-  return differs(LAYOUT, 2) ? ['volume-table', ...volumes] : volumes
+  return [...(unnamed ? ['flash'] : []), ...(differs(LAYOUT, 2) ? ['volume-table'] : []), ...volumes]
 }
 
 const RECORD = 172

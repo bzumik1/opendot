@@ -1,7 +1,9 @@
 mod copies;
 mod simple_common;
 
-use copies::{Change, Kind, RAW_PEB, TABLE, copy, position, readdress, stale_table};
+use copies::{
+    Change, Kind, RAW_PEB, TABLE, begun, copy, discarded, position, readdress, stale_table, unname,
+};
 use opendot_flasher::core::backup::{ecc_offsets, part_path, read_manifest, ubi_source};
 use opendot_flasher::core::bytes::{be32, sha};
 use opendot_flasher::core::identify::contested;
@@ -18,6 +20,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 enum Plant {
     Copy(&'static str, Kind, Change),
     DamagedOnly(&'static str),
+    Unnamed(&'static str),
+    Begun(&'static str),
+    Discarded(&'static str),
     Unreadable(&'static str),
     Readdressed(&'static str),
     StaleTable,
@@ -48,6 +53,9 @@ fn read_with(plants: &'static [Plant]) -> (Bench, Arc<SimpleEngine>, Outcome<Opt
                         let at = position(&flash, id(name));
                         flash[at * RAW_PEB + 60] ^= 1;
                     }
+                    Plant::Unnamed(name) => unname(&mut flash, id(name)),
+                    Plant::Begun(name) => begun(&mut flash, id(name)),
+                    Plant::Discarded(name) => discarded(&mut flash, id(name)),
                     Plant::Unreadable(name) => {
                         let at = position(&flash, id(name)) * peb;
                         fs::write(&faults, format!("{{\"ecc\":[[7,{at}]]}}")).unwrap();
@@ -202,6 +210,60 @@ fn a_volume_that_is_only_saved_is_compared() {
 #[test]
 fn a_single_copy_with_a_damaged_header_is_not_saved_as_empty() {
     refused(&[Plant::DamagedOnly("boot_a")], "boot_a");
+}
+
+#[test]
+fn a_saved_part_without_its_volume_header_is_not_saved_as_empty() {
+    refused(&[Plant::Unnamed("boot_a")], "flash");
+}
+
+#[test]
+fn an_older_part_is_not_saved_for_a_newer_one_without_its_volume_header() {
+    refused(
+        &[
+            Plant::Unnamed("boot_a"),
+            Plant::Copy("boot_a", Kind::Stale, Change::LastByte),
+        ],
+        "flash",
+    );
+}
+
+#[test]
+fn a_saved_part_with_an_unreadable_first_page_is_not_saved_as_empty() {
+    refused(
+        &[
+            Plant::Unreadable("boot_a"),
+            Plant::DamagedOnly("boot_a"),
+            Plant::Unnamed("boot_a"),
+        ],
+        "flash",
+    );
+}
+
+#[test]
+fn an_identity_without_its_volume_header_is_not_kept_for_the_echo() {
+    const ALONE: &[Plant] = &[Plant::Unnamed("idme_nand")];
+    const OLDER: &[Plant] = &[
+        Plant::Unnamed("idme_nand"),
+        Plant::Copy("idme_nand", Kind::Stale, Change::Nothing),
+    ];
+    for plants in [ALONE, OLDER] {
+        let bench = refused(plants, "flash");
+        assert!(bench.journal().unit.is_none());
+    }
+}
+
+#[test]
+fn blocks_that_the_echo_erases_by_itself_do_not_stop_the_backup() {
+    let (bench, engine, result) =
+        read_with(&[Plant::Begun("boot_a"), Plant::Discarded("system_a")]);
+    result.unwrap();
+    assert_eq!(view(&engine).screen, Screen::Second);
+    assert_eq!(bench.journal().dump, 1);
+    for name in VOLUMES {
+        let saved = fs::read(bench.session.join(format!("factory/{name}.bin"))).unwrap();
+        assert!(saved == bench.factory(name), "{name} differs");
+    }
 }
 
 #[test]

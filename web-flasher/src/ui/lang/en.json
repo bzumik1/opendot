@@ -295,7 +295,7 @@
     "unchanged": "Nothing was changed.",
     "uncertain": {
       "text": "A part of the memory of the Echo is damaged or stored twice, and it is not certain which version is valid. This backup cannot be used.",
-      "next": "Unplug the power of the Echo and leave the USB cable connected. Plug the power in again, let the Echo start normally and wait until it is ready. That may help. Then click “Try again” to make a new backup."
+      "next": "Unplug the power of the Echo and leave the USB cable connected. Plug the power in again, let the Echo start normally and wait until it is ready. That may help. Then click “Try again” to make a new backup. If this message comes back, OpenDot cannot be installed on this Echo: unplug the power and the USB cable, then plug the power in and use the Echo as before. Keep the backup."
     },
     "retry": {
       "next": "Check both cables and leave the power connected.",

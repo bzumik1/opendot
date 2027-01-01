@@ -164,9 +164,9 @@ describe('the copy that the Echo may read', () => {
   const real = (volume: string, sqnum: bigint, extra: Partial<Block> = {}): Uint8Array => peb(7, block(volume, 0, sqnum, 0x11, extra), at)
   const table = (sqnum: bigint, lnum = 0, options = {}): Uint8Array => peb(7, { volume: LAYOUT, lnum, sqnum, data: volumeTable() }, { ...at, ...options })
   const judgedAlone = ['misc', 'idme_nand', 'uboot_a', 'uboot_b', 'tee1', 'tee2', 'scp_a', 'scp_b', 'mcupm_a', 'mcupm_b']
-  const found = async (blocks: Uint8Array[], saved: string[] = []): Promise<string[]> => {
+  const found = async (blocks: Uint8Array[], saved: string[] = [], ecc: number[] = []): Promise<string[]> => {
     const image = source(toRaw([table(1n, 0), table(2n, 1), ...blocks]))
-    return contested(image, await chooseUbi(image), saved)
+    return contested(image, await chooseUbi(image), saved, ecc)
   }
   const newer = (volume: string, extra: Partial<Block> = {}): Uint8Array => peb(7, block(volume, 0, 20n, 0x22, extra), { ...at, badEc: true })
 
@@ -220,5 +220,40 @@ describe('the copy that the Echo may read', () => {
 
   test('a block with a damaged volume header does not count', async () => {
     expect(await found([real('misc', 10n), newer('misc', { badHeader: true })])).toEqual([])
+  })
+
+  test('data that no volume header names makes the backup uncertain', async () => {
+    const { peb: size, page } = plan.limits
+    const header = 2 * size
+    const [second, last] = [header + page, header + size - page]
+    const used = (extra: Partial<Block> = {}, badEc = false): Uint8Array => peb(7, block('persist', 0, 20n, 0x22, extra), { ...at, badEc })
+    const begun = peb(7, block('persist', 0, 20n, 0xff, { badHeader: true }), at)
+    const unnamed = ((data) => data.fill(0xff, 2048, 2112))(used())
+    const wiped = used().fill(0xff, 0, page)
+    const bad = { badHeader: true }
+    const free = peb(7, null, at)
+    const cases: [string, Uint8Array, number[], boolean][] = [
+      ['whole', used(), [], false],
+      ['volume header', used(bad), [], true],
+      ['begun', begun, [], false],
+      ['begun, unread header', begun, [header], false],
+      ['begun, unread data', begun, [last], true],
+      ['unread data', used(bad), [second], true],
+      ['erase header', used({}, true), [], false],
+      ['both', used(bad, true), [], false],
+      ['both, unread', used(bad, true), [header], true],
+      ['no volume header', unnamed, [], false],
+      ['no header, unread', unnamed, [header], true],
+      ['free', free, [], false],
+      ['free, unread', free, [header], false],
+      ['read as blank', wiped, [header], true],
+      ['another block', used(), [header - page, header + size], false],
+    ]
+    for (const [name, data, ecc, uncertain] of cases) expect(await found([data], [], ecc), name).toEqual(uncertain ? ['flash'] : [])
+  })
+
+  test('data without a volume header is told together with a contested volume', async () => {
+    const blocks = [real('misc', 10n), newer('misc'), peb(7, block('cache', 0, 9n, 0x33, { badHeader: true }), at)]
+    expect(await found(blocks)).toEqual(['flash', 'misc'])
   })
 })

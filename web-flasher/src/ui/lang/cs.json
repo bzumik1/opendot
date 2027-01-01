@@ -295,7 +295,7 @@
     "unchanged": "Nic se nezměnilo.",
     "uncertain": {
       "text": "Část paměti Echa je poškozená nebo uložená dvakrát a není jisté, která verze platí. Tuhle zálohu nejde použít.",
-      "next": "Odpojte napájení Echa, USB kabel nechte připojený. Napájení znovu zapojte, nechte Echo normálně spustit a počkejte, až bude připravené. Mohlo by to pomoct. Potom klikněte na „Zkusit znovu“ a program udělá novou zálohu."
+      "next": "Odpojte napájení Echa, USB kabel nechte připojený. Napájení znovu zapojte, nechte Echo normálně spustit a počkejte, až bude připravené. Mohlo by to pomoct. Potom klikněte na „Zkusit znovu“ a program udělá novou zálohu. Pokud se tahle zpráva objeví znovu, OpenDot na tohle Echo nejde nainstalovat: odpojte napájení i USB kabel, potom napájení znovu zapojte a používejte Echo jako dřív. Zálohu si nechte."
     },
     "retry": {
       "next": "Zkontrolujte oba kabely a napájení nechte připojené.",

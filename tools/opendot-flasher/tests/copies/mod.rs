@@ -116,3 +116,28 @@ pub fn readdress(flash: &mut [u8], id: u32) {
         .unwrap();
     flash[at + place + 11] = b'2';
 }
+
+pub fn unname(flash: &mut [u8], id: u32) {
+    flash[position(flash, id) * RAW_PEB + 2108] ^= 1;
+}
+
+fn copy_unnamed(flash: &mut [u8], id: u32, length: usize) -> usize {
+    let block = flash[position(flash, id) * RAW_PEB..][..length].to_vec();
+    let free = flash
+        .chunks(RAW_PEB)
+        .position(|block| block.iter().all(|byte| *byte == 0xff))
+        .unwrap();
+    let start = free * RAW_PEB;
+    flash[start..start + length].copy_from_slice(&block);
+    flash[start + 2108] ^= 1;
+    start
+}
+
+pub fn begun(flash: &mut [u8], id: u32) {
+    copy_unnamed(flash, id, RAW_PAGE);
+}
+
+pub fn discarded(flash: &mut [u8], id: u32) {
+    let start = copy_unnamed(flash, id, RAW_PEB);
+    flash[start + 60] ^= 1;
+}
