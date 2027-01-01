@@ -12,7 +12,8 @@ const PLUG_LIMIT = 120000
 const LOADER_LIMIT = 60000
 const INSTALLER_LIMIT = 120000
 const DRAW_LIMIT = 65536
-const WATCHDOG = 'no deadman, the watchdog is fed until a reset'
+const ARMED = ['no deadman, the watchdog is fed until a reset', 'watchdog open, fed every 5 s']
+const UNFED = 'watchdog not fed'
 
 const SHOWN: Partial<Record<ContactPhase, PlugPhase>> = { check: 'unplug', off: 'unplug', rest: 'wait', sending: 'found', sent: 'found' }
 const MISSED: ContactPhase[] = ['closed', 'missed', 'help', 'forgotten']
@@ -107,7 +108,10 @@ const examine = async (run: Run, hello: Hello): Promise<void> => {
   const od = run.get('od')
   if (run.starts.includes(hello.boot)) throw power('The Echo was not started anew.')
   if (hello.attached || hello.rolling !== null || hello.job !== 'none') throw power('The flash is already open. Cut the power.')
-  if (!(await od.logHolds(WATCHDOG))) throw new Stop('E_DEVICE', 'The installer system did not arm its watchdog.')
+  for (const line of ARMED) {
+    if (!(await od.logHolds(line))) throw new Stop('E_DEVICE', 'The installer system did not arm its watchdog.')
+  }
+  if (await od.logHolds(UNFED)) throw new Stop('E_DEVICE', 'The installer system does not feed the watchdog. The Echo will restart by itself.')
   const mtds = await od.mtds()
   const guarded = mtds.every(({ index, flags }) => flags === (index === device.ubiMtd ? '0x400' : '0x0'))
   if (mtds.length !== device.mtdCount || !guarded) throw new Stop('E_DEVICE', 'The flash of this Echo is not laid out as expected.')

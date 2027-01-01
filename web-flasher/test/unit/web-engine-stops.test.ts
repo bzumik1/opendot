@@ -286,8 +286,14 @@ describe('an installer system that is not the known one', () => {
     expect(unit.commands).toEqual([])
   })
 
-  test('without its watchdog the flash is not even read', async () => {
-    const { unit } = await stops((soft) => (soft.faults.log = 'another line'), 'E_DEVICE', 'help')
+  test.each([
+    ['says nothing about it', () => ''],
+    ['would reset after a time', (log: string) => log.replace('no deadman', 'deadman 600 s')],
+    ['did not open it', (log: string) => log.replace('watchdog open, fed every 5 s', 'watchdog not fed from here, the board resets soon')],
+    ['does not say that it opened it', (log: string) => log.replace('watchdog open, fed every 5 s', 'up')],
+    ['stopped feeding it', (log: string) => `${log}watchdog not fed from here, the board resets soon\n`],
+  ])('the flash is not even read when the system at the watchdog %s', async (_, log) => {
+    const { unit } = await stops((soft) => (soft.faults.log = log(soft.faults.log)), 'E_DEVICE', 'help')
     expect(unit.commands).toEqual([])
   })
 

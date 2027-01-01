@@ -8,10 +8,10 @@ import { ROLES } from '../src/core/release'
 import { knownSoft, SAYS, type Job, type KnownEcho } from './known-echo'
 import { noise } from './archive'
 import type { ReleaseKit } from './release-kit'
+import { INSTALLER_LOG } from './log'
 import type { Unit } from './web-world'
 
 const ACCESS = ['wpa_supplicant.conf', 'authorized_keys', 'dropbear/dropbear_ed25519_host_key', 'wlan-mac']
-const WATCHDOG = 'no deadman, the watchdog is fed until a reset'
 
 const capacity = (name: string): number => (plan.volumes.find((volume) => volume.name === name)?.lebs as number) * plan.limits.leb
 
@@ -43,7 +43,7 @@ export const softUnit = (echo: KnownEcho) => {
   const commands: string[] = []
   const faults = {
     wrong: (job: Job, _args: string[]): Job => job,
-    log: WATCHDOG,
+    log: INSTALLER_LOG,
     tool: plan.flashTools[0] as string,
     flags: null as string | null,
     reboot: (): void => void setTimeout(restarted, 5),
@@ -100,7 +100,7 @@ export const softUnit = (echo: KnownEcho) => {
     const mark = (kind: string): string | undefined => new RegExp(`${kind}''([0-9a-f]+)`).exec(line)?.[1]
     if (mark('OD1P')) say(`OD1P${mark('OD1P')}.${faults.tool}`)
     else if (mark('OD1S')) say(`OD1S${mark('OD1S')}.${sha(utf8(helper))}`)
-    else if (mark('OD1W')) say(`OD1W${mark('OD1W')}.${line.includes('$(busybox dmesg ') && line.includes(`'${faults.log}'`) ? 1 : 0}`)
+    else if (mark('OD1W')) say(`OD1W${mark('OD1W')}.${line.includes('$(busybox dmesg ') ? faults.log.split('\n').filter((entry) => entry.includes(/grep -c '([^']+)'/.exec(line)?.[1] ?? '\n')).length : 0}`)
     else if (mark('OD1C')) say(`OD1C${mark('OD1C')}.0`)
     else return false
     return true

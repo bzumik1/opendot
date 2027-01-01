@@ -6,6 +6,7 @@ import { PACKAGE_FILES } from '../src/core/package'
 import type { Plan } from '../src/core/plan'
 import { inspectPair } from '../src/core/uboot'
 import { Device } from './device'
+import { INSTALLER_LOG } from './log'
 import type { ReleaseKit } from './release-kit'
 import { TEST_KEY } from './web-release'
 import type { Unit } from './web-world'
@@ -19,7 +20,7 @@ export class DeviceUnit extends Device implements Unit {
     super(from)
     if (from) return
     this.sim('factory', ...(script ? [fault ?? '-', script] : fault ? [fault] : []))
-    writeFileSync(join(this.base, 'dmesg'), 'no deadman, the watchdog is fed until a reset\n')
+    writeFileSync(join(this.base, 'dmesg'), INSTALLER_LOG)
   }
 
   get rules(): Plan {

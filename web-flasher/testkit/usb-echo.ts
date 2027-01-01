@@ -7,6 +7,7 @@ import type { Port } from '../src/core/od1'
 import { bl2Loader } from './bl2-loader'
 import { Device } from './device'
 import { getty } from './getty'
+import { INSTALLER_LOG } from './log'
 import { factory } from './setup'
 import { loaderModel, loaderPort } from './soft-loader'
 import type { Arrival, BusListener, UsbEcho } from './usb-bus'
@@ -61,7 +62,7 @@ export const usbEcho = async (options: EchoOptions = {}): Promise<SimulatedEcho>
   const { window = 760, gap = 50, boot = 1000, trial = 20000 } = options
   const release = options.release ?? testRelease()
   const device = options.device ?? new Device(factory)
-  writeFileSync(join(device.base, 'dmesg'), 'no deadman, the watchdog is fed until a reset\n')
+  writeFileSync(join(device.base, 'dmesg'), INSTALLER_LOG)
   const { usb, device: ids, limits } = release.plan
   const ram = unbase64(release.ramUboot)
   const flasher = release.files.get('file-flasher') as Bytes
