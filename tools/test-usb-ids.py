@@ -59,6 +59,15 @@ def rule_devices(text):
     return found
 
 
+def access(line):
+    quiet = {'ENV{ID_MM_DEVICE_IGNORE}="1"', 'ENV{ID_MM_PORT_IGNORE}="1"'}
+    return [
+        part
+        for part in line.split(", ")
+        if part not in quiet and not re.fullmatch(r'[A-Z]+(\{\w+\})?=="[^"]*"', part)
+    ]
+
+
 def planned_devices(plan):
     fastboot, serial = plan["device"]["fastboot"], plan["device"]["serial"]
     installer = plan["usb"]["installer"]
@@ -87,6 +96,16 @@ class UsbIds(unittest.TestCase):
                     changed("serial", None, "ANOTHER"),
                 ):
                     self.assertNotEqual(set(found), planned_devices(other))
+
+    def test_udev_rules_give_access_only_to_the_user_at_the_computer(self):
+        for path in RULES:
+            for line in path.read_text(encoding="utf-8").splitlines():
+                with self.subTest(path.name, line=line):
+                    self.assertEqual(access(line), ['TAG+="uaccess"'])
+                    self.assertNotRegex(line, r"MODE|OWNER|GROUP|RUN")
+                    for broad in ('MODE="0666"', 'MODE:="0666"', 'GROUP="users"', 'TAG+="other"'):
+                        for separator in (", ", ","):
+                            self.assertNotEqual(access(line + separator + broad), ['TAG+="uaccess"'])
 
     def test_shipped_plan(self):
         self.assertEqual(

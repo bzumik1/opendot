@@ -147,7 +147,8 @@ pub(super) fn find_usb(wanted: &[Wanted]) -> io::Result<Vec<PathBuf>> {
 
 #[cfg(not(target_os = "macos"))]
 pub(super) fn find_usb(wanted: &[Wanted]) -> io::Result<Vec<PathBuf>> {
-    find_usb_in_sysfs(Path::new("/sys"), Path::new("/dev"), wanted)
+    let root = super::root();
+    find_usb_in_sysfs(&root.join("sys"), &root.join("dev"), wanted)
 }
 
 fn find_system() -> io::Result<Vec<PathBuf>> {
@@ -163,7 +164,7 @@ pub fn choose(mut found: Vec<PathBuf>) -> Outcome<PathBuf> {
         0 => Err(Stop::new(
             "E_LINK",
             format!(
-                "No serial port of the flasher was found. The Echo shows one only after the flasher has been loaded. {ACCESS_HINT}"
+                "No serial port of the flasher was found. The Echo shows one only after the flasher has been loaded. A port of another version of the flasher may be left out, because its USB serial number text has to fit; in that case load the flasher that belongs to this program. {ACCESS_HINT}"
             ),
         )),
         1 => Ok(found.remove(0)),
@@ -284,5 +285,37 @@ impl Port for Serial {
             }
             Err(error) => Err(error),
         }
+    }
+}
+
+#[cfg(all(test, not(target_os = "macos")))]
+mod tests {
+    use super::super::computer::Computer;
+    use super::*;
+
+    #[test]
+    fn the_program_itself_looks_for_the_old_and_the_new_installer_system() {
+        for make in [Computer::with_old_installer, Computer::with_installer] {
+            let computer = make();
+            assert_eq!(find_system().unwrap(), [computer.port(0)]);
+            assert_eq!(is_present(), Some(true));
+        }
+    }
+
+    #[test]
+    fn a_port_is_present_absent_or_unknown() {
+        let computer = Computer::new();
+        assert_eq!(is_present(), Some(false));
+        let id = Plan::shipped().usb.installer;
+        computer.plug("1-1", (id.vendor_id, id.product_id), Some("ANOTHER"));
+        computer.tty("1-1", 0);
+        assert_eq!(is_present(), Some(false));
+        let stop = open_system().err().unwrap();
+        assert!(
+            stop.text
+                .contains("load the flasher that belongs to this program")
+        );
+        computer.hide("class/tty");
+        assert_eq!(is_present(), None);
     }
 }

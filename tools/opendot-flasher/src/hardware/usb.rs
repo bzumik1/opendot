@@ -112,7 +112,7 @@ pub fn find_in_sysfs(sys: &Path) -> io::Result<bool> {
 
 #[cfg(not(target_os = "macos"))]
 pub fn is_present() -> Option<bool> {
-    find_in_sysfs(Path::new("/sys")).ok()
+    find_in_sysfs(&super::root().join("sys")).ok()
 }
 
 #[cfg(target_os = "macos")]
