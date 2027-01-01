@@ -45,9 +45,90 @@ jobs:
       - run: npm run build
       - run: npx playwright install --with-deps chromium
       - run: npx playwright test
-  companion:
+  companion-parts:
     runs-on: ubuntu-26.04
-    timeout-minutes: 60
+    timeout-minutes: 5
+    outputs:
+      parts: ${{ steps.parts.outputs.parts }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Select Rust
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal
+          rustup default 1.100.0
+      - run: python3 -IB web-flasher/scripts/check-parts.py
+      - id: parts
+        run: echo "parts=$(jq -c . web-flasher/companion-parts.json)" >> "$GITHUB_OUTPUT"
+  companion-lint:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: "24"
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends busybox
+      - working-directory: web-flasher
+        run: |
+          npm ci --ignore-scripts
+          npm run build
+      - name: Select Rust
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal --component clippy,rustfmt
+          rustup default 1.100.0
+      - working-directory: tools/opendot-flasher
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked --lib --bins
+          cargo test --locked --doc
+          cargo build --locked --examples
+  companion-rust:
+    name: companion-rust (${{ matrix.part }})
+    needs: companion-parts
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.companion-parts.outputs.parts).rust }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38
+        with:
+          node-version: "24"
+      - run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends busybox
+      - working-directory: web-flasher
+        run: |
+          npm ci --ignore-scripts
+          npm run build
+      - name: Select Rust
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal
+          rustup default 1.100.0
+      - working-directory: tools/opendot-flasher
+        env:
+          TESTS: --test ${{ join(matrix.tests, ' --test ') }}
+        run: cargo test --locked $TESTS
+  companion-browser:
+    name: companion-browser (${{ matrix.part }})
+    needs: companion-parts
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.companion-parts.outputs.parts).browser }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
@@ -65,16 +146,14 @@ jobs:
           npx playwright install --with-deps chromium firefox webkit
       - name: Select Rust
         run: |
-          rustup toolchain install 1.100.0 --profile minimal --component clippy,rustfmt
+          rustup toolchain install 1.100.0 --profile minimal
           rustup default 1.100.0
       - working-directory: tools/opendot-flasher
-        run: |
-          cargo fmt --check
-          cargo clippy --locked --all-targets -- -D warnings
-          cargo test --locked
-          cargo build --locked --bins --example simulated_echo
+        run: cargo build --locked --bins --example simulated_echo
       - working-directory: web-flasher
+        env:
+          TESTS: ${{ join(matrix.tests, ' ') }}
+          WORKERS: ${{ matrix.workers }}
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          npx playwright test -c playwright.companion.config.ts companion.ts
-          npx playwright test -c playwright.companion.config.ts --workers=3 demo.ts
+          npx playwright test -c playwright.companion.config.ts --workers="$WORKERS" $TESTS
