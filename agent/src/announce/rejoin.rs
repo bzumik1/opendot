@@ -1,6 +1,6 @@
 use super::Reader;
 #[cfg(feature = "announce-https")]
-use crate::https_source::Fault;
+use crate::{http_source, https_source::Fault};
 use crate::{
     http_source::{Body, Refusal, Time},
     pcm::Format,
@@ -158,12 +158,17 @@ impl Reader {
 
     #[cfg(feature = "announce-https")]
     fn time_again(&self) -> Result<Time, Refusal> {
-        match self.time() {
+        let entry = &self.entry;
+        match http_source::last_time(&entry.target.origin, &self.cancel, &entry.order) {
             Err(Refusal::Tls(Fault::NoTime)) => {
                 let kept = self.kept_time(Instant::now());
                 kept.map(Some).ok_or(Fault::NoTime.into())
             }
-            time => time,
+            Ok(time) => {
+                self.kept.set(time);
+                Ok(time)
+            }
+            refused => refused,
         }
     }
 

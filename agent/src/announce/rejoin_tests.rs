@@ -574,12 +574,13 @@ fn the_search_for_a_lost_source_ends_after_five_minutes() {
 mod over_tls {
     use super::*;
     use crate::{
+        announce::Outcome,
         https_source::tests::{
             AROUND_NOW, CA, Home, LOCAL, Tls, address_leaf, authority, leaf, trust,
         },
         session_time::{
             Clock,
-            tests::{NOW, answering, answering_in_turn},
+            tests::{NOW, answered_long_ago, answering, answering_in_turn, closing_with_answer},
         },
     };
 
@@ -820,6 +821,55 @@ mod over_tls {
     }
 
     #[test]
+    fn an_answer_that_comes_with_the_close_counts_before_the_kept_time() {
+        for (epoch, reason, connections) in [
+            (60, "invalid time from Home Assistant", 1),
+            (NOW + 10, "the certificate has expired", 2),
+        ] {
+            let home = silent_once_with(address_leaf(FOR_TWO_SECONDS), ramp(RATE / 2));
+            let rig = rig(home.usual_origin(), patient());
+            let begun = Instant::now();
+            let feed = read(&rig, &home, &closing_with_answer(1, epoch));
+            assert_eq!(away(&feed), PART);
+            assert_eq!(refused(&feed), reason);
+            assert!(begun.elapsed() < Duration::from_millis(1_900));
+            assert_eq!(
+                (home.connections(), home.requests().len()),
+                (connections, 1)
+            );
+        }
+    }
+
+    #[test]
+    fn an_answer_that_comes_with_the_close_is_not_for_the_first_request() {
+        let home = silent_once(ramp(RATE / 2));
+        let rig = rig(home.usual_origin(), patient());
+        let feed = read(&rig, &home, &closing_with_answer(0, NOW));
+        assert_eq!(refused(&feed), "no time from Home Assistant");
+        assert_eq!(home.connections(), 0);
+    }
+
+    #[test]
+    fn a_return_uses_the_kept_time_for_less_than_a_day() {
+        let day = Duration::from_secs(24 * 3600);
+        for (age, returns) in [(day - Duration::from_secs(60), true), (day, false)] {
+            let home = silent_once(ramp(RATE / 2));
+            let rig = rig(home.usual_origin(), patient());
+            let clock = answered_long_ago(age);
+            let feed = read(&rig, &home, &clock);
+            rig.wait("the first request", |_| home.requests().len() == 1);
+            clock.close();
+            assert_eq!(away(&feed), PART);
+            if returns {
+                rig.wait("the second request", |_| home.requests().len() == 2);
+            } else {
+                assert_eq!(refused(&feed), "stream stalled");
+                assert_eq!(home.connections(), 1);
+            }
+        }
+    }
+
+    #[test]
     fn a_return_does_not_renew_the_kept_time() {
         let whole = ramp(RATE / 2);
         let home = Home::with(address_leaf(FOR_TWO_SECONDS), move |tls, asked| {
@@ -892,8 +942,14 @@ mod over_tls {
         clock.close();
         rig.idle();
         same_but_for_the_fade(&rig.booth.samples(), &source, PART);
+        let no_time = "no time from Home Assistant";
+        assert_eq!(refused(&read(&rig, &home, &clock)), no_time);
         rig.player.announce(&home.url("c.wav"), at(&clock)).unwrap();
-        rig.idle();
+        rig.wait("the end of the announcement", |rig| {
+            rig.player.shared.lock().last.is_some()
+        });
+        let announced = rig.player.shared.lock().last.take().unwrap();
+        assert_eq!(announced.outcome, Outcome::Failed(no_time.into()));
         assert_eq!(home.connections(), 2);
         let paths = home.requests();
         assert!(paths.iter().all(|(_, head)| head.contains("a.wav")));
