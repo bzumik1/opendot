@@ -57,6 +57,16 @@ describe('dist checker', () => {
     expect(problems({ 'assets/app.js': 'item.webkitGetAsEntry()' })).toEqual([])
   })
 
+  test('the address for new issues of this project passes, and nothing close to it', () => {
+    const issues = ['https:', '', 'github.com', 'bzumik1', 'opendot', 'issues', 'new'].join('/')
+    expect(problems({ 'assets/app.js': `"${issues}"` })).toEqual([])
+    expect(companion({ 'assets/app.js': `"${issues}"` })).toEqual([])
+    for (const other of [`${issues}/x`, `${issues}?body=x`, `${issues}.example.org`, issues.replace('bzumik1', 'other'), issues.replace('https', 'http'), issues.replace('github.com', 'github.com.example.org'), issues.replace('/issues/new', '')]) {
+      expect(problems({ 'assets/app.js': `"${other}"` }), other).not.toEqual([])
+      expect(companion({ 'assets/app.js': `"${other}"` }), other).not.toEqual([])
+    }
+  })
+
   test('eval and new Function are found', () => {
     expect(problems({ 'assets/app.js': 'eval("1")' })).not.toEqual([])
     expect(problems({ 'assets/app.js': 'new Function("return 1")' })).not.toEqual([])
@@ -67,6 +77,16 @@ describe('dist checker', () => {
       expect(problems({ 'assets/app.js': code }), code).not.toEqual([])
       expect(companion({ 'assets/app.js': code }), code).toEqual([])
     }
+  })
+
+  test('the hosted build loads the files of the release from beside the page, in one place and nothing else', () => {
+    const release = 'fetch(`release/${name}`,{redirect:"error"})'
+    expect(problems({ 'assets/app.js': release })).toEqual([])
+    for (const code of [`${release};${release}`, `${release};fetch(x)`, 'fetch(`../release/${name}`)', 'fetch(`release`)', 'fetch(`${base}release/${name}`)', 'fetch("release/x")', 'fetch(`//release/${name}`)']) {
+      expect(problems({ 'assets/app.js': code }), code).not.toEqual([])
+    }
+    expect(problems({ 'assets/app.js': release, 'assets/more.js': release })).not.toEqual([])
+    expect(problems({ 'index.html': page('', release) })).not.toEqual([])
   })
 
   test('html with inline code or styles is found', () => {
@@ -80,7 +100,7 @@ describe('dist checker', () => {
 
   test('the meta policy is required for hosted, forbidden for the companion, and may not be loose', () => {
     expect(problems({ 'index.html': page('', '', null) })).not.toEqual([])
-    expect(problems({ 'index.html': page('', '', HOSTED_CSP.replace("connect-src 'none'", "connect-src *")) })).not.toEqual([])
+    expect(problems({ 'index.html': page('', '', HOSTED_CSP.replace("connect-src 'self'", 'connect-src *')) })).not.toEqual([])
     expect(problems({ 'index.html': page('', '', HOSTED_CSP.replace("script-src 'self'", "script-src 'self' 'unsafe-inline'")) })).not.toEqual([])
     expect(problems({ 'index.html': page('', '', HOSTED_CSP.replace("; require-trusted-types-for 'script'", '')) })).not.toEqual([])
     expect(companion({ 'index.html': page() })).not.toEqual([])

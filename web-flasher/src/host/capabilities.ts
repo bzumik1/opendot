@@ -1,3 +1,4 @@
+import type { Way } from '../core/contact'
 import type { Capabilities } from './types'
 
 export interface NavigatorLike {
@@ -69,6 +70,11 @@ export const detect = (env: Environment): Capabilities => {
     direct: secure && !mobile && usb && serial,
     missing,
   }
+}
+
+export const contactWay = (found: Capabilities): Way | null => {
+  if (!found.secure || found.mobile || !found.serial) return null
+  return found.browser === 'firefox' ? 'countin' : 'dialog'
 }
 
 export const environment = (): Environment => ({

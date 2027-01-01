@@ -53,6 +53,11 @@ export interface Plan {
     maxFit: number
     maxBootFit: number
   }
+  usb: {
+    serial: string
+    loader: { vendorId: number; productId: number }
+    installer: { vendorId: number; productId: number }
+  }
   device: {
     fastboot: { vendor: number; product: number }
     serial: { vendor: number; product: number }

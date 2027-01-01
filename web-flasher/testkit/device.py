@@ -756,7 +756,8 @@ def publish(sim, plan, script, loader_before, extra=""):
     wrapper(
         root / "bin/busybox",
         f'''case $1 in
-{extra}timeout) echo "timeout: applet not found" >&2; exit 127 ;;
+{extra}dmesg) cat "$OD1_ROOT/../dmesg"; exit ;;
+timeout) echo "timeout: applet not found" >&2; exit 127 ;;
 sync) exit 0 ;;
 reboot) exec python3 "{Path(__file__).resolve()}" power "$OD1_ROOT/.." ;;
 mount)
@@ -2129,7 +2130,7 @@ def installed(sim):
     path = sim.base / "running.json"
     current = (sim.root / "proc/sys/kernel/random/boot_id").read_text().strip()
     last = json.loads(path.read_text()) if path.exists() else {}
-    if last.get("trial") and last.get("boot") == current and last.get("seen") and not sim.take_fault("no-return"):
+    if last.get("trial") and last.get("boot") == current and last.get("seen") and not last.get("held") and not sim.take_fault("no-return"):
         sim.power()
         current = (sim.root / "proc/sys/kernel/random/boot_id").read_text().strip()
     if last.get("boot") == current:
@@ -2172,6 +2173,39 @@ def report(sim, nonce):
     )
     (sim.base / "running.json").write_text(json.dumps({**state, "seen": True}))
     print(f"OPENDOT-REPORT 1 {body} sum={sha(body.encode())[:8]}")
+
+
+def start(sim):
+    try:
+        state = installed(sim)
+    except SystemExit as stop:
+        original = str(stop.code).startswith("DEAD the factory system")
+        if original:
+            leave_trace(sim)
+        print("original" if original else str(stop.code).replace("DEAD", "dead", 1))
+        return
+    (sim.base / "running.json").write_text(json.dumps({**state, "held": True}))
+    print(f"opendot {state['slot']} {state['reason']}")
+
+
+def leave_trace(sim):
+    if sim.torn("userdata"):
+        return
+    current = (sim.root / "proc/sys/kernel/random/boot_id").read_text().strip().encode()
+    with (sim.vol / "userdata").open("r+b") as volume:
+        volume.seek(LEB)
+        volume.write(current)
+    write_ubi(sim)
+
+
+def dry_run(sim):
+    flash = FactoryFlash(sim)
+    found = flash.cache()[1]
+    slot = found["active"] if found else "a"
+    image = sim.content(f"boot_{slot}")
+    whole = image is not None and quiet(fdt_header, "boot", image) is None and flash.build(slot) is not None
+    good = whole and (not found or flash.build(slot) == found[slot])
+    print(f"slot={slot},act=BOOT,rec={found['seq'] if found else 'none'},fc=0,fit={'ok' if good else 'bad'}")
 
 
 def try_a(sim):
@@ -2288,6 +2322,10 @@ def main():
             sys.exit(1)
     elif command == "boot":
         report(sim, *rest) if sim.factory() else boot(sim, *rest)
+    elif command == "start":
+        start(sim)
+    elif command == "dry-run":
+        dry_run(sim)
     elif command == "try-a":
         try_a(sim)
     elif command == "serial":

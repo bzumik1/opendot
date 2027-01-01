@@ -16,8 +16,8 @@ export const normalMac = (value: string): string => {
 
 export const macHash = (nonce: string, mac: string): string => sha(utf8(nonce + mac.toLowerCase()))
 
-export const noiseKey = (): string => {
-  const key = random(32)
+export const noiseKey = (draw = random): string => {
+  const key = draw(32)
   if (key.every((byte) => byte === 0)) refuse('The random source of this computer does not work.')
   return base64(key)
 }
@@ -48,9 +48,9 @@ const armour = (label: string, data: Uint8Array): string =>
 export const pkcs8 = (seed: Uint8Array): string =>
   armour('PRIVATE KEY', concat(unhex('302e020100300506032b657004220420'), seed))
 
-export const sshPrivate = (seed: Uint8Array): string => {
+export const sshPrivate = (seed: Uint8Array, draw = random): string => {
   const key = ed25519.getPublicKey(seed)
-  const check = random(4)
+  const check = draw(4)
   const inner = concat(
     check, check, sshString(utf8('ssh-ed25519')), sshString(key), sshString(concat(seed, key)), sshString(new Uint8Array(0)),
   )

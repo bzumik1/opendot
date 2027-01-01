@@ -11,10 +11,12 @@ export const Mark = (): JSX.Element => (
   </svg>
 )
 
-export const Echo = (props: { powered: boolean; light: Light }): JSX.Element => {
+export const Echo = (props: { powered: boolean; light: Light; plain?: boolean }): JSX.Element => {
   const { t } = useLang()
   const id = useId()
-  const label: Key = !props.powered ? 'art.off' : props.light === 'done' ? 'art.done' : 'art.on'
+  const label: Key = props.plain
+    ? !props.powered ? 'art.plainOff' : 'art.plainOn'
+    : !props.powered ? 'art.off' : props.light === 'done' ? 'art.done' : 'art.on'
   return (
     <svg class="echo" data-light={props.light} data-powered={props.powered ? 'yes' : 'no'} viewBox="0 0 360 172" role="img" aria-label={t(label)}>
       <defs>
@@ -49,7 +51,7 @@ export const Echo = (props: { powered: boolean; light: Light }): JSX.Element => 
         {t('art.power')}
       </text>
       <text x="319" y="134">
-        {t('art.usb')}
+        {t(props.plain ? 'art.computer' : 'art.usb')}
       </text>
     </svg>
   )
