@@ -55,6 +55,7 @@ export const Show = ({ simple, busy, send }: WebProps): JSX.Element => {
   return (
     <Card eyebrow={useStep(simple)} title={t('show.title')}>
       <p>{t('show.text')}</p>
+      <p class="notice">{t('show.next')}</p>
       <div class="act">
         <label class="button primary big file" aria-disabled={busy}>
           {t('show.button')}

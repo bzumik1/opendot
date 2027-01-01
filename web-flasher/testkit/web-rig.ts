@@ -44,15 +44,16 @@ export interface Options {
   note?: Phase | null
   keys?: string[]
   release?: (files: ReleaseFiles) => ReleaseFiles | Promise<ReleaseFiles>
+  kept?: { shelf: ReturnType<typeof fakeShelf>; record: { text: string | null } }
 }
 
-export const webRig = (unit: Unit, { way = 'countin', serialNumber = true, note = null, keys, release = (files) => files }: Options = {}) => {
+export const webRig = (unit: Unit, { way = 'countin', serialNumber = true, note = null, keys, release = (files) => files, kept }: Options = {}) => {
   const clock = fakeClock()
   const world = new World(unit, clock, way === 'countin' ? 'firefox' : 'chrome', serialNumber)
   const rules = keys ? { ...unit.rules, releaseKeys: keys } : unit.rules
-  const shelf = fakeShelf()
+  const shelf = kept?.shelf ?? fakeShelf()
   const saved: Blob[] = []
-  const record = { text: note as string | null }
+  const record = kept?.record ?? { text: note as string | null }
   const env = { navigator: { locks: { request: async (_name: string, _options: unknown, run: (lock: object) => Promise<void> | void) => run({}) } } }
   const session = () => openSession(env, {
     rules,

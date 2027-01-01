@@ -100,7 +100,7 @@ describe('the file', () => {
     ])
     expect(writeArchive().file).toEqual(file)
     const text = new TextDecoder().decode(dataOf('INFO.txt'))
-    for (const word of ['Wi-Fi', 'Mám zálohu', 'I have a backup', 'tar -xf']) expect(text).toContain(word)
+    for (const word of ['Wi-Fi', 'tar -xf']) expect(text).toContain(word)
   })
 
   test('holds the release files in this order', async () => {
@@ -118,9 +118,9 @@ describe('the file', () => {
     await check(own.file, own.expected)
   })
 
-  test('says in INFO.txt how to return and how to check it', () => {
+  test('says in INFO.txt that the page cannot return yet and how to check the file', () => {
     const text = new TextDecoder().decode(dataOf('INFO.txt'))
-    for (const words of ['heslo', 'password', 'Postupujte podle pokynů na stránce.', 'Follow the instructions on the page.', 'za který napíšete jméno tohoto souboru', 'followed by the name of this file', 've složce', 'in the folder']) {
+    for (const words of ['heslo', 'password', 'zatím vrátit neumí', 'cannot write it back to the Echo yet', 'za který napíšete jméno tohoto souboru', 'followed by the name of this file', 've složce', 'in the folder']) {
       expect(text).toContain(words)
     }
   })

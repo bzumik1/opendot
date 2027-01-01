@@ -24,6 +24,7 @@ export const busSerial = (bus: Bus, { allowed }: { allowed: 'all' | 'none' }): B
   const lasting = new Set<string>()
   let clicked = -Infinity
   let listed = false
+  let watched = false
   let request: { filters: SerialPortFilter[]; resolve: (port: unknown) => void; reject: (error: unknown) => void } | null = null
 
   const keyOf = ({ vendorId, productId, serialNumber }: Arrival): string => `${vendorId}:${productId}:${serialNumber}`
@@ -93,7 +94,7 @@ export const busSerial = (bus: Bus, { allowed }: { allowed: 'all' | 'none' }): B
       if (present.has(arrival.id)) return
       const known = make(arrival)
       present.set(arrival.id, known)
-      if (listed && known.granted) fire('connect', known)
+      if (watched && listed && known.granted) fire('connect', known)
     },
     leave: (id) => {
       const known = present.get(id)
@@ -122,6 +123,7 @@ export const busSerial = (bus: Bus, { allowed }: { allowed: 'all' | 'none' }): B
       })
     },
     getPorts: async (): Promise<unknown[]> => {
+      watched = true
       await listening
       return [...present.values()].filter((known) => known.granted).map((known) => known.port)
     },

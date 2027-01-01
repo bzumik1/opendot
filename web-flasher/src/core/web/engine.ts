@@ -146,11 +146,11 @@ class Engine implements WebClient {
   }
 
   private fail(stop: Stop): Stop {
-    const { view, written, held } = this.run
+    const { view, held } = this.run
     const checks = stop instanceof Unsupported ? stop.checks : []
-    const problem = { code: stop.code, kind: kindOf(stop.code, written, view.writing), checks, interrupted: view.writing }
+    const problem = { code: stop.code, kind: kindOf(stop.code, view.written, view.writing), checks, interrupted: view.writing }
     view.detail(`stopped: ${stop.code}`)
-    if (!moves(view.phase)) {
+    if (!moves(view.phase) && !(view.phase === 'check' && view.written)) {
       view.rest(view.phase, problem)
       return stop
     }
@@ -208,7 +208,10 @@ class Engine implements WebClient {
     await (this.files ?? this.load())
     this.run.alive()
     held.session ??= await outside.session()
-    if (['writing', 'written'].includes(held.session.phase())) {
+    const noted = held.session.phase()
+    if (noted === 'writing' || noted === 'written') {
+      this.run.view.written = true
+      if (noted === 'written') throw new Stop('E_INSTALLED', 'This browser has already written OpenDot to an Echo.')
       throw new Stop('E_SESSION', 'An earlier installation had begun to write, so only the way back to the original system is possible.')
     }
   }

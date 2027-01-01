@@ -83,6 +83,7 @@ export interface WebPart {
   contact: Contact | null
   allow: UsbStage | null
   file: 'save' | 'show' | null
+  written: boolean
 }
 
 export interface Simple {

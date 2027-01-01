@@ -1,11 +1,14 @@
 import { afterEach, beforeEach, describe, expect, test, vi } from 'vitest'
 import { plan } from '../../src/core/plan'
 import { filterOf, webCable } from '../../src/host/cable'
+import { webSerial } from '../../src/host/web-serial'
 
 interface Fake extends EventTarget {
   connected?: boolean
   opens: number
   broken: number
+  open: () => Promise<void>
+  writable: WritableStream | null
 }
 
 const port = (stage: 'loader' | 'installer' | 'opendot', broken = 0, connected?: boolean): Fake => {
@@ -30,9 +33,13 @@ const port = (stage: 'loader' | 'installer' | 'opendot', broken = 0, connected?:
 const browser = () => {
   const ports: Fake[] = []
   const asked: unknown[] = []
+  const looked = { times: 0 }
   let answer: 'pick' | 'cancel' = 'pick'
   const serial = Object.assign(new EventTarget(), {
-    getPorts: async () => ports.slice(),
+    getPorts: async () => {
+      looked.times += 1
+      return ports.slice()
+    },
     requestPort: async (options: unknown) => {
       asked.push(options)
       if (answer === 'cancel') throw new DOMException('No port selected by the user.', 'NotFoundError')
@@ -42,6 +49,8 @@ const browser = () => {
   return {
     ports,
     asked,
+    looked,
+    hands: webSerial(serial as unknown as Serial),
     cancel: () => (answer = 'cancel'),
     appear: (fake: Fake) => {
       ports.push(fake)
@@ -56,6 +65,14 @@ const settled = async <T>(work: Promise<T>): Promise<{ value: T } | { code: stri
 describe('the cable of the page', () => {
   beforeEach(() => void vi.useFakeTimers())
   afterEach(() => void vi.useRealTimers())
+
+  test('asks for the known ports before it waits for the Echo, because Chrome reports a new port only then', () => {
+    const { hands, looked } = browser()
+    expect(looked.times).toBe(0)
+    const stop = hands.arrivals(() => {})
+    expect(looked.times).toBe(1)
+    stop()
+  })
 
   test('each stage has its own numbers', () => {
     const all = (['loader', 'installer', 'opendot'] as const).map((stage) => JSON.stringify(filterOf(plan, stage)))
@@ -106,6 +123,35 @@ describe('the cable of the page', () => {
     await vi.advanceTimersByTimeAsync(1100)
     expect(await next).toHaveProperty('value')
     expect(slow.opens).toBe(3)
+  })
+
+  test('data that the Echo does not take end as a lost connection, and nothing more is sent', async () => {
+    const { cable, ports } = browser()
+    const full = port('installer')
+    const open = full.open
+    const taken: number[] = []
+    let take = (): void => {}
+    full.open = async () => {
+      await open()
+      full.writable = new WritableStream({
+        write: (data: Uint8Array) => {
+          taken.push(data.length)
+          return new Promise<void>((resolve) => (take = resolve))
+        },
+      })
+    }
+    ports.push(full)
+    const found = await cable.next('installer', 2000)
+    const ready = vi.fn()
+    const sent = settled(found.send(new Uint8Array(8192), ready))
+    await vi.advanceTimersByTimeAsync(19000)
+    expect(taken).toEqual([4096])
+    await vi.advanceTimersByTimeAsync(1100)
+    expect(await sent).toEqual({ code: 'E_LINK' })
+    take()
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(taken).toEqual([4096])
+    expect(ready).toHaveBeenCalledTimes(1)
   })
 
   test('the wait for a port ends with the lost connection, and for a held one with its own reason', async () => {

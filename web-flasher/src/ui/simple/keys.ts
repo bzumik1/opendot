@@ -90,6 +90,8 @@ export const CODES: Record<string, Key> = {
 
 export const codeKey = (code: string): Key => (Object.hasOwn(CODES, code) ? (CODES[code] as Key) : 'stopped.codes.unknown')
 
+export const refusedKey = (code: string, simple: Simple): Key => (code === 'E_FILE' && simple.web?.file === 'show' ? 'show.wrong' : codeKey(code))
+
 export const outcome = (result: Simple['result']): 'started' | 'unchecked' | 'waiting' | 'unverified' => {
   if (!result?.started) return 'unverified'
   return result.reserve === 'checked' ? 'started' : result.reserve === 'unknown' ? 'unchecked' : 'waiting'
@@ -99,6 +101,10 @@ export const announced = (simple: Simple): Key[] => {
   if (simple.screen === 'done') return [`done.${outcome(simple.result)}.title`, `done.${outcome(simple.result)}.text`]
   if (simple.screen === 'plug' && simple.plug) return [PHASE[simple.plug.phase].title, PHASE[simple.plug.phase].text, 'plug.usb']
   if (simple.screen !== 'stopped' || !simple.problem) return []
+  if (simple.web) {
+    const { title, reason, state } = endView(simple.problem, simple.web.written)
+    return [title, reason, state]
+  }
   const view = stopView(simple.problem, simple.restoring)
   const next = view.action && !view.cut ? (view.next ?? KIND[view.action].next) : null
   return [view.title, view.text, next].filter((key): key is Key => key !== null)
@@ -155,6 +161,72 @@ export const stopView = (problem: NonNullable<Simple['problem']>, restoring = fa
   }
 }
 
+export interface End {
+  title: Key
+  reason: Key
+  state: Key
+  steps: Key[]
+  entry: 'stop' | 'other'
+  again: boolean
+  light: 'alarm' | 'idle'
+  key: boolean
+}
+
+const AFTER: Record<string, Pick<End, 'title' | 'reason' | 'light'>> = {
+  E_ADDRESS: { title: 'stopped.address.title', reason: 'ended.reason.address', light: 'idle' },
+  E_RETURN: { title: 'stopped.unconfirmed.title', reason: 'ended.reason.return', light: 'alarm' },
+}
+
+const FINISHED: End = {
+  title: 'ended.finished.title',
+  reason: 'ended.finished.text',
+  state: 'ended.finished.state',
+  steps: ['ended.written.backup'],
+  entry: 'stop',
+  again: false,
+  light: 'idle',
+  key: false,
+}
+
+const reasonOf = ({ code, checks }: NonNullable<Simple['problem']>, written: boolean): Key => {
+  if (checks.length > 0) return code === 'E_BACKUP' ? 'stopped.uncertain.text' : 'stopped.differs'
+  if (code === 'E_SESSION' && written) return 'ended.reason.earlier'
+  return code === 'E_BL2' ? 'ended.reason.missed' : codeKey(code)
+}
+
+export const endView = (problem: NonNullable<Simple['problem']>, written: boolean): End => {
+  if (problem.code === 'E_INSTALLED') return FINISHED
+  const installed = Object.hasOwn(AFTER, problem.code) ? AFTER[problem.code] : undefined
+  if (written) {
+    return {
+      title: installed?.title ?? 'ended.title',
+      reason: installed?.reason ?? reasonOf(problem, written),
+      state: installed ? 'ended.installed.state' : 'ended.written.state',
+      steps: ['ended.written.cables', 'ended.written.backup', 'ended.written.again', 'ended.written.help'],
+      entry: 'stop',
+      again: false,
+      light: installed?.light ?? 'alarm',
+      key: installed !== undefined,
+    }
+  }
+  const unfit = problem.checks.length > 0 && problem.code !== 'E_BACKUP'
+  return {
+    title: 'ended.title',
+    reason: reasonOf(problem, written),
+    state: 'ended.clean.state',
+    steps: ['ended.clean.power', unfit ? 'ended.clean.unfit' : 'ended.clean.again'],
+    entry: unfit ? 'other' : 'stop',
+    again: !unfit,
+    light: 'alarm',
+    key: false,
+  }
+}
+
+export const helpAt = (simple: Simple): Entry | 'all' => {
+  if (simple.web && simple.screen === 'stopped' && simple.problem) return endView(simple.problem, simple.web.written).entry
+  return simple.web && simple.screen === 'done' && outcome(simple.result) === 'unverified' ? 'unverified' : 'all'
+}
+
 export interface Question {
   id: string
   q: Key
@@ -167,6 +239,9 @@ export const WEB_QUESTIONS: Question[] = [
   { id: 'unplug', q: 'web.questions.unplug.q', a: 'web.questions.unplug.a' },
   { id: 'missing', q: 'web.questions.missing.q', a: 'web.questions.missing.a' },
   { id: 'closed', q: 'web.questions.closed.q', a: 'web.questions.closed.a' },
+  { id: 'stop', q: 'web.questions.stop.q', a: 'web.questions.stop.a' },
+  { id: 'other', q: 'web.questions.other.q', a: 'web.questions.other.a' },
+  { id: 'unverified', q: 'web.questions.unverified.q', a: 'web.questions.unverified.a' },
 ]
 
 export const QUESTIONS: (Question & { id: Entry })[] = [

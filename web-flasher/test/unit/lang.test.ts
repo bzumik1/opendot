@@ -4,7 +4,7 @@ import { describe, expect, test } from 'vitest'
 import { givenLanguage } from '../../src/host/fragment'
 import { languages, pickLanguage, plural, translate, type Tree } from '../../src/ui/lang/index'
 import { passwordError, ssidError } from '../../src/ui/simple/form'
-import { announced, CODES, codeKey, FAULTS, KIND, outcome, PART, PHASE, POINT_TEXT, QUESTIONS, STAGES, stopView, WHY, workTitle } from '../../src/ui/simple/keys'
+import { announced, CODES, codeKey, FAULTS, KIND, outcome, PART, endView, PHASE, POINT_TEXT, QUESTIONS, refusedKey, STAGES, stopView, WEB_QUESTIONS, WHY, workTitle } from '../../src/ui/simple/keys'
 import type { Simple } from '../../src/core/backend'
 
 const source = fileURLToPath(new URL('../../src', import.meta.url))
@@ -93,7 +93,7 @@ describe('texts of the states', () => {
       has(entry.next)
       has(entry.button)
     }
-    for (const entry of QUESTIONS) {
+    for (const entry of [...QUESTIONS, ...WEB_QUESTIONS]) {
       has(entry.q)
       has(entry.a)
     }
@@ -175,6 +175,59 @@ describe('stops and results', () => {
 
   test('the help has the entries of the stops', () => {
     expect(QUESTIONS.map((entry) => entry.id)).toEqual(expect.arrayContaining(['other', 'unverified', 'address', 'return', 'stop']))
+  })
+})
+
+describe('the end of an installation in the page', () => {
+  const problem = (code: string, checks: string[] = []) => ({ code, kind: 'retry' as const, checks, interrupted: false })
+
+  test('every code says what happened and what to do, in both languages', () => {
+    for (const code of [...Object.keys(CODES), 'E_ADDRESS', 'E_RETURN', 'E_INSTALLED', 'E_NEVER_SEEN']) {
+      for (const written of [false, true]) {
+        for (const checks of [[], ['misc']]) {
+          const { title, reason, state, steps } = endView(problem(code, checks), written)
+          for (const key of [title, reason, state, ...steps]) {
+            for (const name of Object.keys(languages)) expect(translate(name, key), `${name} ${key}`).not.toBe(key)
+          }
+        }
+      }
+    }
+  })
+
+  test('only an installation that has written nothing can begin again', () => {
+    for (const code of [...Object.keys(CODES), 'E_ADDRESS', 'E_RETURN']) {
+      expect(endView(problem(code), true).again, code).toBe(false)
+      expect(endView(problem(code), true).steps, code).toContain('ended.written.again')
+    }
+    expect(endView(problem('E_BL2'), false)).toMatchObject({ reason: 'ended.reason.missed', state: 'ended.clean.state', again: true })
+    expect(endView(problem('E_BACKUP', ['boot_a']), false)).toMatchObject({ reason: 'stopped.uncertain.text', again: true })
+    expect(endView(problem('E_DEVICE', ['misc']), false)).toMatchObject({ reason: 'stopped.differs', again: false })
+  })
+
+  test('the key stays at hand once OpenDot has answered', () => {
+    expect(endView(problem('E_ADDRESS'), true)).toMatchObject({ title: 'stopped.address.title', state: 'ended.installed.state', key: true })
+    expect(endView(problem('E_RETURN'), true)).toMatchObject({ title: 'stopped.unconfirmed.title', state: 'ended.installed.state', key: true })
+    expect(endView(problem('E_SESSION'), true)).toMatchObject({ reason: 'ended.reason.earlier', key: false })
+  })
+
+  test('a finished installation is not called an early end when the page is opened again', () => {
+    expect(endView(problem('E_INSTALLED'), true)).toMatchObject({ title: 'ended.finished.title', light: 'idle', again: false })
+  })
+
+  test('the help of the page has the entry that its last screen opens', () => {
+    expect(WEB_QUESTIONS.map((entry) => entry.id)).toContain('unverified')
+  })
+
+  test('a screen reader hears the end and not the steps of the program', () => {
+    const simple = { screen: 'stopped', restoring: false, plug: null, problem: problem('E_FLASH'), web: { contact: null, allow: null, file: null, written: true } }
+    expect(announced(simple as unknown as Simple)).toEqual(['ended.title', 'stopped.codes.E_FLASH', 'ended.written.state'])
+  })
+
+  test('a wrong backup file is called wrong, not missing', () => {
+    const showing = { web: { contact: null, allow: null, file: 'show', written: false } } as unknown as Simple
+    expect(refusedKey('E_FILE', showing)).toBe('show.wrong')
+    expect(refusedKey('E_KEYS', showing)).toBe('stopped.codes.E_KEYS')
+    expect(refusedKey('E_FILE', {} as Simple)).toBe('stopped.codes.E_FILE')
   })
 })
 

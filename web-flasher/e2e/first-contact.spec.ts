@@ -22,7 +22,7 @@ const first = (page: Page): Promise<void> =>
     await expect(page.locator('#stage-title')).toBeVisible({ timeout: 500 })
   }).toPass()
 
-const open = async (page: Page, model: Partial<SerialModel> = {}, code = 'en', path = '/contact/index.html'): Promise<void> => {
+const open = async (page: Page, model: Partial<SerialModel> = {}, code = 'en', path = '/contact/index.html', more = ''): Promise<void> => {
   const found: string[] = []
   errors.set(page, found)
   page.on('pageerror', (error) => found.push(error.message))
@@ -30,7 +30,7 @@ const open = async (page: Page, model: Partial<SerialModel> = {}, code = 'en', p
   const given: SerialModel = { browser: 'chrome', serialNumber: false, ...model }
   await page.addInitScript(`window.__echo = (${mockSerial.toString()})(${JSON.stringify(given)}, ${bl2Loader.toString()}); Object.defineProperty(navigator, 'serial', { configurable: true, value: window.__echo.serial })`)
   await page.clock.install({ time: 0 })
-  await page.goto(`${path}?lang=${code}`)
+  await page.goto(`${path}?lang=${code}${more}`)
   await page.clock.pauseAt(60000)
   await first(page)
 }
@@ -274,6 +274,93 @@ for (const [code, t] of [
       await look(page, t.web.off.title)
       expect(errors.get(page)).toEqual([])
     })
+  })
+
+  for (const written of [false, true]) {
+    test(`${code}: a later start ${written ? 'after the first write' : 'before the first write'} says that it has one try`, async ({ page }) => {
+      const only = written ? t.web.once.written : t.web.once.clean
+      await open(page, {}, code, '/contact/index.html', `&why=checked${written ? '&written' : ''}`)
+      await look(page, t.web.check.title)
+      await press(page, t.web.check.button)
+      await expect(page.getByText(t.plug.why.checked)).toBeVisible()
+      await rest(page, t)
+      await look(page, t.web.pick.title)
+      await expect(page.getByText(only)).toBeInViewport({ ratio: 1 })
+      await expect(page.getByText(t.web.plugNow.end)).toBeVisible()
+      await expect(page.getByText(t.web.pick.again)).toHaveCount(0)
+      await expect(page.locator('#says')).toHaveText(t.web.pick.title)
+      expect(errors.get(page)).toEqual([])
+    })
+
+    test(`${code}: a stop ${written ? 'after' : 'before'} the first write offers only what the page can do`, async ({ page }) => {
+      await open(page, {}, code, '/contact/index.html', `&stop=E_BL2${written ? '&written' : ''}`)
+      await expect(page.locator('#stage-title')).toHaveText(t.ended.title)
+      await expect(page.locator('main .notice')).toHaveText(t.ended.reason.missed)
+      await expect(page.locator('main p').getByText(written ? t.ended.written.state : t.ended.clean.state)).toBeVisible()
+      await expect(page.locator('main button')).toHaveText(written ? [] : [t.ended.clean.button])
+      await expect(page.getByRole('button', { name: t.app.expert, exact: true })).toHaveCount(written ? 0 : 1)
+      expect(await structure(page)).toEqual([])
+      expect(errors.get(page)).toEqual([])
+    })
+  }
+
+  test(`${code}: every stop offers only buttons that do something, and the help answers it`, async ({ page }) => {
+    await open(page, {}, code, '/contact/index.html', '&stop=E_BL2')
+    const title = page.locator('#stage-title')
+    const buttons = page.locator('main button')
+    for (const stop of [...Object.keys(t.stopped.codes).filter((key) => key.startsWith('E_')), 'E_ADDRESS', 'E_RETURN', 'E_INSTALLED', 'E_TOOL', 'E_DRYRUN', 'E_NEVER_SEEN']) {
+      for (const written of stop === 'E_INSTALLED' ? [true] : [false, true]) {
+        for (const checks of [[], ['misc']]) {
+          const at = `${stop} ${written} ${checks.length}`
+          await page.evaluate(() => (window as unknown as { stopAt: (...values: unknown[]) => void }).stopAt('E_UNEXPECTED', [], false))
+          await run(page, 50)
+          await page.evaluate(([given, names, wrote]) => (window as unknown as { stopAt: (...values: unknown[]) => void }).stopAt(given, names, wrote), [stop, checks, written] as const)
+          await run(page, 50)
+          const installed = written && ['E_ADDRESS', 'E_RETURN'].includes(stop)
+          const unfit = !written && checks.length > 0 && stop !== 'E_BACKUP'
+          const report = checks.length > 0 ? [t.compat.copy] : []
+          await expect(buttons, at).toHaveText([...(installed ? [t.done.key.show] : []), ...(written || unfit ? [] : [t.ended.clean.button]), ...(checks.length > 0 ? [t.compat.open] : []), ...report])
+          if (installed) {
+            await press(page, t.done.key.show)
+            await expect(page.locator('main .key'), at).toHaveText('a made-up key')
+          }
+          await press(page, t.app.help)
+          await expect(page.getByRole('dialog').locator('details[open] summary'), at).toHaveText(unfit ? t.web.questions.other.q : t.web.questions.stop.q)
+          await page.getByRole('dialog').getByRole('button', { name: t.help.close }).click()
+          await run(page, 50)
+        }
+      }
+    }
+    await page.evaluate(() => (window as unknown as { stopAt: (...values: unknown[]) => void }).stopAt('E_BL2', [], false))
+    await run(page, 50)
+    await page.evaluate(() => Object.assign(window, { before: true }))
+    await page.getByRole('button', { name: t.ended.clean.button }).click()
+    await expect.poll(() => page.evaluate(() => 'before' in window)).toBe(false)
+    await first(page)
+    await expect(title).toBeVisible()
+    expect(errors.get(page)).toEqual([])
+  })
+
+  test(`${code}: an Echo with other software is not offered another try`, async ({ page }) => {
+    await open(page, {}, code, '/contact/index.html', '&stop=E_DEVICE&check=misc')
+    await expect(page.locator('main .notice')).toHaveText(t.stopped.differs)
+    await expect(page.locator('main li').getByText(t.ended.clean.unfit)).toBeVisible()
+    await expect(page.getByRole('button', { name: t.ended.clean.button })).toHaveCount(0)
+  })
+
+  test(`${code}: during the last check the page does not lead away`, async ({ page }) => {
+    await open(page, {}, code, '/contact/index.html', '&done')
+    await expect(page.locator('#stage-title')).toHaveText(t.done.waiting.title)
+    await expect(page.getByText(t.web.waiting)).toBeVisible()
+    await expect(page.getByText(t.done.key.once)).toBeVisible()
+    await expect(page.getByRole('button', { name: t.app.expert, exact: true })).toHaveCount(0)
+    await page.locator('main').click()
+    const asked = page.waitForEvent('dialog')
+    const left = page.close({ runBeforeUnload: true })
+    const dialog = await asked
+    expect(dialog.type()).toBe('beforeunload')
+    await dialog.accept()
+    await left
   })
 
   test(`without a release no device is touched, in ${code}`, async ({ page }) => {

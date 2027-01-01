@@ -7,6 +7,25 @@ import { webSerial } from './web-serial'
 
 const APPEARS: Record<Stage, number> = { loader: 5000, installer: 15000, opendot: 30000 }
 const RETRY = 500
+const SEND_LIMIT = 20000
+
+const limited = (port: Port): Port => ({
+  ...port,
+  send: (data, ready) =>
+    new Promise((resolve, reject) => {
+      let late = false
+      const stuck = (): LinkLost => new LinkLost('The Echo stopped taking data from the cable.')
+      const timer = setTimeout(() => {
+        late = true
+        reject(stuck())
+      }, SEND_LIMIT)
+      const check = (): void => {
+        if (late) throw stuck()
+        ready?.()
+      }
+      void port.send(data, check).then(resolve, reject).finally(() => clearTimeout(timer))
+    }),
+})
 
 export const filterOf = (rules: Plan, stage: Stage): { usbVendorId: number; usbProductId: number } => {
   if (stage === 'opendot') return { usbVendorId: rules.device.serial.vendor, usbProductId: rules.device.serial.product }
@@ -62,7 +81,7 @@ export const webCable = (serial: Serial, rules: Plan): Cable<SerialPort> => {
       const port = await until(limit, async (): Promise<Port | null> => {
         for (const found of (await present(stage)).reverse()) {
           try {
-            return await openPort(serial, found)
+            return limited(await openPort(serial, found))
           } catch (error) {
             refused = error
           }

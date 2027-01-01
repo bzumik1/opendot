@@ -2,9 +2,11 @@ import { describe, expect, test, vi } from 'vitest'
 import { text } from '../../src/core/bytes'
 import type { SoftUnit } from '../../testkit/soft-unit'
 import { knownEcho, SAYS, type Job } from '../../testkit/known-echo'
+import { LinkLost } from '../../src/core/stop'
 import type { LoaderModel } from '../../testkit/soft-loader'
 import { softUnit } from '../../testkit/soft-unit'
-import { codeOf, webRig, type WebRig } from '../../testkit/web-rig'
+import { codeOf, CONFIRM, webRig, type WebRig } from '../../testkit/web-rig'
+import { endView, WEB_QUESTIONS } from '../../src/ui/simple/keys'
 
 vi.mock('@noble/hashes/sha2.js', () => import('../../testkit/fast-sha'))
 vi.mock('../../shared/plan.json', async (original) => (await import('../../testkit/small-plan')).small(await original(), { cache: 2 }))
@@ -15,15 +17,39 @@ const refused = (): Job => ({ code: 1, lines: [`${SAYS}REFUSED: no`] })
 const silent = (): Job => ({ code: 0, lines: [] })
 const guarded = ({ code, lines }: Job): Job => ({ code, lines: lines.map((line) => line.replace('ro_mode 0', 'ro_mode 1')) })
 
+const WRITES = /^(access \/run|provision|write|baseline)/
+
+const promised = async (r: WebRig): Promise<void> => {
+  const { problem, web } = r.simple()
+  if (!problem || !web) throw new Error('the page did not stop')
+  const end = endView(problem, web.written)
+  expect(WEB_QUESTIONS.map(({ id }) => id)).toContain(end.entry)
+  expect(end.again).toBe(!web.written && !(problem.checks.length > 0 && problem.code !== 'E_BACKUP'))
+  await r.client.close()
+  const next = webRig(softUnit(echo), { kept: { shelf: r.shelf, record: r.record } })
+  if (end.again) {
+    await next.toSecond()
+    expect(next.simple()).toMatchObject({ screen: 'second', web: { file: 'save', written: false } })
+  }
+  if (web.written) {
+    expect(await codeOf(next.act({ go: 'check', confirm: CONFIRM }))).toBe(r.record.text === 'written' ? 'E_INSTALLED' : 'E_SESSION')
+    expect(next.simple()).toMatchObject({ screen: 'stopped', web: { written: true } })
+    expect(next.world.log).toEqual([])
+  }
+  await next.client.close()
+}
+
 const stops = async (change: (unit: SoftUnit, rig: WebRig) => void, code: string, kind: string) => {
   const unit = softUnit(echo)
   const r = webRig(unit)
   change(unit, r)
   expect(await codeOf(r.install())).toBe(code)
   expect(r.simple()).toMatchObject({ screen: 'stopped', problem: { code, kind }, canRestore: false })
+  expect(r.simple().web?.written).toBe(unit.commands.some((command) => WRITES.test(command)))
   const sent = unit.commands.length
   for (const wanted of [{ go: 'retry' }, { go: 'backup' }, { go: 'save' }] as const) expect(await codeOf(r.act(wanted))).toBe('E_STATE')
   expect(unit.commands).toHaveLength(sent)
+  await promised(r)
   return { unit, r }
 }
 
@@ -62,6 +88,39 @@ describe('a wrong answer is the last thing that happens', () => {
     }, code, kind)
     expect(seen).toBe(time)
     expect(unit.commands.at(-1)?.startsWith(command)).toBe(true)
+  })
+})
+
+const STUCK: [command: string, written: boolean][] = [
+  ['verify system_a', false],
+  ['access /run', true],
+  ['write system_b', true],
+  ['write-pair', true],
+]
+
+describe('the Echo stays on the cable but takes no more data', () => {
+  test.each(STUCK)('from %s on', async (command, written) => {
+    let stuck = false
+    let refused = 0
+    const { unit, r } = await stops((soft, rig) => {
+      const next = rig.world.cable.next
+      rig.world.cable.next = async (stage, limit) => {
+        const port = await next(stage, limit)
+        const send: typeof port.send = async (data, ready) => {
+          if (!stuck) return port.send(data, ready)
+          refused += 1
+          throw new LinkLost()
+        }
+        return { ...port, send }
+      }
+      soft.faults.wrong = (job, args) => {
+        stuck ||= args.join(' ').startsWith(command)
+        return job
+      }
+    }, 'E_LINK', 'retry')
+    expect(unit.commands.at(-1)?.startsWith(command)).toBe(true)
+    expect(refused).toBe(1)
+    expect(r.simple()).toMatchObject({ problem: { interrupted: written }, web: { written } })
   })
 })
 

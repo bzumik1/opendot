@@ -42,7 +42,7 @@ const passed = ({ code, lines }: Outcome, wanted: string[]): void => {
 const proof = (volume: string, bytes: number, sum: string): string => `VERIFIED ${volume} ${bytes} bytes ${sum}, upd_marker 0, corrupted 0`
 
 const write = async (run: Run, part: WorkPart, wanted: string[], work: (onLine: () => void) => Promise<Outcome>): Promise<void> => {
-  run.written = true
+  run.view.written = true
   run.view.writing = true
   run.view.work(part)
   passed(await work(() => run.view.work(part)), wanted)

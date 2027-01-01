@@ -16,12 +16,12 @@ There are two ways to use it, with one page and one plan:
 | | Simple installation | Expert mode |
 |---|---|---|
 | For | an Echo Dot 5th generation with its original software, new or used | the bench, updates of an Echo that already runs OpenDot |
-| Person does | four steps, no files, four times unplug and plug in | every single step, chooses every file |
+| Person does | four steps and no files, in the browser one backup file; unplug and plug in four times, in the browser [more often](#the-first-step-in-the-browser) | every single step, chooses every file |
 | Language | Czech and English | English |
 | Where | companion; the version [in the browser](#the-simple-installation-in-the-browser) is unfinished | companion and direct mode |
 | State | `simple.json` in the session folder, in the browser the private storage of the page | `session.json` in the session folder |
 
-The program opens in the simple installation. "Expert mode" in the header leads to the other one, as long as the simple installation has written nothing. Outside the demo, a dialog says first that this mode can write to a real Echo. Each of the two refuses a session folder of the other.
+The program opens in the simple installation. "Expert mode" in the header leads to the other one, as long as the simple installation has written nothing. In the browser this covers only the open page: after it is loaded again, the page knows about an earlier write only when the person presses Continue. Outside the demo, a dialog says first that this mode can write to a real Echo. Each of the two refuses a session folder of the other.
 
 **The simple installation is switched off for real Echos.** It installs only a release that is signed by a key in `releaseKeys` of `web-flasher/shared/plan.json`, and that list is empty. The page then says that there is no official release yet, and no action touches USB, serial or the network. [What must be shown first](#before-a-release-key-is-added) comes before any key. The [demo](#demo) shows the whole way.
 
@@ -55,6 +55,8 @@ The program contains no BootROM exploit, no secure boot bypass, no vendor downlo
 - the USB window that the BL2 of the factory opens for a moment at power-on (`0e8d:2000`), to load our own U-Boot into the memory of the Echo ([the loader](#the-bl2-usb-loader)),
 - fastboot of that U-Boot (`18d1:4ee0`),
 - the serial console of our own flasher (`0525:a4a7`).
+
+The simple installation in the browser expects two programs of our own in place of the last two, a loader in the memory of the Echo (`1209:0001`) and an installer system (`1209:0002`). [They are not in this repository yet](#the-simple-installation-in-the-browser).
 
 What is shown and what is not, in the terms of [mainline U-Boot](mainline-uboot.md):
 
@@ -104,9 +106,20 @@ The page goes through the whole installation over Web Serial: first contact, two
 
 What it has not got yet:
 
-- **Going on after an interruption.** A lost cable, a missed start or a closed tab stops the installation. Nothing more is sent to the Echo.
+- **The programs on the side of the Echo.** The page sends a loader into the memory of the Echo and talks to it and to an installer system. Here only the page, its plan and stand-ins for the tests know these two programs. With what this repository builds, the page cannot finish an installation on a real Echo.
+- **Going on after an interruption.** A lost cable, a closed tab or a missed start after the first one ends the installation. Nothing more is sent to the Echo. The last screen says whether the page had begun to write. If it had not, the person can start from the beginning, with a new backup. If it had, this version leads nowhere: the person keeps the cables and the backup file as they are.
 - **The way back.** The page cannot write the backup back to the Echo yet.
-- **The gaps of the companion.** A damaged volume header in the backup and a start of the original software that nobody saw stay unnoticed here too.
+- **A second Echo in the same browser.** The page keeps one note of an installation that wrote to an Echo, also after it was finished. With that note it starts no other installation in the same browser profile.
+- **Damaged volume header.** A damaged volume header in the backup stays unnoticed, as in the companion.
+- **Unseen start.** A start of the original software that nobody saw stays unnoticed, as in the companion. In Chrome it is an ordinary thing: while the browser's list of devices is open, the page has no time limit and does not see that the short window passed and the original software started. When the person then plugs the Echo in again and picks it, the page goes on. Before the first write it still compares the seven saved volumes, but not the other parts of the flash.
+- **Late port.** After a start the page looks 5 seconds for the port of the loader, 15 for the installer system and 30 for OpenDot. Then it asks for a permission, and it does not notice that an allowed port appeared after all. After the system was written, such a stop leaves the Echo half installed.
+- **Report of another Echo.** In the last step the page judges the report before it compares the network address in it. The report of another Echo with OpenDot can then look like a damaged installation, and the page gives the wrong advice.
+- **One damaged report.** The page does not ask again when a report arrives damaged. It stops, although the installation may be fine.
+- **Stalled download.** The download of a release has no time limit.
+- **Two Echos on one computer.** If the browser knows two connected devices with the same USB number, the page takes one of them and does not stop. The comparison with the backup stops it before it writes to another Echo.
+- **Test numbers for USB.** `1209:0001` and `1209:0002` are numbers for tests. Only a unit test refuses them together with a release key; the build does not.
+
+The order differs from the companion, because the settings of the new system are part of the one backup file: the page asks for the Wi-Fi first, then reads the Echo twice and saves the file. Choosing the saved file is the last consent; when it matches, the installation begins.
 
 It has run only against a simulated Echo, never with a real one. [These conditions](#before-the-page-gets-a-public-address) come before a public address.
 
@@ -119,9 +132,13 @@ BL2 shows its port (`0e8d:2000`) only for a moment after power-on, 0.57 to 0.80 
 | | Chrome, Edge (main way) | Firefox 151 or newer |
 |---|---|---|
 | The person | reads what to do with the mouse, opens the browser's window, plugs in, keeps clicking where the line will appear, moves the mouse a little while doing so, and presses Enter when the line is there | plugs in when the page says NOW and allows it without hurry; one more power cycle follows |
-| Window closed too early | Enter opens it again, no new power cycle | – |
-| Too late | nothing is sent until the person asks for the next try; after three misses the page also names Firefox, with the reason | the person asks for the next try |
+| Window closed too early, first start | Enter opens it again, no new power cycle | – |
+| Too late, first start | nothing is sent until the person asks for the next try; after three misses the page also names Firefox, with the reason | the person asks for the next try |
 | Next power cycles | no click if the Echo reports a USB serial number that stays the same, or on Windows as long as the device instance stays the same; otherwise the same again | no click while the page stays open and the port keeps its name |
+
+**Only the first start can be repeated.** From the end of the backup on, a start that the page did not see could have changed the Echo. So every later start has one try: a closed window, a late click or an Echo that does not appear ends the installation, and the page says so before the person plugs in.
+
+The number of power cycles is four when the browser may use the port of the Echo again without asking, five when it asks at each start, and one more for every miss at the first start. After the installation the browser may also ask for the running OpenDot more than once.
 
 If the page waits for a known Echo twice in vain, it forgets the permission and asks again.
 
@@ -196,7 +213,7 @@ Open **System Settings**, **General**, **Device Management**, choose the profile
 - The test file had a limit of 2 hours. macOS deleted it by itself: it disappeared from the list of profiles and from the Chrome policies on that Mac. This was one file on one Mac.
 - The smallest margin was 0.14 s: a greeting complete after 0.63 s, against the 0.76 s for which the port stayed at least when nothing answered it.
 - The greeting is four bytes and carries no image. What BL2 does afterwards is described in [mainline U-Boot](mainline-uboot.md#37-phase-1-usb-build-as-implemented).
-- The page must call `navigator.serial.getPorts()` once before it asks for the plug. Chrome reports a new port only to a page that has done so; an earlier test page without that call missed a start.
+- The page must call `navigator.serial.getPorts()` once before it asks for the plug. Chrome reports a new port only to a page that has done so; an earlier test page without that call missed a start. The page of this repository makes the call as soon as it shows the first step.
 - As soon as a page has sent the first byte, it must not say that nothing happened or that the original system starts again. The person has to unplug the power, wait 10 seconds and plug it in again.
 
 #### What was not verified
@@ -430,7 +447,7 @@ The demo shows the steps and the texts. It proves nothing about a real Echo, and
 
 Phones are not supported in either mode. On macOS all suites below have run, with the simulator in place of the Echo; the USB, serial and Bluetooth parts have not met a device there. The first use of Bluetooth makes macOS ask for a permission for the terminal program that started the companion.
 
-The simple installation needs the companion. It puts the Wi-Fi profile into the settings of the Echo over USB and does not use Bluetooth; the companion refuses Bluetooth while the simple page is shown. The released image does not start the [Improv service](improv-ble.md) yet, so the Wi-Fi step of the expert mode is optional and says so. The check of the start uses the system `ssh` over the home network and has not met an Echo.
+The simple installation puts the Wi-Fi profile into the settings of the Echo over USB and does not use Bluetooth; the companion refuses Bluetooth while the simple page is shown. The released image does not start the [Improv service](improv-ble.md) yet, so the Wi-Fi step of the expert mode is optional and says so. The check of the start uses the system `ssh` over the home network and has not met an Echo.
 
 ## The plan
 

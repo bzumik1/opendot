@@ -37,7 +37,6 @@ export class Run {
   readonly loaders = new Set<string>()
   readonly starts: string[] = []
   readonly held: Held = {}
-  written = false
   press: (() => void) | null = null
   console: Console | null = null
   private wire: Wire | null = null

@@ -6,9 +6,9 @@ import { errorOf } from '../format'
 import { useLang } from '../lang'
 import { Confirm, ExpertConfirm } from './dialog'
 import { Card, Details, Frame, type HelpAt, type Pill } from './frame'
-import { beatOf, movesFocus, useView } from './contact'
+import { movesFocus, sayOf, useView, wayOf } from './contact'
 import { DEMO_WIFI } from './form'
-import { announced, codeKey, FAULTS, outcome, usesSerial, wayBack, WEB_QUESTIONS } from './keys'
+import { announced, FAULTS, helpAt, outcome, refusedKey, usesSerial, wayBack, WEB_QUESTIONS } from './keys'
 import { Screens } from './screens'
 
 const SPEEDS = [1, 10, 60]
@@ -82,7 +82,7 @@ export const SimpleSession = (props: { client: Client; snap: Snapshot; simple: S
   const [typed, setTyped] = useState<{ nonce: string; ssid: string } | null>(null)
   const shown = useRef(where)
   const help = opened && (!interrupting || opened.where === where) ? opened.at : null
-  const setHelp = (at: HelpAt): void => setOpened(at === null ? null : { at, where })
+  const setHelp = (at: HelpAt): void => setOpened(at === null ? null : { at: at === 'all' ? helpAt(simple) : at, where })
   const ssid = typed?.nonce === snap.nonce ? typed.ssid : snap.demo ? DEMO_WIFI.ssid : ''
 
   const now = (): string => {
@@ -128,12 +128,14 @@ export const SimpleSession = (props: { client: Client; snap: Snapshot; simple: S
   }, [where])
 
   const writing = simple.work?.writing === true && lost === null
+  const unfinished = simple.web?.written === true && simple.screen !== 'stopped' && (simple.screen !== 'done' || outcome(simple.result) === 'waiting')
+  const guarded = writing || unfinished
   useEffect(() => {
-    if (!writing) return undefined
+    if (!guarded) return undefined
     const guard = (event: BeforeUnloadEvent): void => event.preventDefault()
     window.addEventListener('beforeunload', guard)
     return () => window.removeEventListener('beforeunload', guard)
-  }, [writing])
+  }, [guarded])
 
   const language = useRef(code)
   useEffect(() => {
@@ -145,7 +147,7 @@ export const SimpleSession = (props: { client: Client; snap: Snapshot; simple: S
   const connected = snap.link !== 'none' || simple.plug?.phase === 'found' || (contact?.phase === 'sending' && contact.done > 0)
   const pill: Pill | null = lost ? 'lost' : snap.demo ? 'demo' : !usesSerial(simple) ? null : connected ? 'connected' : 'waiting'
   const calm = !writing && !lost && simple.screen !== 'working' && simple.screen !== 'plug'
-  const mayLeave = calm && !simple.canRestore && simple.screen !== 'restored'
+  const mayLeave = calm && !simple.canRestore && simple.screen !== 'restored' && simple.web?.written !== true
   const mayRestore = calm && simple.canRestore && !wayBack(simple)
   const checking = simple.screen === 'done' && outcome(simple.result) === 'waiting'
   const busy = flight.current?.turn === turn
@@ -169,13 +171,13 @@ export const SimpleSession = (props: { client: Client; snap: Snapshot; simple: S
       help={help}
       setHelp={setHelp}
       questions={simple.web === undefined ? undefined : WEB_QUESTIONS}
-      says={lost ? '' : contact?.phase === 'count' ? beatOf(contact, t) : announced(simple).map((key) => t(key)).join(' ')}
+      says={lost ? '' : contact ? sayOf(contact, wayOf(machine), t) : announced(simple).map((key) => t(key)).join(' ')}
     >
       {simple.resumed && !lost ? <p class="banner">{t('resumed')}</p> : null}
       {wrong !== null && !lost ? (
         <div class="banner error" role="alert">
           <p>
-            {t('error.action')} {t(codeKey(wrong))}
+            {t('error.action')} {t(refusedKey(wrong, simple))}
           </p>
         </div>
       ) : null}

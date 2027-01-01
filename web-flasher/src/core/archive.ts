@@ -60,12 +60,11 @@ Tento soubor je záloha vašeho Echo z doby před instalací OpenDot.
 Nikomu ho neposílejte a nikam ho nenahrávejte. Je v něm i heslo k vaší Wi-Fi,
 sériové číslo a adresy vašeho Echo a klíče nového systému.
 
-Jak se vrátit k původnímu systému:
-1. Otevřete stránku instalátoru OpenDot.
-2. Zvolte „Mám zálohu“ a vyberte tento soubor.
-3. Postupujte podle pokynů na stránce.
+Bez tohoto souboru se k původnímu systému vrátit nedá, proto si ho nechte.
+Stránka instalátoru OpenDot, která ho vytvořila, ho ale do Echa zatím vrátit neumí.
+Jestli to umí její novější verze, zjistíte na stránce instalátoru.
 
-Soubor neupravujte. Nechte si ho, dokud Echo nebude nějakou dobu spolehlivě fungovat.
+Soubor neupravujte.
 I bez stránky ho rozbalíte příkazem tar -xf, za který napíšete jméno tohoto souboru.
 Rozbalené soubory pak zkontroluje příkaz shasum -a 256 -c SHA256SUMS spuštěný ve složce,
 do které se rozbalily.
@@ -77,12 +76,11 @@ This file is the backup of your Echo from before OpenDot was installed.
 Do not send it to anybody and do not upload it anywhere. It also holds the password
 of your Wi-Fi, the serial number and addresses of your Echo and the keys of the new system.
 
-How to return to the original system:
-1. Open the page of the OpenDot installer.
-2. Choose "I have a backup" and pick this file.
-3. Follow the instructions on the page.
+Without this file there is no way back to the original system, so keep it.
+The page of the OpenDot installer that made it cannot write it back to the Echo yet.
+Whether a newer version of the page can, you will find on the page of the installer.
 
-Do not change the file. Keep it until the Echo has worked well for some time.
+Do not change the file.
 Without the page, unpack it with tar -xf followed by the name of this file.
 Then check the files with shasum -a 256 -c SHA256SUMS, run in the folder they were unpacked to.
 `

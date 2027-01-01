@@ -38,12 +38,12 @@ const person = (page: Page, hands: Plugged, t: Texts, folder: string, allowed: '
     [t.web.pick.title]: () => choose(t.web.pick.button, echo.plug),
     [t.web.plug.title]: async () => echo.plug(),
     [t.allow.title]: () => choose(t.allow.button),
-    [t.backup.title]: () => press(t.backup.button),
-    [t.install.title]: async () => {
+    [t.backup.title]: () => press(t.web.backup.button),
+    [t.web.form.title]: async () => {
       await page.getByLabel(t.install.ssid, { exact: true }).fill('Test network')
       await page.getByLabel(t.install.password, { exact: true }).fill('test password')
-      await press(t.install.button)
-      await press(t.install.dialog.confirm)
+      await press(t.web.form.button)
+      await press(t.web.form.dialog.confirm)
     },
     [t.save.title]: async () => {
       const download = page.waitForEvent('download')
@@ -66,7 +66,7 @@ const install = async (page: Page, hands: Plugged, t: Texts, folder: string, all
     if (title === titles.at(-1)) continue
     titles.push(title)
     if (title === t.done.started.title) return titles
-    if ([t.stopped.title, t.web.missed.title, t.stopped.unconfirmed.title, t.done.unchecked.title, t.done.unverified.title].includes(title)) {
+    if ([t.ended.title, t.web.missed.title, t.stopped.unconfirmed.title, t.done.unchecked.title, t.done.unverified.title].includes(title)) {
       const details = await page.locator('details.technical pre').textContent()
       throw new Error(`the page stopped after ${JSON.stringify(titles)}: ${details}\n${JSON.stringify(hands.echo.seen())}`)
     }

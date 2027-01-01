@@ -71,10 +71,11 @@ describe('before the first contact', () => {
     expect(r.world.log).toEqual([])
   })
 
-  test.each(['writing', 'written'] as const)('an earlier installation with the note %s is not started again', async (note) => {
+  test.each([['writing', 'E_SESSION'], ['written', 'E_INSTALLED']] as const)('an earlier installation with the note %s is not started again', async (note, code) => {
     const r = rigWith({ note })
-    expect(await codeOf(r.act(CHECK))).toBe('E_SESSION')
-    expect(r.simple().screen).toBe('check')
+    expect(await codeOf(r.act(CHECK))).toBe(code)
+    expect(r.simple()).toMatchObject({ screen: 'stopped', problem: { code }, web: { written: true } })
+    expect(await codeOf(r.act(CHECK))).toBe('E_STATE')
     expect(r.world.log).toEqual([])
   })
 })

@@ -4,7 +4,7 @@ import { nonce } from '../bytes'
 import { overall, stageOf, type Phase, type Resting } from './phases'
 
 const DETAILS = 100
-const NO_WEB: WebPart = { contact: null, allow: null, file: null }
+const NO_WEB: WebPart = { contact: null, allow: null, file: null, written: false }
 
 const SCREENS: Record<Resting, Screen> = { check: 'check', backup: 'backup', form: 'install', second: 'second', done: 'done' }
 
@@ -30,6 +30,7 @@ export class View {
   snapshot: Snapshot = emptySnapshot()
   phase: Phase = 'check'
   writing = false
+  written = false
   file: 'save' | 'show' = 'save'
   private bar = { stage: 0, at: 0 }
   private readonly listeners = new Set<() => void>()
@@ -60,17 +61,21 @@ export class View {
     this.show({ web: { ...(this.simple.web ?? NO_WEB), ...change } })
   }
 
+  private blank(): WebPart {
+    return { ...NO_WEB, written: this.written }
+  }
+
   detail(line: string): void {
     this.show({ details: [...this.simple.details, line].slice(-DETAILS) })
   }
 
   rest(phase: Resting, problem: Simple['problem'] = null): void {
     const file = phase === 'second' ? this.file : null
-    this.show({ screen: SCREENS[phase], plug: null, work: null, problem, web: { ...NO_WEB, file } })
+    this.show({ screen: SCREENS[phase], plug: null, work: null, problem, web: { ...this.blank(), file } })
   }
 
   plug(plug: NonNullable<Simple['plug']>, contact: Contact | null = null): void {
-    this.show({ screen: 'plug', plug, work: null, problem: null, web: { ...NO_WEB, contact } })
+    this.show({ screen: 'plug', plug, work: null, problem: null, web: { ...this.blank(), contact } })
   }
 
   work(part: WorkPart, done = 0, total = 0): void {
@@ -80,11 +85,11 @@ export class View {
     this.show({
       screen: 'working', plug: null, problem: null,
       work: { part, done, total, overall: at, writing: this.writing },
-      web: { ...(this.simple.web ?? NO_WEB), contact: null, file: null },
+      web: { ...(this.simple.web ?? NO_WEB), contact: null, file: null, written: this.written },
     })
   }
 
   stopped(problem: NonNullable<Simple['problem']>): void {
-    this.show({ screen: 'stopped', plug: null, work: null, web: NO_WEB, problem })
+    this.show({ screen: 'stopped', plug: null, work: null, web: this.blank(), problem })
   }
 }

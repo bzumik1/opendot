@@ -38,6 +38,7 @@ export const webSerial = (serial: Serial): Hands<SerialPort> => {
         listener(port)
       }
       serial.addEventListener('connect', onConnect)
+      void serial.getPorts().catch(() => {})
       return () => serial.removeEventListener('connect', onConnect)
     },
     open: (port) => openPort(serial, port),

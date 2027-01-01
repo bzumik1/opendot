@@ -23,7 +23,7 @@ export class Console {
     this.port = port
     this.clock = clock
     port.onData((data) => {
-      this.heard = (this.heard + String.fromCharCode(...data)).slice(-KEPT)
+      this.heard = (this.heard + Array.from(data, (byte) => String.fromCharCode(byte)).join('')).slice(-KEPT)
       this.wake()
     })
     port.onLost(() => {
