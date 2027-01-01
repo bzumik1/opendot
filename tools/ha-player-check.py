@@ -280,7 +280,8 @@ async def failures(bench, private):
         check(bench.agent.process.process.poll() is None, f"{name}: the agent is alive")
         mark = await bench.go("finite-1", f"after {name}")
         await bench.agent.line(r"media: ended \(finished\)", mark, 10)
-    mark, began = bench.agent.mark, time.monotonic()
+    await until(lambda: client.states[-1].state == IDLE, "before stall: idle", 10)
+    seen, mark, began = len(client.states), bench.agent.mark, time.monotonic()
     bench.play("stall")
     if private:
         await bench.agent.line(r"media: ended \(failed", mark, 40)
@@ -292,6 +293,8 @@ async def failures(bench, private):
     asked = len(bench.source.seen("stall"))
     check(asked == (1 if private else 2), f"stall: {asked} requests")
     await until(lambda: client.states[-1].state == IDLE, "stall: idle", 10)
+    states = [state.state for state in client.states[seen:]]
+    check(len(states) > 1 and set(states[:-1]) == {PLAYING}, f"stall: the state stays playing until the end ({states})")
     mark = await bench.go("finite-1", "after stall")
     await bench.agent.line(r"media: ended \(finished\)", mark, 10)
 

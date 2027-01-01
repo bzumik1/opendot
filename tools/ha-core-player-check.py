@@ -439,6 +439,7 @@ async def failures(rig):
         check(line.endswith("after 2.00 s"), f"after {name}: the next item plays whole ({line})")
         await until(lambda: player.state == "idle", f"after {name}: idle", 10)
     mark, began = agent.mark(), time.monotonic()
+    player.states = []
     await rig.ma("stall")
     await agent.wait_for(mark, "media: the source went silent, asking again", 40)
     say(f"   stall: asked again {time.monotonic() - began:.1f} s after the command")
@@ -446,6 +447,7 @@ async def failures(rig):
     check(line.endswith("after 2.00 s"), f"stall: the item goes on where the source went silent ({line})")
     check(len(rig.source.seen("stall")) == 2, "stall: the source was asked twice")
     await until(lambda: player.state == "idle", "stall: idle", 10)
+    check(len(player.states) > 1 and set(player.states[:-1]) == {"playing"}, f"stall: the state stays playing until the end ({player.states})")
     check(agent.process.process.poll() is None, "stall: the agent is alive")
     await rig.begin("finite-2", "after stall")
     await until(lambda: player.state == "idle", "after stall: idle", 10)

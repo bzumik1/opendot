@@ -251,7 +251,7 @@ ip route replace local 10.77.0.1 dev lo src 10.77.0.2 table local
 python -B tools/ha-player-check.py AGENT --port 16274 --media-address 10.77.0.1"
 ```
 
-**`ha-core-check.sh … player`** runs the same flow through a real Home Assistant Core 2026.12.2 in a container with `--network none`: its own actions, its entity state and its ffmpeg proxy, and `bypass_proxy` with a simulated Music Assistant stream. There Home Assistant and the source share the container's loopback, so `--media-source` is not part of it.
+**`ha-core-check.sh … player`** runs the same flow through a real Home Assistant Core 2026.12.2 in a container with `--network none`: its own actions, its entity state and its ffmpeg proxy, and `bypass_proxy` with a simulated Music Assistant stream. There Home Assistant and the source share the container's loopback, so `--media-source` is not part of it. `ha-core-check.sh … player-client` runs `ha-player-check.py` in the same container without Home Assistant. The `player` job in `voice-input.yml` runs both; the run with `--media-source` remains manual.
 
 ### Results
 

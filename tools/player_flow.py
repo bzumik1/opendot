@@ -81,7 +81,6 @@ class Flow:
         self.connections = []
         self.requests = []
         self.runner = None
-        self.stalls = 0
 
     @property
     def base(self):
@@ -120,7 +119,7 @@ class Flow:
             return web.Response(status=302, headers={"Location": self.url("mono")})
         connection = Connection(name)
         self.connections.append(connection)
-        if kind == "stall" and self.stalls:
+        if kind == "stall" and len(self.seen(name)) > 1:
             kind = "finite"
         try:
             if kind == "mp3":
@@ -145,7 +144,6 @@ class Flow:
                 await response.prepare(request)
                 await response.write(header(1))
                 await response.write(tone(0, SLOT_SAMPLES, 1, NORMAL))
-                self.stalls += 1
                 while request.transport is not None and not request.transport.is_closing():
                     await asyncio.sleep(0.1)
                 return response
