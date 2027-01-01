@@ -82,6 +82,18 @@ for mode in with without; do
 	refused "no kernel, $mode" "is missing" slot_guard "$mode" "$work/none"
 done
 
+cat > "$work/calls" <<'CALLS'
+sh "$BOARD_DIR/check-cmdline.sh" "$cmdline" "$IMAGE_OUT"
+sh "$BOARD_DIR/check-slot-guard.sh" with "$IMAGE_OUT"
+	sh "$BOARD_DIR/check-cmdline.sh" "$cmdline" "$IMAGE_OUT" "$INSTALLER_OUT"
+	sh "$BOARD_DIR/check-slot-guard.sh" without "$INSTALLER_OUT"
+CALLS
+post_image_checks() {
+	grep -E 'check-(cmdline|slot-guard)' "$board/post-image.sh" | diff "$work/calls" - &&
+		grep -qx 'set -eu' "$board/post-image.sh"
+}
+accepted "post-image.sh with its checks of both kernels" post_image_checks
+
 linux=$work/linux
 copy=$work/copy
 mkdir -p "$linux/usr" "$linux/arch/arm64/boot"

@@ -13,12 +13,20 @@ expect() {
 	want=$2
 	shift 2
 	count=$((count + 1))
+	code=0
 	out=$(printf 'include %s/Makefile\n.PHONY: show\nshow:\n\t@echo objects $(sort $(obj-y))\n' "$board" |
-		env -i PATH="$PATH" make -s --no-print-directory -f - show "$@" 2>&1) || true
+		env -i PATH="$PATH" make -s --no-print-directory -f - show "$@" 2>&1) || code=$?
 	case $out in
 	*"$want"*) ;;
 	*)
 		echo "test_board_makefile: $name: no '$want' in: $out" >&2
+		exit 1
+		;;
+	esac
+	case $want,$code in
+	objects*,0 | [!o]*,[1-9]*) ;;
+	*)
+		echo "test_board_makefile: $name: make ended with $code: $out" >&2
 		exit 1
 		;;
 	esac
