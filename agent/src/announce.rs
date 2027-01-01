@@ -29,6 +29,7 @@ pub use deck::{Desk, Pace};
 
 const MAX_WORKERS: usize = 2;
 const REAP_STEP: Duration = Duration::from_millis(2);
+const LEAD_IN: Duration = Duration::from_secs(5);
 const STOPPING: &str = "the agent is stopping";
 const CHIME_BLOCK: usize = 1920;
 const CHIME_PIECE: usize = CHIME_BLOCK / 4;
@@ -1041,20 +1042,40 @@ impl Task {
             *pending = true;
             self.stream(shared, sink, report, opened)?;
         }
-        for target in targets {
+        while let Some(target) = targets.next() {
             if self.job.cancelled() {
                 return Ok(());
             }
-            let opened = if *pending {
-                self.drained(shared, sink, report, target, pending)?
-            } else {
-                shared.drained(self.job.id);
-                self.open(report, target)?
-            };
-            *pending = true;
-            self.stream(shared, sink, report, opened)?;
+            let before = !targets.as_slice().is_empty();
+            let played = self.sounded(shared, sink, report, target, pending, before);
+            match played {
+                Err(reason) if before && !self.job.cancelled() && reason != output_failed() => {
+                    eprintln!("announce: the sound before the message failed: {reason}");
+                }
+                played => played?,
+            }
         }
         Ok(())
+    }
+
+    fn sounded(
+        &self,
+        shared: &Shared,
+        sink: &mut (dyn Sink + Send),
+        report: &mut Report,
+        target: &Target,
+        pending: &mut bool,
+        before: bool,
+    ) -> Result<(), String> {
+        let opened = if *pending {
+            self.drained(shared, sink, report, target, pending)?
+        } else {
+            shared.drained(self.job.id);
+            let limit = if before { LEAD_IN } else { Duration::MAX };
+            self.open_within(report, target, limit)?
+        };
+        *pending = true;
+        self.stream(shared, sink, report, opened)
     }
 
     fn synthesized(
@@ -1221,8 +1242,17 @@ impl Task {
     }
 
     fn open(&self, report: &mut Report, target: &Target) -> Result<Opened, String> {
+        self.open_within(report, target, Duration::MAX)
+    }
+
+    fn open_within(
+        &self,
+        report: &mut Report,
+        target: &Target,
+        limit: Duration,
+    ) -> Result<Opened, String> {
         let cancel = Arc::clone(&self.job.fetch);
-        let late = Instant::now() + self.limits.response;
+        let late = Instant::now() + self.limits.response.min(limit);
         let mut body = http_source::fetch(
             &target.origin,
             &target.path,
@@ -1316,7 +1346,7 @@ pub(crate) mod tests {
             fnv1_hash,
             tests::{KEY, NoiseClient, noise_config, start},
         },
-        http_source::tests::{origin, quick, read_request, serve},
+        http_source::tests::{origin, quick, read_request, serve, serve_within},
         output::{self, Level},
         speech::Ticket,
         wav::{
@@ -1462,6 +1492,8 @@ pub(crate) mod tests {
             preroll: Duration::from_millis(30),
             lifetime: Duration::from_secs(3600),
             rejoin: Duration::ZERO,
+            listened: Duration::from_millis(200),
+            revive: Duration::ZERO,
         }
     }
 
@@ -3391,6 +3423,130 @@ pub(crate) mod tests {
         assert_eq!(log.events(), FIRST);
         assert_eq!(log.count("drain"), 1);
         assert_eq!(log.count("discard"), 0);
+    }
+
+    #[test]
+    fn a_message_plays_without_the_sound_before_it_when_that_sound_fails() {
+        let broken: [(&str, &[&[u8]]); 5] = [
+            ("an error", &[b"HTTP/1.1 404 Not Found\r\n\r\n"]),
+            ("closed without an answer", &[]),
+            ("an empty body", &[b"HTTP/1.1 200 OK\r\n\r\n"]),
+            (
+                "no sound",
+                &[b"HTTP/1.1 200 OK\r\n\r\n", b"these are words"],
+            ),
+            (
+                "a header alone",
+                &[b"HTTP/1.1 200 OK\r\n\r\n", &header(48_000, 1, None)],
+            ),
+        ];
+        for (name, answer) in broken {
+            let answer = answer.concat();
+            let first = serve(move |mut s| drop(s.write_all(&answer)));
+            let second = wav(pcm(960));
+            let log = Arc::new(Log::default());
+            let player = logged_player(&[first.addr, second.addr], Logged::new(&log, 0, 0));
+            let ticket = ticket();
+            let urls = [&*url(first.addr), &*url(second.addr)];
+            player
+                .speak(&urls, Order::now(), ticket.completion())
+                .unwrap();
+            assert!(played(&ticket), "{name}");
+            let report = settle(&player);
+            assert_eq!(report.outcome, Outcome::Finished, "{name}");
+            assert_eq!(report.frames, 480, "{name}");
+            assert_eq!(log.events(), FIRST, "{name}");
+            assert!(player.healthy(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_message_plays_after_a_sound_that_broke_off() {
+        let first = serve(|mut s| {
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 90000\r\n\r\n");
+            let _ = s.write_all(&header(48_000, 1, Some(80_000)));
+            let _ = s.write_all(&pcm(BLOCK_BYTES));
+        });
+        let second = wav(pcm(960));
+        let log = Arc::new(Log::default());
+        let player = logged_player(&[first.addr, second.addr], Logged::new(&log, 0, 0));
+        let ticket = ticket();
+        let urls = [&*url(first.addr), &*url(second.addr)];
+        player
+            .speak(&urls, Order::now(), ticket.completion())
+            .unwrap();
+        assert!(played(&ticket));
+        let report = settle(&player);
+        assert_eq!(report.outcome, Outcome::Finished);
+        assert_eq!(report.frames, (BLOCK_BYTES / 2 + 480) as u64);
+        assert_eq!(log.events(), TWICE);
+    }
+
+    #[test]
+    fn a_message_waits_only_shortly_for_a_silent_sound_before_it() {
+        let (first, asked, finish) = silent();
+        let second = serve_within(Duration::from_secs(10), |mut s| {
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+            let _ = s.write_all(&header(48_000, 1, None));
+            let _ = s.write_all(&pcm(960));
+        });
+        let log = Arc::new(Log::default());
+        let sink = Logged::new(&log, 0, 0);
+        let player = patient_player(&[first.addr, second.addr], sink, patient());
+        let ticket = ticket();
+        let urls = [&*url(first.addr), &*url(second.addr)];
+        let started = Instant::now();
+        player
+            .speak(&urls, Order::now(), ticket.completion())
+            .unwrap();
+        asked.recv_timeout(Duration::from_secs(3)).unwrap();
+        thread::sleep(LEAD_IN.saturating_sub(started.elapsed()));
+        assert!(played(&ticket));
+        assert!(started.elapsed() < LEAD_IN + Duration::from_secs(2));
+        assert_eq!(settle(&player).outcome, Outcome::Finished);
+        assert_eq!(log.events(), FIRST);
+        drop(finish);
+    }
+
+    #[test]
+    fn a_stop_during_a_silent_sound_plays_no_message() {
+        let (first, asked, finish) = silent();
+        let (idle, second) = idle_origin();
+        let log = Arc::new(Log::default());
+        let sink = Logged::new(&log, 0, 0);
+        let player = patient_player(&[first.addr, second], sink, patient());
+        let ticket = ticket();
+        let urls = [&*url(first.addr), &*url(second)];
+        let id = player
+            .speak(&urls, Order::now(), ticket.completion())
+            .unwrap();
+        asked.recv_timeout(Duration::from_secs(3)).unwrap();
+        player.hush(id);
+        assert!(!played(&ticket));
+        assert_eq!(settle(&player).outcome, Outcome::Stopped);
+        assert!(unvisited(&idle));
+        assert_eq!(log.count("begin"), 0);
+        drop(finish);
+    }
+
+    #[test]
+    fn an_output_that_fails_in_the_sound_plays_no_message() {
+        let first = wav(pcm(960));
+        let (idle, second) = idle_origin();
+        let log = Arc::new(Log::default());
+        let gate = Arc::new(Gate::default());
+        gate.release();
+        let sink = Brittle::new(&log, Fault::Write, &gate);
+        let player = logged_player(&[first.addr, second], sink);
+        let ticket = ticket();
+        let urls = [&*url(first.addr), &*url(second)];
+        player
+            .speak(&urls, Order::now(), ticket.completion())
+            .unwrap();
+        assert!(!played(&ticket));
+        assert_eq!(settle(&player).outcome, Outcome::Failed(output_failed()));
+        assert!(unvisited(&idle));
+        assert!(!player.healthy());
     }
 
     #[test]

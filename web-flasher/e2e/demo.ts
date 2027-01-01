@@ -227,6 +227,7 @@ test('a dropped folder clears the release before it is read, also when it cannot
     await press(page, 'Use the sample files of the demo')
     await expect(page.getByText('2 whole builds')).toBeVisible()
     await press(page, 'Copy them into the fields')
+    await expect(page.getByLabel('SHA-256 of the U-Boot file for copy A', { exact: true })).not.toHaveValue('')
     await expect(page.getByText('This is the file you chose.')).toHaveCount(2)
     await tick(page)
     await expect(page.getByRole('button', { name: 'Check the release', exact: true })).toBeEnabled()
@@ -254,6 +255,47 @@ test('a dropped folder clears the release before it is read, also when it cannot
   await expect(page.getByLabel('Choose the release folder', { exact: true })).toBeEnabled()
   await expect(page.getByRole('button', { name: 'Check the release', exact: true })).toBeDisabled()
   await ready()
+})
+
+const hold = (page: Page): Promise<void> =>
+  page.evaluate(() => {
+    const { send } = WebSocket.prototype
+    WebSocket.prototype.send = function (data) {
+      WebSocket.prototype.send = send
+      const read = this.onmessage
+      const kept: MessageEvent[] = []
+      this.onmessage = (event) => kept.push(event)
+      Object.assign(window, {
+        give: () => {
+          this.onmessage = read
+          for (const event of kept) read?.call(this, event)
+        },
+      })
+      send.call(this, data)
+    }
+  })
+
+const waits = async (page: Page, name: string, label: string): Promise<void> => {
+  const copy = page.getByRole('button', { name, exact: true })
+  const field = page.getByLabel(label, { exact: true })
+  for (const load of ['first', 'again']) {
+    await field.fill('')
+    await hold(page)
+    await press(page, 'Use the sample files of the demo')
+    await expect(page.locator('.content[aria-busy="true"]')).toBeVisible()
+    await expect(copy, load).toBeDisabled()
+    await page.evaluate(() => (window as unknown as { give: () => void }).give())
+    await copy.click()
+    await expect(field, load).not.toHaveValue('')
+  }
+}
+
+test('the values of the demo cannot be copied while its sample files are read', async ({ demo }) => {
+  const { page } = demo
+  await go(demo, (heading) => heading === 'Choose the release')
+  await waits(page, 'Copy them into the fields', 'SHA-256 of the U-Boot file for copy A')
+  await go(demo, async (heading) => heading === 'Keys for this Echo' && (await has(page, 'Copy it into the field')))
+  await waits(page, 'Copy it into the field', 'Wi-Fi address of the Echo')
 })
 
 test('a second Ctrl-C ends the program at once while the Echo works', async ({ demo }) => {

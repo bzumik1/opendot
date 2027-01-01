@@ -83,7 +83,8 @@ export const DemoAnswer = (props: { onAnswer: (text: string) => void }): JSX.Ele
 }
 
 export const DemoPublished = (props: { onFill: (a: string, b: string) => void }): JSX.Element | null => {
-  const { demo } = useApp().snap
+  const { snap, busy } = useApp()
+  const { demo } = snap
   if (!demo) return null
   const { a, b } = demo.published
   return (
@@ -91,20 +92,21 @@ export const DemoPublished = (props: { onFill: (a: string, b: string) => void })
       <p>{t.demo.published}</p>
       <p class="mono small">uboot_a.fit {a}</p>
       <p class="mono small">uboot_b.fit {b}</p>
-      <Button onClick={() => props.onFill(a, b)}>{t.demo.fill}</Button>
+      <Button disabled={busy} onClick={() => props.onFill(a, b)}>{t.demo.fill}</Button>
     </div>
   )
 }
 
 export const DemoMac = (props: { onFill: (mac: string) => void }): JSX.Element | null => {
-  const { demo } = useApp().snap
+  const { snap, busy } = useApp()
+  const { demo } = snap
   if (!demo) return null
   return (
     <div class="demo-help">
       <p>
         {t.demo.mac} <span class="mono">{demo.mac}</span>.
       </p>
-      <Button onClick={() => props.onFill(demo.mac)}>{t.demo.macFill}</Button>
+      <Button disabled={busy} onClick={() => props.onFill(demo.mac)}>{t.demo.macFill}</Button>
     </div>
   )
 }
