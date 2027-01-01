@@ -163,7 +163,7 @@ One narrower check has been done, a manual address in the owner's Home Assistant
    - temporary, on an Echo that runs OpenDot without TECHO5 (the former USB bench, once the service is installed there): `tools/opendot-api-key.sh new …` on the Mac, then `… install-ram …` against the running OpenDot. Nothing is written to flash, `userdata` stays read-only, the watchdog keeps running unchanged. Way back: `ssh root@ECHO 'rm -f /etc/opendot/api.key && /etc/init.d/S60opendot-agent restart'`, or any restart of the Echo. Repeat `install-ram` after each restart for as long as the test runs;
 2. On the Echo: `grep opendot-agent /var/log/messages` shows "starting with the key" and "advertising … over mDNS on wlan0"; `netstat -ltnu` shows `0.0.0.0:6053` and `0.0.0.0:5353`.
 3. From the Mac: `dns-sd -B _esphomelib._tcp` lists `opendot-xxxxxx`, `dns-sd -L opendot-xxxxxx _esphomelib._tcp` shows port 6053 and the TXT with the `mac`, `dns-sd -G v4 opendot-xxxxxx.local` the address.
-4. In Home Assistant: the ESPHome integration shows a discovered device named `opendot-xxxxxx`; adding it asks for the encryption key (`tools/opendot-api-key.sh show …`). A wrong key is refused with Home Assistant asking again. The device page shows manufacturer OpenDot, model Echo Dot (5th Gen), and the diagnostic Uptime sensor rising every 60 s.
+4. In Home Assistant: the ESPHome integration shows a discovered device named `opendot-xxxxxx`; adding it asks for the encryption key (`tools/opendot-api-key.sh show …`). A wrong key is refused with Home Assistant asking again. The device page shows manufacturer OpenDot, model Echo Dot (5th Gen), and the diagnostic Uptime sensor, which [rises every 60 s](#how-often-uptime-is-sent) in the first ten minutes after a start of the Echo and more rarely later.
 5. Check reconnection in the isolated service and address-change tests below. After a service restart, Home Assistant should report the device unavailable and then reconnect. After an address change it can update the entry from a later announcement once the old connection has failed. Keep the physical access point and the recovery link up.
 6. Without a key: remove it, restart OpenDot: nothing on the LAN (`nc -z ECHO 6053` fails, no mDNS), Home Assistant shows the device unavailable; `ssh -L 6053:127.0.0.1:6053 root@ECHO` still reaches it in plaintext.
 
@@ -188,7 +188,7 @@ This shows one encrypted session from the Echo's Wi-Fi to the owner's Home Assis
 | `NoiseEncryptionSetKeyRequest` | ignored; the key comes only from the key file |
 | `DeviceInfoRequest` | name and friendly name, MAC address (upper case, `AA:BB:…`), manufacturer `OpenDot`, model `Echo Dot (5th Gen)`, project `opendot.agent` at the agent version; `esphome_version` is empty because this is not ESPHome firmware; `api_encryption_supported` false |
 | `ListEntitiesRequest` | one sensor (`--sensors` adds four sensors, three binary sensors and an event, `--diagnostics` four sensors and two binary sensors, `--ultrasound-presence` two binary sensors and a text sensor), then `ListEntitiesDoneResponse` |
-| `SubscribeStatesRequest` | the sensor state at once, then every 60 s |
+| `SubscribeStatesRequest` | the sensor state at once, then [more and more rarely](#how-often-uptime-is-sent) |
 | `PingRequest` | `PingResponse` |
 | `DisconnectRequest` | `DisconnectResponse`, then close |
 | voice assistant messages | ignored, and no voice feature is advertised, unless `--voice` is given ([voice-satellite.md](voice-satellite.md)) |
@@ -197,6 +197,19 @@ This shows one encrypted session from the Echo's Wi-Fi to the owner's Home Assis
 The sensor is **Uptime**: object id `uptime`, key `fnv1("uptime")` as ESPHome computes entity keys, unit `s`, device class `duration`, state class `total_increasing`, entity category diagnostic. Its value is the whole seconds of `/proc/uptime`; when that cannot be read the state is sent with `missing_state`, never as 0.
 
 Home Assistant keys a config entry on the MAC address, so the identity comes from the factory Wi-Fi address that `wlan0` carries (PR #20), and stays the same across restarts and updates. If the interface or its address is missing, `serve` exits instead of inventing one.
+
+### How often Uptime is sent
+
+The value is sent at once on every new connection. The next one follows after a tenth of the uptime just sent, but never sooner than 60 s and never later than an hour:
+
+| Uptime | Next value after |
+|---|---|
+| up to 10 minutes, or unknown | 60 s |
+| 1 hour | 6 minutes |
+| 5 hours | 30 minutes |
+| 10 hours and more | 1 hour |
+
+Every value is a new row in Home Assistant's recorder, because it always differs from the last one. A value every 60 s, as ESPHome sends it by default, makes 1,440 rows a day; this makes 24, and about 45 more in the first ten hours after a start. In exchange the number shown can be up to an hour old, so an automation that waits for an uptime can be up to an hour late. A restart is still visible at once, because it brings a new connection. The pings that keep the connection do not depend on this value.
 
 ### Sensors
 

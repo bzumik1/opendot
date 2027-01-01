@@ -122,7 +122,7 @@ opendot-agent serve … --diagnostics /sys
 
 All six are diagnostic entities. The uptime is not among them because the agent always sends it. Without `--diagnostics` nothing changes: no entity, no thread, no file opened.
 
-**How often.** The agent reads the system every 10 s and the Wi-Fi signal every 30 s. A number is sent at most once per 60 s and only when it moved by the step in the table since it was last sent. A yes/no value, and a change to or from "unknown", is sent at the next look, at most 5 s later. A quiet Echo therefore adds no rows to the recorder.
+**How often.** The agent reads the system every 10 s and the Wi-Fi signal every 30 s. A number is sent at most once per 60 s and only when it moved by the step in the table since it was last sent. A yes/no value, and a change to or from "unknown", is sent at the next look, at most 5 s later. On a quiet Echo these six therefore add no rows to the recorder. Uptime still does, [about one per hour](home-assistant.md#how-often-uptime-is-sent).
 
 **Unknown** means that there is no current value: a failed reading, a system value older than 45 s or a Wi-Fi value older than 100 s. "Unavailable" still means that the connection is gone.
 
