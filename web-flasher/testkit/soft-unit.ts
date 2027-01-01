@@ -70,7 +70,7 @@ export const softUnit = (echo: KnownEcho) => {
     const [command, first = ''] = args
     if (job.code !== 0) return job
     const lines = (list: string[]): Job => ({ code: 0, lines: list.map((line) => `${SAYS}${line}`) })
-    if (command === 'access' && first !== 'undo') {
+    if (command === 'access' && first !== 'check') {
       mac = text(state.files.get(`${first}/wlan-mac`) as Bytes).trim()
       return lines([...ACCESS.map((path) => `VERIFIED userdata/techo5-linux/${path}`), 'VERIFIED the rest of userdata unchanged'])
     }

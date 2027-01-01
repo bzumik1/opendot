@@ -312,9 +312,9 @@ export const knownSoft = (echo: KnownEcho) => {
     if (command === 'access' || command === 'baseline') {
       attached()
       confirmed()
-      if (first === 'undo') {
-        state.access = false
-        return ['VERIFIED userdata has no techo5-linux, the rest of userdata unchanged']
+      if (first === 'check') {
+        if (state.access) die('userdata already holds techo5-linux')
+        return ['VERIFIED userdata has no opendot and no techo5-linux']
       }
       if (command === 'baseline') return []
       state.access = true

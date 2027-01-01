@@ -118,6 +118,8 @@ What it has not got yet:
 - **Stalled download.** The download of a release has no time limit.
 - **Two Echos on one computer.** If the browser knows two connected devices with the same USB number, the page takes one of them and does not stop. The comparison with the backup stops it before it writes to another Echo.
 - **Test numbers for USB.** `1209:0001` and `1209:0002` are numbers for tests. Only a unit test refuses them together with a release key; the build does not.
+- **Setting in advance.** The [file for Chrome](#allow-the-echo-in-chrome-on-a-mac-in-advance) allows only the first port of the Echo. The loader and the installer system need entries of their own, with their final numbers.
+- **Tests with the real programs.** The page was not yet tried together with the real code of the loader, nor while the real installer system writes.
 
 The order differs from the companion, because the settings of the new system are part of the one backup file: the page asks for the Wi-Fi first, then reads the Echo twice and saves the file. Choosing the saved file is the last consent; when it matches, the installation begins.
 
@@ -354,7 +356,7 @@ An independent review of the hardware risk, with these results from a bench unit
 7. Three cold starts of slot B, the trial of slot A, the return to B by itself and a later cold start of B; kernel, guard, network address, SSH identity, encrypted API, microphones and speaker limits.
 8. The whole installation with its four plug cycles again, with the program as it is distributed.
 
-Known gaps. While one of them is listed here, a unit test refuses any key in `releaseKeys`; the change that closes a gap also removes its line. An empty list does not mean that the eight results above are there.
+Known gaps. While one of them is listed here, a unit test refuses any key in `releaseKeys`; the change that closes a gap also removes its line. The test reads the [gaps of the installation in the browser](#the-simple-installation-in-the-browser) in the same way. An empty list does not mean that the eight results above are there.
 
 - **Damaged volume header.** Both scans of the backup skip a block whose second UBI header is damaged, so they agree. The backup then passes although a saved volume can miss a part or hold an older one, and for `boot_*`, `system_*` and `cache` nobody is told. The same holds for a block whose first page could not be read.
 - **Unseen start.** The program does not notice every start of the original software (see "A missed start before the first write"), and then does not read the whole flash again. This is so at every planned unplugging, also after the first write.

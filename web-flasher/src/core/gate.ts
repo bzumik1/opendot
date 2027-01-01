@@ -1,7 +1,7 @@
-import { ACCESS_FILES, makeAccess, type AccessFiles } from './access'
+import { ACCESS_FILES, type AccessFiles } from './access'
 import { layout, type Entry, type Expected, type Signed } from './archive'
 import { partPath } from './backup'
-import { hex, random, sha, utf8, type Bytes } from './bytes'
+import { sha, utf8, type Bytes } from './bytes'
 import { capture, type Reading, type Sealed, type Vault } from './capture'
 import { identify, known, savedVolume, wayBack, type VerifiedBackup, type WayBack } from './identify'
 import type { Manifest } from './journal'
@@ -141,9 +141,8 @@ const MTD_LINE = 'MTD flags 0x0 for mtd0 to mtd6 and 0x400 for mtd7, no write gu
 const NO_RECORD = 'cache: no valid record, U-Boot starts slot a'
 const ORDER_HEAD = `${SAYS}factory rollback order: `
 const ORDER = `${ORDER_HEAD}system_b, boot_b, system_a, boot_a, the saved cache, uboot_b, uboot_a, userdata`
-const UNTOUCHED = 'VERIFIED userdata has no techo5-linux, the rest of userdata unchanged'
+const UNTOUCHED = 'VERIFIED userdata has no opendot and no techo5-linux'
 const IMAGES = { system_a: SYSTEM, system_b: SYSTEM, boot_a: FIT, boot_b: FIT } as const
-const PROBE = 'untouched'
 const SETTINGS = { access: 'VERIFIED the rest of userdata unchanged', provision: 'VERIFIED techo5-linux unchanged' }
 const WRITTEN = [...SAVED, ...Object.keys(SETTINGS)]
 const BEFORE_VOLUMES: Step[] = ['access', 'provision', 'baseline']
@@ -859,9 +858,11 @@ export const openGate = async ({ rules, record, vault, download, opened }: Setup
           if (phase === 'writing') throw new Stop('E_STATE', 'Writing to the Echo had begun, so its settings are not the original ones any more.')
           granted = null
           await intact(own, own.stamp)
-          const strange = await during(valid, () => makeAccess('opendot', hex(random(16))))
-          const folder = await uploaded(valid, od, PROBE, strange)
-          passed(await command(valid, od, boot, ['access', 'undo', folder], onLine), [UNTOUCHED], 'E_FLASHSTATE', 'An earlier installation left its settings on this Echo, so the backup is not one of the original state.')
+          const outcome = await command(valid, od, boot, ['access', 'check'], onLine)
+          if (outcome.lines.some((line) => line.startsWith(`${SAYS}REFUSED: userdata`))) {
+            throw new Stop('E_FLASHSTATE', 'An earlier installation left its settings on this Echo, so the backup is not one of the original state.')
+          }
+          passed(outcome, [UNTOUCHED], 'E_FLASH', 'The settings on the Echo could not be checked, so nothing is written.')
           own.approval.original = true
           granted = own
         })

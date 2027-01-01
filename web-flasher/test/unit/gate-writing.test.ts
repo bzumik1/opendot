@@ -395,7 +395,7 @@ describe('the commands for the rest of the installation', () => {
     expect((await r.session.echo.verifyPair(...PAIR)).code).toBe(0)
     await r.session.echo.detach()
     expect(lately(r, from)).toEqual([
-      'access undo /run/od1/files/untouched', 'access /run/od1/files/access', 'provision /run/od1/files/stage saved.tar', 'baseline first.tar', `write-pair ${PAIR_SENT}`, `verify-pair ${PAIR_SENT}`, 'detach',
+      'access check', 'access /run/od1/files/access', 'provision /run/od1/files/stage saved.tar', 'baseline first.tar', `write-pair ${PAIR_SENT}`, `verify-pair ${PAIR_SENT}`, 'detach',
     ])
     expect(r.record.text).toBe('writing')
   })
@@ -619,21 +619,17 @@ describe('the settings of an earlier installation', () => {
     const r = await rig()
     const { permit } = await permitting(r)
     r.state.wrong = (job, args) => (args[0] === 'access' ? { ...job, lines: [] } : job)
-    await refused(r.session.echo.untouched(permit), 'E_FLASHSTATE')
+    await refused(r.session.echo.untouched(permit), 'E_FLASH')
   })
 
-  test('are compared with files that no Echo can hold, other ones each time', async () => {
+  test('are looked for with a command that only reads, and no file is sent for it', async () => {
     const r = await rig()
-    const seen: string[][] = []
-    r.state.wrong = (job, args) => {
-      if (args[1] === 'undo') seen.push([...r.state.files].filter(([name]) => name.startsWith(`${args[2]}/`)).map(([name, data]) => `${name.slice((args[2] as string).length + 1)} ${sha(data)}`))
-      return job
-    }
     const { permit } = await permitting(r)
+    const from = flashed(r.soft).length
+    const files = [...r.state.files.keys()]
     await r.session.echo.untouched(permit)
-    const names = seen.map((files) => files.map((file) => file.split(' ')[0]).sort())
-    expect(names).toEqual(Array.from({ length: 2 }, () => ['authorized_keys', 'dropbear_ed25519_host_key', 'wlan-mac', 'wpa_supplicant.conf']))
-    expect(new Set(seen.flat()).size).toBe(8)
+    expect(lately(r, from)).toEqual(['access check'])
+    expect([...r.state.files.keys()]).toEqual(files)
   })
 
   test('are not looked for when the working copy is gone', async () => {

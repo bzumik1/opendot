@@ -15,6 +15,7 @@ const echo = knownEcho()
 
 const refused = (): Job => ({ code: 1, lines: [`${SAYS}REFUSED: no`] })
 const silent = (): Job => ({ code: 0, lines: [] })
+const settled = (): Job => ({ code: 1, lines: [`${SAYS}REFUSED: userdata already holds techo5-linux.new`] })
 const guarded = ({ code, lines }: Job): Job => ({ code, lines: lines.map((line) => line.replace('ro_mode 0', 'ro_mode 1')) })
 
 const WRITES = /^(access \/run|provision|write|baseline)/
@@ -61,7 +62,9 @@ const WRONG: [command: string, time: number, answer: (job: Job) => Job, code: st
   ['detach', 1, refused, 'E_FLASH', 'retry'],
   ['attach', 2, refused, 'E_FLASH', 'retry'],
   ['verify uboot_b', 2, silent, 'E_FLASHSTATE', 'retry'],
-  ['access undo', 1, silent, 'E_DEVICE', 'help'],
+  ['access check', 1, settled, 'E_DEVICE', 'help'],
+  ['access check', 1, refused, 'E_FLASH', 'retry'],
+  ['access check', 1, silent, 'E_FLASH', 'retry'],
   ['access /run', 1, silent, 'E_FLASH', 'restore'],
   ['provision', 1, silent, 'E_FLASH', 'restore'],
   ['baseline', 1, refused, 'E_FLASH', 'restore'],
@@ -181,6 +184,42 @@ describe('a start that is not the planned one', () => {
       }
     }, 'E_DEVICE', 'help')
     expect(unit.commands.at(-1)).toMatch(/^attach /)
+  })
+})
+
+const parts = (r: WebRig): string[] => {
+  const seen: string[] = []
+  r.client.subscribe(() => {
+    const { screen, work } = r.simple()
+    const now = work?.part ?? screen
+    if (seen.at(-1) !== now) seen.push(now)
+  })
+  return seen
+}
+
+describe('the loader takes the start, but the original software comes up instead of the installer system', () => {
+  test.each([
+    [1, 'answered', null],
+    [2, 'answered', 'detach'],
+    [4, 'answered', 'detach'],
+    [1, 'not answered', null],
+    [2, 'not answered', 'detach'],
+    [4, 'not answered', 'detach'],
+  ] as const)('start %i, the command was %s', async (time, answer, last) => {
+    let seen: string[] = []
+    const { unit, r } = await stops((_, rig) => {
+      const back = (): void => {
+        seen.length = 0
+        rig.world.cut()
+        rig.world.give()
+      }
+      seen = parts(rig)
+      loaderAt(rig, time, { onStart: () => (answer === 'answered' ? void rig.clock.after(200, back) : back()) })
+    }, 'E_BL2', 'plug')
+    expect(unit.commands.at(-1) ?? null).toBe(last)
+    expect(r.world.log.filter((line) => !line.startsWith('ask')).slice(-3)).toEqual(['cut', 'power', 'flash'])
+    expect(seen.filter((part) => part !== 'flasher')).toEqual(['stopped'])
+    expect(r.simple().web?.written).toBe(time === 4)
   })
 })
 
