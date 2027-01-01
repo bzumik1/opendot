@@ -377,7 +377,7 @@ sh opendot-ram-deploy.sh deploy
 sh opendot-ram-deploy.sh status
 ```
 
-**7. Check in Home Assistant** that the existing ESPHome entry connects and the uptime advances. If only the address changed, update it in the entry.
+**7. Check in Home Assistant** that the existing ESPHome entry connects and Uptime gets a new value with the connection. The [next one](home-assistant.md#how-often-uptime-is-sent) can take up to an hour. If only the address changed, update it in the entry.
 
 **Way back:** `sh opendot-ram-deploy.sh stop`, or a power cycle. NAND, boot slot, Wi-Fi and SSH are not touched. Post `Done` on #1.
 
