@@ -119,6 +119,11 @@ impl Deck {
     fn paused(&self) -> bool {
         self.session.as_ref().is_some_and(|session| session.paused)
     }
+
+    fn alone(&self) -> bool {
+        let session = self.session.as_ref();
+        !self.repeats && session.is_some_and(|session| session.queue.is_empty())
+    }
 }
 
 impl Player {
@@ -216,6 +221,7 @@ enum Event {
     Format(Format),
     Block(Vec<u8>),
     Gap,
+    Over,
     End,
     Failed(String),
 }
@@ -351,10 +357,10 @@ impl Reader {
             if matches!(last, Some(Ok(())))
                 && self.entry.repeatable
                 && returns.ended(format, heard, self.desk.pace.listened)
-                && self.alone()
+                && self.shared.lock().deck.alone()
             {
                 drop(decoder);
-                if self.sender.send(Event::Gap).is_err() {
+                if self.sender.send(Event::Over).is_err() {
                     return Ok(());
                 }
                 let Some(back) = self.revive(format, &opening)? else {
@@ -459,6 +465,7 @@ struct Item {
     offset: usize,
     last: Option<Event>,
     gap: bool,
+    over: Option<Instant>,
     frames: u64,
     rising: Option<u64>,
 }
@@ -469,9 +476,10 @@ impl Item {
     }
 
     fn accept(&mut self, event: Event) {
-        self.gap = matches!(event, Event::Gap);
+        self.gap = matches!(event, Event::Gap | Event::Over);
         match event {
             Event::Format(_) | Event::Gap => {}
+            Event::Over => self.over = Some(Instant::now()),
             Event::Block(block) => {
                 self.block.drain(..self.offset);
                 self.offset = 0;
@@ -702,7 +710,15 @@ impl Runner {
                 calm = Some((now, state.next_id));
             }
             let settled = !held || calm.is_some_and(|(from, _)| now - from >= pace.settle);
-            if !away && !engaged && !speech && settled && !state.deck.paused() {
+            let clear = !engaged && !speech && !state.deck.paused();
+            if clear
+                && let Some(item) = item.as_deref()
+                && let Some(over) = item.over
+                && (!state.deck.alone() || away && now - over >= pace.revive)
+            {
+                return Err(Ending::Finished(item.played()));
+            }
+            if !away && clear && settled {
                 if item.is_none() {
                     return Ok(());
                 }
@@ -711,6 +727,9 @@ impl Runner {
                 state.deck.yields = false;
                 drop(state);
                 if !(self.desk.engaged)() {
+                    if let Some(item) = item {
+                        item.over = None;
+                    }
                     return Ok(());
                 }
                 drop(Claim(&self.shared));
@@ -719,7 +738,7 @@ impl Runner {
                 continue;
             }
             let paused = state.deck.paused();
-            let free = away && !paused && !engaged && !speech;
+            let free = away && clear;
             let from = match since {
                 Some((before, from)) if before == paused && !free => from,
                 _ => now,
@@ -762,7 +781,7 @@ impl Runner {
                         Err(ending) => ending,
                     };
                 }
-                Some(Event::Block(_) | Event::Gap | Event::End) | None => {}
+                Some(Event::Block(_) | Event::Gap | Event::Over | Event::End) | None => {}
             }
         };
         let mut item = Item {
@@ -772,6 +791,7 @@ impl Runner {
             offset: 0,
             last: None,
             gap: false,
+            over: None,
             frames: 0,
             rising: None,
         };

@@ -158,18 +158,12 @@ impl Reader {
         }
     }
 
-    pub(super) fn alone(&self) -> bool {
-        let state = self.shared.lock();
-        let session = state.deck.session.as_ref();
-        !state.deck.repeats && session.is_some_and(|session| session.queue.is_empty())
-    }
-
     pub(super) fn revive(&self, format: Format, opening: &Opening) -> Result<Option<Back>, String> {
         let begun = Instant::now();
         let until = begun + self.desk.pace.revive;
         loop {
             let asked = Instant::now();
-            if asked >= until || self.out_of_time(asked) {
+            if asked >= until || self.clock_closed() {
                 return Ok(None);
             }
             let pause = match self.live(format, opening, until) {
@@ -186,12 +180,7 @@ impl Reader {
                 Err(Miss::Empty) => self.desk.pace.retry * EMPTY_RETRIES,
                 Err(Miss::Final(_)) => return Ok(None),
             };
-            while asked.elapsed() < pause {
-                if !self.alone() {
-                    return Ok(None);
-                }
-                self.rest(WAIT)?;
-            }
+            self.rest(pause.saturating_sub(asked.elapsed()))?;
         }
     }
 
@@ -201,7 +190,7 @@ impl Reader {
         opening: &Opening,
         until: Instant,
     ) -> Result<Option<Back>, Miss> {
-        let mut decoder = self.open_again(format)?;
+        let mut decoder = self.open_again(format, Self::time)?;
         let mut start = Opening::default();
         while start.0.len() < opening.0.len() {
             let limit = (Instant::now() + self.desk.limits.stall).min(until);
@@ -236,11 +225,19 @@ impl Reader {
     }
 
     #[cfg(feature = "announce-https")]
-    fn out_of_time(&self, now: Instant) -> bool {
+    fn clock_closed(&self) -> bool {
         let clock = self.entry.order.clock.as_ref();
-        self.entry.target.origin.secured()
-            && clock.is_none_or(|clock| clock.is_closed())
-            && self.kept_time(now).is_none()
+        self.entry.target.origin.secured() && clock.is_none_or(|clock| clock.is_closed())
+    }
+
+    #[cfg(not(feature = "announce-https"))]
+    fn clock_closed(&self) -> bool {
+        false
+    }
+
+    #[cfg(feature = "announce-https")]
+    fn out_of_time(&self, now: Instant) -> bool {
+        self.clock_closed() && self.kept_time(now).is_none()
     }
 
     #[cfg(not(feature = "announce-https"))]
@@ -269,9 +266,13 @@ impl Reader {
         self.time()
     }
 
-    fn open_again(&self, format: Format) -> Result<Decoder<Body>, Miss> {
+    fn open_again(
+        &self,
+        format: Format,
+        time: impl FnOnce(&Self) -> Result<Time, Refusal>,
+    ) -> Result<Decoder<Body>, Miss> {
         let late = Instant::now() + self.desk.limits.response;
-        let time = self.time_again()?;
+        let time = time(self)?;
         let mut body = self.fetch(time)?;
         body.within(late, Refusal::ResponseTimeout);
         let decoder = Decoder::open(body)?;
@@ -282,7 +283,8 @@ impl Reader {
     }
 
     fn back(&self, format: Format, position: u64, until: Instant) -> Result<Back, Miss> {
-        self.skip(self.open_again(format)?, format, position, until)
+        let decoder = self.open_again(format, Self::time_again)?;
+        self.skip(decoder, format, position, until)
     }
 
     fn skip(

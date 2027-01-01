@@ -719,6 +719,151 @@ fn an_item_that_comes_during_the_wait_plays_at_once() {
     assert_eq!(shop.paths(), ["a.wav", "a.wav", "b.wav"]);
 }
 
+fn slow_to_answer(shop: &Shop, pace: Pace) -> Rig {
+    let mut rig = Rig::paced(shop, pace);
+    let desk = Desk {
+        origins: Vec::new(),
+        limits: Limits {
+            response: Duration::from_secs(10),
+            ..quick()
+        },
+        pace,
+        engaged: Box::new(|| false),
+    };
+    Arc::get_mut(&mut rig.player).unwrap().desk = Arc::new(desk);
+    rig
+}
+
+#[test]
+fn a_request_without_an_answer_does_not_hold_up_what_comes_next() {
+    for repeats in [false, true] {
+        let shop = once_heard(PART, |_, path, stream| {
+            if path.ends_with("b.wav") {
+                file(stream, &[3_000; 480]);
+            } else {
+                silence(stream);
+            }
+        });
+        let pace = Pace {
+            repeat: Duration::from_secs(60),
+            ..awake()
+        };
+        let rig = slow_to_answer(&shop, pace);
+        rig.play(&shop.url("a.wav"));
+        rig.wait("the second request", |_| shop.paths().len() == 2);
+        rig.wait("the released output", |rig| rig.booth.takes()[0].drained);
+        rig.silent(Duration::from_millis(200));
+        let asked = Instant::now();
+        if repeats {
+            rig.player.transport(Transport::RepeatOne);
+        } else {
+            rig.enqueue(&shop.url("b.wav"));
+        }
+        rig.idle();
+        assert!(asked.elapsed() < Duration::from_secs(1));
+        assert_eq!(rig.booth.count(), PART + if repeats { 0 } else { 480 });
+    }
+}
+
+#[test]
+fn an_item_that_comes_while_the_speed_is_measured_plays_at_once() {
+    let shop = once_heard(PART, |_, path, stream| {
+        if path.ends_with("b.wav") {
+            file(stream, &[3_000; 480]);
+        } else {
+            live(stream, 2_000, 10);
+        }
+    });
+    let rig = Rig::paced(&shop, awake());
+    rig.play(&shop.url("a.wav"));
+    rig.wait("the second request", |_| shop.paths().len() == 2);
+    rig.wait("the released output", |rig| rig.booth.takes()[0].drained);
+    rig.silent(Duration::from_millis(500));
+    rig.enqueue(&shop.url("b.wav"));
+    rig.idle();
+    let expected = [vec![1_000; PART], vec![3_000; 480]].concat();
+    assert_eq!(rig.booth.samples(), expected);
+    assert_eq!(shop.paths(), ["a.wav", "a.wav", "b.wav"]);
+}
+
+#[test]
+fn an_item_that_comes_during_a_pause_plays_before_a_source_that_is_back() {
+    let shop = once_heard(PART, |_, path, stream| {
+        if path.ends_with("b.wav") {
+            file(stream, &[3_000; 480]);
+        } else {
+            live(stream, 2_000, 10);
+        }
+    });
+    let rig = Rig::paced(&shop, awake());
+    rig.play(&shop.url("a.wav"));
+    rig.wait("the second request", |_| shop.paths().len() == 2);
+    rig.wait("the released output", |rig| rig.booth.takes()[0].drained);
+    rig.player.transport(Transport::Pause);
+    rig.silent(Duration::from_secs(4));
+    rig.enqueue(&shop.url("b.wav"));
+    rig.player.transport(Transport::Play);
+    rig.idle();
+    let expected = [vec![1_000; PART], vec![3_000; 480]].concat();
+    assert_eq!(rig.booth.samples(), expected);
+}
+
+#[test]
+fn a_request_without_an_answer_does_not_make_the_search_longer() {
+    let shop = once_heard(PART, |_, _, stream| silence(stream));
+    let pace = Pace {
+        revive: Duration::from_millis(500),
+        ..awake()
+    };
+    let rig = slow_to_answer(&shop, pace);
+    rig.play(&shop.url("a.wav"));
+    rig.wait("the released output", |rig| {
+        rig.booth.takes().first().is_some_and(|take| take.drained)
+    });
+    let begun = Instant::now();
+    rig.idle();
+    assert!(begun.elapsed() > Duration::from_millis(300));
+    assert!(begun.elapsed() < Duration::from_millis(1_500));
+    assert_eq!(shop.paths().len(), 2);
+}
+
+#[test]
+fn an_item_that_comes_while_the_search_is_paused_waits_for_play() {
+    let shop = once_heard(PART, |_, path, stream| {
+        if path.ends_with("b.wav") {
+            file(stream, &[3_000; 480]);
+        } else {
+            silence(stream);
+        }
+    });
+    let rig = slow_to_answer(&shop, awake());
+    rig.play(&shop.url("a.wav"));
+    rig.wait("the second request", |_| shop.paths().len() == 2);
+    rig.wait("the released output", |rig| rig.booth.takes()[0].drained);
+    rig.player.transport(Transport::Pause);
+    rig.enqueue(&shop.url("b.wav"));
+    rig.silent(Duration::from_millis(300));
+    assert_eq!(rig.activity(), Activity::Paused);
+    rig.player.transport(Transport::Play);
+    rig.idle();
+    assert_eq!(rig.booth.count(), PART + 480);
+}
+
+#[test]
+fn a_live_source_that_closed_during_a_pause_goes_on_after_it() {
+    let shop = once_heard(RATE, |_, _, stream| live(stream, 2_000, 10));
+    let rig = Rig::paced(&shop, awake());
+    rig.play(&shop.url("a.wav"));
+    rig.sounds(1);
+    rig.player.transport(Transport::Pause);
+    rig.wait("the pause", |rig| rig.booth.takes()[0].drained);
+    rig.silent(Duration::from_millis(300));
+    assert_eq!(shop.paths(), ["a.wav"]);
+    rig.player.transport(Transport::Play);
+    heard_again(&rig, 2_000);
+    assert_eq!(shop.paths(), ["a.wav", "a.wav"]);
+}
+
 #[test]
 fn a_live_source_that_stays_away_ends_like_a_file() {
     let shop = once_heard(PART, |_, _, _| {});
@@ -911,7 +1056,7 @@ mod over_tls {
                 Event::Gap => return heard / 2,
                 Event::Block(block) => heard += block.len(),
                 Event::Format(_) => {}
-                Event::End | Event::Failed(_) => panic!("ended"),
+                Event::Over | Event::End | Event::Failed(_) => panic!("ended"),
             }
         }
     }
@@ -932,6 +1077,24 @@ mod over_tls {
         rig.idle();
         assert_eq!(home.connections(), 2);
         same_but_for_the_fade(&rig.booth.samples(), &source, PART);
+    }
+
+    #[test]
+    fn a_source_that_ended_is_asked_again_only_while_the_clock_is_open() {
+        for closes in [false, true] {
+            let whole = ramp(RATE);
+            let home = Home::with(address_leaf(AROUND_NOW), move |tls, _| wave(tls, &whole));
+            let clock = answering(NOW);
+            let rig = rig(home.usual_origin(), awake());
+            rig.player.play(&home.url("a.wav"), at(&clock)).unwrap();
+            rig.sounds(1);
+            if closes {
+                clock.close();
+            }
+            rig.idle();
+            assert_eq!(home.connections(), if closes { 1 } else { 2 });
+            assert_eq!(rig.booth.count(), RATE);
+        }
     }
 
     #[test]
