@@ -38,6 +38,18 @@
       ]
     }
   ],
+  "vitest": ["unit", "device"],
+  "page": [
+    { "part": "faults", "tests": ["faults.spec.ts"], "browsers": ["chromium"] },
+    {
+      "part": "rest",
+      "tests": [
+        "capability.spec.ts", "downloads.spec.ts", "finish.spec.ts", "install.spec.ts", "pair.spec.ts",
+        "rollback.spec.ts", "safety.spec.ts", "shots.spec.ts", "simple.spec.ts"
+      ],
+      "browsers": ["chromium"]
+    }
+  ],
   "browser": [
     { "part": "companion", "tests": ["companion.ts"], "workers": 1 },
     { "part": "demo", "tests": ["demo.ts"], "workers": 3 }
