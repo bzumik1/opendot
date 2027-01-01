@@ -501,7 +501,7 @@ Results on the supervisor branch before catalog integration (3ddb06b)
 
 `test-approve-package.sh` on the same day: the good package accepted, an existing output not replaced, the list signed by the approver including its sequence, and 37 packages or inputs refused, none of them leaving an output. Refused were a foreign key, an unsigned FIT, a FIT with the system of the other build in both directions, another kernel beside the FIT, one FIT twice, a changed byte with and without matching sums, a damaged signature of the last configuration only, a changed `default`, five of the six files missing one at a time (not the DTB), a short FIT and system, missing or incomplete sums, a link, an empty package, another commit, a wrong certificate or fingerprint, a certificate from the package, another `fit_check_sign`, a version name that is too long, an approver's key that is not the expected one, of another kind, behind a passphrase, open to others or from the package, and five wrong sequences.
 
-The systems of that day have the sizes of two [recorded builds](fit-signatures.md) from before the slot write guard. The package scripts refuse such kernels now, so these results cannot be repeated with the same pairs.
+The systems of that day have the sizes of two [recorded builds](fit-signatures.md) from before the slot write guard. If they are those builds, the package scripts refuse their kernels now, and these results cannot be repeated with the same pairs.
 
 The following package tests ran separately on the signed catalog branch (1751d25).
 
@@ -544,7 +544,7 @@ On 21 December 2026 `all`, `real` and `real-rounds` ran once each on `aaea78c`, 
 
 ### Package tests of 1 January 2027
 
-Run by hand on the project's build computer, with the scripts of `38e4821`, `OPENDOT_TOOLS_COMMIT` set to `bdc99fb0b4a435b1b7eb7233796c70132d77b0ec`, throwaway keys in a tmpfs and containers without a network.
+Run by hand on the project's build computer, with the scripts of `38e48214`, throwaway keys in a tmpfs and containers without a network. `OPENDOT_TOOLS_COMMIT` was set to `bdc99fb0b4a435b1b7eb7233796c70132d77b0ec`. `test-make-ota-package.sh` overwrites it with the HEAD of its own checkout, so its tools came from `38e48214`.
 
 | Script | Exit status | Time | Result |
 | --- | ---: | ---: | --- |
@@ -552,9 +552,19 @@ Run by hand on the project's build computer, with the scripts of `38e4821`, `OPE
 | `test-make-ota-package.sh` | 0 | 40 s | 4 packages made and approved, 37 refusals |
 | `test-approve-package.sh` | 0 | 56 s | 3 accepted states, 37 refusals |
 
-`/dev/shm` was empty before and after each script. `make-ota-package.sh` has since gained the manifest check of a signed version. With it, `test-make-ota-package.sh` exited with status 0 and 38 refusals on the same package; without it, the new case fails because the wrong manifest is accepted.
+`/dev/shm` was empty before and after each script. `make-ota-package.sh` has since gained the manifest check of a signed version.
 
-Both pairs are builds of `bdc99fb0`. Each `ORIGIN` was written by hand for this run.
+A second run on the same day used a clean checkout of `4cd588e7`, which has this check, and a new test package from the same two pairs. `OPENDOT_TOOLS_COMMIT` was set to the same value. The tools of `test-make-ota-package.sh` came from `4cd588e7`.
+
+| Script | Exit status | Time | Result |
+| --- | ---: | ---: | --- |
+| `make-ota-test-package.sh` | 0 | 20 s | A new test package |
+| `test-make-ota-package.sh` | 0 | 45 s | 4 packages made and approved, 38 refusals |
+| `test-approve-package.sh` | 0 | 49 s | 3 accepted states, 37 refusals |
+
+`/dev/shm` was again empty before and after each script. In a temporary copy of `4cd588e7` without the manifest check, `test-make-ota-package.sh` failed with exit status 1: `a signed version with the manifest of another build: it was accepted`.
+
+Both pairs are builds of `bdc99fb0`. Each `ORIGIN` was written by hand for the first run.
 
 | File | 1.0, SHA-256 | 1.1, SHA-256 |
 | --- | --- | --- |
@@ -566,7 +576,7 @@ Both pairs are builds of `bdc99fb0`. Each `ORIGIN` was written by hand for this 
 
 **The two pairs differ by accident.** The second was built again in an output folder that had been used before. They are enough for these tests, which need two different pairs with the slot write guard. They are no evidence for a release: for a release commit, build two variants with different options, each from an empty output folder, and repeat the three scripts with them.
 
-An earlier run on 26 December 2026, on `bdc99fb0`, had the same counts. One of its two pairs was a build of 19 December, from before the slot write guard. `check-system-binding.py` refuses that kernel now, so the run cannot be repeated with it.
+An earlier run on 26 December 2026, on `bdc99fb0`, had the same counts as the run on `38e48214`. One of its two pairs was a build of 19 December, from before the slot write guard. `check-system-binding.py` refuses that kernel now, so the run cannot be repeated with it.
 
 ## Remaining limitations
 
