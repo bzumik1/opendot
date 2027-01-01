@@ -71,6 +71,7 @@ Command (API thread) → the URL is checked against the approved source → a wo
 - **Volume and mute** are applied to the decoded samples immediately before the output, in pieces of 5 ms that each read the current level. 100 % passes them unchanged, any other level is the linear fraction truncated to 16 bits, and 0 % and mute are zeros. During playback, volume changes and unmute ramp over 20 ms. Mute skips the ramp from the next piece that sees the change. Audio already handed to a buffered output can still play. A muted announcement still runs for its whole length.
 - **Software output.** A write returns when the output's clock is within 50 ms of the end of what was written, and the end waits for the last sample. So `PLAYING` lasts as long as the audio, the stream is read at the audio rate and TCP holds the rest at the source.
 - **One at a time.** A new announcement or spoken answer ends the running one (`replaced`) and stop ends it (`stopped`); what was queued at the output is discarded. Plain media is paused meanwhile and continues afterwards.
+- **Several at once.** The newest one plays. While two workers are still busy with older ones, the newest waits without a thread and starts when the last of them has ended. A still newer one or an alarm takes its place (`dropped before it started`); its source is never asked, and an answer or announcement of the voice satellite is reported as not played. Stop and a voice run end a waiting one as they end a running one.
 - **Reconnection.** The announcement and the level belong to the agent, not to a connection. If Home Assistant disconnects, the announcement plays on as long as its HTTP source does; a new connection gets the current state, volume and mute first. A restarted agent is idle and resumes nothing.
 
 ### Together with Assist
@@ -300,7 +301,7 @@ These are the limits for announcements and answers. Plain media has [its own](me
 | chunk size line | 256 bytes |
 | WAV header before the data chunk | 64 KiB, other chunks are skipped without buffering |
 | memory per announcement | one 4 KiB PCM block, a scaled piece of 5 ms, one 1 KiB read buffer, the cue (15 KiB, shared) |
-| concurrent announcements | at most two worker threads (one ending, one starting); more is refused as busy |
+| concurrent announcements | at most two worker threads (one ending, one starting) and one order that waits for them; a newer one replaces the waiting one. A due timer or alarm may use a third thread; the other timer sounds are refused as busy and tried again for a while |
 | cancellation | checked in 50 ms slices during TCP connection and while reading and every 10 ms while the output waits |
 
 `Content-Length` and `Transfer-Encoding: chunked` together, two different lengths, another transfer coding or a chunk not followed by CRLF end the announcement with an error; a body shorter than its length or a chunked body without its last chunk ends as `stream ended early` after the audio received; a body without length or chunking is read to the close.
@@ -309,7 +310,7 @@ These are the limits for announcements and answers. Plain media has [its own](me
 
 All audio is synthetic, and both scripts compare every captured sample with the expected tone at the expected level.
 
-`cargo test -p opendot-agent --features announce` covers the WAV and HTTP parsers and their limits, the source policy, the scaled samples, changes of level, stop and replacement, failures, the voice input's priority, the media player messages encoded by aioesphomeapi, and the refused options.
+`cargo test -p opendot-agent --features announce` covers the WAV and HTTP parsers and their limits, the source policy, the scaled samples, changes of level, stop and replacement, 50 orders at once, failures, the voice input's priority, the media player messages encoded by aioesphomeapi, and the refused options.
 
 ### The API client
 
@@ -372,7 +373,7 @@ tools/ha-core-check.sh target/x86_64-unknown-linux-gnu/debug/opendot-agent annou
 
 This is the isolated Home Assistant of [voice-satellite.md](voice-satellite.md#real-home-assistant-core): the official 2026.12.2 image run with `--network none`, so it has only loopback and no route out, no capabilities and no published port. With `HA_IMAGE=IMAGE_ID HA_PULL=never` it uses only an image that is already there. The test TTS engine returns a 48 kHz tone for the message `tone FREQUENCY SECONDS`. The agent is approved for Home Assistant's ffmpeg proxy on loopback and nothing else.
 
-The script calls Home Assistant's own actions and compares its entity and the captured samples: `tts.speak` at 100 and 35 % and muted, `play_media` with a media source with `announce` and without it (false and left out: the capture is the tone scaled, with no cue), the default MP3 path (the capture at 25 % equals the scaled capture at 100 %), volume and mute during speech and during plain media, `media_stop` in both, plain media that Home Assistant cannot read, a run that pauses plain media and plain media sent during a run, an Assist run during speech and speech during a run, the config entry disabled and enabled during speech, and a killed and restarted agent.
+The script calls Home Assistant's own actions and compares its entity and the captured samples: `tts.speak` at 100 and 35 % and muted, `play_media` with a media source with `announce` and without it (false and left out: the capture is the tone scaled, with no cue), the default MP3 path (the capture at 25 % equals the scaled capture at 100 %), three and five `tts.speak` at once (the last one is played whole), volume and mute during speech and during plain media, `media_stop` in both, plain media that Home Assistant cannot read, a run that pauses plain media and plain media sent during a run, an Assist run during speech and speech during a run, the config entry disabled and enabled during speech, and a killed and restarted agent.
 
 `answers` instead of `announcements` approves both proxies and runs `tools/ha-core-answer-check.py`. The STT always hears "what time is it", Home Assistant's own conversation agent answers, and the test TTS engine speaks a tone in place of that answer, on request late or not at all. The script counts every message 120 that Home Assistant receives and notes the size of the capture when the satellite's state changes. It checks:
 - answers at 100 and 35 % and muted, sample for sample; *responding* until the last sample is out, then *idle*, long after `run-end`; a change of volume in an answer;

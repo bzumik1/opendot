@@ -20,6 +20,9 @@ use std::{
     sync::{Mutex, OnceLock, atomic::AtomicUsize},
 };
 
+#[path = "burst_tests.rs"]
+mod burst;
+
 #[path = "rejoin_tests.rs"]
 mod rejoin;
 

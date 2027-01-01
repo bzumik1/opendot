@@ -295,6 +295,7 @@ struct State {
     hushed: Option<Instant>,
     armed: (u64, Option<Pass>),
     pending: Option<(u64, Option<Instant>, u64)>,
+    next: Option<Work>,
     deck: deck::Deck,
     closed: bool,
     #[cfg(test)]
@@ -520,14 +521,37 @@ impl Shared {
     }
 }
 
-struct Worker(Arc<Shared>);
+type Work = (Task, Option<Completion>);
+
+struct Worker {
+    shared: Arc<Shared>,
+    left: bool,
+}
+
+impl Worker {
+    fn next(&mut self) -> Option<Work> {
+        let mut state = self.shared.lock();
+        if self.shared.workers.load(Ordering::SeqCst) == 1
+            && let Some(work) = state.next.take()
+        {
+            return Some(work);
+        }
+        self.shared.workers.fetch_sub(1, Ordering::SeqCst);
+        self.left = true;
+        None
+    }
+}
 
 impl Drop for Worker {
     fn drop(&mut self) {
         if thread::panicking() {
-            self.0.fail_output();
+            self.shared.fail_output();
         }
-        self.0.workers.fetch_sub(1, Ordering::SeqCst);
+        while !self.left {
+            if let Some((task, _)) = self.next() {
+                let _ = self.shared.end_job(task.job.id, Outcome::Stopped);
+            }
+        }
     }
 }
 
@@ -610,32 +634,39 @@ impl Player {
                 (workers < slots).then_some(workers + 1)
             })
             .map_err(|_| "busy with earlier announcements")?;
-        Ok(Worker(Arc::clone(&self.shared)))
+        Ok(Worker {
+            shared: Arc::clone(&self.shared),
+            left: false,
+        })
     }
 
-    fn spawn(&self, worker: Worker, task: Task, done: Option<Completion>) -> Result<(), String> {
-        let job = task.job.clone();
+    fn spawn(&self, mut worker: Worker, work: Work) -> Result<(), String> {
+        let job = work.0.job.clone();
         let mut handles = self.shared.handles();
         let spawned = thread::Builder::new()
             .name("announce".into())
             .spawn(move || {
-                let shared = &worker.0;
-                let report = task.run(shared);
-                log_end(&report);
-                let outcome = report.outcome.clone();
-                let played = outcome == Outcome::Finished;
-                #[cfg(test)]
-                {
-                    let mut state = shared.lock();
-                    if state.reported < task.job.id {
-                        state.reported = task.job.id;
-                        state.last = Some(report);
+                let mut next = Some(work);
+                while let Some((task, done)) = next {
+                    let shared = &worker.shared;
+                    let report = task.run(shared);
+                    log_end(&report);
+                    let outcome = report.outcome.clone();
+                    let played = outcome == Outcome::Finished;
+                    #[cfg(test)]
+                    {
+                        let mut state = shared.lock();
+                        if state.reported < task.job.id {
+                            state.reported = task.job.id;
+                            state.last = Some(report);
+                        }
                     }
-                }
-                shared.finished(task.job.id);
-                shared.ended(task.job.id, &outcome);
-                if let Some(done) = done {
-                    done.finish(played);
+                    shared.finished(task.job.id);
+                    shared.ended(task.job.id, &outcome);
+                    if let Some(done) = done {
+                        done.finish(played);
+                    }
+                    next = worker.next();
                 }
             });
         let Ok(handle) = spawned else {
@@ -678,23 +709,35 @@ impl Player {
         self.shared.tell(lost);
     }
 
-    fn take_over(&self) -> Result<(Worker, Job), String> {
+    fn take_over(
+        &self,
+        work: impl FnOnce(Job) -> Work,
+    ) -> Result<(u64, Option<(Worker, Work)>), String> {
         let mut state = self.shared.lock();
         if state.guarded(Instant::now()) {
             return Err(ALARM_FIRST.into());
         }
-        let worker = self.worker(MAX_WORKERS)?;
-        let (job, lost) = self
-            .replace_locked(&mut state, Part::Speech)
-            .ok_or(STOPPING)?;
+        if state.closed {
+            return Err(STOPPING.into());
+        }
+        let (job, lost) = self.replace_locked(&mut state, Part::Speech);
+        let id = job.id;
+        let work = work(job);
+        let ready = match self.worker(MAX_WORKERS) {
+            Ok(worker) => Some((worker, work)),
+            Err(_) => {
+                state.next = Some(work);
+                None
+            }
+        };
         drop(state);
         self.shared.tell(lost);
-        Ok((worker, job))
+        Ok((id, ready))
     }
 
-    fn replace_locked(&self, state: &mut State, part: Part) -> Option<(Job, Lost)> {
-        if state.closed {
-            return None;
+    fn replace_locked(&self, state: &mut State, part: Part) -> (Job, Lost) {
+        if state.next.take().is_some() {
+            eprintln!("announce: dropped before it started");
         }
         state.next_id += 1;
         let job = Job {
@@ -711,7 +754,7 @@ impl Player {
             previous.end(Outcome::Replaced);
         }
         self.shared.changed.notify_all();
-        Some((job, lost))
+        (job, lost)
     }
 }
 
@@ -724,20 +767,22 @@ impl Player {
     fn begin(&self, url: &str, order: Order) -> Result<(), String> {
         self.refuse_broken()?;
         let target = self.admit(url)?;
-        let (worker, job) = self.take_over()?;
+        let (_, ready) = self.take_over(|job| {
+            let task = Task {
+                sound: None,
+                cue: true,
+                targets: vec![target],
+                limits: self.limits,
+                order,
+                job,
+            };
+            (task, None)
+        })?;
         if (self.listening)() {
             self.interrupt();
             return Err("the voice input is open".into());
         }
-        let task = Task {
-            sound: None,
-            cue: true,
-            targets: vec![target],
-            limits: self.limits,
-            order,
-            job,
-        };
-        self.spawn(worker, task, None)
+        ready.map_or(Ok(()), |(worker, work)| self.spawn(worker, work))
     }
 }
 
@@ -812,11 +857,12 @@ impl Chimer for Player {
                 Some(Part::Speech) if alarm && (insist || overdue) => {}
                 _ => return Err(refused("the output is in use")),
             }
+            if state.closed {
+                return Err(refused(STOPPING));
+            }
             let slots = MAX_WORKERS + usize::from(alarm);
             let worker = self.worker(slots).map_err(|reason| refused(&reason))?;
-            let (job, lost) = self
-                .replace_locked(&mut state, Part::Chime)
-                .ok_or_else(|| refused(STOPPING))?;
+            let (job, lost) = self.replace_locked(&mut state, Part::Chime);
             state.speaking = false;
             state.pending = alarm.then(|| {
                 let from = if insist || overdue {
@@ -844,7 +890,7 @@ impl Chimer for Player {
             order: Order::now(),
             job,
         };
-        self.spawn(worker, task, None)
+        self.spawn(worker, (task, None))
             .map_err(|reason| refused(Speech::None, &reason))?;
         Ok(Started {
             id,
@@ -877,17 +923,20 @@ impl Speaker for Player {
             .iter()
             .map(|url| self.admit(url))
             .collect::<Result<Vec<_>, _>>()?;
-        let (worker, job) = self.take_over()?;
-        let id = job.id;
-        let task = Task {
-            sound: None,
-            cue: false,
-            targets,
-            limits: self.limits,
-            order,
-            job,
-        };
-        self.spawn(worker, task, Some(done))?;
+        let (id, ready) = self.take_over(|job| {
+            let task = Task {
+                sound: None,
+                cue: false,
+                targets,
+                limits: self.limits,
+                order,
+                job,
+            };
+            (task, Some(done))
+        })?;
+        if let Some((worker, work)) = ready {
+            self.spawn(worker, work)?;
+        }
         Ok(id)
     }
 
@@ -1944,20 +1993,28 @@ pub(crate) mod tests {
         listener.set_nonblocking(true).unwrap();
         let source = url(listener.local_addr().unwrap());
         let h = harness(listener.local_addr().unwrap());
-        let busy = Err("busy with earlier announcements".into());
         let held: Vec<_> = (0..MAX_WORKERS)
             .map(|_| h.player.worker(MAX_WORKERS).unwrap())
             .collect();
-        let refused = ticket();
-        assert_eq!(h.player.announce(&source, Order::now()), busy);
-        assert_eq!(
-            h.player
-                .speak(&[&source], Order::now(), refused.completion()),
-            Err("busy with earlier announcements".into())
-        );
-        assert!(!played(&refused));
+        assert!(h.player.worker(MAX_WORKERS).is_err());
+        let spoken: Vec<_> = (0..20)
+            .map(|_| {
+                let ticket = ticket();
+                h.player.announce(&source, Order::now()).unwrap();
+                h.player
+                    .speak(&[&source], Order::now(), ticket.completion())
+                    .unwrap();
+                ticket
+            })
+            .collect();
+        assert_eq!(h.player.shared.workers.load(Ordering::SeqCst), MAX_WORKERS);
+        assert!(h.player.shared.handles().is_empty());
+        let (newest, dropped) = spoken.split_last().unwrap();
+        assert!(dropped.iter().all(|ticket| ticket.played() == Some(false)));
+        assert_eq!(newest.played(), None);
         assert!(listener.accept().is_err());
         drop(held);
+        assert!(!played(newest));
         h.player.announce(&source, Order::now()).unwrap();
         h.player.stop();
         assert_eq!(settle(&h.player).outcome, Outcome::Stopped);
