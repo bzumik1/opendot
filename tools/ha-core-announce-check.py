@@ -186,6 +186,22 @@ async def volumes(agent, player):
     check(captured[1] == audio.scaled(captured[0], 25), "the default format: the same samples, scaled")
 
 
+async def burst(agent, player):
+    await player.level(100)
+    for count in (3, 5):
+        mark, label = agent.mark(), f"{count} times tts.speak at once"
+        for index in range(count):
+            await player.speak(f"tone {440 + 110 * index} 1")
+        await agent.wait_for(mark, "announce: ended (finished)", 20)
+        await until(lambda: player.state == "idle", f"{label}: idle at the end")
+        check(not agent.since(mark, "refused"), f"{label}: none is refused")
+        begins, rate, channels = streams(agent, mark)[-1]
+        check((rate, channels) == (RATE, 1), f"{label}: the last stream is 48 kHz mono")
+        samples = await player.capture.aread(begins)
+        newest = audio.tone(RATE, 1, 440 + 110 * (count - 1))
+        check(samples == newest, f"{label}: the newest is played whole ({len(samples)} samples)")
+
+
 async def changes(agent, player, plain=False):
     kind = "plain media" if plain else "speech"
     await player.level(100)
@@ -361,6 +377,7 @@ async def scenario(hass, binary, key_file, key, wrong_key):
         check(player.attributes["supported_features"] == FEATURES, "it has exactly the features of the media player")
         await core.quiet_start(hass, agent)
         await volumes(agent, player)
+        await burst(agent, player)
         await changes(agent, player)
         await changes(agent, player, plain=True)
         await failures(agent, player)

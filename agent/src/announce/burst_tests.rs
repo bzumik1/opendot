@@ -1,0 +1,536 @@
+use super::*;
+use crate::{
+    announce::{ALARM_FIRST, Device, MAX_WORKERS, STOPPING, SoftwareSink},
+    chime,
+    http_source::Limits,
+    timers::{Heard, Pass},
+};
+
+const MESSAGE: usize = 1_920;
+const LONG: i16 = 10_000;
+const BUSY: &str = "busy with earlier announcements";
+
+struct Stuck {
+    stage: Stage,
+    stuck: Arc<AtomicBool>,
+}
+
+impl Sink for Stuck {
+    fn begin(&mut self, format: Format) {
+        self.stage.begin(format);
+    }
+
+    fn write(&mut self, pcm: &[u8], cancel: &AtomicBool) -> bool {
+        self.stage.write(pcm, cancel)
+    }
+
+    fn drain(&mut self, cancel: &AtomicBool) -> bool {
+        self.stage.drain(cancel)
+    }
+
+    fn discard(&mut self) {
+        self.stage.discard();
+        let started = Instant::now();
+        while self.stuck.load(Ordering::SeqCst) && started.elapsed() < Duration::from_secs(20) {
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
+struct Burst {
+    rig: Rig,
+    shop: Shop,
+    stuck: Arc<AtomicBool>,
+}
+
+fn level(number: usize) -> i16 {
+    1_000 + number as i16
+}
+
+fn name(number: usize) -> String {
+    format!("{number}.wav")
+}
+
+fn answers(path: &str, mut stream: TcpStream) {
+    let name = path.trim_start_matches("/announce/");
+    match name.trim_end_matches(".wav").parse() {
+        Ok(number) => file(&mut stream, &[level(number); MESSAGE]),
+        Err(_) if name == "silent.wav" => {
+            let _ = stream.read(&mut [0]);
+        }
+        Err(_) => endless(stream),
+    }
+}
+
+impl Burst {
+    fn new() -> Self {
+        let shop = Shop::new(answers);
+        let stuck = Arc::new(AtomicBool::new(false));
+        let output = Arc::new(Output::default());
+        output.set_percent(100, "test");
+        let booth = Arc::new(Booth::default());
+        let engaged = Arc::new(AtomicBool::new(false));
+        let (input, asks) = (Arc::clone(&engaged), Arc::clone(&engaged));
+        let sink: Device = Box::new(Stuck {
+            stage: Stage {
+                booth: Arc::clone(&booth),
+                clock: SoftwareSink::new(Duration::from_millis(10)),
+            },
+            stuck: Arc::clone(&stuck),
+        });
+        let limits = Limits {
+            connect: Duration::from_secs(10),
+            response: Duration::from_secs(10),
+            stall: Duration::from_secs(10),
+            ..quick()
+        };
+        let player = Player::new(
+            vec![origin(shop.addr)],
+            limits,
+            sink,
+            Arc::clone(&output),
+            Box::new(move || input.load(Ordering::SeqCst)),
+        )
+        .with_desk(Desk {
+            origins: Vec::new(),
+            limits,
+            pace: short_pace(),
+            engaged: Box::new(move || asks.load(Ordering::SeqCst)),
+        });
+        let rig = Rig {
+            player: Arc::new(player),
+            output,
+            engaged,
+            booth,
+        };
+        Self { rig, shop, stuck }
+    }
+
+    fn held() -> (Self, Arc<Ticket>) {
+        let burst = Self::new();
+        burst.stuck.store(true, Ordering::SeqCst);
+        let first = burst.speak("long.wav").1;
+        burst
+            .rig
+            .wait("the first sound", |_| burst.heard() == [LONG]);
+        (burst, first)
+    }
+
+    fn speak(&self, name: &str) -> (u64, Arc<Ticket>) {
+        let ticket = ticket();
+        let url = self.shop.url(name);
+        let id = self
+            .rig
+            .player
+            .speak(&[&url], Order::now(), ticket.completion())
+            .unwrap();
+        (id, ticket)
+    }
+
+    fn announce(&self, name: &str) -> Result<(), String> {
+        self.rig.player.announce(&self.shop.url(name), Order::now())
+    }
+
+    fn free(&self) {
+        self.stuck.store(false, Ordering::SeqCst);
+    }
+
+    fn quiet(&self) {
+        let started = Instant::now();
+        while !self.rig.player.quiet() {
+            assert!(started.elapsed() < Duration::from_secs(20), "not quiet");
+            thread::sleep(Duration::from_millis(1));
+        }
+        let state = self.rig.player.shared.lock();
+        assert!(state.next.is_none() && state.current.is_none());
+    }
+
+    fn workers(&self) -> usize {
+        self.rig.player.shared.workers.load(Ordering::SeqCst)
+    }
+
+    fn threads(&self) -> usize {
+        self.rig.player.shared.handles().len()
+    }
+
+    fn heard(&self) -> Vec<i16> {
+        let takes = self.rig.booth.takes();
+        let firsts = takes.iter().filter_map(|take| take.samples.first());
+        firsts.copied().filter(|&level| level >= 1_000).collect()
+    }
+
+    fn whole(&self, number: usize) -> bool {
+        let takes = self.rig.booth.takes();
+        takes
+            .last()
+            .is_some_and(|take| take.samples == [level(number); MESSAGE])
+    }
+
+    fn plays_next(&self, number: usize) {
+        self.announce(&name(number)).unwrap();
+        self.quiet();
+        assert!(self.whole(number));
+        assert_eq!(self.rig.activity(), Activity::Idle);
+    }
+}
+
+#[test]
+fn the_newest_of_a_burst_plays_and_the_ones_between_are_never_asked_for() {
+    for count in [1, 2, 3, 5, 50] {
+        for cued in [false, true] {
+            let (burst, first) = Burst::held();
+            let tickets: Vec<_> = (1..=count)
+                .map(|number| {
+                    let ticket = if cued {
+                        burst.announce(&name(number)).unwrap();
+                        None
+                    } else {
+                        Some(burst.speak(&name(number)).1)
+                    };
+                    assert_eq!((burst.workers(), burst.threads()), (2, 2));
+                    assert_eq!(burst.rig.activity(), Activity::Playing);
+                    assert!(burst.rig.player.playing() && !burst.rig.player.quiet());
+                    ticket
+                })
+                .collect();
+            burst.free();
+            burst.quiet();
+            assert_eq!(burst.heard(), [LONG, level(count)]);
+            assert!(burst.whole(count));
+            assert_eq!(burst.shop.paths(), ["long.wav".into(), name(count)]);
+            assert_eq!(first.played(), Some(false));
+            for (ticket, number) in tickets.iter().flatten().zip(1..) {
+                assert_eq!(ticket.played(), Some(number == count), "{number}/{count}");
+            }
+            assert_eq!(burst.rig.activity(), Activity::Idle);
+            assert!(!burst.rig.player.playing());
+        }
+    }
+}
+
+#[test]
+fn the_newest_plays_when_the_orders_come_some_milliseconds_apart() {
+    for older in ["silent.wav", "long.wav"] {
+        for gap in [0, 1, 5, 20, 60] {
+            let burst = Burst::new();
+            let tickets: Vec<_> = (0..12)
+                .map(|number| {
+                    if number > 0 {
+                        thread::sleep(Duration::from_millis(gap));
+                    }
+                    let (_, ticket) = if number % 2 == 0 {
+                        burst.speak(older)
+                    } else {
+                        burst.announce(older).unwrap();
+                        return None;
+                    };
+                    assert!(burst.workers() <= MAX_WORKERS);
+                    Some(ticket)
+                })
+                .collect();
+            let (_, newest) = burst.speak("7.wav");
+            burst.quiet();
+            assert!(burst.whole(7), "{older}, every {gap} ms");
+            assert_eq!(newest.played(), Some(true));
+            assert_eq!(burst.shop.paths().last().unwrap(), "7.wav");
+            for ticket in tickets.iter().flatten() {
+                assert_eq!(ticket.played(), Some(false));
+            }
+            assert_eq!(burst.rig.activity(), Activity::Idle);
+        }
+    }
+}
+
+#[test]
+fn a_replaced_order_has_left_before_the_newest_sounds() {
+    for _ in 0..10 {
+        let (burst, first) = Burst::held();
+        let (_, waiting) = burst.speak("1.wav");
+        let (id, newest) = burst.speak("long.wav");
+        burst.free();
+        burst.rig.wait("the newest", |_| burst.heard().len() == 2);
+        assert_eq!(first.played(), Some(false));
+        assert_eq!(waiting.played(), Some(false));
+        assert_eq!(newest.played(), None);
+        assert_eq!(burst.workers(), 1);
+        burst.rig.player.hush(id);
+        burst.quiet();
+        assert_eq!(newest.played(), Some(false));
+    }
+}
+
+#[test]
+fn a_stop_drops_the_newest_in_every_phase_and_it_is_told_after_the_output() {
+    type End = fn(&Player, u64);
+    let ends: [End; 3] = [
+        |player, _| player.stop(),
+        |player, _| player.interrupt(),
+        |player, id| player.hush(id),
+    ];
+    for end in ends {
+        let burst = Burst::new();
+        let (id, unanswered) = burst.speak("silent.wav");
+        burst
+            .rig
+            .wait("the request", |_| !burst.shop.paths().is_empty());
+        end(&burst.rig.player, id);
+        burst.quiet();
+        assert_eq!(unanswered.played(), Some(false));
+        assert!(burst.heard().is_empty());
+        burst.plays_next(9);
+        for count in [1, 2, 4] {
+            let (burst, first) = Burst::held();
+            let orders: Vec<_> = (1..=count)
+                .map(|number| burst.speak(&name(number)))
+                .collect();
+            let (id, newest) = orders.last().unwrap();
+            end(&burst.rig.player, *id);
+            assert!(!burst.rig.player.playing() && !burst.rig.player.quiet());
+            assert_eq!(burst.rig.activity(), Activity::Idle);
+            assert_eq!(newest.played(), None);
+            burst.free();
+            burst.quiet();
+            assert_eq!(first.played(), Some(false));
+            for (_, ticket) in &orders {
+                assert_eq!(ticket.played(), Some(false));
+            }
+            assert_eq!(burst.heard(), [LONG]);
+            assert_eq!(burst.shop.paths(), ["long.wav"]);
+            burst.plays_next(9);
+        }
+    }
+}
+
+#[test]
+fn a_stop_for_an_older_order_leaves_the_newest_alone() {
+    let (burst, _) = Burst::held();
+    let (older, _) = burst.speak("1.wav");
+    burst.speak("2.wav");
+    let (_, newest) = burst.speak("3.wav");
+    burst.rig.player.hush(older);
+    burst.free();
+    burst.quiet();
+    assert!(burst.whole(3));
+    assert_eq!(newest.played(), Some(true));
+}
+
+#[test]
+fn closing_drops_the_newest() {
+    let (burst, _) = Burst::held();
+    burst.speak("1.wav");
+    let (_, newest) = burst.speak("2.wav");
+    burst.rig.player.close();
+    assert_eq!(burst.announce("3.wav"), Err(STOPPING.into()));
+    burst.free();
+    assert!(
+        burst
+            .rig
+            .player
+            .wait_closed(Instant::now() + Duration::from_secs(20))
+    );
+    assert_eq!(newest.played(), Some(false));
+    assert_eq!(burst.threads(), 0);
+    assert_eq!(burst.shop.paths(), ["long.wav"]);
+}
+
+#[test]
+fn an_opening_voice_input_drops_the_newest() {
+    let (burst, _) = Burst::held();
+    burst.speak("1.wav");
+    let (_, newest) = burst.speak("2.wav");
+    burst.rig.engaged.store(true, Ordering::SeqCst);
+    assert_eq!(
+        burst.announce("3.wav"),
+        Err("the voice input is open".into())
+    );
+    assert!(!burst.rig.player.playing() && !burst.rig.player.quiet());
+    burst.free();
+    burst.quiet();
+    assert_eq!(newest.played(), Some(false));
+    assert_eq!(burst.heard(), [LONG]);
+    assert_eq!(burst.shop.paths(), ["long.wav"]);
+}
+
+#[test]
+fn an_alarm_goes_before_the_newest_and_no_message_takes_its_place() {
+    for late in [false, true] {
+        let (burst, _) = Burst::held();
+        let player = &burst.rig.player;
+        let (sender, told) = mpsc::channel();
+        player.listen(Box::new(move |id, heard| {
+            let _ = sender.send((id, heard));
+        }));
+        burst.speak("1.wav");
+        let (_, newest) = burst.speak("2.wav");
+        let sound = Sound::Finished(0);
+        let refused = player.chime(sound, false, false).unwrap_err();
+        assert_eq!(refused.reason, "the output is in use");
+        assert_eq!(newest.played(), None);
+        if late {
+            let due = Instant::now() - Duration::from_secs(40);
+            player.arm(1, Some(Pass { due, held: due }));
+        }
+        let alarm = player.chime(sound, !late, false).unwrap();
+        assert_eq!(burst.workers(), MAX_WORKERS + 1);
+        assert_eq!(newest.played(), Some(false));
+        assert_eq!(burst.announce("3.wav"), Err(ALARM_FIRST.into()));
+        assert_eq!(burst.threads(), MAX_WORKERS + 1);
+        burst.free();
+        burst.quiet();
+        let takes = burst.rig.booth.takes();
+        assert!(takes.last().unwrap().samples == chime::samples(sound));
+        assert_eq!(takes.len(), 2);
+        assert_eq!(burst.shop.paths(), ["long.wav"]);
+        assert_eq!(
+            told.try_iter().collect::<Vec<_>>(),
+            [(alarm.id, Heard::Begun)]
+        );
+        burst.plays_next(9);
+    }
+}
+
+#[test]
+fn the_newest_follows_an_alarm_that_has_begun_while_all_workers_are_taken() {
+    let burst = Burst::new();
+    let player = &burst.rig.player;
+    let (sender, told) = mpsc::channel();
+    player.listen(Box::new(move |_, heard| {
+        let _ = sender.send(heard);
+    }));
+    let held: Vec<_> = (0..MAX_WORKERS)
+        .map(|_| player.worker(MAX_WORKERS).unwrap())
+        .collect();
+    let refused = player.chime(Sound::Started, false, false).unwrap_err();
+    assert_eq!(refused.reason, BUSY);
+    player.chime(Sound::Finished(0), false, false).unwrap();
+    assert_eq!(told.recv_timeout(Duration::from_secs(20)), Ok(Heard::Begun));
+    burst.stuck.store(true, Ordering::SeqCst);
+    burst.speak("1.wav");
+    let (_, newest) = burst.speak("2.wav");
+    assert_eq!(burst.workers(), MAX_WORKERS + 1);
+    assert_eq!(burst.threads(), 1);
+    drop(held);
+    burst.free();
+    burst.quiet();
+    assert!(burst.whole(2));
+    assert_eq!(newest.played(), Some(true));
+    assert_eq!(burst.shop.paths(), ["2.wav"]);
+}
+
+#[test]
+fn an_order_without_a_worker_left_ends_as_not_played() {
+    let burst = Burst::new();
+    let player = &burst.rig.player;
+    let held: Vec<_> = (0..MAX_WORKERS)
+        .map(|_| player.worker(MAX_WORKERS).unwrap())
+        .collect();
+    let (_, newest) = burst.speak("1.wav");
+    assert!(player.playing());
+    drop(held);
+    assert_eq!(newest.played(), Some(false));
+    assert!(player.quiet() && !player.playing());
+    burst.plays_next(9);
+    assert_eq!(burst.shop.paths(), ["9.wav"]);
+}
+
+#[test]
+fn a_panic_in_the_output_leaves_no_order_behind() {
+    for alone in [false, true] {
+        let burst = Burst::new();
+        burst.stuck.store(true, Ordering::SeqCst);
+        burst.speak("long.wav");
+        burst.rig.wait("sound", |_| burst.heard() == [LONG]);
+        burst.rig.booth.panics.store(true, Ordering::SeqCst);
+        burst.rig.wait("the panic", |rig| {
+            rig.booth.takes().last().unwrap().discarded
+        });
+        let held = alone.then(|| burst.rig.player.worker(MAX_WORKERS).unwrap());
+        burst.speak("1.wav");
+        let (_, newest) = burst.speak("2.wav");
+        drop(held);
+        burst.free();
+        burst.quiet();
+        assert!(!burst.rig.player.healthy());
+        assert_eq!(newest.played(), Some(false));
+        assert_eq!(burst.rig.activity(), Activity::Idle);
+        assert_eq!(burst.shop.paths(), ["long.wav"]);
+    }
+}
+
+#[test]
+fn media_comes_back_after_a_burst() {
+    let burst = Burst::new();
+    burst.rig.play(&burst.shop.url("long.wav"));
+    burst.rig.wait("media", |_| burst.heard() == [LONG]);
+    for number in 1..=5 {
+        burst.announce(&name(number)).unwrap();
+        assert_eq!(burst.rig.activity(), Activity::Playing);
+    }
+    burst.rig.wait("media after the newest", |rig| {
+        let takes = rig.booth.takes();
+        let newest = takes
+            .iter()
+            .position(|take| take.samples == [level(5); MESSAGE]);
+        newest.is_some_and(|newest| {
+            newest + 1 < takes.len() && takes.last().unwrap().samples.last() == Some(&LONG)
+        })
+    });
+    let paths = burst.shop.paths();
+    assert_eq!(paths.iter().filter(|path| *path == "long.wav").count(), 1);
+    burst.rig.player.stop();
+    burst.rig.idle();
+}
+
+#[test]
+fn orders_stops_and_alarms_from_many_threads_leave_nothing_behind() {
+    let burst = Burst::new();
+    for round in 0..5 {
+        let over = AtomicBool::new(false);
+        let tickets = Mutex::new(Vec::new());
+        thread::scope(|scope| {
+            let orders: Vec<_> = (0..4)
+                .map(|caller| {
+                    let (burst, tickets) = (&burst, &tickets);
+                    scope.spawn(move || {
+                        for number in 0..25 {
+                            if caller % 2 == 0 {
+                                let _ = burst.announce(&name(number));
+                            } else {
+                                let ticket = ticket();
+                                let url = burst.shop.url("silent.wav");
+                                let player = &burst.rig.player;
+                                let _ = player.speak(&[&url], Order::now(), ticket.completion());
+                                tickets.lock().unwrap().push(ticket);
+                            }
+                            assert!(burst.workers() <= MAX_WORKERS + 1);
+                            thread::yield_now();
+                        }
+                    })
+                })
+                .collect();
+            scope.spawn(|| {
+                while !over.load(Ordering::SeqCst) {
+                    let _ = burst.rig.player.chime(Sound::Finished(0), true, false);
+                    thread::sleep(Duration::from_micros(700));
+                    burst.rig.player.stop();
+                    thread::sleep(Duration::from_micros(300));
+                    burst.rig.player.interrupt();
+                }
+            });
+            for thread in orders {
+                thread.join().unwrap();
+            }
+            over.store(true, Ordering::SeqCst);
+        });
+        let newest = 100 + round;
+        burst
+            .rig
+            .wait("the alarm", |_| burst.announce(&name(newest)).is_ok());
+        burst.quiet();
+        assert!(burst.whole(newest), "round {round}");
+        assert_eq!(burst.rig.activity(), Activity::Idle);
+        for ticket in tickets.into_inner().unwrap() {
+            assert_eq!(ticket.played(), Some(false));
+        }
+    }
+}
