@@ -117,12 +117,12 @@ Media goes on when the API client disconnects, as before. One limit applies to `
 ## How a stream is played
 
 ```text
-URL ─ source policy ─ media thread ─┬─ reader thread: HTTP ─ WAV ─ 4 KiB blocks ─ channel of one block
+URL ─ source policy ─ media thread ─┬─ reader thread: HTTP ─ WAV ─ 4 KiB blocks ─ queue of 320 blocks
                                     └─ claim ─ fade ─ volume/mute ─ DL2 ─ ceiling ─ output
 ```
 
 - The **media thread** lives as long as there is media. It alone holds the output for media, and takes it only when no speech is current, no voice run is engaged and the user has not paused. It marks its claim first and then asks the voice input once more; if a run began in between, it gives the claim back without a sample.
-- The **reader thread** belongs to one item. It blocks on the full channel while the media is held, TCP then stops the server, and the decoder keeps its position. An error or the end of the stream counts only when playback reaches it. The next reader starts after the previous one has ended.
+- The **reader thread** belongs to one item. It reads ahead until the queue holds 320 blocks, which is 1.25 MiB or 13.7 s of the mono stream from Home Assistant. It blocks on the full queue, also while the media is held, TCP then stops the server, and the decoder keeps its position. An error or the end of the stream counts only when playback reaches it. Stop and a new item drop the queue at once; a pause, a voice run and an announcement keep it. The next reader starts after the previous one has ended.
 - **Before the first sample** the agent waits until 500 ms of audio are in the receive buffer (at most half of it), the server has finished, or 1.5 s have passed. After an underrun it does not wait again, because the output does not report one.
 
 ### Formats
@@ -146,7 +146,9 @@ The agent decodes WAV only: 16-bit PCM, one or two channels, 8 to 96 kHz. MP3, F
 
 Music Assistant answers before it opens its source and gives itself up to 20 s, hence the 25 s.
 
-**A source that goes silent for 15 s**, for example because the router restarts, no longer ends the item. The agent plays what it has, releases the output and asks for the same URL again:
+**A source that goes silent for a shorter time** is not heard while the queue and the receive buffer last. With a file that is up to 12 s (measured). The queue is filled only when the source sends faster than real time: a live radio has in reserve only what its server sent at the start.
+
+**A source that goes silent for 15 s**, for example because the router restarts, no longer ends the item. The agent asks for the same URL again while it plays what it still has, and releases the output when nothing is left:
 
 - While the source cannot be reached, it asks at most once a second. The last attempt starts within 300 s, or about 340 s after a failed [new connection](#a-live-source-that-is-back), and may take some more time, about 25 s over `http` and 40 s over `https` (calculated from the limits, not measured). Each of the returns below has its own limit. The entity stays `PLAYING`; stop, pause, a voice run and announcements work as usual, and the limits for a pause and a hold count during the wait as well.
 - **Over `https`** every new connection needs a time to check the certificate. While the API connection that sent the command lives, it is asked. After it has closed, which is 70 to 90 s after the link was lost, the item uses the [last time that this connection gave it](announcements.md#the-time-of-an-item-that-returns).
@@ -174,14 +176,14 @@ Music Assistant answers before it opens its source and gives itself up to 20 s, 
 | Memory | Bound |
 |---|---|
 | receive buffer in the kernel, set before the connection | 192 KiB for media, 64 KiB for speech; the log says when the kernel gives less; two for media while a live source comes back |
-| audio in the agent | the decoder's 4 KiB, one block being collected, one in the channel, and at most two in the media thread; a block is 4 KiB plus at most one read, never more than 8 KiB |
+| audio in the agent | 320 blocks in the queue, the decoder's 4 KiB, one block being collected, and at most two in the media thread; a block is 4 KiB, so this is 1.25 MiB and 16 KiB; an item that ended keeps nothing |
 | beginning of an item, kept to tell a file from a live source | 32 KiB, and 32 KiB more while they are compared |
 | response head and WAV header | 8 KiB; other chunks before the audio are skipped up to 64 KiB without being kept |
 | queue | 16 × 2 KiB |
 | [conversion to 96000 Hz](announcements.md#the-dl2-format) | one table of filter weights, at most 282 KB (22050 Hz), one shared 55 KB filter kernel and per stream a few thousand input samples |
 | threads | two for media, two at most for speech |
 
-The design budget for all of it is 1 MiB. The checks ran before the converter kept a table, so their numbers do not include it; they measured 184 to 200 KiB more peak resident memory in the agent over a run with aioesphomeapi and 516 to 592 KiB over the longer run with Home Assistant, both with an endless stream, and no thread left over. The receive buffer is kernel memory and not in that number. An endless, fast source cannot raise it: the reader takes a block only when the previous one was taken for playback.
+The queue needs 1.25 MiB, and the design budget for all the rest is 1 MiB. The checks ran before the converter kept a table and before the queue was this long, so their numbers include neither; they measured 184 to 200 KiB more peak resident memory in the agent over a run with aioesphomeapi and 516 to 592 KiB over the longer run with Home Assistant, both with an endless stream, and no thread left over. The receive buffer is kernel memory and not in that number. An endless, fast source cannot raise it: the reader takes a block only when the queue has room for it.
 
 ### A live source that is back
 
