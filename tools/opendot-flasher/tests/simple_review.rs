@@ -363,6 +363,24 @@ fn userdata_with_techo5_gets_nothing() {
 }
 
 #[test]
+fn userdata_that_cannot_be_checked_is_not_called_an_earlier_installation() {
+    for reason in [
+        "has an upd_marker or is corrupted",
+        "does not mount read-only, it may never have been formatted; this tool never formats it",
+        "cannot be read in full",
+    ] {
+        let bench = Bench::at(Phase::Access);
+        bench.edit_journal(|state| state.written = false);
+        bench.fault(serde_json::json!({"access-check": reason}));
+        let engine = bench.engine();
+        assert_eq!(code(go(&engine, Go::Retry)), "E_DEVICE", "{reason}");
+        let problem = view(&engine).problem.unwrap();
+        assert_eq!(problem.checks, ["userdata-state"], "{reason}");
+        assert!(!bench.journal().written, "{reason}");
+    }
+}
+
+#[test]
 fn a_changed_key_or_settings_file_is_not_sent() {
     for name in ["access/authorized_keys", "stage/api.key"] {
         let phase = if name.starts_with("stage") {

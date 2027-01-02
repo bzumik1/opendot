@@ -3,6 +3,7 @@
 import base64
 import hashlib
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -12,7 +13,7 @@ import unittest
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE / "lab"))
-from check_fit import APPLETS
+from check_fit import OFFERED
 from make_fixtures import LEB, access_files, container, containers, half, noise, pairs, packed, ssh_key, stamped
 import transfer
 
@@ -76,7 +77,8 @@ class Library(unittest.TestCase):
         cls.bin.mkdir()
         for name in ("busybox", *BARE):
             (cls.bin / name).symlink_to(busybox)
-        cls.absent = set(APPLETS) - set(applets)
+        cls.used = {*re.findall(r"\bbusybox ([a-z0-9]+)", SCRIPT), "md5sum", "sha1sum"}
+        cls.absent = cls.used - set(applets)
         head, tail = SCRIPT.split("\ncommand=${1:-}\n")
         cls.library = cls.work / "library.sh"
         cls.library.write_text(head.replace("\nRUN=/run/opendot-flash\n", f"\nRUN={cls.work}/run\n"))
@@ -107,6 +109,10 @@ class LoaderTest(Library):
 
     def test_the_host_busybox_has_every_applet(self):
         self.assertEqual(self.absent, set())
+
+    def test_the_installer_system_has_every_applet(self):
+        self.assertGreater(len(self.used), 20)
+        self.assertEqual(self.used - set(OFFERED["applets"]), set())
 
     def test_accepts_good_loaders(self):
         for name, slot, text in (("plain", "a", "no slot stamp"), ("plain", "b", "no slot stamp"),

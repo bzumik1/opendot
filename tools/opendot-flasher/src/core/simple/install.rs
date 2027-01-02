@@ -477,8 +477,11 @@ impl Core {
 
     fn factory_userdata(&mut self) -> Outcome<()> {
         let outcome = self.flash(&["access", "check"], Part::Preparing)?;
-        if says(&outcome, "REFUSED: userdata") {
+        if says(&outcome, "REFUSED: userdata already holds ") {
             return Err(self.differs(vec!["userdata".to_owned()]));
+        }
+        if says(&outcome, "REFUSED: userdata ") {
+            return Err(self.differs(vec!["userdata-state".to_owned()]));
         }
         passed(outcome, &[FACTORY.to_owned()]).map(|_| ())
     }

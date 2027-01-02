@@ -26,7 +26,11 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 const SERIAL_FILE: &str = "release-serial";
-const WATCHDOG: &str = "no deadman, the watchdog is fed until a reset";
+const ARMED: [&str; 2] = [
+    "no deadman, the watchdog is fed until a reset",
+    "watchdog open, fed every 5 s",
+];
+const UNFED: &str = "watchdog not fed";
 const UNPLUG_LIMIT: Duration = Duration::from_secs(600);
 const OFF_SECONDS: u32 = 10;
 const ARM_LIMIT: Duration = Duration::from_secs(120);
@@ -577,8 +581,15 @@ impl Core {
         let count = self.setup.plan.device.mtd_count;
         let size = self.setup.probe_bytes;
         let od = self.od()?;
-        if !od.log_holds(WATCHDOG)? {
-            return Err(device("The installer system did not arm its watchdog."));
+        for line in ARMED {
+            if !od.log_holds(line)? {
+                return Err(device("The installer system did not arm its watchdog."));
+            }
+        }
+        if od.log_holds(UNFED)? {
+            return Err(device(
+                "The installer system does not feed the watchdog. The Echo will restart by itself.",
+            ));
         }
         let mtds = od.mtds()?;
         let flags_ok = mtds.len() == count

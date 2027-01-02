@@ -13,6 +13,12 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
+const LOG: [&str; 3] = [
+    "opendot-ramtest: up",
+    "opendot-ramtest: watchdog open, fed every 5 s",
+    "opendot-ramtest: no deadman, the watchdog is fed until a reset",
+];
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Runs {
     Linux,
@@ -134,6 +140,14 @@ fn mark_of(line: &str, name: &str) -> Option<String> {
             .take_while(char::is_ascii_alphanumeric)
             .collect(),
     )
+}
+
+fn log_lines(line: &str) -> usize {
+    line.split_once("$(busybox dmesg ")
+        .and_then(|(_, rest)| rest.split('\'').nth(1))
+        .map_or(0, |text| {
+            LOG.iter().filter(|entry| entry.contains(text)).count()
+        })
 }
 
 impl State {
@@ -1142,7 +1156,7 @@ impl Echo {
         } else if let Some(mark) = mark_of(line, "OD1P") {
             wire.raw(&format!("OD1P{mark}.{}", sha(FLASH_TOOL)));
         } else if let Some(mark) = mark_of(line, "OD1W") {
-            wire.raw(&format!("OD1W{mark}.1"));
+            wire.raw(&format!("OD1W{mark}.{}", log_lines(line)));
         } else if let Some(mark) = mark_of(line, "OD1S") {
             let sum = if state.helper.is_empty() {
                 String::new()

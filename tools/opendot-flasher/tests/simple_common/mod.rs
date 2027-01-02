@@ -16,8 +16,9 @@ use opendot_flasher::core::keys::{api_key_file, noise_key, normal_mac};
 use opendot_flasher::core::od1::Tuning;
 use opendot_flasher::core::package::{Build, PACKAGE_FILES, approved_text};
 use opendot_flasher::core::plan::Plan;
-use opendot_flasher::core::plan::Slot;
-use opendot_flasher::core::record::{NO_BUILD, SlotRecord, build_id, record_image};
+pub use opendot_flasher::core::plan::Slot;
+use opendot_flasher::core::record::{NO_BUILD, build_id};
+pub use opendot_flasher::core::record::{SlotRecord, record_image};
 pub use opendot_flasher::core::release::{self, Fetch};
 pub use opendot_flasher::core::simple::journal::SecondState;
 pub use opendot_flasher::core::simple::journal::{self, Journal};
@@ -39,6 +40,10 @@ use std::time::{Duration, Instant};
 pub const VOLUMES: [&str; 7] = [
     "boot_a", "boot_b", "system_a", "system_b", "cache", "uboot_a", "uboot_b",
 ];
+pub const INSTALLER_LOG: &str = "opendot-ramtest: up
+opendot-ramtest: watchdog open, fed every 5 s
+opendot-ramtest: no deadman, the watchdog is fed until a reset
+";
 const DRY: &str = "slot=b act=BOOT fit=ok rec=2 fc=0";
 const PASSWORD: &str = "a long passphrase";
 pub const SSID: &str = "Test Network";
@@ -83,14 +88,7 @@ fn template() -> &'static Path {
         let base = dir.join("device");
         let made = device(&["factory"], &base);
         assert!(made.status.success(), "{:?}", made);
-        let dmesg = base.join("root/bin/dmesg");
-        fs::write(
-            &dmesg,
-            "#!/bin/sh\necho 'no deadman, the watchdog is fed until a reset'\n",
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&dmesg, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(base.join("dmesg"), INSTALLER_LOG).unwrap();
         base
     })
 }
@@ -823,6 +821,8 @@ impl Disks for Echo {
     }
 }
 
+type KillWhen = Box<dyn Fn(&Journal) -> bool + Send>;
+
 pub struct Bench {
     pub root: PathBuf,
     pub base: PathBuf,
@@ -832,6 +832,7 @@ pub struct Bench {
     pub server: Arc<Server>,
     pub clock: Arc<Fast>,
     pub kill_at: Arc<Mutex<Option<Phase>>>,
+    kill_when: Arc<Mutex<Option<KillWhen>>>,
     pub every: Arc<Mutex<Option<BTreeSet<String>>>>,
     pub unsound: Arc<Mutex<Vec<String>>>,
 }
@@ -944,6 +945,7 @@ impl Bench {
             server,
             clock: Arc::new(Fast::default()),
             kill_at: Arc::new(Mutex::new(None)),
+            kill_when: Arc::new(Mutex::new(None)),
             every: Arc::new(Mutex::new(None)),
             unsound: Arc::new(Mutex::new(Vec::new())),
         }
@@ -953,12 +955,22 @@ impl Bench {
         self.echo.world.lock().unwrap()
     }
 
+    pub fn damage(&self, text: &'static str) {
+        self.echo.hw.wire.lock().unwrap().damage = Some(text);
+    }
+
+    pub fn typed(&self, text: &str) -> usize {
+        let wire = self.echo.hw.wire.lock().unwrap();
+        String::from_utf8_lossy(&wire.log).matches(text).count()
+    }
+
     pub fn started_normally(&self) {
         power(&self.base);
     }
 
     pub fn setup(&self) -> Setup {
         let kill = self.kill_at.clone();
+        let kill_when = self.kill_when.clone();
         let every = self.every.clone();
         let disk = self.echo.disk.clone();
         let unsound = self.unsound.clone();
@@ -991,6 +1003,15 @@ impl Bench {
                         .lock()
                         .unwrap()
                         .push(String::from_utf8_lossy(&saved).into_owned());
+                }
+                if own
+                    && kill_when
+                        .lock()
+                        .unwrap()
+                        .take_if(|when| when(&serde_json::from_slice(&saved).unwrap()))
+                        .is_some()
+                {
+                    panic!("killed in {phase:?}");
                 }
                 let mut kill = kill.lock().unwrap();
                 if own && *kill == Some(phase) {
@@ -1396,6 +1417,10 @@ impl Bench {
             fs::remove_dir_all(&self.session).unwrap();
             fs::rename(at_save, &self.session).unwrap();
         }
+    }
+
+    pub fn kill_when(&self, when: impl Fn(&Journal) -> bool + Send + 'static) {
+        *self.kill_when.lock().unwrap() = Some(Box::new(when));
     }
 
     pub fn kill(&self, phase: Phase) {

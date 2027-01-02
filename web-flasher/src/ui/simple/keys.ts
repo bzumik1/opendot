@@ -135,7 +135,7 @@ export const FAULTS: Record<Fault, Key> = {
   'no-start': 'demo.faults.no-start',
 }
 
-export type Entry = 'need' | 'unplug' | 'found' | 'closed' | 'back' | 'dead' | 'other' | 'unverified' | 'address' | 'return' | 'unnamed' | 'stop'
+export type Entry = 'need' | 'unplug' | 'found' | 'closed' | 'back' | 'dead' | 'other' | 'unverified' | 'address' | 'return' | 'unnamed' | 'earlier' | 'stop'
 
 export interface Stop {
   title: Key
@@ -147,6 +147,10 @@ export interface Stop {
   key: boolean
   cut: boolean
 }
+
+const EARLIER: Record<string, Key> = { userdata: 'ended.reason.leftover', opendot: 'ended.reason.present' }
+
+const earlierOf = (checks: string[]): Key | undefined => (checks.length === 1 ? EARLIER[checks[0] as string] : undefined)
 
 export const stopView = (problem: NonNullable<Simple['problem']>, restoring = false): Stop => {
   if (problem.code === 'E_ADDRESS') return { title: 'stopped.address.title', text: 'stopped.address.text', action: 'help', entry: 'address', light: 'idle', key: true, cut: false }
@@ -162,10 +166,13 @@ export const stopView = (problem: NonNullable<Simple['problem']>, restoring = fa
   if (problem.code === 'E_BACKUP' && problem.checks.length > 0) {
     return { title: 'stopped.title', text: 'stopped.uncertain.text', next: 'stopped.uncertain.next', action: problem.kind, entry: null, light: 'alarm', key: false, cut: false }
   }
+  const earlier = restoring ? undefined : earlierOf(problem.checks)
+  if (earlier) return { title: 'stopped.title', text: earlier, action: 'help', entry: 'earlier', light: 'alarm', key: false, cut: false }
   const differs = problem.checks.length > 0
   return {
     title: restoring ? 'stopped.back' : 'stopped.title',
     text: differs ? 'stopped.differs' : codeKey(problem.code),
+    ...(differs && !restoring && problem.kind === 'help' ? { next: 'stopped.earlier' as const } : {}),
     action: problem.kind,
     entry: differs ? 'other' : problem.kind === 'help' ? 'stop' : null,
     light: 'alarm',
@@ -214,10 +221,8 @@ const OWN: Record<string, Key> = {
   E_TAB: 'ended.reason.tab',
 }
 
-const EARLIER: Record<string, Key> = { userdata: 'ended.reason.leftover', opendot: 'ended.reason.present' }
-
 const reasonOf = ({ code, checks }: NonNullable<Simple['problem']>, written: boolean): Key => {
-  const earlier = checks.length === 1 ? EARLIER[checks[0] as string] : undefined
+  const earlier = earlierOf(checks)
   if (earlier) return earlier
   if (code === 'E_BACKUP' && checks.length > 0) return checks.includes(UNNAMED) ? 'stopped.unnamed.text' : 'stopped.uncertain.text'
   if (checks.length > 0) return 'stopped.differs'
@@ -247,7 +252,7 @@ export const endView = (problem: NonNullable<Simple['problem']>, { written, inst
     reason: reasonOf(problem, written),
     state: 'ended.clean.state',
     steps: [
-      ...(unfit || problem.code === 'E_FLASHSTATE' ? ['ended.clean.earlier' as const] : []), 'ended.clean.power',
+      ...(unfit || problem.checks.length > 0 || problem.code === 'E_FLASHSTATE' ? ['ended.clean.earlier' as const] : []), 'ended.clean.power',
       unfit ? 'ended.clean.unfit' : 'ended.clean.again',
     ],
     entry: unfit ? 'other' : 'stop',
@@ -291,5 +296,6 @@ export const QUESTIONS: (Question & { id: Entry })[] = [
   { id: 'address', q: 'help.address.q', a: 'help.address.a' },
   { id: 'return', q: 'help.return.q', a: 'help.return.a' },
   { id: 'unnamed', q: 'help.unnamed.q', a: 'help.unnamed.a' },
+  { id: 'earlier', q: 'help.earlier.q', a: 'help.earlier.a' },
   { id: 'stop', q: 'help.stop.q', a: 'help.stop.a' },
 ]

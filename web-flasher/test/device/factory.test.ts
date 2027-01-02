@@ -121,10 +121,10 @@ class Unit {
 
   flash(...args: string[]): { code: number; out: string } {
     const root = join(this.base, 'root')
-    const run = spawnSync('sh', [join(root, 'bin', 'opendot-flash'), ...args], {
+    const run = spawnSync('/bin/sh', [join(root, 'bin', 'opendot-flash'), ...args], {
       cwd: this.work,
       encoding: 'utf8',
-      env: { ...process.env, PATH: `${join(root, 'bin')}:${process.env.PATH}`, OD1_ROOT: root, LC_ALL: 'C' },
+      env: { ...process.env, PATH: join(root, 'bin'), OD1_HOST_PATH: process.env.PATH, OD1_ROOT: root, LC_ALL: 'C' },
     })
     return { code: run.status ?? -1, out: run.stdout + run.stderr }
   }

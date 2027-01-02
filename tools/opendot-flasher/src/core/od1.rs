@@ -92,6 +92,13 @@ struct Pending {
     idle: Option<Duration>,
 }
 
+fn decimal(text: &str) -> Option<u64> {
+    text.bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| text.parse().ok())
+        .flatten()
+}
+
 fn damaged() -> Stop {
     Stop::new("E_HASH", "The Echo sent a damaged answer.")
 }
@@ -282,12 +289,17 @@ impl Od1 {
                 "A command holds an unexpected character.",
             ));
         }
-        let mark = nonce();
-        self.type_line(&format!(
-            "echo OD1W''{mark}.$(dmesg 2>/dev/null | busybox grep -c '{text}')"
-        ))?;
-        let reply = self.until(&format!("OD1W{mark}."), None)?;
-        Ok(reply.trim().parse::<u64>().is_ok_and(|count| count > 0))
+        for _ in 0..=self.plan.limits.retries {
+            let mark = nonce();
+            self.type_line(&format!(
+                "echo OD1W''{mark}.$(busybox dmesg 2>/dev/null | busybox grep -c '{text}')"
+            ))?;
+            let reply = self.until(&format!("OD1W{mark}."), None)?;
+            if let Some(count) = decimal(reply.trim()) {
+                return Ok(count > 0);
+            }
+        }
+        Err(damaged())
     }
 
     pub fn start(&mut self) -> Outcome<Hello> {

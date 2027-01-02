@@ -520,6 +520,21 @@ describe('the volumes for the way back', () => {
     await expect(wayBack(backup, identity)).rejects.toMatchObject(TWO_VERSIONS)
   })
 
+  test.each([
+    ['layout', 0, 'second'], ['misc', 0, 'second'], ['boot_b', 0, 'second'], ['idme_nand', 0, 'second'], ['misc', 0, 'first'],
+  ] as const)('two copies of %s %i with the same sequence number are refused when the %s one has a damaged erase header', async (volume, lnum, which) => {
+    const held = BLOCKS.find((copy) => copy.volume === volume && copy.lnum === lnum) as Copy
+    const damaged = { ...held, badEc: true }
+    const { backup, identity } = await recognised(which === 'second' ? [...BLOCKS, damaged] : [damaged, ...BLOCKS])
+    await expect(wayBack(backup, identity)).rejects.toMatchObject(TWO_VERSIONS)
+  })
+
+  test('the same number in a volume that is not used does not matter', async () => {
+    const other = { volume: 'persist', lnum: 0, data: filled(0x11), sqnum: 700n }
+    const { backup, identity } = await recognised([...BLOCKS, other, { ...other, badEc: true }])
+    await expect(wayBack(backup, identity)).resolves.toMatchObject({ recorded: false })
+  })
+
   test('the identity that was judged is the one of the newer copy', async () => {
     const data = identityOf('020000000002')
     const { identity } = await recognised([...BLOCKS, newer('idme_nand', 0, data)])
