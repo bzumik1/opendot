@@ -20,7 +20,7 @@ fn answer_to(query: &Query, legacy: bool) {
     if answers.is_empty() {
         return;
     }
-    assert!(answers.len() + additionals.len() <= 6);
+    assert!(answers.len() + additionals.len() <= 5 + usize::from(!legacy));
     let questions = if legacy { &query.questions[..] } else { &[] };
     let reply = encode(query.id, questions, &answers, &additionals, legacy);
     let mut at = 12;
