@@ -1,0 +1,37 @@
+name: diag player lab
+on:
+  push:
+    branches: [t3-jakub-macbook-pro/v1-diag-r9-lab-long]
+permissions:
+  contents: read
+  actions: read
+defaults:
+  run:
+    shell: bash
+env:
+  SETUPS_IMAGE: ghcr.io/home-assistant/home-assistant:2026.12.2@sha256:03c0f60f78b6957be16883a996aca11ba3b8bb9cdde4110e6f926a85cdcb2c6d
+jobs:
+  lab:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      max-parallel: 1
+      matrix:
+        job: ["twenty 0 5","twenty 50 5","twenty 20 5"]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@v4
+        with: {name: agents, path: agents, run-id: 53262738345, github-token: "${{ github.token }}"}
+      - run: bash tools/r9/prepare.sh ${{ contains(matrix.job, 'hls') && 'hls' || '' }}
+      - run: sudo -E venv/bin/python -u tools/r9/music.py ${{ matrix.job }}
+      - if: always()
+        run: |
+          sudo chmod -R a+rX /tmp/journeys/out; cd /tmp/journeys/out
+          for f in nginx-*.log haproxy.log; do echo "== $f"; grep -ciE "timed out|cD" "$f"; done 2>/dev/null || true
+          for f in *-core.log; do echo "== $f"; grep -vE "aioesphomeapi|ffmpeg_proxy|Ignored unload" "$f" | tail -8 | cut -c1-240 || true; done
+          sudo gzip -9 *.jsonl
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: {name: "raw-${{ strategy.job-index }}", path: /tmp/journeys/out, retention-days: 3}
