@@ -123,7 +123,7 @@ URL ─ source policy ─ media thread ─┬─ reader thread: HTTP ─ WAV ─
 
 - The **media thread** lives as long as there is media. It alone holds the output for media, and takes it only when no speech is current, no voice run is engaged and the user has not paused. It marks its claim first and then asks the voice input once more; if a run began in between, it gives the claim back without a sample.
 - The **reader thread** belongs to one item. It reads ahead until the queue holds 320 blocks, which is 1.25 MiB or 13.7 s of the mono stream from Home Assistant. It blocks on the full queue, also while the media is held, TCP then stops the server, and the decoder keeps its position. An error or the end of the stream counts only when playback reaches it. Stop and a new item drop the queue at once; a pause, a voice run and an announcement keep it, so after a long pause a live radio has up to 13.7 s more of old sound (calculated). The next reader starts after the previous one has ended.
-- **Before the first sample** the agent waits until 500 ms of audio are in the receive buffer (at most half of it), the server has finished, or 1.5 s have passed. After an underrun it does not wait again, because the output does not report one.
+- **Before the first sample** the agent waits until 500 ms of audio are in the receive buffer (at most half of it), the server has finished, or 1.5 s have passed. After a gap it does not wait again. The speaker output [fills the gap with silence](announcements.md#the-speaker-output).
 
 ### Formats
 
@@ -194,7 +194,7 @@ To find out that a source is live, the agent reads and drops its first seconds. 
 - **Refused before it can have reached the conversion** (no connection, no time for the certificate, a failed TLS handshake, an error status such as the one for an address that Home Assistant has forgotten): the first connection plays on, without a reserve.
 - **Failed in any other way:** Home Assistant ends the first conversion as soon as it accepts the second request, so the first connection is given up. The agent goes on asking. For this it has at least 30 s after the moment by which the second connection had to sound, so the search lasts at most about 100 s instead of 60 s, and about 340 s instead of 300 s for a source that went silent. This happens once in a search and not for a source that was not found at all. Stop, another item, a pause, a voice run and announcements work in this time as before. When it finds the source again, it plays that connection at once and does not ask a second time, because some stations admit a second listener only after a while. This return is without a reserve too. It comes later than the first connection would have: by about 10 s for a station that frees the place of a listener after 3 s (measured). A station that keeps the place for about 40 s or longer may not be found again in time, and then the item ends (calculated).
 - **A station that sounds only some seconds after the request** needs this time twice, once for each connection. With 5 to 10 s the music comes back later by about as much (calculated).
-- **An HLS station without a reserve** usually ends after one to two minutes, at the ninth underrun.
+- **An HLS station without a reserve** has a short pause at every segment. The speaker output [fills it with silence](announcements.md#the-speaker-output).
 - One block of sound is enough for the second connection to count. A station that sends a second listener only a short sample and then closes can end the item.
 - If the source was away only shortly after its last return, before about four segments of sound, the agent reaches the old place before it can tell that the source is live, and plays on from there with a smaller reserve.
 
@@ -218,7 +218,7 @@ The delay of the segments grows until ffmpeg is a whole segment late; then it ta
 2. **One volume.** The DSP owns the volume: `Sink::owns_volume` tells `Attenuated` to stop scaling. The wrappers (`Capture`, `Dl2`, `Ceiling` and the `Box` that holds them) forward it. A wrapper that does not makes the output quieter, not louder.
 3. **−31 dBFS for media.** The DSP is always in front of the hardware route. Only a valid profile lets `--speaker-ceiling-dbfs` go above −31 dBFS, up to −12; the DSP then keeps every sample 3 dB below the ceiling and the agent checks it once more.
 4. The fade stays in front of the volume and `drain` plays the DSP's tail, because the microphone opens after `drain`.
-5. A real output needs a measured lead and an underrun report; then a new wait after an underrun becomes possible.
+5. A real output needs a measured lead. It fills the gaps of the source itself and does not report them to the player, so there is no new wait after a gap.
 6. One engine per process, `begin` when the queue has played or was dropped, and the volume of the engine starts at 0.
 
 ## Multi-room: Snapcast and Sendspin
