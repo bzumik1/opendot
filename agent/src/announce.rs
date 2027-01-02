@@ -1575,6 +1575,7 @@ pub(crate) mod tests {
             listened: Duration::from_millis(200),
             revive: Duration::ZERO,
             spare: Duration::from_secs(2),
+            rested: Duration::from_secs(3600),
         }
     }
 
