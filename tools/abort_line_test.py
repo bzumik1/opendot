@@ -1,6 +1,8 @@
 import ast
 import importlib.util
 import pathlib
+import re
+import types
 import unittest
 
 spec = importlib.util.spec_from_file_location("abort_line", pathlib.Path(__file__).with_name("abort_line.py"))
@@ -131,6 +133,28 @@ class Consumers(unittest.TestCase):
             for node in ast.walk(self.tree(name)):
                 if isinstance(node, ast.Assign) and isinstance(node.value, ast.Await) and ast.unparse(node.value.value.func).endswith("begin") and ast.unparse(node.value.value.func) in ("begin", "voice.begin"):
                     self.assertEqual(len(node.targets[0].elts), 3, ast.unparse(node))
+
+    def test_the_loss_check_counts_starts_and_not_replies(self):
+        message = "nothing was started while waiting for the old pipeline"
+        [condition] = [
+            node.args[0] for node in ast.walk(self.tree("ha-core-loss-check.py"))
+            if isinstance(node, ast.Call) and ast.unparse(node.func) == "check" and ast.unparse(node.args[1]) == repr(message)
+        ]
+        start, other = "voice: run 2 requested", "voice: run 3 requested"
+        early, late = (f"voice: mute off, client yes, run 2 {phase}, 0 frames sent" for phase in ("starting", "requested"))
+        for lines, expected in (
+            ([early, start], True),
+            ([start, late], True),
+            ([], False),
+            ([early], False),
+            ([late], False),
+            ([start, late, start], False),
+            ([start, late, other], False),
+            ([early, start, other], False),
+        ):
+            agent = types.SimpleNamespace(lines=["voice: run 1 requested", *lines])
+            passed = eval(ast.unparse(condition), {"agent": agent, "mark": 1, "re": re})
+            self.assertEqual(passed, expected, lines)
 
 
 if __name__ == "__main__":
