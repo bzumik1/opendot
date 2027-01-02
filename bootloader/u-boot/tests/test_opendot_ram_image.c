@@ -154,7 +154,9 @@ static void test_boot_image(void)
 	static const uint32_t pages[] = { 2048, 4096, 16384 };
 	static uint8_t image[16384 + 2 * FIT_SIZE];
 	uint32_t page;
+	size_t ran = 0;
 	size_t whole;
+	size_t len;
 	size_t i;
 
 	for (i = 0; i < sizeof(pages) / sizeof(pages[0]); i++) {
@@ -174,10 +176,10 @@ static void test_boot_image(void)
 		be32(image + page + 32, 0);
 		CHECK(fits(image, page + OD_FDT_HEADER_SIZE, page),
 		      "page %u, a header alone", page);
-		for (i = 1; i < OD_FDT_HEADER_SIZE; i++) {
-			make_header(image, page, i);
-			CHECK(!fits(image, page + i, 0),
-			      "page %u, %zu bytes of a header", page, i);
+		for (len = 1; len < OD_FDT_HEADER_SIZE; len++) {
+			make_header(image, page, len);
+			CHECK(!fits(image, page + len, 0),
+			      "page %u, %zu bytes of a header", page, len);
 		}
 		make_header(image, page, FIT_SIZE);
 		make_fit(image + page);
@@ -197,7 +199,9 @@ static void test_boot_image(void)
 		make_header(image, page, FIT_SIZE);
 		le32(image + OD_BOOTIMG_VERSION_OFF, 3);
 		CHECK(!fits(image, whole, 0), "page %u, version 3", page);
+		ran++;
 	}
+	CHECK(ran == 3, "%zu of 3 page sizes", ran);
 }
 
 int main(void)

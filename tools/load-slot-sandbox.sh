@@ -12,7 +12,7 @@ S=0x15000000
 
 load_slot_sources() {
 	cp -R "$out/work/src/u-boot" "$sb"
-	for f in cannoli.c cannoli.h opendot_ab.c opendot_ab.h opendot_diag.c opendot_diag.h opendot_fit.c opendot_fit.h opendot_stamp.c opendot_stamp.h fit_boot.c fit_boot.h telemetry.h; do
+	for f in cannoli.c cannoli.h opendot_ab.c opendot_ab.h opendot_diag.c opendot_diag.h opendot_fit.c opendot_fit.h opendot_ram_image.h opendot_stamp.c opendot_stamp.h opendot_start.h fit_boot.c fit_boot.h telemetry.h; do
 		cp "$board/$f" "$sb/cmd/"
 	done
 	cp "$tests/opendot_load_slot_test.c" "$tests/opendot_load_slot_test.h" "$sb/cmd/"

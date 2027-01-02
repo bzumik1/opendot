@@ -175,10 +175,10 @@ with zipfile.ZipFile(sys.argv[1]) as z, open(sys.argv[2], "wb") as f:
 ' "$inputs/zip/$1.zip" "$t/system-$1.sqfs"
 	if "$repo/tools/sign-fit.sh" --profile cannoli-612 --image "$inputs/$1/$IMAGE" --dtb "$inputs/$1/$DTB" --system "$t/system-$1.sqfs" \
 		"$tools" "$keydir" "$name" "$2" "$t/production-$1.itb" >"$t/production-$1.log" 2>&1 ||
-		[ -e "$t/production-$1.itb" ] || ! grep -q "the kernel has no system manifest" "$t/production-$1.log"; then
-		not_ok "sign-fit.sh --profile cannoli-612 refuses the kernel of $1: it has no system manifest" "$(cat "$t/production-$1.log")"
+		[ -e "$t/production-$1.itb" ] || ! grep -q "the kernel has no slot write guard, it is not one for a slot" "$t/production-$1.log"; then
+		not_ok "sign-fit.sh --profile cannoli-612 refuses the kernel of $1: it has no slot write guard" "$(cat "$t/production-$1.log")"
 	else
-		ok "sign-fit.sh --profile cannoli-612 refuses the kernel of $1: it has no system manifest"
+		ok "sign-fit.sh --profile cannoli-612 refuses the kernel of $1: it has no slot write guard"
 	fi
 	rm -f "$t/system-$1.sqfs"
 done
@@ -305,10 +305,10 @@ done
 echo "# sandbox: bootm, and od_fit_select() and opendot_boot of the board code; no kernel runs here"
 
 same=yes
-for f in fit_boot.c fit_boot.h opendot_fit.c opendot_fit.h; do
+for f in fit_boot.c fit_boot.h opendot_fit.c opendot_fit.h opendot_start.h; do
 	cmp -s "$board/$f" "$sb/cmd/$f" || same="$f differs"
 done
-is "the sandbox was built from the board's fit_boot.c and opendot_fit.c as they are now" yes "$same"
+is "the sandbox was built from the board's fit_boot.c, opendot_fit.c and opendot_start.h as they are now" yes "$same"
 is "the sandbox control DTB has the key of the production control DTB" \
 	"$(fdtget -t x "$prod_dtb" "/signature/key-$name" rsa,modulus) conf" \
 	"$(fdtget -t x "$sb_prod" "/signature/key-$name" rsa,modulus) $(fdtget -t s "$sb_prod" "/signature/key-$name" required)"

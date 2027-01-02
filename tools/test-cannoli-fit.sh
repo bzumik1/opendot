@@ -807,10 +807,10 @@ clean
 echo "# the package check is not the check at boot"
 
 same=yes
-for f in fit_boot.c opendot_fit.c opendot_fit.h; do
+for f in fit_boot.c opendot_fit.c opendot_fit.h opendot_start.h; do
 	cmp -s "$board/$f" "$sb/cmd/$f" || same="$f differs"
 done
-is "the sandbox was built from the board's fit_boot.c and opendot_fit.c as they are now" yes "$same"
+is "the sandbox was built from the board's fit_boot.c, opendot_fit.c and opendot_start.h as they are now" yes "$same"
 od_check() {
 	sandbox_run "$t/sb.log" 120 "$sb/u-boot" "$sb_prod" "if load hostfs - 48200000 $1; then od_fit_select 48200000 \${filesize}; fi"
 	sandbox_errno SELECT
