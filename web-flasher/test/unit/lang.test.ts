@@ -1,10 +1,13 @@
 import { readdirSync, readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, test } from 'vitest'
+import { RETURN_LIMIT } from '../../src/core/web/finish'
+import { PERMISSION_LIMIT } from '../../src/core/web/run'
 import { givenLanguage } from '../../src/host/fragment'
 import { languages, pickLanguage, plural, translate, type Tree } from '../../src/ui/lang/index'
 import { passwordError, ssidError } from '../../src/ui/simple/form'
-import { CODES, codeKey, FAULTS, KIND, outcome, PART, PHASE, POINT_TEXT, QUESTIONS, STAGES, stopView, WHY, workTitle } from '../../src/ui/simple/keys'
+import { announced, CODES, codeKey, FAULTS, KIND, outcome, PART, endView, PHASE, POINT_TEXT, QUESTIONS, refusedKey, STAGES, stopView, WEB_QUESTIONS, WEB_WHY, WHY, workTitle } from '../../src/ui/simple/keys'
+import type { Simple } from '../../src/core/backend'
 
 const source = fileURLToPath(new URL('../../src', import.meta.url))
 
@@ -92,7 +95,7 @@ describe('texts of the states', () => {
       has(entry.next)
       has(entry.button)
     }
-    for (const entry of QUESTIONS) {
+    for (const entry of [...QUESTIONS, ...WEB_QUESTIONS]) {
       has(entry.q)
       has(entry.a)
     }
@@ -139,6 +142,52 @@ describe('stops and results', () => {
     expect(stopView(problem('E_DEVICE'))).toMatchObject({ text: 'stopped.codes.E_DEVICE', entry: 'stop' })
   })
 
+  test('an uncertain part of the backup says how to make a new one', () => {
+    const view = stopView({ ...problem('E_BACKUP', ['boot_a']), kind: 'retry' })
+    expect(view).toEqual({ title: 'stopped.title', text: 'stopped.uncertain.text', next: 'stopped.uncertain.next', action: 'retry', entry: null, light: 'alarm', key: false, cut: false })
+    for (const name of Object.keys(languages)) {
+      for (const key of [view.text as string, view.next as string]) expect(translate(name, key), `${name} ${key}`).not.toBe(key)
+      expect(translate(name, view.next as string), name).toContain(translate(name, 'stopped.retry.button'))
+    }
+    expect(announced({ screen: 'stopped', restoring: false, plug: null, problem: { ...problem('E_BACKUP', ['boot_a']), kind: 'retry' } } as unknown as Simple)).toEqual(['stopped.title', 'stopped.uncertain.text', 'stopped.uncertain.next'])
+    expect(stopView(problem('E_BACKUP'))).toMatchObject({ text: 'stopped.codes.E_BACKUP', entry: 'stop' })
+  })
+
+  for (const checks of [['unnamed-data'], ['unnamed-data', 'boot_a'], ['flash', 'unnamed-data']]) {
+    test(`data that belongs to nothing known offers the help and no retry (${checks.join(', ')})`, () => {
+      const found = { ...problem('E_BACKUP', checks), kind: 'retry' as const }
+      const view = stopView(found)
+      expect(view).toEqual({ title: 'stopped.title', text: 'stopped.unnamed.text', next: 'stopped.unnamed.next', action: 'help', entry: 'unnamed', light: 'alarm', key: false, cut: false })
+      expect(announced({ screen: 'stopped', restoring: false, plug: null, problem: found } as unknown as Simple)).toEqual(['stopped.title', 'stopped.unnamed.text', 'stopped.unnamed.next'])
+      const answer = QUESTIONS.find(({ id }) => id === 'unnamed')
+      for (const name of Object.keys(languages)) {
+        for (const key of ['stopped.unnamed.text', 'stopped.unnamed.next', answer?.q as string, answer?.a as string]) {
+          expect(translate(name, key), `${name} ${key}`).not.toBe(key)
+          expect(translate(name, key), `${name} ${key}`).not.toContain(translate(name, 'stopped.retry.button'))
+        }
+      }
+    })
+  }
+
+  for (const checks of [['flash'], ['flash', 'idme_nand'], ['boot_a'], ['unread-block']]) {
+    test(`another uncertain backup keeps its advice (${checks.join(', ')})`, () => {
+      expect(stopView({ ...problem('E_BACKUP', checks), kind: 'retry' })).toMatchObject({ next: 'stopped.uncertain.next', action: 'retry', entry: null })
+    })
+  }
+
+  test('no text promises a return that the program can refuse', () => {
+    const refusal: Record<string, RegExp> = { en: /it stops|refuses|cannot bring it back/, cs: /zastaví se|odmítne|vrátit nedokáže/ }
+    const written: Record<string, RegExp> = { en: /already have written.*both cables connected/, cs: /už mohl do Echa zapisovat.*oba kabely nechte připojené/ }
+    const promise: Record<string, RegExp> = { en: /restore|original software/i, cs: /obnov|původní/i }
+    expect(Object.keys(refusal).sort()).toEqual(Object.keys(languages).sort())
+    for (const name of Object.keys(languages)) {
+      for (const key of ['restore.text', 'help.back.a', 'help.other.a']) expect(translate(name, key), `${name} ${key}`).toMatch(refusal[name] as RegExp)
+      expect(translate(name, 'plug.why.backed-up'), name).not.toMatch(promise[name] as RegExp)
+      expect(translate(name, 'help.other.a'), name).toMatch(written[name] as RegExp)
+    }
+    expect(stopView(problem('E_DEVICE', ['misc']), true)).toMatchObject({ title: 'stopped.back', action: 'help', entry: 'other' })
+  })
+
   test('a missing address opens its help, keeps the key and offers no retry', () => {
     expect(stopView({ ...problem('E_ADDRESS'), kind: 'retry' })).toEqual({
       title: 'stopped.address.title',
@@ -163,6 +212,100 @@ describe('stops and results', () => {
 
   test('the help has the entries of the stops', () => {
     expect(QUESTIONS.map((entry) => entry.id)).toEqual(expect.arrayContaining(['other', 'unverified', 'address', 'return', 'stop']))
+  })
+})
+
+const CLEAN = { written: false, installed: false }
+const WRITING = { written: true, installed: false }
+const INSTALLED = { written: true, installed: true }
+
+describe('the end of an installation in the page', () => {
+  const problem = (code: string, checks: string[] = []) => ({ code, kind: 'retry' as const, checks, interrupted: false })
+
+  test('every code says what happened and what to do, in both languages', () => {
+    for (const code of [...Object.keys(CODES), 'E_ADDRESS', 'E_RETURN', 'E_INSTALLED', 'E_NEVER_SEEN']) {
+      for (const at of [CLEAN, WRITING, INSTALLED]) {
+        for (const checks of [[], ['misc'], ['userdata'], ['opendot']]) {
+          const { title, reason, state, steps } = endView(problem(code, checks), at)
+          for (const key of [title, reason, state, ...steps]) {
+            for (const name of Object.keys(languages)) expect(translate(name, key), `${name} ${key}`).not.toBe(key)
+          }
+        }
+      }
+    }
+  })
+
+  test('only an installation that has written nothing can begin again', () => {
+    for (const code of [...Object.keys(CODES), 'E_ADDRESS', 'E_RETURN']) {
+      expect(endView(problem(code), WRITING).again, code).toBe(false)
+      expect(endView(problem(code), WRITING).steps, code).toContain('ended.written.again')
+    }
+    expect(endView(problem('E_BL2'), CLEAN)).toMatchObject({ reason: 'ended.reason.missed', state: 'ended.clean.state', again: true })
+    expect(endView(problem('E_BACKUP', ['unread-block']), CLEAN)).toMatchObject({ reason: 'stopped.uncertain.text', again: true, report: false })
+    for (const checks of [['unnamed-data'], ['unnamed-data', 'unread-block']]) {
+      const end = endView(problem('E_BACKUP', checks), CLEAN)
+      expect(end).toMatchObject({ reason: 'stopped.unnamed.text', entry: 'other', again: false, report: false })
+      expect(end.steps).toEqual(['ended.clean.earlier', 'ended.clean.power', 'ended.clean.unfit'])
+    }
+    expect(endView(problem('E_DEVICE', ['misc']), CLEAN)).toMatchObject({ reason: 'stopped.differs', again: false })
+  })
+
+  test('no text tells more than the page knows', () => {
+    expect(endView(problem('E_FLASH'), CLEAN).reason).toBe('ended.reason.before')
+    expect(endView(problem('E_FLASH'), WRITING).reason).toBe('ended.reason.step')
+    expect(endView(problem('E_FLASHSTATE'), INSTALLED).reason).toBe('ended.reason.report')
+    expect(endView(problem('E_INSTALLED'), WRITING).steps).toEqual(['ended.finished.open', 'ended.written.backup'])
+    expect(WEB_WHY['backed-up']).not.toBe(WHY['backed-up'])
+  })
+
+  test('the key stays at hand once OpenDot has answered', () => {
+    for (const code of ['E_LINK', 'E_POWER', 'E_FLASHSTATE', 'E_ADDRESS', 'E_RETURN']) {
+      expect(endView(problem(code), INSTALLED), code).toMatchObject({ state: 'ended.installed.state', again: false, key: true })
+      expect(endView(problem(code), WRITING), code).toMatchObject({ state: 'ended.written.state', again: false, key: false })
+    }
+    expect(endView(problem('E_ADDRESS'), INSTALLED)).toMatchObject({ title: 'stopped.address.title', state: 'ended.installed.state', key: true })
+    expect(endView(problem('E_RETURN'), INSTALLED)).toMatchObject({ title: 'stopped.unconfirmed.title', state: 'ended.installed.state', key: true })
+    expect(endView(problem('E_SESSION'), WRITING)).toMatchObject({ reason: 'ended.reason.earlier', key: false })
+  })
+
+  test('an Echo with files of an earlier installation is not called unknown software', () => {
+    const left = endView(problem('E_DEVICE', ['userdata']), CLEAN)
+    expect(left).toMatchObject({ reason: 'ended.reason.leftover', report: false, again: false, entry: 'other' })
+    expect(endView(problem('E_DEVICE', ['misc']), CLEAN)).toMatchObject({ reason: 'stopped.differs', report: true })
+    expect(left.steps[0]).toBe('ended.clean.earlier')
+    const present = endView(problem('E_DEVICE', ['opendot']), CLEAN)
+    expect(present).toMatchObject({ reason: 'ended.reason.present', report: false, again: false, entry: 'other' })
+    expect(present.steps[0]).toBe('ended.clean.earlier')
+    expect(endView(problem('E_FLASHSTATE'), CLEAN).steps).toEqual(['ended.clean.earlier', 'ended.clean.power', 'ended.clean.again'])
+    expect(endView(problem('E_BL2'), CLEAN).steps).toEqual(['ended.clean.power', 'ended.clean.again'])
+  })
+
+  test('the limits in the texts are the ones of the program', () => {
+    for (const name of Object.keys(languages)) {
+      expect(translate(name, 'allow.end'), name).toContain(` ${PERMISSION_LIMIT / 60000} `)
+      expect(translate(name, 'allow.endInstalled'), name).toContain(` ${RETURN_LIMIT / 60000} `)
+    }
+  })
+
+  test('a finished installation is not called an early end when the page is opened again', () => {
+    expect(endView(problem('E_INSTALLED'), WRITING)).toMatchObject({ title: 'ended.finished.title', again: false })
+  })
+
+  test('the help of the page has the entry that its last screen opens', () => {
+    expect(WEB_QUESTIONS.map((entry) => entry.id)).toContain('unverified')
+  })
+
+  test('a screen reader hears the end and not the steps of the program', () => {
+    const simple = { screen: 'stopped', restoring: false, plug: null, problem: problem('E_FLASH'), web: { contact: null, allow: null, file: null, ...WRITING } }
+    expect(announced(simple as unknown as Simple)).toEqual(['ended.title', 'ended.reason.step', 'ended.written.state'])
+  })
+
+  test('a wrong backup file is called wrong, not missing', () => {
+    const showing = { web: { contact: null, allow: null, file: 'show', ...CLEAN } } as unknown as Simple
+    expect(refusedKey('E_FILE', showing)).toBe('show.wrong')
+    expect(refusedKey('E_KEYS', showing)).toBe('stopped.codes.E_KEYS')
+    expect(refusedKey('E_STATE', showing)).toBe('web.behind')
+    expect(refusedKey('E_FILE', {} as Simple)).toBe('stopped.codes.E_FILE')
   })
 })
 

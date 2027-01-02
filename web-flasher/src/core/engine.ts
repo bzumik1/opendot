@@ -19,7 +19,7 @@ import { COPY_B, judgeReport, parseReport, type Report } from './report'
 import { OPTIONAL, PUBLIC, sized } from './roles'
 import { LinkLost, Stop } from './stop'
 import { copyFile, digestSource, load, save, type Source, type Store } from './store'
-import { compareIdme, imageLength, pebOf, RAW_PEB, readVolume, scanUbi } from './ubi'
+import { checkUbi, chooseUbi, compareIdme, contested, imageLength, pebOf, RAW_PEB, readVolume, scanUbi, type RawSource, type UbiMap, UNNAMED } from './ubi'
 import { inspectPair, inspectSingle } from './uboot'
 
 const DEVICE_KINDS = ['attach', 'presave', 'provision', 'write', 'write-pair', 'verify-pair', 'leave']
@@ -40,6 +40,16 @@ const presaveStep = stepIndex('presave')
 const bare = (value: string): string => value.replace(/^[ \t\r\n]+|[ \t\r\n]+$/g, '')
 
 const hide = (line: string): string => line.replace(/\b(unit|fingerprint is|idme_nand \d+ bytes) [0-9a-f]{64}/g, '$1 (not shown)')
+
+const certain = async (source: RawSource, map: UbiMap, ecc: number[]): Promise<void> => {
+  const volumes = await contested(source, map, plan.writable, ecc)
+  if (volumes.length === 0) return
+  const names = volumes.join(', ')
+  if (volumes.includes(UNNAMED)) {
+    throw new Stop('E_UNCERTAIN', `The backup is not certain (${names}): the flash holds data, and nothing shows to which volume it belongs. Nothing is written. A new backup or a normal start of the Echo will probably not solve this.`)
+  }
+  throw new Stop('E_UNCERTAIN', `It is not certain what ${names} holds: the backup has a damaged or doubled block there. Nothing is written. Letting the Echo start normally once may help. Then begin again in a new session folder.`)
+}
 
 export const helperLines = (tool: Uint8Array): string[] => {
   const file = '/tmp/opendot-reboot-arg'
@@ -64,6 +74,7 @@ export class Engine implements Backend {
   private error: Snapshot['error'] = null
   private log: string[] = []
   private kitChecked = false
+  private judged = false
   private stamped: Snapshot['stamped'] = null
   private barKept = true
   private mirrored = false
@@ -698,6 +709,7 @@ export class Engine implements Backend {
     const hello = await od.hello()
     if (hello.job !== 'none' || hello.attached) throw new Stop('E_DEVICE', 'Another session has opened the flash of this Echo. Go on with the folder of that session. Restart the Echo only if no write was interrupted.')
     this.kitChecked = false
+    this.judged = false
     const earlier = this.journal.idmePeb === null ? null : await readManifest(this.host.store)
     if (earlier) await this.sameFlash(od, earlier)
     await runBackup(
@@ -720,7 +732,9 @@ export class Engine implements Backend {
     const volumes: Record<string, string> = {}
     let first: First = 'unclear'
     try {
-      const map = await scanUbi(source, eccOffsets(manifest))
+      const map = await chooseUbi(source)
+      await certain(source, map, eccOffsets(manifest))
+      await checkUbi(source, map, eccOffsets(manifest))
       const shapes = new Map<string, { head: Bytes; used: number }>()
       for (const [i, { name }] of plan.volumes.entries()) {
         this.working(`Reading ${name} from the backup`, i, plan.volumes.length)
@@ -1006,9 +1020,12 @@ export class Engine implements Backend {
         throw new Stop('E_BACKUP', 'The saved settings of the Echo are missing or damaged. Nothing is written without a whole way back.')
       }
     }
+    return manifest
+  }
+
+  private async acceptKit(manifest: Manifest): Promise<void> {
     await this.preference(manifest)
     this.kitChecked = true
-    return manifest
   }
 
   private async preference(manifest: Manifest): Promise<void> {
@@ -1028,12 +1045,66 @@ export class Engine implements Backend {
     throw await this.bar('The backup shows that this Echo begins with copy B of U-Boot. An earlier version of this program did not look at that. The installation cannot go on from here. Use the way back.')
   }
 
+  private async verdict(manifest: Manifest): Promise<void> {
+    const source = ubiSource(this.host.store, manifest)
+    await certain(source, await chooseUbi(source), eccOffsets(manifest))
+  }
+
+  private async doubt(manifest: Manifest): Promise<unknown> {
+    try {
+      await this.verdict(manifest)
+      return null
+    } catch (error) {
+      return error
+    }
+  }
+
+  private async closeUncertain(hello: Hello): Promise<boolean> {
+    if (!hello.attached) return true
+    try {
+      await this.sameUnit(hello)
+    } catch (error) {
+      if (error instanceof LinkLost) throw error
+      return false
+    }
+    await this.must(['detach'], 'Closing the flash', [])
+    return true
+  }
+
+  private async setAside(error: unknown, hello: Hello | null): Promise<unknown> {
+    if (!(error instanceof Stop && error.code === 'E_UNCERTAIN')) return error
+    const closed = hello !== null && (await this.closeUncertain(hello))
+    const { journal } = this
+    journal.mode = 'forward'
+    journal.rollback = null
+    if (closed) {
+      journal.attached = false
+      journal.barred = false
+    }
+    await this.persist()
+    return error
+  }
+
+  private nothingBegun(): boolean {
+    const { started, verified } = this.journal
+    return this.step.all === true && !started && !verified.some((line) => line.startsWith('Way back: '))
+  }
+
+  private async judgeWayBack(hello: Hello | null): Promise<void> {
+    if (this.judged || (hello?.rolling ?? null) !== null || !this.nothingBegun()) return
+    const error = await this.doubt(await this.checkKit())
+    if (error !== null) throw await this.setAside(error, hello)
+    this.judged = true
+  }
+
   private async attach(od: Od1, hello: Hello, input: StepInput): Promise<Outcome> {
     const { journal } = this
     const { boot } = hello
     if (journal.attached) this.sealed()
     const manifest = await this.checkKit()
     const untouched = journal.mode === 'forward' && (!journal.attached || this.step.all === true)
+    const error = untouched ? await this.doubt(manifest) : null
+    if (error === null) await this.acceptKit(manifest)
     if (untouched) {
       const stale = manifest.parts.some((part) => part.boot !== boot)
       if (stale || Object.keys(journal.volumes).length === 0) {
@@ -1044,6 +1115,7 @@ export class Engine implements Backend {
         throw new Stop('E_AGAIN', 'The flasher was restarted since the backup, so the flash is compared with the backup once more. Your files stay.')
       }
     }
+    if (error !== null) throw await this.setAside(error, hello)
     await this.sameFlash(od, manifest)
     if (!journal.attached) {
       journal.attached = true
@@ -1063,8 +1135,12 @@ export class Engine implements Backend {
 
   private async reopen(od: Od1, hello: Hello, input: StepInput): Promise<Outcome> {
     if (!hello.attached) return this.attach(od, hello, input)
+    const untouched = this.journal.mode === 'forward' && this.step.all === true
+    const manifest = untouched || !this.kitChecked ? await this.checkKit() : null
+    const error = untouched && manifest ? await this.doubt(manifest) : null
+    if (error !== null) throw await this.setAside(error, hello)
     await this.sameUnit(hello)
-    if (!this.kitChecked) await this.checkKit()
+    if (manifest) await this.acceptKit(manifest)
     return this.confirmUnit('Checking the flash', false)
   }
 
@@ -1292,6 +1368,7 @@ export class Engine implements Backend {
     if (journal.mode === 'forward') {
       if (!journal.attached) throw new Stop('E_STATE', 'Nothing was written yet, so there is nothing to bring back.')
       if (input.phrase !== 'GO BACK') throw new Stop('E_CONFIRM', 'Type GO BACK to bring the old software back.')
+      if (this.nothingBegun()) await this.judgeWayBack(this.link.kind === 'serial' ? await this.settle(this.link.device) : null)
       journal.mode = 'rollback'
       journal.rollback = 'write'
       await this.persist()
@@ -1331,6 +1408,7 @@ export class Engine implements Backend {
     const od = this.serial()
     await this.follow()
     const hello = await this.settle(od)
+    await this.judgeWayBack(hello)
     await this.reopen(od, hello, {})
     if (!journal.started) {
       journal.started = true

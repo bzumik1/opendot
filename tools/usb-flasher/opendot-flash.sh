@@ -59,6 +59,7 @@ usage: opendot-flash attach [UNIT_SHA256]
        opendot-flash rollback userdata BACKUP_TAR SHA256
        opendot-flash rollback factory SUMS SHA256
        opendot-flash access ACCESS_DIR
+       opendot-flash access check
        opendot-flash access undo ACCESS_DIR
        opendot-flash provision STAGE_DIR BACKUP_TAR
        opendot-flash baseline NEW_BACKUP_TAR
@@ -1241,7 +1242,7 @@ access_gate() {
 	unit_gate
 	locate userdata
 	clean || die "userdata has an upd_marker or is corrupted"
-	check_access "$1"
+	[ $# -eq 0 ] || check_access "$1"
 	mkdir -p "$MNT"
 	busybox mount -t ubifs -o ro,noatime ubi0:userdata "$MNT" ||
 		die "userdata does not mount read-only, it may never have been formatted; this tool never formats it"
@@ -1292,7 +1293,24 @@ access_undo() {
 	say "VERIFIED userdata has no techo5-linux, the rest of userdata unchanged"
 }
 
+access_check() {
+	[ $# -eq 0 ] || usage
+	access_gate
+	for file in "$MNT/opendot" "$BASELINE" "$BASELINE.new" "$MNT/techo5-linux" "$MNT/techo5-linux.new"; do
+		! there "$file" || die "userdata already holds ${file##*/}"
+	done
+	rest_print > /dev/null || die "userdata cannot be read in full"
+	unmount_userdata
+	trap - EXIT
+	say "VERIFIED userdata has no opendot and no techo5-linux"
+}
+
 do_access() {
+	if [ "${1:-}" = check ]; then
+		shift
+		access_check "$@"
+		return
+	fi
 	if [ "${1:-}" = undo ]; then
 		shift
 		access_undo "$@"

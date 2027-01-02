@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'vitest'
 import { hex, padded, sha, view } from '../../src/core/bytes'
 import { LEB, plan } from '../../src/core/plan'
-import { compareIdme, imageLength, pebOf, readVolume, scanUbi, RAW_PEB } from '../../src/core/ubi'
+import { chooseUbi, compareIdme, contested, imageLength, otherImage, pebOf, readVolume, scanUbi, RAW_PEB } from '../../src/core/ubi'
 import { squashfs } from './vectors'
 import { LAYOUT, dumpOf, idOf, layoutPebs, padLeb, peb, source, toRaw, volumeTable, type Block } from './ubi-image'
 
@@ -145,6 +145,25 @@ describe('UBI extraction', () => {
     expect(compareIdme(raw(before), new Uint8Array(RAW_PEB).fill(0xff))).toBe('moved')
   })
 
+  test('an identity block counts only while the checksum of its volume header is right', () => {
+    const before = peb(7, block('idme_nand', 0, 10n, 0x11))
+    const at = view(before).getUint32(16)
+    const spoilt = before.slice()
+    spoilt[at + 13] = (spoilt[at + 13] as number) ^ 1
+    expect(compareIdme(toRaw([before]), toRaw([spoilt]))).toBe('moved')
+  })
+
+  test('another image of the flash is told only by whole first headers', () => {
+    const [mine, theirs] = [7, 9].map((image) => peb(image, block('idme_nand', 0, 10n, 0x11))) as [Uint8Array, Uint8Array]
+    const spoilt = theirs.slice()
+    spoilt[60] = (spoilt[60] as number) ^ 1
+    expect(otherImage(toRaw([mine]), toRaw([theirs]))).toBe(true)
+    expect(otherImage(toRaw([mine]), toRaw([mine]))).toBe(false)
+    expect(otherImage(toRaw([mine]), toRaw([spoilt]))).toBe(false)
+    expect(otherImage(toRaw([spoilt]), toRaw([mine]))).toBe(false)
+    expect(otherImage(toRaw([mine]), new Uint8Array(RAW_PEB).fill(0xff))).toBe(false)
+  })
+
   test('an identity block that is cut off is not compared', () => {
     const whole = toRaw([peb(7, block('idme_nand', 0, 10n, 0x11))])
     for (const short of [new Uint8Array(0), whole.subarray(0, RAW_PEB - 1)]) {
@@ -156,5 +175,106 @@ describe('UBI extraction', () => {
   test('helper hashes agree', () => {
     expect(blankVolume('misc', new Uint8Array(0))).toBe(sha(padded(LEB)))
     expect(hex(padLeb(new Uint8Array(1)).subarray(0, 2))).toBe('00ff')
+  })
+})
+
+describe('the copy that the Echo may read', () => {
+  const at = { vidAt: 2048 }
+  const real = (volume: string, sqnum: bigint, extra: Partial<Block> = {}): Uint8Array => peb(7, block(volume, 0, sqnum, 0x11, extra), at)
+  const table = (sqnum: bigint, lnum = 0, options = {}): Uint8Array => peb(7, { volume: LAYOUT, lnum, sqnum, data: volumeTable() }, { ...at, ...options })
+  const judgedAlone = ['misc', 'idme_nand', 'uboot_a', 'uboot_b', 'tee1', 'tee2', 'scp_a', 'scp_b', 'mcupm_a', 'mcupm_b']
+  const found = async (blocks: Uint8Array[], saved: string[] = [], ecc: number[] = []): Promise<string[]> => {
+    const image = source(toRaw([table(1n, 0), table(2n, 1), ...blocks]))
+    return contested(image, await chooseUbi(image), saved, ecc)
+  }
+  const newer = (volume: string, extra: Partial<Block> = {}): Uint8Array => peb(7, block(volume, 0, 20n, 0x22, extra), { ...at, badEc: true })
+
+  test('ordinary leftovers are not contested', async () => {
+    expect(
+      await found(
+        [
+          real('boot_a', 10n),
+          real('boot_a', 5n),
+          real('boot_a', 30n, { copy: true, badDataCrc: true }),
+          real('misc', 10n, { copy: true, badDataCrc: true }),
+          real('misc', 11n),
+          real('system_a', 10n),
+          real('system_a', 11n, { copy: true }),
+        ],
+        ['boot_a', 'system_a'],
+      ),
+    ).toEqual([])
+  })
+
+  test('a newer copy with a damaged erase header is contested where it counts', async () => {
+    const blocks = [real('boot_a', 10n), newer('boot_a')]
+    expect(await found(blocks, ['boot_a'])).toEqual(['boot_a'])
+    expect(await found(blocks)).toEqual([])
+    for (const name of judgedAlone) expect(await found([real(name, 10n), newer(name)]), name).toEqual([name])
+    expect(await found([real('persist', 10n), newer('persist')])).toEqual([])
+    expect(await found([table(20n, 0, { badEc: true })])).toEqual(['volume-table'])
+    expect(await found([table(20n, 1, { badEc: true })])).toEqual(['volume-table'])
+  })
+
+  test('a single copy with a damaged erase header is contested', async () => {
+    expect(await found([newer('misc')])).toEqual(['misc'])
+  })
+
+  test('a whole copy wins over a damaged one, then the higher number', async () => {
+    expect(await found([real('misc', 30n, { copy: true, badDataCrc: true }), newer('misc')])).toEqual(['misc'])
+    expect(await found([real('misc', 10n), newer('misc', { copy: true, badDataCrc: true })])).toEqual([])
+    expect(await found([real('misc', 10n), newer('misc', { copy: true })])).toEqual(['misc'])
+    expect(await found([real('misc', 30n), newer('misc')])).toEqual([])
+  })
+
+  test('two copies with the same number are contested in either order', async () => {
+    for (const name of ['misc', 'boot_a']) {
+      const blocks = [real(name, 20n), newer(name)]
+      expect(await found(blocks, ['boot_a']), name).toEqual([name])
+      expect(await found([...blocks].reverse(), ['boot_a']), name).toEqual([name])
+    }
+    expect(await found([table(1n, 0, { badEc: true })])).toEqual(['volume-table'])
+    expect(await found([real('persist', 20n), newer('persist')])).toEqual([])
+  })
+
+  test('a block with a damaged volume header does not count', async () => {
+    expect(await found([real('misc', 10n), newer('misc', { badHeader: true })])).toEqual([])
+  })
+
+  test('data that no volume header names makes the backup uncertain', async () => {
+    const { peb: size, page } = plan.limits
+    const header = 2 * size
+    const [second, last] = [header + page, header + size - page]
+    const used = (extra: Partial<Block> = {}, badEc = false): Uint8Array => peb(7, block('persist', 0, 20n, 0x22, extra), { ...at, badEc })
+    const begun = peb(7, block('persist', 0, 20n, 0xff, { badHeader: true }), at)
+    const unnamed = ((data) => data.fill(0xff, 2048, 2112))(used())
+    const wiped = used().fill(0xff, 0, page)
+    const bad = { badHeader: true }
+    const free = peb(7, null, at)
+    const cases: [string, Uint8Array, number[], string[]][] = [
+      ['whole', used(), [], []],
+      ['volume header', used(bad), [], ['unnamed-data']],
+      ['begun', begun, [], []],
+      ['begun, unread header', begun, [header], []],
+      ['begun, unread data', begun, [last], ['unread-block']],
+      ['unread data', used(bad), [second], ['unread-block']],
+      ['erase header', used({}, true), [], []],
+      ['both', used(bad, true), [], []],
+      ['both, unread', used(bad, true), [header], ['unread-block']],
+      ['no volume header', unnamed, [], []],
+      ['no header, unread', unnamed, [header], ['unnamed-data']],
+      ['free', free, [], []],
+      ['free, unread', free, [header], []],
+      ['read as blank', wiped, [header], ['unread-block']],
+      ['another block', used(), [header - page, header + size], []],
+      ['unread header', used(bad), [header], ['unnamed-data']],
+      ['unread block', used(bad), [header, last], ['unread-block']],
+    ]
+    for (const [name, data, ecc, names] of cases) expect(await found([data], [], ecc), name).toEqual(names)
+  })
+
+  test('data without a volume header is told together with a contested volume', async () => {
+    const blocks = [real('misc', 10n), newer('misc'), peb(7, block('cache', 0, 9n, 0x33, { badHeader: true }), at)]
+    expect(await found(blocks)).toEqual(['unnamed-data', 'misc'])
   })
 })

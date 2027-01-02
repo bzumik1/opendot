@@ -2,7 +2,7 @@ use super::journal::{Ending, Phase, Pinned, Reserve, Restart, Trial};
 use super::outside::{Answer, Login};
 use super::{Core, Loader, Outside, Shared, state};
 use crate::api::LinkKind;
-use crate::api::{Outcome, Part, Plug, PlugPhase, PlugWhy, ReleaseState, Screen, Stop};
+use crate::api::{Outcome, Part, Plug, PlugPhase, PlugWhy, ReleaseState, Screen, Stop, Watch};
 use crate::core::bl2usb::{self, RamImage};
 use crate::core::bytes::{self, random, sha, text};
 use crate::core::fastboot::Fastboot;
@@ -402,6 +402,8 @@ impl Core {
     pub(super) fn again(&self) -> PlugWhy {
         if self.journal.restore.is_some() {
             PlugWhy::Restore
+        } else if self.journal.phase == Phase::Read {
+            PlugWhy::Connect
         } else {
             PlugWhy::Again
         }
@@ -456,6 +458,9 @@ impl Core {
                 in_time(self.now())?;
                 self.sleep(Duration::from_millis(500))?;
             }
+            if !was_there {
+                self.may_have_started()?;
+            }
             let mut left = OFF_SECONDS;
             while left > 0 {
                 self.plug(show(PlugPhase::Wait, left));
@@ -464,10 +469,7 @@ impl Core {
                     Some(LinkKind::None) => left -= 1,
                     Some(_) => {
                         was_there = true;
-                        if self.journal.dump > 0 && !self.journal.nand_start {
-                            self.journal.nand_start = true;
-                            self.persist()?;
-                        }
+                        self.may_have_started()?;
                         in_time(self.now())?;
                         continue 'cut;
                     }
@@ -475,6 +477,25 @@ impl Core {
                 }
             }
             return Ok(());
+        }
+    }
+
+    pub(super) fn may_have_started(&mut self) -> Outcome<()> {
+        if self.journal.dump == 0 || self.journal.nand_start {
+            return Ok(());
+        }
+        self.journal.nand_start = true;
+        self.persist()
+    }
+
+    pub(super) fn count_windows(&mut self, watch: &dyn Watch) -> Outcome<()> {
+        match watch.windows() {
+            Some(1) => Ok(()),
+            Some(0) | None if self.volumes_done() => {
+                self.unwatched = true;
+                Ok(())
+            }
+            _ => self.may_have_started(),
         }
     }
 
@@ -628,6 +649,7 @@ impl Core {
         }
         self.unsure = false;
         self.drop_link();
+        let watch = self.setup.outside.hardware.watch();
         self.countdown(why)?;
         self.journal.restart = Some(Restart::Armed);
         self.persist()?;
@@ -658,6 +680,7 @@ impl Core {
                 return Err(self.missed(stop));
             }
         };
+        self.count_windows(watch.as_ref())?;
         self.record_start(&hello)?;
         self.reconcile = self.journal.written;
         Ok(hello)
@@ -716,8 +739,11 @@ impl Core {
         if !self.journal.nand_start || self.journal.dump == 0 {
             return Ok(true);
         }
+        if !self.journal.written && self.journal.acceptance.is_some() {
+            return self.read_again();
+        }
         if !self.journal.written {
-            self.new_dump()?;
+            self.new_dump(None)?;
             return Ok(false);
         }
         self.later_dump()?;

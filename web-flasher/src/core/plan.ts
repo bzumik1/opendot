@@ -37,11 +37,6 @@ export interface RecordSpec {
   b: 'old' | 'new' | null
 }
 
-export interface UsbId {
-  vendorId: number
-  productId: number
-}
-
 export interface Plan {
   version: number
   limits: {
@@ -58,6 +53,11 @@ export interface Plan {
     maxFit: number
     maxBootFit: number
   }
+  usb: {
+    serial: string
+    loader: { vendorId: number; productId: number }
+    installer: { vendorId: number; productId: number }
+  }
   device: {
     fastboot: { vendor: number; product: number }
     serial: { vendor: number; product: number }
@@ -65,7 +65,6 @@ export interface Plan {
     mtdCount: number
     ubiMtd: number
   }
-  usb: { serial: string; loader: UsbId; installer: UsbId }
   flasherFits: string[]
   flashTools: string[]
   rebootTools: string[]

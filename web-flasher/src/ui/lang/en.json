@@ -14,7 +14,7 @@
   },
   "pill": {
     "connected": "Echo connected",
-    "waiting": "Echo not connected",
+    "waiting": "No connection to the Echo",
     "lost": "Program not connected",
     "demo": "Simulated Echo"
   },
@@ -35,11 +35,10 @@
     "on": "Echo Dot 5 with power and USB cable connected.",
     "done": "Echo Dot 5 with a green light ring, power and USB cable connected.",
     "power": "Power",
-    "usb": "USB"
-  },
-  "noProgram": {
-    "title": "The simple installation needs the OpenDot program on your computer",
-    "text": "This page alone offers only expert mode. Start the program, and it opens this page by itself."
+    "usb": "USB",
+    "plainOff": "Echo Dot with the power unplugged and the cable to the computer connected.",
+    "plainOn": "Echo Dot with power and the cable to the computer connected.",
+    "computer": "Computer"
   },
   "connecting": {
     "title": "Connecting to the program",
@@ -111,7 +110,7 @@
   "plug": {
     "why": {
       "connect": "The Echo needs a fresh start so that this computer can talk to it.",
-      "backed-up": "The backup is complete. The program has checked that it can use it to restore the original software.",
+      "backed-up": "The backup is complete. The program has checked its files.",
       "checked": "One more check is done.",
       "start": "OpenDot is written to the Echo and checked.",
       "again": "The program could not confirm the start. We will try it once more.",
@@ -161,7 +160,7 @@
       "reading": "Copying the software of the Echo to this computer",
       "reading-again": "Reading it a second time to be sure",
       "identify": "Checking that this Echo is a supported one",
-      "way-back": "Checking that the original software could be restored",
+      "way-back": "Checking that the software from the backup could be restored",
       "copying": "Making the second copy",
       "preparing": "Getting the Echo ready",
       "settings": "Saving your Wi-Fi settings",
@@ -171,7 +170,10 @@
       "boot-files": "Writing the files that start the Echo",
       "closing": "Finishing up",
       "starting": "Waiting for OpenDot to start",
-      "restoring": "Writing the original software back"
+      "restoring": "Writing the original software back",
+      "stored-copy": "Checking the copy on this computer",
+      "saved-file": "Comparing the saved file with the copy",
+      "comparing": "Comparing the Echo with the backup"
     },
     "writing": "Do not disconnect anything",
     "calm": "Leave everything connected.",
@@ -201,7 +203,7 @@
   },
   "install": {
     "title": "Install OpenDot",
-    "text": "OpenDot does not start without Wi-Fi. Enter the network that the Echo should use at home.",
+    "text": "OpenDot does not start without Wi-Fi settings. Enter the network that the Echo should use at home.",
     "ssid": "Wi-Fi name",
     "password": "Wi-Fi password",
     "ssidHelp": "Exactly as it is written. The limit is 32 characters, fewer with accented letters.",
@@ -257,7 +259,8 @@
       "copied": "Copied",
       "failed": "Copying did not work. Select the key and copy it.",
       "label": "Key",
-      "text": "Home Assistant asks for it once. Do not share it."
+      "text": "Home Assistant asks for it once. Do not share it.",
+      "once": "Copy it before you close this page, the page does not show it again. It is also in the saved backup file."
     },
     "ha": {
       "title": "Add it to Home Assistant",
@@ -274,7 +277,7 @@
   },
   "restore": {
     "title": "Return the original software",
-    "text": "The program will try to restore the original software from your backup and remove OpenDot.",
+    "text": "The program will try to restore the original software from your backup and remove OpenDot. If it finds changes in the Echo that the backup cannot undo, it stops, and this program cannot bring the original software back.",
     "button": "Return the original software",
     "cancel": "Cancel",
     "dialog": {
@@ -288,11 +291,30 @@
     "title": "The original software is back",
     "text": "The program restored the original software and checked it. It could not check whether the Echo starts. Keep the backup."
   },
+  "compat": {
+    "summary": "Report this Echo so that it can be supported",
+    "what": "This is a short list in English of what differs on this Echo, without any personal data.",
+    "label": "Text of the report",
+    "public": "The report is public and you need a GitHub account; GitHub shows it to you once more before it is published.",
+    "demo": "This Echo is only simulated.",
+    "open": "Open the report on GitHub",
+    "copy": "Copy the report",
+    "copied": "The report is copied.",
+    "failed": "The report could not be copied. Select the text and copy it yourself."
+  },
   "stopped": {
     "title": "The installation stopped",
     "back": "The return of the original software stopped",
-    "differs": "This Echo has different software than the one OpenDot was tested with.",
+    "differs": "The software of this Echo is not the one OpenDot was tested with, or a part of it could not be read.",
     "unchanged": "Nothing was changed.",
+    "uncertain": {
+      "text": "A part of the memory of the Echo is damaged or stored twice, and it is not certain which version is valid. This backup cannot be used.",
+      "next": "Unplug the power of the Echo and leave the USB cable connected. Plug the power in again, let the Echo start normally and wait until it is ready. That may help. Then click “Try again” to make a new backup. If this message comes back, OpenDot cannot be installed on this Echo: unplug the power and the USB cable, then plug the power in and use the Echo as before. Keep the backup."
+    },
+    "unnamed": {
+      "text": "The memory of the Echo holds data that the program cannot assign to anything. It may be a part of the original software that the backup would miss, so OpenDot cannot be installed on this Echo with this program.",
+      "next": "Trying again or starting the Echo normally will probably not solve this. Unplug the power and the USB cable, then plug the power in and use the Echo as before. Keep the backup."
+    },
     "retry": {
       "next": "Check both cables and leave the power connected.",
       "button": "Try again"
@@ -331,7 +353,8 @@
       "E_WIFI": "The Wi-Fi details could not be used.",
       "E_SESSION": "The saved progress cannot be used.",
       "E_STATE": "The page was behind the program.",
-      "E_UNEXPECTED": "Something unexpected happened."
+      "E_UNEXPECTED": "Something unexpected happened.",
+      "E_NOTE": "The page cannot read its note about earlier installations in this browser. If you have never started an installation here, allow the page to save data and load it again. If you have, do not start another one, not even in another browser."
     },
     "address": {
       "title": "OpenDot runs, but Home Assistant may not find it",
@@ -353,6 +376,48 @@
       "button": "The Echo already lost power"
     }
   },
+  "ended": {
+    "title": "The installation has ended early",
+    "reason": {
+      "missed": "The page did not reach the Echo while it was starting.",
+      "earlier": "In this browser an installation had already reached the part that writes to an Echo.",
+      "address": "The Echo is using a different network address than expected.",
+      "return": "The page could not confirm that the Echo returned to its normal system after the last check.",
+      "before": "The Echo could not finish a step that comes before the writing.",
+      "device": "Another Echo answered, or this one is not in the state that the page expected.",
+      "step": "The Echo did not finish one step of the installation.",
+      "disk": "The browser could not keep the files of this installation. Check that this computer has enough free space.",
+      "data": "Some data is not what the page expected.",
+      "tab": "This tab may not work with the Echo any more. Another tab may have taken over.",
+      "leftover": "Files of an earlier installation are already on this Echo. Its original software may not be complete any more, so do not throw away an older backup.",
+      "present": "OpenDot was already written to this Echo, completely or in part. If you have a backup from before that, keep it: a new one would not hold the original software.",
+      "report": "The report of the Echo is not the one that the page expected."
+    },
+    "clean": {
+      "state": "The page had not begun to write OpenDot to the Echo.",
+      "power": "Unplug the power, wait 10 seconds and plug it in again. The Echo should then start with the software it had before.",
+      "again": "If you want to try again, let the Echo start first and then begin from the beginning. The page makes a new backup.",
+      "unfit": "OpenDot cannot be installed on this Echo now. You can unplug the USB cable and use the Echo as before.",
+      "button": "Start from the beginning",
+      "earlier": "If OpenDot was already being installed on this Echo and the installation ended early, do not do the steps below. Leave the cables as they are and ask for help with OpenDot."
+    },
+    "written": {
+      "state": "The page had already reached the part that writes to the Echo. It cannot tell how much is written. This version of the page cannot go on, and it cannot return the original software.",
+      "cables": "Leave the cables as they are: do not unplug anything and do not plug anything in.",
+      "backup": "Keep the saved backup file. Without it there is no way back to the original software.",
+      "again": "Do not start the installation of this Echo again, not even in another browser.",
+      "help": "The code of the error is under Details. Add it when you ask for help with OpenDot, but never send the backup."
+    },
+    "installed": {
+      "state": "OpenDot is written to the Echo, but the page could not finish its last check. This version of the page cannot go on with the check, and it cannot return the original software."
+    },
+    "finished": {
+      "title": "OpenDot was already written from this browser",
+      "text": "From this browser OpenDot was written to an Echo. The page does not know whether it started, or whether its last check was finished.",
+      "state": "This version of the page can neither install another Echo from the same browser nor return the original software.",
+      "open": "If that installation ended early, leave the cables of that Echo as they are and do not start it again, not even in another browser."
+    }
+  },
   "error": {
     "action": "That did not work.",
     "code": "Code: {code}"
@@ -364,8 +429,8 @@
   },
   "expert": {
     "title": "Open expert mode?",
-    "text": "This mode can write to a real Echo, and a mistake can leave the Echo unable to start. It shows every single step, is in English and is meant for people who know the details.",
-    "demo": "In this demo the Echo stays simulated. Outside the demo this mode can write to a real Echo. It shows every single step, is in English and is meant for people who know the details.",
+    "text": "This mode can write to a real Echo, and a mistake can leave the Echo unable to start. It was never tried on a real Echo. It shows every single step, is in English and is meant for people who know the details.",
+    "demo": "In this demo the Echo stays simulated. Outside the demo this mode can write to a real Echo, though it was never tried on one. It shows every single step, is in English and is meant for people who know the details.",
     "confirm": "Open expert mode",
     "cancel": "Stay here"
   },
@@ -406,7 +471,7 @@
     },
     "back": {
       "q": "Can I go back to Alexa?",
-      "a": "Once writing has begun, you can try to restore the original software from your backup. Keep the backup, there is no way back without it."
+      "a": "Once writing has begun, you can try to restore the original software from your backup. This is not certain: if the program finds changes in the Echo that the backup cannot undo, it refuses. Keep the backup, there is no way back without it."
     },
     "dead": {
       "q": "The Echo does not start",
@@ -414,7 +479,7 @@
     },
     "other": {
       "q": "The Echo has different software",
-      "a": "OpenDot was not tried with it, so it cannot be installed there. Only if the screen says that nothing was changed: unplug the power and the USB cable, then plug the power in and use the Echo as before. Keep the backup."
+      "a": "OpenDot was not tried with it, so it cannot be installed there. Only if the screen says that nothing was changed: unplug the power and the USB cable, then plug the power in and use the Echo as before. Keep the backup. If the screen does not say so, the program may already have written to the Echo: leave both cables connected, keep the backup and ask for help with OpenDot. If the return of the original software stopped with this message, this program cannot bring it back. If the installation stopped with it, the program may refuse the return too."
     },
     "unverified": {
       "q": "What if the start of OpenDot could not be verified?",
@@ -428,9 +493,218 @@
       "q": "The return to the normal system was not confirmed",
       "a": "The program could not confirm that the Echo returned to its normal system after the last check. Leave both cables connected. Do not repeat the check. You can try to restore the original software from your backup."
     },
+    "unnamed": {
+      "q": "The memory of the Echo holds data that nobody can assign",
+      "a": "A mark in the memory of the Echo that says what a piece of data belongs to is damaged. The piece may be unimportant, or it may be a part of the original software. The program cannot tell, and without a complete backup there would be no safe way back. So it wrote no part of OpenDot, and OpenDot cannot be installed on this Echo with this program. Trying again or starting the Echo normally will probably not solve this. Unplug the power and the USB cable, then plug the power in and use the Echo as before. Keep the backup."
+    },
     "stop": {
       "q": "The program stopped and offers no next step",
       "a": "Leave both cables connected and keep the backup folder. Find the error code under Details. Include it when asking for help with OpenDot. Never send the backup itself."
     }
+  },
+  "web": {
+    "none": {
+      "title": "There is nothing to install yet",
+      "text": "No official release of OpenDot is available yet, so these four steps cannot install anything. They do not touch your Echo."
+    },
+    "refused": {
+      "title": "This release was refused",
+      "text": "The files of the release did not pass the check. The page sends nothing to the Echo."
+    },
+    "cannot": {
+      "title": "Open this page in another browser",
+      "text": "This browser cannot talk to the Echo. Open this page on a computer in Chrome or Edge.",
+      "insecure": "This page was opened without a secure connection. Open it from its https address in Chrome or Edge.",
+      "phone": "A phone or a tablet cannot do this. Open this page on a computer in Chrome or Edge."
+    },
+    "check": {
+      "title": "Get your Echo ready",
+      "text": "You need your Echo Dot 5th generation with the cable from inside it plugged into this computer, and its power adapter within reach. This first step changes nothing on the Echo.",
+      "button": "Continue"
+    },
+    "off": {
+      "title": "Unplug the power",
+      "text": "Pull the Echo’s power adapter out of the socket. Leave the cable to the computer plugged in.",
+      "button": "I unplugged the power",
+      "still": "The page still sees the Echo, so the Echo seems to have power. Pull the adapter out of the socket, the page goes on by itself."
+    },
+    "rest": {
+      "title": "Wait a moment",
+      "text": "The Echo has to be without power for 10 seconds."
+    },
+    "ready": {
+      "title": "Get ready to plug in",
+      "text": "Hold the power adapter right at the socket. After the button the page counts down: plug in when it says NOW, then press the button that appears.",
+      "button": "Start counting"
+    },
+    "count": {
+      "title": "Plug in when it says NOW",
+      "text": "Keep the adapter ready.",
+      "now": "NOW"
+    },
+    "click": {
+      "title": "Now press the button",
+      "text": "You have a few seconds.",
+      "button": "Press here"
+    },
+    "hold": {
+      "title": "Wait a moment",
+      "text": "The browser is about to ask for your permission."
+    },
+    "answer": {
+      "title": "Look at the window at the top",
+      "text": "If the window offers your Echo, take your time and press Allow. If it says that nothing was found, press Block.",
+      "addon": "The browser may first ask to add a small add-on of its own. Allow that too."
+    },
+    "pick": {
+      "title": "One quick moment comes next",
+      "text": "Hold the power adapter right at the socket. The button opens a small window. About 5 seconds after you plug in, the Echo shows up in it only for an instant.",
+      "button": "Open the window",
+      "again": "If you miss it, you can try again."
+    },
+    "plugNow": {
+      "title": "Plug in the power now",
+      "text": "Then watch the small window. The Echo shows up in it after about 5 seconds.",
+      "mouse": "Put the mouse just below the title of the window. Click quickly and move it a little from side to side while you do.",
+      "enter": "As soon as a blue line appears under the mouse, press Enter once. Not earlier, that would close the window.",
+      "miss": "Nothing appeared, or the line is gone already? Press Cancel in the window.",
+      "end": "Nothing appeared, or the line is gone already? Press Cancel in the window. The installation then ends."
+    },
+    "plug": {
+      "title": "Plug in the power",
+      "text": "Plug the adapter into the socket. The page finds the Echo by itself.",
+      "nothing": "I plugged it in, nothing happens",
+      "end": "If the page does not find the Echo within two minutes, the installation ends."
+    },
+    "sending": {
+      "title": "Sending to the Echo",
+      "text": "Do not unplug anything."
+    },
+    "missed": {
+      "title": "That did not work this time",
+      "late": "The button was not pressed in time.",
+      "blocked": "No permission was given. The Echo may have been plugged in too early or too late.",
+      "busy": "The Echo could not be reached. Close other pages and programs that may be using it.",
+      "failed": "The page could not send everything to the Echo.",
+      "silent": "The page did not see the Echo this time.",
+      "calm": "The page has not written anything to the Echo.",
+      "button": "Try again",
+      "gone": "The Echo shows up only for an instant, so this happens.",
+      "firefox": "Is it not working? Chrome and Edge give you only half a second to confirm. If you open this page in Firefox 151 or newer, you have plenty of time.",
+      "partly": "The page has not written anything to the Echo, but the Echo may be stuck in the middle of its start. Unplug its power, wait 10 seconds and plug it in again. The page leads you through it."
+    },
+    "help": {
+      "title": "Let us check a few things",
+      "text": "It did not work several times in a row. The page has not written anything to the Echo.",
+      "cable": "Plug the cable straight into the computer, without a hub.",
+      "power": "Pull the power adapter out completely and wait the full 10 seconds.",
+      "mac": "On a Mac, allow the new accessory if macOS asks, then try again.",
+      "linux": "On Linux, your user may need the right to use this kind of device. A browser installed as Snap or Flatpak may not have it at all.",
+      "other": "Close other tabs and programs that talk to the Echo.",
+      "button": "Try again"
+    },
+    "forgotten": {
+      "title": "The browser did not recognise the Echo again",
+      "button": "Start again",
+      "text": "The browser did not show the Echo to the page. Start again from the beginning."
+    },
+    "sent": {
+      "title": "The first program is sent",
+      "confirmed": "The Echo confirmed that it is starting it.",
+      "unknown": "Everything was sent, but the Echo did not confirm that it started.",
+      "next": "Leave everything connected, the page goes on by itself."
+    },
+    "closed": {
+      "title": "The window is closed",
+      "text": "If the Echo has not shown up yet, press Enter and the window opens again.",
+      "button": "Open the window again",
+      "gone": "It disappeared or never appeared",
+      "help": "Did a help page open instead? Close it, you do not need it."
+    },
+    "leftover": "Close the small window at the top. The page does not need it now.",
+    "questions": {
+      "need": {
+        "q": "What do I need?",
+        "a": "An Echo Dot 5th generation with a data cable soldered inside, plugged into this computer, and its power adapter. A computer on mains power, the name and password of your Wi-Fi and a safe place for the backup file. We expect it to take about 90 minutes. You do not install any program."
+      },
+      "changes": {
+        "q": "Does this change anything on the Echo?",
+        "a": "Not before you choose the saved backup file. Until then the page only reads the Echo. When the file matches, the page starts to replace the software of the Echo with OpenDot."
+      },
+      "unplug": {
+        "q": "When may I unplug the Echo?",
+        "a": "Only when the page asks for it. While it says “Do not disconnect anything”, leave the power and the cable connected."
+      },
+      "missing": {
+        "q": "The Echo does not show up",
+        "a": "It shows up about 5 seconds after you plug in the power, and only for an instant. Pull the adapter out for the full 10 seconds, plug the cable straight into the computer without a hub, and disconnect other Echos. When the page misses the Echo, only the first start can be repeated. The screen says when there is only one try."
+      },
+      "closed": {
+        "q": "I closed the page",
+        "a": "If you had not chosen the saved backup file yet, the page had written nothing to the Echo: open it again and start from the beginning. If you had, it may have begun to write: leave the cables as they are and keep the backup file. This version of the page cannot go on with an interrupted installation, and it cannot return the original software."
+      },
+      "stop": {
+        "q": "The installation ended early",
+        "a": "The screen says whether the page had reached the part that writes to the Echo. If it had not, unplug the power for 10 seconds, plug it in again and start from the beginning. If it had, leave the cables as they are and keep the backup file: this version of the page cannot go on and cannot return the original software. The code of the error is under Details. Add it when you ask for help with OpenDot, but never send the backup."
+      },
+      "other": {
+        "q": "OpenDot cannot be installed on this Echo",
+        "a": "OpenDot was not tested with the software of this Echo, a part of it could not be read or assigned to anything, or files of an earlier installation are on it. Follow the steps on the screen. If you have already saved a backup file, keep it."
+      },
+      "unverified": {
+        "q": "What if the start of OpenDot could not be verified?",
+        "a": "The Echo did not report over the USB cable. Leave both cables connected and keep the backup file. Look in Home Assistant for the name that the page shows: if the Echo is there, OpenDot runs and only the check is missing. It can appear only when it is in reach of your Wi-Fi and the name and password were right. This page cannot repeat the check or return the original software yet."
+      }
+    },
+    "taken": {
+      "title": "This page is open in another tab",
+      "text": "Go on in the other tab. Or close it and load this page again."
+    },
+    "begin": "You need a USB data cable soldered inside the Echo. We expect the installation to take about 90 minutes. When the screen asks, you unplug the power, at least four times. Some starts have only one try, the screen then says so. The USB cable stays connected. This version of the page cannot bring the original software back.",
+    "waiting": "Stay at the computer. The Echo restarts during the check, and the browser may ask you to allow it again.",
+    "once": {
+      "clean": "This start has only one try. If the page misses the Echo, the installation ends and you start from the beginning. The page has not begun to write OpenDot to the Echo yet.",
+      "written": "This start has only one try. If the page misses the Echo, the installation ends here. OpenDot is then only partly written, and this page cannot go on or return the original software yet."
+    },
+    "backup": {
+      "text": "The page first asks for your home Wi-Fi, because the backup file also holds the settings of the new system. Then it reads the Echo and makes the backup. Nothing is written to the Echo before you save the file and show it to the page.",
+      "button": "Continue"
+    },
+    "form": {
+      "title": "Your home Wi-Fi",
+      "button": "Continue",
+      "dialog": {
+        "title": "Make the backup now?",
+        "text": "The page reads the software of the Echo twice. You then save the backup and show the saved file. Only after that the page replaces this software with OpenDot. Do not unplug anything until the screen asks for it.",
+        "confirm": "Make the backup"
+      }
+    },
+    "why": {
+      "backed-up": "The saved backup file is complete and matches the copy that the page made."
+    },
+    "behind": "The page was not up to date. Try again."
+  },
+  "allow": {
+    "title": "Allow the Echo once more",
+    "text": "The page cannot see the Echo yet. The browser may need your permission again, because the Echo shows up as a new device after this step.",
+    "installed": "The page cannot see the Echo yet. OpenDot should be starting on it now. The browser sees it as a new device and may need your permission again. The Echo restarts during the last check, so this can come more than once.",
+    "how": "Press the button. If the small window shows a line, choose it and confirm it. Take your time. If the window stays empty, close it and leave everything connected. The Echo may need more time, so press the button again after a minute. If the window is still empty then, the Echo may have started other software than the page expected.",
+    "button": "Open the window",
+    "end": "If the Echo does not show up, the page ends the installation by itself, after 10 minutes at the latest.",
+    "endInstalled": "The page then ends this step by itself, after 25 minutes at the latest."
+  },
+  "save": {
+    "title": "Save the backup",
+    "text": "The copy of the software that is in this Echo now is complete and checked. Save the file where it stays safe, best on another disk. Without it this software can never come back. This version of the page cannot write it back yet.",
+    "secret": "The file contains keys that give access to your Wi-Fi and Echo. Do not share it.",
+    "button": "Save the file"
+  },
+  "show": {
+    "title": "Show the saved file",
+    "text": "The page reads the saved file and compares it with the copy that it made. Wait until the browser has finished saving it, then choose the file here. Nothing is sent anywhere.",
+    "button": "Choose the saved file",
+    "again": "Save the file again",
+    "next": "When the file matches, the installation starts at once: the page replaces the software of the Echo with OpenDot, and Alexa is gone. This version of the page cannot undo that.",
+    "wrong": "This is not the backup that the page saved, or the file is not complete. Choose the file again, or save it again."
   }
 }

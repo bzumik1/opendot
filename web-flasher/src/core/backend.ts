@@ -1,8 +1,11 @@
 import type { First } from './bl2'
+import type { Contact } from './contact'
+import type { Chosen } from './gate'
 import type { KeyMode } from './journal'
 import type { Port } from './od1'
 import type { UsbPipe } from './fastboot'
 import type { Source, Store } from './store'
+import type { Stage as UsbStage } from './web/parts'
 
 export interface Busy {
   label: string
@@ -73,8 +76,19 @@ export type WorkPart =
   | 'closing'
   | 'starting'
   | 'restoring'
+  | 'stored-copy'
+  | 'saved-file'
+  | 'comparing'
 export type Copied = 'none' | 'done' | 'declined' | 'lost'
 export type ProblemKind = 'retry' | 'plug' | 'help' | 'restore'
+
+export interface WebPart {
+  contact: Contact | null
+  allow: UsbStage | null
+  file: 'save' | 'show' | null
+  written: boolean
+  installed: boolean
+}
 
 export interface Simple {
   screen: Screen
@@ -93,6 +107,7 @@ export interface Simple {
   recovery: boolean
   resumed: boolean
   details: string[]
+  web?: WebPart | null
 }
 
 export type SimpleDo =
@@ -101,6 +116,9 @@ export type SimpleDo =
   | { go: 'backup' }
   | { go: 'second'; disk: string }
   | { go: 'second-skip' }
+  | { go: 'allow' }
+  | { go: 'save' }
+  | { go: 'show'; file: Chosen }
   | { go: 'install'; ssid: string; password: string }
   | { go: 'restore-ask' }
   | { go: 'restore'; sure: true }

@@ -69,7 +69,7 @@ const present = {
   seen: null,
 }
 
-type ExpertUpdate = Pick<Snapshot, 'log' | 'busy'>
+type ExpertUpdate = Partial<Pick<Snapshot, 'log' | 'busy' | 'error'>>
 
 export interface Mock {
   actions: Action[]
@@ -91,10 +91,11 @@ export const mockCompanion = async (page: Page, first: Simple, options: { demo?:
   let handler: (action: Action) => Simple | null = () => null
   const actions: Action[] = []
   let refused: string | null = null
+  let failure: Snapshot['error'] = null
   let nonce = present.nonce
   let held: string[] | null = null
   const demo = options.demo ? { scenario: 'ready', trouble: null, mac: '', published: { a: '', b: '' } } : null
-  const push = (update?: ExpertUpdate): void => socket?.send(JSON.stringify({ type: 'snapshot', snapshot: { ...present, nonce, busy: null, link: 'none', demo, simple: current, language: null, ...update } }))
+  const push = (update?: ExpertUpdate): void => socket?.send(JSON.stringify({ type: 'snapshot', snapshot: { ...present, nonce, busy: null, link: 'none', demo, simple: current, language: null, error: failure, ...update } }))
   const key = (simple: Simple | null): string => JSON.stringify([simple?.screen, simple?.plug?.why ?? null, simple?.problem ?? null])
   const set = (simple: Simple): void => {
     if (key(simple) !== key(current)) rev += 1
@@ -129,8 +130,9 @@ export const mockCompanion = async (page: Page, first: Simple, options: { demo?:
     reply: (next) => {
       handler = next
     },
-    expert: (update) => {
+    expert: ({ error = null, ...update } = {}) => {
       current = null
+      failure = error
       push(update)
     },
     refuse: (code) => {

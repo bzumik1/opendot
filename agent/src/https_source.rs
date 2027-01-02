@@ -563,13 +563,13 @@ pub mod tests {
         thread,
     };
 
-    const AROUND_NOW: [&str; 2] = ["300101000000Z", "300401000000Z"];
+    pub const AROUND_NOW: [&str; 2] = ["300101000000Z", "300401000000Z"];
     const PAST: [&str; 2] = ["260101000000Z", "270101000000Z"];
     const FUTURE: [&str; 2] = ["310101000000Z", "320101000000Z"];
-    const LOCAL: &[u8] = &[127, 0, 0, 1];
+    pub const LOCAL: &[u8] = &[127, 0, 0, 1];
     const NAME: &str = "ha.example";
 
-    type Tls = StreamOwned<ServerConnection, TcpStream>;
+    pub type Tls = StreamOwned<ServerConnection, TcpStream>;
 
     fn tlv(tag: u8, parts: &[&[u8]]) -> Vec<u8> {
         let body = parts.concat();
@@ -630,18 +630,18 @@ pub mod tests {
         tlv(0x30, &[&signed, &algorithm, &tlv(3, &[&[0], &signature])])
     }
 
-    const CA: (&str, u8) = ("OpenDot Test CA", 1);
+    pub const CA: (&str, u8) = ("OpenDot Test CA", 1);
 
-    fn authority(ca: (&str, u8), dates: [&str; 2]) -> Vec<u8> {
+    pub fn authority(ca: (&str, u8), dates: [&str; 2]) -> Vec<u8> {
         certificate(ca, ca, dates, &extension(19, true, &[0x30, 3, 1, 1, 0xff]))
     }
 
-    fn leaf(issuer: (&str, u8), dates: [&str; 2], name: (u8, &[u8])) -> Vec<u8> {
+    pub fn leaf(issuer: (&str, u8), dates: [&str; 2], name: (u8, &[u8])) -> Vec<u8> {
         let names = tlv(0x30, &[&tlv(name.0, &[name.1])]);
         certificate(("server", 9), issuer, dates, &extension(17, false, &names))
     }
 
-    fn address_leaf(dates: [&str; 2]) -> Vec<u8> {
+    pub fn address_leaf(dates: [&str; 2]) -> Vec<u8> {
         leaf(CA, dates, (0x87, LOCAL))
     }
 
@@ -660,7 +660,7 @@ pub mod tests {
         pem("CERTIFICATE", &authority(CA, AROUND_NOW))
     }
 
-    fn trust(ders: &[Vec<u8>]) -> Arc<Trust> {
+    pub fn trust(ders: &[Vec<u8>]) -> Arc<Trust> {
         let text: String = ders.iter().map(|der| pem("CERTIFICATE", der)).collect();
         Arc::new(Trust::parse(text.as_bytes()).unwrap())
     }
@@ -672,13 +672,26 @@ pub mod tests {
     #[derive(Default)]
     struct Seen {
         connections: AtomicUsize,
+        unanswered: Mutex<usize>,
+        config: Mutex<Option<Arc<ServerConfig>>>,
         requests: Mutex<Vec<(Option<String>, String)>>,
         closed: AtomicBool,
     }
 
-    struct Home {
+    pub struct Home {
         addr: SocketAddr,
         seen: Arc<Seen>,
+    }
+
+    fn presenting(leaf: Vec<u8>) -> Arc<ServerConfig> {
+        let key = PrivateKeyDer::Pkcs8(private_key(9));
+        let config = ServerConfig::builder_with_details(provider(), Arc::new(sample(NOW)))
+            .with_protocol_versions(&[&TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![CertificateDer::from(leaf)], key)
+            .unwrap();
+        Arc::new(config)
     }
 
     impl Drop for Home {
@@ -688,6 +701,28 @@ pub mod tests {
     }
 
     impl Home {
+        pub fn with(
+            leaf: Vec<u8>,
+            respond: impl Fn(&mut Tls, usize) -> bool + Send + 'static,
+        ) -> Self {
+            let asked = AtomicUsize::new(0);
+            Self::serving(leaf, move |tls, _| {
+                respond(tls, asked.fetch_add(1, Ordering::SeqCst))
+            })
+        }
+
+        pub fn usual_origin(&self) -> Origin {
+            self.origin(&usual_trust())
+        }
+
+        pub fn unanswered(&self, count: usize) {
+            *self.seen.unanswered.lock().unwrap() = count;
+        }
+
+        pub fn present(&self, leaf: Vec<u8>) {
+            *self.seen.config.lock().unwrap() = Some(presenting(leaf));
+        }
+
         fn new(handle: impl Fn(TcpStream, &Seen) + Send + 'static) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             listener.set_nonblocking(true).unwrap();
@@ -722,17 +757,19 @@ pub mod tests {
             pause: Duration,
             respond: impl Fn(&mut Tls, &str) -> bool + Send + 'static,
         ) -> Self {
-            let key = PrivateKeyDer::Pkcs8(private_key(9));
-            let config = ServerConfig::builder_with_details(provider(), Arc::new(sample(NOW)))
-                .with_protocol_versions(&[&TLS13])
-                .unwrap()
-                .with_no_client_auth()
-                .with_single_cert(vec![CertificateDer::from(leaf)], key)
-                .unwrap();
-            let config = Arc::new(config);
+            let first = presenting(leaf);
             Self::new(move |socket, seen| {
+                {
+                    let mut left = seen.unanswered.lock().unwrap();
+                    if *left > 0 {
+                        *left -= 1;
+                        return;
+                    }
+                }
                 thread::sleep(pause);
-                let session = ServerConnection::new(Arc::clone(&config)).unwrap();
+                let config = seen.config.lock().unwrap().clone();
+                let config = config.unwrap_or_else(|| Arc::clone(&first));
+                let session = ServerConnection::new(config).unwrap();
                 let mut tls = StreamOwned::new(session, socket);
                 let mut head = Vec::new();
                 let mut byte = [0];
@@ -758,15 +795,15 @@ pub mod tests {
             Self::serving(leaf, move |tls, _| tls.write_all(text.as_bytes()).is_ok())
         }
 
-        fn connections(&self) -> usize {
+        pub fn connections(&self) -> usize {
             self.seen.connections.load(Ordering::SeqCst)
         }
 
-        fn requests(&self) -> Vec<(Option<String>, String)> {
+        pub fn requests(&self) -> Vec<(Option<String>, String)> {
             self.seen.requests.lock().unwrap().clone()
         }
 
-        fn origin(&self, trust: &Arc<Trust>) -> Origin {
+        pub fn origin(&self, trust: &Arc<Trust>) -> Origin {
             self.named("127.0.0.1", trust)
         }
 
@@ -776,7 +813,7 @@ pub mod tests {
             Origin::secure(&Site::parse(&url).unwrap(), &pins, trust).unwrap()
         }
 
-        fn url(&self, file: &str) -> String {
+        pub fn url(&self, file: &str) -> String {
             format!("https://{}/api/{file}", self.addr)
         }
     }
