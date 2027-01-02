@@ -13,7 +13,7 @@ use crate::{
 use std::{
     f64::consts::PI,
     fs::{File, OpenOptions},
-    io::Write,
+    io::{ErrorKind, Write},
     os::unix::fs::OpenOptionsExt,
     panic::{self, AssertUnwindSafe},
     path::Path,
@@ -208,6 +208,10 @@ impl<S: Sink> Sink for Capture<S> {
 
     fn started(&mut self) -> bool {
         self.sink.started()
+    }
+
+    fn keep(&mut self, cancel: &AtomicBool) -> bool {
+        self.sink.keep(cancel)
     }
 
     fn healthy(&self) -> bool {
@@ -1286,7 +1290,7 @@ impl Task {
         sink.begin(format);
         let piece = format.rate as usize / PIECES_PER_SECOND * format.frame_bytes();
         let mut silent = true;
-        let mut write = |mut block: &[u8]| -> Result<(), String> {
+        let mut write = |sink: &mut (dyn Sink + Send), mut block: &[u8]| -> Result<(), String> {
             let frames = block.len() / format.frame_bytes();
             report.frames += frames as u64;
             report.seconds += frames as f64 / f64::from(format.rate);
@@ -1305,14 +1309,20 @@ impl Task {
             Ok(())
         };
         let mut rest = || -> Result<(), String> {
-            write(&first)?;
-            while let Some(block) = decoder
-                .next_block()
-                .map_err(|e| failed(DecodeError::Io(e)))?
-            {
-                write(block)?;
+            write(sink, &first)?;
+            decoder.source().tells_when_silent();
+            loop {
+                match decoder.next_block() {
+                    Ok(Some(block)) => write(sink, block)?,
+                    Ok(None) => return Ok(()),
+                    Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                        if !sink.keep(cancel) {
+                            return Err(output_failed());
+                        }
+                    }
+                    Err(e) => return Err(failed(DecodeError::Io(e))),
+                }
             }
-            Ok(())
         };
         let written = rest();
         if silent {
@@ -1417,6 +1427,10 @@ fn log_end(report: &Report) {
 #[cfg(test)]
 #[path = "announce/alarm_tests.rs"]
 pub(crate) mod alarm_tests;
+
+#[cfg(all(test, feature = "speaker-output"))]
+#[path = "announce/silence_tests.rs"]
+mod silence_tests;
 
 #[cfg(test)]
 pub(crate) mod tests {

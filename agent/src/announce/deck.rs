@@ -26,6 +26,7 @@ pub const MAX_PENDING: usize = 16;
 const MAX_URL_BYTES: usize = 2048;
 const MAX_FAILURES: u32 = 3;
 const TICK: Duration = Duration::from_millis(20);
+const SILENT: Duration = Duration::from_millis(10);
 const PIECES_PER_SECOND: u32 = 50;
 const FADE_OUTS_PER_SECOND: u32 = 50;
 const FADE_INS_PER_SECOND: u32 = 5;
@@ -893,7 +894,13 @@ impl Runner {
                     };
                 }
                 match item.last.take() {
-                    None => item.fill(TICK),
+                    None => {
+                        item.fill(SILENT);
+                        let silent = item.left() == 0 && item.last.is_none() && !item.gap;
+                        if open && silent && !sink.keep(cancel) {
+                            return Self::cut(sink, cancel);
+                        }
+                    }
                     Some(last) => {
                         if open && !sink.drain(cancel) {
                             return Self::cut(sink, cancel);
