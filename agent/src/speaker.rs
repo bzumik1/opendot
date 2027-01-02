@@ -136,6 +136,11 @@ impl<B: Board, V: Voicing> Speaker<B, V> {
     }
 
     #[cfg(test)]
+    pub(crate) fn underruns(&self) -> &[String] {
+        &self.underruns
+    }
+
+    #[cfg(test)]
     pub(crate) fn reasons(&self) -> &[String] {
         &self.reasons
     }

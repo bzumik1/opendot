@@ -127,7 +127,7 @@ impl Voicing for super::speaker::Ceiling {
 mod tests {
     use super::*;
     use crate::{
-        dl2::Dl2,
+        dl2::{self, Dl2},
         pcm::{Attenuated, Format, Sink},
         speaker::{
             Speaker,
@@ -179,6 +179,78 @@ mod tests {
             .map(|pair| i16::from_le_bytes(*pair))
             .collect();
         (played, tail)
+    }
+
+    fn flat() -> (Speaker<FakeBoard, Tone>, Handle, Arc<Output>) {
+        let output = Arc::new(Output::default());
+        let tone = Tone::new(
+            Tuning::flat(Rate::Hz96000, Refusal::Missing),
+            crate::speaker::Ceiling::new(-31).unwrap(),
+            Arc::clone(&output),
+            Box::new(|| Some(30.0)),
+        )
+        .unwrap();
+        let handle = Handle::default();
+        let speaker = Speaker::new(FakeBoard(Arc::clone(&handle)), tone).unwrap();
+        (speaker, handle, output)
+    }
+
+    #[test]
+    fn a_source_that_ends_late_counts_as_one_more_gap() {
+        let cancel = AtomicBool::new(false);
+        let block = [0; 3_840];
+        for (gaps, played, before, after) in [
+            (0, true, "1 of 8, ", "playing on"),
+            (8, false, "9, ", "given up"),
+        ] {
+            let (speaker, handle, output) = flat();
+            let mut chain = Attenuated::new(Dl2::new(speaker, Arc::clone(&output)), output);
+            chain.begin(Format {
+                rate: 48_000,
+                channels: 2,
+            });
+            assert!(chain.write(&block, &cancel));
+            for _ in 0..gaps {
+                lock(&handle).xruns = 1;
+                assert!(chain.write(&block, &cancel));
+            }
+            lock(&handle).xruns = 1;
+            assert_eq!(chain.drain(&cancel), played);
+            assert!(chain.healthy());
+            assert_eq!(lock(&handle).opens, if played { 2 } else { 9 });
+
+            let (mut speaker, handle, _) = flat();
+            speaker.begin(dl2::FORMAT);
+            assert!(speaker.write(&block, &cancel));
+            for _ in 0..gaps {
+                lock(&handle).xruns = 1;
+                assert!(speaker.write(&block, &cancel));
+            }
+            lock(&handle).xruns = 1;
+            assert_eq!(speaker.drain(&cancel), played);
+            let line = speaker.underruns().last().unwrap();
+            assert!(line.starts_with(before) && line.ends_with(after), "{line}");
+            assert_eq!(speaker.underruns().len(), gaps + 1);
+        }
+    }
+
+    #[test]
+    fn only_a_gap_before_the_closing_zeros_is_after_the_last_sample() {
+        let cancel = AtomicBool::new(false);
+        let (mut speaker, handle, _) = flat();
+        speaker.begin(dl2::FORMAT);
+        assert!(speaker.write(&[0; 3_840], &cancel));
+        {
+            let mut shared = lock(&handle);
+            shared.xruns = 1;
+            shared.xrun_after = shared.writes + 1;
+        }
+        assert!(speaker.drain(&cancel));
+        assert_eq!(lock(&handle).opens, 1);
+        let [line] = speaker.underruns() else {
+            panic!("{:?}", speaker.underruns());
+        };
+        assert!(line.starts_with("after the last sample, "), "{line}");
     }
 
     fn peak(pcm: &[i16]) -> f64 {
