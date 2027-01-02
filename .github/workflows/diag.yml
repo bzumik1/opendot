@@ -1,0 +1,77 @@
+name: diag player checks
+on:
+  push:
+    branches: [t3-jakub-macbook-pro/v1-diag-r9-proxy-pause]
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  core:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - modes: "announcements answers stop player-client loss reconnect"
+          - modes: "player media timers timers-unattended"
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: {persist-credentials: false}
+      - run: |
+          rustup toolchain install 1.100.0 --profile minimal
+          rustup default 1.100.0
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C target-feature=+crt-static"
+          cargo build --locked --target x86_64-unknown-linux-gnu --release -p opendot-agent --all-features
+          docker pull -q ghcr.io/home-assistant/home-assistant:2026.12.2@sha256:03c0f60f78b6957be16883a996aca11ba3b8bb9cdde4110e6f926a85cdcb2c6d
+      - run: |
+          agent=target/x86_64-unknown-linux-gnu/release/opendot-agent
+          failed=0
+          for mode in ${{ matrix.modes }}; do
+            code=0
+            HA_PULL=never sh tools/ha-core-check.sh "$agent" "$mode" > "$mode.log" 2>&1 || code=$?
+            echo "== $mode: exit $code, $(grep -cE '^(ok|PASS)' "$mode.log") lines, $(tail -1 "$mode.log" | cut -c1-200)"
+            [ $code = 0 ] || { failed=1; tail -40 "$mode.log" | cut -c1-300; }
+          done
+          exit $failed
+  parts:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with: {python-version: "3.13"}
+      - run: |
+          rustup toolchain install 1.100.0 --profile minimal --component clippy,rustfmt
+          rustup default 1.100.0
+          pip install -q aioesphomeapi==46.35.1 cryptography
+          cargo fetch --locked --manifest-path security-fuzz/Cargo.toml
+          CARGO_NET_OFFLINE=true sh tools/test-security-fuzz.sh | grep -E "FAILED|panicked|^test result"
+      - run: |
+          cargo build --locked -p opendot-agent --target-dir target/default
+          cargo build --locked -p opendot-agent --target-dir target/all --all-features
+          python -I tools/announce-check.py target/all/debug/opendot-agent --default-build target/default/debug/opendot-agent | tail -3
+          python -I tools/announce-https-check.py target/all/debug/opendot-agent | tail -3
+          sudo "$(command -v python)" -I tools/ha-combined-check.py target/all/debug/opendot-agent --default-build target/default/debug/opendot-agent | tail -3
+  satellite:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: {persist-credentials: false}
+      - run: |
+          rustup toolchain install 1.100.0 --profile minimal --component clippy
+          rustup default 1.100.0
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libasound2-dev >/dev/null
+          sh tools/player-loop/test-live-load.sh
+          cargo test --locked --manifest-path tools/player-loop/Cargo.toml | grep -E "FAILED|panicked|^test result"
+          cargo clippy --locked --manifest-path tools/player-loop/Cargo.toml --lib --bins --test lab -- -D warnings
+          export RUSTFLAGS="--cfg opendot_ul9" CARGO_TARGET_DIR=target/opendot_ul9
+          for features in satellite satellite-ring satellite-ring,announce-https,speaker-output; do
+            cargo clippy --locked -p opendot-agent --features $features --all-targets -- -D warnings
+            cargo test --locked -p opendot-agent --features $features --bin opendot-agent | grep -E "FAILED|panicked|^test result"
+          done
