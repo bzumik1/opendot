@@ -219,6 +219,7 @@ for (const [language, text] of [['en', en], ['cs', cs]] as const) {
       await mock.open()
       await look(page, text.stopped.title, 1)
       await expect(page.locator('main .notice')).toHaveText(reason)
+      await expect(page.locator('main').getByText(text.stopped.earlier)).toBeVisible()
       await expect(page.locator('details.compat')).toHaveCount(0)
       await press(page, text.stopped.help.button)
       const open = page.getByRole('dialog').locator('details[open]')
