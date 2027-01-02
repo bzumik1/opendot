@@ -121,7 +121,7 @@ impl Phone {
         let handles = self.handles.unwrap();
         let value = &pdu[3..];
         let seen = match handle(&pdu[1..]) {
-            h if h == handles.state && value == [self.state] => {
+            h if h == handles.state && value == [self.state] && matches!(self.state, 1 | 2) => {
                 self.repeats += 1;
                 return;
             }
