@@ -101,6 +101,24 @@ impl<P: Pcm> AlsaSink<P> {
     }
 
     #[cfg(feature = "speaker-output")]
+    pub fn holds_less(&mut self, frames: u64) -> bool {
+        self.phase == Phase::Running
+            && self.pcm.state() == State::Running
+            && self.pcm.queued().is_ok_and(|queued| queued < frames)
+    }
+
+    #[cfg(feature = "speaker-output")]
+    pub fn runs_out(&mut self, frames: u64, resumed: bool) -> bool {
+        self.phase == Phase::Running
+            && match self.pcm.state() {
+                State::Running => self.holds_less(frames),
+                State::Prepared => resumed,
+                State::Xrun => true,
+                _ => false,
+            }
+    }
+
+    #[cfg(feature = "speaker-output")]
     pub fn into_pcm(self) -> P {
         self.pcm
     }
@@ -351,6 +369,11 @@ impl<P: Pcm> Sink for Reported<P> {
     #[cfg(feature = "announce")]
     fn started(&mut self) -> bool {
         self.sink.started()
+    }
+
+    #[cfg(feature = "announce")]
+    fn keep(&mut self, cancel: &AtomicBool) -> bool {
+        self.sink.keep(cancel)
     }
 
     fn healthy(&self) -> bool {
