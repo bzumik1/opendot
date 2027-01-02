@@ -167,7 +167,7 @@ export const stopView = (problem: NonNullable<Simple['problem']>, restoring = fa
     return { title: 'stopped.title', text: 'stopped.uncertain.text', next: 'stopped.uncertain.next', action: problem.kind, entry: null, light: 'alarm', key: false, cut: false }
   }
   const earlier = restoring ? undefined : earlierOf(problem.checks)
-  if (earlier) return { title: 'stopped.title', text: earlier, action: 'help', entry: 'earlier', light: 'alarm', key: false, cut: false }
+  if (earlier) return { title: 'stopped.title', text: earlier, next: 'stopped.earlier', action: 'help', entry: 'earlier', light: 'alarm', key: false, cut: false }
   const differs = problem.checks.length > 0
   return {
     title: restoring ? 'stopped.back' : 'stopped.title',
@@ -252,7 +252,7 @@ export const endView = (problem: NonNullable<Simple['problem']>, { written, inst
     reason: reasonOf(problem, written),
     state: 'ended.clean.state',
     steps: [
-      ...(unfit || problem.checks.length > 0 || problem.code === 'E_FLASHSTATE' ? ['ended.clean.earlier' as const] : []), 'ended.clean.power',
+      ...(problem.code !== 'E_BL2' || unfit ? ['ended.clean.earlier' as const] : []), 'ended.clean.power',
       unfit ? 'ended.clean.unfit' : 'ended.clean.again',
     ],
     entry: unfit ? 'other' : 'stop',

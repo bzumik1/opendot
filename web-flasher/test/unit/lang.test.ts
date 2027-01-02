@@ -145,17 +145,27 @@ describe('stops and results', () => {
     expect(stopView(problem('E_DEVICE', ['volume-table']), true)).not.toHaveProperty('next')
   })
 
-  test.each([['en', 'the installation ended early', /unplug the power/i], ['cs', 'instalace skončila předčasně', /odpojte napájení/i]] as const)('no advice to unplug comes before the warning about an installation that ended early (%s)', (name, warning, unplug) => {
-    for (const key of ['stopped.uncertain.next', 'stopped.unnamed.next', 'help.other.a', 'help.unnamed.a']) {
+  const CUT = {
+    en: { warning: 'an earlier installation of OpenDot or an earlier return of the original software did not finish on this Echo, and the Echo has not started normally since then', own: 'If that installation, or a return of the original software, did not finish', unplug: /unplug the power/i },
+    cs: { warning: 'dřív nedokončila instalace OpenDotu nebo návrat původního softwaru a Echo se od té doby normálně nespustilo', own: 'Pokud se ta instalace nebo návrat původního softwaru nedokončily', unplug: /odpojte napájení/i },
+  }
+
+  test.each(['en', 'cs'] as const)('no advice to unplug comes before the warning about an installation or a return that did not finish (%s)', (name) => {
+    const { warning, own, unplug } = CUT[name]
+    for (const [key, sentence] of [
+      ['stopped.uncertain.next', warning], ['stopped.unnamed.next', warning], ['help.other.a', warning], ['help.unnamed.a', warning],
+      ['web.questions.stop.a', warning], ['help.earlier.a', own],
+    ] as const) {
       const text = translate(name, key)
-      expect(text.indexOf(warning), key).toBeGreaterThan(-1)
-      expect(text.search(unplug), key).toBeGreaterThan(text.indexOf(warning))
+      expect(text.indexOf(sentence), key).toBeGreaterThan(-1)
+      expect(text.search(unplug), key).toBeGreaterThan(text.indexOf(sentence))
     }
+    expect(translate(name, 'ended.clean.earlier')).toContain(warning)
   })
 
   test('the companion says that an earlier installation may have replaced the original software', () => {
-    expect(stopView(problem('E_DEVICE', ['opendot']))).toMatchObject({ title: 'stopped.title', text: 'ended.reason.present', action: 'help', entry: 'earlier' })
-    expect(stopView(problem('E_DEVICE', ['userdata']))).toMatchObject({ title: 'stopped.title', text: 'ended.reason.leftover', action: 'help', entry: 'earlier' })
+    expect(stopView(problem('E_DEVICE', ['opendot']))).toMatchObject({ title: 'stopped.title', text: 'ended.reason.present', next: 'stopped.earlier', action: 'help', entry: 'earlier' })
+    expect(stopView(problem('E_DEVICE', ['userdata']))).toMatchObject({ title: 'stopped.title', text: 'ended.reason.leftover', next: 'stopped.earlier', action: 'help', entry: 'earlier' })
     expect(stopView(problem('E_DEVICE', ['userdata', 'misc']))).toMatchObject({ text: 'stopped.differs', entry: 'other' })
     expect(stopView(problem('E_DEVICE', ['userdata']), true)).toMatchObject({ title: 'stopped.back', text: 'stopped.differs', entry: 'other' })
   })
@@ -299,6 +309,9 @@ describe('the end of an installation in the page', () => {
     expect(present).toMatchObject({ reason: 'ended.reason.present', report: false, again: false, entry: 'other' })
     expect(present.steps[0]).toBe('ended.clean.earlier')
     expect(endView(problem('E_FLASHSTATE'), CLEAN).steps).toEqual(['ended.clean.earlier', 'ended.clean.power', 'ended.clean.again'])
+    for (const code of ['E_LINK', 'E_FLASH', 'E_HASH', 'E_STATE', 'E_DISK', 'E_TAB']) {
+      expect(endView(problem(code), CLEAN).steps, code).toEqual(['ended.clean.earlier', 'ended.clean.power', 'ended.clean.again'])
+    }
     expect(endView(problem('E_BL2'), CLEAN).steps).toEqual(['ended.clean.power', 'ended.clean.again'])
   })
 

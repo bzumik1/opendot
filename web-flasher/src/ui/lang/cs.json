@@ -307,14 +307,14 @@
     "back": "Návrat původního softwaru se zastavil",
     "differs": "V tomto Echu je jiný software než ten, se kterým byl OpenDot vyzkoušený, nebo jeho část nešla přečíst.",
     "unchanged": "Nic se nezměnilo.",
-    "earlier": "Pokud se už OpenDot do tohoto Echa instaloval, zatím nic neodpojujte. Co dělat dál, vysvětluje nápověda.",
+    "earlier": "Zatím nic neodpojujte. Co dělat dál, vysvětluje nápověda.",
     "uncertain": {
       "text": "Část paměti Echa je poškozená nebo uložená dvakrát a není jisté, která verze platí. Tuhle zálohu nejde použít.",
-      "next": "Pokud se už OpenDot do tohoto Echa instaloval a instalace skončila předčasně, nic neodpojujte: Echo se bez tohoto počítače nemusí spustit. Oba kabely nechte připojené, všechny zálohy si nechte a požádejte o pomoc s OpenDotem. Jinak odpojte napájení Echa, USB kabel nechte připojený. Napájení znovu zapojte, nechte Echo normálně spustit a počkejte, až bude připravené. Mohlo by to pomoct. Potom klikněte na „Zkusit znovu“ a program udělá novou zálohu. Pokud se tahle zpráva objeví znovu, OpenDot na tohle Echo nejde nainstalovat: odpojte napájení i USB kabel, potom napájení znovu zapojte a používejte Echo jako dřív. Zálohu si nechte."
+      "next": "Pokud se na tomto Echu dřív nedokončila instalace OpenDotu nebo návrat původního softwaru a Echo se od té doby normálně nespustilo, nic neodpojujte: Echo se bez tohoto počítače nemusí spustit. Oba kabely nechte připojené, všechny zálohy si nechte a požádejte o pomoc s OpenDotem. Jinak odpojte napájení Echa, USB kabel nechte připojený. Napájení znovu zapojte, nechte Echo normálně spustit a počkejte, až bude připravené. Mohlo by to pomoct. Potom klikněte na „Zkusit znovu“ a program udělá novou zálohu. Pokud se tahle zpráva objeví znovu, OpenDot na tohle Echo nejde nainstalovat: odpojte napájení i USB kabel, potom napájení znovu zapojte a používejte Echo jako dřív. Zálohu si nechte."
     },
     "unnamed": {
       "text": "V paměti Echa jsou data, která program neumí k ničemu přiřadit. Může to být část původního softwaru, která by v záloze chyběla, a proto OpenDot na tohle Echo tímhle programem nejde nainstalovat.",
-      "next": "Zkusit to znovu nebo nechat Echo normálně spustit nejspíš nepomůže. Pokud se už OpenDot do tohoto Echa instaloval a instalace skončila předčasně, nic neodpojujte: Echo se bez tohoto počítače nemusí spustit. Oba kabely nechte připojené, všechny zálohy si nechte a požádejte o pomoc s OpenDotem. Jinak odpojte napájení i USB kabel, potom napájení znovu zapojte a používejte Echo jako dřív. Zálohu si nechte."
+      "next": "Zkusit to znovu nebo nechat Echo normálně spustit nejspíš nepomůže. Pokud se na tomto Echu dřív nedokončila instalace OpenDotu nebo návrat původního softwaru a Echo se od té doby normálně nespustilo, nic neodpojujte: Echo se bez tohoto počítače nemusí spustit. Oba kabely nechte připojené, všechny zálohy si nechte a požádejte o pomoc s OpenDotem. Jinak odpojte napájení i USB kabel, potom napájení znovu zapojte a používejte Echo jako dřív. Zálohu si nechte."
     },
     "retry": {
       "next": "Zkontrolujte oba kabely a napájení nechte připojené.",
@@ -400,7 +400,7 @@
       "again": "Jestli to chcete zkusit znovu, nechte Echo nejdřív spustit a potom začněte od začátku. Stránka vytvoří novou zálohu.",
       "unfit": "Do tohoto Echa teď OpenDot nainstalovat nejde. Můžete odpojit USB kabel a používat Echo jako dřív.",
       "button": "Začít od začátku",
-      "earlier": "Jestli se už OpenDot do tohoto Echa instaloval a instalace skončila předčasně, další kroky nedělejte. Kabely nechte tak, jak jsou, a požádejte o pomoc s OpenDotem."
+      "earlier": "Pokud se na tomto Echu dřív nedokončila instalace OpenDotu nebo návrat původního softwaru a Echo se od té doby normálně nespustilo, další kroky nedělejte. Kabely nechte tak, jak jsou, a požádejte o pomoc s OpenDotem."
     },
     "written": {
       "state": "Stránka už došla k části, která do Echa zapisuje. Neví, kolik se toho zapsalo. Tahle verze stránky neumí pokračovat ani vrátit původní software.",
@@ -480,7 +480,7 @@
     },
     "other": {
       "q": "Echo má jiný software",
-      "a": "OpenDot nebyl se softwarem tohoto Echa vyzkoušený, nebo jeho část nešla přečíst. Teď tam proto OpenDot nainstalovat nejde. Pokud se už OpenDot do tohoto Echa instaloval a instalace skončila předčasně, nic neodpojujte: Echo se bez tohoto počítače nemusí spustit. Oba kabely nechte připojené, všechny zálohy si nechte a požádejte o pomoc s OpenDotem. Jinak, a jen pokud obrazovka píše, že se nic nezměnilo: odpojte napájení i USB kabel, potom napájení znovu zapojte a používejte Echo jako dřív. Zálohu si nechte. Pokud to obrazovka nepíše, program už mohl do Echa zapisovat: oba kabely nechte připojené, zálohu si nechte a požádejte o pomoc s OpenDot. Pokud se s touhle zprávou zastavil návrat původního softwaru, tenhle program ho vrátit nedokáže. Pokud se s ní zastavila instalace, může program odmítnout i návrat."
+      "a": "OpenDot nebyl se softwarem tohoto Echa vyzkoušený, nebo jeho část nešla přečíst. Teď tam proto OpenDot nainstalovat nejde. Pokud se na tomto Echu dřív nedokončila instalace OpenDotu nebo návrat původního softwaru a Echo se od té doby normálně nespustilo, nic neodpojujte: Echo se bez tohoto počítače nemusí spustit. Oba kabely nechte připojené, všechny zálohy si nechte a požádejte o pomoc s OpenDotem. Jinak, a jen pokud obrazovka píše, že se nic nezměnilo: odpojte napájení i USB kabel, potom napájení znovu zapojte a používejte Echo jako dřív. Zálohu si nechte. Pokud to obrazovka nepíše, program už mohl do Echa zapisovat: oba kabely nechte připojené, zálohu si nechte a požádejte o pomoc s OpenDotem. Pokud se s touhle zprávou zastavil návrat původního softwaru, tenhle program ho vrátit nedokáže. Pokud se s ní zastavila instalace, může program odmítnout i návrat."
     },
     "unverified": {
       "q": "Nejde ověřit, že se OpenDot spustil",
@@ -496,11 +496,11 @@
     },
     "unnamed": {
       "q": "V paměti Echa jsou data, která nejde přiřadit",
-      "a": "Značka v paměti Echa, která říká, k čemu kus dat patří, je poškozená. Ten kus může být nedůležitý, ale taky to může být část původního softwaru. Program to nepozná a bez úplné zálohy by neexistovala bezpečná cesta zpátky. Proto z OpenDot nic nezapsal a OpenDot na tohle Echo tímhle programem nejde nainstalovat. Zkusit to znovu nebo nechat Echo normálně spustit nejspíš nepomůže. Pokud se už OpenDot do tohoto Echa instaloval a instalace skončila předčasně, nic neodpojujte: Echo se bez tohoto počítače nemusí spustit. Oba kabely nechte připojené, všechny zálohy si nechte a požádejte o pomoc s OpenDotem. Jinak odpojte napájení i USB kabel, potom napájení znovu zapojte a používejte Echo jako dřív. Zálohu si nechte."
+      "a": "Značka v paměti Echa, která říká, k čemu kus dat patří, je poškozená. Ten kus může být nedůležitý, ale taky to může být část původního softwaru. Program to nepozná a bez úplné zálohy by neexistovala bezpečná cesta zpátky. Proto z OpenDot nic nezapsal a OpenDot na tohle Echo tímhle programem nejde nainstalovat. Zkusit to znovu nebo nechat Echo normálně spustit nejspíš nepomůže. Pokud se na tomto Echu dřív nedokončila instalace OpenDotu nebo návrat původního softwaru a Echo se od té doby normálně nespustilo, nic neodpojujte: Echo se bez tohoto počítače nemusí spustit. Oba kabely nechte připojené, všechny zálohy si nechte a požádejte o pomoc s OpenDotem. Jinak odpojte napájení i USB kabel, potom napájení znovu zapojte a používejte Echo jako dřív. Zálohu si nechte."
     },
     "earlier": {
       "q": "V Echu je dřívější instalace",
-      "a": "Program v tomto Echu našel OpenDot nebo soubory z dřívější instalace. Přes ně nic neinstaluje. Pokud dřívější instalace skončila předčasně, Echo se bez tohoto počítače nemusí spustit. Oba kabely proto nechte připojené a požádejte o pomoc s OpenDotem, i když si nejste jistí. Jen pokud se Echo těsně předtím, než jste tady začali, normálně spustilo: odpojte napájení i USB kabel, potom napájení znovu zapojte a používejte Echo jako dřív. Pokud máte zálohu z doby před dřívější instalací, nechte si ji. Může to být jediná cesta zpátky k původnímu softwaru, protože v nové záloze může jeho část chybět. I novou zálohu si nechte a žádnou zálohu nikdy nikomu neposílejte."
+      "a": "Program v tomto Echu našel OpenDot nebo soubory z dřívější instalace. Přes ně nic neinstaluje. Pokud se ta instalace nebo návrat původního softwaru nedokončily, Echo se bez tohoto počítače nemusí spustit. Oba kabely proto nechte připojené a požádejte o pomoc s OpenDotem, i když si nejste jistí. Jen pokud se Echo těsně předtím, než jste tady začali, normálně spustilo: odpojte napájení i USB kabel, potom napájení znovu zapojte a používejte Echo jako dřív. Pokud máte zálohu z doby před dřívější instalací, nechte si ji. Může to být jediná cesta zpátky k původnímu softwaru, protože v nové záloze může jeho část chybět. I novou zálohu si nechte a žádnou zálohu nikdy nikomu neposílejte."
     },
     "stop": {
       "q": "Program se zastavil a nenabízí další krok",
@@ -650,7 +650,7 @@
       },
       "stop": {
         "q": "Instalace skončila předčasně",
-        "a": "Obrazovka píše, jestli stránka došla k části, která do Echa zapisuje. Pokud ne, odpojte napájení na 10 sekund, znovu ho zapojte a začněte od začátku. Pokud ano, nechte kabely tak, jak jsou, a soubor se zálohou si nechte: tahle verze stránky neumí pokračovat ani vrátit původní software. Kód chyby je v Podrobnostech. Uveďte ho, až budete žádat o pomoc s OpenDotem, ale zálohu nikdy neposílejte."
+        "a": "Obrazovka píše, jestli stránka došla k části, která do Echa zapisuje. Pokud ano, nechte kabely tak, jak jsou, a soubor se zálohou si nechte: tahle verze stránky neumí pokračovat ani vrátit původní software. Pokud ne, ale na tomto Echu se dřív nedokončila instalace OpenDotu nebo návrat původního softwaru a Echo se od té doby normálně nespustilo, nechte kabely také tak, jak jsou, a požádejte o pomoc s OpenDotem. Jinak odpojte napájení na 10 sekund, znovu ho zapojte a začněte od začátku. Kód chyby je v Podrobnostech. Uveďte ho, až budete žádat o pomoc s OpenDotem, ale zálohu nikdy neposílejte."
       },
       "other": {
         "q": "OpenDot do tohoto Echa nejde nainstalovat",
