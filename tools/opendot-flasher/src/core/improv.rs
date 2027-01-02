@@ -153,7 +153,7 @@ pub fn provision(
 }
 
 struct Progress {
-    state: u8,
+    state: Option<u8>,
     done: bool,
     failure: Option<Stop>,
 }
@@ -161,8 +161,11 @@ struct Progress {
 fn take(progress: &mut Progress, note: Notification, on_state: &mut dyn FnMut(&str)) {
     match note.uuid {
         STATE => {
-            progress.state = note.data.first().copied().unwrap_or(0);
-            on_state(state_name(progress.state));
+            let state = note.data.first().copied().unwrap_or(0);
+            if progress.state != Some(state) {
+                progress.state = Some(state);
+                on_state(state_name(state));
+            }
         }
         ERROR => {
             let code = note.data.first().copied().unwrap_or(0) as usize;
@@ -217,7 +220,7 @@ fn run(
     limits: &Limits,
 ) -> Outcome<()> {
     let mut progress = Progress {
-        state: 0,
+        state: None,
         done: false,
         failure: None,
     };
@@ -233,17 +236,17 @@ fn run(
         },
         on_state,
     );
-    if progress.state == 1 {
+    if progress.state == Some(1) {
         until(
             link,
             &mut progress,
             on_state,
-            |p| p.state != 1,
+            |p| p.state != Some(1),
             limits.authorize,
             "The action button was not pressed in time.",
         )?;
     }
-    if progress.state != 2 && progress.state != 4 {
+    if !matches!(progress.state, Some(2 | 4)) {
         return Err(Stop::new(
             "E_WIFI",
             "The Echo is busy with another request.",

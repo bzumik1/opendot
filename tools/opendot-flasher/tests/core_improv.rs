@@ -94,6 +94,30 @@ fn the_button_is_waited_for_and_a_missing_press_times_out() {
 }
 
 #[test]
+fn a_repeated_state_is_reported_once_and_the_press_is_still_waited_for() {
+    let mut fake = Fake {
+        state: 1,
+        queue: VecDeque::from([1, 1, 1, 2, 2].map(|state| note(STATE, vec![state]))),
+        wrote: vec![],
+        after_write: vec![note(STATE, vec![3]), note(RESULT, result())],
+    };
+    let mut states = vec![];
+    provision(
+        &mut fake,
+        "Home net",
+        "password1",
+        &mut |s| states.push(s.to_owned()),
+        short(),
+    )
+    .unwrap();
+    assert_eq!(states, ["authorization", "authorized", "provisioning"]);
+    assert_eq!(
+        fake.wrote,
+        vec![wifi_packet("Home net", "password1").unwrap()]
+    );
+}
+
+#[test]
 fn errors_and_damaged_answers_are_named_and_a_busy_echo_is_not_written_to() {
     let mut refused = Fake {
         state: 2,
