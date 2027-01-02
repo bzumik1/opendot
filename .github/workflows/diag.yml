@@ -1,0 +1,24 @@
+name: diag player faults
+on:
+  push:
+    branches: [t3-jakub-macbook-pro/v1-diag-r9-read-ahead]
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  faults:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: {persist-credentials: false}
+      - run: |
+          rustup toolchain install 1.100.0 --profile minimal
+          rustup default 1.100.0
+          python3 -u tools/r9/mutants.py read-ahead ${{ matrix.part }} 2
