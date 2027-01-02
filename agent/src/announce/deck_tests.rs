@@ -1420,6 +1420,49 @@ fn an_endless_stream_takes_only_what_is_played_and_a_paused_one_nothing() {
 }
 
 #[test]
+fn the_reader_keeps_1280_kib_ahead_in_equal_blocks() {
+    const AHEAD: usize = 1_280 * 1024;
+    let sent = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&sent);
+    let shop = Shop::new(move |_, mut stream| {
+        ok(&mut stream, 48_000);
+        let piece = constant(1_000, 1_111);
+        while stream.write_all(&piece).is_ok() {
+            count.fetch_add(piece.len(), Ordering::SeqCst);
+        }
+    });
+    let rig = Rig::new(&shop);
+    let entry = rig
+        .player
+        .admit_media(&shop.url("a.wav"), Order::now())
+        .unwrap();
+    let feed = Feed::start(&entry, &rig.player.desk, &rig.player.shared).unwrap();
+    let before = Cell::new(0);
+    rig.wait("a full queue", |_| {
+        thread::sleep(Duration::from_millis(300));
+        let now = sent.load(Ordering::SeqCst);
+        before.replace(now) == now && now > AHEAD
+    });
+    feed.cancel.store(true, Ordering::SeqCst);
+    let mut blocks = Vec::new();
+    loop {
+        match feed.next(Duration::from_secs(5)) {
+            Some(Event::Format(_)) => {}
+            Some(Event::Block(block)) => blocks.push((block.len(), block.capacity())),
+            _ => break,
+        }
+    }
+    let held: usize = blocks.iter().map(|(length, _)| length).sum();
+    assert!(held.abs_diff(AHEAD) <= 2 * BLOCK_BYTES, "{held}");
+    blocks.pop();
+    assert!(
+        blocks
+            .iter()
+            .all(|&block| block == (BLOCK_BYTES, BLOCK_BYTES))
+    );
+}
+
+#[test]
 fn many_new_items_leave_one_thread_and_one_connection() {
     let shop = Shop::new(|_, stream| endless(stream));
     let rig = Rig::new(&shop);
@@ -1435,7 +1478,12 @@ fn many_new_items_leave_one_thread_and_one_connection() {
 
 #[test]
 fn a_stream_ends_at_its_longest_playing_time() {
-    let shop = Shop::new(|_, stream| endless(stream));
+    let shop = Shop::new(|_, mut stream| {
+        ok(&mut stream, 48_000);
+        while stream.write_all(&constant(1_000, RATE / 20)).is_ok() {
+            thread::sleep(Duration::from_millis(50));
+        }
+    });
     let pace = Pace {
         lifetime: Duration::from_millis(200),
         ..short_pace()
