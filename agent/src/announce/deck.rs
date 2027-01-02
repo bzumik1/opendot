@@ -31,6 +31,7 @@ const FADE_OUTS_PER_SECOND: u32 = 50;
 const FADE_INS_PER_SECOND: u32 = 5;
 const PREROLLS_PER_SECOND: usize = 2;
 const PREROLL_STEP: Duration = Duration::from_millis(10);
+const BLOCKS_AHEAD: usize = 320;
 
 type Engaged = Box<dyn Fn() -> bool + Send + Sync>;
 
@@ -223,6 +224,7 @@ enum Event {
     Format(Format),
     Block(Vec<u8>),
     Gap,
+    Heard(SyncSender<()>),
     Over,
     End,
     Failed(String),
@@ -251,7 +253,7 @@ struct Feed {
 
 impl Feed {
     fn start(entry: &Entry, desk: &Arc<Desk>, shared: &Arc<Shared>) -> Result<Self, String> {
-        let (sender, events) = mpsc::sync_channel(1);
+        let (sender, events) = mpsc::sync_channel(BLOCKS_AHEAD);
         let cancel = Arc::new(AtomicBool::new(false));
         let search = Deadline::default();
         let reader = Reader {
@@ -378,6 +380,7 @@ impl Reader {
             if matches!(last, Some(Ok(())))
                 && self.entry.repeatable
                 && returns.ended(format, heard, self.desk.pace.listened)
+                && self.all_heard()
                 && self.shared.lock().deck.alone()
             {
                 drop(decoder);
@@ -405,6 +408,11 @@ impl Reader {
                 .within(Instant::now() + limits.stall, Refusal::Stalled);
             (block, last) = gather(&mut decoder);
         }
+    }
+
+    fn all_heard(&self) -> bool {
+        let (sender, heard) = mpsc::sync_channel(1);
+        self.sender.send(Event::Heard(sender)).is_ok() && heard.recv().is_ok()
     }
 
     fn time(&self) -> Result<http_source::Time, Refusal> {
@@ -457,7 +465,7 @@ fn unread(error: io::Error) -> String {
 fn gather<R: Read>(decoder: &mut Decoder<R>) -> (Vec<u8>, Option<io::Result<()>>) {
     let mut block = Vec::with_capacity(BLOCK_BYTES);
     while block.len() < BLOCK_BYTES {
-        match decoder.next_block() {
+        match decoder.next_part(BLOCK_BYTES - block.len()) {
             Ok(Some(part)) => block.extend_from_slice(part),
             Ok(None) => return (block, Some(Ok(()))),
             Err(error) => return (block, Some(Err(error))),
@@ -500,6 +508,9 @@ impl Item {
         self.gap = matches!(event, Event::Gap | Event::Over);
         match event {
             Event::Format(_) | Event::Gap => {}
+            Event::Heard(sender) => {
+                let _ = sender.send(());
+            }
             Event::Over => self.over = true,
             Event::Block(block) => {
                 self.block.drain(..self.offset);
@@ -803,7 +814,8 @@ impl Runner {
                         Err(ending) => ending,
                     };
                 }
-                Some(Event::Block(_) | Event::Gap | Event::Over | Event::End) | None => {}
+                Some(Event::Block(_) | Event::Gap | Event::Heard(_) | Event::Over | Event::End)
+                | None => {}
             }
         };
         let mut item = Item {
