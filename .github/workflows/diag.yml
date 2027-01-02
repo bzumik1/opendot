@@ -1,0 +1,41 @@
+name: diag player silence
+on:
+  push:
+    branches: [t3-jakub-macbook-pro/v1-diag-r9-silence]
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+env:
+  CARGO_INCREMENTAL: 0
+jobs:
+  new:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: {persist-credentials: false}
+      - run: |
+          rustup toolchain install 1.100.0 --profile minimal --component clippy,rustfmt
+          rustup default 1.100.0
+          cargo fmt --all --check
+          cargo clippy --locked -p opendot-agent --features speaker-output --all-targets -- -D warnings
+      - run: cargo test --locked -p opendot-agent --features speaker-output --bin opendot-agent -- silence speaker alsa wav:: http_source dl2 2>&1 | tail -150
+  today:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: {persist-credentials: false}
+      - run: |
+          rustup toolchain install 1.100.0 --profile minimal
+          rustup default 1.100.0
+          sha=$(awk '$1 == "read-ahead" {print $2}' tools/r9/trees.txt)
+          git fetch -q --depth 1 https://github.com/${{ github.repository }} "$sha"
+          git worktree add -q /tmp/src "$sha"
+          cp agent/src/announce/silence_tests.rs /tmp/src/agent/src/announce/
+          python3 -I tools/r9/today.py /tmp/src/agent/src/announce/silence_tests.rs
+          cd /tmp/src
+          printf '\n#[cfg(all(test, feature = "speaker-output"))]\n#[path = "announce/silence_tests.rs"]\nmod silence_tests;\n' >> agent/src/announce.rs
+          cargo test --locked -p opendot-agent --features speaker-output --bin opendot-agent -- silence_tests 2>&1 | tail -120

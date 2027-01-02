@@ -389,6 +389,11 @@ impl<S: Sink> Sink for Dl2<S> {
         self.sink.started()
     }
 
+    #[cfg(feature = "announce")]
+    fn keep(&mut self, cancel: &AtomicBool) -> bool {
+        self.sink.keep(cancel)
+    }
+
     fn healthy(&self) -> bool {
         self.sink.healthy()
     }
