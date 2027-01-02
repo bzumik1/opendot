@@ -32,10 +32,12 @@ This page tracks the evidence behind the 21 open items of the [production checkl
 
 These need Docker images, a built kernel or signed fixtures that CI does not have. Repeat them by hand for each release commit and record the result with that commit:
 
-- `tools/test-approve-package.sh`, the only test of the FIT signature check, and `tools/test-make-ota-package.sh`. Both need two pairs of kernel and system with the slot write guard from one commit. The pairs of `f7c1206` used so far have no guard and are refused, so neither test can run until [such pairs exist](ota-home-assistant.md#reproduction);
+- `tools/test-approve-package.sh`, the only test of the FIT signature check, and `tools/test-make-ota-package.sh`. Both need two different pairs of kernel and system with the slot write guard from one commit. No workflow runs them. The two pairs of [1 January 2027](ota-home-assistant.md#package-tests-of-1-january-2027) differ only by accident, so they serve the tests and are no evidence for a release. For a release commit, build [two variants](ota-home-assistant.md#reproduction) with different options, each from an empty output folder;
 - `bootctl-ubi/lab/cannoli/run.sh`, the shipped installer, control service and restart helper against the write guard ([lab](ota-device-lab.md));
 - `tools/ubi-guard-qemu/run.sh` and `tools/userdata-guard-qemu/run.sh`, the guard itself ([update writes](buildroot.md#writes-to-nand), [userdata](writable-userdata.md));
 - `tools/uboot-ota-qemu/run.sh`, on a kernel with the guard and loader updates together ([loader updates](uboot-wifi-ota.md)).
+
+Build the production loader for a release from the last commit of the release: `tools/uboot-source-id.sh` also hashes the loader's tests, and `tools/make-uboot-pair.sh` refuses a loader built before a change to any hashed file.
 
 ## Checklist
 

@@ -3,7 +3,7 @@ mod server;
 use opendot_flasher::api::{Backend, Hardware, LinkKind, Outcome, Port, UsbPipe};
 use opendot_flasher::core::engine::Engine;
 use opendot_flasher::core::od1::Tuning;
-use opendot_flasher::core::plan::{Plan, UsbNumbers};
+use opendot_flasher::core::plan::{InstallerUsbId, Plan};
 use opendot_flasher::hardware::usb::{self, Candidate};
 use opendot_flasher::hardware::{ACCESS_HINT, serial};
 use server::*;
@@ -68,7 +68,7 @@ fn fits(temp: &Temp, plan: &Plan) -> std::io::Result<Vec<PathBuf>> {
     serial::find_in_sysfs(&temp.path("sys"), &PathBuf::from("/dev"), plan)
 }
 
-fn numbered(temp: &Temp, bus: &str, tty: &str, id: &UsbNumbers, serial: Option<&[u8]>) {
+fn numbered(temp: &Temp, bus: &str, tty: &str, id: &InstallerUsbId, serial: Option<&[u8]>) {
     let [vendor, product] = [id.vendor_id, id.product_id].map(|value| format!("{value:04x}"));
     device(temp, bus, tty, &vendor, &product);
     if let Some(serial) = serial {

@@ -184,6 +184,21 @@ pub struct Device {
     pub ubi_mtd: usize,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct InstallerUsbId {
+    pub vendor_id: u16,
+    pub product_id: u16,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InstallerUsb {
+    pub serial: String,
+    pub loader: InstallerUsbId,
+    pub installer: InstallerUsbId,
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct Volume {
     pub name: String,
@@ -218,28 +233,13 @@ pub struct Known {
     pub firmware: Firmware,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct UsbNumbers {
-    pub vendor_id: u16,
-    pub product_id: u16,
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Usb {
-    pub serial: String,
-    pub loader: UsbNumbers,
-    pub installer: UsbNumbers,
-}
-
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Plan {
     pub version: u32,
     pub limits: Limits,
     pub device: Device,
-    pub usb: Usb,
+    pub usb: InstallerUsb,
     pub flasher_fits: Vec<String>,
     pub flash_tools: Vec<String>,
     pub reboot_tools: Vec<String>,
@@ -265,7 +265,7 @@ pub struct Expected {
     pub cache_open: bool,
 }
 
-impl Usb {
+impl InstallerUsb {
     pub fn has_test_numbers(&self) -> bool {
         [&self.loader, &self.installer]
             .iter()
@@ -444,13 +444,13 @@ mod tests {
         for id in [&plan.usb.loader, &plan.usb.installer] {
             assert_ne!((id.vendor_id, id.product_id), installed);
         }
-        let mut usb = Usb {
+        let mut usb = InstallerUsb {
             serial: plan.usb.serial.clone(),
-            loader: UsbNumbers {
+            loader: InstallerUsbId {
                 vendor_id: 0x1209,
                 product_id: 0x0001,
             },
-            installer: UsbNumbers {
+            installer: InstallerUsbId {
                 vendor_id: 0x1209,
                 product_id: 0xbee1,
             },

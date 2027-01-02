@@ -1446,6 +1446,41 @@ static void test_random(struct unit *u, unsigned int rounds)
 	       rounds, answers, ready, booted, read);
 }
 
+static void test_longest_answer(struct unit *u)
+{
+	static const size_t over[] = { 1, 9, 10, 11, OD_OL1_ANSWER_SIZE };
+	char build[2 * OD_OL1_ANSWER_SIZE];
+	char want[4 * OD_OL1_ANSWER_SIZE];
+	size_t base;
+	size_t size;
+	size_t i;
+
+	start(u);
+	u->o.setup.build = "";
+	base = strlen(ask(u, "ol1 " SA " 1 HELLO"));
+	CHECK(u->answers == 1 && base < OD_OL1_ANSWER_SIZE, "%zu bytes", base);
+	for (i = 0; i <= sizeof(over) / sizeof(over[0]); i++) {
+		size = OD_OL1_ANSWER_SIZE + (i ? over[i - 1] : 0);
+		memset(build, 'x', size - base);
+		build[size - base] = '\0';
+		start(u);
+		u->o.setup.build = build;
+		ask(u, "ol1 " SA " 1 HELLO");
+		snprintf(want, sizeof(want),
+			 "OL1 " SA " 1 OK boot=%s product=cannoli build=%s "
+			 "el=3 max=16777216 line=4096 state=empty "
+			 "nand=untouched dryrun=-",
+			 u->o.boot, build);
+		sprintf(want + strlen(want), " %08x\n",
+			crc32_of(want, strlen(want)));
+		CHECK(strlen(want) == size, "%zu bytes", strlen(want));
+		CHECK(u->answers == 1 &&
+			      u->o.answer_len == OD_OL1_ANSWER_SIZE &&
+			      !memcmp(u->answer, want, OD_OL1_ANSWER_SIZE),
+		      "an answer of %zu bytes: %s", size, u->answer);
+	}
+}
+
 int main(void)
 {
 	static struct unit u;
@@ -1472,6 +1507,7 @@ int main(void)
 	test_long_lines(&u);
 	test_exact_lines(&u);
 	test_two_lines(&u);
+	test_longest_answer(&u);
 	test_random(&u, 100000);
 	stop(&u);
 

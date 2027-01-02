@@ -36,6 +36,8 @@ describe('page guards', () => {
 
   test('without the Web Locks API nothing is blocked', async () => {
     await (await takeTab({ navigator: {} }))()
+    const refused = { navigator: { locks: { request: async () => Promise.reject(new Error('no')) } } }
+    await expect(takeTab(refused)).rejects.toThrow('no')
   })
 
   test('the screen lock is taken again after the tab came back', async () => {

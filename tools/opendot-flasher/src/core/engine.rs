@@ -9,6 +9,7 @@ use crate::core::bl2::{First, first_copy};
 use crate::core::bytes::{clean, hex, is_hex, random, sha, text};
 use crate::core::fastboot::Fastboot;
 use crate::core::fdt::fdt_size;
+use crate::core::identify::{UNNAMED, contested};
 use crate::core::journal::{
     CopyState, FileEntry, Journal, KeysChoice, Manifest, PackageChoice, Presaved, Provision,
     ReportEntry, StageFile, new_journal, read_journal, write_journal,
@@ -28,7 +29,10 @@ use crate::core::report::{COPY_B, Known, Report, judge_report, parse_report};
 use crate::core::simple;
 use crate::core::stop::{is_link, plain};
 use crate::core::store::{Store, copy_file, digest_source, plain_digest};
-use crate::core::ubi::{IdmeCheck, image_length, peb_of, read_volume, scan_ubi};
+use crate::core::ubi::{
+    IdmeCheck, RawSource, UbiMap, check_ubi, choose_ubi, image_length, peb_of, read_volume,
+    scan_ubi,
+};
 use crate::core::uboot::{inspect_pair, inspect_single};
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -271,6 +275,7 @@ struct Work {
     ui: Ui,
     shared: Arc<Shared>,
     kit_checked: bool,
+    judged: bool,
     stamped: Option<Stamped>,
     open_boot: Option<String>,
     present: Present,
@@ -296,6 +301,25 @@ fn words(items: &[&str]) -> Vec<String> {
 }
 
 fn noop(_: u64) {}
+
+fn certain(plan: &Plan, source: &dyn RawSource, ecc: &[u64], map: &UbiMap) -> Outcome<()> {
+    let writable: Vec<&str> = plan.writable.iter().map(String::as_str).collect();
+    let volumes = contested(plan, source, ecc, map, &writable)?;
+    if volumes.is_empty() {
+        return Ok(());
+    }
+    let names = volumes.join(", ");
+    let text = if volumes.iter().any(|name| name == UNNAMED) {
+        format!(
+            "The backup is not certain ({names}): the flash holds data, and nothing shows to which volume it belongs. Nothing is written. A new backup or a normal start of the Echo will probably not solve this."
+        )
+    } else {
+        format!(
+            "It is not certain what {names} holds: the backup has a damaged or doubled block there. Nothing is written. Letting the Echo start normally once may help. Then begin again in a new session folder."
+        )
+    };
+    Err(Stop::new("E_UNCERTAIN", text))
+}
 
 impl Engine {
     pub fn open(
@@ -345,6 +369,7 @@ impl Engine {
             },
             shared: shared.clone(),
             kit_checked: false,
+            judged: false,
             stamped: None,
             open_boot: None,
             present: Present::default(),
@@ -1436,6 +1461,7 @@ impl Work {
             ));
         }
         self.kit_checked = false;
+        self.judged = false;
         if self.journal.idme_peb.is_some()
             && let Some(earlier) = read_manifest(&self.store)?
         {
@@ -1510,7 +1536,10 @@ impl Work {
         let mut volumes: BTreeMap<String, String> = BTreeMap::new();
         let mut first = First::Unclear;
         let scanned = (|| -> Outcome<()> {
-            let map = scan_ubi(&plan, &source, &ecc_offsets(&plan, &manifest))?;
+            let ecc = ecc_offsets(&plan, &manifest);
+            let map = choose_ubi(&plan, &source)?;
+            certain(&plan, &source, &ecc, &map)?;
+            check_ubi(&plan, &source, &map, &ecc)?;
             let mut shapes: BTreeMap<String, (Vec<u8>, usize)> = BTreeMap::new();
             for (index, volume) in plan.volumes.iter().enumerate() {
                 self.ui.working(
@@ -2036,9 +2065,13 @@ impl Work {
                 ));
             }
         }
-        self.preference(&manifest)?;
-        self.kit_checked = true;
         Ok(manifest)
+    }
+
+    fn accept_kit(&mut self, manifest: &Manifest) -> Outcome<()> {
+        self.preference(manifest)?;
+        self.kit_checked = true;
+        Ok(())
     }
 
     fn preference(&mut self, manifest: &Manifest) -> Outcome<()> {
@@ -2100,10 +2133,74 @@ impl Work {
         Ok(())
     }
 
+    fn verdict(&self, manifest: &Manifest) -> Outcome<()> {
+        let source = ubi_source(&self.plan, &self.store, manifest)?;
+        let map = choose_ubi(&self.plan, &source)?;
+        let ecc = ecc_offsets(&self.plan, manifest);
+        certain(&self.plan, &source, &ecc, &map)
+    }
+
+    fn set_aside(&mut self, stop: Stop, hello: Option<&Hello>) -> Outcome<Stop> {
+        if stop.code != "E_UNCERTAIN" {
+            return Ok(stop);
+        }
+        let closed = match hello {
+            None => false,
+            Some(hello) if !hello.attached => true,
+            Some(hello) => match self.same_unit(hello) {
+                Ok(()) => {
+                    self.must(&words(&["detach"]), "Closing the flash", &[], true)?;
+                    true
+                }
+                Err(stop) if is_link(&stop) => return Err(stop),
+                Err(_) => false,
+            },
+        };
+        self.journal.mode = Mode::Forward;
+        self.journal.rollback = None;
+        if closed {
+            self.journal.attached = false;
+            self.journal.barred = false;
+        }
+        self.persist()?;
+        Ok(stop)
+    }
+
+    fn nothing_begun(&self) -> bool {
+        let journal = &self.journal;
+        self.step().all
+            && !journal.started
+            && !journal
+                .verified
+                .iter()
+                .any(|line| line.starts_with("Way back: "))
+    }
+
+    fn judge_way_back(&mut self, hello: Option<&Hello>) -> Outcome<()> {
+        let rolling = hello.is_some_and(|hello| hello.rolling.is_some());
+        if self.judged || rolling || !self.nothing_begun() {
+            return Ok(());
+        }
+        let manifest = self.check_kit()?;
+        if let Err(stop) = self.verdict(&manifest) {
+            return Err(self.set_aside(stop, hello)?);
+        }
+        self.judged = true;
+        Ok(())
+    }
+
     fn attach(&mut self, hello: &Hello, input: &StepInput) -> Outcome<JobResult> {
         let manifest = self.check_kit()?;
         let untouched =
             self.journal.mode == Mode::Forward && (!self.journal.attached || self.step().all);
+        let verdict = if untouched {
+            self.verdict(&manifest)
+        } else {
+            Ok(())
+        };
+        if verdict.is_ok() {
+            self.accept_kit(&manifest)?;
+        }
         if untouched {
             let stale = manifest.parts.iter().any(|part| part.boot != hello.boot);
             if stale || self.journal.volumes.is_empty() {
@@ -2116,6 +2213,9 @@ impl Work {
                     "The flasher was restarted since the backup, so the flash is compared with the backup once more. Your files stay.",
                 ));
             }
+        }
+        if let Err(stop) = verdict {
+            return Err(self.set_aside(stop, Some(hello))?);
         }
         self.same_flash(&manifest)?;
         if !self.journal.attached {
@@ -2139,9 +2239,21 @@ impl Work {
         if !hello.attached {
             return self.attach(hello, input);
         }
+        let untouched = self.journal.mode == Mode::Forward && self.step().all;
+        let manifest = if untouched || !self.kit_checked {
+            Some(self.check_kit()?)
+        } else {
+            None
+        };
+        if untouched
+            && let Some(manifest) = &manifest
+            && let Err(stop) = self.verdict(manifest)
+        {
+            return Err(self.set_aside(stop, Some(hello))?);
+        }
         self.same_unit(hello)?;
-        if !self.kit_checked {
-            self.check_kit()?;
+        if let Some(manifest) = &manifest {
+            self.accept_kit(manifest)?;
         }
         self.confirm_unit("Checking the flash", false)
     }
@@ -2610,6 +2722,13 @@ impl Work {
                     "Type GO BACK to bring the old software back.",
                 ));
             }
+            if self.nothing_begun() {
+                let hello = match self.link {
+                    Link::Serial(_) => Some(self.settle()?),
+                    _ => None,
+                };
+                self.judge_way_back(hello.as_ref())?;
+            }
             self.journal.mode = Mode::Rollback;
             self.journal.rollback = Some(Back::Write);
             return self.persist();
@@ -2664,6 +2783,7 @@ impl Work {
         let plan = self.plan.clone();
         self.follow();
         let hello = self.settle()?;
+        self.judge_way_back(Some(&hello))?;
         self.reopen(&hello, &StepInput::default())?;
         if !self.journal.started {
             self.journal.started = true;

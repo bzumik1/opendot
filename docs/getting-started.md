@@ -182,7 +182,7 @@ The web flasher guides you through the session in eight stages: Check hardware a
 - It continues only after a complete backup. Keep this backup private: it holds your Wi-Fi password and keys.
 - For other browsers there is a local helper: `tools/opendot-flasher/install.sh` builds it and shows the same page at `http://127.0.0.1`.
 
-Both ran only against a simulated Echo, but both can write to a real one in expert mode. [Web flasher and local companion](web-flasher.md) explains how to start them.
+The eight stages above are what the page calls expert mode, which you open at the top of the page. Both ran only against a simulated Echo, but both can write to a real one. [Web flasher and local companion](web-flasher.md) explains how to start them.
 
 ### Way 2: the command line
 

@@ -1,10 +1,11 @@
 use super::{ACCESS_HINT, serial, usb};
-use crate::api::{Outcome, Port, Stop};
+use crate::api::{Outcome, Port, Stop, Watch};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::thread::sleep;
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::{Builder, sleep};
+use std::time::{Duration, Instant, SystemTime};
 
 pub const VENDOR: u16 = 0x0e8d;
 pub const PRODUCT: u16 = 0x2000;
@@ -12,6 +13,8 @@ pub const BAUD: u32 = 921_600;
 const POLL: Duration = Duration::from_millis(10);
 const DENIED_GRACE: Duration = Duration::from_millis(300);
 const DRAIN_LIMIT: Duration = Duration::from_secs(10);
+const WATCH_POLL: Duration = Duration::from_millis(50);
+pub const WATCH_GAP: Duration = Duration::from_millis(300);
 const WANTED: [serial::Wanted; 1] = [serial::Wanted {
     vendor: VENDOR,
     product: PRODUCT,
@@ -22,7 +25,7 @@ pub fn find_in_sysfs(sys: &Path, dev: &Path) -> io::Result<Vec<PathBuf>> {
     serial::find_usb_in_sysfs(sys, dev, &WANTED)
 }
 
-fn find_system() -> io::Result<Vec<PathBuf>> {
+pub(super) fn find_system() -> io::Result<Vec<PathBuf>> {
     serial::find_usb(&WANTED)
 }
 
@@ -143,6 +146,88 @@ pub fn wait_with(
             "The download window of the Echo did not appear. Nothing was sent. Unplug the cable, plug it in again and retry.",
         ),
     })
+}
+
+pub type Moment = (Instant, SystemTime);
+
+fn moment() -> Moment {
+    (Instant::now(), SystemTime::now())
+}
+
+pub struct Tally {
+    windows: usize,
+    open: bool,
+    gap: bool,
+    last: Moment,
+}
+
+impl Tally {
+    pub fn new(start: Moment) -> Tally {
+        Tally {
+            windows: 0,
+            open: false,
+            gap: false,
+            last: start,
+        }
+    }
+
+    fn gap_until(&self, now: Moment) -> bool {
+        let wall = now
+            .1
+            .duration_since(self.last.1)
+            .unwrap_or_else(|error| error.duration());
+        now.0.duration_since(self.last.0).max(wall) > WATCH_GAP
+    }
+
+    pub fn look(&mut self, found: io::Result<bool>, start: Moment, end: Moment) {
+        let Ok(open) = found else {
+            return;
+        };
+        self.gap |= self.gap_until(end);
+        self.windows += usize::from(open && !self.open);
+        self.open = open;
+        self.last = start;
+    }
+
+    pub fn windows(&self, now: Moment) -> Option<usize> {
+        (!self.gap && !self.gap_until(now)).then_some(self.windows)
+    }
+}
+
+struct Watcher {
+    tally: Arc<Mutex<Tally>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Watch for Watcher {
+    fn windows(&self) -> Option<usize> {
+        let tally = self.tally.lock().unwrap_or_else(PoisonError::into_inner);
+        tally.windows(moment())
+    }
+}
+
+impl Drop for Watcher {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+pub fn watch(mut find: impl FnMut() -> io::Result<bool> + Send + 'static) -> Box<dyn Watch> {
+    let tally = Arc::new(Mutex::new(Tally::new(moment())));
+    let stop = Arc::new(AtomicBool::new(false));
+    let (shared, ended) = (tally.clone(), stop.clone());
+    let _ = Builder::new().spawn(move || {
+        while !ended.load(Ordering::SeqCst) {
+            let start = moment();
+            let found = find();
+            shared
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .look(found, start, moment());
+            sleep(WATCH_POLL);
+        }
+    });
+    Box::new(Watcher { tally, stop })
 }
 
 fn denied() -> Stop {

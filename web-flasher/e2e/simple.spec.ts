@@ -169,7 +169,7 @@ test('a stop shows one sentence and one next action', async ({ page }) => {
   await page.getByText('Details', { exact: true }).click()
   await expect(page.locator('.technical pre')).toContainText('misc, volume-table')
   await press(page, 'Open help')
-  await expect(page.getByRole('dialog').locator('details')).toHaveCount(11)
+  await expect(page.getByRole('dialog').locator('details')).toHaveCount(12)
   await expect(page.getByRole('dialog').locator('details[open]')).toHaveAttribute('data-entry', 'other')
   await expect(page.locator('details[data-entry=other] summary')).toBeFocused()
   await press(page, 'Close')
@@ -177,6 +177,39 @@ test('a stop shows one sentence and one next action', async ({ page }) => {
   await press(page, 'Return the original software')
   await expect.poll(() => goes(mock.actions)).toEqual([{ go: 'retry' }, { go: 'unplugged' }, { go: 'restore-ask' }])
 })
+
+for (const [language, text] of [['en', en], ['cs', cs]] as const) {
+  for (const check of ['boot_a', 'unread-block']) {
+    test(`an uncertain backup says how to make a new one (${language}, ${check})`, async ({ page }) => {
+      const mock = await mockCompanion(page, state({ screen: 'stopped', stage: 3, problem: stop('E_BACKUP', 'retry', [check]) }), { lang: language })
+      await mock.open()
+      await look(page, text.stopped.title, 1)
+      await expect(page.locator('main .notice')).toHaveText(`${text.stopped.uncertain.text} ${text.stopped.unchanged}`)
+      await expect(page.locator('main').getByText(text.stopped.uncertain.next)).toBeVisible()
+      await expect(page.getByText(text.stopped.retry.next)).toHaveCount(0)
+      await press(page, text.stopped.retry.button)
+      expect(goes(mock.actions)).toContainEqual({ go: 'retry' })
+    })
+  }
+}
+
+for (const [language, text] of [['en', en], ['cs', cs]] as const) {
+  for (const checks of [['unnamed-data'], ['unnamed-data', 'boot_a']]) {
+    test(`data that belongs to nothing known offers only the help (${language}, ${checks.join(', ')})`, async ({ page }) => {
+      const mock = await mockCompanion(page, state({ screen: 'stopped', stage: 3, problem: stop('E_BACKUP', 'help', checks) }), { lang: language })
+      await mock.open()
+      await look(page, text.stopped.title, 1)
+      await expect(page.locator('main .notice')).toHaveText(`${text.stopped.unnamed.text} ${text.stopped.unchanged}`)
+      await expect(page.locator('main').getByText(text.stopped.unnamed.next)).toBeVisible()
+      await expect(page.getByText(text.stopped.uncertain.next)).toHaveCount(0)
+      await expect(page.getByRole('button', { name: text.stopped.retry.button })).toHaveCount(0)
+      await press(page, text.stopped.help.button)
+      const open = page.getByRole('dialog').locator('details[open]')
+      await expect(open).toHaveAttribute('data-entry', 'unnamed')
+      await expect(open).toContainText(text.help.unnamed.a)
+    })
+  }
+}
 
 test('a result that was not verified leads to the help and hides the next steps', async ({ page }) => {
   const mock = await mockCompanion(page, state({ screen: 'done', stage: 4, result: { started: false, reserve: 'waiting', name: 'opendot-1a2b3c' } }))
@@ -565,6 +598,30 @@ test('expert mode can be left again when the page came from the steps', async ({
   await expect.poll(() => goes(mock.actions)).toEqual([{ go: 'expert' }, { go: 'home' }])
 })
 
+test('expert mode says what helps after a backup that is not certain', async ({ page }) => {
+  const mock = await mockCompanion(page, state({ screen: 'check', stage: 1 }))
+  await mock.open()
+  mock.expert({ error: { code: 'E_UNCERTAIN', text: 'It is not certain what boot_a holds.' } })
+  const box = page.locator('.error')
+  await expect(box.locator('code')).toHaveText('E_UNCERTAIN')
+  await expect(box).toContainText('let the Echo start normally once')
+  await expect(box).toContainText('a new session folder, with a new backup')
+  await expect(box).toContainText('Nothing was written')
+  await expect(box).not.toContainText('Do not go on')
+})
+
+test('expert mode offers no new try for data that belongs to nothing known', async ({ page }) => {
+  const mock = await mockCompanion(page, state({ screen: 'check', stage: 1 }))
+  await mock.open()
+  mock.expert({ error: { code: 'E_UNCERTAIN', text: 'The backup is not certain (unnamed-data, boot_a).' } })
+  const box = page.locator('.error')
+  await expect(box.locator('code')).toHaveText('E_UNCERTAIN')
+  await expect(box).toContainText('This tool cannot install OpenDot on this Echo')
+  await expect(box).toContainText('Nothing was written')
+  await expect(box).not.toContainText('let the Echo start normally once')
+  await expect(box).not.toContainText('new session folder')
+})
+
 test('the expert log keeps the reading position during progress and follows new lines', async ({ page }) => {
   const mock = await mockCompanion(page, state({ screen: 'check', stage: 1 }))
   await mock.open()
@@ -649,7 +706,7 @@ test('expert mode is asked for and then shows the present view', async ({ page }
 
 test('the page without the program offers expert mode only', async ({ page }) => {
   await page.goto('/?lang=cs')
-  await expect(page.locator('#stage-title')).toHaveText(cs.noProgram.title)
+  await expect(page.locator('#stage-title')).toHaveText(cs.web.none.title)
   await expect(page.locator('html')).toHaveAttribute('lang', 'cs')
   expect(await primaries(page)).toBe(0)
   expect(await fits(page)).toBe(true)
@@ -660,5 +717,87 @@ test('the page without the program offers expert mode only', async ({ page }) =>
   await expect(page.locator('html')).toHaveAttribute('lang', 'en')
   await expect(page.locator('#stage-title')).toHaveText('Check hardware and safety')
   await press(page, 'Leave expert mode')
-  await expect(page.locator('#stage-title')).toHaveText(cs.noProgram.title)
+  await expect(page.locator('#stage-title')).toHaveText(cs.web.none.title)
+})
+
+const differs = (over: Partial<Parameters<typeof state>[0]> = {}) => state({ screen: 'stopped', stage: 3, problem: stop('E_DEVICE', 'help', ['misc', 'aa:bb:cc:dd:ee:ff']), ...over })
+const opened = (page: Page): Promise<string[][]> => page.evaluate(() => (window as unknown as { opened: string[][] }).opened)
+const catchOpen = (page: Page): Promise<unknown> =>
+  page.addInitScript(() => {
+    const calls: string[][] = []
+    Object.assign(window, {
+      opened: calls,
+      open: (...given: string[]) => {
+        calls.push(given)
+        return null
+      },
+    })
+  })
+
+for (const [code, texts] of [
+  ['en', en],
+  ['cs', cs],
+] as const) {
+  test(`an unsupported Echo can be reported in ${code}`, async ({ page, context }) => {
+    await page.setViewportSize({ width: 360, height: 800 })
+    await context.grantPermissions(['clipboard-read', 'clipboard-write'])
+    await catchOpen(page)
+    const mock = await mockCompanion(page, differs())
+    await mock.open()
+    if (code === 'cs') await press(page, `${cs.language.short}, ${cs.language.name}`)
+    const report = page.locator('details.compat')
+    await expect(report.locator('summary')).toHaveText(texts.compat.summary)
+    await expect(report).not.toHaveAttribute('open')
+    await expect(report.locator('pre')).toBeHidden()
+    await report.locator('summary').click()
+    await expect(report.locator('pre')).toContainText('- Release: 1.0\n')
+    await expect(report.locator('pre')).toContainText('- misc\n- other')
+    await expect(report.locator('pre')).not.toContainText('aa:bb')
+    await expect(report.getByText(texts.compat.public)).toBeVisible()
+    await expect(report.getByText(texts.compat.demo)).toHaveCount(0)
+    expect(await primaries(page)).toBe(1)
+    expect(await fits(page)).toBe(true)
+    await press(page, texts.compat.copy)
+    await expect(report.getByText(texts.compat.copied)).toBeVisible()
+    const text = await report.locator('pre').textContent()
+    expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(text)
+    expect(await opened(page)).toEqual([])
+    await press(page, texts.compat.open)
+    const calls = await opened(page)
+    expect(calls).toHaveLength(1)
+    expect(calls[0]?.slice(1)).toEqual(['_blank', 'noopener,noreferrer'])
+    expect(new URL(calls[0]?.[0] ?? '').searchParams.get('body')).toBe(text)
+    expect(mock.actions.filter((action) => action.type === 'simple')).toEqual([])
+  })
+}
+
+test('the report of an unsupported Echo is offered only when nothing was written', async ({ page }) => {
+  const mock = await mockCompanion(page, differs())
+  await mock.open()
+  const report = page.locator('details.compat')
+  await expect(report).toHaveCount(1)
+  for (const [over, title] of [
+    [{ untouched: false }, en.stopped.title],
+    [{ recovery: true }, en.stopped.title],
+    [{ problem: stop('E_DEVICE', 'help') }, en.stopped.title],
+  ] as const) {
+    await mock.show(differs(over))
+    await expect(report).toHaveCount(0)
+    await expect(page.locator('#stage-title')).toHaveText(title)
+    await mock.show(differs())
+    await expect(report).toHaveCount(1)
+  }
+})
+
+test('the report of a simulated Echo cannot be opened on GitHub', async ({ page }) => {
+  await catchOpen(page)
+  const mock = await mockCompanion(page, differs(), { demo: true })
+  await mock.open()
+  const report = page.locator('details.compat')
+  await report.locator('summary').click()
+  await expect(report.locator('pre')).toContainText('- misc')
+  await expect(report.getByText(en.compat.demo)).toBeVisible()
+  await expect(report.getByRole('button', { name: en.compat.copy })).toBeVisible()
+  await expect(report.getByRole('button', { name: en.compat.open })).toHaveCount(0)
+  await expect(report.getByText(en.compat.public)).toHaveCount(0)
 })

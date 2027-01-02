@@ -29,6 +29,7 @@ pub use deck::{Desk, Pace};
 
 const MAX_WORKERS: usize = 2;
 const REAP_STEP: Duration = Duration::from_millis(2);
+const LEAD_IN: Duration = Duration::from_secs(5);
 const STOPPING: &str = "the agent is stopping";
 const CHIME_BLOCK: usize = 1920;
 const CHIME_PIECE: usize = CHIME_BLOCK / 4;
@@ -294,6 +295,7 @@ struct State {
     hushed: Option<Instant>,
     armed: (u64, Option<Pass>),
     pending: Option<(u64, Option<Instant>, u64)>,
+    next: Option<Work>,
     deck: deck::Deck,
     closed: bool,
     #[cfg(test)]
@@ -323,6 +325,20 @@ impl State {
             from.is_some_and(|from| now >= from)
                 && self.current.as_ref().is_some_and(|job| job.id == id)
         })
+    }
+
+    fn alarm_next(&self, now: Instant) -> bool {
+        self.armed.1.is_some_and(|pass| pass.due <= now)
+            && self
+                .current
+                .as_ref()
+                .is_none_or(|job| job.part == Part::Chime)
+    }
+
+    fn drop_next(&mut self) -> bool {
+        self.next
+            .take()
+            .is_some_and(|(task, _)| !task.job.cancelled())
     }
 
     fn outranked(&self, began: Instant) -> bool {
@@ -363,6 +379,8 @@ struct Shared {
     unhealthy: AtomicBool,
     handles: Mutex<Vec<JoinHandle<()>>>,
     listener: OnceLock<Listener>,
+    #[cfg(test)]
+    starved: AtomicBool,
 }
 
 fn reap(handles: &mut Vec<JoinHandle<()>>, shared: &Shared) {
@@ -384,6 +402,15 @@ impl Shared {
             eprintln!("announce: output failed permanently, playback and voice input disabled");
             self.output.fail();
         }
+    }
+
+    fn builder(&self) -> thread::Builder {
+        let builder = thread::Builder::new();
+        #[cfg(test)]
+        if self.starved.load(Ordering::SeqCst) {
+            return builder.stack_size(1 << 60);
+        }
+        builder
     }
 
     fn healthy(&self) -> bool {
@@ -519,14 +546,37 @@ impl Shared {
     }
 }
 
-struct Worker(Arc<Shared>);
+type Work = (Task, Option<Completion>);
+
+struct Worker {
+    shared: Arc<Shared>,
+    left: bool,
+}
+
+impl Worker {
+    fn next(&mut self) -> Option<Work> {
+        let mut state = self.shared.lock();
+        if self.shared.workers.load(Ordering::SeqCst) == 1
+            && let Some(work) = state.next.take()
+        {
+            return Some(work);
+        }
+        self.shared.workers.fetch_sub(1, Ordering::SeqCst);
+        self.left = true;
+        None
+    }
+}
 
 impl Drop for Worker {
     fn drop(&mut self) {
         if thread::panicking() {
-            self.0.fail_output();
+            self.shared.fail_output();
         }
-        self.0.workers.fetch_sub(1, Ordering::SeqCst);
+        while !self.left {
+            if let Some((task, _)) = self.next() {
+                let _ = self.shared.end_job(task.job.id, Outcome::Stopped);
+            }
+        }
     }
 }
 
@@ -569,6 +619,8 @@ impl Player {
                 listener: OnceLock::new(),
                 unhealthy: AtomicBool::new(false),
                 handles: Mutex::default(),
+                #[cfg(test)]
+                starved: AtomicBool::new(false),
             }),
         }
     }
@@ -609,32 +661,41 @@ impl Player {
                 (workers < slots).then_some(workers + 1)
             })
             .map_err(|_| "busy with earlier announcements")?;
-        Ok(Worker(Arc::clone(&self.shared)))
+        Ok(Worker {
+            shared: Arc::clone(&self.shared),
+            left: false,
+        })
     }
 
-    fn spawn(&self, worker: Worker, task: Task, done: Option<Completion>) -> Result<(), String> {
-        let job = task.job.clone();
+    fn spawn(&self, mut worker: Worker, work: Work) -> Result<(), String> {
+        let job = work.0.job.clone();
         let mut handles = self.shared.handles();
-        let spawned = thread::Builder::new()
+        let spawned = self
+            .shared
+            .builder()
             .name("announce".into())
             .spawn(move || {
-                let shared = &worker.0;
-                let report = task.run(shared);
-                log_end(&report);
-                let outcome = report.outcome.clone();
-                let played = outcome == Outcome::Finished;
-                #[cfg(test)]
-                {
-                    let mut state = shared.lock();
-                    if state.reported < task.job.id {
-                        state.reported = task.job.id;
-                        state.last = Some(report);
+                let mut next = Some(work);
+                while let Some((task, done)) = next {
+                    let shared = &worker.shared;
+                    let report = task.run(shared);
+                    log_end(&report);
+                    let outcome = report.outcome.clone();
+                    let played = outcome == Outcome::Finished;
+                    #[cfg(test)]
+                    {
+                        let mut state = shared.lock();
+                        if state.reported < task.job.id {
+                            state.reported = task.job.id;
+                            state.last = Some(report);
+                        }
                     }
-                }
-                shared.finished(task.job.id);
-                shared.ended(task.job.id, &outcome);
-                if let Some(done) = done {
-                    done.finish(played);
+                    shared.finished(task.job.id);
+                    shared.ended(task.job.id, &outcome);
+                    if let Some(done) = done {
+                        done.finish(played);
+                    }
+                    next = worker.next();
                 }
             });
         let Ok(handle) = spawned else {
@@ -677,23 +738,37 @@ impl Player {
         self.shared.tell(lost);
     }
 
-    fn take_over(&self) -> Result<(Worker, Job), String> {
+    fn take_over(
+        &self,
+        work: impl FnOnce(Job) -> Work,
+    ) -> Result<(u64, Option<(Worker, Work)>), String> {
         let mut state = self.shared.lock();
-        if state.guarded(Instant::now()) {
+        let now = Instant::now();
+        let full = self.shared.workers.load(Ordering::SeqCst) >= MAX_WORKERS;
+        if state.guarded(now) || (full && state.alarm_next(now)) {
             return Err(ALARM_FIRST.into());
         }
-        let worker = self.worker(MAX_WORKERS)?;
-        let (job, lost) = self
-            .replace_locked(&mut state, Part::Speech)
-            .ok_or(STOPPING)?;
+        if state.closed {
+            return Err(STOPPING.into());
+        }
+        let (job, lost) = self.replace_locked(&mut state, Part::Speech);
+        let id = job.id;
+        let work = work(job);
+        let ready = match self.worker(MAX_WORKERS) {
+            Ok(worker) => Some((worker, work)),
+            Err(_) => {
+                state.next = Some(work);
+                None
+            }
+        };
         drop(state);
         self.shared.tell(lost);
-        Ok((worker, job))
+        Ok((id, ready))
     }
 
-    fn replace_locked(&self, state: &mut State, part: Part) -> Option<(Job, Lost)> {
-        if state.closed {
-            return None;
+    fn replace_locked(&self, state: &mut State, part: Part) -> (Job, Lost) {
+        if state.drop_next() {
+            eprintln!("announce: dropped before it started");
         }
         state.next_id += 1;
         let job = Job {
@@ -710,7 +785,7 @@ impl Player {
             previous.end(Outcome::Replaced);
         }
         self.shared.changed.notify_all();
-        Some((job, lost))
+        (job, lost)
     }
 }
 
@@ -723,20 +798,22 @@ impl Player {
     fn begin(&self, url: &str, order: Order) -> Result<(), String> {
         self.refuse_broken()?;
         let target = self.admit(url)?;
-        let (worker, job) = self.take_over()?;
+        let (_, ready) = self.take_over(|job| {
+            let task = Task {
+                sound: None,
+                cue: true,
+                targets: vec![target],
+                limits: self.limits,
+                order,
+                job,
+            };
+            (task, None)
+        })?;
         if (self.listening)() {
             self.interrupt();
             return Err("the voice input is open".into());
         }
-        let task = Task {
-            sound: None,
-            cue: true,
-            targets: vec![target],
-            limits: self.limits,
-            order,
-            job,
-        };
-        self.spawn(worker, task, None)
+        ready.map_or(Ok(()), |(worker, work)| self.spawn(worker, work))
     }
 }
 
@@ -811,11 +888,12 @@ impl Chimer for Player {
                 Some(Part::Speech) if alarm && (insist || overdue) => {}
                 _ => return Err(refused("the output is in use")),
             }
+            if state.closed {
+                return Err(refused(STOPPING));
+            }
             let slots = MAX_WORKERS + usize::from(alarm);
             let worker = self.worker(slots).map_err(|reason| refused(&reason))?;
-            let (job, lost) = self
-                .replace_locked(&mut state, Part::Chime)
-                .ok_or_else(|| refused(STOPPING))?;
+            let (job, lost) = self.replace_locked(&mut state, Part::Chime);
             state.speaking = false;
             state.pending = alarm.then(|| {
                 let from = if insist || overdue {
@@ -843,7 +921,7 @@ impl Chimer for Player {
             order: Order::now(),
             job,
         };
-        self.spawn(worker, task, None)
+        self.spawn(worker, (task, None))
             .map_err(|reason| refused(Speech::None, &reason))?;
         Ok(Started {
             id,
@@ -876,17 +954,20 @@ impl Speaker for Player {
             .iter()
             .map(|url| self.admit(url))
             .collect::<Result<Vec<_>, _>>()?;
-        let (worker, job) = self.take_over()?;
-        let id = job.id;
-        let task = Task {
-            sound: None,
-            cue: false,
-            targets,
-            limits: self.limits,
-            order,
-            job,
-        };
-        self.spawn(worker, task, Some(done))?;
+        let (id, ready) = self.take_over(|job| {
+            let task = Task {
+                sound: None,
+                cue: false,
+                targets,
+                limits: self.limits,
+                order,
+                job,
+            };
+            (task, Some(done))
+        })?;
+        if let Some((worker, work)) = ready {
+            self.spawn(worker, work)?;
+        }
         Ok(id)
     }
 
@@ -1041,20 +1122,40 @@ impl Task {
             *pending = true;
             self.stream(shared, sink, report, opened)?;
         }
-        for target in targets {
+        while let Some(target) = targets.next() {
             if self.job.cancelled() {
                 return Ok(());
             }
-            let opened = if *pending {
-                self.drained(shared, sink, report, target, pending)?
-            } else {
-                shared.drained(self.job.id);
-                self.open(report, target)?
-            };
-            *pending = true;
-            self.stream(shared, sink, report, opened)?;
+            let before = !targets.as_slice().is_empty();
+            let played = self.sounded(shared, sink, report, target, pending, before);
+            match played {
+                Err(reason) if before && !self.job.cancelled() && reason != output_failed() => {
+                    eprintln!("announce: the sound before the message failed: {reason}");
+                }
+                played => played?,
+            }
         }
         Ok(())
+    }
+
+    fn sounded(
+        &self,
+        shared: &Shared,
+        sink: &mut (dyn Sink + Send),
+        report: &mut Report,
+        target: &Target,
+        pending: &mut bool,
+        before: bool,
+    ) -> Result<(), String> {
+        let opened = if *pending {
+            self.drained(shared, sink, report, target, pending)?
+        } else {
+            shared.drained(self.job.id);
+            let limit = if before { LEAD_IN } else { Duration::MAX };
+            self.open_within(report, target, limit)?
+        };
+        *pending = true;
+        self.stream(shared, sink, report, opened)
     }
 
     fn synthesized(
@@ -1221,8 +1322,17 @@ impl Task {
     }
 
     fn open(&self, report: &mut Report, target: &Target) -> Result<Opened, String> {
+        self.open_within(report, target, Duration::MAX)
+    }
+
+    fn open_within(
+        &self,
+        report: &mut Report,
+        target: &Target,
+        limit: Duration,
+    ) -> Result<Opened, String> {
         let cancel = Arc::clone(&self.job.fetch);
-        let late = Instant::now() + self.limits.response;
+        let late = Instant::now() + self.limits.response.min(limit);
         let mut body = http_source::fetch(
             &target.origin,
             &target.path,
@@ -1316,7 +1426,7 @@ pub(crate) mod tests {
             fnv1_hash,
             tests::{KEY, NoiseClient, noise_config, start},
         },
-        http_source::tests::{origin, quick, read_request, serve},
+        http_source::tests::{origin, quick, read_request, serve, serve_within},
         output::{self, Level},
         speech::Ticket,
         wav::{
@@ -1461,6 +1571,10 @@ pub(crate) mod tests {
             repeat: Duration::from_secs(1),
             preroll: Duration::from_millis(30),
             lifetime: Duration::from_secs(3600),
+            rejoin: Duration::ZERO,
+            listened: Duration::from_millis(200),
+            revive: Duration::ZERO,
+            spare: Duration::from_secs(2),
         }
     }
 
@@ -1910,20 +2024,28 @@ pub(crate) mod tests {
         listener.set_nonblocking(true).unwrap();
         let source = url(listener.local_addr().unwrap());
         let h = harness(listener.local_addr().unwrap());
-        let busy = Err("busy with earlier announcements".into());
         let held: Vec<_> = (0..MAX_WORKERS)
             .map(|_| h.player.worker(MAX_WORKERS).unwrap())
             .collect();
-        let refused = ticket();
-        assert_eq!(h.player.announce(&source, Order::now()), busy);
-        assert_eq!(
-            h.player
-                .speak(&[&source], Order::now(), refused.completion()),
-            Err("busy with earlier announcements".into())
-        );
-        assert!(!played(&refused));
+        assert!(h.player.worker(MAX_WORKERS).is_err());
+        let spoken: Vec<_> = (0..20)
+            .map(|_| {
+                let ticket = ticket();
+                h.player.announce(&source, Order::now()).unwrap();
+                h.player
+                    .speak(&[&source], Order::now(), ticket.completion())
+                    .unwrap();
+                ticket
+            })
+            .collect();
+        assert_eq!(h.player.shared.workers.load(Ordering::SeqCst), MAX_WORKERS);
+        assert!(h.player.shared.handles().is_empty());
+        let (newest, dropped) = spoken.split_last().unwrap();
+        assert!(dropped.iter().all(|ticket| ticket.played() == Some(false)));
+        assert_eq!(newest.played(), None);
         assert!(listener.accept().is_err());
         drop(held);
+        assert!(!played(newest));
         h.player.announce(&source, Order::now()).unwrap();
         h.player.stop();
         assert_eq!(settle(&h.player).outcome, Outcome::Stopped);
@@ -3390,6 +3512,130 @@ pub(crate) mod tests {
         assert_eq!(log.events(), FIRST);
         assert_eq!(log.count("drain"), 1);
         assert_eq!(log.count("discard"), 0);
+    }
+
+    #[test]
+    fn a_message_plays_without_the_sound_before_it_when_that_sound_fails() {
+        let broken: [(&str, &[&[u8]]); 5] = [
+            ("an error", &[b"HTTP/1.1 404 Not Found\r\n\r\n"]),
+            ("closed without an answer", &[]),
+            ("an empty body", &[b"HTTP/1.1 200 OK\r\n\r\n"]),
+            (
+                "no sound",
+                &[b"HTTP/1.1 200 OK\r\n\r\n", b"these are words"],
+            ),
+            (
+                "a header alone",
+                &[b"HTTP/1.1 200 OK\r\n\r\n", &header(48_000, 1, None)],
+            ),
+        ];
+        for (name, answer) in broken {
+            let answer = answer.concat();
+            let first = serve(move |mut s| drop(s.write_all(&answer)));
+            let second = wav(pcm(960));
+            let log = Arc::new(Log::default());
+            let player = logged_player(&[first.addr, second.addr], Logged::new(&log, 0, 0));
+            let ticket = ticket();
+            let urls = [&*url(first.addr), &*url(second.addr)];
+            player
+                .speak(&urls, Order::now(), ticket.completion())
+                .unwrap();
+            assert!(played(&ticket), "{name}");
+            let report = settle(&player);
+            assert_eq!(report.outcome, Outcome::Finished, "{name}");
+            assert_eq!(report.frames, 480, "{name}");
+            assert_eq!(log.events(), FIRST, "{name}");
+            assert!(player.healthy(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_message_plays_after_a_sound_that_broke_off() {
+        let first = serve(|mut s| {
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 90000\r\n\r\n");
+            let _ = s.write_all(&header(48_000, 1, Some(80_000)));
+            let _ = s.write_all(&pcm(BLOCK_BYTES));
+        });
+        let second = wav(pcm(960));
+        let log = Arc::new(Log::default());
+        let player = logged_player(&[first.addr, second.addr], Logged::new(&log, 0, 0));
+        let ticket = ticket();
+        let urls = [&*url(first.addr), &*url(second.addr)];
+        player
+            .speak(&urls, Order::now(), ticket.completion())
+            .unwrap();
+        assert!(played(&ticket));
+        let report = settle(&player);
+        assert_eq!(report.outcome, Outcome::Finished);
+        assert_eq!(report.frames, (BLOCK_BYTES / 2 + 480) as u64);
+        assert_eq!(log.events(), TWICE);
+    }
+
+    #[test]
+    fn a_message_waits_only_shortly_for_a_silent_sound_before_it() {
+        let (first, asked, finish) = silent();
+        let second = serve_within(Duration::from_secs(10), |mut s| {
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+            let _ = s.write_all(&header(48_000, 1, None));
+            let _ = s.write_all(&pcm(960));
+        });
+        let log = Arc::new(Log::default());
+        let sink = Logged::new(&log, 0, 0);
+        let player = patient_player(&[first.addr, second.addr], sink, patient());
+        let ticket = ticket();
+        let urls = [&*url(first.addr), &*url(second.addr)];
+        let started = Instant::now();
+        player
+            .speak(&urls, Order::now(), ticket.completion())
+            .unwrap();
+        asked.recv_timeout(Duration::from_secs(3)).unwrap();
+        thread::sleep(LEAD_IN.saturating_sub(started.elapsed()));
+        assert!(played(&ticket));
+        assert!(started.elapsed() < LEAD_IN + Duration::from_secs(2));
+        assert_eq!(settle(&player).outcome, Outcome::Finished);
+        assert_eq!(log.events(), FIRST);
+        drop(finish);
+    }
+
+    #[test]
+    fn a_stop_during_a_silent_sound_plays_no_message() {
+        let (first, asked, finish) = silent();
+        let (idle, second) = idle_origin();
+        let log = Arc::new(Log::default());
+        let sink = Logged::new(&log, 0, 0);
+        let player = patient_player(&[first.addr, second], sink, patient());
+        let ticket = ticket();
+        let urls = [&*url(first.addr), &*url(second)];
+        let id = player
+            .speak(&urls, Order::now(), ticket.completion())
+            .unwrap();
+        asked.recv_timeout(Duration::from_secs(3)).unwrap();
+        player.hush(id);
+        assert!(!played(&ticket));
+        assert_eq!(settle(&player).outcome, Outcome::Stopped);
+        assert!(unvisited(&idle));
+        assert_eq!(log.count("begin"), 0);
+        drop(finish);
+    }
+
+    #[test]
+    fn an_output_that_fails_in_the_sound_plays_no_message() {
+        let first = wav(pcm(960));
+        let (idle, second) = idle_origin();
+        let log = Arc::new(Log::default());
+        let gate = Arc::new(Gate::default());
+        gate.release();
+        let sink = Brittle::new(&log, Fault::Write, &gate);
+        let player = logged_player(&[first.addr, second], sink);
+        let ticket = ticket();
+        let urls = [&*url(first.addr), &*url(second)];
+        player
+            .speak(&urls, Order::now(), ticket.completion())
+            .unwrap();
+        assert!(!played(&ticket));
+        assert_eq!(settle(&player).outcome, Outcome::Failed(output_failed()));
+        assert!(unvisited(&idle));
+        assert!(!player.healthy());
     }
 
     #[test]

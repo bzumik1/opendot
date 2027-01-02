@@ -1,13 +1,17 @@
 import type { JSX } from 'preact'
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'preact/hooks'
-import type { Simple, SimpleDo } from '../../core/backend'
+import type { Simple, SimpleDo, WebPart } from '../../core/backend'
+import { compatLink, compatReport, type CompatInput } from '../../core/compat'
+import type { Capabilities } from '../../host/types'
 import { copyText, percent } from '../format'
 import { useLang, type Key } from '../lang'
 import { Countdown, Echo } from './art'
 import { Confirm } from './dialog'
 import { DEMO_WIFI, passwordError, ssidError } from './form'
+import { ContactScreen, useView, wayOf } from './contact'
 import { Card } from './frame'
-import { KIND, outcome, PART, PHASE, POINT_TEXT, POINTS, stopView, wayBack, WHY, workTitle, type Entry } from './keys'
+import { endView, KIND, outcome, PART, PHASE, POINT_TEXT, POINTS, stopView, wayBack, WHY, workTitle, type Entry } from './keys'
+import { Allow, Save, Show } from './web'
 
 export interface Props {
   simple: Simple
@@ -15,6 +19,7 @@ export interface Props {
   send: (action: SimpleDo) => void
   reveal: () => Promise<string | null>
   openHelp: (entry: Entry | 'all') => void
+  machine: Pick<Capabilities, 'system' | 'browser'>
 }
 
 const Primary = (props: { disabled?: boolean; onClick?: () => void; type?: 'button' | 'submit'; children: string }): JSX.Element => (
@@ -71,7 +76,7 @@ const Check = ({ simple, busy, send }: Props): JSX.Element => {
   const release = <Release simple={simple} busy={busy} onRetry={() => send({ go: 'retry' })} />
   return (
     <Card eyebrow={useEyebrow(simple)} title={t('check.title')}>
-      <p class="honest">{t('check.text')}</p>
+      <p class="honest">{t(simple.web ? 'web.begin' : 'check.text')}</p>
       {none ? release : null}
       <ul class="points">
         {POINTS.map((id) => (
@@ -105,6 +110,11 @@ const Check = ({ simple, busy, send }: Props): JSX.Element => {
 const Plug = ({ simple, busy, send }: Props): JSX.Element | null => {
   const { t, n } = useLang()
   const eyebrow = useEyebrow(simple)
+  const [pressed, setPressed] = useState(false)
+  const unplugged = (): void => {
+    setPressed(true)
+    send({ go: 'unplugged' })
+  }
   const plug = simple.plug
   if (!plug) return null
   const { why, phase, seconds } = plug
@@ -123,9 +133,14 @@ const Plug = ({ simple, busy, send }: Props): JSX.Element | null => {
       <p class="keep">{t('plug.usb')}</p>
       {phase === 'unplug' ? (
         <div class="act">
-          <Primary disabled={busy} onClick={() => send({ go: 'unplugged' })}>
+          <Primary disabled={busy} onClick={unplugged}>
             {t('plug.button')}
           </Primary>
+          {simple.web ? (
+            <p class="hint" role="status">
+              {pressed ? t('web.off.still') : ''}
+            </p>
+          ) : null}
         </div>
       ) : null}
     </Card>
@@ -163,11 +178,11 @@ const Backup = ({ simple, busy, send }: Props): JSX.Element => {
   const { t } = useLang()
   return (
     <Card eyebrow={useEyebrow(simple)} title={t('backup.title')}>
-      <p>{t('backup.text')}</p>
+      <p>{t(simple.web ? 'web.backup.text' : 'backup.text')}</p>
       <Echo powered light="found" />
       <div class="act">
         <Primary disabled={busy} onClick={() => send({ go: 'backup' })}>
-          {t('backup.button')}
+          {t(simple.web ? 'web.backup.button' : 'backup.button')}
         </Primary>
       </div>
     </Card>
@@ -261,7 +276,7 @@ const Install = ({ simple, busy, send, ssid, setSsid, demo }: Props & Wifi): JSX
     setAsking(true)
   }
   return (
-    <Card eyebrow={useEyebrow(simple)} title={t('install.title')}>
+    <Card eyebrow={useEyebrow(simple)} title={t(simple.web ? 'web.form.title' : 'install.title')}>
       <p>{t('install.text')}</p>
       {demo ? <p class="notice">{t('install.demo')}</p> : null}
       <form noValidate onSubmit={submit}>
@@ -309,15 +324,15 @@ const Install = ({ simple, busy, send, ssid, setSsid, demo }: Props & Wifi): JSX
         {simple.copied === 'done' || simple.copied === 'declined' ? <p class="hint">{t(`copied.${simple.copied}`)}</p> : null}
         <div class="act">
           <Primary type="submit" disabled={busy}>
-            {t('install.button')}
+            {t(simple.web ? 'web.form.button' : 'install.button')}
           </Primary>
         </div>
       </form>
       {asking ? (
         <Confirm
-          title={t('install.dialog.title')}
-          text={t('install.dialog.text')}
-          confirm={t('install.dialog.confirm')}
+          title={t(simple.web ? 'web.form.dialog.title' : 'install.dialog.title')}
+          text={t(simple.web ? 'web.form.dialog.text' : 'install.dialog.text')}
+          confirm={t(simple.web ? 'web.form.dialog.confirm' : 'install.dialog.confirm')}
           cancel={t('install.dialog.cancel')}
           disabled={busy}
           onConfirm={() => {
@@ -331,7 +346,7 @@ const Install = ({ simple, busy, send, ssid, setSsid, demo }: Props & Wifi): JSX
   )
 }
 
-const HomeKey = (props: { reveal: () => Promise<string | null>; busy: boolean; secondary?: boolean }): JSX.Element => {
+const HomeKey = (props: { reveal: () => Promise<string | null>; busy: boolean; secondary?: boolean; once?: boolean }): JSX.Element => {
   const { t } = useLang()
   const Action = props.secondary ? Secondary : Primary
   const [key, setKey] = useState<string | null>(null)
@@ -351,6 +366,7 @@ const HomeKey = (props: { reveal: () => Promise<string | null>; busy: boolean; s
     <div class="home-key">
       <h3>{t('done.key.title')}</h3>
       <p>{t('done.key.text')}</p>
+      {props.once ? <p class="keep">{t('done.key.once')}</p> : null}
       {key === null ? (
         <Action disabled={props.busy} onClick={() => void props.reveal().then(setKey)}>
           {t('done.key.show')}
@@ -382,7 +398,8 @@ const Done = ({ simple, busy, reveal, openHelp }: Props): JSX.Element => {
   return (
     <Card eyebrow={useEyebrow(simple)} title={t(`done.${kind}.title`)}>
       <p class={good ? 'lead' : 'notice'}>{t(`done.${kind}.text`)}</p>
-      <Echo powered light={good ? 'done' : 'idle'} />
+      {simple.web && kind === 'waiting' ? <p class="keep">{t('web.waiting')}</p> : null}
+      <Echo plain={simple.web !== undefined} powered light={good ? 'done' : 'idle'} />
       {simple.result?.name ? <p class="center">{t('done.name', { name: simple.result.name })}</p> : null}
       {simple.copied === 'lost' ? <p class="wrong">{t('copied.lost')}</p> : null}
       {kind === 'unverified' ? (
@@ -390,7 +407,7 @@ const Done = ({ simple, busy, reveal, openHelp }: Props): JSX.Element => {
           <Primary onClick={() => openHelp('unverified')}>{t('stopped.help.button')}</Primary>
         </div>
       ) : null}
-      <HomeKey key={`${kind}/${simple.result?.name ?? ''}`} reveal={reveal} busy={busy} secondary={kind === 'unverified'} />
+      <HomeKey key={`${kind}/${simple.result?.name ?? ''}`} reveal={reveal} busy={busy} secondary={kind === 'unverified'} once={simple.web !== undefined} />
       {kind === 'unverified' || kind === 'waiting' ? null : (
         <>
           <h3>{t('done.ha.title')}</h3>
@@ -458,7 +475,38 @@ const Restored = ({ simple }: Props): JSX.Element => {
   )
 }
 
-const Stopped = ({ simple, busy, send, reveal, openHelp }: Props): JSX.Element => {
+const Compat = ({ input, demo }: { input: CompatInput; demo: boolean }): JSX.Element => {
+  const { t } = useLang()
+  const [copied, setCopied] = useState<'done' | 'failed' | null>(null)
+  const report = compatReport(input)
+  return (
+    <details class="compat">
+      <summary>{t('compat.summary')}</summary>
+      <p>{t('compat.what')}</p>
+      <pre tabIndex={0} aria-label={t('compat.label')}>
+        {report}
+      </pre>
+      {demo ? (
+        <p class="hint">{t('compat.demo')}</p>
+      ) : (
+        <>
+          <p class="hint">{t('compat.public')}</p>
+          <button type="button" class="link" onClick={() => void window.open(compatLink(input), '_blank', 'noopener,noreferrer')}>
+            {t('compat.open')}
+          </button>
+        </>
+      )}
+      <button type="button" class="button" onClick={() => void copyText(report).then((ok) => setCopied(ok ? 'done' : 'failed'))}>
+        {t('compat.copy')}
+      </button>
+      <p class="hint" role="status">
+        {copied === 'done' ? t('compat.copied') : copied === 'failed' ? t('compat.failed') : ''}
+      </p>
+    </details>
+  )
+}
+
+const Stopped = ({ simple, busy, send, reveal, openHelp, demo, machine }: Props & Wifi): JSX.Element => {
   const { t } = useLang()
   const eyebrow = useEyebrow(simple)
   const problem = simple.problem ?? { code: 'E_UNEXPECTED', kind: 'help' as const, checks: [], interrupted: false }
@@ -481,7 +529,7 @@ const Stopped = ({ simple, busy, send, reveal, openHelp }: Props): JSX.Element =
       <Echo powered light={view.light} />
       {view.action ? (
         <>
-          {view.cut ? null : <p>{t(KIND[view.action].next)}</p>}
+          {view.cut ? null : <p>{t(view.next ?? KIND[view.action].next)}</p>}
           <div class="act">
             <Primary disabled={busy && view.action !== 'help'} onClick={action[view.action]}>
               {t(KIND[view.action].button)}
@@ -495,11 +543,48 @@ const Stopped = ({ simple, busy, send, reveal, openHelp }: Props): JSX.Element =
         </>
       ) : null}
       {view.key ? <HomeKey key={problem.code} reveal={reveal} busy={busy} secondary /> : null}
+      {unchanged && !simple.recovery ? (
+        <Compat key={problem.checks.join()} demo={demo} input={{ checks: problem.checks, release: simple.release.name, system: machine.system, browser: machine.browser }} />
+      ) : null}
+    </Card>
+  )
+}
+
+const Ended = ({ simple, web, busy, reveal, demo, machine }: Props & Wifi & { web: WebPart }): JSX.Element => {
+  const { t } = useLang()
+  const eyebrow = useEyebrow(simple)
+  const problem = simple.problem ?? { code: 'E_UNEXPECTED', kind: 'help' as const, checks: [], interrupted: false }
+  const view = endView(problem, web)
+  return (
+    <Card eyebrow={eyebrow} title={t(view.title)}>
+      <p class="notice">{t(view.reason)}</p>
+      <p>{t(view.state)}</p>
+      <ul>
+        {view.steps.map((step) => (
+          <li key={step}>{t(step)}</li>
+        ))}
+      </ul>
+      {view.again ? (
+        <div class="act">
+          <Primary onClick={() => window.location.reload()}>{t('ended.clean.button')}</Primary>
+        </div>
+      ) : null}
+      {view.key ? <HomeKey key={problem.code} reveal={reveal} busy={busy} secondary once /> : null}
+      {view.report ? (
+        <Compat key={problem.checks.join()} demo={demo} input={{ checks: problem.checks, release: simple.release.name, system: machine.system, browser: machine.browser }} />
+      ) : null}
     </Card>
   )
 }
 
 export const Screens = (props: Props & Wifi): JSX.Element => {
+  const web = props.simple.web
+  const view = useView(web?.contact ?? null)
+  if (web?.allow) return <Allow {...props} />
+  if (web?.file === 'save') return <Save {...props} />
+  if (web?.file === 'show') return <Show {...props} />
+  if (web?.contact && view) return <ContactScreen view={view} way={wayOf(props.machine)} flow={web.contact} stage={props.simple.stage} why={props.simple.plug?.why ?? 'connect'} written={web.written} />
+  if (web && props.simple.screen === 'stopped') return <Ended {...props} web={web} />
   switch (props.simple.screen) {
     case 'check':
       return <Check {...props} />

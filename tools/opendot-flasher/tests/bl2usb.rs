@@ -5,13 +5,14 @@ use opendot_flasher::core::bl2usb::{self, RamImage, Started};
 use opendot_flasher::core::bytes::sha;
 use opendot_flasher::core::plan::Plan;
 use opendot_flasher::core::stop::is_link;
-use opendot_flasher::hardware::{ACCESS_HINT, bl2, serial};
+use opendot_flasher::hardware::{ACCESS_HINT, SystemHardware, bl2, serial};
 use server::Temp;
 use std::collections::VecDeque;
 use std::io;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicBool;
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant, SystemTime};
 
 const HANDSHAKE: [(u8, u8); 4] = [(0xa0, 0x5f), (0x0a, 0xf5), (0x50, 0xaf), (0x05, 0xfa)];
 
@@ -541,4 +542,110 @@ fn hardware_without_the_loader_refuses() {
         .unwrap();
     assert_eq!(stop.code, "E_LINK");
     assert_eq!(stop.text, "This build cannot start the Echo over USB.");
+}
+
+const SECOND: Duration = Duration::from_secs(1);
+
+fn after(start: bl2::Moment, steady: u64, wall: u64) -> bl2::Moment {
+    let millis = Duration::from_millis;
+    (start.0 + millis(steady), start.1 + millis(wall))
+}
+
+fn tally(looks: &[(u64, u64, Option<bool>)], asked: (u64, u64)) -> Option<usize> {
+    let start = (Instant::now(), SystemTime::now());
+    let mut tally = bl2::Tally::new(start);
+    for (steady, wall, found) in looks {
+        let at = after(start, *steady, *wall);
+        tally.look(found.ok_or_else(|| io::ErrorKind::Other.into()), at, at);
+    }
+    tally.windows(after(start, asked.0, asked.1))
+}
+
+#[test]
+fn every_window_is_counted_once() {
+    let looks = |states: &[u8]| -> Vec<(u64, u64, Option<bool>)> {
+        let states = states.iter().zip(1..);
+        states
+            .map(|(open, at)| (at * 50, at * 50, Some(*open == 1)))
+            .collect()
+    };
+    for (states, windows) in [
+        (&[0, 0, 0, 0][..], 0),
+        (&[0, 1, 1, 0], 1),
+        (&[1, 1, 1, 1], 1),
+        (&[0, 1, 0, 1], 2),
+        (&[1, 0, 1, 0, 1], 3),
+    ] {
+        let end = states.len() as u64 * 50 + 50;
+        assert_eq!(tally(&looks(states), (end, end)), Some(windows));
+    }
+}
+
+#[test]
+fn a_time_without_a_look_is_not_taken_as_quiet() {
+    let quiet = Some(false);
+    let calm = [(200, 200, quiet), (400, 400, None), (480, 480, quiet)];
+    assert_eq!(tally(&calm, (600, 600)), Some(0));
+    for (looks, asked) in [
+        (vec![(400, 400, quiet)], (400, 400)),
+        (vec![(100, 100, quiet)], (500, 500)),
+        (vec![(100, 100, quiet), (150, 9000, quiet)], (150, 9000)),
+        (
+            vec![
+                (100, 100, quiet),
+                (200, 200, None),
+                (300, 300, None),
+                (450, 450, quiet),
+            ],
+            (450, 450),
+        ),
+        (Vec::new(), (400, 400)),
+    ] {
+        assert_eq!(tally(&looks, asked), None, "{looks:?}");
+    }
+}
+
+#[test]
+fn a_slow_look_is_a_time_without_a_look() {
+    let start = (Instant::now(), SystemTime::now());
+    let mut tally = bl2::Tally::new(start);
+    tally.look(Ok(false), after(start, 50, 50), after(start, 400, 400));
+    assert_eq!(tally.windows(after(start, 400, 400)), None);
+}
+
+#[test]
+fn a_watch_that_cannot_look_does_not_know() {
+    let watch = bl2::watch(|| Err(io::ErrorKind::Other.into()));
+    std::thread::sleep(SECOND);
+    assert_eq!(watch.windows(), None);
+}
+
+#[test]
+fn a_watch_looks_by_itself_until_it_is_dropped() {
+    let looks = Arc::new(AtomicUsize::new(0));
+    let counted = looks.clone();
+    let watch = bl2::watch(move || {
+        counted.fetch_add(1, Ordering::SeqCst);
+        Ok(false)
+    });
+    let end = Instant::now() + 20 * SECOND;
+    while looks.load(Ordering::SeqCst) < 3 {
+        assert!(Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    drop(watch);
+    std::thread::sleep(SECOND);
+    let last = looks.load(Ordering::SeqCst);
+    std::thread::sleep(SECOND);
+    assert_eq!(looks.load(Ordering::SeqCst), last);
+}
+
+#[test]
+fn the_real_hardware_watches_usb() {
+    assert_eq!(SystemHardware.watch().windows(), Some(0));
+}
+
+#[test]
+fn hardware_that_cannot_watch_does_not_know() {
+    assert_eq!(Plain.watch().windows(), None);
 }

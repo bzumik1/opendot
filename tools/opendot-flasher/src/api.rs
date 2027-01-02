@@ -479,6 +479,18 @@ pub trait UsbPipe: Send {
     fn receive(&mut self, length: usize, limit: Duration) -> io::Result<Vec<u8>>;
 }
 
+pub trait Watch: Send {
+    fn windows(&self) -> Option<usize>;
+}
+
+struct Unwatched;
+
+impl Watch for Unwatched {
+    fn windows(&self) -> Option<usize> {
+        None
+    }
+}
+
 pub trait Hardware: Send + Sync {
     fn serial(&self) -> Outcome<Box<dyn Port>>;
     fn usb(&self) -> Outcome<Box<dyn UsbPipe>>;
@@ -492,5 +504,9 @@ pub trait Hardware: Send + Sync {
             "E_LINK",
             "This build cannot start the Echo over USB.",
         ))
+    }
+
+    fn watch(&self) -> Box<dyn Watch> {
+        Box::new(Unwatched)
     }
 }

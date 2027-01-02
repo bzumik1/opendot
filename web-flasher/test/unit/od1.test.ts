@@ -165,6 +165,15 @@ describe('Od1 answers of several lines', () => {
     await expect(answer(3)).rejects.toMatchObject({ code: 'E_HASH' })
   })
 
+  test('every byte of an answer stays the character with its number', async () => {
+    const name = String.fromCharCode(...Array.from({ length: 128 }, (_, i) => 128 + i))
+    const { port } = make({
+      answer: (words) => (words[0] === 'mtd' ? [`${MTD.slice(0, -1).join(' ')} ${name}`, 'OK'] : undefined),
+      deliver: (data, give) => give(Uint8Array.from(new TextDecoder().decode(data), (char) => char.charCodeAt(0))),
+    })
+    expect((await new Od1(port, { idle: 200 }).mtds())[0]?.name).toBe(name)
+  })
+
   test('no more than 64 MTD lines', async () => {
     const answer = (count: number) => talk({ mtd: [[...lines(count, MTD.join(' ')), 'OK']] }).od1.mtds()
     await expect(answer(64)).resolves.toHaveLength(64)
@@ -192,6 +201,22 @@ describe('Od1 answers of several lines', () => {
     await expect(whole.od1.get('f', 6, SIX)).resolves.toEqual(utf8('ABCDEF'))
     const endless = talk({ get: [[`DATA 6 ${SIX}`, ...lines(1000, ':QUJD')]] })
     await expect(endless.od1.get('f', 6, SIX)).rejects.toMatchObject({ code: 'E_HASH' })
+  })
+
+  test('a line end that is split between two reads adds no line to a data block', async () => {
+    const { port, sent } = make({
+      answer: (words) => (words[0] === 'get' ? [`DATA 6 ${SIX}`, ':QUJD', ':REVG', 'OK'] : undefined),
+      deliver: (data, give) => {
+        let from = 0
+        for (let at = 1; at <= data.length; at++) {
+          if (at < data.length && data[at] !== 10) continue
+          give(data.subarray(from, at))
+          from = at
+        }
+      },
+    })
+    await expect(new Od1(port, { idle: 200, poll: 1 }).get('f', 6, SIX)).resolves.toEqual(utf8('ABCDEF'))
+    expect(sent.filter((line) => / get f /.test(line))).toHaveLength(1)
   })
 
   test.each([

@@ -139,8 +139,10 @@ class UsbIds(unittest.TestCase):
             REPO / "tools/opendot-flasher/src/core/plan.rs",
             REPO / "web-flasher/scripts/check-lib.ts",
             REPO / "web-flasher/test/unit/check-dist.test.ts",
+            REPO / "web-flasher/test/unit/plan.test.ts",
         }
-        allowed = {TOOL, Path(__file__).resolve(), usb_ids.PLAN} | knows_test_range
+        expects_shipped = {REPO / "web-flasher/e2e/usb.spec.ts"}
+        allowed = {TOOL, Path(__file__).resolve(), usb_ids.PLAN} | knows_test_range | expects_shipped
         found = []
         for top in ("bootloader", "buildroot", "tools", "web-flasher"):
             for path in (REPO / top).rglob("*"):

@@ -87,6 +87,30 @@ fn an_interrupted_provision_is_taken_back_with_its_first_backup() {
     restored(&bench, &engine);
 }
 
+fn unwatched_way_back(changes: Option<(usize, &'static str)>) -> Bench {
+    let bench = Bench::at(Phase::Provision);
+    let engine = asked(&bench);
+    bench.world().blind = true;
+    bench.world().changes = changes;
+    go(&engine, Go::Restore { sure: true }).unwrap();
+    restored(&bench, &engine);
+    bench
+}
+
+#[test]
+fn a_way_back_that_nobody_could_watch_asks_for_one_unplugging() {
+    let bench = unwatched_way_back(None);
+    assert_eq!(bench.world().bl2_calls, 1);
+    assert_eq!(bench.journal().later, 0);
+}
+
+#[test]
+fn a_volume_that_changed_out_of_sight_is_brought_back_again() {
+    let bench = unwatched_way_back(Some((1, "boot_a")));
+    assert_eq!(bench.world().bl2_calls, 3);
+    assert_eq!(bench.journal().later, 1);
+}
+
 #[test]
 fn a_folder_that_cannot_be_removed_ends_in_a_stop_and_not_in_a_loop() {
     let bench = Bench::at(Phase::Provision);

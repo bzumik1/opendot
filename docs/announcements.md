@@ -71,6 +71,8 @@ Command (API thread) → the URL is checked against the approved source → a wo
 - **Volume and mute** are applied to the decoded samples immediately before the output, in pieces of 5 ms that each read the current level. 100 % passes them unchanged, any other level is the linear fraction truncated to 16 bits, and 0 % and mute are zeros. During playback, volume changes and unmute ramp over 20 ms. Mute skips the ramp from the next piece that sees the change. Audio already handed to a buffered output can still play. A muted announcement still runs for its whole length.
 - **Software output.** A write returns when the output's clock is within 50 ms of the end of what was written, and the end waits for the last sample. So `PLAYING` lasts as long as the audio, the stream is read at the audio rate and TCP holds the rest at the source.
 - **One at a time.** A new announcement or spoken answer ends the running one (`replaced`) and stop ends it (`stopped`); what was queued at the output is discarded. Plain media is paused meanwhile and continues afterwards.
+- **Several at once.** The newest one plays. While two workers are still busy with older ones, the newest waits without a thread and starts when the last of them has ended. A still newer one or an alarm takes its place (`dropped before it started`); its source is never asked, and an answer or announcement of the voice satellite is reported as not played. Stop and a voice run end a waiting one as they end a running one.
+- **A due alarm goes first.** A new announcement or answer is refused (`the alarm that is due goes first`) while an alarm is due, no other announcement or answer is ahead of it, and both workers are still busy. This can happen in the moment after a stop. It can be sent again as soon as the alarm sounds. With a free worker, or when an announcement or answer is already ahead of the alarm, the newest one is accepted, and the alarm waits for it [as described for timers](timers-alarms.md#known-limit-speech-and-the-alarm).
 - **Reconnection.** The announcement and the level belong to the agent, not to a connection. If Home Assistant disconnects, the announcement plays on as long as its HTTP source does; a new connection gets the current state, volume and mute first. A restarted agent is idle and resumes nothing.
 
 ### Together with Assist
@@ -105,6 +107,7 @@ A run that waits for the end of plain media goes through the same steps. Announc
 With an output and a source the agent also plays what the voice satellite is given: the answer of a run (the URL in `TTS_END`) and `assist_satellite.announce` (message 119: an optional sound, then the message). Decoder, volume, mute, output, source policy, limits and logs are those above. What differs:
 
 - **No local cue.** Home Assistant supplies its own announcement sounds. The player opens the next source while draining the previous sound. It starts that sound only after both operations succeed. A slow response can leave silence. A failed drain cancels the fetch and fails the announcement.
+- **The message does not depend on the sound before it.** If that sound gives an error, has no audio, breaks off or has no first block within 5 s, the log says `the sound before the message failed` and the message plays. The player asks for the message only then. A sound that never starts delays it by up to 5 s in practice. The time from Home Assistant, the connection, the handshake and sending the request keep [their own limits](#limits), which add up to about 6 s over `http` and 16 s over `https` (calculated, not measured). A sound that goes silent after it started is given up after 5 s without a byte (the stall limit), and one whose connection closes early at once. Message 120 reports the message. If that fails too, the report comes later by the same time, for example after about 35 s instead of 30 s when neither source answers over `http` (also calculated). An output that failed, a stop and a URL that is not approved still end the whole announcement.
 - **Message 120 is the end of the sound.** It is sent once, when the output has played the last sample, with `success` true. After a failure, a refusal, a stop, a new run or a replacement `success` is false, and the output is silent by then. It also waits for the end of the run; only the report of an announcement does not, because Home Assistant has already cancelled that run.
 - **A new run** ends the sound, and its request is sent only after the output is silent and message 120 is out. So the microphone and the output are never open together.
 - **`stop`** on the console, `media_stop`, an error of the pipeline and the loss of the voice client end the sound, also while its source has not answered yet. `mute on` is about the microphone and lets an answer finish; the mute of the output lets it run in silence.
@@ -145,12 +148,23 @@ A certificate has dates, and the Echo has no time: on the test bench it starts a
 
 1. Before each `https` URL the agent sends `GetTimeRequest` (36, empty) on the connection that gave the command. aioesphomeapi, and so Home Assistant, answers by itself with `GetTimeResponse` (37): the whole seconds of its own clock in `epoch_seconds`. The time zone in it is ignored.
 2. The answer and the monotonic clock at its arrival give rustls its time (`TimeProvider`), so the time goes on during the handshake without another look at any wall clock.
-3. Each sample belongs to one connection and to a request that is waiting for it. An answer that nobody asked for, that comes after 5 s or from another client is ignored; when the connection ends, its time ends with it. Several URLs of one announcement ask again each.
+3. Each sample belongs to one connection and to a request that is waiting for it. An answer that nobody asked for, that comes after 5 s or from another client is ignored. If a URL is still waiting when an answer comes too late, for example the message after a sound that got no time, the agent asks again at once. When the connection ends, its time ends with it, with [one exception for music](#the-time-of-an-item-that-returns). Several URLs of one announcement ask again each.
 4. Without an answer in 5 s (`no time from Home Assistant`), or with one that cannot be read or is before 2026-12-01 (`invalid time from Home Assistant`), the agent opens no connection and the announcement fails.
 
 So the **clock of the Home Assistant machine must be synchronised** (NTP). If it is wrong, valid certificates fail as expired or not valid yet. The time used can lag behind it by the delay of the answer and the cut fraction, about 6 s at most.
 
 **What is trusted.** The time is as good as the Noise session: whoever holds the API key is believed. Such a client could already make the agent play any approved URL; with a false time it could also make an expired certificate of the *chosen CA* pass. It cannot do without a certificate from that CA for the right name, and someone on the network without the key can neither give the time nor change it. There is no revocation check (no CRL, no OCSP): if the key of a server certificate leaks, replace the CA as well, or keep certificates short.
+
+#### The time of an item that returns
+
+Music whose source went silent is [asked for again](media-player.md#limits-and-memory). A long loss also ends the API connection, and with it the time. For this case alone the item uses the last valid time that its own connection gave it:
+
+- Only an item that already played, only for its own URL, address and CA, only while it waits for its source, and only after the API connection has closed. While the connection is open, it is always asked, and its failure counts. An answer that arrives just before the close counts too: an invalid one ends the item, a valid one is used.
+- The answer is kept in the memory of the thread that reads the item, as soon as it comes, and each newer answer replaces it. The monotonic clock carries it on. It is not used 24 h after its arrival, and using it does not renew it.
+- The certificate is checked in the same way. One that expired meanwhile is refused.
+- The first request of an item, the queue, a repeat and announcements get no time after the close, as before.
+
+Accepted risk: if the clock of Home Assistant was wrong at that answer and is corrected later, the error stays with this item. A certificate of the chosen CA is still needed. The monotonic clock stands still while a system sleeps. Nothing in OpenDot puts the system to sleep; if that changes, this exception has to be decided again.
 
 ### Setting up Home Assistant
 
@@ -278,7 +292,9 @@ These are the limits for announcements and answers. Plain media has [its own](me
 | Limit | Value |
 |---|---|
 | connect | 3 s |
+| sending the request | 3 s |
 | first sound | 30 s for the request up to the first block: clock, connect, TLS handshake, response head and WAV header included, so a speech engine that cannot stream has time to finish |
+| first sound of the sound before a message | 5 s, then the message plays [without it](#the-voice-satellite). The steps before the answer count towards it, but it does not cut them short |
 | response header | at most 8 KiB, status line and headers |
 | stall | 5 s without a byte once the first block has arrived |
 | `https`: time from Home Assistant | 5 s, before the connection; it counts towards the 30 s for the first sound |
@@ -286,7 +302,7 @@ These are the limits for announcements and answers. Plain media has [its own](me
 | chunk size line | 256 bytes |
 | WAV header before the data chunk | 64 KiB, other chunks are skipped without buffering |
 | memory per announcement | one 4 KiB PCM block, a scaled piece of 5 ms, one 1 KiB read buffer, the cue (15 KiB, shared) |
-| concurrent announcements | at most two worker threads (one ending, one starting); more is refused as busy |
+| concurrent announcements | at most two worker threads (one ending, one starting) and one order that waits for them; a newer one replaces the waiting one. None can wait in front of a [due alarm](#the-path). A due timer or alarm may use a third thread; the other timer sounds are refused as busy and tried again for a while |
 | cancellation | checked in 50 ms slices during TCP connection and while reading and every 10 ms while the output waits |
 
 `Content-Length` and `Transfer-Encoding: chunked` together, two different lengths, another transfer coding or a chunk not followed by CRLF end the announcement with an error; a body shorter than its length or a chunked body without its last chunk ends as `stream ended early` after the audio received; a body without length or chunking is read to the close.
@@ -295,7 +311,7 @@ These are the limits for announcements and answers. Plain media has [its own](me
 
 All audio is synthetic, and both scripts compare every captured sample with the expected tone at the expected level.
 
-`cargo test -p opendot-agent --features announce` covers the WAV and HTTP parsers and their limits, the source policy, the scaled samples, changes of level, stop and replacement, failures, the voice input's priority, the media player messages encoded by aioesphomeapi, and the refused options.
+`cargo test -p opendot-agent --features announce` covers the WAV and HTTP parsers and their limits, the source policy, the scaled samples, changes of level, stop and replacement, 50 orders at once, failures, the voice input's priority, the media player messages encoded by aioesphomeapi, and the refused options.
 
 ### The API client
 
@@ -358,7 +374,7 @@ tools/ha-core-check.sh target/x86_64-unknown-linux-gnu/debug/opendot-agent annou
 
 This is the isolated Home Assistant of [voice-satellite.md](voice-satellite.md#real-home-assistant-core): the official 2026.12.2 image run with `--network none`, so it has only loopback and no route out, no capabilities and no published port. With `HA_IMAGE=IMAGE_ID HA_PULL=never` it uses only an image that is already there. The test TTS engine returns a 48 kHz tone for the message `tone FREQUENCY SECONDS`. The agent is approved for Home Assistant's ffmpeg proxy on loopback and nothing else.
 
-The script calls Home Assistant's own actions and compares its entity and the captured samples: `tts.speak` at 100 and 35 % and muted, `play_media` with a media source with `announce` and without it (false and left out: the capture is the tone scaled, with no cue), the default MP3 path (the capture at 25 % equals the scaled capture at 100 %), volume and mute during speech and during plain media, `media_stop` in both, plain media that Home Assistant cannot read, a run that pauses plain media and plain media sent during a run, an Assist run during speech and speech during a run, the config entry disabled and enabled during speech, and a killed and restarted agent.
+The script calls Home Assistant's own actions and compares its entity and the captured samples: `tts.speak` at 100 and 35 % and muted, `play_media` with a media source with `announce` and without it (false and left out: the capture is the tone scaled, with no cue), the default MP3 path (the capture at 25 % equals the scaled capture at 100 %), three and five `tts.speak` at once (the last one is played whole), volume and mute during speech and during plain media, `media_stop` in both, plain media that Home Assistant cannot read, a run that pauses plain media and plain media sent during a run, an Assist run during speech and speech during a run, the config entry disabled and enabled during speech, and a killed and restarted agent.
 
 `answers` instead of `announcements` approves both proxies and runs `tools/ha-core-answer-check.py`. The STT always hears "what time is it", Home Assistant's own conversation agent answers, and the test TTS engine speaks a tone in place of that answer, on request late or not at all. The script counts every message 120 that Home Assistant receives and notes the size of the capture when the satellite's state changes. It checks:
 - answers at 100 and 35 % and muted, sample for sample; *responding* until the last sample is out, then *idle*, long after `run-end`; a change of volume in an answer;
@@ -425,4 +441,4 @@ With Home Assistant the first decoded block came 35–52 ms after the command (d
 - A long answer whose speech engine needs more than 30 s for the first sound: it fails with the limit above. Home Assistant itself waits 300 s. The limit is the same for all sources. While the agent waits, plain media stays paused. The wake word ends the wait, once a spoken cue or chime has drained. The Action button ends it too, but not while the microphones are muted. `media_stop` and new `tts.speak` speech end it. The console `stop` ends only a spoken answer or an `assist_satellite` announcement, not `tts.speak`. Home Assistant refuses a second `assist_satellite` announcement while one is pending.
 - **Known limit: a timer alarm and slow speech.** A due alarm waits at most 2 s for speech without sound, counted from the later of the time it is due and the last moment a live command without speech, an open microphone or sounding speech held it back. Speech that needs longer for its first sound loses: the alarm replaces it and it is not heard. Speech whose first sound comes after more than 5 s sounds, and an alarm that becomes due while it sounds waits for it, up to 30 s from the time due. See [timers-alarms.md](timers-alarms.md#known-limit-speech-and-the-alarm).
 - Ducking and a second stream at the same time. Plain media [pauses and continues](media-player.md) instead.
-- The `core` job in `voice-input.yml` runs `synthetic`, `announcements` and a separate `output-failure` build. The Core checks for spoken answers, DL2 conversion, media and HTTPS remain manual.
+- The `core` job in `voice-input.yml` runs `synthetic`, `announcements` and a separate `output-failure` build. The `player` job runs the checks of the [media player](media-player.md#tests). The Core checks for spoken answers, DL2 conversion, `media` and HTTPS remain manual.

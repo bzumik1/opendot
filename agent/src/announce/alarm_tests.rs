@@ -1158,6 +1158,33 @@ fn the_alarm_gets_a_third_worker_when_two_are_still_ending() {
     assert!(third.is_err(), "speech took the alarm's worker");
 }
 
+fn messages_behind_a_stop_do_not_put_off_the_due_alarm() {
+    let audible = engine(Duration::ZERO, 4000);
+    let alarm = Alarm::new(vec![origin(audible.addr)], patient());
+    alarm.ear.stalled.store(true, Ordering::SeqCst);
+    say(&alarm, audible.addr);
+    let started = Instant::now();
+    while alarm.ear.speech.lock().unwrap().is_none() {
+        assert!(started.elapsed() < Duration::from_secs(5), "no speech");
+        pause(1);
+    }
+    alarm.player.stop();
+    ring(&alarm.timers);
+    let due = due_pass(&alarm.timers, None);
+    alarm.record.accepted(0);
+    for turn in 0..20 {
+        assert_eq!(
+            message_to(&alarm, audible.addr, turn % 2 == 0),
+            Err(ALARM_FIRST.into())
+        );
+        pause(5);
+    }
+    alarm.ear.stalled.store(false, Ordering::SeqCst);
+    let waited = heard_after(&alarm, due, 0, "messages behind a stop");
+    assert!(waited <= Duration::from_secs(1), "{waited:?}");
+    assert_eq!(alarm.passes(), [0]);
+}
+
 fn message_to(alarm: &Alarm, addr: SocketAddr, cued: bool) -> Result<(), String> {
     let url = url_of(addr);
     if cued {
@@ -1928,7 +1955,7 @@ const LATER_CASES: Duration = Duration::from_secs(10);
 #[test]
 fn alarm_cases_that_wait_in_real_time() {
     melodies();
-    let cases: [(&str, fn()); 40] = [
+    let cases: [(&str, fn()); 41] = [
         (
             "the_start_is_told_within_one_piece_of_the_output",
             the_start_is_told_within_one_piece_of_the_output,
@@ -2028,6 +2055,10 @@ fn alarm_cases_that_wait_in_real_time() {
         (
             "speech_does_not_begin_to_sound_after_the_deadline_of_the_pass",
             speech_does_not_begin_to_sound_after_the_deadline_of_the_pass,
+        ),
+        (
+            "messages_behind_a_stop_do_not_put_off_the_due_alarm",
+            messages_behind_a_stop_do_not_put_off_the_due_alarm,
         ),
         (
             "the_alarm_gets_a_third_worker_when_two_are_still_ending",

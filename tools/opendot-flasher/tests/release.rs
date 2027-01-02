@@ -12,8 +12,7 @@ use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::io::Write;
 
-const NONE: &str =
-    "There is no official OpenDot release for this installer yet. Nothing can be installed.";
+const NONE: &str = "There is no official OpenDot release for this installer yet, so the simple installation cannot install anything.";
 
 fn key(n: u8) -> SigningKey {
     SigningKey::from_bytes(&[n; 32])

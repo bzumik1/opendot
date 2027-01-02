@@ -138,7 +138,7 @@ pub type UptimeSource = Arc<dyn Fn() -> Option<u64> + Send + Sync>;
 pub struct Config {
     pub identity: Identity,
     pub uptime: UptimeSource,
-    pub state_interval: Duration,
+    pub state_interval: fn(Option<u64>) -> Duration,
     pub keepalive: Duration,
     pub idle_timeout: Duration,
     pub hello_timeout: Duration,
@@ -166,7 +166,7 @@ impl Config {
         Self {
             identity,
             uptime,
-            state_interval: Duration::from_secs(60),
+            state_interval: uptime_interval,
             keepalive: Duration::from_secs(30),
             idle_timeout: Duration::from_secs(90),
             hello_timeout: Duration::from_secs(10),
@@ -481,8 +481,9 @@ impl<'a> Connection<'a> {
             }
             if let Some(due) = self.next_state {
                 if due <= now {
-                    self.send_uptime()?;
-                    self.next_state = Some(now + self.config.state_interval);
+                    let uptime = (self.config.uptime)();
+                    self.send(SENSOR_STATE_RESPONSE, &uptime_state(uptime))?;
+                    self.next_state = Some(now + (self.config.state_interval)(uptime));
                     continue;
                 }
                 wait = wait.min(due - now);
@@ -929,11 +930,6 @@ impl<'a> Connection<'a> {
         Ok(Flow::Continue)
     }
 
-    fn send_uptime(&mut self) -> io::Result<()> {
-        let state = uptime_state((self.config.uptime)());
-        self.send(SENSOR_STATE_RESPONSE, &state)
-    }
-
     fn seal(&mut self, kind: u32, payload: &[u8]) -> io::Result<Wiped<Vec<u8>>> {
         let bytes = match &mut self.noise {
             None => encode_frame(kind, payload),
@@ -1091,6 +1087,10 @@ fn uptime_entity() -> Vec<u8> {
         .uint(10, STATE_CLASS_TOTAL_INCREASING)
         .uint(13, ENTITY_CATEGORY_DIAGNOSTIC)
         .into_bytes()
+}
+
+fn uptime_interval(seconds: Option<u64>) -> Duration {
+    Duration::from_secs((seconds.unwrap_or_default() / 10).clamp(60, 3600))
 }
 
 fn uptime_state(seconds: Option<u64>) -> Vec<u8> {
@@ -1290,7 +1290,7 @@ pub(crate) mod tests {
             identity(),
             Arc::new(move || Some(reads.fetch_add(1, Ordering::SeqCst))),
         );
-        config.state_interval = Duration::from_millis(200);
+        config.state_interval = |_| Duration::from_millis(200);
         let addr = start(config);
 
         let mut client = Client::connect(addr);
@@ -1326,6 +1326,73 @@ pub(crate) mod tests {
         let mut client = Client::connect(addr);
         client.send(HELLO_REQUEST, &[]);
         client.expect(HELLO_RESPONSE);
+    }
+
+    #[test]
+    fn uptime_is_sent_less_often_as_it_grows() {
+        let interval = Config::new(identity(), Arc::new(|| None)).state_interval;
+        for (uptime, seconds) in [
+            (None, 60),
+            (Some(0), 60),
+            (Some(609), 60),
+            (Some(610), 61),
+            (Some(7200), 720),
+            (Some(35_990), 3599),
+            (Some(36_000), 3600),
+            (Some(864_000), 3600),
+            (Some(u64::MAX), 3600),
+        ] {
+            assert_eq!(interval(uptime), Duration::from_secs(seconds), "{uptime:?}");
+        }
+    }
+
+    #[test]
+    fn the_sent_uptime_sets_the_time_of_the_next() {
+        let reads = AtomicU64::new(1);
+        let mut config = Config::new(
+            identity(),
+            Arc::new(move || Some(reads.fetch_add(1, Ordering::SeqCst))),
+        );
+        config.state_interval = |uptime| match uptime {
+            Some(1 | 2) => Duration::from_millis(1),
+            _ => Duration::from_secs(3600),
+        };
+        let addr = start(config);
+
+        for sent in [&[1, 2, 3][..], &[4], &[5]] {
+            let mut client = Client::connect(addr);
+            client.send(HELLO_REQUEST, &[]);
+            client.expect(HELLO_RESPONSE);
+            client.send(SUBSCRIBE_STATES_REQUEST, &[]);
+            for &uptime in sent {
+                assert_eq!(
+                    client.expect(SENSOR_STATE_RESPONSE),
+                    uptime_state(Some(uptime))
+                );
+            }
+            thread::sleep(Duration::from_millis(50));
+            client.send(PING_REQUEST, &[]);
+            client.expect(PING_RESPONSE);
+        }
+    }
+
+    #[test]
+    fn pings_alone_keep_an_idle_client() {
+        let mut config = Config::new(identity(), Arc::new(|| Some(864_000)));
+        config.keepalive = Duration::from_millis(50);
+        config.idle_timeout = Duration::from_secs(1);
+        let addr = start(config);
+
+        let mut client = Client::connect(addr);
+        client.send(HELLO_REQUEST, &[]);
+        client.expect(HELLO_RESPONSE);
+        client.send(SUBSCRIBE_STATES_REQUEST, &[]);
+        client.expect(SENSOR_STATE_RESPONSE);
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_millis(1500) {
+            client.expect(PING_REQUEST);
+            client.send(PING_RESPONSE, &[]);
+        }
     }
 
     #[test]
@@ -2113,7 +2180,7 @@ pub(crate) mod tests {
     fn fifth_client_is_refused_until_a_slot_is_free() {
         let mut config = noise_config();
         let never = Duration::from_secs(3600);
-        config.state_interval = never;
+        config.state_interval = |_| Duration::from_secs(3600);
         config.keepalive = never;
         config.idle_timeout = never;
         config.hello_timeout = never;

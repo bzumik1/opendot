@@ -2,7 +2,10 @@ use super::{super::tests::*, *};
 use crate::{
     ceiling::{Ceiling, PEAK},
     dl2::Dl2,
-    http_source::tests::{origin, quick, read_request},
+    http_source::{
+        Origin,
+        tests::{origin, quick, read_request},
+    },
     output::{Level, Output, Playback},
     proto::Message,
     speech::{Speaker, Ticket},
@@ -16,6 +19,12 @@ use std::{
     net::{SocketAddr, TcpListener, TcpStream},
     sync::{Mutex, OnceLock, atomic::AtomicUsize},
 };
+
+#[path = "burst_tests.rs"]
+mod burst;
+
+#[path = "rejoin_tests.rs"]
+mod rejoin;
 
 const RATE: usize = 48_000;
 const FADE_IN: usize = RATE / 5;
@@ -219,12 +228,16 @@ impl Rig {
     }
 
     fn with(shop: &Shop, pace: Pace, engaged: Arc<AtomicBool>, asks: Engaged) -> Self {
+        Self::over(origin(shop.addr), pace, engaged, asks)
+    }
+
+    fn over(origin: Origin, pace: Pace, engaged: Arc<AtomicBool>, asks: Engaged) -> Self {
         let output = Arc::new(Output::default());
         output.set_percent(100, "test");
         let booth = Arc::new(Booth::default());
         let input = Arc::clone(&engaged);
         let player = Player::new(
-            vec![origin(shop.addr)],
+            vec![origin],
             quick(),
             Box::new(Stage::new(&booth)),
             Arc::clone(&output),

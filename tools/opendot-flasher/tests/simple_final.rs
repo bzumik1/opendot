@@ -1,6 +1,7 @@
 mod simple_common;
 
 use opendot_flasher::api::Hardware;
+use opendot_flasher::core::bytes::sha;
 use opendot_flasher::core::od1::Od1;
 use opendot_flasher::core::simple::holds_a_session;
 use simple_common::common::DEVICE;
@@ -31,7 +32,11 @@ fn flasher(bench: &Bench) -> Od1 {
 
 fn attach(bench: &Bench) -> Od1 {
     let mut od = flasher(bench);
-    let unit = bench.journal().unit.unwrap();
+    let state = bench.journal();
+    let unit = match (state.phase, state.unit) {
+        (Phase::Connect, None) => sha(&bench.factory("idme_nand")),
+        (_, unit) => unit.unwrap(),
+    };
     od.flash(&["attach".to_owned(), unit], &mut |_| {}).unwrap();
     od
 }

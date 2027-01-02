@@ -105,6 +105,9 @@ impl Core {
         if self.od()?.hello()?.rolling.is_some() {
             return Err(odd());
         }
+        if self.unwatched && !self.still_restored()? {
+            return Ok(());
+        }
         let folder = self.upload_access()?;
         self.begin_write(None)?;
         let outcome = self.flash(&["access", "undo", &folder], Part::Restoring)?;
@@ -134,7 +137,25 @@ impl Core {
         self.commit(Phase::Cleanup)
     }
 
-    fn volumes_done(&self) -> bool {
+    fn still_restored(&mut self) -> Outcome<bool> {
+        match self.verify_expected() {
+            Ok(()) => {
+                self.unwatched = false;
+                Ok(true)
+            }
+            Err(stop) if stop.code == "E_FLASHSTATE" => {
+                if let Some(back) = &mut self.journal.restore {
+                    back.volumes_done = false;
+                }
+                self.persist()?;
+                self.may_have_started()?;
+                Ok(false)
+            }
+            Err(stop) => Err(stop),
+        }
+    }
+
+    pub(super) fn volumes_done(&self) -> bool {
         self.journal
             .restore
             .as_ref()

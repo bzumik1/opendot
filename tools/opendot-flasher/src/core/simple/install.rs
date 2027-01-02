@@ -19,7 +19,7 @@ use std::time::Duration;
 const FLASH_LINE: &str = "opendot-flash: ";
 const MTD_LINE: &str = "MTD flags 0x0 for mtd0 to mtd6 and 0x400 for mtd7, no write guard";
 const NO_RECORD: &str = "cache: no valid record, U-Boot starts slot a";
-const UNDONE: &str = "VERIFIED userdata has no techo5-linux, the rest of userdata unchanged";
+const FACTORY: &str = "VERIFIED userdata has no opendot and no techo5-linux";
 const RAM_LIMIT: Duration = Duration::from_secs(60);
 
 pub const ACCESS_FILES: [(&str, &str); 4] = [
@@ -112,7 +112,8 @@ impl Core {
             .clone()
             .ok_or_else(|| Stop::new("E_STATE", "The Echo was not identified yet."))?;
         self.verify_saved()?;
-        if !hello.attached && !self.identity_in_place()? {
+        let compared = self.compared.as_ref() == Some(&hello.boot);
+        if !hello.attached && !compared && !self.identity_in_place()? {
             self.later_dump()?;
         }
         if !self.journal.attached {
@@ -390,9 +391,14 @@ impl Core {
         if (linked || self.join().is_ok()) && self.settle()?.0.attached {
             self.detach()?;
         }
+        self.planned = false;
         if self.started_cold().is_some() {
             self.unsure = false;
         } else {
+            if self.boot.as_ref() != self.journal.cold_starts.last() {
+                self.journal.nand_start = true;
+                self.persist()?;
+            }
             self.plug_cycle(PlugWhy::BackedUp)?;
         }
         if !self.after_start()? {
@@ -404,10 +410,12 @@ impl Core {
         if self.od()?.hello()?.rolling.is_some() {
             return Err(Stop::new("E_POWER", "The power of the Echo was not cut."));
         }
+        self.journal.nand_start = false;
         self.advance(Phase::Open)
     }
 
     pub(super) fn form(&mut self, ssid: &str, password: &str) -> Outcome<()> {
+        self.verify_saved()?;
         let access = Access::make(ssid, password)?;
         let store = self.store();
         access.save(&store, "unit")?;
@@ -468,17 +476,11 @@ impl Core {
     }
 
     fn factory_userdata(&mut self) -> Outcome<()> {
-        let folder = self.upload_access()?;
-        let mut other = self.own("unit/access/wlan-mac")?;
-        if let Some(digit) = other.iter_mut().rev().find(|byte| byte.is_ascii_hexdigit()) {
-            *digit = if *digit == b'0' { b'1' } else { b'0' };
-        }
-        self.upload("access/wlan-mac", &BytesSource(other))?;
-        let outcome = self.flash(&["access", "undo", &folder], Part::Preparing)?;
-        if passed(outcome, &[UNDONE.to_owned()]).is_err() {
+        let outcome = self.flash(&["access", "check"], Part::Preparing)?;
+        if says(&outcome, "REFUSED: userdata") {
             return Err(self.differs(vec!["userdata".to_owned()]));
         }
-        Ok(())
+        passed(outcome, &[FACTORY.to_owned()]).map(|_| ())
     }
 
     fn access_run(&mut self) -> Outcome<()> {
@@ -631,6 +633,7 @@ impl Core {
         let mut od = self.link.take().ok_or_else(link_lost)?;
         let hardware = self.setup.outside.hardware.clone();
         let stop = self.stop.clone();
+        let watch = hardware.watch();
         let port = std::thread::scope(|scope| {
             let waiter = scope.spawn(|| hardware.bl2(RAM_LIMIT, &stop));
             let asked = od.reboot();
@@ -646,6 +649,7 @@ impl Core {
         match pipe {
             Ok(pipe) => {
                 self.pipe = Some(pipe);
+                self.count_windows(watch.as_ref())?;
                 self.advance(Phase::DryRun)
             }
             Err(_) => {

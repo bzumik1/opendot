@@ -413,6 +413,7 @@ def quiet(check, *args):
 
 def choice(a, b, magic=b"\0ABB"):
     data = bytearray(noise("misc", LEB // 2))
+    data[:32] = bytes(32)
     data[0x360:0x368] = magic + bytes([1, a, b, 0])
     return bytes(data).ljust(LEB, b"\xff")
 
@@ -755,7 +756,8 @@ def publish(sim, plan, script, loader_before, extra=""):
     wrapper(
         root / "bin/busybox",
         f'''case $1 in
-{extra}timeout) echo "timeout: applet not found" >&2; exit 127 ;;
+{extra}dmesg) cat "$OD1_ROOT/../dmesg"; exit ;;
+timeout) echo "timeout: applet not found" >&2; exit 127 ;;
 sync) exit 0 ;;
 reboot) exec python3 "{Path(__file__).resolve()}" power "$OD1_ROOT/.." ;;
 mount)
@@ -1199,6 +1201,8 @@ class Flash:
         if command == "attach":
             self.attach(*rest)
         elif command == "detach":
+            if self.sim.take_fault("detach"):
+                die("ubidetach failed")
             self.sim.detach()
             self.unit.unlink(missing_ok=True)
             say("ubi0 is detached; go on with block status for a bench check, or end the session with: reboot -f, then cut the power for 10 s")
@@ -1279,6 +1283,7 @@ USAGE = """usage: opendot-flash attach [UNIT_SHA256]
        opendot-flash rollback userdata BACKUP_TAR SHA256
        opendot-flash rollback factory SUMS SHA256
        opendot-flash access ACCESS_DIR
+       opendot-flash access check
        opendot-flash access undo ACCESS_DIR
        opendot-flash provision STAGE_DIR BACKUP_TAR
        opendot-flash baseline NEW_BACKUP_TAR
@@ -1934,13 +1939,13 @@ class FactoryFlash(Flash):
         if self.sim.content("userdata") is None:
             die("userdata has an upd_marker or is corrupted")
 
-    def access_gate(self, folder):
+    def access_gate(self, folder=None):
         if self.state.exists():
             die("a rollback is in progress")
         self.ubi_gate()
         self.unit_gate()
         self.userdata_gate()
-        return check_access(folder)
+        return check_access(folder) if folder is not None else None
 
     def matches(self, folder, names):
         held = self.user / "techo5-linux"
@@ -1991,7 +1996,19 @@ class FactoryFlash(Flash):
             die("userdata changed outside techo5-linux", "FAILED")
         say("VERIFIED userdata has no techo5-linux, the rest of userdata unchanged")
 
+    def access_check(self, *args):
+        if args:
+            self.usage()
+        self.access_gate()
+        for name in ("opendot", "opendot.before.tar", "opendot.before.tar.new", "techo5-linux", "techo5-linux.new"):
+            if present(self.user / name):
+                die(f"userdata already holds {name}")
+        self.rest()
+        say("VERIFIED userdata has no opendot and no techo5-linux")
+
     def access(self, *args):
+        if args and args[0] == "check":
+            return self.access_check(*args[1:])
         undo = bool(args) and args[0] == "undo"
         if undo:
             args = args[1:]
@@ -2113,7 +2130,7 @@ def installed(sim):
     path = sim.base / "running.json"
     current = (sim.root / "proc/sys/kernel/random/boot_id").read_text().strip()
     last = json.loads(path.read_text()) if path.exists() else {}
-    if last.get("trial") and last.get("boot") == current and last.get("seen") and not sim.take_fault("no-return"):
+    if last.get("trial") and last.get("boot") == current and last.get("seen") and not last.get("held") and not sim.take_fault("no-return"):
         sim.power()
         current = (sim.root / "proc/sys/kernel/random/boot_id").read_text().strip()
     if last.get("boot") == current:
@@ -2156,6 +2173,39 @@ def report(sim, nonce):
     )
     (sim.base / "running.json").write_text(json.dumps({**state, "seen": True}))
     print(f"OPENDOT-REPORT 1 {body} sum={sha(body.encode())[:8]}")
+
+
+def start(sim):
+    try:
+        state = installed(sim)
+    except SystemExit as stop:
+        original = str(stop.code).startswith("DEAD the factory system")
+        if original:
+            leave_trace(sim)
+        print("original" if original else str(stop.code).replace("DEAD", "dead", 1))
+        return
+    (sim.base / "running.json").write_text(json.dumps({**state, "held": True}))
+    print(f"opendot {state['slot']} {state['reason']}")
+
+
+def leave_trace(sim):
+    if sim.torn("userdata"):
+        return
+    current = (sim.root / "proc/sys/kernel/random/boot_id").read_text().strip().encode()
+    with (sim.vol / "userdata").open("r+b") as volume:
+        volume.seek(LEB)
+        volume.write(current)
+    write_ubi(sim)
+
+
+def dry_run(sim):
+    flash = FactoryFlash(sim)
+    found = flash.cache()[1]
+    slot = found["active"] if found else "a"
+    image = sim.content(f"boot_{slot}")
+    whole = image is not None and quiet(fdt_header, "boot", image) is None and flash.build(slot) is not None
+    good = whole and (not found or flash.build(slot) == found[slot])
+    print(f"slot={slot},act=BOOT,rec={found['seq'] if found else 'none'},fc=0,fit={'ok' if good else 'bad'}")
 
 
 def try_a(sim):
@@ -2272,6 +2322,10 @@ def main():
             sys.exit(1)
     elif command == "boot":
         report(sim, *rest) if sim.factory() else boot(sim, *rest)
+    elif command == "start":
+        start(sim)
+    elif command == "dry-run":
+        dry_run(sim)
     elif command == "try-a":
         try_a(sim)
     elif command == "serial":

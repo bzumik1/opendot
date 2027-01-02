@@ -4,16 +4,48 @@ import { describe, expect, test } from 'vitest'
 import { expectedAt, plan, rollbackOrder, stepAt, stepIndex, stepsFor, writesOf } from '../../src/core/plan'
 
 const FORBIDDEN = /^(tee\d|idme_nand|persist|misc|mcupm_|scp_)/
+const KNOWN_GAPS = [
+  'Start without USB', 'Refused way back after the third unplugging', 'Old kit image', 'Second write', 'Commands on the Echo', 'Older backup',
+  'Backup of an Echo with OpenDot',
+]
+const BROWSER_GAPS = [
+  'The programs on the side of the Echo', 'Going on after an interruption', 'The way back', 'A second Echo in the same browser', 'Unseen start',
+  'Old kit image', 'Second write', 'Commands on the Echo', 'Late port', 'Report of another Echo', 'One damaged report', 'Stalled download',
+  'Two Echos on one computer', 'Test numbers for USB', 'Setting in advance', 'Tests with the real programs',
+]
 const BEFORE = ['backup', 'extract', 'copy', 'package', 'keys']
 
 const writes = plan.forward.map((step, index) => ({ step, index })).filter(({ step }) => step.kind === 'write')
 
 describe('the plan', () => {
+  test('no release key is added while a known gap is open, and the docs name every one', () => {
+    const docs = readFileSync(new URL('../../../docs/web-flasher.md', import.meta.url), 'utf8')
+    const listed = (from: string, to: string): string[] => {
+      const part = docs.split(from)[1]?.split(to)[0]
+      expect(part, `the docs have the list after "${from.trim()}"`).toBeDefined()
+      return (part as string).split('\n').slice(1).filter((line) => line.trim() !== '').map((line) => /^- \*\*(.+?)\.\*\* /.exec(line)?.[1] ?? line)
+    }
+    expect(listed('\nKnown gaps. ', '\n###')).toEqual(KNOWN_GAPS)
+    expect(listed('\nWhat it has not got yet:', '\n\nThe order differs')).toEqual(BROWSER_GAPS)
+    const open = [...KNOWN_GAPS, ...BROWSER_GAPS]
+    if (open.length > 0) expect(plan.releaseKeys, `close first: ${open.join(', ')}`).toEqual([])
+  })
+
   test('ids are unique and the order of kinds is sane', () => {
     const ids = plan.forward.map((step) => step.id)
     expect(new Set(ids).size).toBe(ids.length)
     expect(plan.forward[0]?.id).toBe('preflight')
     expect(plan.forward.at(-1)?.kind).toBe('finish')
+  })
+
+  test('the installer stages have a USB identity of their own, and the test numbers never go with a release key', () => {
+    const { serial, loader, installer } = plan.usb
+    expect(serial).toMatch(/^[\x21-\x7e]{1,32}$/)
+    expect(loader).not.toEqual(installer)
+    for (const { vendorId, productId } of [loader, installer]) {
+      expect([0x0525, 0x0e8d, 0x18d1]).not.toContain(vendorId)
+      if (plan.releaseKeys.length > 0) expect(vendorId === 0x1209 && productId < 0x10).toBe(false)
+    }
   })
 
   test('no forbidden volume is writable or a write target, forward or back', () => {

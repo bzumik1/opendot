@@ -1,0 +1,70 @@
+{
+  "rust": [
+    {
+      "part": "core",
+      "tests": [
+        "core_back", "core_backup_large", "core_baseline", "core_cable", "core_fastboot", "core_gates",
+        "core_improv", "core_install", "core_interop", "core_journal", "core_pair", "core_power",
+        "core_record", "core_session", "core_store", "core_uboot"
+      ]
+    },
+    {
+      "part": "copies",
+      "tests": [
+        "simple_copies", "simple_inert", "simple_report", "simple_restore"
+      ]
+    },
+    {
+      "part": "review",
+      "tests": [
+        "simple_cuts_a", "simple_cuts_b", "simple_cuts_c", "simple_review"
+      ]
+    },
+    {
+      "part": "way",
+      "tests": [
+        "simple_final", "simple_fixes", "simple_gates", "simple_guards", "simple_kill", "simple_last",
+        "simple_way"
+      ]
+    },
+    {
+      "part": "rest",
+      "tests": [
+        "access", "app", "bl2usb", "cli_commands", "cli_flow", "demo", "demo_back_done", "demo_back_pair",
+        "demo_cable", "demo_cable_back", "demo_firmware", "demo_none", "demo_nostart", "demo_power",
+        "demo_power_back", "demo_restart", "demo_signal", "demo_window", "disks", "factory_unit",
+        "hardware_lookup", "identify", "reach", "real_page", "release", "serve_console", "server_click",
+        "server_files", "server_guard", "server_http", "server_ws", "signal_write", "simple_missed"
+      ]
+    }
+  ],
+  "vitest": ["unit", "device"],
+  "page": [
+    { "part": "faults", "tests": ["faults.spec.ts"], "browsers": ["chromium"] },
+    { "part": "install", "tests": ["install-web.spec.ts"], "browsers": ["chromium"] },
+    { "part": "vault", "tests": ["vault.spec.ts", "vault-real.spec.ts"], "browsers": ["chromium", "firefox"] },
+    {
+      "part": "rest",
+      "tests": [
+        "capability.spec.ts", "downloads.spec.ts", "finish.spec.ts", "first-contact.spec.ts",
+        "install.spec.ts", "pair.spec.ts", "rollback.spec.ts", "safety.spec.ts", "shots.spec.ts",
+        "simple.spec.ts", "usb.spec.ts"
+      ],
+      "browsers": ["chromium"]
+    }
+  ],
+  "browser": [
+    { "part": "companion", "tests": ["companion.ts"], "workers": 1 },
+    { "part": "demo", "tests": ["demo.ts"], "workers": 3 }
+  ],
+  "by_hand": [
+    {
+      "file": "guided.ts",
+      "reason": "It has never run in CI. docs/web-flasher.md says how to run it by hand."
+    }
+  ],
+  "helpers": [
+    "bench.ts", "checks.ts", "contact/page.tsx", "flow.ts", "gate/page.ts", "gate/real/page.ts", "harness.ts",
+    "mock.ts", "serve.mjs", "setup.ts", "usb.ts", "usb/page.ts", "vault/browsers.ts", "vault/page.ts"
+  ]
+}

@@ -185,6 +185,11 @@ while read -r version kind epoch; do
 			echo "the FIT of $version is not one of $NAME with the kernel and the device tree next to it" >&2
 			exit 1
 		}
+		printf 'format 1\nslot-policy uboot\nbytes %s\nsha256 %s\n' "$(stat -c %s "$in/$system")" \
+			"$(sha256sum <"$in/$system" | cut -d' ' -f1)" | cmp -s - "$in/$manifest" || {
+			echo "$version has another manifest" >&2
+			exit 1
+		}
 		for file in ORIGIN "$image" cannoli-612.itb "$dtb" "$manifest" "$system"; do
 			cp "$in/$file" "/out/$version/"
 		done

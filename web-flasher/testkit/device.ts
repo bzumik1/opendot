@@ -12,7 +12,29 @@ import { device, template } from './setup'
 
 export type Child = ChildProcessByStdio<Writable, Readable, null>
 
+export interface Strike {
+  kind: string
+  nth: number
+  place?: 'first' | 'last'
+}
+
+export const garbled = (byte: number): number =>
+  [1, 2, 4, 8, 16, 32, 64].map((bit) => byte ^ bit).find((out) => /[0-9A-Za-z]/.test(String.fromCharCode(out))) ?? byte
+
+const kindOf = (line: string): string => {
+  if (line.startsWith(':')) return 'data'
+  const words = /^sh \S+\/od1\.sh \S+ \S+ (\S+)(?: (\S+))?/.exec(line)
+  if (!words) return 'other'
+  return words[1] === 'flash' ? `flash ${words[2]}` : (words[1] as string)
+}
+
 export const seed = (n: number): Uint8Array<ArrayBuffer> => Uint8Array.from({ length: 32 }, (_, i) => (i * 7 + n) & 255)
+
+export const approvedList = (sequence: number, builds: { version: string; fit: Uint8Array; system: Uint8Array }[], approver: Uint8Array): Uint8Array<ArrayBuffer> => {
+  const lines = builds.map(({ version, fit, system }) => `build ${version} ${fit.length} ${sha(fit)} ${system.length} ${sha(system)}\n`)
+  const body = `opendot-ota-approved 2\nsequence ${sequence}\n${lines.join('')}`
+  return utf8(`${body}signature ${hex(ed25519.sign(concat(utf8('opendot approved builds 1\0'), utf8(body)), approver))}\n`)
+}
 
 export class MockFastboot implements UsbPipe {
   vars: Record<string, string> = {
@@ -83,13 +105,53 @@ export class Device {
   longest = 0
   private received = 0
   private column = 0
+  private strikes: Strike[] = []
+  private readonly kinds = new Map<string, number>()
+  private held: Buffer | null = null
   private readonly children: Child[] = []
 
-  constructor(from?: Device) {
+  constructor(from: Device | string = template) {
     this.root = mkdtempSync(join(tmpdir(), 'opendot-bench-'))
     this.base = join(this.root, 'device')
-    if (from) cpSync(from.root, this.root, { recursive: true, verbatimSymlinks: true })
-    else cpSync(template, this.base, { recursive: true, verbatimSymlinks: true })
+    if (typeof from !== 'string') cpSync(from.root, this.root, { recursive: true, verbatimSymlinks: true })
+    else cpSync(from, this.base, { recursive: true, verbatimSymlinks: true })
+  }
+
+  strike(strikes: Strike[]): void {
+    this.strikes = [...strikes]
+    this.kinds.clear()
+    this.held ??= Buffer.alloc(0)
+  }
+
+  struck(kind: string): number {
+    return this.kinds.get(kind) ?? 0
+  }
+
+  waiting(): Strike[] {
+    return [...this.strikes]
+  }
+
+  private lines(data: Buffer): Buffer {
+    if (this.held === null) return data
+    const all = Buffer.concat([this.held, data])
+    const whole = all.lastIndexOf(10) + 1
+    this.held = all.subarray(whole)
+    for (let start = 0; start < whole; ) {
+      const end = all.indexOf(10, start)
+      const kind = kindOf(all.toString('latin1', start, end))
+      const nth = this.struck(kind) + 1
+      this.kinds.set(kind, nth)
+      const index = this.strikes.findIndex((strike) => strike.kind === kind && strike.nth === nth)
+      if (index >= 0) {
+        const at = this.strikes[index]?.place === 'first' ? start : end - 1
+        const byte = all[at] as number
+        all[at] = kind === 'data' ? byte ^ 1 : garbled(byte)
+        this.strikes.splice(index, 1)
+        this.flipped++
+      }
+      start = end + 1
+    }
+    return all.subarray(0, whole)
   }
 
   protected start(): Child {
@@ -143,6 +205,7 @@ export class Device {
 
   async openSerial(): Promise<Port> {
     const child = this.start()
+    if (this.held !== null) this.held = Buffer.alloc(0)
     this.children.push(child)
     let lost = (): void => {}
     let alive = true
@@ -153,8 +216,9 @@ export class Device {
     child.on('exit', gone)
     child.stdin.on('error', gone)
     return {
-      send: async (data) => {
+      send: async (data, ready) => {
         if (!alive) throw new Error('closed')
+        ready?.()
         const copy = Buffer.from(data)
         for (const byte of copy) {
           this.column = byte === 10 ? 0 : this.column + 1
@@ -173,7 +237,7 @@ export class Device {
           child.kill()
           throw new Error('unplugged')
         }
-        if (child.stdin.write(copy)) return
+        if (child.stdin.write(this.lines(copy))) return
         await new Promise<void>((resolve, reject) => {
           const stop = (): void => reject(new Error('closed'))
           child.once('exit', stop)
@@ -212,13 +276,8 @@ export class Device {
 
   approved(): Uint8Array {
     const read = (version: string, file: string): Uint8Array => new Uint8Array(readFileSync(join(this.base, 'package', version, file)))
-    const lines = this.versions().map((version) => {
-      const fit = read(version, 'cannoli-612.itb')
-      const system = read(version, 'system-cannoli-base.sqfs')
-      return `build ${version} ${fit.length} ${sha(fit)} ${system.length} ${sha(system)}\n`
-    })
-    const body = `opendot-ota-approved 2\nsequence 7\n${lines.join('')}`
-    return utf8(`${body}signature ${hex(ed25519.sign(concat(utf8('opendot approved builds 1\0'), utf8(body)), seed(1)))}\n`)
+    const builds = this.versions().map((version) => ({ version, fit: read(version, 'cannoli-612.itb'), system: read(version, 'system-cannoli-base.sqfs') }))
+    return approvedList(7, builds, seed(1))
   }
 
   publicKeys(): Record<string, string> {
@@ -238,6 +297,6 @@ export class Device {
 
   dispose(): void {
     for (const child of this.children) child.kill()
-    rmSync(this.root, { recursive: true, force: true })
+    rmSync(this.root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 })
   }
 }

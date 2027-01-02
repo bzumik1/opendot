@@ -30,7 +30,7 @@ handover_tools() {
 		fail "$1 does not hold the commit $TOOLS_COMMIT"
 	tar -x -C "$3" -f "$3/tools.tar"
 	rm "$3/tools.tar"
-	cp "$repo/tools/check-system-binding.py" "$3/check-system-binding.py"
+	cp "${repo:?}/tools/check-system-binding.py" "$3/check-system-binding.py"
 	for tool in fit_check_sign fdt_add_pubkey mkimage; do
 		cp "$2/$tool" "$3/uboot/$tool" || fail "$2/$tool is missing"
 	done
