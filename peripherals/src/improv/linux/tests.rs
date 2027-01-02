@@ -534,3 +534,22 @@ fn mute_switch_in_tap_batch_prevents_authorization() {
         drop(server);
     }
 }
+
+#[test]
+fn a_subscriber_that_reads_nothing_keeps_the_window_to_its_end_only() {
+    let mut s = Session::default();
+    let (mut server, fd, log) = subscribed(&mut s);
+    for t in 6..305 {
+        server = step(server, t, &[], &log);
+    }
+    assert!(
+        server
+            .step(|| at(305), &[], |_| panic!())
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        drain(&fd),
+        (vec![vec![27, 7, 0, 1]; 9], io::ErrorKind::UnexpectedEof)
+    );
+}

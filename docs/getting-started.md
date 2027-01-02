@@ -223,7 +223,7 @@ This is how it will work when you change your router:
 1. **Hold the Action button for 5 to 15 seconds, then release it.** The setup window opens for at most 5 minutes. It never opens by itself.
 2. In Home Assistant, open **Settings → Devices & services**. The Echo appears as an **Improv via BLE** device. Select it.
 3. When asked, **press Action briefly.** This allows one attempt within 60 seconds.
-4. Choose the network and type the password. The attempt takes up to 45 seconds.
+4. Choose the network and type the password. Send the form before the 5 minutes of the window are over; nothing extends them. A setup program that does not listen for the state of the Echo may hang up when idle, so send the form within 90 seconds there. The attempt takes up to 45 seconds.
 5. If it fails, the Echo goes back to the old network. Nothing is lost.
 
 Another long press closes the window early.

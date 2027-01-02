@@ -4,6 +4,7 @@ use std::time::Duration;
 
 pub(super) const MTU: usize = 247;
 const MAX_PACKET: usize = 100;
+const REPEAT: Duration = Duration::from_secs(30);
 const STATE: u16 = 7;
 const ERROR: u16 = 10;
 const COMMAND: u16 = 13;
@@ -41,6 +42,7 @@ pub struct Connection<'a> {
     exchanged: bool,
     subscribed: [bool; 3],
     prepared: Prepared,
+    traffic: Duration,
 }
 
 fn index(handle: u16) -> Option<usize> {
@@ -72,6 +74,7 @@ impl<'a> Connection<'a> {
             exchanged: false,
             subscribed: [false; 3],
             prepared: Prepared::default(),
+            traffic: now,
         })
     }
 
@@ -97,8 +100,15 @@ impl<'a> Connection<'a> {
     fn refresh(&mut self, now: Duration, out: &mut Vec<Vec<u8>>) {
         let next = self.session.poll(now);
         if next == self.state {
+            if let Some(state @ (State::AuthorizationRequired | State::Authorized)) = next
+                && now.saturating_sub(self.traffic) >= REPEAT
+            {
+                self.traffic = now;
+                self.notify(out, STATE, &[state as u8]);
+            }
             return;
         }
+        self.traffic = now;
         self.prepared = Prepared::default();
         if let Some(state) = next {
             if self.state == Some(State::Provisioning) {
@@ -212,6 +222,7 @@ impl<'a> Connection<'a> {
         pdu: &[u8],
         start: impl FnOnce(Attempt, Settings<'_>),
     ) -> Vec<Vec<u8>> {
+        self.traffic = now;
         let mut out = self.poll(now);
         let (Some(state), Some(&op)) = (self.state, pdu.first()) else {
             return out;

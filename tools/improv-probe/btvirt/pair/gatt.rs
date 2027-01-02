@@ -675,6 +675,9 @@ fn authorize<T: Trial>(rig: &mut Rig<'_, T>) {
     rig.collect("authorization", &[&notification(STATE, &[AUTHORIZED])]);
     rig.exchange("state", &read(STATE), &[&value(&[AUTHORIZED])]);
     rig.quiet("authorization");
+    rig.now = at(37);
+    rig.collect("repeated state", &[&notification(STATE, &[AUTHORIZED])]);
+    rig.quiet("repeated state");
 }
 
 fn genuine_receipt(owner: &str, record: &str) -> bool {
