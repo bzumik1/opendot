@@ -222,9 +222,14 @@ This is how it will work when you change your router:
 
 1. **Hold the Action button for 5 to 15 seconds, then release it.** The setup window opens for at most 5 minutes. It never opens by itself.
 2. In Home Assistant, open **Settings → Devices & services**. The Echo appears as an **Improv via BLE** device. Select it.
-3. When asked, **press Action briefly.** This allows one attempt within 60 seconds.
-4. Choose the network and type the password. The attempt takes up to 45 seconds.
-5. If it fails, the Echo goes back to the old network. Nothing is lost.
+3. Type the network name and the password, then send the form. The form, the press of Action and the whole attempt have to fit into the 5 minutes of the window; nothing extends them. Leave about 2 minutes for the press and the attempt.
+4. Home Assistant asks for the press only after the form. Then **press Action briefly.** This allows one attempt within 60 seconds. The attempt takes up to 45 seconds.
+5. If it fails, the Echo goes back to the old network. Nothing is lost. The setup window closes when the connection ends, so the next step depends on the app:
+   - **Home Assistant in a browser** hangs up after a failed attempt. Hold Action again for 5 to 15 seconds, send the form again and press Action briefly when asked. If the form is gone, choose **Add integration → Improv via BLE** after the new hold. Home Assistant may not show the Echo by itself a second time.
+   - **The Home Assistant app on Android** stays connected, even after you close the setup, and a second try shows the old error again. So close the setup, leave Action alone for 5 minutes and start again as described below.
+   - **The Home Assistant app on the iPhone** stays connected until you close the setup. Close it first, with the X. Then hold Action again for 5 to 15 seconds and start the setup again.
+
+**If you are not sure whether the window is open, or an app does not move on for a minute,** close the setup and leave Action alone for 5 minutes. After that the window is closed for certain. Then reload **Settings → Devices & services** and start again at step 1. If a browser does not show the Echo then, choose **Add integration → Improv via BLE**.
 
 Another long press closes the window early.
 

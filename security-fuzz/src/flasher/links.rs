@@ -542,8 +542,11 @@ pub fn improv(data: &[u8]) {
                 }
                 match notes.next().ok_or("E_LINK")? {
                     Some((STATE, data)) => {
-                        *state = data.first().copied().unwrap_or(0);
-                        told.push(name(*state));
+                        let next = data.first().copied().unwrap_or(0);
+                        if next != *state {
+                            *state = next;
+                            told.push(name(next));
+                        }
                     }
                     Some((ERROR, data)) => failure = data.first().is_some_and(|code| *code != 0),
                     Some((RESULT, data)) if result(&data) => *done = true,

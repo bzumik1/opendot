@@ -289,3 +289,79 @@ fn read_by_uuid_returns_live_state_but_never_the_command() {
         [vec![9, 4, 8, 0, 1, 0, 11, 0, 1, 0, 16, 0, 1, 0]]
     );
 }
+
+#[test]
+fn an_idle_subscriber_hears_the_state_every_thirty_seconds() {
+    let mut s = open();
+    let mut c = connect(&mut s);
+    for (from, until, state) in [(8, 37, 2), (38, 67, 1), (68, 97, 1), (98, 127, 1)] {
+        for t in from..until {
+            assert!(c.poll(at(t)).is_empty(), "{t}");
+        }
+        assert_eq!(c.poll(at(until)), [vec![27, 7, 0, state]]);
+    }
+    assert_eq!(control(&mut c, 150, &[10, 7, 0]), [vec![11, 1]]);
+    assert!(c.poll(at(179)).is_empty());
+    assert_eq!(c.poll(at(180)), [vec![27, 7, 0, 1]]);
+    assert_eq!(control(&mut c, 210, &[10, 7, 0]), [vec![11, 1]]);
+    assert_eq!(control(&mut c, 211, &[18, 8, 0, 0, 0]), [vec![19]]);
+    for t in 212..=305 {
+        assert!(c.poll(at(t)).is_empty(), "{t}");
+    }
+    assert_eq!(c.state(), None);
+}
+
+#[test]
+fn a_trial_is_not_interrupted_and_an_error_is_not_repeated() {
+    let mut s = open();
+    let mut c = connect(&mut s);
+    let (a, _) = start(&mut c, 8, WRITE);
+    for t in 9..50 {
+        assert!(c.poll(at(t)).is_empty(), "{t}");
+    }
+    assert_eq!(
+        c.finish(at(50), a, false),
+        [vec![27, 10, 0, 3], vec![27, 7, 0, 2]]
+    );
+    assert_eq!(c.poll(at(67)), [vec![27, 7, 0, 1]]);
+    assert_eq!(c.poll(at(97)), [vec![27, 7, 0, 1]]);
+    assert_eq!(control(&mut c, 98, &[10, 10, 0]), [vec![11, 3]]);
+}
+
+#[test]
+fn repeating_the_state_extends_neither_the_authorization_nor_the_window() {
+    let mut seen = Vec::new();
+    for subscribed in [true, false] {
+        let mut s = open();
+        let mut c = connect(&mut s);
+        if !subscribed {
+            control(&mut c, 7, &[18, 8, 0, 0, 0]);
+        }
+        let mut states = Vec::new();
+        let mut repeats = 0;
+        for t in 7..=306 {
+            let before = c.state();
+            let sent = c.poll(at(t));
+            repeats += usize::from(!sent.is_empty() && c.state() == before);
+            states.push(c.state());
+        }
+        assert_eq!(repeats, if subscribed { 8 } else { 0 });
+        assert!(states[..60].iter().all(|&s| s == Some(State::Authorized)));
+        assert!(
+            states[60..298]
+                .iter()
+                .all(|&s| s == Some(State::AuthorizationRequired))
+        );
+        assert_eq!(states[298..], [None, None]);
+        seen.push(states);
+    }
+    assert_eq!(seen[0], seen[1]);
+
+    let mut s = open();
+    let mut c = connect(&mut s);
+    assert_eq!(c.poll(at(37)), [vec![27, 7, 0, 2]]);
+    assert_eq!(
+        control(&mut c, 67, WRITE),
+        [vec![19], vec![27, 7, 0, 1], vec![27, 10, 0, 4]]
+    );
+}

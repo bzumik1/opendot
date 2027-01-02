@@ -306,6 +306,18 @@ fn authorization_expires_after_sixty_seconds() {
 }
 
 #[test]
+fn an_idle_client_hears_the_state_again_and_gains_no_time() {
+    let bench = Bench::new().phone(Phone::default());
+    bench.open_at(1);
+    bench.tap_at(100);
+    assert_eq!(bench.run(400), [WindowOpened, WindowClosed]);
+    near(bench.time_of(WindowClosed), at(306));
+    let phone = bench.air.done.borrow_mut().remove(0);
+    assert_eq!(phone.seen, [Seen::State(2), Seen::State(1)]);
+    assert_eq!(phone.repeats, 8);
+}
+
+#[test]
 fn malformed_and_unknown_frames_keep_the_authorization_usable() {
     let mut bad = credentials();
     *bad.last_mut().unwrap() ^= 1;

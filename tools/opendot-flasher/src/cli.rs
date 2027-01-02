@@ -1105,9 +1105,7 @@ pub fn wifi_flow(provider: &dyn Wifi, io: &mut Io) -> Result<(), Stop> {
             return;
         }
         let text = match state {
-            "authorization" => {
-                "Waiting for you. Hold the action button for 5 to 15 seconds, then press it once, briefly."
-            }
+            "authorization" => "Waiting for you. Press the action button once, briefly.",
             "authorized" => "Allowed. Sending the Wi-Fi details.",
             "provisioning" => "The Echo is joining the Wi-Fi.",
             "provisioned" => "The Echo joined the Wi-Fi.",

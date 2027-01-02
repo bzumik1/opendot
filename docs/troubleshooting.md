@@ -144,10 +144,11 @@ Installing a key changes the Echo. Read [Provisioning the key](home-assistant.md
 | Symptom | Cause | Fix |
 |---|---|---|
 | Home Assistant shows no Improv device | The window is closed. It never opens by itself | Hold Action for 5 to 15 s, then **release** it |
+| Still no device after you left a setup unfinished | The old connection can keep the old window open for the rest of the 5 minutes. Until then the Echo does not offer itself, and a long press only closes the old window | Leave Action alone for 5 minutes. Then start again at step 1 of [the setup](getting-started.md#later-improv-over-bluetooth). If a browser does not show the Echo then, choose **Add integration → Improv via BLE** |
 | Still no device | No Bluetooth receiver near the Echo | Move closer, or use a Bluetooth proxy |
 | It waits for authorization | Action was not pressed, or too long | Press Action for less than one second |
 | Authorization is lost | It is valid for 60 s | Press again while the window is open |
-| "Unable to connect" | Wrong password or wrong network | Try again. The old network stays active |
+| "Unable to connect" | Wrong password or wrong network | The old network stays active. What to do next depends on the app: see [step 5](getting-started.md#later-improv-over-bluetooth) |
 | The password is refused at once | Shorter than 8 or longer than 63 characters, or an open network | Use a WPA2 password |
 | `cannot_connect` in Home Assistant although the Echo is online | The answer was lost after saving | Nothing. Continue with [Home Assistant](getting-started.md#5-home-assistant) |
 | Wi-Fi works, but Home Assistant asks for a key | Normal. Wi-Fi and the encryption key are two separate steps | Enter the key |

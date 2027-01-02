@@ -86,6 +86,7 @@ pub struct Phone {
     handles: Option<Handles>,
     state: u8,
     waiting: bool,
+    pub repeats: usize,
     pub seen: Vec<Seen>,
 }
 
@@ -120,6 +121,10 @@ impl Phone {
         let handles = self.handles.unwrap();
         let value = &pdu[3..];
         let seen = match handle(&pdu[1..]) {
+            h if h == handles.state && value == [self.state] && matches!(self.state, 1 | 2) => {
+                self.repeats += 1;
+                return;
+            }
             h if h == handles.state => {
                 self.state = value[0];
                 self.waiting &= value[0] != State::Provisioned as u8;
