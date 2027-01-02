@@ -108,11 +108,12 @@ interface Flash {
   rules: Plan
   source: RawSource
   copies: Map<string, Block>
+  doubled: Set<string>
   damaged: Set<number>
   unclear: string[]
 }
 
-const judged = new WeakMap<Identity, { given: VerifiedBackup; backup: VerifiedBackup; copies: Map<string, Block> }>()
+const judged = new WeakMap<Identity, { given: VerifiedBackup; backup: VerifiedBackup; flash: Flash }>()
 
 const readData = async (rules: Plan, source: RawSource, peb: number): Promise<Bytes> =>
   concat(...dataPages(rules, await source.read(peb * rawPeb(rules), rawPeb(rules))))
@@ -120,6 +121,8 @@ const readData = async (rules: Plan, source: RawSource, peb: number): Promise<By
 const scan = async (rules: Plan, source: RawSource, ecc: number[]): Promise<Flash> => {
   const dataAt = rules.limits.peb - rules.limits.leb
   const copies = new Map<string, Block>()
+  const numbers = new Set<string>()
+  const doubled = new Set<string>()
   const unclear = new Set<string>()
   for (let peb = 0; peb < source.pebs; peb++) {
     const data = await readData(rules, source, peb)
@@ -136,11 +139,13 @@ const scan = async (rules: Plan, source: RawSource, ecc: number[]): Promise<Flas
     const whole = head[6] === 0 || (size <= data.length - dataAt && crcRaw(data.subarray(dataAt, dataAt + size)) === at.getUint32(32))
     const sqnum = at.getBigUint64(40)
     const key = `${at.getUint32(8)}/${at.getUint32(12)}`
+    if (numbers.has(`${key}/${sqnum}`)) doubled.add(key)
+    numbers.add(`${key}/${sqnum}`)
     const have = copies.get(key)
     if (!have || (whole === have.whole ? sqnum > have.sqnum : whole)) copies.set(key, { peb, sqnum, whole })
   }
   const damaged = new Set(ecc.map((offset) => Math.floor(offset / rules.limits.peb)))
-  return { rules, source, copies, damaged, unclear: [...unclear] }
+  return { rules, source, copies, doubled, damaged, unclear: [...unclear] }
 }
 
 const readLeb = async ({ rules, source }: Flash, block: Block | undefined): Promise<Bytes> =>
@@ -353,13 +358,16 @@ export const identify = async (rules: Plan, given: VerifiedBackup): Promise<Iden
   const result = Object.freeze({
     checks: Object.freeze(checks.map((entry) => Object.freeze(entry))), fingerprint: identity.fingerprint, unclear: Object.freeze(scanned.unclear),
   })
-  if (known(result)) judged.set(result, { given, backup, copies: scanned.copies })
+  if (known(result)) judged.set(result, { given, backup, flash: scanned })
   return result
 }
 
-const sameBlocks = (copies: Map<string, Block>, map: UbiMap): boolean =>
+const sameBlocks = ({ copies, doubled }: Flash, map: UbiMap): boolean =>
   [{ id: TABLE_ID, lebs: 2 }, ...plan.volumes.filter((volume) => COMPARED.has(volume.name))].every(({ id, lebs }) =>
-    Array.from({ length: lebs }, (_, lnum) => lnum).every((lnum) => copies.get(`${id}/${lnum}`)?.peb === map.volumes.get(id)?.get(lnum)?.peb),
+    Array.from({ length: lebs }, (_, lnum) => lnum).every((lnum) => {
+      const key = `${id}/${lnum}`
+      return !doubled.has(key) && copies.get(key)?.peb === map.volumes.get(id)?.get(lnum)?.peb
+    }),
   )
 
 export const savedVolume = async (given: VerifiedBackup, name: string): Promise<{ data: Bytes; sha256: string }> => {
@@ -378,7 +386,7 @@ export const wayBack = async (given: VerifiedBackup, identity: Identity): Promis
   const source = ubiSource(plan, backup)
   try {
     const map = await scanUbi(source, eccOffsets(plan, backup.manifest))
-    if (!sameBlocks(seen.copies, map)) {
+    if (!sameBlocks(seen.flash, map)) {
       throw new Stop('E_BASELINE', 'The backup holds two versions of a part of the flash and it is not certain which one is valid. Nothing is written.')
     }
     const idmePeb = pebOf(map, IDME_VOLUME, 0) as number
