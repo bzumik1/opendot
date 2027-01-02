@@ -1,0 +1,49 @@
+name: diag newest message
+on:
+  push:
+    branches: [t3-jakub-macbook-pro/v1-diag-r9-burst]
+permissions:
+  contents: read
+concurrency:
+  group: burst-diag-${{ github.ref }}
+  cancel-in-progress: false
+defaults:
+  run:
+    shell: bash
+jobs:
+  turns:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 58
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - name: Build the test program and show one report
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal
+          rustup default 1.100.0
+          export CARGO_TARGET_DIR=/tmp/target
+          cargo test --locked -p opendot-agent --features announce-https,speaker-output --bin opendot-agent --no-run --message-format=json > /tmp/build.json
+          cp "$(jq -r 'select(.executable != null and .profile.test) | .executable' /tmp/build.json | tail -1)" /tmp/agent.test
+          cd agent
+          BURST_REPORT=1 /tmp/agent.test the_newest_plays_when_the_orders_come_some_milliseconds_apart --show-output > /tmp/report.log 2>&1
+          grep -E "^test result" /tmp/report.log
+          test "$(grep -c "^BURST last report" /tmp/report.log)" = 10
+          tail -60 /tmp/report.log
+      - name: 27 turns beside a busy computer
+        run: |
+          for turn in $(seq 27); do
+            loops=()
+            for n in $(seq $(nproc)); do (while :; do :; done) & loops+=($!); done
+            (cd agent && /tmp/agent.test announce:: wav:: --show-output > /tmp/again.log 2>&1) || true
+            kill "${loops[@]}"
+            echo "@@ turn $turn $(grep -E "^test result" /tmp/again.log | tail -1)"
+            grep -E "^failed:|^test .*FAILED" /tmp/again.log | sed 's/^/@/' || true
+            if grep -qE "^test .*the_newest_plays_when_the_orders_come_some_milliseconds_apart \.\.\. FAILED" /tmp/again.log; then
+              awk '/^---- /{on = /the_newest_plays_when_the_orders_come_some_milliseconds_apart/} /^failures:$/{on = 0} on' /tmp/again.log | sed 's/^/@/'
+            fi
+          done

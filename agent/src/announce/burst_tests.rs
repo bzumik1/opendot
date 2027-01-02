@@ -67,9 +67,52 @@ fn answers(path: &str, mut stream: TcpStream) {
     }
 }
 
+type Served = Arc<Mutex<Vec<(Instant, Instant, String, bool)>>>;
+
+fn answers_noted(served: &Served, path: &str, mut stream: TcpStream) {
+    let begun = Instant::now();
+    let whole = if path.ends_with("/7.wav") {
+        stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n").is_ok()
+            && stream.write_all(&header(48_000, 1, None)).is_ok()
+            && stream.write_all(&bytes(&[level(7); MESSAGE])).is_ok()
+    } else {
+        answers(path, stream);
+        false
+    };
+    let name = path.trim_start_matches("/announce/").to_string();
+    let mut served = served.lock().unwrap();
+    served.push((begun, Instant::now(), name, whole));
+}
+
+fn settled_at() -> (Arc<Ticket>, thread::JoinHandle<Option<Instant>>) {
+    let (mut wake, waker) = std::os::unix::net::UnixStream::pair().unwrap();
+    let told = thread::spawn(move || wake.read(&mut [0]).ok().map(|_| Instant::now()));
+    (Ticket::new(Arc::new(waker)), told)
+}
+
+fn sums_up(samples: &[i16]) -> String {
+    let mut runs: Vec<(i16, usize)> = Vec::new();
+    for &sample in samples {
+        match runs.last_mut() {
+            Some((level, count)) if *level == sample => *count += 1,
+            _ => runs.push((sample, 1)),
+        }
+    }
+    let (first, last) = (runs.first(), runs.last());
+    format!(
+        "{} samples, {} runs, first {first:?}, last {last:?}",
+        samples.len(),
+        runs.len()
+    )
+}
+
 impl Burst {
     fn new() -> Self {
-        let shop = Shop::new(answers);
+        Self::serving(answers)
+    }
+
+    fn serving(respond: impl Fn(&str, TcpStream) + Send + Sync + 'static) -> Self {
+        let shop = Shop::new(respond);
         let stuck = Arc::new(AtomicBool::new(false));
         let output = Arc::new(Output::default());
         output.set_percent(100, "test");
@@ -122,7 +165,10 @@ impl Burst {
     }
 
     fn speak(&self, name: &str) -> (u64, Arc<Ticket>) {
-        let ticket = ticket();
+        self.speak_for(name, ticket())
+    }
+
+    fn speak_for(&self, name: &str, ticket: Arc<Ticket>) -> (u64, Arc<Ticket>) {
         let url = self.shop.url(name);
         let id = self
             .rig
@@ -217,24 +263,83 @@ fn the_newest_of_a_burst_plays_and_the_ones_between_are_never_asked_for() {
 fn the_newest_plays_when_the_orders_come_some_milliseconds_apart() {
     for older in ["silent.wav", "long.wav"] {
         for gap in [0, 1, 5, 20, 60] {
-            let burst = Burst::new();
+            let served = Served::default();
+            let noted = Arc::clone(&served);
+            let burst = Burst::serving(move |path, stream| answers_noted(&noted, path, stream));
+            let started = Instant::now();
+            let mut orders = Vec::new();
             let tickets: Vec<_> = (0..12)
                 .map(|number| {
                     if number > 0 {
                         thread::sleep(Duration::from_millis(gap));
                     }
-                    let (_, ticket) = if number % 2 == 0 {
+                    let given = Instant::now();
+                    let (id, ticket) = if number % 2 == 0 {
                         burst.speak(older)
                     } else {
                         burst.announce(older).unwrap();
+                        orders.push((given, Instant::now(), None));
                         return None;
                     };
+                    orders.push((given, Instant::now(), Some(id)));
                     assert!(burst.workers() <= MAX_WORKERS);
                     Some(ticket)
                 })
                 .collect();
-            let (_, newest) = burst.speak("7.wav");
+            let (own, told) = settled_at();
+            let given = Instant::now();
+            let (id, newest) = burst.speak_for("7.wav", own);
+            orders.push((given, Instant::now(), Some(id)));
             burst.quiet();
+            let quiet = Instant::now();
+            let told = told.join().unwrap();
+            if !burst.whole(7)
+                || newest.played() != Some(true)
+                || burst.shop.paths().last().is_none_or(|path| path != "7.wav")
+                || std::env::var_os("BURST_REPORT").is_some()
+            {
+                let takes = burst.rig.booth.takes();
+                let at = |time: Instant| {
+                    let time = time.saturating_duration_since(started);
+                    format!("{:.3}", time.as_secs_f64() * 1000.0)
+                };
+                eprintln!("BURST older {older}, every {gap} ms, newest {id}, times in ms");
+                for (number, (from, to, id)) in orders.iter().enumerate() {
+                    eprintln!("BURST order {number}: {} to {}, {id:?}", at(*from), at(*to));
+                }
+                for (number, take) in takes.iter().enumerate() {
+                    eprintln!(
+                        "BURST take {number}: begun {}, last {}, drained {}, discarded {}, {} Hz {} ch, {}",
+                        at(take.begun),
+                        at(take.last),
+                        take.drained,
+                        take.discarded,
+                        take.format.rate,
+                        take.format.channels,
+                        sums_up(&take.samples)
+                    );
+                }
+                for (number, ticket) in tickets.iter().enumerate() {
+                    let played = ticket.as_ref().map(|ticket| ticket.played());
+                    eprintln!("BURST told {number}: {played:?}");
+                }
+                eprintln!(
+                    "BURST told newest: {:?} at {:?}, quiet at {}",
+                    newest.played(),
+                    told.map(at),
+                    at(quiet)
+                );
+                eprintln!("BURST asked: {:?}", burst.shop.paths());
+                for (from, to, name, whole) in served.lock().unwrap().iter() {
+                    eprintln!(
+                        "BURST served {name}: {} to {}, whole {whole}",
+                        at(*from),
+                        at(*to)
+                    );
+                }
+                let state = burst.rig.player.shared.lock();
+                eprintln!("BURST last report: {} {:?}", state.reported, state.last);
+            }
             assert!(burst.whole(7), "{older}, every {gap} ms");
             assert_eq!(newest.played(), Some(true));
             assert_eq!(burst.shop.paths().last().unwrap(), "7.wav");
