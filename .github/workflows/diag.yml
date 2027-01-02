@@ -1,0 +1,39 @@
+name: diag player alarm duel
+on:
+  push:
+    branches: [t3-jakub-macbook-pro/v1-diag-r9-alarm]
+permissions:
+  contents: read
+  actions: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  duel:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        part: [0, 1, 2, 3, 4, 5]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@v4
+        with: {name: duel, path: /tmp/duel, run-id: 53281678340, github-token: "${{ github.token }}"}
+      - run: |
+          chmod +x /tmp/duel/*.test
+          for turn in 0 1 2 3 4 5 6 7 8 9; do
+            k=$(((turn + ${{ matrix.part }} + 2) % 5))
+            kind=$(echo base read-ahead proxy-pause read-ahead-code proxy-pause-code | cut -d' ' -f$((k + 1)))
+            tree=${kind%-code}
+            skip=()
+            [ "$tree" = "$kind" ] || while read -r name; do skip+=(--skip "$name"); done < "/tmp/duel/$tree.new"
+            loops=()
+            for n in $(seq $(nproc)); do (while :; do :; done) & loops+=($!); done
+            (cd agent && "/tmp/duel/$tree.test" announce:: wav:: "${skip[@]}" --show-output > /tmp/again.log 2>&1) || true
+            kill "${loops[@]}"
+            echo "@@ $kind $(grep -E "^test result" /tmp/again.log | tail -1)"
+            grep -E "^(ALARM|TABLE|THIRD) |^failed:|^test .*FAILED|panicked at" /tmp/again.log | sed 's/^/@/' || true
+          done
