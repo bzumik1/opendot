@@ -12,7 +12,7 @@ use std::{
     io::{self, Read},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError, TryLockError,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
     },
     thread::{self, JoinHandle},
@@ -31,6 +31,7 @@ const FADE_OUTS_PER_SECOND: u32 = 50;
 const FADE_INS_PER_SECOND: u32 = 5;
 const PREROLLS_PER_SECOND: usize = 2;
 const PREROLL_STEP: Duration = Duration::from_millis(10);
+const BLOCKS_AHEAD: usize = 320;
 
 type Engaged = Box<dyn Fn() -> bool + Send + Sync>;
 
@@ -223,6 +224,7 @@ enum Event {
     Format(Format),
     Block(Vec<u8>),
     Gap,
+    Heard(SyncSender<()>),
     Over,
     End,
     Failed(String),
@@ -245,15 +247,17 @@ impl Deadline {
 struct Feed {
     events: Option<Receiver<Event>>,
     search: Deadline,
+    taken: Arc<AtomicU64>,
     cancel: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Feed {
     fn start(entry: &Entry, desk: &Arc<Desk>, shared: &Arc<Shared>) -> Result<Self, String> {
-        let (sender, events) = mpsc::sync_channel(1);
+        let (sender, events) = mpsc::sync_channel(BLOCKS_AHEAD);
         let cancel = Arc::new(AtomicBool::new(false));
         let search = Deadline::default();
+        let taken = Arc::new(AtomicU64::new(0));
         let reader = Reader {
             entry: entry.clone(),
             desk: Arc::clone(desk),
@@ -261,6 +265,7 @@ impl Feed {
             cancel: Arc::clone(&cancel),
             sender,
             search: search.clone(),
+            taken: Arc::clone(&taken),
             #[cfg(feature = "announce-https")]
             kept: Cell::default(),
         };
@@ -271,6 +276,7 @@ impl Feed {
         Ok(Self {
             events: Some(events),
             search,
+            taken,
             cancel,
             thread: Some(thread),
         })
@@ -279,7 +285,12 @@ impl Feed {
     fn next(&self, wait: Duration) -> Option<Event> {
         let events = self.events.as_ref()?;
         match events.recv_timeout(wait) {
-            Ok(event) => Some(event),
+            Ok(event) => {
+                if let Event::Block(block) = &event {
+                    self.taken.fetch_add(block.len() as u64, Ordering::SeqCst);
+                }
+                Some(event)
+            }
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => {
                 Some(Event::Failed("the stream reader stopped".into()))
@@ -305,6 +316,7 @@ struct Reader {
     cancel: Arc<AtomicBool>,
     sender: SyncSender<Event>,
     search: Deadline,
+    taken: Arc<AtomicU64>,
     #[cfg(feature = "announce-https")]
     kept: Cell<http_source::Time>,
 }
@@ -378,6 +390,7 @@ impl Reader {
             if matches!(last, Some(Ok(())))
                 && self.entry.repeatable
                 && returns.ended(format, heard, self.desk.pace.listened)
+                && self.all_heard()
                 && self.shared.lock().deck.alone()
             {
                 drop(decoder);
@@ -400,10 +413,31 @@ impl Reader {
                 eprintln!("media: the stream reached its longest playing time");
                 return Ok(());
             }
+            let patience = limits.stall + self.spare(format, heard);
             decoder
                 .source()
-                .within(Instant::now() + limits.stall, Refusal::Stalled);
+                .within(Instant::now() + patience, Refusal::Stalled);
             (block, last) = gather(&mut decoder);
+        }
+    }
+
+    fn spare(&self, format: Format, heard: u64) -> Duration {
+        let waiting = heard.saturating_sub(self.taken.load(Ordering::SeqCst));
+        let room = ((BLOCKS_AHEAD * BLOCK_BYTES) as u64).saturating_sub(waiting);
+        let second = u64::from(format.rate) * format.frame_bytes() as u64;
+        Duration::from_millis(waiting.min(room) * 1000 / second)
+    }
+
+    fn all_heard(&self) -> bool {
+        let (sender, heard) = mpsc::sync_channel(1);
+        if self.sender.send(Event::Heard(sender)).is_err() {
+            return false;
+        }
+        loop {
+            match heard.recv_timeout(TICK) {
+                Err(RecvTimeoutError::Timeout) if !self.cancel.load(Ordering::SeqCst) => {}
+                answer => return answer.is_ok(),
+            }
         }
     }
 
@@ -457,7 +491,7 @@ fn unread(error: io::Error) -> String {
 fn gather<R: Read>(decoder: &mut Decoder<R>) -> (Vec<u8>, Option<io::Result<()>>) {
     let mut block = Vec::with_capacity(BLOCK_BYTES);
     while block.len() < BLOCK_BYTES {
-        match decoder.next_block() {
+        match decoder.next_part(BLOCK_BYTES - block.len()) {
             Ok(Some(part)) => block.extend_from_slice(part),
             Ok(None) => return (block, Some(Ok(()))),
             Err(error) => return (block, Some(Err(error))),
@@ -500,6 +534,9 @@ impl Item {
         self.gap = matches!(event, Event::Gap | Event::Over);
         match event {
             Event::Format(_) | Event::Gap => {}
+            Event::Heard(sender) => {
+                let _ = sender.send(());
+            }
             Event::Over => self.over = true,
             Event::Block(block) => {
                 self.block.drain(..self.offset);
@@ -803,7 +840,8 @@ impl Runner {
                         Err(ending) => ending,
                     };
                 }
-                Some(Event::Block(_) | Event::Gap | Event::Over | Event::End) | None => {}
+                Some(Event::Block(_) | Event::Gap | Event::Heard(_) | Event::Over | Event::End)
+                | None => {}
             }
         };
         let mut item = Item {
