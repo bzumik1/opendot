@@ -15,13 +15,18 @@ const DENIED_GRACE: Duration = Duration::from_millis(300);
 const DRAIN_LIMIT: Duration = Duration::from_secs(10);
 const WATCH_POLL: Duration = Duration::from_millis(50);
 pub const WATCH_GAP: Duration = Duration::from_millis(300);
+const WANTED: [serial::Wanted; 1] = [serial::Wanted {
+    vendor: VENDOR,
+    product: PRODUCT,
+    serial: None,
+}];
 
 pub fn find_in_sysfs(sys: &Path, dev: &Path) -> io::Result<Vec<PathBuf>> {
-    serial::find_usb_in_sysfs(sys, dev, VENDOR, PRODUCT)
+    serial::find_usb_in_sysfs(sys, dev, &WANTED)
 }
 
 pub(super) fn find_system() -> io::Result<Vec<PathBuf>> {
-    serial::find_usb(VENDOR, PRODUCT)
+    serial::find_usb(&WANTED)
 }
 
 struct Download(serial::Serial);
@@ -230,4 +235,44 @@ fn denied() -> Stop {
         "E_LINK",
         format!("The download port of the Echo may not be opened by this user. {ACCESS_HINT}"),
     )
+}
+
+#[cfg(all(test, not(target_os = "macos")))]
+mod tests {
+    use super::super::computer::Computer;
+    use super::*;
+
+    #[test]
+    fn another_echo_is_seen_with_the_flasher_or_in_fastboot_mode() {
+        let computer = Computer::new();
+        computer.plug("1-2", (VENDOR, PRODUCT), None);
+        computer.tty("1-2", 1);
+        assert_eq!(other_echo(), Some(false));
+        computer.plug("1-3", (usb::VENDOR, usb::PRODUCT), None);
+        assert_eq!(other_echo(), Some(true));
+        for make in [Computer::with_old_installer, Computer::with_installer] {
+            let _computer = make();
+            assert_eq!(other_echo(), Some(true));
+        }
+        for list in ["class/tty", "bus/usb/devices"] {
+            let computer = Computer::new();
+            computer.hide(list);
+            assert_eq!(other_echo(), None, "{list}");
+        }
+    }
+
+    #[test]
+    fn the_program_itself_refuses_another_echo_before_it_opens_a_port() {
+        for make in [Computer::with_old_installer, Computer::with_installer] {
+            let computer = make();
+            computer.plug("1-2", (VENDOR, PRODUCT), None);
+            computer.tty("1-2", 1);
+            let stop = wait(Duration::ZERO, &AtomicBool::new(false)).err().unwrap();
+            assert_eq!(stop.code, "E_LINK");
+            assert!(
+                stop.text.starts_with("Another Echo is connected"),
+                "{stop:?}"
+            );
+        }
+    }
 }

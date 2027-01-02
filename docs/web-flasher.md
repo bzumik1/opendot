@@ -54,7 +54,7 @@ The program contains no BootROM exploit, no secure boot bypass, no vendor downlo
 
 - the USB window that the BL2 of the factory opens for a moment at power-on (`0e8d:2000`), to load our own U-Boot into the memory of the Echo ([the loader](#the-bl2-usb-loader)),
 - fastboot of that U-Boot (`18d1:4ee0`),
-- the serial console of our own flasher (`0525:a4a7`).
+- the serial console of our own flasher: `0525:a4a7`, or `1209:0002` when it is the installer system with USB numbers of its own. The second pair is a [test number](buildroot.md#the-kernel-of-the-installer-system) and will change before a release. The companion finds both pairs, the direct mode only the first.
 
 The simple installation in the browser expects two programs of our own in place of the last two, a loader in the memory of the Echo (`1209:0001`) and an installer system (`1209:0002`). This repository has parts of both, but [neither program is finished](#the-simple-installation-in-the-browser).
 
@@ -408,6 +408,14 @@ OPENDOT_RELEASE=1 tools/build-image.sh
 
 No script and no workflow sets the variable, so it is a step of the person who makes the release. Both builds then stop while `plan.json` holds [numbers for private tests](buildroot.md#the-kernel-of-the-installer-system). Unset means `0`; every value but `0` and `1` is refused, so a typing error cannot pass as a release. The build of the page also stops at these numbers without the variable as soon as `releaseKeys` has a key.
 
+**The programs and the udev rule files have a check of their own.** `opendot-flasher`, `opendot-ctl` and both `70-opendot*.rules` files carry the same numbers, and `opendot-ctl doctor --udev-rules` prints them. `cargo build --release` does not look at `OPENDOT_RELEASE` and does not stop. So before any of these files is given out, this must end with exit code 0, in the same checkout:
+
+```sh
+python3 -IB tools/usb-ids.py release
+```
+
+It reads only `plan.json`. `tools/test-usb-ids.py` and the unit tests of `opendot-ctl` compare the rule files and `doctor` with it, so they must pass in that checkout too.
+
 Known gaps. While one of them is listed here, a unit test refuses any key in `releaseKeys`; the change that closes a gap also removes its line. The test reads the [gaps of the installation in the browser](#the-simple-installation-in-the-browser) in the same way. An empty list does not mean that the eight results above are there.
 
 - **Start without USB.** If the Echo gets power and loses it again while its USB cable is not connected, the program cannot tell this from an Echo that was off, and does not read the whole flash again (see "A missed start before the first write"). This can happen at every planned unplugging, also after the first write. So a start of the original software before the first write can stay unnoticed. If BL2, `tee*`, `scp_*` or `mcupm_*` changed in such a start, or `misc` does not clearly start copy A any more, the program still writes everything, and refuses the way back with `E_DEVICE` afterwards. It has no other way on for this Echo.
@@ -452,7 +460,7 @@ You can stop at any point where no write runs. The state is in the session folde
 
 This part is about the expert mode; the simple installation has a short help of its own, which opens beside the step. The button at the top of every page opens a page that says what has been written so far, what to do for each thing you may see (the tool stopped, the Echo lost its power, it does not start, copy B started, the page was closed, the Echo is not found), and what this tool cannot repair. As soon as a way back exists, it leads there with one more click.
 
-The companion looks every 1.5 seconds which of the two devices is on USB, U-Boot (`18d1:4ee0`) or the flasher (`0525:a4a7`). It only reads the list of the system and opens nothing. The page shows the result next to the connect button. It is a hint and no proof: a device in U-Boot can be another one. If a write was interrupted, the page therefore always offers the connection to the running flasher first, also when it sees U-Boot. A new start of the flasher is one level deeper and needs your confirmation that this Echo was without power or was restarted by you. The help page advises to cut the power only when no write can be running and nothing half written is known.
+The companion looks every 1.5 seconds which of the two devices is on USB, U-Boot (`18d1:4ee0`) or the flasher (`0525:a4a7`, or `1209:0002` with the serial text of the installer system; the second pair is a [test number](buildroot.md#the-kernel-of-the-installer-system)). It only reads the list of the system and opens nothing. The page shows the result next to the connect button. It is a hint and no proof: a device in U-Boot can be another one. If a write was interrupted, the page therefore always offers the connection to the running flasher first, also when it sees U-Boot. A new start of the flasher is one level deeper and needs your confirmation that this Echo was without power or was restarted by you. The help page advises to cut the power only when no write can be running and nothing half written is known.
 
 "Log and session report" at the bottom shows the messages of the session and saves them as a text file, with the place in the plan, the checks passed and the last error. Keys and passwords never reach the log; the page also removes the Wi-Fi address, the nonce and folder names from the file. It is made on your computer and sent nowhere.
 

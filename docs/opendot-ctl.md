@@ -51,7 +51,7 @@ opendot-ctl doctor
 opendot-ctl doctor --udev-rules | sudo tee /etc/udev/rules.d/70-opendot.rules
 ```
 
-It looks for `fastboot`, `ssh`, a browser with WebUSB, serial ports, known USB devices and, on Linux, the udev rules. It opens no device and changes nothing. `--udev-rules` prints only the rules file.
+It looks for `fastboot`, `ssh`, a browser with WebUSB, serial ports, known USB devices and, on Linux, the udev rules. It opens no device and changes nothing. `--udev-rules` prints only the rules file. The entries with `1209:0002` are [test numbers for development](buildroot.md#the-kernel-of-the-installer-system).
 
 ### verify-package
 

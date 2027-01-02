@@ -85,6 +85,8 @@ sudo udevadm control --reload
 
 The rule applies when a device is connected, so unplug the USB cable and plug it in again.
 
+One number in this rule, `1209:0002` for the installer system, is a [number for private tests](buildroot.md#the-kernel-of-the-installer-system). `doctor` names it too when the installed rule does not have it. It will change before the first release, so install the rule again with the `opendot-ctl` of that release.
+
 **You are done when** `doctor` shows no line with `[problem]`, and on Linux no `[warning]` about the USB rule.
 
 ## 2. Check the package

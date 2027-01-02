@@ -3,6 +3,7 @@ mod server;
 use opendot_flasher::api::{Hardware, Outcome, Port, Stop, UsbPipe};
 use opendot_flasher::core::bl2usb::{self, RamImage, Started};
 use opendot_flasher::core::bytes::sha;
+use opendot_flasher::core::plan::Plan;
 use opendot_flasher::core::stop::is_link;
 use opendot_flasher::hardware::{ACCESS_HINT, SystemHardware, bl2, serial};
 use server::Temp;
@@ -434,7 +435,7 @@ fn download_port_is_found_through_sysfs() {
     device(&temp, "1-4", "ttyACM2", "0e8d", "2001");
     assert_eq!(find(), vec![PathBuf::from("/dev/ttyACM1")]);
     assert_eq!(
-        serial::find_in_sysfs(&temp.path("sys"), &PathBuf::from("/dev")).unwrap(),
+        serial::find_in_sysfs(&temp.path("sys"), &PathBuf::from("/dev"), &Plan::shipped()).unwrap(),
         vec![PathBuf::from("/dev/ttyACM0")]
     );
 }

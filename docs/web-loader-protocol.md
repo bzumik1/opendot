@@ -27,11 +27,11 @@ The page has one request open at a time: it sends the next one only after the an
 
 The loader keeps the last request and its answer. The same line again gets the same answer and is not carried out twice. This also holds for errors. Another line with the same ID, an older ID or a jump gets `ERR ID`. A command of any other session gets `ERR SESSION`. These two refusals change nothing, and they do not replace the stored answer. Neither does `ERR ARGS` for a `HELLO` with arguments, which opens no session.
 
-A new session drops the stored answer and an unfinished image. It keeps a checked image, the state `failed` or `booting`, `boot`, `nand` and the result of `DRYRUN`. The core is never told that a cable was pulled, and does not need to know: a new `HELLO` always works. A `HELLO` line repeated after a later request gets `ERR ID`, so the page asks for a fresh state with a new session.
+A new session drops the stored answer and an unfinished image. It keeps a checked image, the state `failed` or `booting`, `boot`, `nand` and the result of `DRYRUN`. The core is never told that a cable was pulled, and does not need to know: a new `HELLO` always works. A `HELLO` line repeated after a later request gets `ERR ID`. The page opens one session for each connection and does not send `HELLO` again after a later request.
 
-The loader does not remember earlier sessions. A `HELLO` line of an older session that arrives late, for example from a queue on the way, therefore opens that session again and drops an unfinished image like any other. The page sees `ERR SESSION` for its next request and starts again with a new session. A checked image stays, and even a late `BOOT` of the older session could start only that one, because it names the hash.
+The loader does not remember earlier sessions. A `HELLO` line of an older session that arrives late, for example from a queue on the way, therefore opens that session again and drops an unfinished image like any other. The page then gets `ERR SESSION` for its next request. It does not open a new session: it treats the answer as a lost connection, and the installation stops. `BOOT` is the one exception. After it the page waits for the installer system, as after a `BOOT` without an answer, and stops only if that does not appear. A checked image stays, and even a late `BOOT` of the older session could start only that one, because it names the hash.
 
-The largest ID is 4294967295. After it every new request of the session gets `ERR ID`, and the page opens a new session. A larger number is not an ID, so such a line is dropped without an answer.
+The largest ID is 4294967295. After it every new request of the session gets `ERR ID`. The page does not open a new session for that either: to it, `ERR ID` is a refused step, and the installation stops. One connection needs far fewer requests than that. A larger number is not an ID, so such a line is dropped without an answer.
 
 ## Commands
 

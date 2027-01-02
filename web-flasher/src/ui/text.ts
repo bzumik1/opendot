@@ -1,3 +1,8 @@
+import { plan } from '../core/plan'
+
+const { vendorId, productId } = plan.usb.installer
+const installer = [vendorId, productId].map((id) => id.toString(16).padStart(4, '0')).join(':')
+
 export const stages = [
   'Check hardware and safety',
   'Connect',
@@ -154,7 +159,7 @@ export const t = {
       serial: 'A running flasher is on USB. If it is your Echo, connect.',
       unknown: 'The browser asks you to choose the device when you connect.',
     },
-    ids: 'U-Boot appears on USB as 18d1:4ee0, the flasher as the serial port 0525:a4a7.',
+    ids: `U-Boot appears on USB as 18d1:4ee0, the flasher as the serial port 0525:a4a7 or ${installer}. In direct mode this browser finds only 0525:a4a7.`,
     gone: 'The Echo is not on USB any more. Check the cable. If a write was running, keep the power on.',
   },
   gate: {

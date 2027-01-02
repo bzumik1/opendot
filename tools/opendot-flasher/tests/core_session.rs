@@ -77,6 +77,29 @@ fn open_at(bench: &Bench, folder: &Path) -> Engine {
 }
 
 #[test]
+fn a_shell_behind_the_port_that_is_not_the_installer_system_gets_no_write() {
+    for known in [true, false] {
+        let bench = Bench::new();
+        let tool = bench.base.join("root/bin/opendot-flash");
+        if !known {
+            let mut text = fs::read_to_string(&tool).unwrap();
+            text.push_str("\nexit 1\n");
+            fs::write(&tool, text).unwrap();
+        }
+        let before = contents(&bench);
+        let engine = bench.engine().unwrap();
+        let linked = link(&engine, LinkKind::Serial);
+        assert_eq!(linked.is_ok(), known);
+        if !known {
+            assert_eq!(code(linked), "E_TOOL");
+            assert_eq!(engine.snapshot().link, LinkKind::None);
+        }
+        assert!(!is_open(&bench));
+        assert!(contents(&bench) == before);
+    }
+}
+
+#[test]
 fn an_open_flash_of_another_echo_is_refused_in_the_installation() {
     let bench = stages().from("attach-1");
     let engine = bench.engine().unwrap();

@@ -17,6 +17,11 @@ spec = importlib.util.spec_from_file_location("usb_ids", TOOL)
 usb_ids = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(usb_ids)
 SHIPPED = json.loads(usb_ids.PLAN.read_text(encoding="utf-8"))
+RULES = (
+    REPO / "tools" / "opendot-flasher" / "70-opendot-flasher.rules",
+    REPO / "tools" / "opendot-ctl" / "src" / "70-opendot.rules",
+)
+BL2 = (0x0E8D, 0x2000)
 
 
 def run(mode, plan):
@@ -37,7 +42,71 @@ def changed(part, name, value):
     return plan
 
 
+def rule_devices(text):
+    found = {}
+    for line in text.splitlines():
+        keys = {"vendor": None, "product": None, "serial": None}
+        rest = []
+        for part in line.split(", "):
+            match = re.fullmatch(r'ATTRS?\{(?:id)?(Vendor|Product|serial)\}=="([^"]*)"', part)
+            if match:
+                keys[match[1].lower()] = match[2]
+            else:
+                rest.append(part)
+        name = "ATTRS" if "ATTRS{" in line else "ATTR"
+        device = (int(keys["vendor"], 16), int(keys["product"], 16), keys["serial"])
+        found.setdefault(device, []).append((name, *rest))
+    return found
+
+
+def access(line):
+    quiet = {'ENV{ID_MM_DEVICE_IGNORE}="1"', 'ENV{ID_MM_PORT_IGNORE}="1"'}
+    return [
+        part
+        for part in line.split(", ")
+        if part not in quiet and not re.fullmatch(r'[A-Z]+(\{\w+\})?=="[^"]*"', part)
+    ]
+
+
+def planned_devices(plan):
+    fastboot, serial = plan["device"]["fastboot"], plan["device"]["serial"]
+    installer = plan["usb"]["installer"]
+    return {
+        (fastboot["vendor"], fastboot["product"], None),
+        (serial["vendor"], serial["product"], None),
+        (installer["vendorId"], installer["productId"], plan["usb"]["serial"]),
+        (*BL2, None),
+    }
+
+
 class UsbIds(unittest.TestCase):
+    def test_udev_rules_follow_the_plan(self):
+        serial = SHIPPED["device"]["serial"]
+        installer = SHIPPED["usb"]["installer"]
+        for path in RULES:
+            with self.subTest(path.name):
+                found = rule_devices(path.read_text(encoding="utf-8"))
+                self.assertEqual(set(found), planned_devices(SHIPPED))
+                old = found[serial["vendor"], serial["product"], None]
+                new = found[installer["vendorId"], installer["productId"], SHIPPED["usb"]["serial"]]
+                self.assertEqual(len(old), 2)
+                self.assertEqual(new, old)
+                for other in (
+                    changed("installer", "productId", 0xBEE2),
+                    changed("serial", None, "ANOTHER"),
+                ):
+                    self.assertNotEqual(set(found), planned_devices(other))
+
+    def test_udev_rules_give_access_only_to_the_user_at_the_computer(self):
+        for path in RULES:
+            for line in path.read_text(encoding="utf-8").splitlines():
+                with self.subTest(path.name, line=line):
+                    self.assertEqual(access(line), ['TAG+="uaccess"'])
+                    self.assertNotRegex(line, r"MODE|OWNER|GROUP|RUN")
+                    for broad in ('MODE="0666"', 'MODE:="0666"', 'GROUP="users"', 'TAG+="other"'):
+                        for separator in (", ", ","):
+                            self.assertNotEqual(access(line + separator + broad), ['TAG+="uaccess"'])
+
     def test_shipped_plan(self):
         self.assertEqual(
             SHIPPED["usb"],
@@ -66,6 +135,7 @@ class UsbIds(unittest.TestCase):
         value = re.compile(r"0x1209|\b1209:000[0-9a-f]\b|\b4617\b", re.IGNORECASE)
         skip = {"node_modules", "target", "out", "dist", "dist-test"}
         knows_test_range = {
+            REPO / "tools/opendot-ctl/src/doctor.rs",
             REPO / "tools/opendot-flasher/src/core/plan.rs",
             REPO / "web-flasher/scripts/check-lib.ts",
             REPO / "web-flasher/test/unit/check-dist.test.ts",
