@@ -1,0 +1,53 @@
+name: diag player tests
+on:
+  push:
+    branches: [t3-jakub-macbook-pro/v1-diag-r9-proxy-pause]
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+jobs:
+  tests:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {name: speaker, features: "--features speaker-output"}
+          - {name: https, features: "--features announce-https,speaker-output"}
+          - {name: all, features: "--all-features"}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: {persist-credentials: false}
+      - run: |
+          rustup toolchain install 1.100.0 --profile minimal --component clippy,rustfmt
+          rustup default 1.100.0
+          cargo fmt --all --check
+          cargo clippy --locked -p opendot-agent ${{ matrix.features }} --all-targets -- -D warnings
+          cargo test --locked -p opendot-agent ${{ matrix.features }} --no-run
+      - run: cargo test --locked -p opendot-agent ${{ matrix.features }} > test.log 2>&1 || { grep -E "FAILED|^test result" test.log; grep -A12 "panicked" test.log | head -150; exit 1; }
+      - run: grep -E "^test result" test.log
+      - if: matrix.name == 'all' && !cancelled()
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends espeak-ng flite sox >/dev/null
+          tools/wake-word-models.sh local/wake-word
+          flite -voice slt -t "okay nabu" -o word.wav
+          sox -R word.wav -r 16000 -c 1 -b 16 -t raw word.pcm gain -n -6 silence 1 0.01 0.5% reverse silence 1 0.01 0.5% reverse
+          export OPENDOT_WAKE_WORD_MODEL=$PWD/local/wake-word/okay_nabu.tflite OPENDOT_WAKE_WORD_SPEECH=$PWD/word.pcm
+          cargo test --locked -p opendot-agent --all-features -- --include-ignored voice wake panel:: http_source:: announce:: 2>&1 | tee again.log | grep -E "FAILED|panicked|^test result"
+      - if: "!cancelled()"
+        name: The announcement tests five times beside busy processes
+        run: |
+          for turn in 1 2 3 4 5; do
+            loops=()
+            for n in $(seq $(nproc)); do (while :; do :; done) & loops+=($!); done
+            code=0
+            cargo test --locked -p opendot-agent ${{ matrix.features }} --bin opendot-agent -- announce:: wav:: > again.log 2>&1 || code=$?
+            kill "${loops[@]}"
+            echo "turn $turn, ${#loops[@]} busy loops: $(grep -E "^test result" again.log)"
+            [ $code = 0 ] || { failed=1; grep FAILED again.log; grep -A12 "panicked" again.log | head -60; }
+          done
+          exit ${failed:-0}
