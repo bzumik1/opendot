@@ -253,6 +253,44 @@ mod tests {
         assert!(line.starts_with("after the last sample, "), "{line}");
     }
 
+    #[test]
+    fn filled_silence_passes_the_ceiling_and_is_silent_at_once_after_a_mute() {
+        let cancel = AtomicBool::new(false);
+        let (mut speaker, handle, output) = flat();
+        output.set_percent(100, "test");
+        speaker.begin(dl2::FORMAT);
+        let loud: Vec<u8> = i16::MAX.to_le_bytes().repeat(2 * 96);
+        let low: Vec<u8> = i16::MIN.to_le_bytes().repeat(2 * 96);
+        let wave = [loud, low].concat();
+        for _ in 0..100 {
+            assert!(speaker.write(&wave, &cancel));
+        }
+        let sound = lock(&handle).played.len();
+        for _ in 0..3 {
+            assert!(speaker.keep(&cancel));
+        }
+        let samples = |from: usize| -> Vec<i16> {
+            lock(&handle).played[from..]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| i16::from_le_bytes(*pair))
+                .collect()
+        };
+        let limit = 32_768.0 * 10f64.powf(-31.0 / 20.0);
+        let filled = samples(sound);
+        assert!(peak(&filled) > limit * 0.3 && peak(&filled) <= limit);
+
+        for _ in 0..10 {
+            assert!(speaker.write(&wave, &cancel));
+        }
+        output.set_muted(true, "test");
+        assert!(speaker.keep(&cancel));
+        let muted = lock(&handle).played.len();
+        assert!(speaker.keep(&cancel) && speaker.write(&wave, &cancel));
+        assert_eq!(peak(&samples(muted)), 0.0);
+    }
+
     fn peak(pcm: &[i16]) -> f64 {
         f64::from(pcm.iter().map(|s| s.unsigned_abs()).max().unwrap())
     }

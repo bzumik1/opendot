@@ -454,6 +454,59 @@ fn speaker_plays_on_after_an_underrun() {
 
 #[test]
 #[ignore = "only in an isolated ARM64 snd-aloop guest"]
+fn speaker_fills_a_silent_source_without_an_underrun() {
+    let fixture = Fixture::new("silence", 67);
+    let mut speaker = fixture.speaker(-12);
+    let capture = record("2");
+    let cancel = AtomicBool::new(false);
+    speaker.begin(dl2::FORMAT);
+    for index in 0..10 {
+        if index == 5 {
+            let silent = Instant::now();
+            while silent.elapsed() < Duration::from_millis(300) {
+                thread::sleep(Duration::from_millis(10));
+                assert!(speaker.keep(&cancel));
+            }
+        }
+        assert!(speaker.write(&square(4_800, 20_000), &cancel), "{index}");
+    }
+    assert_eq!(speaker.restarts(), 0);
+    assert!(speaker.drain(&cancel));
+    assert!(speaker.healthy() && speaker.underruns().is_empty());
+    let result = capture.join().unwrap();
+    assert!(result.status.success());
+    assert_closed();
+    routes_and_volume(0, 0);
+    let scaled = Ceiling::new(-12).unwrap().scale(20_000);
+    let frames = result.stdout.as_chunks::<FRAME>().0;
+    let sounding = frames
+        .iter()
+        .filter(|frame| frame[..] == square(1, scaled)[..])
+        .count();
+    assert!(
+        (47_520..=47_521).contains(&sounding),
+        "{sounding} full frames"
+    );
+    let first = frames
+        .iter()
+        .position(|frame| *frame != [0; FRAME])
+        .unwrap();
+    let last = frames
+        .iter()
+        .rposition(|frame| *frame != [0; FRAME])
+        .unwrap();
+    let silent = frames[first..last]
+        .iter()
+        .filter(|frame| **frame == [0; FRAME])
+        .count();
+    assert!(
+        (20_000..=32_000).contains(&silent),
+        "{silent} silent frames"
+    );
+}
+
+#[test]
+#[ignore = "only in an isolated ARM64 snd-aloop guest"]
 fn speaker_fault_during_the_stream_stops_it_for_good() {
     let fixture = Fixture::new("fault", 67);
     let mut speaker = fixture.speaker(-30);
