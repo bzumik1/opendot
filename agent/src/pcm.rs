@@ -40,6 +40,10 @@ pub trait Sink {
     fn started(&mut self) -> bool {
         true
     }
+    #[cfg(feature = "announce")]
+    fn keep(&mut self, _: &AtomicBool) -> bool {
+        true
+    }
     fn owns_volume(&self) -> bool {
         false
     }
@@ -66,6 +70,10 @@ impl<S: Sink + ?Sized> Sink for Box<S> {
     #[cfg(feature = "announce")]
     fn started(&mut self) -> bool {
         (**self).started()
+    }
+
+    fn keep(&mut self, cancel: &AtomicBool) -> bool {
+        (**self).keep(cancel)
     }
 
     fn healthy(&self) -> bool {
@@ -206,6 +214,11 @@ impl<S: Sink> Sink for Attenuated<S> {
     #[cfg(feature = "announce")]
     fn started(&mut self) -> bool {
         self.sink.started()
+    }
+
+    #[cfg(feature = "announce")]
+    fn keep(&mut self, cancel: &AtomicBool) -> bool {
+        self.sink.keep(cancel)
     }
 
     #[cfg(feature = "announce")]
