@@ -338,7 +338,7 @@
       "E_BUSY": "Ještě běží jiná akce, nebo Echo používá jiný program.",
       "E_LINK": "Spojení s Echem se přerušilo.",
       "E_TIMEOUT": "Echo neodpovědělo včas.",
-      "E_DEVICE": "Ozvalo se jiné Echo, než se čekalo.",
+      "E_DEVICE": "Ozvalo se jiné Echo, než se čekalo, nebo se v něm instalační systém nespustil správně.",
       "E_BL2": "Echo nepřijalo start z tohoto počítače.",
       "E_FASTBOOT": "Echo se nespustilo tak, jak mělo.",
       "E_POWER": "Echo se nezapnulo úplně od začátku.",

@@ -119,3 +119,49 @@ fn a_wrong_flasher_on_the_cable_gets_nothing() {
     assert_eq!(code(go(&engine, Go::Retry)), "E_TOOL");
     assert!(!bench.sent().contains("od1.sh"));
 }
+
+fn log_of_the_installer(change: impl Fn(&str) -> String) {
+    let bench = Bench::new();
+    std::fs::write(bench.base.join("dmesg"), change(INSTALLER_LOG)).unwrap();
+    let engine = bench.engine();
+    assert_eq!(code(confirm(&engine)), "E_DEVICE");
+    assert_eq!(stopped(&engine), ("E_DEVICE".into(), ProblemKind::Help));
+    assert!(!bench.sent().contains(" nand "));
+    bench.nothing_written();
+}
+
+#[test]
+fn a_system_that_would_reset_after_a_time_is_not_used() {
+    log_of_the_installer(|log| log.replace("no deadman", "deadman 600 s"));
+}
+
+#[test]
+fn a_system_that_did_not_open_the_watchdog_is_not_used() {
+    log_of_the_installer(|log| {
+        log.replace(
+            "watchdog open, fed every 5 s",
+            "watchdog not fed from here, the board resets soon",
+        )
+    });
+}
+
+#[test]
+fn a_system_that_does_not_say_that_it_opened_the_watchdog_is_not_used() {
+    log_of_the_installer(|log| log.replace("watchdog open, fed every 5 s", "up"));
+}
+
+#[test]
+fn a_system_that_stopped_feeding_the_watchdog_is_not_used() {
+    log_of_the_installer(|log| format!("{log}watchdog not fed from here, the board resets soon\n"));
+}
+
+#[test]
+fn an_unreadable_answer_about_the_watchdog_is_asked_for_again() {
+    for text in ["busybox grep -c 'watchdog o", "busybox grep -c 'watchdog n"] {
+        let bench = Bench::new();
+        bench.damage(text);
+        let engine = bench.engine();
+        to_backup(&engine);
+        assert_eq!(bench.typed(text), 2);
+    }
+}

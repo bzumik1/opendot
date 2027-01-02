@@ -16,8 +16,9 @@ use opendot_flasher::core::keys::{api_key_file, noise_key, normal_mac};
 use opendot_flasher::core::od1::Tuning;
 use opendot_flasher::core::package::{Build, PACKAGE_FILES, approved_text};
 use opendot_flasher::core::plan::Plan;
-use opendot_flasher::core::plan::Slot;
-use opendot_flasher::core::record::{NO_BUILD, SlotRecord, build_id, record_image};
+pub use opendot_flasher::core::plan::Slot;
+use opendot_flasher::core::record::{NO_BUILD, build_id};
+pub use opendot_flasher::core::record::{SlotRecord, record_image};
 pub use opendot_flasher::core::release::{self, Fetch};
 pub use opendot_flasher::core::simple::journal::SecondState;
 pub use opendot_flasher::core::simple::journal::{self, Journal};
@@ -39,6 +40,10 @@ use std::time::{Duration, Instant};
 pub const VOLUMES: [&str; 7] = [
     "boot_a", "boot_b", "system_a", "system_b", "cache", "uboot_a", "uboot_b",
 ];
+pub const INSTALLER_LOG: &str = "opendot-ramtest: up
+opendot-ramtest: watchdog open, fed every 5 s
+opendot-ramtest: no deadman, the watchdog is fed until a reset
+";
 const DRY: &str = "slot=b act=BOOT fit=ok rec=2 fc=0";
 const PASSWORD: &str = "a long passphrase";
 pub const SSID: &str = "Test Network";
@@ -83,14 +88,7 @@ fn template() -> &'static Path {
         let base = dir.join("device");
         let made = device(&["factory"], &base);
         assert!(made.status.success(), "{:?}", made);
-        let dmesg = base.join("root/bin/dmesg");
-        fs::write(
-            &dmesg,
-            "#!/bin/sh\necho 'no deadman, the watchdog is fed until a reset'\n",
-        )
-        .unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&dmesg, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::write(base.join("dmesg"), INSTALLER_LOG).unwrap();
         base
     })
 }
@@ -951,6 +949,15 @@ impl Bench {
 
     pub fn world(&self) -> MutexGuard<'_, World> {
         self.echo.world.lock().unwrap()
+    }
+
+    pub fn damage(&self, text: &'static str) {
+        self.echo.hw.wire.lock().unwrap().damage = Some(text);
+    }
+
+    pub fn typed(&self, text: &str) -> usize {
+        let wire = self.echo.hw.wire.lock().unwrap();
+        String::from_utf8_lossy(&wire.log).matches(text).count()
     }
 
     pub fn started_normally(&self) {

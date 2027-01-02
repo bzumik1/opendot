@@ -24,6 +24,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 PLAN = HERE.parent / "shared" / "plan.json"
+OFFERED = json.loads((HERE.parent / "shared" / "echo-commands.json").read_text())
 PROMPT = b"~ # "
 LEB = 258048
 PEB = 262144
@@ -643,17 +644,18 @@ class Sim:
         shutil.rmtree(old, ignore_errors=True)
 
 
-NATIVE = '''case $1 in
+NATIVE = f'''case $1 in
+sh) shift; exec /bin/sh "$@" ;;
 usleep) exec sleep 0.05 ;;
 setsid)
 	shift
-	exec python3 -c 'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' "$@"
+	exec "{sys.executable}" -c 'import os, sys; os.setsid(); os.execvp(sys.argv[1], sys.argv[1:])' "$@"
 	;;
 base64)
-	case ${2:-} in
-	-d) exec python3 -c 'import base64, sys; source = open(sys.argv[1], "rb") if sys.argv[1:] else sys.stdin.buffer; sys.stdout.buffer.write(base64.b64decode(source.read()))' ${3:+"$3"} ;;
+	case ${{2:-}} in
+	-d) exec "{sys.executable}" -c 'import base64, sys; source = open(sys.argv[1], "rb") if sys.argv[1:] else sys.stdin.buffer; sys.stdout.buffer.write(base64.b64decode(source.read()))' ${{3:+"$3"}} ;;
 	esac
-	exec python3 -c 'import base64, sys; base64.encode(sys.stdin.buffer, sys.stdout.buffer)'
+	exec "{sys.executable}" -c 'import base64, sys; base64.encode(sys.stdin.buffer, sys.stdout.buffer)'
 	;;
 stty)
 	case $* in *" time 255") exec stty -echo -icanon min 0 time 254 ;; esac
@@ -733,6 +735,13 @@ def make_system(sim):
     (sim.base / "generation").write_text("0")
 
 
+def offer_commands(root, real):
+    for name in set(OFFERED["commands"]) & set(OFFERED["applets"]):
+        found = real or shutil.which(name)
+        if found and not (root / "bin" / name).exists():
+            (root / "bin" / name).symlink_to(found)
+
+
 def publish(sim, plan, script, loader_before, extra=""):
     base, root = sim.base, sim.root
     helper = noise("helper", 1200)
@@ -745,36 +754,41 @@ def publish(sim, plan, script, loader_before, extra=""):
         text = text.replace("node=/dev/", "node=$OD1_ROOT/dev/").replace('[ -c "$node" ]', '[ -f "$node" ]').replace(" -user 0 -group 0", "").replace(" /dev/ubi0_", " $OD1_ROOT/dev/ubi0_")
         (root / "bin/opendot-flash").write_text(text)
     else:
-        wrapper(root / "bin/opendot-flash", f'exec python3 "{Path(__file__).resolve()}" flash "$OD1_ROOT/.." "$@"')
+        wrapper(root / "bin/opendot-flash", f'PATH=$OD1_HOST_PATH exec "{sys.executable}" "{Path(__file__).resolve()}" flash "$OD1_ROOT/.." "$@"')
     (root / "bin/opendot-flash").chmod(0o755)
     (root / "bin/reboot_arg").write_bytes(helper)
     (root / "bin/reboot_arg").chmod(0o755)
     for tool in ("nanddump", "ubiattach", "ubidetach", "ubiupdatevol"):
-        wrapper(root / f"bin/{tool}", f'exec python3 "{Path(__file__).resolve()}" {tool} "$OD1_ROOT/.." "$@"')
+        wrapper(root / f"bin/{tool}", f'PATH=$OD1_HOST_PATH exec "{sys.executable}" "{Path(__file__).resolve()}" {tool} "$OD1_ROOT/.." "$@"')
     real = os.environ.get("OPENDOT_BUSYBOX") or shutil.which("busybox")
     rest = f'exec "{real}" "$@"' if real else NATIVE
     wrapper(
         root / "bin/busybox",
-        f'''case $1 in
+        f'''case " {' '.join(OFFERED["applets"])} " in
+*" $1 "*) ;;
+*) echo "$1: applet not found" >&2; exit 127 ;;
+esac
+case $1 in sh | ash | setsid) ;; *) PATH=$OD1_HOST_PATH ;; esac
+case $1 in
 {extra}dmesg) cat "$OD1_ROOT/../dmesg"; exit ;;
-timeout) echo "timeout: applet not found" >&2; exit 127 ;;
 sync) exit 0 ;;
-reboot) exec python3 "{Path(__file__).resolve()}" power "$OD1_ROOT/.." ;;
+reboot) exec "{sys.executable}" "{Path(__file__).resolve()}" power "$OD1_ROOT/.." ;;
 mount)
 	for last; do :; done
 	rmdir "$last" && exec ln -s "$OD1_ROOT/../userdata" "$last"
 	;;
 umount)
 	[ -L "$2" ] || exit 1
-	[ -e "$2/opendot.before.tar" ] || ! grep -qs '"restored"' "$OD1_ROOT/../faults.json" || python3 "{Path(__file__).resolve()}" cut "$OD1_ROOT/.." restored || exit 1
+	[ -e "$2/opendot.before.tar" ] || ! grep -qs '"restored"' "$OD1_ROOT/../faults.json" || "{sys.executable}" "{Path(__file__).resolve()}" cut "$OD1_ROOT/.." restored || exit 1
 	rm "$2" && exec mkdir "$2"
 	;;
 cat)
-	case $2 in */stage/name) python3 "{Path(__file__).resolve()}" cut "$OD1_ROOT/.." provision || exit 1 ;; esac
+	case $2 in */stage/name) "{sys.executable}" "{Path(__file__).resolve()}" cut "$OD1_ROOT/.." provision || exit 1 ;; esac
 	;;
 esac
 {rest}''',
     )
+    offer_commands(root, real)
     package = base / "package"
     sums = ""
     for slot, version in zip("ab", VERSIONS):
@@ -2220,10 +2234,10 @@ def shell(sim):
         time.sleep(0.01)
     master, slave = pty.openpty()
     environment = {
-        "PATH": f"{sim.root}/bin:{os.environ['PATH']}", "OD1_ROOT": str(sim.root), "PS1": PROMPT.decode(), "TERM": "vt100", "HOME": "/", "LC_ALL": "C",
+        "PATH": f"{sim.root}/bin", "OD1_HOST_PATH": os.environ["PATH"], "OD1_ROOT": str(sim.root), "PS1": PROMPT.decode(), "TERM": "vt100", "HOME": "/", "LC_ALL": "C",
     }
     real = os.environ.get("OPENDOT_BUSYBOX") or shutil.which("busybox")
-    command = [real, "ash", "-i"] if real else [shutil.which("dash") or "sh", "-i", "+m"]
+    command = [real, "ash", "-i"] if real else [shutil.which("dash") or "/bin/sh", "-i", "+m"]
     child = subprocess.Popen(command, stdin=slave, stdout=slave, stderr=slave, env=environment, cwd=sim.root, start_new_session=True, preexec_fn=lambda: __import__("fcntl").ioctl(0, termios.TIOCSCTTY, 0))
     os.close(slave)
     return master, child

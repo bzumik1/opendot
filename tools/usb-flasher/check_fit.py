@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-2.0-or-later
 import argparse
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -19,9 +20,7 @@ require, read, payload = (RAM_FIT[name] for name in ("require", "read", "payload
 FIT_LIMIT, IMAGE_LIMIT = RAM_FIT["LIMIT"], RAM_FIT["MAX_IMAGE"]
 MTD_TOOLS = ("ubiupdatevol", "ubidetach", "ubinfo", "nanddump", "nandwrite", "flash_erase")
 BASE_TOOLS = ("bin/busybox", "usr/sbin/ubiattach", "lib/ld-musl-aarch64.so.1")
-APPLETS = """awk basename cat chmod cmp cp crc32 cut date dd diff dirname dmesg du find grep head hexdump
-hostname kill ls md5sum mkdir mount mv od printf ps readlink rm sed setsid sh sha1sum sha256sum sleep sort
-strings stty sync tail tar tee tr umount uname wc xxd""".split()
+OFFERED = json.loads((HERE.parents[1] / "web-flasher/shared/echo-commands.json").read_text())
 PARTITIONS = 8
 NO_DEADMAN = b'log "no deadman, the watchdog is fed until a reset"\n'
 
@@ -156,8 +155,11 @@ def check(fit_path, build, reboot_arg):
         require(name in files, f"the kernel's initramfs has no {name}")
         elf(name, files[name][1], False)
     busybox = files["bin/busybox"][1]
-    missing = [name for name in APPLETS if b"\0" + name.encode() + b"\0" not in busybox]
+    missing = [name for name in OFFERED["applets"] if b"\0" + name.encode() + b"\0" not in busybox]
     require(not missing, f"BusyBox lacks {missing}")
+    offered = {name.rsplit("/", 1)[1] for name in (*files, *overlay) if name.rpartition("/")[0] in ("bin", "sbin", "usr/sbin")}
+    missing = [name for name in OFFERED["commands"] if name not in offered]
+    require(not missing, f"a shell does not find {missing}")
     report = {name: data for name, (mode, data) in overlay.items() if stat.S_ISREG(mode)}
     report.update({name: files[name][1] for name in BASE_TOOLS})
     return {"Image": image, "flasher.dtb": dtb, "overlay.cpio": archive, "base.cpio": base}, report

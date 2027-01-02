@@ -338,7 +338,7 @@
       "E_BUSY": "Another action is still running, or another program is using the Echo.",
       "E_LINK": "The connection to the Echo was lost.",
       "E_TIMEOUT": "The Echo did not answer in time.",
-      "E_DEVICE": "The Echo that answered is not the expected one.",
+      "E_DEVICE": "The Echo that answered is not the expected one, or its installer system did not start as it should.",
       "E_BL2": "The Echo did not accept the start from this computer.",
       "E_FASTBOOT": "The Echo did not start as expected.",
       "E_POWER": "The Echo did not get a fresh start.",
