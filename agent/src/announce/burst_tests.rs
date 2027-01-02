@@ -1,6 +1,6 @@
 use super::*;
 use crate::{
-    announce::{ALARM_FIRST, Device, MAX_WORKERS, STOPPING, SoftwareSink},
+    announce::{ALARM_FIRST, Device, MAX_WORKERS, STOPPING, SoftwareSink, Task},
     chime,
     http_source::Limits,
     timers::{Heard, Pass},
@@ -9,6 +9,11 @@ use crate::{
 const MESSAGE: usize = 1_920;
 const LONG: i16 = 10_000;
 const BUSY: &str = "busy with earlier announcements";
+const ENDS: [fn(&Player, u64); 3] = [
+    |player, _| player.stop(),
+    |player, _| player.interrupt(),
+    |player, id| player.hush(id),
+];
 
 struct Stuck {
     stage: Stage,
@@ -261,13 +266,7 @@ fn a_replaced_order_has_left_before_the_newest_sounds() {
 
 #[test]
 fn a_stop_drops_the_newest_in_every_phase_and_it_is_told_after_the_output() {
-    type End = fn(&Player, u64);
-    let ends: [End; 3] = [
-        |player, _| player.stop(),
-        |player, _| player.interrupt(),
-        |player, id| player.hush(id),
-    ];
-    for end in ends {
+    for end in ENDS {
         let burst = Burst::new();
         let (id, unanswered) = burst.speak("silent.wav");
         burst
@@ -390,6 +389,76 @@ fn an_alarm_goes_before_the_newest_and_no_message_takes_its_place() {
 }
 
 #[test]
+fn a_due_alarm_with_no_speech_before_it_keeps_its_place_while_both_workers_end() {
+    for end in ENDS {
+        let (burst, _) = Burst::held();
+        let player = &burst.rig.player;
+        let (sender, told) = mpsc::channel();
+        player.listen(Box::new(move |id, heard| {
+            let _ = sender.send((id, heard));
+        }));
+        let (id, _) = burst.speak("1.wav");
+        end(player, id);
+        let due = Instant::now();
+        player.arm(1, Some(Pass { due, held: due }));
+        assert_eq!(burst.announce("2.wav"), Err(ALARM_FIRST.into()));
+        let sound = Sound::Finished(0);
+        let alarm = player.chime(sound, false, false).unwrap();
+        let refused = ticket();
+        let url = burst.shop.url("3.wav");
+        assert_eq!(
+            player.speak(&[&url], Order::now(), refused.completion()),
+            Err(ALARM_FIRST.into())
+        );
+        assert_eq!(refused.played(), Some(false));
+        assert_eq!(burst.workers(), MAX_WORKERS + 1);
+        burst.free();
+        burst.quiet();
+        let takes = burst.rig.booth.takes();
+        assert!(takes.last().unwrap().samples == chime::samples(sound));
+        assert_eq!(takes.len(), 2);
+        assert_eq!(burst.shop.paths(), ["long.wav"]);
+        assert_eq!(
+            told.try_iter().collect::<Vec<_>>(),
+            [(alarm.id, Heard::Begun)]
+        );
+        burst.plays_next(9);
+    }
+}
+
+#[test]
+fn the_newest_still_plays_when_no_due_alarm_would_start_at_once() {
+    let minute = Duration::from_secs(60);
+    for name in ["speech first", "due later", "dismissed", "a free worker"] {
+        let (burst, _) = Burst::held();
+        let player = &burst.rig.player;
+        if name != "a free worker" {
+            burst.speak("1.wav");
+        }
+        if name != "speech first" {
+            player.stop();
+        }
+        let now = Instant::now();
+        let due = if name == "due later" {
+            now + minute
+        } else {
+            now
+        };
+        let held = now + minute;
+        player.arm(1, Some(Pass { due, held }));
+        if name == "dismissed" {
+            player.arm(2, None);
+        }
+        let (_, newest) = burst.speak("2.wav");
+        assert_eq!(burst.workers(), MAX_WORKERS);
+        burst.free();
+        burst.quiet();
+        assert!(burst.whole(2), "{name}");
+        assert_eq!(newest.played(), Some(true), "{name}");
+    }
+}
+
+#[test]
 fn the_newest_follows_an_alarm_that_has_begun_while_all_workers_are_taken() {
     let burst = Burst::new();
     let player = &burst.rig.player;
@@ -402,6 +471,8 @@ fn the_newest_follows_an_alarm_that_has_begun_while_all_workers_are_taken() {
         .collect();
     let refused = player.chime(Sound::Started, false, false).unwrap_err();
     assert_eq!(refused.reason, BUSY);
+    let due = Instant::now();
+    player.arm(1, Some(Pass { due, held: due }));
     player.chime(Sound::Finished(0), false, false).unwrap();
     assert_eq!(told.recv_timeout(Duration::from_secs(20)), Ok(Heard::Begun));
     burst.stuck.store(true, Ordering::SeqCst);
@@ -431,6 +502,74 @@ fn an_order_without_a_worker_left_ends_as_not_played() {
     assert!(player.quiet() && !player.playing());
     burst.plays_next(9);
     assert_eq!(burst.shop.paths(), ["9.wav"]);
+}
+
+#[test]
+fn an_order_whose_thread_cannot_start_leaves_the_waiting_one_to_the_last_worker() {
+    for alone in [false, true] {
+        let burst = if alone { Burst::new() } else { Burst::held().0 };
+        let player = &burst.rig.player;
+        let held = alone.then(|| player.worker(MAX_WORKERS).unwrap());
+        let failed = ticket();
+        let (_, ready) = player
+            .take_over(|job| {
+                let task = Task {
+                    sound: None,
+                    cue: false,
+                    targets: vec![player.admit(&burst.shop.url("1.wav")).unwrap()],
+                    limits: player.limits(),
+                    order: Order::now(),
+                    job,
+                };
+                (task, Some(failed.completion()))
+            })
+            .unwrap();
+        let (worker, work) = ready.unwrap();
+        let (_, newest) = burst.speak("2.wav");
+        assert_eq!(burst.workers(), MAX_WORKERS);
+        drop(held);
+        player.shared.starved.store(true, Ordering::SeqCst);
+        assert_eq!(
+            player.spawn(worker, work),
+            Err("cannot start a thread".into())
+        );
+        player.shared.starved.store(false, Ordering::SeqCst);
+        assert_eq!(failed.played(), Some(false));
+        if alone {
+            assert!(player.quiet() && !player.playing());
+            assert_eq!(burst.rig.activity(), Activity::Idle);
+            assert_eq!(newest.played(), Some(false));
+        } else {
+            assert!(player.playing());
+            assert_eq!(newest.played(), None);
+            burst.free();
+            burst.quiet();
+            assert!(burst.whole(2));
+            assert_eq!(newest.played(), Some(true));
+        }
+        burst.plays_next(9);
+        assert!(!burst.shop.paths().contains(&"1.wav".into()));
+    }
+}
+
+#[test]
+fn only_an_order_that_nobody_stopped_counts_as_dropped() {
+    let (burst, _) = Burst::held();
+    let dropped = || burst.rig.player.shared.lock().drop_next();
+    burst.speak("1.wav");
+    let (_, newest) = burst.speak("2.wav");
+    assert!(dropped());
+    assert!(!dropped());
+    assert_eq!(newest.played(), Some(false));
+    for end in ENDS {
+        let (id, newest) = burst.speak("3.wav");
+        end(&burst.rig.player, id);
+        assert_eq!(newest.played(), None);
+        assert!(!dropped());
+        assert_eq!(newest.played(), Some(false));
+    }
+    burst.free();
+    burst.quiet();
 }
 
 #[test]

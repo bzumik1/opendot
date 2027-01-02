@@ -327,6 +327,20 @@ impl State {
         })
     }
 
+    fn alarm_next(&self, now: Instant) -> bool {
+        self.armed.1.is_some_and(|pass| pass.due <= now)
+            && self
+                .current
+                .as_ref()
+                .is_none_or(|job| job.part == Part::Chime)
+    }
+
+    fn drop_next(&mut self) -> bool {
+        self.next
+            .take()
+            .is_some_and(|(task, _)| !task.job.cancelled())
+    }
+
     fn outranked(&self, began: Instant) -> bool {
         self.armed.1.is_some_and(|pass| {
             let quiet = self
@@ -365,6 +379,8 @@ struct Shared {
     unhealthy: AtomicBool,
     handles: Mutex<Vec<JoinHandle<()>>>,
     listener: OnceLock<Listener>,
+    #[cfg(test)]
+    starved: AtomicBool,
 }
 
 fn reap(handles: &mut Vec<JoinHandle<()>>, shared: &Shared) {
@@ -386,6 +402,15 @@ impl Shared {
             eprintln!("announce: output failed permanently, playback and voice input disabled");
             self.output.fail();
         }
+    }
+
+    fn builder(&self) -> thread::Builder {
+        let builder = thread::Builder::new();
+        #[cfg(test)]
+        if self.starved.load(Ordering::SeqCst) {
+            return builder.stack_size(1 << 60);
+        }
+        builder
     }
 
     fn healthy(&self) -> bool {
@@ -594,6 +619,8 @@ impl Player {
                 listener: OnceLock::new(),
                 unhealthy: AtomicBool::new(false),
                 handles: Mutex::default(),
+                #[cfg(test)]
+                starved: AtomicBool::new(false),
             }),
         }
     }
@@ -643,7 +670,9 @@ impl Player {
     fn spawn(&self, mut worker: Worker, work: Work) -> Result<(), String> {
         let job = work.0.job.clone();
         let mut handles = self.shared.handles();
-        let spawned = thread::Builder::new()
+        let spawned = self
+            .shared
+            .builder()
             .name("announce".into())
             .spawn(move || {
                 let mut next = Some(work);
@@ -714,7 +743,9 @@ impl Player {
         work: impl FnOnce(Job) -> Work,
     ) -> Result<(u64, Option<(Worker, Work)>), String> {
         let mut state = self.shared.lock();
-        if state.guarded(Instant::now()) {
+        let now = Instant::now();
+        let full = self.shared.workers.load(Ordering::SeqCst) >= MAX_WORKERS;
+        if state.guarded(now) || (full && state.alarm_next(now)) {
             return Err(ALARM_FIRST.into());
         }
         if state.closed {
@@ -736,7 +767,7 @@ impl Player {
     }
 
     fn replace_locked(&self, state: &mut State, part: Part) -> (Job, Lost) {
-        if state.next.take().is_some() {
+        if state.drop_next() {
             eprintln!("announce: dropped before it started");
         }
         state.next_id += 1;
