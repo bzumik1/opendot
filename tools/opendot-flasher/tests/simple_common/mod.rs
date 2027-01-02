@@ -821,6 +821,8 @@ impl Disks for Echo {
     }
 }
 
+type KillWhen = Box<dyn Fn(&Journal) -> bool + Send>;
+
 pub struct Bench {
     pub root: PathBuf,
     pub base: PathBuf,
@@ -830,6 +832,7 @@ pub struct Bench {
     pub server: Arc<Server>,
     pub clock: Arc<Fast>,
     pub kill_at: Arc<Mutex<Option<Phase>>>,
+    kill_when: Arc<Mutex<Option<KillWhen>>>,
     pub every: Arc<Mutex<Option<BTreeSet<String>>>>,
     pub unsound: Arc<Mutex<Vec<String>>>,
 }
@@ -942,6 +945,7 @@ impl Bench {
             server,
             clock: Arc::new(Fast::default()),
             kill_at: Arc::new(Mutex::new(None)),
+            kill_when: Arc::new(Mutex::new(None)),
             every: Arc::new(Mutex::new(None)),
             unsound: Arc::new(Mutex::new(Vec::new())),
         }
@@ -966,6 +970,7 @@ impl Bench {
 
     pub fn setup(&self) -> Setup {
         let kill = self.kill_at.clone();
+        let kill_when = self.kill_when.clone();
         let every = self.every.clone();
         let disk = self.echo.disk.clone();
         let unsound = self.unsound.clone();
@@ -998,6 +1003,15 @@ impl Bench {
                         .lock()
                         .unwrap()
                         .push(String::from_utf8_lossy(&saved).into_owned());
+                }
+                if own
+                    && kill_when
+                        .lock()
+                        .unwrap()
+                        .take_if(|when| when(&serde_json::from_slice(&saved).unwrap()))
+                        .is_some()
+                {
+                    panic!("killed in {phase:?}");
                 }
                 let mut kill = kill.lock().unwrap();
                 if own && *kill == Some(phase) {
@@ -1403,6 +1417,10 @@ impl Bench {
             fs::remove_dir_all(&self.session).unwrap();
             fs::rename(at_save, &self.session).unwrap();
         }
+    }
+
+    pub fn kill_when(&self, when: impl Fn(&Journal) -> bool + Send + 'static) {
+        *self.kill_when.lock().unwrap() = Some(Box::new(when));
     }
 
     pub fn kill(&self, phase: Phase) {

@@ -112,6 +112,25 @@ fn a_volume_that_changed_out_of_sight_is_brought_back_again() {
 }
 
 #[test]
+fn a_volume_that_changed_out_of_sight_is_noticed_after_the_program_was_closed() {
+    let bench = Bench::at(Phase::Provision);
+    let engine = asked(&bench);
+    bench.world().blind = true;
+    bench.world().changes = Some((1, "boot_a"));
+    let starts = bench.journal().cold_starts.len();
+    bench.kill_when(move |journal| journal.cold_starts.len() > starts);
+    assert!(go(&engine, Go::Restore { sure: true }).is_err());
+    drop(engine);
+    let state = bench.journal();
+    assert!(state.restore.is_some_and(|back| back.volumes_done) && !state.nand_start);
+    assert_ne!(bench.volume("boot_a"), bench.factory("boot_a"));
+    let engine = bench.engine();
+    follow(&engine).unwrap();
+    restored(&bench, &engine);
+    assert_eq!(bench.journal().later, 1);
+}
+
+#[test]
 fn a_folder_that_cannot_be_removed_ends_in_a_stop_and_not_in_a_loop() {
     let bench = Bench::at(Phase::Provision);
     fs::create_dir(bench.base.join("userdata/opendot")).unwrap();
