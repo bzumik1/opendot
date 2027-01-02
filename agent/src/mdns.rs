@@ -3,7 +3,7 @@ use std::{
     ffi::CStr,
     io::{self, ErrorKind},
     mem,
-    net::{Ipv4Addr, SocketAddr, UdpSocket},
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket},
     os::fd::{AsRawFd, FromRawFd, RawFd},
     ptr, thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -475,6 +475,7 @@ fn bind_shared(listen: SocketAddr) -> io::Result<UdpSocket> {
     set_option(fd, libc::SOL_SOCKET, libc::SO_REUSEADDR, &one)?;
     #[cfg(not(target_os = "linux"))]
     set_option(fd, libc::SOL_SOCKET, libc::SO_REUSEPORT, &one)?;
+    set_option(fd, libc::IPPROTO_IP, libc::IP_PKTINFO, &one)?;
     let mut address: libc::sockaddr_in = unsafe { mem::zeroed() };
     address.sin_family = libc::AF_INET as libc::sa_family_t;
     address.sin_port = listen.port().to_be();
@@ -496,6 +497,39 @@ fn bind_shared(listen: SocketAddr) -> io::Result<UdpSocket> {
         return Err(io::Error::last_os_error());
     }
     Ok(socket)
+}
+
+fn receive_with_destination(
+    socket: &UdpSocket,
+    buffer: &mut [u8],
+) -> io::Result<(usize, SocketAddrV4, Option<Ipv4Addr>)> {
+    let mut source: libc::sockaddr_in = unsafe { mem::zeroed() };
+    let mut control = [0u64; 8];
+    let mut data = libc::iovec {
+        iov_base: buffer.as_mut_ptr().cast(),
+        iov_len: buffer.len(),
+    };
+    let mut message: libc::msghdr = unsafe { mem::zeroed() };
+    message.msg_name = (&raw mut source).cast();
+    message.msg_namelen = mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
+    message.msg_iov = &raw mut data;
+    message.msg_iovlen = 1;
+    message.msg_controllen = mem::size_of_val(&control) as _;
+    message.msg_control = (&raw mut control).cast();
+    let length = unsafe { libc::recvmsg(socket.as_raw_fd(), &raw mut message, 0) };
+    if length < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let header = unsafe { libc::CMSG_FIRSTHDR(&raw const message) };
+    let destination = unsafe { header.as_ref() }
+        .filter(|found| found.cmsg_level == libc::IPPROTO_IP && found.cmsg_type == libc::IP_PKTINFO)
+        .map(|_| unsafe { ptr::read_unaligned(libc::CMSG_DATA(header).cast::<libc::in_pktinfo>()) })
+        .map(|info| Ipv4Addr::from(u32::from_be(info.ipi_addr.s_addr)));
+    let source = SocketAddrV4::new(
+        Ipv4Addr::from(u32::from_be(source.sin_addr.s_addr)),
+        u16::from_be(source.sin_port),
+    );
+    Ok((length as usize, source, destination))
 }
 
 pub type NetworkSource = Box<dyn FnMut() -> Option<Network> + Send>;
@@ -653,7 +687,8 @@ impl Responder {
                 .map_or(TICK, |d| d.due.saturating_duration_since(now).min(TICK))
                 .max(Duration::from_millis(1));
             let _ = self.socket.set_read_timeout(Some(wait));
-            let (len, source) = match self.socket.recv_from(&mut buffer) {
+            let received = receive_with_destination(&self.socket, &mut buffer);
+            let (len, source, destination) = match received {
                 Ok(received) => received,
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
                     continue;
@@ -664,13 +699,14 @@ impl Responder {
                     continue;
                 }
             };
-            let (Some(network), SocketAddr::V4(source)) = (current, source) else {
+            let Some(network) = current else {
                 continue;
             };
-            if !network.contains(*source.ip()) {
+            let near = network.contains(*source.ip());
+            let legacy = source.port() != self.port;
+            if !near && (legacy || destination != Some(GROUP)) {
                 continue;
             }
-            let legacy = source.port() != self.port;
             let Some(query) = parse_query(&buffer[..len], legacy) else {
                 continue;
             };
@@ -678,7 +714,7 @@ impl Responder {
             if answers.is_empty() {
                 continue;
             }
-            if legacy || query.questions.iter().any(|q| q.unicast) {
+            if legacy || near && query.questions.iter().any(|q| q.unicast) {
                 let questions = if legacy { &query.questions[..] } else { &[] };
                 let id = if legacy { query.id } else { 0 };
                 let reply = encode(id, questions, &answers, &additionals, legacy);
@@ -1264,6 +1300,97 @@ mod tests {
         let ask = query(9, &[("opendot-abcdef.local", TYPE_A, CLASS_IN)]);
         client.send_to(&ask, responder_addr).unwrap();
         assert!(receive(&client).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_question_from_another_network_is_answered_only_to_the_group() {
+        let network = Network {
+            address: Ipv4Addr::LOCALHOST,
+            netmask: Ipv4Addr::new(255, 255, 255, 255),
+        };
+        let mut responder = Responder::bind(
+            "0.0.0.0:0".parse().unwrap(),
+            advert(),
+            Box::new(move || Some(network)),
+        )
+        .unwrap();
+        let port = responder.local_addr().unwrap().port();
+        let listener = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let neighbour = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mdns = neighbour.local_addr().unwrap().port();
+        let far = UdpSocket::bind(("127.0.0.2", mdns)).unwrap();
+        let far_legacy = UdpSocket::bind("127.0.0.2:0").unwrap();
+        for socket in [&neighbour, &far, &far_legacy] {
+            let interface = libc::in_addr {
+                s_addr: u32::from(Ipv4Addr::LOCALHOST).to_be(),
+            };
+            set_option(
+                socket.as_raw_fd(),
+                libc::IPPROTO_IP,
+                libc::IP_MULTICAST_IF,
+                &interface,
+            )
+            .unwrap();
+        }
+        let wait = |socket: &UdpSocket, millis| {
+            socket
+                .set_read_timeout(Some(Duration::from_millis(millis)))
+                .unwrap();
+            receive(socket)
+        };
+        responder.group = listener.local_addr().unwrap();
+        responder.port = mdns;
+        responder.gaps = [Duration::from_secs(60); 3];
+        thread::spawn(move || responder.run());
+        assert_eq!(wait(&listener, 5000).unwrap().records.len(), 5);
+
+        let direct = (Ipv4Addr::LOCALHOST, port);
+        let group = (GROUP, port);
+        let every_host = (Ipv4Addr::new(224, 0, 0, 1), port);
+        let multicast = query(5, &[(HOST, 28, CLASS_IN)]);
+        let unicast = query(5, &[(HOST, 28, 0x8001)]);
+        let address = query(5, &[(HOST, TYPE_A, CLASS_IN)]);
+        for question in [&multicast, &unicast] {
+            far.send_to(question, direct).unwrap();
+            far.send_to(question, every_host).unwrap();
+        }
+        for target in [direct, group, every_host] {
+            far_legacy.send_to(&address, target).unwrap();
+        }
+        neighbour.send_to(&unicast, group).unwrap();
+        let reply = wait(&neighbour, 5000).unwrap();
+        assert_eq!((reply.id, reply.records[0].1), (0, TYPE_NSEC));
+        for socket in [&listener, &neighbour, &far, &far_legacy] {
+            assert!(wait(socket, 50).is_none(), "{:?}", socket.local_addr());
+        }
+
+        let started = Instant::now();
+        for _ in 0..50 {
+            far.send_to(&unicast, group).unwrap();
+            far.send_to(&multicast, group).unwrap();
+        }
+        let reply = wait(&listener, 5000).unwrap();
+        assert_eq!((reply.id, reply.records.len()), (0, 1));
+        assert_eq!(reply.records[0].1, TYPE_NSEC);
+        neighbour.send_to(&unicast, direct).unwrap();
+        assert!(wait(&neighbour, 5000).is_some());
+        let mut more = 0;
+        while wait(&listener, 50).is_some() {
+            more += 1;
+        }
+        assert!(more <= started.elapsed().as_secs(), "{more} more answers");
+        for socket in [&neighbour, &far] {
+            assert!(wait(socket, 50).is_none(), "{:?}", socket.local_addr());
+        }
+
+        thread::sleep(RATE_LIMIT.saturating_sub(started.elapsed()));
+        let browse = query(5, &[(SERVICE, TYPE_PTR, 0x8001)]);
+        far.send_to(&browse, group).unwrap();
+        let reply = wait(&listener, 5000).unwrap();
+        assert_eq!((reply.records.len(), reply.additional), (4, 3));
+        assert_eq!(reply.records[0].1, TYPE_PTR);
+        assert!(wait(&far, 50).is_none());
     }
 
     #[test]

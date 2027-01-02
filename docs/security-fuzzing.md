@@ -89,7 +89,7 @@ The inputs are deterministic, the runs are not fully so. A Noise handshake uses 
 | Media player and voice messages | Home Assistant | [output.rs](../agent/src/output.rs), [voice.rs](../agent/src/voice.rs) | one run at a time, 937 audio frames | `output_*`, `voice_*` |
 | Timer events of a voice session | Home Assistant | [voice.rs](../agent/src/voice.rs), [timers.rs](../agent/src/timers.rs) | name and count limits of the timer set | `timer_events` |
 | Time answer | Home Assistant | [session_time.rs](../agent/src/session_time.rs) | 5 s, not before December 2026 | `time_*` |
-| mDNS queries | any host on the LAN | [mdns.rs](../agent/src/mdns.rs) | 256 questions (32 from a port other than 5353), 16 pointers, 255-byte name | `mdns_*` |
+| mDNS queries | any host on the LAN, or on a network whose mDNS a relay passes on | [mdns.rs](../agent/src/mdns.rs) | 256 questions (32 from a port other than 5353), 16 pointers, 255-byte name | `mdns_*` |
 | Media URL, HTTP head, chunked body | Home Assistant and the media server | [http_source.rs](../agent/src/http_source.rs) | 2 KiB URL, 8 KiB head, 256-byte chunk line | `http_*` |
 | HTTPS origin, CA file, certificate dates | the media server; the CA file is local | [https_source.rs](../agent/src/https_source.rs) | 64 KiB file, 16 authorities | `https_*` |
 | WAV header and samples | the media server | [wav.rs](../agent/src/wav.rs) | 64 KiB before the samples | `wav_*` |
