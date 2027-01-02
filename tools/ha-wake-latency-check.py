@@ -20,6 +20,9 @@ chain, voice, api, check, say, LOG = wake.chain, wake.voice, wake.api, wake.chec
 release_spec = importlib.util.spec_from_file_location("ring_release", pathlib.Path(__file__).with_name("ring_release.py"))
 ring_release = importlib.util.module_from_spec(release_spec)
 release_spec.loader.exec_module(ring_release)
+aborts_spec = importlib.util.spec_from_file_location("abort_line", pathlib.Path(__file__).with_name("abort_line.py"))
+aborts = importlib.util.module_from_spec(aborts_spec)
+aborts_spec.loader.exec_module(aborts)
 
 PAUSE = 0.5
 COMMAND = 1.5
@@ -33,6 +36,7 @@ CHIPS = ("lp5036", "is31fl3246")
 MOMENTS = (0, 0.15, 0.6)
 CAUSES = ("stop", "press 0", "pulse 20", "xrun", "gap", "clock", "events", "unplug", None)
 RING = ("panel fail 5 1", "panel take 5")
+SIGNALLING = "the signalling failed"
 READY = "panel: ring ready 12 modules 255 x [0 0 20]"
 FRAMES = 12
 AGAIN = 3
@@ -258,6 +262,28 @@ async def abandoned(bench, run, since=None):
     check(await bench.runs() == run, "no other run started")
 
 
+async def never_asked(bench, run, since):
+    assist = bench.assist
+    spared = lambda: assist.request is None and not assist.stops and not assist.frames
+    ended = lambda: aborts.ended_unasked(LOG, since, run, SIGNALLING)
+    check(ended(), "without a request the signalling ended the run at once")
+    check(spared(), "the client got no request and no audio")
+    assist.answer.set()
+    await assist.client.device_info()
+    await asyncio.sleep(0.3)
+    check(spared(), "the client gets no request and no audio afterwards")
+    check(not bench.ring.scenes(LOG, since), "the ring is not lit")
+    await bench.agent.idle()
+    check(await bench.runs() == run and ended(), "no other run started")
+
+
+async def unsignalled(bench, run, since):
+    if aborts.requested(LOG, since, run):
+        await abandoned(bench, run)
+    else:
+        await never_asked(bench, run, since)
+
+
 async def cancelled(bench, cause, moment):
     say(f"-- {cause or 'lost client'}, {moment} s after the decision, the client has not answered")
     bench.assist.answer.clear()
@@ -285,8 +311,8 @@ async def dark(bench, cause):
     bench.ring.act(cause)
     bench.agent.send(cause)
     since, _, _, _ = await bench.command("paused")
-    await bench.agent.logged("the signalling failed", since)
-    await abandoned(bench, await bench.runs())
+    await bench.agent.logged(SIGNALLING, since)
+    await unsignalled(bench, await bench.runs(), since)
     failure = bench.ring.failure(LOG, begin)
     check(failure is not None, "the ring says that it cannot be written or verified")
     after = failure + 1
