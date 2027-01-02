@@ -10,6 +10,7 @@ use crate::core::bytes::{nonce, sha};
 use crate::core::identify::{Check, IDME_VOLUME, Identity, UNNAMED, contested, identify};
 use crate::core::journal::Manifest;
 use crate::core::plan::Plan;
+use crate::core::record::decode_record;
 use crate::core::store::{Store, copy_file, plain_digest};
 use crate::core::ubi::{UbiMap, check_ubi, choose_ubi, peb_of, read_volume};
 use std::collections::{BTreeMap, BTreeSet};
@@ -364,7 +365,11 @@ impl Core {
         }
         let dump = self.folder(&self.dump_folder())?;
         let map = self.certain_map(&dump)?;
-        let (volumes, list) = self.extract(&dump, &map)?;
+        let (volumes, list, recorded) = self.extract(&dump, &map)?;
+        if recorded {
+            self.new_dump(Some(&dump))?;
+            return Err(self.differs(vec!["opendot".to_owned()]));
+        }
         self.journal.volumes = volumes;
         self.journal.factory_list = Some(sha(&list));
         self.journal.idme_peb =
@@ -377,9 +382,11 @@ impl Core {
         &mut self,
         dump: &Store,
         map: &UbiMap,
-    ) -> Outcome<(BTreeMap<String, String>, Vec<u8>)> {
+    ) -> Outcome<(BTreeMap<String, String>, Vec<u8>, bool)> {
         let plan = self.setup.plan.clone();
         let store = self.store();
+        let leb = plan.limits.leb;
+        let mut records = Vec::with_capacity(2 * leb);
         let manifest = whole_manifest(dump)?;
         let source = ubi_source(&plan, dump, &manifest)?;
         let mut volumes = BTreeMap::new();
@@ -388,7 +395,12 @@ impl Core {
             self.work(Part::Copying, index as u64, SAVED.len() as u64);
             let path = format!("factory/{name}.bin");
             let mut writer = store.create(&path)?;
-            let hash = read_volume(&plan, &source, map, name, &mut |data| writer.write(data))?;
+            let hash = read_volume(&plan, &source, map, name, &mut |data| {
+                if name == "cache" {
+                    records.extend_from_slice(&data[..data.len().min(2 * leb - records.len())]);
+                }
+                writer.write(data)
+            })?;
             writer.close()?;
             let back = store
                 .open(&path)?
@@ -414,7 +426,10 @@ impl Core {
                 "The list of the saved volumes could not be read back from the disk.",
             ));
         }
-        Ok((volumes, list.into_bytes()))
+        let recorded = records
+            .chunks(leb)
+            .any(|copy| decode_record(copy).is_some());
+        Ok((volumes, list.into_bytes(), recorded))
     }
 
     pub(super) fn new_dump(&mut self, current: Option<&Store>) -> Outcome<()> {
@@ -557,7 +572,7 @@ impl Core {
     fn extract_again(&mut self) -> Outcome<()> {
         let dump = self.accepted_dump()?;
         let map = self.certain_map(&dump)?;
-        let (volumes, list) = self.extract(&dump, &map)?;
+        let (volumes, list, _) = self.extract(&dump, &map)?;
         if volumes != self.journal.volumes || self.journal.factory_list != Some(sha(&list)) {
             return Err(broken_backup());
         }

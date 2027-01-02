@@ -165,3 +165,43 @@ fn an_unreadable_answer_about_the_watchdog_is_asked_for_again() {
         assert_eq!(bench.typed(text), 2);
     }
 }
+
+fn earlier_installation(second_copy_only: bool) {
+    let bench = Bench::new();
+    let builds = ["11".repeat(8), "22".repeat(8)];
+    let record = SlotRecord {
+        seq: 1,
+        active: Slot::B,
+        flags: 2,
+        max_fail: 3,
+        build_a: builds[0].clone(),
+        build_b: builds[1].clone(),
+    };
+    let mut image = record_image(&record, bench.plan.limits.leb).unwrap();
+    if second_copy_only {
+        image[..64].fill(0xff);
+    }
+    bench.change_volume("cache", &image);
+    let engine = bench.engine();
+    to_backup(&engine);
+    assert_eq!(code(go(&engine, Go::Backup)), "E_DEVICE");
+    assert_eq!(stopped(&engine), ("E_DEVICE".into(), ProblemKind::Help));
+    assert_eq!(view(&engine).problem.unwrap().checks, ["opendot"]);
+    drop(engine);
+    let engine = bench.engine();
+    assert_eq!(view(&engine).problem.unwrap().checks, ["opendot"]);
+    assert_eq!(bench.journal().phase, Phase::Read);
+    assert!(bench.journal().volumes.is_empty());
+    assert!(!bench.sent().contains("flash attach"));
+    bench.nothing_written();
+}
+
+#[test]
+fn an_echo_with_a_slot_record_is_refused_before_the_second_copy() {
+    earlier_installation(false);
+}
+
+#[test]
+fn one_sound_copy_of_the_slot_record_is_enough() {
+    earlier_installation(true);
+}

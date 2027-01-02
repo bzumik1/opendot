@@ -142,6 +142,13 @@ describe('stops and results', () => {
     expect(stopView(problem('E_DEVICE'))).toMatchObject({ text: 'stopped.codes.E_DEVICE', entry: 'stop' })
   })
 
+  test('the companion says that an earlier installation may have replaced the original software', () => {
+    expect(stopView(problem('E_DEVICE', ['opendot']))).toMatchObject({ text: 'ended.reason.present', action: 'help', entry: 'other' })
+    expect(stopView(problem('E_DEVICE', ['userdata']))).toMatchObject({ text: 'ended.reason.leftover', action: 'help', entry: 'other' })
+    expect(stopView(problem('E_DEVICE', ['userdata', 'misc']))).toMatchObject({ text: 'stopped.differs' })
+    expect(stopView(problem('E_DEVICE', ['userdata']), true)).toMatchObject({ title: 'stopped.back', text: 'stopped.differs' })
+  })
+
   test('an uncertain part of the backup says how to make a new one', () => {
     const view = stopView({ ...problem('E_BACKUP', ['boot_a']), kind: 'retry' })
     expect(view).toEqual({ title: 'stopped.title', text: 'stopped.uncertain.text', next: 'stopped.uncertain.next', action: 'retry', entry: null, light: 'alarm', key: false, cut: false })
