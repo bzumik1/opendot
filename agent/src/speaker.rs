@@ -1357,6 +1357,21 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn the_time_counts_from_the_last_block_and_not_from_the_start() {
+        const PLAYED: u64 = 600;
+        let cancel = AtomicBool::new(false);
+        let (mut speaker, handle) = fixture(-30);
+        speaker.begin(dl2::FORMAT);
+        assert!(speaker.write(&data(500, 7), &cancel));
+        thread::sleep(Duration::from_millis(PLAYED));
+        assert!(speaker.write(&data(500, 7), &cancel));
+        lock(&handle).xruns = 1;
+        assert!(speaker.write(&data(500, 7), &cancel));
+        let silent = after_the_last_block(&speaker.underruns[0], "1 of 8, ", ", playing on");
+        assert!(silent < PLAYED, "{silent}");
+    }
+
+    #[test]
     fn a_stop_or_another_error_is_not_reported_as_an_underrun() {
         let (mut speaker, handle) = fixture(-30);
         let cancel = Arc::new(AtomicBool::new(false));
