@@ -1,0 +1,11 @@
+{
+  "domain": "opendot_test",
+  "name": "OpenDot test speech engines",
+  "codeowners": [],
+  "config_flow": true,
+  "dependencies": ["stt", "tts"],
+  "documentation": "https://github.com/bzumik1/opendot",
+  "iot_class": "calculated",
+  "requirements": [],
+  "version": "0.0.0"
+}
