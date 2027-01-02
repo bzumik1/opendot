@@ -1,0 +1,61 @@
+name: diag read-ahead limit
+on:
+  push:
+    branches: [t3-jakub-macbook-pro/v1-diag-r9-stall]
+permissions:
+  contents: read
+  actions: read
+defaults:
+  run:
+    shell: bash
+env:
+  SETUPS_IMAGE: ghcr.io/home-assistant/home-assistant:2026.12.2@sha256:03c0f60f78b6957be16883a996aca11ba3b8bb9cdde4110e6f926a85cdcb2c6d
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: {persist-credentials: false}
+      - run: |
+          rustup toolchain install 1.100.0 --profile minimal
+          rustup default 1.100.0
+          export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C target-feature=+crt-static" CARGO_TARGET_DIR=/tmp/target
+          mkdir -p out plain
+          while read -r name sha; do
+            git fetch -q --depth 1 https://github.com/${{ github.repository }} "$sha"
+            git worktree add -q "/tmp/src-$name" "$sha"
+            build() { (cd "/tmp/src-$name" && cargo build --locked --target x86_64-unknown-linux-gnu --release -p opendot-agent --all-features 2>&1 | tail -1); cp /tmp/target/x86_64-unknown-linux-gnu/release/opendot-agent "$1/$name"; }
+            build plain
+            python3 tools/r9/lab-agent.py "/tmp/src-$name"
+            git -C "/tmp/src-$name" diff --stat
+            build out
+          done < tools/r9/trees.txt
+          sha256sum out/* plain/*
+          test "$(sha256sum out/* plain/* | cut -d' ' -f1 | sort -u | wc -l)" = "$((2 * $(wc -l < tools/r9/trees.txt)))"
+      - uses: actions/upload-artifact@v4
+        with: {name: agents, path: out, retention-days: 5}
+  lab:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        job: ["losses radio https 5,8,12 3 base,ahead,fixed 7", "losses radio https 16,20 3 base,ahead,fixed 7", "losses radio http 8,12 3 base,ahead,fixed 7", "losses radio http 16,20 3 base,ahead,fixed 7", "losses file http 5,8,12,16 3 base,ahead,fixed 7", "losses file https 5,8,12,16 3 base,ahead,fixed 7", "steer base,fixed 4 5 http", "steer base,fixed 4 5 https"]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@v4
+        with: {name: agents, path: agents}
+      - run: bash tools/r9/prepare.sh ${{ contains(matrix.job, 'hls') && 'hls' || '' }}
+      - run: sudo -E venv/bin/python -u tools/r9/music.py ${{ matrix.job }}
+      - if: always()
+        run: |
+          sudo chmod -R a+rX /tmp/journeys/out; cd /tmp/journeys/out
+          for f in nginx-*.log haproxy.log; do echo "== $f"; grep -ciE "timed out|cD" "$f"; done 2>/dev/null || true
+          for f in *-core.log; do echo "== $f"; grep -vE "aioesphomeapi|ffmpeg_proxy|Ignored unload" "$f" | tail -8 | cut -c1-240 || true; done
+          sudo gzip -9 *.jsonl
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with: {name: "raw-${{ strategy.job-index }}", path: /tmp/journeys/out, retention-days: 3}
