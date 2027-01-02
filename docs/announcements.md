@@ -72,6 +72,7 @@ Command (API thread) → the URL is checked against the approved source → a wo
 - **Software output.** A write returns when the output's clock is within 50 ms of the end of what was written, and the end waits for the last sample. So `PLAYING` lasts as long as the audio, the stream is read at the audio rate and TCP holds the rest at the source.
 - **One at a time.** A new announcement or spoken answer ends the running one (`replaced`) and stop ends it (`stopped`); what was queued at the output is discarded. Plain media is paused meanwhile and continues afterwards.
 - **Several at once.** The newest one plays. While two workers are still busy with older ones, the newest waits without a thread and starts when the last of them has ended. A still newer one or an alarm takes its place (`dropped before it started`); its source is never asked, and an answer or announcement of the voice satellite is reported as not played. Stop and a voice run end a waiting one as they end a running one.
+- **A due alarm goes first.** A new announcement or answer is refused (`the alarm that is due goes first`) while an alarm is due, no other announcement or answer is ahead of it, and both workers are still busy. This can happen in the moment after a stop. It can be sent again as soon as the alarm sounds. With a free worker, or when an announcement or answer is already ahead of the alarm, the newest one is accepted, and the alarm waits for it [as described for timers](timers-alarms.md#known-limit-speech-and-the-alarm).
 - **Reconnection.** The announcement and the level belong to the agent, not to a connection. If Home Assistant disconnects, the announcement plays on as long as its HTTP source does; a new connection gets the current state, volume and mute first. A restarted agent is idle and resumes nothing.
 
 ### Together with Assist
@@ -301,7 +302,7 @@ These are the limits for announcements and answers. Plain media has [its own](me
 | chunk size line | 256 bytes |
 | WAV header before the data chunk | 64 KiB, other chunks are skipped without buffering |
 | memory per announcement | one 4 KiB PCM block, a scaled piece of 5 ms, one 1 KiB read buffer, the cue (15 KiB, shared) |
-| concurrent announcements | at most two worker threads (one ending, one starting) and one order that waits for them; a newer one replaces the waiting one. A due timer or alarm may use a third thread; the other timer sounds are refused as busy and tried again for a while |
+| concurrent announcements | at most two worker threads (one ending, one starting) and one order that waits for them; a newer one replaces the waiting one. None can wait in front of a [due alarm](#the-path). A due timer or alarm may use a third thread; the other timer sounds are refused as busy and tried again for a while |
 | cancellation | checked in 50 ms slices during TCP connection and while reading and every 10 ms while the output waits |
 
 `Content-Length` and `Transfer-Encoding: chunked` together, two different lengths, another transfer coding or a chunk not followed by CRLF end the announcement with an error; a body shorter than its length or a chunked body without its last chunk ends as `stream ended early` after the audio received; a body without length or chunking is read to the close.

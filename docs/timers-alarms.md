@@ -96,6 +96,7 @@ In detail:
 - Each following pass is known to the player ahead of its time, so speech cannot slip in front of it.
 - The melody waits for a live command: one that the agent is starting, streaming or waiting for the end of. It can start while a command is being aborted or cleared away, when the microphone source is gone and a late answer is dropped, and while a failed announcement still waits to be reported. The short cues wait for those too.
 - The melody has one player worker of its own beside the two that speech, cues and media share, so speech that is still ending cannot keep it out.
+- While two workers are still busy and no speech is ahead of the alarm, a new message is refused from the time the pass is due until the melody plays. It would have to wait, and it must not wait in front of the alarm.
 - A chime that Home Assistant sends ahead of a message is real speech and holds the alarm while it sounds. The message behind it is silent again once the chime has ended, and gets about 2 s.
 - The 30 s belong to each pass, not to the timer. New speech cuts the melody of an alarm that has rung for more than 30 s, and the next pass has its own time due and its own 30 s.
 - Muting and unmuting starts a new pass with a new time due. A second timer that ends changes nothing.
