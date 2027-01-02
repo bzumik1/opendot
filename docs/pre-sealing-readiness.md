@@ -125,7 +125,7 @@ On 25 and 26 December 2026 every row of the [matrix](#test-matrix) and the steps
 | Web flasher | 281 unit tests (1 skipped), 18 page tests, 209 device tests (2 skipped) with the real kit. The workflow has no kit and runs 150 of them |
 | Companion | 267 tests (1 ignored), 7 browser tests (2 skipped) |
 | Flasher tools | 75 tests of `transfer.py`, 18 mutation tests |
-| Update package | `test-make-ota-package.sh` and `test-approve-package.sh` pass |
+| Update package | `test-make-ota-package.sh` and `test-approve-package.sh` passed. One of the two pairs of kernel and system was from before the slot write guard. The package scripts now refuse it, so the run cannot be repeated with the same pairs. A [later run](ota-home-assistant.md#package-tests-of-1-january-2027) used two pairs with the guard |
 
 Four limits remain. The labs run in QEMU on synthetic NAND, and no run writes a complete real loader next to a system update. The kernel of the flasher comes from `6d320f7` on purpose (M-12). The NAND lab was stopped by a time limit after 36 phases and continued with the same files. The image builds of `image.yml` with lab options that v1.0 does not have (the observer, Improv, the UL9 ring) did not run.
 

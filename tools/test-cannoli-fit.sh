@@ -232,7 +232,10 @@ if kind == "system":
 else:
     size, variant, sqfs = int(sys.argv[3]), sys.argv[4], open(sys.argv[5], "rb").read()
     head = struct.pack("<IIQQQQQQ", 0, 0, 0, 0x2000000, 0xa, 0, 0, 0)
-    body = head + b"ARMdbase" + bytes(4032) + image(variant, sqfs)
+    marks = b"" if variant == "no-guard" else b"\0opendot_guard\0"
+    if variant == "installer":
+        marks += b"quiet g_serial.idVendor=0x1234\0"
+    body = head + b"ARMdbase" + bytes(4032) + marks + bytes(-len(marks) % 8) + image(variant, sqfs)
     assert len(body) <= size
     open(path, "wb").write(body.ljust(size, b"\0"))
 EOF
@@ -686,6 +689,8 @@ is "the key was read for it" yes "$([ ! -s "$private/openssl.log" ] || echo yes)
 is "the log names the system" "system $(sha "$base/system.sqfs")  $(size "$base/system.sqfs") B" "$(grep '^system [0-9a-f]\{64\} ' "$log")"
 clean
 not_one="slot-policy uboot"
+variant no-guard "a kernel without the slot write guard" "has no slot write guard"
+variant installer "the kernel of the installer system" "the kernel is the installer's"
 variant stock-loader "a development build for the stock loader" "slot-policy stock-loader"
 variant no-manifest "a kernel without a system manifest" "has no system manifest"
 variant unbound "a kernel that was never bound" "not bound to a system"
@@ -802,10 +807,10 @@ clean
 echo "# the package check is not the check at boot"
 
 same=yes
-for f in fit_boot.c opendot_fit.c opendot_fit.h; do
+for f in fit_boot.c opendot_fit.c opendot_fit.h opendot_start.h; do
 	cmp -s "$board/$f" "$sb/cmd/$f" || same="$f differs"
 done
-is "the sandbox was built from the board's fit_boot.c and opendot_fit.c as they are now" yes "$same"
+is "the sandbox was built from the board's fit_boot.c, opendot_fit.c and opendot_start.h as they are now" yes "$same"
 od_check() {
 	sandbox_run "$t/sb.log" 120 "$sb/u-boot" "$sb_prod" "if load hostfs - 48200000 $1; then od_fit_select 48200000 \${filesize}; fi"
 	sandbox_errno SELECT

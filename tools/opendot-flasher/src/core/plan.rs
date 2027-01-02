@@ -265,6 +265,14 @@ pub struct Expected {
     pub cache_open: bool,
 }
 
+impl InstallerUsb {
+    pub fn has_test_numbers(&self) -> bool {
+        [&self.loader, &self.installer]
+            .iter()
+            .any(|id| id.vendor_id == 0x1209 && id.product_id <= 0x0010)
+    }
+}
+
 impl Plan {
     pub fn parse(text: &str) -> Outcome<Plan> {
         let mut plan: Plan =
@@ -423,6 +431,35 @@ mod tests {
                 assert!(!file.is_empty());
             }
         }
+    }
+
+    #[test]
+    fn usb_numbers_of_private_tests_are_not_in_a_release() {
+        let plan = Plan::shipped();
+        assert_eq!(plan.usb.serial, "OPENDOT-INSTALLER");
+        assert_ne!(plan.usb.loader, plan.usb.installer);
+        assert!(plan.release_keys.is_empty() || !plan.usb.has_test_numbers());
+        let installed = (plan.device.serial.vendor, plan.device.serial.product);
+        assert_eq!(installed, (0x0525, 0xa4a7));
+        for id in [&plan.usb.loader, &plan.usb.installer] {
+            assert_ne!((id.vendor_id, id.product_id), installed);
+        }
+        let mut usb = InstallerUsb {
+            serial: plan.usb.serial.clone(),
+            loader: InstallerUsbId {
+                vendor_id: 0x1209,
+                product_id: 0x0001,
+            },
+            installer: InstallerUsbId {
+                vendor_id: 0x1209,
+                product_id: 0xbee1,
+            },
+        };
+        assert!(usb.has_test_numbers());
+        usb.loader.product_id = 0x0011;
+        assert!(!usb.has_test_numbers());
+        usb.installer.product_id = 0x0010;
+        assert!(usb.has_test_numbers());
     }
 
     #[test]

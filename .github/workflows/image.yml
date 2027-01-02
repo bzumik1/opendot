@@ -68,6 +68,8 @@ on:
       - Cargo.toml
       - Cargo.lock
       - tools/build-image.sh
+      - tools/usb-ids.py
+      - web-flasher/shared/plan.json
       - tools/test-agent-image-https.sh
       - tools/agent-notices.py
       - tools/agent-notices-test.py
@@ -149,7 +151,7 @@ jobs:
           image=out/build/images/system-cannoli-base.sqfs
           "$reader" -cat "$image" usr/bin/opendot-agent > "$RUNNER_TEMP/default-agent"
           for observer in 1 0; do
-            OPENDOT_JOBS=$(nproc) OPENDOT_BOOT_OBSERVER=$observer OPENDOT_IMPROV=$observer OPENDOT_UL9_RING=$observer tools/build-image.sh > "$RUNNER_TEMP/rebuild-$observer.log" 2>&1 || {
+            OPENDOT_JOBS=$(nproc) OPENDOT_BOOT_OBSERVER=$observer OPENDOT_IMPROV=$observer OPENDOT_UL9_RING=$observer OPENDOT_INSTALLER_KERNEL=$observer tools/build-image.sh > "$RUNNER_TEMP/rebuild-$observer.log" 2>&1 || {
               tail -80 "$RUNNER_TEMP/rebuild-$observer.log"
               exit 1
             }

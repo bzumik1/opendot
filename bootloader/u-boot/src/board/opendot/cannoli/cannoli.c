@@ -37,6 +37,8 @@
 #include "opendot_ab.h"
 #include "opendot_diag.h"
 #include "opendot_fit.h"
+#include "opendot_ram_image.h"
+#include "opendot_start.h"
 #include "opendot_stamp.h"
 #include "telemetry.h"
 
@@ -51,7 +53,7 @@
 #define OD_BUILD_PROP "opendot,uboot-build"
 #define OD_BOOTCMD "opendot_boot; reset"
 #define OD_STOP_BOOTCMD "reset"
-#define OD_FASTBOOT_BOOTCMD "opendot_fit_addr; bootm ${" OD_FIT_ENV "}"
+#define OD_RAM_BOOTCMD "opendot_fit_addr; bootm ${" OD_FIT_ENV "}"
 
 static struct od_decision od_boot;
 static bool od_boot_ready;
@@ -352,19 +354,20 @@ static int od_load(enum od_slot slot)
 }
 #endif
 
-#if IS_ENABLED(CONFIG_MT8519_EL3_LINUX)
+#if IS_ENABLED(CONFIG_MT8519_EL3_LINUX) && \
+	IS_ENABLED(CONFIG_USB_FUNCTION_FASTBOOT)
 static int do_opendot_fit_addr(struct cmd_tbl *cmdtp, int flag, int argc,
 			       char *const argv[])
 {
-	const ulong addr = CONFIG_FASTBOOT_BUF_ADDR;
+	const ulong addr = OD_RAM_IMAGE_ADDR;
 	const uint8_t *buf;
 	ulong fit;
 
 	if (argc != 1)
 		return CMD_RET_USAGE;
 
-	buf = map_sysmem(addr, CONFIG_FASTBOOT_BUF_SIZE);
-	fit = od_bootimg_fit_addr(buf, addr, CONFIG_FASTBOOT_BUF_SIZE);
+	buf = map_sysmem(addr, OD_RAM_IMAGE_SIZE);
+	fit = od_bootimg_fit_addr(buf, addr, OD_RAM_IMAGE_SIZE);
 	unmap_sysmem(buf);
 
 	return env_set_hex(OD_FIT_ENV, fit) ? CMD_RET_FAILURE : CMD_RET_SUCCESS;
@@ -374,10 +377,42 @@ U_BOOT_CMD(opendot_fit_addr, 1, 0, do_opendot_fit_addr,
 	   "set od_fit to the FIT in the fastboot buffer",
 	   "- the FIT behind a valid Android boot image header, else the buffer itself");
 
-static void od_fastboot_bootcmd(void)
+static void od_ram_bootcmd(void)
 {
-	env_set_hex(OD_FIT_ENV, CONFIG_FASTBOOT_BUF_ADDR);
-	env_set("fastboot_bootcmd", OD_FASTBOOT_BOOTCMD);
+	env_set_hex(OD_FIT_ENV, OD_RAM_IMAGE_ADDR);
+	env_set("fastboot_bootcmd", OD_RAM_BOOTCMD);
+}
+#endif
+
+#if IS_ENABLED(CONFIG_MT8519_RAM_LOADER) && \
+	!IS_ENABLED(CONFIG_USB_FUNCTION_FASTBOOT)
+bool od_ram_bootable(void *ctx, const uint8_t *image, size_t size)
+{
+	uint64_t fit;
+
+	return od_ram_image_fit(image, size, &fit);
+}
+
+int od_ram_start(size_t size)
+{
+	const uint8_t *image;
+	char command[32];
+	uint64_t fit;
+	bool ok;
+
+	if (size > OD_RAM_IMAGE_SIZE)
+		return -EINVAL;
+
+	image = map_sysmem(OD_RAM_IMAGE_ADDR, OD_RAM_IMAGE_SIZE);
+	ok = od_ram_image_fit(image, size, &fit);
+	unmap_sysmem(image);
+	if (!ok)
+		return -ENOEXEC;
+
+	snprintf(command, sizeof(command), "bootm %lx",
+		 (ulong)(OD_RAM_IMAGE_ADDR + fit));
+
+	return run_command(command, 0) ? -EIO : 0;
 }
 #endif
 
@@ -397,37 +432,46 @@ static void od_stop(void)
 
 int board_late_init(void)
 {
-	const bool usb_diag = IS_ENABLED(CONFIG_USB_FUNCTION_FASTBOOT);
+	const bool ram = IS_ENABLED(CONFIG_MT8519_RAM_LOADER);
 	struct od_inputs in = { 0 };
+	enum od_start start;
 	char bootargs[32];
 
-	if (usb_diag)
+	if (ram)
 		od_telemetry_late();
 	else
 		od_stage("late", 'l');
-#if IS_ENABLED(CONFIG_MT8519_EL3_LINUX)
-	od_fastboot_bootcmd();
+#if IS_ENABLED(CONFIG_MT8519_EL3_LINUX) && \
+	IS_ENABLED(CONFIG_USB_FUNCTION_FASTBOOT)
+	od_ram_bootcmd();
 #endif
 
 	in.el = current_el();
 	in.reg = readl((void __iomem *)OD_NONRST_REG2);
 	printf("OpenDot: EL%u NONRST_REG2 0x%08x WDT_STA 0x%08x\n", in.el,
 	       in.reg, readl((void __iomem *)OD_WDT_STA));
-	if (!usb_diag && in.el != 3)
+	start = od_start_mode(ram, IS_ENABLED(CONFIG_USB_FUNCTION_FASTBOOT),
+			      IS_ENABLED(CONFIG_MTD_UBI), in.el);
+	if (start == OD_START_REFUSED) {
+		od_stage("refused", 'z');
+		od_stop();
+		return 0;
+	}
+	if (od_start_reads_inputs(ram, in.el))
 		in.key = od_read_key();
 	printf("OpenDot: key %d\n", in.key);
 
 #if IS_ENABLED(CONFIG_MTD_UBI)
-	if (!usb_diag && in.el != 3 && !od_attach())
+	if (od_start_reads_inputs(ram, in.el) && !od_attach())
 		in.record_valid = od_read_record(&in.record);
 #endif
 
 	od_decide(&in, &od_boot);
 	od_report(&od_boot);
-	if (!usb_diag)
+	if (!ram)
 		od_stage("decide", 'd');
 
-	if (usb_diag || !IS_ENABLED(CONFIG_MTD_UBI))
+	if (start != OD_START_FLASH)
 		return 0;
 
 	if (od_boot.action == OD_ACTION_DIAGNOSTICS) {
@@ -562,8 +606,8 @@ static int od_fdt_chosen(void *blob)
 
 int ft_board_setup(void *blob, struct bd_info *bd)
 {
-	const bool ram_linux = IS_ENABLED(CONFIG_MT8519_EL3_LINUX) &&
-			       IS_ENABLED(OD_DIAG);
+	const bool ram = IS_ENABLED(CONFIG_MT8519_RAM_LOADER);
+	const bool el3_linux = IS_ENABLED(CONFIG_MT8519_EL3_LINUX);
 	int err;
 
 	err = od_fdt_drop(blob, OD_FIT_SHA256_PROP);
@@ -576,7 +620,7 @@ int ft_board_setup(void *blob, struct bd_info *bd)
 	if (err)
 		return err;
 #endif
-	if (!od_boot_ready && !ram_linux)
+	if (!od_start_fixes_dt(ram, el3_linux, od_boot_ready))
 		return 0;
 
 	err = od_enable_watchdog_children(blob);
@@ -588,7 +632,7 @@ int ft_board_setup(void *blob, struct bd_info *bd)
 	if (od_boot_ready)
 		return od_fdt_chosen(blob);
 #if IS_ENABLED(CONFIG_MT8519_EL3_LINUX)
-	if (ram_linux)
+	if (ram)
 		return od_diag_chosen_fixup(blob);
 #endif
 

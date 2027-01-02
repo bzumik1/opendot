@@ -56,7 +56,7 @@ The program contains no BootROM exploit, no secure boot bypass, no vendor downlo
 - fastboot of that U-Boot (`18d1:4ee0`),
 - the serial console of our own flasher (`0525:a4a7`).
 
-The simple installation in the browser expects two programs of our own in place of the last two, a loader in the memory of the Echo (`1209:0001`) and an installer system (`1209:0002`). [They are not in this repository yet](#the-simple-installation-in-the-browser).
+The simple installation in the browser expects two programs of our own in place of the last two, a loader in the memory of the Echo (`1209:0001`) and an installer system (`1209:0002`). This repository has parts of both, but [neither program is finished](#the-simple-installation-in-the-browser).
 
 What is shown and what is not, in the terms of [mainline U-Boot](mainline-uboot.md):
 
@@ -106,7 +106,7 @@ The page goes through the whole installation over Web Serial: first contact, two
 
 What it has not got yet:
 
-- **The programs on the side of the Echo.** The page sends a loader into the memory of the Echo and talks to it and to an installer system. Here only the page, its plan and stand-ins for the tests know these two programs. With what this repository builds, the page cannot finish an installation on a real Echo.
+- **The programs on the side of the Echo.** The page sends a loader into the memory of the Echo and talks to it and to an installer system. This repository has the [protocol part of the loader](web-loader-protocol.md) and the [kernel of the installer system](buildroot.md#the-kernel-of-the-installer-system), but no build makes either program from them yet. The tests use stand-ins. With what this repository builds, the page cannot finish an installation on a real Echo.
 - **Going on after an interruption.** A lost cable, a closed tab or a missed start after the first one ends the installation. Nothing more is sent to the Echo. The last screen says whether the page had reached the part that writes. It counts from the note that the page stores just before the first command that writes, so after a stop at that moment it says that it does not know how much is written. If it had not reached that part, the person can start from the beginning, with a new backup. If it had, this version leads nowhere: the person keeps the cables and the backup file as they are. The note of a written OpenDot is made before its first start. A page that is opened again can therefore only say that OpenDot was written, not whether it runs.
 - **The way back.** The page cannot write the backup back to the Echo yet, and it says so before the first write. Every page compares the text in `INFO.txt` of the backup exactly. A page with the way back has to accept the present text too, or it refuses the files that were saved until then.
 - **A second Echo in the same browser.** The page keeps one note of an installation that wrote to an Echo, also after it was finished. With that note it starts no other installation in the same browser profile.
@@ -119,7 +119,7 @@ What it has not got yet:
 - **One damaged report.** The page does not ask again when a report arrives damaged. It stops, although the installation may be fine.
 - **Stalled download.** The download of a release has no time limit.
 - **Two Echos on one computer.** If the browser knows two connected devices with the same USB number, the page takes one of them and does not stop. The comparison with the backup stops it before it writes to another Echo.
-- **Test numbers for USB.** `1209:0001` and `1209:0002` are numbers for tests. Only a unit test refuses them together with a release key; the build does not.
+- **Test numbers for USB.** `1209:0001` and `1209:0002` are numbers for tests. A unit test and the [build of the page](#before-a-release-key-is-added) refuse them together with a release key.
 - **Setting in advance.** The [file for Chrome](#allow-the-echo-in-chrome-on-a-mac-in-advance) allows only the first port of the Echo. The loader and the installer system need entries of their own, with their final numbers.
 - **Tests with the real programs.** The page was not yet tried together with the real code of the loader, nor while the real installer system writes.
 
@@ -399,6 +399,15 @@ An independent review of the hardware risk, with these results from a bench unit
 7. Three cold starts of slot B, the trial of slot A, the return to B by itself and a later cold start of B; kernel, guard, network address, SSH identity, encrypted API, microphones and speaker limits.
 8. The whole installation with its four plug cycles again, with the program as it is distributed.
 
+**Everything that leaves the bench is built with `OPENDOT_RELEASE=1`**, the image and the page:
+
+```sh
+OPENDOT_RELEASE=1 tools/build-image.sh
+(cd web-flasher && OPENDOT_RELEASE=1 npm run build)
+```
+
+No script and no workflow sets the variable, so it is a step of the person who makes the release. Both builds then stop while `plan.json` holds [numbers for private tests](buildroot.md#the-kernel-of-the-installer-system). Unset means `0`; every value but `0` and `1` is refused, so a typing error cannot pass as a release. The build of the page also stops at these numbers without the variable as soon as `releaseKeys` has a key.
+
 Known gaps. While one of them is listed here, a unit test refuses any key in `releaseKeys`; the change that closes a gap also removes its line. The test reads the [gaps of the installation in the browser](#the-simple-installation-in-the-browser) in the same way. An empty list does not mean that the eight results above are there.
 
 - **Start without USB.** If the Echo gets power and loses it again while its USB cable is not connected, the program cannot tell this from an Echo that was off, and does not read the whole flash again (see "A missed start before the first write"). This can happen at every planned unplugging, also after the first write. So a start of the original software before the first write can stay unnoticed. If BL2, `tee*`, `scp_*` or `mcupm_*` changed in such a start, or `misc` does not clearly start copy A any more, the program still writes everything, and refuses the way back with `E_DEVICE` afterwards. It has no other way on for this Echo.
@@ -523,6 +532,8 @@ The simple installation puts the Wi-Fi profile into the settings of the Echo ove
 ## The plan
 
 [`web-flasher/shared/plan.json`](../web-flasher/shared/plan.json) is the only place that holds the order of the expert mode; the simple installation has an engine of its own in `src/core/simple` of the companion, with the same gates and its own journal. The TypeScript engine (direct mode) and the Rust engine (companion) both read it. A session is one position in that list; only the step at that position can run, and neither engine has a way to skip one. Every request names the position it was made for, so a late click or a second tab cannot run the next step.
+
+`usb` in the same file holds the USB numbers and the serial number text of the RAM loader and the installer system. They are [numbers for private tests](buildroot.md#the-kernel-of-the-installer-system), so a [release build](#before-a-release-key-is-added) of the page stops until they are replaced.
 
 | Steps | What happens | What must hold to go on |
 |---|---|---|

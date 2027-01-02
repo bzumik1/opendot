@@ -26,7 +26,7 @@ Tools for the one USB session of [non-usb-update-plan.md](non-usb-update-plan.md
 
 ## Build and check
 
-The kit needs a finished Buildroot output **without** the slot write guard, and `build.sh` refuses a kernel with it. The image of this repository always has the guard, so the kernel comes from another commit: **`6d320f7`**, the last commit of the flasher branch before it was merged. Its Buildroot files have no guard at all and are the same as in `408cd84`, the commit that earlier texts name. The flasher itself, its scripts and its checks come from the present tree.
+The kit needs a finished Buildroot output **without** the slot write guard, and `build.sh` refuses a kernel with it. The installed kernel of this repository always has the guard, and `build.sh` does not take the [kernel of the installer system](buildroot.md#the-kernel-of-the-installer-system) yet, so the kernel comes from another commit: **`6d320f7`**, the last commit of the flasher branch before it was merged. Its Buildroot files have no guard at all and are the same as in `408cd84`, the commit that earlier texts name. The flasher itself, its scripts and its checks come from the present tree.
 
 ```sh
 git worktree add ../opendot-flasher-kernel 6d320f7

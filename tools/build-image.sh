@@ -20,6 +20,8 @@ satellite=${OPENDOT_SATELLITE-0}
 uboot_updates=${OPENDOT_UBOOT_UPDATES-0}
 writable_data=${OPENDOT_WRITABLE_DATA-0}
 wake_word=${OPENDOT_WAKE_WORD-stock}
+installer_kernel=${OPENDOT_INSTALLER_KERNEL-0}
+release=${OPENDOT_RELEASE-0}
 targets=${*:-all}
 revision=$(git -C "$repo" describe --always --dirty --abbrev=40 --exclude='*' 2> /dev/null || true)
 
@@ -166,6 +168,26 @@ local)
 	;;
 esac
 
+case "$installer_kernel" in
+0 | 1) ;;
+*)
+	echo "OPENDOT_INSTALLER_KERNEL must be 0 or 1" >&2
+	exit 1
+	;;
+esac
+if [ "$installer_kernel" = 1 ] && [ "$stock_loader" = 1 ]; then
+	echo "OPENDOT_INSTALLER_KERNEL requires OpenDot U-Boot, incompatible with OPENDOT_STOCK_LOADER=1" >&2
+	exit 1
+fi
+case "$release" in
+0) ;;
+1) python3 -IB "$repo/tools/usb-ids.py" release ;;
+*)
+	echo "OPENDOT_RELEASE must be 0 or 1" >&2
+	exit 1
+	;;
+esac
+
 set --
 if [ -d "$local_dir" ]; then
 	set -- -v "$(cd "$local_dir" && pwd):/local:ro"
@@ -205,6 +227,7 @@ docker run --rm \
 	-e OPENDOT_UBOOT_UPDATES="$uboot_updates" \
 	-e OPENDOT_WRITABLE_DATA="$writable_data" \
 	-e OPENDOT_WAKE_WORD="$wake_word" \
+	-e OPENDOT_INSTALLER_KERNEL="$installer_kernel" \
 	-e OPENDOT_REVISION="$revision" \
 	"$IMAGE" sh -euc '
 		src=/out/buildroot-$BUILDROOT_VERSION

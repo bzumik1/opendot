@@ -18,6 +18,7 @@
 #include <wdt.h>
 #include <asm/global_data.h>
 #include <asm/io.h>
+#include <asm/system.h>
 #include <linux/bitops.h>
 #include <linux/err.h>
 #include <linux/kernel.h>
@@ -29,7 +30,9 @@
 #include <u-boot/sha256.h>
 
 #include "cannoli.h"
+#include "fit_boot.h"
 #include "opendot_diag.h"
+#include "opendot_start.h"
 #include "telemetry.h"
 
 DECLARE_GLOBAL_DATA_PTR;
@@ -202,6 +205,7 @@ static int od_ubi_ready(void)
 	return rc;
 }
 
+#if IS_ENABLED(CONFIG_USB_FUNCTION_FASTBOOT)
 static struct mtd_info *od_nand_master(unsigned int *parts, bool *ro)
 {
 	struct mtd_info *master = NULL;
@@ -742,6 +746,7 @@ static int od_gv_oem(const char *param, char *out)
 
 	return 0;
 }
+#endif
 
 #if IS_ENABLED(CONFIG_MT8519_EL3_LINUX)
 struct od_ab_chosen {
@@ -752,12 +757,14 @@ struct od_ab_chosen {
 static struct od_ab_chosen od_chosen;
 static char od_ab[OD_FB_SIZE];
 
+#if IS_ENABLED(CONFIG_USB_FUNCTION_FASTBOOT)
 static int od_gv_ab(const char *param, char *out)
 {
 	strlcpy(out, od_ab[0] ? od_ab : "-", OD_FB_SIZE);
 
 	return 0;
 }
+#endif
 
 int od_diag_chosen_fixup(void *blob)
 {
@@ -781,6 +788,7 @@ int od_diag_chosen_fixup(void *blob)
 }
 #endif
 
+#if IS_ENABLED(CONFIG_USB_FUNCTION_FASTBOOT)
 struct od_handler {
 	const char *name;
 	int (*run)(const char *param, char *out);
@@ -923,6 +931,7 @@ static int od_oem_wdt_timeout(const char *arg, char *out)
 
 	return 0;
 }
+#endif
 
 #if IS_ENABLED(CONFIG_MT8519_EL3_LINUX)
 static int od_oem_ab_dryrun(const char *arg, char *out)
@@ -957,6 +966,7 @@ static int od_oem_ab_dryrun(const char *arg, char *out)
 	return 0;
 }
 
+#if IS_ENABLED(CONFIG_USB_FUNCTION_FASTBOOT)
 static int od_oem_ab_chosen(const char *arg, char *out)
 {
 	char slot;
@@ -971,8 +981,26 @@ static int od_oem_ab_chosen(const char *arg, char *out)
 
 	return 0;
 }
+#else
+bool od_diag_dryrun(void *ctx, char *fields, size_t size)
+{
+	char out[OD_FB_SIZE] = "";
+	int rc;
+
+	if (!od_start_dryrun_allowed(IS_ENABLED(CONFIG_MT8519_RAM_LOADER),
+				     current_el()))
+		return false;
+	rc = od_oem_ab_dryrun("", out);
+	od_fit_forget();
+	if (rc)
+		return false;
+
+	return strlcpy(fields, out, size) < size;
+}
+#endif
 #endif
 
+#if IS_ENABLED(CONFIG_USB_FUNCTION_FASTBOOT)
 static const struct od_handler od_oems[] = {
 	{ "nand-probe", od_oem_nand_probe },
 	{ "ubi-attach", od_oem_ubi_attach },
@@ -1004,3 +1032,4 @@ void fastboot_oem_board(char *cmd_parameter, void *data, u32 size,
 	strlcpy(od.oem, out, sizeof(od.oem));
 	od_respond(rc, out, response);
 }
+#endif

@@ -28,6 +28,22 @@ $(LINUX_TARGET_CONFIGURE): | opendot-stage1
 OPENDOT_SLOT_POLICY = $(if $(BR2_PACKAGE_OPENDOT_STAGE1_STOCK_LOADER),stock-loader,uboot)
 OPENDOT_STAGE1_SRC = $(BR2_EXTERNAL_OPENDOT_PATH)/board/cannoli/stage1
 
+OPENDOT_INSTALLER_KERNEL ?= 0
+OPENDOT_INSTALLER_IMAGE = $(BINARIES_DIR)/cannoli-612-installer-Image
+OPENDOT_INSTALLER_LINUX_DIR = $(BUILD_DIR)/opendot-installer-linux
+OPENDOT_INSTALLER_SH = $(BR2_EXTERNAL_OPENDOT_PATH)/board/cannoli/installer-kernel.sh
+
+ifeq ($(OPENDOT_INSTALLER_KERNEL),1)
+define OPENDOT_BUILD_INSTALLER_KERNEL
+	@$(call MESSAGE,"Building the kernel of the installer system")
+	sh $(OPENDOT_INSTALLER_SH) prepare $(LINUX_DIR) $(OPENDOT_INSTALLER_LINUX_DIR)
+	$(LINUX_MAKE_ENV) $(BR2_MAKE) $(LINUX_MAKE_FLAGS) -C $(OPENDOT_INSTALLER_LINUX_DIR) $(LINUX_TARGET_NAME)
+	sh $(OPENDOT_INSTALLER_SH) finish $(LINUX_DIR) $(OPENDOT_INSTALLER_LINUX_DIR) $(OPENDOT_INSTALLER_IMAGE)
+endef
+else ifneq ($(OPENDOT_INSTALLER_KERNEL),0)
+$(error OPENDOT_INSTALLER_KERNEL must be 0 or 1)
+endif
+
 .PHONY: opendot-bind-system opendot-bind-system-show-depends opendot-bind-system-show-info
 opendot-bind-system: rootfs-squashfs $(LINUX_DIR)/.stamp_images_installed
 	sh $(OPENDOT_LINUX_INPUTS) check $(LINUX_DIR) "$(LINUX_KCONFIG_FRAGMENT_FILES)"
@@ -37,6 +53,8 @@ opendot-bind-system: rootfs-squashfs $(LINUX_DIR)/.stamp_images_installed
 		$(OPENDOT_STAGE1_DIR)/root $(BINARIES_DIR)/opendot-stage1.list $(BINARIES_DIR)/system-cannoli-base.manifest
 	$(LINUX_MAKE_ENV) $(BR2_MAKE) $(LINUX_MAKE_FLAGS) -C $(LINUX_DIR) $(LINUX_TARGET_NAME)
 	$(call LINUX_INSTALL_IMAGE,$(BINARIES_DIR))
+	rm -rf $(OPENDOT_INSTALLER_IMAGE) $(OPENDOT_INSTALLER_LINUX_DIR)
+	$(OPENDOT_BUILD_INSTALLER_KERNEL)
 
 opendot-bind-system-show-depends:
 	@echo rootfs-squashfs linux

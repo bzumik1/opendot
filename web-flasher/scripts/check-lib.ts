@@ -3,6 +3,36 @@ import { join, relative } from 'node:path'
 
 export type Target = 'hosted' | 'companion'
 
+export interface ReleasePlan {
+  device: { serial: { vendor: number; product: number } }
+  releaseKeys: string[]
+  usb: Record<'loader' | 'installer', { vendorId: number; productId: number }>
+}
+
+const TEST_VENDOR = 0x1209
+const LAST_TEST_PRODUCT = 0x0010
+const INSTALLED = { vendor: 0x0525, product: 0xa4a7 }
+const PARTS = ['loader', 'installer'] as const
+
+export const releaseSwitch = (value: string | undefined): boolean => {
+  if (value !== undefined && value !== '0' && value !== '1') throw new Error('OPENDOT_RELEASE must be 0 or 1')
+  return value === '1'
+}
+
+export const releaseProblems = (plan: ReleasePlan, release: boolean): string[] => {
+  const problems = PARTS.filter((part) =>
+    [INSTALLED, plan.device.serial].some(
+      (id) => plan.usb[part].vendorId === id.vendor && plan.usb[part].productId === id.product,
+    ),
+  ).map((part) => `the USB numbers of the ${part} are those of the installed system`)
+  if (!release && plan.releaseKeys.length === 0) return problems
+  return problems.concat(
+    PARTS.filter(
+      (part) => plan.usb[part].vendorId === TEST_VENDOR && plan.usb[part].productId <= LAST_TEST_PRODUCT,
+    ).map((part) => `the USB numbers of the ${part} are for private tests and must not be in a release`),
+  )
+}
+
 const TEXT = /\.(?:html?|js|mjs|css|json|svg|txt|webmanifest|xml)$/i
 const NAMESPACES = [
   'http://www.w3.org/2000/svg',

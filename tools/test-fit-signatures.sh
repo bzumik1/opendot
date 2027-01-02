@@ -326,7 +326,7 @@ echo "# sandbox: U-Boot 2026.10 sandbox with fit_boot.c and opendot_fit.c of the
 
 sb=$t/sandbox
 cp -R "$out/work/src/u-boot" "$sb"
-cp "$board/fit_boot.c" "$board/fit_boot.h" "$board/opendot_fit.c" "$board/opendot_fit.h" "$board/telemetry.h" "$sandbox_test" "$sb/cmd/"
+cp "$board/fit_boot.c" "$board/fit_boot.h" "$board/opendot_fit.c" "$board/opendot_fit.h" "$board/opendot_start.h" "$board/telemetry.h" "$sandbox_test" "$sb/cmd/"
 echo 'obj-y += opendot_fit_test.o fit_boot.o opendot_fit.o' >>"$sb/cmd/Makefile"
 python3 -I - "$sb" <<'EOF'
 import sys

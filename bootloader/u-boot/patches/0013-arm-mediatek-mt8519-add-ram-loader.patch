@@ -1,0 +1,21 @@
+diff --git a/arch/arm/mach-mediatek/Kconfig b/arch/arm/mach-mediatek/Kconfig
+index cf157ad..1fa709e 100644
+--- a/arch/arm/mach-mediatek/Kconfig
++++ b/arch/arm/mach-mediatek/Kconfig
+@@ -231,6 +231,16 @@ config MT8519_EL3_LINUX
+ 	  and disable the /psci and /firmware/optee nodes of its device
+ 	  tree. At EL2 or EL1 it does nothing.
+ 
++config MT8519_RAM_LOADER
++	bool "U-Boot that is started from RAM and boots Linux from RAM"
++	depends on TARGET_MT8519
++	help
++	  For a U-Boot that is not started from the flash. The board code
++	  does not read the volume keys or the slot record on its own,
++	  selects no slot and does not start OpenDot from the flash.
++	  Without USB_FUNCTION_FASTBOOT it also refuses to start at an
++	  exception level other than EL3, before it accesses the flash.
++
+ config MTK_BROM_HEADER_INFO
+ 	string
+ 	default "media=nor" if TARGET_MT8518 || TARGET_MT8512 || TARGET_MT7629

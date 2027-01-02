@@ -16,6 +16,7 @@
 
 #include "fit_boot.h"
 #include "opendot_fit.h"
+#include "opendot_start.h"
 #include "telemetry.h"
 
 DECLARE_GLOBAL_DATA_PTR;
@@ -474,6 +475,9 @@ static int do_opendot_boot(struct cmd_tbl *cmdtp, int flag, int argc,
 
 	if (argc != 1)
 		return CMD_RET_USAGE;
+	if (!od_start_boots_slot(IS_ENABLED(CONFIG_MT8519_RAM_LOADER),
+				 IS_ENABLED(CONFIG_USB_FUNCTION_FASTBOOT)))
+		return CMD_RET_FAILURE;
 
 	err = od_fit_boot();
 	printf("OpenDot: kernel not started: %d\n", err);

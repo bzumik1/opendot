@@ -193,12 +193,15 @@ jobs:
           sudo apt-get install -y --no-install-recommends device-tree-compiler shellcheck
       - run: |
           set -e
-          for f in buildroot/board/cannoli/*.sh buildroot/board/cannoli/writable-data/S42opendot-data tools/userdata-guard-qemu/*.sh tools/userdata-guard-qemu/S41zlab tools/userdata-guard-qemu/S99zlab tools/test-check-chosen.sh tools/test-audio.sh tools/speaker-first-test.sh tools/test-dts-warnings.sh tools/test-sensor-patches.sh tools/test-linux-inputs.sh; do
+          for f in buildroot/board/cannoli/*.sh buildroot/board/cannoli/writable-data/S42opendot-data tools/userdata-guard-qemu/*.sh tools/userdata-guard-qemu/S41zlab tools/userdata-guard-qemu/S99zlab tools/test-check-chosen.sh tools/test-audio.sh tools/speaker-first-test.sh tools/test-dts-warnings.sh tools/test-sensor-patches.sh tools/test-linux-inputs.sh tools/test-installer-kernel.sh tools/test-slot-kernel.sh; do
             sh -n "$f"
           done
-          shellcheck -S warning buildroot/board/cannoli/*.sh buildroot/board/cannoli/writable-data/S42opendot-data tools/userdata-guard-qemu/*.sh tools/userdata-guard-qemu/S41zlab tools/userdata-guard-qemu/S99zlab tools/test-check-chosen.sh tools/test-audio.sh tools/speaker-first-test.sh tools/test-dts-warnings.sh tools/test-sensor-patches.sh tools/test-linux-inputs.sh
+          shellcheck -S warning buildroot/board/cannoli/*.sh buildroot/board/cannoli/writable-data/S42opendot-data tools/userdata-guard-qemu/*.sh tools/userdata-guard-qemu/S41zlab tools/userdata-guard-qemu/S99zlab tools/test-check-chosen.sh tools/test-audio.sh tools/speaker-first-test.sh tools/test-dts-warnings.sh tools/test-sensor-patches.sh tools/test-linux-inputs.sh tools/test-installer-kernel.sh tools/test-slot-kernel.sh
           sh tools/test-check-chosen.sh
           sh tools/test-linux-inputs.sh
+          sh tools/test-installer-kernel.sh
+          sh tools/test-slot-kernel.sh
+          python3 -IB tools/test-usb-ids.py
           sh tools/test-audio.sh
           sh tools/test-dts-warnings.sh
           sh tools/test-sensor-patches.sh

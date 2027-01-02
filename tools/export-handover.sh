@@ -32,6 +32,8 @@ EPOCH=1767225600
 . "$repo/tools/sandbox-run.sh"
 . "$repo/tools/load-slot-sandbox.sh"
 
+python3 -I "$repo/tools/check-system-binding.py" "$pair/cannoli-612-Image" "$pair/system-cannoli-base.sqfs" >&2 ||
+	fail "$pair does not hold a kernel for a slot with its system"
 [ -z "$(git -C "$repo" status --porcelain)" ] || fail "the checkout has uncommitted changes"
 t=$out/export-handover
 [ ! -e "$t" ] || fail "$t exists, remove it first"

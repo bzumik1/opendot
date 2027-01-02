@@ -169,11 +169,27 @@ manifest="system-cannoli-base.manifest"
 mkdir /private/tmp
 [ "$(stat -f -c %T /private)" = tmpfs ]
 
+while read -r version kind epoch; do
+	python3 -I /handover/check-system-binding.py "/in/$version/$image" "/in/$version/$system" >&2 || {
+		echo "$version does not hold a kernel for a slot with its system" >&2
+		exit 1
+	}
+done </handover/plan
 echo "fingerprint $(/handover/tools/fit-key.sh fingerprint "/keydir/$NAME.crt")"
 while read -r version kind epoch; do
 	in=/in/$version
 	mkdir "/out/$version"
 	if [ "$kind" = signed ]; then
+		/handover/tools/check-cannoli-fit.sh --signed "$NAME" "$in/cannoli-612.itb" "$in/$image" "$in/$dtb" "$in/$system" \
+			</dev/null >&2 || {
+			echo "the FIT of $version is not one of $NAME with the kernel and the device tree next to it" >&2
+			exit 1
+		}
+		printf 'format 1\nslot-policy uboot\nbytes %s\nsha256 %s\n' "$(stat -c %s "$in/$system")" \
+			"$(sha256sum <"$in/$system" | cut -d' ' -f1)" | cmp -s - "$in/$manifest" || {
+			echo "$version has another manifest" >&2
+			exit 1
+		}
 		for file in ORIGIN "$image" cannoli-612.itb "$dtb" "$manifest" "$system"; do
 			cp "$in/$file" "/out/$version/"
 		done

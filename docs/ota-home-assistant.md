@@ -198,7 +198,7 @@ A refusal ends the job with `device_refused:approval-…` before any transfer, s
 | The expected SHA-256 of its modulus | A separate argument. The operator must know it from somewhere other than the package or the place of the certificate; the script cannot check that |
 | The approver's private key | An argument: an unencrypted PEM file with the mode 400 or 600, not from the package |
 | The approver's expected public key and the sequence | Two arguments. The key must be the one that the devices have pinned |
-| `fit-key.sh`, `check-cannoli-fit.sh`, `check-system-binding.py` and what they need | Read with `git archive` from the commit pinned in `tools/handover-tools.sh` (`f7c1206`), or from the commit in `OPENDOT_TOOLS_COMMIT` (40 lower-case hex digits) that the operator gives for a real build, so a changed working tree has no effect |
+| `fit-key.sh`, `check-cannoli-fit.sh`, `check-system-binding.py` and what they need | Read with `git archive` from the commit pinned in `tools/handover-tools.sh` (`f7c1206`), or from the commit in `OPENDOT_TOOLS_COMMIT` (40 lower-case hex digits) that the operator gives for a real build, so a changed working tree has no effect on these. `check-system-binding.py` of the present tree runs in addition, before them, because the one pinned at `f7c1206` knows neither the slot write guard nor the kernel of the installer system. A change to that file in the working tree does have an effect, so run the script from a clean checkout of a reviewed commit |
 | The commits of the builds | `OPENDOT_BUILD_COMMITS`, full commits separated by spaces; without it, the tools commit. The operator states what he expects; nothing is read from the package for this |
 | `fit_check_sign`, `fdt_add_pubkey` (U-Boot) | A directory; their SHA-256 is pinned in the same file |
 | The container image with `dtc`, OpenSSL and `dumpimage` | Its local ID, pinned in the same file, without a network |
@@ -207,11 +207,12 @@ A refusal ends the job with `device_refused:approval-…` before any transfer, s
 
 1. The certificate has the expected fingerprint and holds an RSA-4096 key with the exponent 65537 (the fingerprint covers only the modulus). `fdt_add_pubkey` puts it into an empty device tree as the only key, with `required = "conf"`.
 2. The package holds exactly the six files of each version, no links, and `SHA256SUMS` lists exactly these. The sums find damage; they are no proof of origin.
-3. U-Boot's `fit_check_sign` verifies every configuration, not only the default one. The exit code is not enough: the output must name that configuration, `sha256,rsa4096` and the key, and report both content hashes (kernel and DTB).
-4. `check-cannoli-fit.sh --signed` compares the FIT with the profile of 15 configurations and their default, which the signature does not cover, and the kernel and DTB with the files of the package. It calls `check-system-binding.py`, which reads the length and SHA-256 of the system from the initramfs inside the signed kernel and compares them with the SquashFS.
-5. The manifest, the lengths, that `ORIGIN` holds exactly one line `commit `, naming one of the commits in `OPENDOT_BUILD_COMMITS`, and that no two versions have the same FIT. The report states the commit of each version.
+3. The kernel of each version is one for a slot and belongs to its system, by `check-system-binding.py` of the present tree: it has the slot write guard and is not the [kernel of the installer system](buildroot.md#the-kernel-of-the-installer-system). A version from before the guard is refused too, also as a signed version that `make-ota-package.sh` would copy.
+4. U-Boot's `fit_check_sign` verifies every configuration, not only the default one. The exit code is not enough: the output must name that configuration, `sha256,rsa4096` and the key, and report both content hashes (kernel and DTB).
+5. `check-cannoli-fit.sh --signed` compares the FIT with the profile of 15 configurations and their default, which the signature does not cover, and the kernel and DTB with the files of the package. It calls `check-system-binding.py`, which reads the length and SHA-256 of the system from the initramfs inside the signed kernel and compares them with the SquashFS.
+6. The manifest, the lengths, that `ORIGIN` holds exactly one line `commit `, naming one of the commits in `OPENDOT_BUILD_COMMITS`, and that no two versions have the same FIT. The report states the commit of each version.
 
-**A package from builds.** `tools/make-ota-package.sh` makes the package from the outputs of `tools/build-image.sh` and signs the FITs with the release key, which is mounted read-only into a container without a network and never copied. A version is either a build directory (`out/build/images`) or a signed version directory of an earlier package, copied unchanged, so that builds in use stay in the list. A build directory without `ORIGIN` needs `OPENDOT_BUILD_COMMIT`. For an encrypted key without `PASS_FILE` the script asks for the passphrase on the terminal, once, without showing it. The passphrase then goes through pipes into the container and to OpenSSL, never to a file, an argument, the environment or a log. That is the way for a release key ([key lifecycle proposal](fit-key-lifecycle.md)); `PASS_FILE` is for tests. Without a terminal and without `PASS_FILE` the script refuses. The key and the output must lie outside any git work tree.
+**A package from builds.** `tools/make-ota-package.sh` makes the package from the outputs of `tools/build-image.sh` and signs the FITs with the release key, which is mounted read-only into a container without a network and never copied. A version is either a build directory (`out/build/images`) or a signed version directory of an earlier package, copied unchanged, so that builds in use stay in the list. Before the copy, `check-cannoli-fit.sh` checks that its FIT holds the kernel and the device tree next to it and signature nodes of this key name, and the manifest must describe the system next to it; the signature itself is checked only at the approval. A build directory without `ORIGIN` needs `OPENDOT_BUILD_COMMIT`. For an encrypted key without `PASS_FILE` the script asks for the passphrase on the terminal, once, without showing it. The passphrase then goes through pipes into the container and to OpenSSL, never to a file, an argument, the environment or a log. That is the way for a release key ([key lifecycle proposal](fit-key-lifecycle.md)); `PASS_FILE` is for tests. Without a terminal and without `PASS_FILE` the script refuses. The key and the output must lie outside any git work tree.
 
 ```
 OPENDOT_TOOLS_COMMIT=$(git rev-parse HEAD) OPENDOT_BUILD_COMMIT=<40 hex of build B> \
@@ -233,7 +234,7 @@ The list and the store appear together under the new name, by one rename, after 
 
 | Real here | Modelled |
 |---|---|
-| Two kernels and two different SquashFS files built by the handover tools of commit `f7c1206`, in FITs signed with a throwaway test key, byte for byte | UBI and NAND: no volume update, erase blocks, bad blocks or wear. A file keeps its length; a UBI volume does not, so a real backend must use the approved length |
+| Two kernels and two different SquashFS files, byte for byte, in FITs signed with a throwaway test key by the handover tools of commit `f7c1206`. That commit is the source of the tools, not of the two builds | UBI and NAND: no volume update, erase blocks, bad blocks or wear. A file keeps its length; a UBI volume does not, so a real backend must use the approved length |
 | Separate controller and device processes, the socket, both streams, `SIGKILL` at exact bytes | The link to an Echo: no Wi-Fi, no authentication or encryption of the transfer. The list of approved builds is signed, and the files are compared with it |
 | SHA-256 and length on sending, receiving and in the readback | The readback comes from the page cache of the host, so it finds wrong writes, not a bad flash |
 | `begin_update`, `mark_installed`, signed statements and confirmations from `bootctl` | U-Boot: a slot loads if its two files match a line of `approved`. The RSA signature is checked before approval, with U-Boot's host tool, and **not** by the controller, the device or a U-Boot on a board |
@@ -434,14 +435,23 @@ tools/ha-ota-check.sh $bin/opendot-ota-controller $bin/opendot-ota-sim $bin/ota-
 
 The host CI runs `tools/test-approval-inputs.sh` with empty files. It checks sequence and fingerprint syntax, key permissions and rejection of package-supplied trust files including symlinks. Valid inputs must reach the missing handover repository check. These tests stop before Docker or signing and leave the output directory empty.
 
-The full package approval test runs separately. The real files need a clone with commit `f7c1206`, the three U-Boot tools, the local image, two pairs of kernel and system exported by that commit (`PAIR_1.0`, `PAIR_1.1`) and the cache of FIT inputs. `OPENDOT_CPU` selects the one CPU to use:
+The full package tests, `tools/test-make-ota-package.sh` and `tools/test-approve-package.sh`, run separately and by hand. No workflow runs them or `tools/make-ota-test-package.sh`, which makes their input. They need:
+
+- two different pairs of kernel and system (`PAIR_1.0`, `PAIR_1.1`) whose kernels have the slot write guard (`873bac40`, 22 December 2026). `make-ota-package.sh` and `approve-package.sh` refuse a kernel from before it;
+- in each pair directory an `ORIGIN` with one line `commit `, a `SHA256SUMS`, and every file that `SHA256SUMS` lists. `make-ota-test-package.sh` requires the commit in `OPENDOT_TOOLS_COMMIT` there, or `f7c1206` without that variable. It compares text and does not prove which source a pair was built from;
+- a clone that holds that commit, the three U-Boot tools, the local image and the cache of FIT inputs.
+
+The two pairs of `bdc99fb0` in the [results of 1 January 2027](#package-tests-of-1-january-2027) are enough for the tests. They are not enough for a release. For a release commit, build two variants with different options, each from an empty output folder. `OPENDOT_CPU` selects the one CPU to use:
 
 ```
+export OPENDOT_TOOLS_COMMIT=COMMIT_OF_BOTH_PAIRS
 tools/make-ota-test-package.sh HANDOVER_REPO UBOOT_TOOLS_DIR FIT_INPUT_CACHE PAIR_1.0 PAIR_1.1 local/two-systems
 tools/test-approve-package.sh local/two-systems HANDOVER_REPO UBOOT_TOOLS_DIR
 tools/make-ota-test-approvals.sh local/two-systems HANDOVER_REPO UBOOT_TOOLS_DIR local/approvals
 tools/ha-ota-check.sh $bin/opendot-ota-controller $bin/opendot-ota-sim $bin/ota-sim-supervisor real local/approvals local/two-systems
 ```
+
+A lab unit that runs a pair from before the guard can get no new approval. Its running build must stay in the list, and a package with that build is refused. This tool gives such a unit no way to an update.
 
 One package is approved with:
 
@@ -491,6 +501,8 @@ Results on the supervisor branch before catalog integration (3ddb06b)
 
 `test-approve-package.sh` on the same day: the good package accepted, an existing output not replaced, the list signed by the approver including its sequence, and 37 packages or inputs refused, none of them leaving an output. Refused were a foreign key, an unsigned FIT, a FIT with the system of the other build in both directions, another kernel beside the FIT, one FIT twice, a changed byte with and without matching sums, a damaged signature of the last configuration only, a changed `default`, five of the six files missing one at a time (not the DTB), a short FIT and system, missing or incomplete sums, a link, an empty package, another commit, a wrong certificate or fingerprint, a certificate from the package, another `fit_check_sign`, a version name that is too long, an approver's key that is not the expected one, of another kind, behind a passphrase, open to others or from the package, and five wrong sequences.
 
+The systems of that day have the sizes of two [recorded builds](fit-signatures.md) from before the slot write guard. If they are those builds, the package scripts refuse their kernels now, and these results cannot be repeated with the same pairs.
+
 The following package tests ran separately on the signed catalog branch (1751d25).
 
 The run `real` on the same day, with that package (two FITs of 11,361,354 B, systems of 6,520,832 B for 1.0 and 6,606,848 B for 1.1): 336 checks passed.
@@ -529,6 +541,42 @@ Home Assistant's own `analytics` and `marketplace` log errors in this container 
 On 21 December 2026 `all`, `real` and `real-rounds` ran once each on `aaea78c`, followed by a serial guest run of the same 75 steps. The [results](ota-rounds.md#ledger-checks-with-static-binaries-on-21-december-2026) are separate from the runs above, use simulated devices and **do not count towards the hardware tests of #21**.
 
 **Blocking calls.** Earlier runs logged warnings about blocking calls in the event loop. All of them named the test script, none the integration, which only uses asyncio sockets. The last one, `scandir` after `PASS`, was the removal of the test's own directory. The test now does its file and process work in threads, prints `PASS` after the directory and the loop are gone, and fails when Home Assistant reports a blocking call. Every scenario reaches the lab through one wrapper that runs its file and process work in a thread and passes its coroutines on, so each call is awaited, and `until` takes a plain or an async condition. The `unclear` scenario had kept the old direct calls, so its first `len(lab.attempts())` failed on an unawaited coroutine. Neither run had one; a `listdir` put into the test's event loop on purpose made it fail.
+
+### Package tests of 1 January 2027
+
+Run by hand on the project's build computer, with the scripts of `38e48214`, throwaway keys in a tmpfs and containers without a network. `OPENDOT_TOOLS_COMMIT` was set to `bdc99fb0b4a435b1b7eb7233796c70132d77b0ec`. `test-make-ota-package.sh` overwrites it with the HEAD of its own checkout, so its tools came from `38e48214`.
+
+| Script | Exit status | Time | Result |
+| --- | ---: | ---: | --- |
+| `make-ota-test-package.sh` | 0 | 20 s | The test package |
+| `test-make-ota-package.sh` | 0 | 40 s | 4 packages made and approved, 37 refusals |
+| `test-approve-package.sh` | 0 | 56 s | 3 accepted states, 37 refusals |
+
+`/dev/shm` was empty before and after each script. `make-ota-package.sh` has since gained the manifest check of a signed version.
+
+A second run on the same day used a clean checkout of `4cd588e7`, which has this check, and a new test package from the same two pairs. `OPENDOT_TOOLS_COMMIT` was set to the same value. The tools of `test-make-ota-package.sh` came from `4cd588e7`.
+
+| Script | Exit status | Time | Result |
+| --- | ---: | ---: | --- |
+| `make-ota-test-package.sh` | 0 | 20 s | A new test package |
+| `test-make-ota-package.sh` | 0 | 45 s | 4 packages made and approved, 38 refusals |
+| `test-approve-package.sh` | 0 | 49 s | 3 accepted states, 37 refusals |
+
+`/dev/shm` was again empty before and after each script. In a temporary copy of `4cd588e7` without the manifest check, `test-make-ota-package.sh` failed with exit status 1: `a signed version with the manifest of another build: it was accepted`.
+
+Both pairs are builds of `bdc99fb0`. Each `ORIGIN` was written by hand for the first run.
+
+| File | 1.0, SHA-256 | 1.1, SHA-256 |
+| --- | --- | --- |
+| `cannoli-612-Image` | `97ef5a95510ec0da6efd3317c4a5a289d3403db8e40b271a3d32a2a1dc4ab7e3` (11,382,792 B) | `468271bd0382a31b8f2bac229adfaf41b1e4b144ce8c8603b8bf1bd02fa67ed9` (11,317,256 B) |
+| `system-cannoli-base.sqfs` | `ab2b8876cf80308531831216f37c9a530db1889eb620a5854a79e577075b4955` (8,073,216 B) | `83c8bbfe817b70fb3783c4ee0c79f328f2a83a20e5fe02295ee65020bbb52dde` (8,073,216 B) |
+| `system-cannoli-base.manifest` | `9ed0c086c7e4a31bef32fba2ae45c689d69d17d576c3ac78ebc316ef52c51011` | `d9fbc7b35ce6c059f493a78d8ae6b5d1d8f88077e44ff3cb84cca5dc1dda55dc` |
+| `mt8519-amazon-cannoli-ro.dtb` | `1737f7d832d74c4ae5b36549cf95d61a985962a1de8b81c4e3a7ce161d3ac117` | the same |
+| `mt8519-amazon-cannoli-ram.dtb` | `839225848c06c6525a0b6f6b3c170fd2870a6469a363aba00057056d9aa16e5a` | the same |
+
+**The two pairs differ by accident.** The second was built again in an output folder that had been used before. They are enough for these tests, which need two different pairs with the slot write guard. They are no evidence for a release: for a release commit, build two variants with different options, each from an empty output folder, and repeat the three scripts with them.
+
+An earlier run on 26 December 2026, on `bdc99fb0`, had the same counts as the run on `38e48214`. One of its two pairs was a build of 19 December, from before the slot write guard. `check-system-binding.py` refuses that kernel now, so the run cannot be repeated with it.
 
 ## Remaining limitations
 

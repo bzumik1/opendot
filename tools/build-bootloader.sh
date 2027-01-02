@@ -120,6 +120,26 @@ cc -std=c11 -O2 -Wall -Wextra -Werror -I "$bl/src/board/opendot/cannoli" \
 	-o "$work/test_opendot_stamp" "$bl/tests/test_opendot_stamp.c" \
 	"$bl/src/board/opendot/cannoli/opendot_stamp.c"
 "$work/test_opendot_stamp"
+cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+	-fno-sanitize-recover=all -I "$bl/src/board/opendot/cannoli" \
+	-o "$work/test_opendot_ol1" "$bl/tests/test_opendot_ol1.c" \
+	"$bl/src/board/opendot/cannoli/opendot_ol1.c" \
+	"$bl/src/board/opendot/cannoli/opendot_ram_image.c" \
+	"$bl/src/board/opendot/cannoli/opendot_diag.c" \
+	"$bl/src/board/opendot/cannoli/opendot_ab.c"
+"$work/test_opendot_ol1"
+cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+	-fno-sanitize-recover=all -I "$bl/src/board/opendot/cannoli" \
+	-o "$work/test_opendot_ram_image" "$bl/tests/test_opendot_ram_image.c" \
+	"$bl/src/board/opendot/cannoli/opendot_ram_image.c" \
+	"$bl/src/board/opendot/cannoli/opendot_diag.c" \
+	"$bl/src/board/opendot/cannoli/opendot_ab.c"
+"$work/test_opendot_ram_image"
+cc -std=c11 -O1 -g -Wall -Wextra -Werror -fsanitize=address,undefined \
+	-fno-sanitize-recover=all -I "$bl/src/board/opendot/cannoli" \
+	-o "$work/test_opendot_start" "$bl/tests/test_opendot_start.c"
+"$work/test_opendot_start"
+sh "$bl/tests/test_board_makefile.sh"
 
 board="$bl/src/board/opendot/cannoli"
 {
@@ -129,6 +149,12 @@ board="$bl/src/board/opendot/cannoli"
 cc -std=c11 -O2 -Wall -Wextra -Werror -I "$board" -I "$work" \
 	-o "$work/test_opendot_key" "$bl/tests/test_opendot_key.c" "$board/opendot_ab.c"
 "$work/test_opendot_key"
+sed -n '/^bool od_ram_bootable(/,/^}/p; /^int od_ram_start(/,/^}/p' "$board/cannoli.c" > "$work/ram_start.inc"
+cc -std=c11 -O1 -g -Wall -Wextra -Wno-unused-parameter -Werror -fsanitize=address,undefined \
+	-fno-sanitize-recover=all -I "$board" -I "$work" \
+	-o "$work/test_opendot_ram_start" "$bl/tests/test_opendot_ram_start.c" \
+	"$board/opendot_ram_image.c" "$board/opendot_diag.c" "$board/opendot_ab.c"
+"$work/test_opendot_ram_start"
 
 step "fetch U-Boot $UBOOT_TAG"
 "$repo/tools/fetch-pinned-source.sh" "$out/sources" "$work/src/u-boot" "$uboot_git" \
@@ -352,7 +378,7 @@ gate_main() {
 	for line in 'CONFIG_BOOTDELAY=-2' 'CONFIG_AUTOBOOT_KEYED=y' '# CONFIG_AUTOBOOT_KEYED_CTRLC is not set' 'CONFIG_AUTOBOOT_STOP_STR=""' 'CONFIG_AUTOBOOT_DELAY_STR=""' 'CONFIG_SYS_BOOTM_LEN=0x8000000' 'CONFIG_SYS_BOOT_RAMDISK_HIGH=y' '# CONFIG_PANIC_HANG is not set'; do
 		grep -qxF "$line" "$ub/.config" || fail "$ub: missing '$line'"
 	done
-	bad=$(grep -E '^CONFIG_(CMD_I2C|USB_FUNCTION_FASTBOOT|FASTBOOT_OEM_BOARD|AUTOBOOT_KEYED_CTRLC|AUTOBOOT_ENCRYPTION|AUTOBOOT_MENU_SHOW|USE_BOOTCOMMAND)=' "$ub/.config" || true)
+	bad=$(grep -E '^CONFIG_(MT8519_RAM_LOADER|CMD_I2C|USB_FUNCTION_FASTBOOT|FASTBOOT_OEM_BOARD|AUTOBOOT_KEYED_CTRLC|AUTOBOOT_ENCRYPTION|AUTOBOOT_MENU_SHOW|USE_BOOTCOMMAND)=' "$ub/.config" || true)
 	[ -z "$bad" ] || fail "$ub: forbidden options: $bad"
 	fdtget -l "$ub/u-boot.dtb" / >"$work/root-main.txt" || fail "$ub: cannot list the control DTB root"
 	! grep -qx signature "$work/root-main.txt" || fail "$ub: control DTB has a /signature node"
@@ -374,7 +400,7 @@ gate_phase1() {
 	bad=$(grep -E '^CONFIG_(MTK_SPI_NAND|MTD_UBI|DM_I2C|SYS_I2C_MTK|FASTBOOT_FLASH|FASTBOOT_OEM_RUN|FASTBOOT_UUU_SUPPORT)=y' "$ub/.config" || true)
 	[ -z "$bad" ] || fail "$ub: forbidden options: $bad"
 	grep -qx '# CONFIG_FASTBOOT_FLASH is not set' "$ub/.config" || fail "$ub: FASTBOOT_FLASH is not explicitly off"
-	for s in USB_FUNCTION_FASTBOOT CMD_FASTBOOT USB_MTU3_GADGET PHY_MTK_TPHY MT8519_POWER_DOMAIN; do
+	for s in MT8519_RAM_LOADER USB_FUNCTION_FASTBOOT CMD_FASTBOOT USB_MTU3_GADGET PHY_MTK_TPHY MT8519_POWER_DOMAIN; do
 		grep -qx "CONFIG_$s=y" "$ub/.config" || fail "$ub: CONFIG_$s is not y"
 	done
 	"${cross}nm" "$ub/u-boot" | awk '{ print $3 }' >"$work/nm-phase1.txt"
@@ -395,7 +421,7 @@ gate_phase2() {
 	for line in '# CONFIG_FASTBOOT_FLASH is not set' 'CONFIG_BOOTDELAY=-2' 'CONFIG_AUTOBOOT_KEYED=y' '# CONFIG_AUTOBOOT_KEYED_CTRLC is not set'; do
 		grep -qxF "$line" "$ub/.config" || fail "$ub: missing '$line'"
 	done
-	for s in USB_FUNCTION_FASTBOOT CMD_FASTBOOT USB_MTU3_GADGET PHY_MTK_TPHY MT8519_POWER_DOMAIN FASTBOOT_OEM_BOARD MTK_SPI_NAND MTD_UBI SHA256 DM_I2C SYS_I2C_MTK CONSOLE_RECORD; do
+	for s in MT8519_RAM_LOADER USB_FUNCTION_FASTBOOT CMD_FASTBOOT USB_MTU3_GADGET PHY_MTK_TPHY MT8519_POWER_DOMAIN FASTBOOT_OEM_BOARD MTK_SPI_NAND MTD_UBI SHA256 DM_I2C SYS_I2C_MTK CONSOLE_RECORD; do
 		grep -qx "CONFIG_$s=y" "$ub/.config" || fail "$ub: CONFIG_$s is not y"
 	done
 	"${cross}nm" "$ub/u-boot" | awk '{ print $3 }' >"$work/nm-phase2.txt"
