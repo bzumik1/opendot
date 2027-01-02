@@ -61,6 +61,23 @@ fn a_file_goes_on_at_the_sample_where_the_source_went_silent() {
 }
 
 #[test]
+fn a_file_plays_on_while_a_silent_source_is_asked_again() {
+    let source = ramp(RATE * 3 / 2);
+    let whole = source.clone();
+    let shop = once_silent(RATE, source.clone(), move |_, stream| file(stream, &whole));
+    let rig = Rig::paced(&shop, patient());
+    rig.play(&shop.url("a.wav"));
+    rig.wait("the second request", |_| shop.paths().len() == 2);
+    assert!(rig.booth.count() < RATE);
+    rig.idle();
+    let takes = rig.booth.takes();
+    assert_eq!(takes.len(), 2);
+    let silent = takes[1].begun - takes[0].last;
+    assert!(silent < Duration::from_millis(200), "{silent:?}");
+    same_but_for_the_fade(&rig.booth.samples(), &source, RATE);
+}
+
+#[test]
 fn the_output_is_released_while_the_source_is_away() {
     let shop = once_silent(PART, ramp(PART), |_, stream| silence(stream));
     let rig = Rig::paced(&shop, patient());
@@ -541,6 +558,230 @@ fn a_cut_connection_is_not_asked_again() {
     assert_eq!(shop.paths(), ["a.wav"]);
 }
 
+const LONG: usize = 1_200 * 1024;
+const SHORT_REST: Duration = Duration::from_millis(400);
+
+fn resting() -> Pace {
+    Pace {
+        rested: SHORT_REST,
+        ..patient()
+    }
+}
+
+fn cut_after(stream: &mut TcpStream, sound: &[u8]) {
+    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 99999999\r\n\r\n");
+    let _ = stream.write_all(&header(96_000, 2, None));
+    let _ = stream.write_all(sound);
+}
+
+fn whole_file(stream: &mut TcpStream, sound: &[u8]) {
+    let _ = stream.write_all(b"HTTP/1.1 200 OK\r\n\r\n");
+    let _ = stream.write_all(&header(96_000, 2, None));
+    let _ = stream.write_all(sound);
+}
+
+fn cut_once_at(place: usize, whole: &[i16]) -> Shop {
+    let whole = bytes(whole);
+    let asked = AtomicUsize::new(0);
+    Shop::new(
+        move |_, mut stream| match asked.fetch_add(1, Ordering::SeqCst) {
+            0 => cut_after(&mut stream, &whole[..place]),
+            _ => whole_file(&mut stream, &whole),
+        },
+    )
+}
+
+struct Listened {
+    sound: Vec<u8>,
+    gaps: usize,
+    last: Event,
+}
+
+fn listen_with_a_rest(shop: &Shop, rest: Duration, repeatable: bool) -> Listened {
+    let rig = Rig::paced(shop, resting());
+    let url = shop.url("a.wav");
+    let mut entry = rig.player.admit_media(&url, Order::now()).unwrap();
+    entry.repeatable = repeatable;
+    let feed = Feed::start(&entry, &rig.player.desk, &rig.player.shared).unwrap();
+    let mut heard = Listened {
+        sound: Vec::new(),
+        gaps: 0,
+        last: Event::Gap,
+    };
+    let mut rest = Some(rest);
+    loop {
+        match feed.next(Duration::from_secs(5)).unwrap() {
+            Event::Block(block) => {
+                heard.sound.extend(block);
+                if let Some(rest) = rest.take() {
+                    thread::sleep(rest);
+                }
+            }
+            Event::Gap => heard.gaps += 1,
+            last @ (Event::End | Event::Failed(_)) => {
+                heard.last = last;
+                return heard;
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn a_file_whose_connection_was_cut_during_a_rest_goes_on_at_the_next_sample() {
+    let whole = ramp(LONG);
+    let shop = cut_once_at(LONG, &whole);
+    let heard = listen_with_a_rest(&shop, SHORT_REST * 2, true);
+    assert!(
+        heard.sound == bytes(&whole),
+        "samples were lost or repeated"
+    );
+    assert_eq!(heard.gaps, 1);
+    assert!(matches!(heard.last, Event::End));
+    assert_eq!(shop.paths(), ["a.wav"; 2]);
+}
+
+#[test]
+fn a_cut_after_a_short_rest_or_of_music_assistant_ends_the_item() {
+    for (rest, repeatable) in [(SHORT_REST / 4, true), (SHORT_REST * 2, false)] {
+        let whole = ramp(LONG);
+        let shop = cut_once_at(LONG, &whole);
+        let heard = listen_with_a_rest(&shop, rest, repeatable);
+        assert!(heard.sound == bytes(&whole)[..LONG]);
+        assert!(matches!(heard.last, Event::Failed(_)));
+        assert_eq!(shop.paths(), ["a.wav"], "{rest:?}");
+    }
+}
+
+#[test]
+fn a_file_that_really_ends_early_is_asked_for_once_after_a_rest() {
+    let sound = bytes(&ramp(LONG / 2));
+    let sent = sound.clone();
+    let shop = Shop::new(move |_, mut stream| cut_after(&mut stream, &sent));
+    let heard = listen_with_a_rest(&shop, SHORT_REST * 2, true);
+    assert!(heard.sound == sound);
+    assert!(matches!(heard.last, Event::Failed(_)));
+    assert_eq!(shop.paths(), ["a.wav"; 2]);
+}
+
+#[test]
+fn a_server_that_cuts_again_without_a_rest_ends_the_item() {
+    let whole = bytes(&ramp(LONG));
+    let sent = whole.clone();
+    let asked = AtomicUsize::new(0);
+    let shop = Shop::new(move |_, mut stream| {
+        let more = asked.fetch_add(1, Ordering::SeqCst) * 9_600;
+        cut_after(&mut stream, &sent[..LONG + more]);
+    });
+    let heard = listen_with_a_rest(&shop, SHORT_REST * 2, true);
+    assert!(heard.sound == whole[..LONG + 9_600]);
+    assert!(matches!(heard.last, Event::Failed(_)));
+    assert_eq!(shop.paths(), ["a.wav"; 2]);
+}
+
+fn goes_on_after(quiet: impl Fn(&Rig), again: impl Fn(&Rig)) {
+    let whole = ramp(LONG / 2 + RATE * 2);
+    let shop = cut_once_at(LONG, &whole);
+    let rig = Rig::paced(&shop, resting());
+    rig.play(&shop.url("a.wav"));
+    rig.sounds(FADE_IN);
+    quiet(&rig);
+    rig.silent(SHORT_REST * 3 / 2);
+    again(&rig);
+    rig.wait("the cut", |rig| rig.booth.count() >= LONG / 2);
+    rig.idle();
+    let heard = rig.booth.samples();
+    assert_eq!(heard.len(), whole.len());
+    assert!(heard.iter().zip(&whole).all(|(heard, sent)| heard <= sent));
+    assert_eq!(
+        heard[LONG / 2 + 4 * FADE_IN..],
+        whole[LONG / 2 + 4 * FADE_IN..]
+    );
+    assert_eq!(shop.paths(), ["a.wav"; 2]);
+}
+
+#[test]
+fn a_person_can_play_on_after_a_pause_that_cut_the_connection() {
+    goes_on_after(
+        |rig| {
+            rig.player.transport(Transport::Pause);
+            rig.wait("the pause", |rig| rig.player.quiet());
+        },
+        |rig| rig.player.transport(Transport::Play),
+    );
+}
+
+#[test]
+fn music_goes_on_after_a_voice_run_that_cut_the_connection() {
+    goes_on_after(Rig::listen, Rig::release);
+}
+
+#[test]
+fn only_a_cut_within_a_minute_of_sound_after_a_rest_is_asked_again() {
+    let format = Format {
+        rate: 48_000,
+        channels: 1,
+    };
+    let minute = 60 * 96_000;
+    let after = |more: u64, refusal| {
+        let mut returns = step::Returns::default();
+        returns.rested(1_000);
+        returns.loss(refusal, format, 1_000 + more, at(1_000 + more))
+    };
+    for refusal in [Refusal::Io, Refusal::BadResponse] {
+        assert!(after(0, refusal).is_some_and(|loss| !loss.again));
+        assert!(after(minute, refusal).is_some());
+        assert!(after(minute + 2, refusal).is_none());
+    }
+    assert!(after(0, Refusal::Cancelled).is_none());
+    assert!(after(minute + 2, Refusal::Stalled).is_some());
+}
+
+#[test]
+fn a_rest_excuses_one_cut_and_only_with_new_sound() {
+    let format = Format {
+        rate: 48_000,
+        channels: 1,
+    };
+    let mut returns = step::Returns::default();
+    let mut cut = |rested: bool, heard: u64| {
+        if rested {
+            returns.rested(heard);
+        }
+        returns.loss(Refusal::Io, format, heard, at(heard))
+    };
+    assert!(cut(true, 1_000).is_some());
+    assert!(cut(false, 1_000).is_none());
+    assert!(cut(false, 2_000).is_none());
+    assert!(cut(true, 3_000).is_some());
+    assert!(cut(true, 4_000).is_some());
+    assert!(cut(true, 5_000).is_none());
+}
+
+#[test]
+fn a_cut_that_follows_a_silence_is_still_part_of_the_same_return() {
+    let format = Format {
+        rate: 48_000,
+        channels: 1,
+    };
+    let mut returns = step::Returns::default();
+    returns.rested(1_000);
+    assert!(
+        returns
+            .loss(Refusal::Io, format, 1_000, at(1_000))
+            .is_some()
+    );
+    let silent = returns.loss(Refusal::Stalled, format, 2_000, at(2_000));
+    assert!(silent.is_some());
+    let cut = returns.loss(Refusal::Io, format, 2_000, at(2_000));
+    assert!(cut.is_some_and(|loss| loss.again));
+}
+
+#[test]
+fn a_rest_is_half_a_minute() {
+    assert_eq!(Pace::default().rested, Duration::from_secs(30));
+}
+
 #[test]
 fn a_source_of_music_assistant_is_not_asked_again() {
     let shop = once_silent(PART, ramp(PART), |_, stream| file(stream, &ramp(RATE)));
@@ -760,9 +1001,12 @@ fn relay_then(silent: bool, second: Second, then: fn(&str, &mut TcpStream)) -> S
     Shop::new(
         move |path, mut stream| match asked.fetch_add(1, Ordering::SeqCst) {
             0 => {
-                file(&mut stream, &vec![1_000; first]);
                 if silent {
+                    ok(&mut stream, RATE as u32);
+                    slowly(&mut stream, &vec![1_000; first]);
                     silence(&mut stream);
+                } else {
+                    file(&mut stream, &vec![1_000; first]);
                 }
             }
             1 => {
@@ -1113,7 +1357,7 @@ fn away(feed: &Feed) -> usize {
             Event::Gap => return heard / 2,
             Event::Block(block) => heard += block.len(),
             Event::Format(_) => {}
-            Event::Over | Event::End | Event::Failed(_) => panic!("ended"),
+            Event::Heard(_) | Event::Over | Event::End | Event::Failed(_) => panic!("ended"),
         }
     }
 }
@@ -1264,6 +1508,58 @@ fn a_file_with_another_beginning_is_not_played_again() {
         rig.idle();
         assert_eq!(rig.booth.samples(), vec![1_000; PART], "{seconds} s");
         assert_eq!(shop.paths().len(), 2, "{seconds} s");
+    }
+}
+
+#[test]
+fn a_source_that_ended_is_asked_again_only_when_all_of_it_was_heard() {
+    let shop = once_heard(RATE, |_, _, stream| file(stream, &vec![1_000; RATE]));
+    let rig = Rig::paced(&shop, awake());
+    rig.play(&shop.url("a.wav"));
+    rig.wait("the second request", |_| shop.paths().len() == 2);
+    assert_eq!(rig.booth.count(), RATE);
+    rig.idle();
+    assert_eq!(rig.booth.count(), RATE);
+}
+
+#[test]
+fn an_item_that_comes_after_the_last_read_and_before_the_last_sound_is_the_next_one() {
+    let shop = once_heard(RATE, |_, _, stream| file(stream, &[3_000; 480]));
+    let rig = Rig::paced(&shop, awake());
+    rig.play(&shop.url("a.wav"));
+    rig.sounds(1);
+    rig.wait("the last read", |_| shop.open() == 0);
+    thread::sleep(Duration::from_millis(300));
+    assert!(rig.booth.count() < RATE);
+    rig.enqueue(&shop.url("b.wav"));
+    rig.idle();
+    assert_eq!(rig.booth.count(), RATE + 480);
+    assert_eq!(shop.paths(), ["a.wav", "b.wav"]);
+}
+
+#[test]
+fn a_stop_or_a_new_item_during_the_last_sound_takes_effect_at_once() {
+    for stops in [true, false] {
+        let shop = once_heard(RATE, |_, _, stream| file(stream, &[3_000; 480]));
+        let rig = Rig::paced(&shop, awake());
+        rig.play(&shop.url("a.wav"));
+        rig.sounds(1);
+        rig.wait("the last read", |_| shop.open() == 0);
+        thread::sleep(Duration::from_millis(300));
+        let asked = Instant::now();
+        if stops {
+            rig.player.stop();
+        } else {
+            rig.play(&shop.url("b.wav"));
+        }
+        rig.idle();
+        assert!(asked.elapsed() < Duration::from_millis(300));
+        let after = if stops { vec![] } else { vec![3_000; 480] };
+        assert_eq!(
+            rig.booth.samples()[rig.booth.takes()[0].samples.len()..],
+            after
+        );
+        assert_eq!(shop.paths().len(), if stops { 1 } else { 2 });
     }
 }
 
