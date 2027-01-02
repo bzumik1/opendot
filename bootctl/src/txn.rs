@@ -1,4 +1,4 @@
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::chosen::{BootInfo, BootReason};
 use crate::confirm::RemoteConfirmation;
@@ -9,13 +9,15 @@ use crate::record::{
 };
 use crate::seq;
 use crate::slot::Slot;
-use crate::snapshot::{Copy, Snapshot};
+use crate::snapshot::{Copy, Seen, Snapshot};
 use crate::store::{IoError, RecordStore};
 use crate::supervisor::{
     LIVE_TIMEOUT, Moment, SupervisorCheck, SupervisorLink, SupervisorReport, live_report, settle,
 };
 
 const NO_BUILD_ID: BuildId = [0; 8];
+const LOST_PASSES: u32 = 3;
+const LOST_SPACING: Duration = Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImageCheck {
@@ -51,6 +53,7 @@ pub enum Refusal {
     TargetIsRunning,
     RecordChangedSinceBoot { at_boot: u32, now: u32 },
     RecordOlderThanBoot { at_boot: u32, now: u32 },
+    NoBootSequence,
     RecordContradictsBoot { running: Slot, committed: Slot },
     RecordChangedSinceLease,
     TargetNotBootable,
@@ -367,12 +370,18 @@ fn readable(store: &mut dyn RecordStore) -> Result<Snapshot, TxnError> {
     Ok(snap)
 }
 
-fn writable(store: &mut dyn RecordStore) -> Result<(Snapshot, Record), TxnError> {
+fn agreed(store: &mut dyn RecordStore) -> Result<(Snapshot, Record), TxnError> {
     let snap = readable(store)?;
     let rec = *snap.newest().ok_or(Refusal::NoValidRecord)?;
     if !snap.consistent() {
         return Err(Refusal::RecordsDiverge.into());
     }
+    Ok((snap, rec))
+}
+
+fn writable(store: &mut dyn RecordStore) -> Result<(Snapshot, Record), TxnError> {
+    let (snap, rec) = agreed(store)?;
+    rec.validate().map_err(Refusal::Record)?;
     Ok((snap, rec))
 }
 
@@ -468,6 +477,9 @@ fn require_running_committed(boot: &BootInfo, rec: &Record) -> Result<(), Refusa
             committed: rec.active,
         });
     }
+    if boot.record_seq == 0 {
+        return Err(Refusal::NoBootSequence);
+    }
     require_agrees_with_boot(boot, rec)
 }
 
@@ -518,12 +530,89 @@ fn require_agrees_with_boot(boot: &BootInfo, rec: &Record) -> Result<(), Refusal
 pub fn repair(store: &mut dyn RecordStore, boot: &BootInfo) -> Result<RepairReport, TxnError> {
     let snap = if boot.reason == BootReason::Trial {
         trial_snapshot(store, boot, None)?
-    } else if boot.reason == BootReason::NoRecord {
+    } else if boot.record_seq == 0 {
         readable(store)?
     } else {
         loaded(store)?
     };
     repair_snapshot(store, boot, snap)
+}
+
+#[derive(Debug, Default)]
+pub struct AutoRepair {
+    seen: Seen,
+    lost: Option<(usize, u32, Instant)>,
+}
+
+impl AutoRepair {
+    pub fn seen(&self) -> &Seen {
+        &self.seen
+    }
+
+    pub fn repair(
+        &mut self,
+        store: &mut dyn RecordStore,
+        boot: &BootInfo,
+        now: Instant,
+    ) -> Result<RepairReport, TxnError> {
+        if boot.reason == BootReason::Trial {
+            return repair(store, boot);
+        }
+        let snap = loaded(store)?;
+        let refusal = if snap.fully_readable() {
+            Refusal::RecordsDiverge
+        } else {
+            Refusal::Unreadable
+        };
+        let lnum = match (snap.copies[0].record(), snap.copies[1].record()) {
+            (None, Some(_)) => 0,
+            (Some(_), None) => 1,
+            (Some(_), Some(_)) => {
+                self.lost = None;
+                return repair_snapshot(store, boot, snap);
+            }
+            (None, None) if snap.fully_readable() => return Err(Refusal::NoValidRecord.into()),
+            (None, None) => return Err(refusal.into()),
+        };
+        let lost_for_good = self.lost_for_good(lnum, now);
+        self.may_replace(&snap, lnum)?;
+        if !lost_for_good || (boot.record_seq == 0 && !snap.fully_readable()) {
+            return Err(refusal.into());
+        }
+        repair_snapshot(store, boot, snap)
+    }
+
+    fn may_replace(&self, snap: &Snapshot, lnum: usize) -> Result<(), Refusal> {
+        let Some(seen) = self.seen.copy(lnum) else {
+            return Ok(());
+        };
+        let mut known = snap.clone();
+        known.copies[lnum] = seen;
+        if known.consistent() {
+            return Ok(());
+        }
+        if known.stale() != Some(lnum) {
+            return Err(Refusal::RecordsDiverge);
+        }
+        if let Some(record) = known.copies[lnum].record() {
+            record.validate().map_err(Refusal::Record)?;
+        }
+        Ok(())
+    }
+
+    fn lost_for_good(&mut self, lnum: usize, now: Instant) -> bool {
+        let passes = match self.lost {
+            Some((same, passes, last)) if same == lnum => {
+                if now.saturating_duration_since(last) < LOST_SPACING {
+                    return false;
+                }
+                passes + 1
+            }
+            _ => 1,
+        };
+        self.lost = Some((lnum, passes, now));
+        passes >= LOST_PASSES
+    }
 }
 
 pub fn repair_trial(
@@ -548,7 +637,6 @@ fn trial_snapshot(
     }
     let snap = readable(store)?;
     let rec = snap.newest().ok_or(Refusal::NoValidRecord)?;
-    rec.validate().map_err(Refusal::Record)?;
     let committed = rec.active == boot.slot;
     let expected = if committed {
         seq::next(boot.record_seq)
@@ -569,6 +657,7 @@ fn trial_snapshot(
         require_build(rec, boot.slot, build)?;
     }
     if let Some(stale) = snap.stale() {
+        rec.validate().map_err(Refusal::Record)?;
         if let Copy::Valid { record: other, raw } = &snap.copies[stale] {
             if other.seq == rec.seq {
                 let chosen = snap.newest_raw().ok_or(Refusal::NoValidRecord)?;
@@ -609,6 +698,9 @@ fn repair_snapshot(
     let Some(stale) = snap.stale() else {
         return Ok(RepairReport::Consistent { seq: record.seq });
     };
+    if let Copy::Valid { record: other, .. } = &snap.copies[stale] {
+        other.validate().map_err(Refusal::Record)?;
+    }
     let seq = record.seq;
     let raw = raw.clone();
     put_one(store, 0, stale, &raw)?;
@@ -657,7 +749,6 @@ fn disable_target(
         require_build(&rec, boot.slot, build)?;
     }
     if !rec.is_bootable(target) {
-        rec.validate().map_err(Refusal::Record)?;
         return Ok(InactiveSlotLease {
             boot: *boot,
             raw: snap.newest_raw().ok_or(Refusal::NoValidRecord)?.to_vec(),
@@ -770,7 +861,7 @@ pub fn settle_trial(
     if !boot.trial || boot.reason != BootReason::Trial {
         return Err(Refusal::NotAnUpdateTrial.into());
     }
-    let (_, rec) = writable(store)?;
+    let (_, rec) = agreed(store)?;
     if rec.active != boot.slot {
         return Err(Refusal::NotCommitted.into());
     }

@@ -168,7 +168,12 @@ impl Rig {
     fn repairs_the_stale_copy(&self) {
         let [first, second] = self.store.borrow().lebs.clone();
         let store = Rc::new(RefCell::new(MemStore::with_copies(first, second)));
-        build(&store, &self.path, self.reason, &Log::new(self.base)).tick();
+        let log = Log::new(self.base);
+        let mut fresh = build(&store, &self.path, self.reason, &log);
+        for wait in [0, 5, 10] {
+            log.pass(wait);
+            fresh.tick();
+        }
         let copies = Snapshot::load(&mut *store.borrow_mut());
         assert!(copies.consistent(), "a fresh daemon left a stale copy");
     }

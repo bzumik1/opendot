@@ -5,9 +5,11 @@ use std::time::{Duration, Instant};
 use bootctl::approved::{Approved, Package};
 use bootctl::confirm::{Confirmer, DeviceKey, SigningKey, VerifyingKey};
 use bootctl::identity::{BootId, BuildIdentity, hex};
-use bootctl::txn::{self, CommitLink, HealthCheck, LocalHealth, Proof, Refusal, TxnError};
+use bootctl::txn::{
+    self, AutoRepair, CommitLink, HealthCheck, LocalHealth, Proof, Refusal, TxnError,
+};
 use bootctl::uboot_ota::{Flash, Witness};
-use bootctl::{BootReason, Order, RecordStore, RunningSystem, Slot, Snapshot, TrialRequest};
+use bootctl::{BootReason, Order, RecordStore, RunningSystem, Seen, Slot, Snapshot, TrialRequest};
 
 use super::listfile;
 use super::loader::Loader;
@@ -39,7 +41,7 @@ pub trait Disk: RecordStore {
 pub trait World {
     type Disk: Disk;
 
-    fn open(&mut self) -> Result<Self::Disk, UbiError>;
+    fn open(&mut self, seen: &Seen) -> Result<Self::Disk, UbiError>;
     fn health(&mut self, running: &RunningSystem) -> Result<LocalHealth, HealthCheck>;
     fn link(&mut self) -> &mut dyn CommitLink;
     fn now(&mut self) -> Instant;
@@ -92,6 +94,7 @@ pub struct Daemon<W: World> {
     list: PathBuf,
     settled: bool,
     repair_failed: bool,
+    auto_repair: AutoRepair,
     committed: bool,
     commit_tried: bool,
     trial_settled: bool,
@@ -118,6 +121,7 @@ impl<W: World> Daemon<W> {
             list,
             settled: false,
             repair_failed: false,
+            auto_repair: AutoRepair::default(),
             committed: false,
             commit_tried: false,
             trial_settled: false,
@@ -139,7 +143,7 @@ impl<W: World> Daemon<W> {
 
     fn open(&mut self) -> Result<W::Disk, Reply> {
         self.world
-            .open()
+            .open(self.auto_repair.seen())
             .map_err(|e| Reply::refused(open_reason(&e)))
     }
 
@@ -168,15 +172,16 @@ impl<W: World> Daemon<W> {
             return;
         }
         let boot = *self.running.boot();
+        let now = self.world.now();
         let result = if self.trial_boot() {
             txn::repair_trial(store, &self.running)
         } else {
-            txn::repair(store, &boot)
+            self.auto_repair.repair(store, &boot, now)
         };
         match result {
             Ok(_) => {
-                self.settled = true;
                 let snap = Snapshot::load(store);
+                self.settled = snap.fully_readable();
                 self.committed =
                     snap.consistent() && snap.newest().is_some_and(|r| r.active == boot.slot);
             }
@@ -537,7 +542,7 @@ mod tests {
     use bootctl::Record;
     use bootctl::approved::{Builds, body, signed_message, with_signature};
     use bootctl::identity::SystemId;
-    use bootctl::mem::MemStore;
+    use bootctl::mem::{Fault, MemStore};
     use bootctl::record::{FLAG_SLOT_A_BOOTABLE, FLAG_SLOT_B_BOOTABLE};
     use bootctl::supervisor::{Moment, SupervisorCheck, SupervisorLink};
     use ed25519_dalek::Signer;
@@ -601,13 +606,16 @@ mod tests {
     pub(super) struct Disc {
         board: Option<Rc<RefCell<Board>>>,
         store: Rc<RefCell<MemStore>>,
+        seen: Seen,
         verified: Verified,
         slot_b: u8,
     }
 
     impl RecordStore for Disc {
         fn read(&mut self, lnum: usize) -> Result<Vec<u8>, bootctl::IoError> {
-            self.store.borrow_mut().read(lnum)
+            let read = self.store.borrow_mut().read(lnum);
+            self.seen.note(lnum, &read);
+            read
         }
 
         fn change(&mut self, lnum: usize, data: &[u8]) -> Result<(), bootctl::IoError> {
@@ -653,19 +661,37 @@ mod tests {
     #[derive(Default)]
     struct Quiet {
         healthy: bool,
+        settles: bool,
+        asked: String,
     }
 
     impl SupervisorLink for Quiet {
         fn now(&mut self) -> Result<Moment, SupervisorCheck> {
-            Err(SupervisorCheck::NoClock)
+            if !self.settles {
+                return Err(SupervisorCheck::NoClock);
+            }
+            Ok(Moment {
+                monotonic: Instant::now(),
+                uptime: Duration::from_secs(201),
+            })
         }
 
-        fn ask(&mut self, _: &str) -> Result<(), SupervisorCheck> {
-            Err(SupervisorCheck::Unreachable)
+        fn ask(&mut self, request: &str) -> Result<(), SupervisorCheck> {
+            request.clone_into(&mut self.asked);
+            Ok(())
         }
 
         fn answer(&mut self, _: Duration) -> Result<String, SupervisorCheck> {
-            Err(SupervisorCheck::NoReply)
+            let nonce = self
+                .asked
+                .strip_prefix("committed ")
+                .ok_or(SupervisorCheck::NoReply)?;
+            Ok(format!(
+                "reply {nonce}\nformat 2\nboot-id 07070707-0707-0707-0707-070707070707\nslot a\n\
+                 trial 1\nchecked 201.00\nalive 1\nnetwork 1\nfeed 1\nkeepalive ok\n\
+                 keepalive-failures 0\nfed 201.00\ndeadline 300\nconfirmed 26.10\n\
+                 commit-deadline 900\ncommitted 201.00\nexpired 0\nend\n"
+            ))
         }
     }
 
@@ -701,13 +727,14 @@ mod tests {
     impl World for Fake {
         type Disk = Disc;
 
-        fn open(&mut self) -> Result<Disc, UbiError> {
+        fn open(&mut self, seen: &Seen) -> Result<Disc, UbiError> {
             self.log.opens.set(self.log.opens.get() + 1);
             if self.log.busy.get() {
                 return Err(UbiError::Busy);
             }
             Ok(Disc {
                 store: self.store.clone(),
+                seen: seen.clone(),
                 verified: self.verified.clone(),
                 slot_b: 2,
                 board: self.board.clone(),
@@ -808,6 +835,7 @@ mod tests {
             verified: verified.clone(),
             link: Quiet {
                 healthy: board.is_some(),
+                ..Quiet::default()
             },
             board,
         };
@@ -1032,6 +1060,216 @@ mod tests {
         assert!(b.log.restarts.borrow().is_empty());
         b.daemon.tick();
         assert_eq!(b.ask(Request::Reach(ID), &[]), format!("ok {}\n", hex(&ID)));
+    }
+
+    #[test]
+    fn a_restarted_daemon_settles_a_committed_trial_with_unknown_flags() {
+        let mut b = bench("settle-flags", "trial", Some(list(5, &[1, 2])));
+        let mut raw = record();
+        raw[8..12].copy_from_slice(&6u32.to_le_bytes());
+        raw[13] |= 8;
+        let crc = bootctl::crc::crc32(&raw[..60]);
+        raw[60..64].copy_from_slice(&crc.to_le_bytes());
+        b.store.borrow_mut().lebs = [raw.clone(), raw.clone()];
+        b.daemon.world.link.settles = true;
+        b.daemon.tick();
+        assert!(b.daemon.world.link.asked.starts_with("committed "));
+        assert!(b.daemon.trial_settled);
+        assert!(!b.daemon.pending());
+        assert_eq!(b.changes(), 0);
+        assert_eq!(b.store.borrow().lebs, [raw.clone(), raw]);
+    }
+
+    fn older_copy_with_unknown_flags() -> Vec<u8> {
+        let mut raw = record();
+        raw[8..12].copy_from_slice(&4u32.to_le_bytes());
+        raw[13] |= 8;
+        let crc = bootctl::crc::crc32(&raw[..60]);
+        raw[60..64].copy_from_slice(&crc.to_le_bytes());
+        raw
+    }
+
+    impl Bench {
+        fn tick_at(&mut self, seconds: u64, unreadable: Option<u64>) {
+            self.tick_with(seconds, unreadable.map(|lnum| (lnum, Fault::ReadFails)));
+        }
+
+        fn tick_with(&mut self, seconds: u64, fault: Option<(u64, Fault)>) {
+            self.log.ahead.set(Duration::from_secs(seconds));
+            if let Some((read, fault)) = fault {
+                let mut store = self.store.borrow_mut();
+                let next = store.ops() + read;
+                store.inject(next, fault);
+            }
+            let before = self.log.opens.get();
+            self.daemon.tick();
+            assert_eq!(self.log.opens.get(), before + 1);
+        }
+    }
+
+    #[test]
+    fn a_failed_read_in_a_retry_does_not_undo_a_refused_repair() {
+        let mut b = bench("refused-stays", "normal", Some(list(5, &[1, 2])));
+        let lebs = [record(), older_copy_with_unknown_flags()];
+        b.store.borrow_mut().lebs = lebs.clone();
+        b.tick_at(0, None);
+        for seconds in [100, 200, 300, 400, 500, 600] {
+            b.tick_at(seconds, Some(1));
+            assert!(b.daemon.pending());
+        }
+        assert_eq!(b.changes(), 0);
+        assert_eq!(b.store.borrow().lebs, lebs);
+    }
+
+    #[test]
+    fn one_failed_read_in_the_first_pass_does_not_start_a_repair() {
+        let mut b = bench("one-read", "normal", Some(list(5, &[1, 2])));
+        let lebs = [record(), older_copy_with_unknown_flags()];
+        b.store.borrow_mut().lebs = lebs.clone();
+        b.tick_at(0, Some(1));
+        b.tick_at(100, Some(1));
+        b.tick_at(200, None);
+        for seconds in [300, 400, 500, 600] {
+            b.tick_at(seconds, Some(1));
+        }
+        assert!(b.daemon.pending());
+        assert_eq!(b.changes(), 0);
+        assert_eq!(b.store.borrow().lebs, lebs);
+    }
+
+    #[test]
+    fn flags_read_while_the_other_copy_failed_are_not_overwritten() {
+        let mut flagged = record();
+        flagged[13] |= 8;
+        let crc = bootctl::crc::crc32(&flagged[..60]);
+        flagged[60..64].copy_from_slice(&crc.to_le_bytes());
+        let mut b = bench("flags-seen", "normal", Some(list(5, &[1, 2])));
+        let lebs = [flagged, record()];
+        b.store.borrow_mut().lebs = lebs.clone();
+        b.tick_at(0, Some(1));
+        for seconds in [5, 15, 35, 75, 135] {
+            b.tick_at(seconds, Some(0));
+            assert!(b.daemon.pending());
+        }
+        assert_eq!(b.changes(), 0);
+        assert_eq!(b.store.borrow().lebs, lebs);
+    }
+
+    #[test]
+    fn a_passing_bad_checksum_does_not_undo_a_refused_repair() {
+        let mut b = bench("bad-checksum", "normal", Some(list(5, &[1, 2])));
+        let lebs = [record(), older_copy_with_unknown_flags()];
+        b.store.borrow_mut().lebs = lebs.clone();
+        let bad = Fault::ReadCorrupt { offset: 20, xor: 1 };
+        b.tick_with(0, Some((1, bad)));
+        b.tick_at(5, None);
+        for seconds in [15, 35, 75, 135] {
+            b.tick_with(seconds, Some((1, bad)));
+            assert!(b.daemon.pending());
+        }
+        assert_eq!(b.changes(), 0);
+        assert_eq!(b.store.borrow().lebs, lebs);
+    }
+
+    #[test]
+    fn flags_read_by_another_request_are_not_overwritten() {
+        let requests: [(&str, fn(&mut Bench) -> String, u64, &str); 3] = [
+            (
+                "approve",
+                |b| {
+                    let offered = list(6, &[1]);
+                    b.ask(Request::Approve(offered.len()), &offered)
+                },
+                0,
+                "refused approval-retained-unknown\n",
+            ),
+            (
+                "statement",
+                |b| b.ask(Request::Statement([1; 32]), &[]),
+                2,
+                "ok ",
+            ),
+            (
+                "try",
+                |b| {
+                    let from = *b.daemon.running.boot_id();
+                    let request = Request::Try {
+                        from,
+                        slot: Slot::B,
+                        seq: 5,
+                        build: identity(2),
+                        rollback: false,
+                    };
+                    b.ask(request, &[])
+                },
+                2,
+                "refused refused\n",
+            ),
+        ];
+        for (name, request, reads, answer) in requests {
+            let mut b = bench(&format!("flags-{name}"), "normal", Some(list(5, &[1, 2])));
+            let lebs = [record(), older_copy_with_unknown_flags()];
+            b.store.borrow_mut().lebs = lebs.clone();
+            b.tick_at(0, Some(1));
+            b.log.ahead.set(Duration::from_secs(2));
+            if reads > 0 {
+                let mut store = b.store.borrow_mut();
+                let next = store.ops() + 1;
+                store.inject(next, Fault::ReadFails);
+            }
+            let before = b.store.borrow().ops();
+            let reply = request(&mut b);
+            assert_eq!(
+                b.store.borrow().ops(),
+                before + reads + 2,
+                "{name}: {reply}"
+            );
+            assert!(reply.starts_with(answer), "{name}: {reply}");
+            b.tick_with(5, Some((1, Fault::ReadCorrupt { offset: 20, xor: 1 })));
+            for seconds in [15, 35, 75, 135] {
+                b.tick_at(seconds, Some(1));
+                assert!(b.daemon.pending());
+            }
+            assert_eq!(b.changes(), 0, "{name}");
+            assert_eq!(b.store.borrow().lebs, lebs, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_copy_that_stays_unreadable_is_repaired_in_the_third_pass() {
+        for lnum in 0..2 {
+            let name = format!("unreadable-{lnum}");
+            let mut b = bench(&name, "normal", Some(list(5, &[1, 2])));
+            b.store.borrow_mut().lebs[lnum] = vec![0; bootctl::record::LEB_SIZE];
+            for seconds in [0, 5] {
+                b.tick_at(seconds, Some(lnum as u64));
+                assert!(b.daemon.pending());
+                assert_eq!(b.changes(), 0);
+            }
+            b.tick_at(15, Some(lnum as u64));
+            assert!(!b.daemon.pending());
+            assert_eq!(b.store.borrow().lebs, [record(), record()]);
+        }
+    }
+
+    #[test]
+    fn a_failed_read_after_the_repair_does_not_hide_a_commit() {
+        for lnum in 0..2 {
+            let name = format!("hidden-commit-{lnum}");
+            let mut b = bench(&name, "trial", Some(list(5, &[1, 2])));
+            let mut raw = record();
+            raw[8..12].copy_from_slice(&6u32.to_le_bytes());
+            let crc = bootctl::crc::crc32(&raw[..60]);
+            raw[60..64].copy_from_slice(&crc.to_le_bytes());
+            b.store.borrow_mut().lebs = [raw.clone(), raw.clone()];
+            b.daemon.world.link.settles = true;
+            b.tick_at(0, Some(2 + lnum));
+            assert!(b.daemon.pending());
+            b.tick_at(5, None);
+            assert!(b.daemon.trial_settled);
+            assert!(!b.daemon.pending());
+            assert_eq!(b.changes(), 0);
+        }
     }
 
     #[test]

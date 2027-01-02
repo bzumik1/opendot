@@ -25,7 +25,7 @@ Every check below must pass, otherwise it writes nothing:
 - `mtd7` has the expected name, type, size, eraseblock and page size, and it carries `ubi0`;
 - `ubi0` has exactly the 17 known volumes, each with its number, name, size and type;
 - the [kernel guard](#the-kernel-guard) is present and allows exactly the two volumes of the other slot;
-- the boot is no trial, its reason is `normal`, `trial-failed` or `trial-load-failed`, and the running slot is the committed one;
+- the boot is no trial, its reason is `normal`, `trial-failed` or `trial-load-failed`, the running slot is the committed one, and U-Boot handed over a boot record sequence other than 0;
 - the running pair, read back in full from NAND, is the build that booted;
 - the offered build is in the list that the pinned approver signed, with its lengths and hashes.
 

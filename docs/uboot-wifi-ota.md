@@ -147,7 +147,7 @@ After a commit of B the older, proven build stays in `uboot_a` until the next up
 
 In detail, for a trial of Y while X runs:
 
-1. **Check.** Linux is committed (`opendot,trial` 0, a committed boot reason, `fail-count` 0, the record in `cache` agrees), no system update is active, the guard says `stable X`, the running id is that of `uboot_X`, all four copies of BL2 have a SHA-256 from the signed bundle, and `scp_a` equals `scp_b` and `mcupm_a` equals `mcupm_b`. The bundle has a valid signature, its sequence is not below the running one, and the new loader trusts the same release keys as the running one.
+1. **Check.** Linux is committed (`opendot,trial` 0, a committed boot reason, `fail-count` 0, `record-seq` not 0, the record in `cache` agrees), no system update is active, the guard says `stable X`, the running id is that of `uboot_X`, all four copies of BL2 have a SHA-256 from the signed bundle, and `scp_a` equals `scp_b` and `mcupm_a` equals `mcupm_b`. The bundle has a valid signature, its sequence is not below the running one, and the new loader trusts the same release keys as the running one.
 2. **Write Y.** A slot that holds a complete FIT without a stamp is somebody else's loader and is refused. Otherwise the 4 LEBs are erased, LEBs 3, 2, 1 are written and LEB 0 comes last. Then the whole volume is read back and compared.
 3. **Erase the reserves** and read them back. Before that, a fixed pattern is written and read, so that a reserve that cannot be written is found now and not by BL2.
 4. **Arm** with one `UBI_IOCEBCH` of `misc`, after a new check of step 1.

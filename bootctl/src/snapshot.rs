@@ -1,3 +1,6 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+
 use crate::record::{LEB_SIZE, ParseError, Record, parse};
 use crate::seq;
 use crate::store::{COPIES, IoError, RecordStore};
@@ -26,6 +29,22 @@ impl Copy {
                 Err(e) => Copy::Invalid(e),
             },
         }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Seen(Rc<RefCell<[Option<Copy>; COPIES]>>);
+
+impl Seen {
+    pub fn note(&self, lnum: usize, read: &Result<Vec<u8>, IoError>) {
+        let copy = Copy::from_read(read.clone());
+        if let (Some(_), Some(seen)) = (copy.record(), self.0.borrow_mut().get_mut(lnum)) {
+            *seen = Some(copy);
+        }
+    }
+
+    pub fn copy(&self, lnum: usize) -> Option<Copy> {
+        self.0.borrow().get(lnum).cloned().flatten()
     }
 }
 

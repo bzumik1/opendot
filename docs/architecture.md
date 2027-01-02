@@ -140,7 +140,7 @@ U-Boot tells Linux why it chose a slot. `opendot-ctl status` shows this reason i
 | `normal` | Committed slot | Yes |
 | `trial` | One-time trial, asked by software | No, the trial has to end first |
 | `key` | One-time trial, asked with Volume Up. It can never be committed | No, the trial has to end first |
-| `trial-failed`, `trial-load-failed` | The trial ended without a commit | Yes, but not the failed build |
+| `trial-failed`, `trial-load-failed` | The trial ended without a commit | Yes, but not the failed build. If U-Boot could read no valid record at this start, only after a restart |
 | `fallback` | The committed slot failed too often | No, refused with `device_not_committed` until the running slot is adopted. Home Assistant has no action for that |
 | `fallback-load-failed`, `both-failing`, `manual` | Something needs a person | No |
 | `no-record` | No valid record. U-Boot started slot A | No |

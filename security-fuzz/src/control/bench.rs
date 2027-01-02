@@ -1,5 +1,5 @@
 use bootctl::{
-    BuildIdentity, Order, Record, RecordStore, RunningSystem, Slot, SystemId, TrialRequest,
+    BuildIdentity, Order, Record, RecordStore, RunningSystem, Seen, Slot, SystemId, TrialRequest,
     approved::Package,
     confirm::{DeviceKey, SigningKey, VerifyingKey},
     identity::{BootId, hex},
@@ -91,12 +91,15 @@ pub fn device() -> SigningKey {
 
 pub struct Disc<F> {
     store: Rc<RefCell<MemStore>>,
+    seen: Seen,
     loaders: Option<F>,
 }
 
 impl<F> RecordStore for Disc<F> {
     fn read(&mut self, lnum: usize) -> Result<Vec<u8>, bootctl::IoError> {
-        self.store.borrow_mut().read(lnum)
+        let read = self.store.borrow_mut().read(lnum);
+        self.seen.note(lnum, &read);
+        read
     }
 
     fn change(&mut self, lnum: usize, data: &[u8]) -> Result<(), bootctl::IoError> {
@@ -198,8 +201,9 @@ pub struct Fake<F> {
 impl<F: Flash + Clone + 'static> World for Fake<F> {
     type Disk = Disc<F>;
 
-    fn open(&mut self) -> Result<Disc<F>, UbiError> {
+    fn open(&mut self, seen: &Seen) -> Result<Disc<F>, UbiError> {
         Ok(Disc {
+            seen: seen.clone(),
             store: self.store.clone(),
             loaders: self.loaders.clone(),
         })

@@ -10,7 +10,7 @@ use bootctl::identity::unhex;
 use bootctl::uboot_bundle::{HEADER, MAX_MANIFEST, Manifest, READY, SIGNATURE, receipt};
 use bootctl::uboot_fit::SIZE;
 use bootctl::uboot_ota::{self, BL2_COPIES, Flash, Guard};
-use bootctl::{RunningSystem, Slot, Snapshot};
+use bootctl::{BootInfo, RunningSystem, Slot, Snapshot};
 use sha2::{Digest, Sha256};
 
 use crate::install::leb::{Lebs, Volume};
@@ -104,6 +104,10 @@ fn guard_text() -> io::Result<String> {
     Ok(text)
 }
 
+fn committed_boot(boot: &BootInfo) -> bool {
+    guard::install_boot(boot.trial, boot.reason) && boot.fail_count == 0 && boot.record_seq != 0
+}
+
 pub fn undecided() -> io::Result<bool> {
     if !supported()? {
         return Ok(false);
@@ -185,7 +189,7 @@ impl Flash for Loaders<'_> {
 
     fn os_committed(&mut self) -> io::Result<bool> {
         let boot = self.running.boot();
-        if !guard::install_boot(boot.trial, boot.reason) || boot.fail_count != 0 {
+        if !committed_boot(boot) {
             return Ok(false);
         }
         let snapshot = Snapshot::load(self.store);
@@ -337,6 +341,45 @@ mod tests {
             fs::write(dir.join(file), format!("{value}\n")).unwrap();
         }
         class
+    }
+
+    #[test]
+    fn a_loader_update_needs_a_committed_boot_with_a_record_sequence() {
+        use bootctl::BootReason;
+        for reason in [
+            BootReason::Normal,
+            BootReason::TrialFailed,
+            BootReason::TrialLoadFailed,
+        ] {
+            let boot = BootInfo {
+                slot: Slot::A,
+                reason,
+                trial: false,
+                fail_count: 0,
+                record_seq: 1,
+            };
+            assert!(committed_boot(&boot), "{reason:?}");
+            for refused in [
+                BootInfo {
+                    record_seq: 0,
+                    ..boot
+                },
+                BootInfo {
+                    fail_count: 1,
+                    ..boot
+                },
+                BootInfo {
+                    trial: true,
+                    ..boot
+                },
+                BootInfo {
+                    reason: BootReason::NoRecord,
+                    ..boot
+                },
+            ] {
+                assert!(!committed_boot(&refused), "{refused:?}");
+            }
+        }
     }
 
     #[test]
