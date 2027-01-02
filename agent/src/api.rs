@@ -1380,7 +1380,7 @@ pub(crate) mod tests {
     fn pings_alone_keep_an_idle_client() {
         let mut config = Config::new(identity(), Arc::new(|| Some(864_000)));
         config.keepalive = Duration::from_millis(50);
-        config.idle_timeout = Duration::from_secs(1);
+        config.idle_timeout = Duration::from_secs(4);
         let addr = start(config);
 
         let mut client = Client::connect(addr);
@@ -1389,7 +1389,7 @@ pub(crate) mod tests {
         client.send(SUBSCRIBE_STATES_REQUEST, &[]);
         client.expect(SENSOR_STATE_RESPONSE);
         let started = Instant::now();
-        while started.elapsed() < Duration::from_millis(1500) {
+        while started.elapsed() < Duration::from_secs(5) {
             client.expect(PING_REQUEST);
             client.send(PING_RESPONSE, &[]);
         }

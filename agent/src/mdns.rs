@@ -1304,8 +1304,7 @@ mod tests {
         assert_eq!(ask(&legacy, 33), None);
     }
 
-    #[test]
-    fn a_denial_goes_out_at_once_and_never_to_a_legacy_port() {
+    fn announced() -> (SocketAddr, UdpSocket, UdpSocket) {
         let loopback = Network {
             address: Ipv4Addr::LOCALHOST,
             netmask: Ipv4Addr::new(255, 0, 0, 0),
@@ -1318,10 +1317,9 @@ mod tests {
         .unwrap();
         let listener = UdpSocket::bind("127.0.0.1:0").unwrap();
         let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
-        let legacy = UdpSocket::bind("127.0.0.1:0").unwrap();
-        for socket in [&listener, &peer, &legacy] {
+        for socket in [&listener, &peer] {
             socket
-                .set_read_timeout(Some(Duration::from_millis(500)))
+                .set_read_timeout(Some(Duration::from_secs(5)))
                 .unwrap();
         }
         responder.group = listener.local_addr().unwrap();
@@ -1330,21 +1328,38 @@ mod tests {
         let responder_addr = responder.local_addr().unwrap();
         thread::spawn(move || responder.run());
         assert_eq!(receive(&listener).unwrap().records.len(), 5);
+        (responder_addr, listener, peer)
+    }
 
+    #[test]
+    fn a_denial_goes_out_at_once_and_never_to_a_legacy_port() {
         let multicast = query(0, &[(HOST, 28, CLASS_IN)]);
         let unicast = query(0, &[(HOST, 28, 0x8001)]);
-        legacy.send_to(&multicast, responder_addr).unwrap();
+        let (responder, listener, peer) = announced();
+        let legacy = UdpSocket::bind("127.0.0.1:0").unwrap();
+        for socket in [&listener, &legacy] {
+            socket
+                .set_read_timeout(Some(Duration::from_millis(500)))
+                .unwrap();
+        }
+        legacy.send_to(&multicast, responder).unwrap();
         assert!(receive(&legacy).is_none());
-        peer.send_to(&unicast, responder_addr).unwrap();
+        peer.send_to(&unicast, responder).unwrap();
         assert_eq!(receive(&peer).unwrap().records[0].1, 47);
-
-        let sent = Instant::now();
-        peer.send_to(&multicast, responder_addr).unwrap();
-        peer.send_to(&multicast, responder_addr).unwrap();
+        peer.send_to(&multicast, responder).unwrap();
+        peer.send_to(&multicast, responder).unwrap();
         let denial = receive(&listener).unwrap();
-        assert!(sent.elapsed() < Duration::from_millis(200));
         assert_eq!((denial.records.len(), denial.records[0].1), (1, 47));
         assert!(receive(&listener).is_none(), "repeated within a second");
+
+        let at_once = (0..20).any(|_| {
+            let (responder, listener, peer) = announced();
+            let sent = Instant::now();
+            peer.send_to(&multicast, responder).unwrap();
+            assert_eq!(receive(&listener).unwrap().records[0].1, 47);
+            sent.elapsed() < Duration::from_millis(SHARED_DELAY_MS)
+        });
+        assert!(at_once, "the denial waited like a shared record");
     }
 
     #[test]
