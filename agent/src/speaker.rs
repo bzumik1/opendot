@@ -20,6 +20,11 @@ pub const CEILING_RANGE: std::ops::RangeInclusive<i32> = -60..=-12;
 pub const DEFAULT_CEILING: i32 = -31;
 pub const OFF_WAIT: Duration = Duration::from_millis(200);
 const MAX_RESTARTS: u32 = 8;
+const LOW_FRAMES: u64 = 2_880;
+const FILL_FRAMES: u64 = 1_920;
+const EDGE_FRAMES: u64 = 480;
+const QUIET_FRAMES: u64 = 20 * 96_000;
+const GAP_LINES: u32 = 8;
 const OFF_STEP: Duration = Duration::from_millis(10);
 const ENODATA: i32 = 61;
 const GAIN_ONE: i64 = 1 << 16;
@@ -101,6 +106,63 @@ pub trait Board {
     fn silence(&mut self) -> Result<(), String>;
 }
 
+#[derive(Default)]
+struct Silence {
+    last: [i16; 2],
+    now: u64,
+    rising: Option<u64>,
+    balance: u64,
+    gaps: u32,
+    total: u64,
+}
+
+impl Silence {
+    fn piece(&mut self) -> Vec<u8> {
+        let mut pcm = Vec::with_capacity(FILL_FRAMES as usize * 4);
+        for frame in self.now..self.now + FILL_FRAMES {
+            let left = EDGE_FRAMES.saturating_sub(frame + 1);
+            for sample in self.last {
+                pcm.extend_from_slice(&part(sample, left).to_le_bytes());
+            }
+        }
+        self.now += FILL_FRAMES;
+        self.balance += FILL_FRAMES;
+        pcm
+    }
+
+    fn sound(&mut self, pcm: &mut [u8]) -> Option<u64> {
+        let gap = std::mem::take(&mut self.now);
+        if gap > 0 {
+            self.rising = Some(0);
+            self.gaps += 1;
+            self.total += gap;
+        }
+        for frame in pcm.as_chunks_mut::<4>().0 {
+            let mut samples = [
+                i16::from_le_bytes([frame[0], frame[1]]),
+                i16::from_le_bytes([frame[2], frame[3]]),
+            ];
+            if let Some(done) = self.rising {
+                samples = samples.map(|sample| part(sample, done + 1));
+                self.rising = (done + 1 < EDGE_FRAMES).then_some(done + 1);
+                frame[..2].copy_from_slice(&samples[0].to_le_bytes());
+                frame[2..].copy_from_slice(&samples[1].to_le_bytes());
+            }
+            self.last = samples;
+            self.balance = self.balance.saturating_sub(1);
+        }
+        (gap > 0).then_some(gap)
+    }
+}
+
+fn part(sample: i16, of_edge: u64) -> i16 {
+    (i64::from(sample) * of_edge as i64 / EDGE_FRAMES as i64) as i16
+}
+
+fn millis(frames: u64) -> u64 {
+    frames * 1_000 / u64::from(dl2::FORMAT.rate)
+}
+
 struct Stream<P> {
     sink: AlsaSink<P>,
     fed: Instant,
@@ -114,8 +176,11 @@ pub struct Speaker<B: Board, V: Voicing> {
     latched: bool,
     reasons: Vec<String>,
     restarts: u32,
+    silence: Silence,
     #[cfg(test)]
     underruns: Vec<String>,
+    #[cfg(test)]
+    filled: Vec<String>,
 }
 
 impl<B: Board, V: Voicing> Speaker<B, V> {
@@ -130,14 +195,22 @@ impl<B: Board, V: Voicing> Speaker<B, V> {
             latched: false,
             reasons: Vec::new(),
             restarts: 0,
+            silence: Silence::default(),
             #[cfg(test)]
             underruns: Vec::new(),
+            #[cfg(test)]
+            filled: Vec::new(),
         })
     }
 
     #[cfg(test)]
     pub(crate) fn underruns(&self) -> &[String] {
         &self.underruns
+    }
+
+    #[cfg(test)]
+    pub(crate) fn filled(&self) -> &[String] {
+        &self.filled
     }
 
     #[cfg(test)]
@@ -157,6 +230,24 @@ impl<B: Board, V: Voicing> Speaker<B, V> {
         eprintln!("output: speaker underrun {details}");
         #[cfg(test)]
         self.underruns.push(details);
+    }
+
+    fn report_silence(&mut self, details: String) {
+        eprintln!("output: speaker {details}");
+        #[cfg(test)]
+        self.filled.push(details);
+    }
+
+    fn count_silence(&mut self) {
+        let Silence {
+            now, gaps, total, ..
+        } = std::mem::take(&mut self.silence);
+        if total > 0 {
+            self.report_silence(format!("filled {gaps} gaps, {} ms in all", millis(total)));
+        }
+        if now > 0 {
+            self.report_silence(format!("filled {} ms before the end", millis(now)));
+        }
     }
 
     fn wait_off(&mut self) -> bool {
@@ -329,6 +420,7 @@ impl<B: Board, V: Voicing> Speaker<B, V> {
 
 impl<B: Board, V: Voicing> Sink for Speaker<B, V> {
     fn begin(&mut self, format: Format) {
+        self.count_silence();
         self.pending = Some(format);
         self.restarts = 0;
         self.voicing.begin();
@@ -359,13 +451,24 @@ impl<B: Board, V: Voicing> Sink for Speaker<B, V> {
                 return false;
             }
         }
-        self.shaped(pcm.to_vec(), cancel)
+        let mut pcm = pcm.to_vec();
+        if let Some(gap) = self.silence.sound(&mut pcm)
+            && self.silence.gaps <= GAP_LINES
+        {
+            self.report_silence(format!(
+                "gap {} filled with {} ms of silence, playing on",
+                self.silence.gaps,
+                millis(gap)
+            ));
+        }
+        self.shaped(pcm, cancel)
     }
 
     fn drain(&mut self, cancel: &AtomicBool) -> bool {
         if self.latched {
             return false;
         }
+        self.count_silence();
         if self.stream.is_none() {
             return true;
         }
@@ -385,6 +488,7 @@ impl<B: Board, V: Voicing> Sink for Speaker<B, V> {
     }
 
     fn discard(&mut self) {
+        self.count_silence();
         self.finish();
     }
 
@@ -393,6 +497,31 @@ impl<B: Board, V: Voicing> Sink for Speaker<B, V> {
         self.stream
             .as_mut()
             .is_some_and(|stream| stream.sink.started())
+    }
+
+    #[cfg(feature = "announce")]
+    fn keep(&mut self, cancel: &AtomicBool) -> bool {
+        if self.latched {
+            return false;
+        }
+        let resumed = self.restarts > 0;
+        if !self
+            .stream
+            .as_mut()
+            .is_some_and(|stream| stream.sink.runs_out(LOW_FRAMES, resumed))
+        {
+            return true;
+        }
+        if self.silence.balance >= QUIET_FRAMES {
+            self.report_silence(format!(
+                "had {} s more silence than sound, given up",
+                millis(QUIET_FRAMES) / 1_000
+            ));
+            self.finish();
+            return false;
+        }
+        let pcm = self.silence.piece();
+        self.shaped(pcm, cancel)
     }
 
     fn healthy(&self) -> bool {
