@@ -6,11 +6,11 @@ import { expectedAt, plan, rollbackOrder, stepAt, stepIndex, stepsFor, writesOf 
 const FORBIDDEN = /^(tee\d|idme_nand|persist|misc|mcupm_|scp_)/
 const KNOWN_GAPS = [
   'Start without USB', 'Refused way back after the third unplugging', 'Old kit image', 'Second write', 'Commands on the Echo', 'Older backup',
-  'Backup of an Echo with OpenDot',
+  'Newer original software', 'Way back without an end', 'OpenDot without a trace',
 ]
 const BROWSER_GAPS = [
   'The programs on the side of the Echo', 'Going on after an interruption', 'The way back', 'A second Echo in the same browser', 'Unseen start',
-  'Old kit image', 'Second write', 'Commands on the Echo', 'Late port', 'Report of another Echo', 'One damaged report', 'Stalled download',
+  'Old kit image', 'Second write', 'Commands on the Echo', 'OpenDot without a trace', 'Late port', 'Report of another Echo', 'One damaged report', 'Stalled download',
   'Two Echos on one computer', 'Test numbers for USB', 'Setting in advance', 'Tests with the real programs',
 ]
 const BEFORE = ['backup', 'extract', 'copy', 'package', 'keys']
