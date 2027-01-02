@@ -2,6 +2,8 @@ import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { describe, expect, test } from 'vitest'
 import { expectedAt, plan, rollbackOrder, stepAt, stepIndex, stepsFor, writesOf } from '../../src/core/plan'
+import { PRODUCT, VENDOR } from '../../src/host/serial'
+import { t } from '../../src/ui/text'
 
 const FORBIDDEN = /^(tee\d|idme_nand|persist|misc|mcupm_|scp_)/
 const KNOWN_GAPS = [
@@ -46,6 +48,15 @@ describe('the plan', () => {
       expect([0x0525, 0x0e8d, 0x18d1]).not.toContain(vendorId)
       if (plan.releaseKeys.length > 0) expect(vendorId === 0x1209 && productId < 0x10).toBe(false)
     }
+  })
+
+  test('the help beside the connect button names the USB numbers of the plan, and the ones that the direct mode finds', () => {
+    const pair = (...ids: number[]): string => ids.map((id) => id.toString(16).padStart(4, '0')).join(':')
+    const { fastboot, serial } = plan.device
+    const { vendorId, productId } = plan.usb.installer
+    const [all, direct] = t.wiring.ids.split(' In direct mode ')
+    expect(all?.match(/[0-9a-f]{4}:[0-9a-f]{4}/g)).toEqual([pair(fastboot.vendor, fastboot.product), pair(serial.vendor, serial.product), pair(vendorId, productId)])
+    expect(direct?.match(/[0-9a-f]{4}:[0-9a-f]{4}/g)).toEqual([pair(VENDOR, PRODUCT)])
   })
 
   test('no forbidden volume is writable or a write target, forward or back', () => {
