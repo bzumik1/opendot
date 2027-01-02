@@ -3,6 +3,7 @@ import asyncio
 import importlib.util
 import logging
 import pathlib
+import re
 
 spec = importlib.util.spec_from_file_location("stall", pathlib.Path(__file__).with_name("ha-core-stall-check.py"))
 stall = importlib.util.module_from_spec(spec)
@@ -50,7 +51,8 @@ async def scenario(hass, binary, key_file, key, wrong_key):
                 await asyncio.sleep(0.05)
         check(not agent.since(mark, "previous pipeline ended after reconnect"),
               "Core did not forward an obsolete run-end to the replacement connection")
-        check(len(agent.since(mark, "requested")) == 1, "nothing was started while waiting for the old pipeline")
+        check(len([line for line in agent.lines[mark:] if re.fullmatch(r"voice: run \d+ requested", line)]) == 1,
+              "nothing was started while waiting for the old pipeline")
         await lab.full_run("run after the reconnect")
         await interrupted("offline", lab.lose("lost, offline for 5 s", 5))
         await lab.full_run("run after 5 s offline")
