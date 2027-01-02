@@ -1,0 +1,39 @@
+name: diag
+on: push
+permissions:
+  contents: read
+jobs:
+  race:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        cause: ["panel fail 5 1", "panel take 5"]
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1
+        with:
+          python-version: "3.13"
+      - run: |
+          rustup toolchain install 1.100.0 --profile minimal
+          rustup default 1.100.0
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends espeak-ng flite sox
+          tools/wake-word-models.sh local/wake-word
+          pip install aioesphomeapi==46.35.1
+          cargo build --locked -p opendot-agent --all-features
+          cp target/debug/opendot-agent plain-agent
+          python tools/race.py "${{ matrix.cause }}"
+          cargo build --locked -p opendot-agent --all-features
+      - run: |
+          for chip in lp5036 is31fl3246; do
+            for agent in ./plain-agent target/debug/opendot-agent; do
+              echo "=== $chip $agent"
+              code=0
+              python -I tools/ha-wake-latency-check.py $agent local/wake-word/okay_nabu.tflite --repeat 0 --chip $chip --only dark || code=$?
+              echo "=== exit $code"
+            done
+          done
