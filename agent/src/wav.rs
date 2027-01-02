@@ -118,8 +118,12 @@ impl<R: Read> Decoder<R> {
     }
 
     pub fn next_block(&mut self) -> io::Result<Option<&[u8]>> {
+        self.next_part(BLOCK_BYTES)
+    }
+
+    pub fn next_part(&mut self, longest: usize) -> io::Result<Option<&[u8]>> {
         let frame = self.format.frame_bytes();
-        let capacity = BLOCK_BYTES - BLOCK_BYTES % frame;
+        let capacity = longest - longest % frame;
         if self.carry > 0 {
             self.block
                 .copy_within(self.filled..self.filled + self.carry, 0);
@@ -140,7 +144,10 @@ impl<R: Read> Decoder<R> {
                 {
                     Ok(read) => read,
                     Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                    Err(e) => return Err(e),
+                    Err(e) => {
+                        self.carry = std::mem::take(&mut self.filled);
+                        return Err(e);
+                    }
                 }
             };
             if read == 0 {
@@ -215,6 +222,48 @@ pub mod tests {
         (0..bytes).map(|i| (i * 7 % 251) as u8).collect()
     }
 
+    struct Halting<'a>(Trickle<'a>, bool);
+
+    impl Read for Halting<'_> {
+        fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+            self.1 = !self.1;
+            if self.1 {
+                return Err(ErrorKind::WouldBlock.into());
+            }
+            self.0.read(out)
+        }
+    }
+
+    #[test]
+    fn a_silent_source_loses_no_part_of_a_frame() {
+        let audio = pcm(400);
+        let mut bytes = header(16_000, 2, None);
+        let start = bytes.len();
+        bytes.extend_from_slice(&audio);
+        let mut decoder = Decoder::open(Halting(Trickle(&bytes), false)).err();
+        assert!(matches!(decoder.take(), Some(DecodeError::Io(_))));
+        let mut decoder = Decoder {
+            source: Halting(Trickle(&bytes[start..]), false),
+            format: Format {
+                rate: 16_000,
+                channels: 2,
+            },
+            remaining: None,
+            block: Box::new([0; BLOCK_BYTES]),
+            filled: 0,
+            carry: 0,
+        };
+        let mut out = Vec::new();
+        loop {
+            match decoder.next_block() {
+                Ok(Some(block)) => out.extend_from_slice(block),
+                Ok(None) => break,
+                Err(error) => assert_eq!(error.kind(), ErrorKind::WouldBlock),
+            }
+        }
+        assert_eq!(out, audio);
+    }
+
     struct Trickle<'a>(&'a [u8]);
 
     impl Read for Trickle<'_> {
@@ -269,6 +318,22 @@ pub mod tests {
         assert_eq!(out, audio[..10_000]);
         let (_, out) = decode(&bytes[..]).unwrap();
         assert_eq!(out, audio[..10_000]);
+    }
+
+    #[test]
+    fn a_part_is_never_longer_than_asked() {
+        let audio = pcm(10_000);
+        let mut bytes = header(16_000, 2, None);
+        bytes.extend_from_slice(&audio);
+        for (longest, whole) in [(4, 4), (7, 4), (1_001, 1_000), (BLOCK_BYTES, BLOCK_BYTES)] {
+            let mut decoder = Decoder::open(&bytes[..]).ok().unwrap();
+            let mut out = Vec::new();
+            while let Some(part) = decoder.next_part(longest).unwrap() {
+                assert!(part.len() == whole || out.len() + part.len() == audio.len());
+                out.extend_from_slice(part);
+            }
+            assert_eq!(out, audio);
+        }
     }
 
     #[test]

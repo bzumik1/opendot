@@ -89,6 +89,11 @@ impl<S: Sink> Sink for Ceiling<S> {
         self.sink.started()
     }
 
+    #[cfg(feature = "announce")]
+    fn keep(&mut self, cancel: &AtomicBool) -> bool {
+        self.sink.keep(cancel)
+    }
+
     fn healthy(&self) -> bool {
         !self.broken && self.sink.healthy()
     }
