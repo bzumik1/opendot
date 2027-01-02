@@ -54,6 +54,8 @@ pub(super) struct Returns {
     short: u32,
     live: bool,
     place: Option<Place>,
+    rested: Option<u64>,
+    cut: bool,
 }
 
 impl Returns {
@@ -64,14 +66,18 @@ impl Returns {
         heard: u64,
         place: Place,
     ) -> Option<Loss> {
+        let cut = matches!(refusal, Refusal::Io | Refusal::BadResponse);
         let before = match self.last {
             Some((before, since)) if before == heard => {
-                return (refusal != Refusal::Cancelled).then_some(Loss { since, again: true });
+                let over = refusal == Refusal::Cancelled || cut && self.cut;
+                return (!over).then_some(Loss { since, again: true });
             }
             Some((before, _)) => before,
             None => 0,
         };
-        if refusal != Refusal::Stalled || self.place.replace(place) == Some(place) {
+        let rested = self.rested.take();
+        self.cut = cut && rested.is_some_and(|rest| heard - rest <= bytes_in(format, STEADY));
+        if !(self.cut || refusal == Refusal::Stalled) || self.place.replace(place) == Some(place) {
             return None;
         }
         if heard - before >= bytes_in(format, STEADY) {
@@ -84,6 +90,10 @@ impl Returns {
             since: now,
             again: false,
         })
+    }
+
+    pub(super) fn rested(&mut self, heard: u64) {
+        self.rested = Some(heard);
     }
 
     pub(super) fn ended(&mut self, format: Format, heard: u64, listened: Duration) -> bool {
