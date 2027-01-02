@@ -47,6 +47,7 @@ pub struct Pace {
     pub listened: Duration,
     pub revive: Duration,
     pub spare: Duration,
+    pub rested: Duration,
 }
 
 impl Default for Pace {
@@ -63,6 +64,7 @@ impl Default for Pace {
             listened: Duration::from_secs(60),
             revive: Duration::from_secs(60),
             spare: Duration::from_secs(30),
+            rested: Duration::from_secs(30),
         }
     }
 }
@@ -358,8 +360,12 @@ impl Reader {
             heard += block.len() as u64;
             place.add(&block);
             opening.keep(&block);
+            let offered = Instant::now();
             if !block.is_empty() && self.sender.send(Event::Block(block)).is_err() {
                 return Ok(());
+            }
+            if offered.elapsed() >= self.desk.pace.rested {
+                returns.rested(heard);
             }
             if let Some(Err(error)) = &last
                 && self.entry.repeatable
