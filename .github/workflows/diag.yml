@@ -1,0 +1,109 @@
+name: diag player silence
+on:
+  push:
+    branches: [t3-jakub-macbook-pro/v1-diag-r9-silence]
+permissions:
+  contents: read
+defaults:
+  run:
+    shell: bash
+env:
+  CARGO_INCREMENTAL: 0
+jobs:
+  new:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: {persist-credentials: false}
+      - run: |
+          rustup toolchain install 1.100.0 --profile minimal --component clippy,rustfmt
+          rustup default 1.100.0
+          cargo fmt --all --check
+          cargo clippy --locked -p opendot-agent --features speaker-output --all-targets -- -D warnings
+      - run: |
+          code=0
+          cargo test --locked -p opendot-agent --features speaker-output --bin opendot-agent -- silence speaker alsa wav:: http_source dl2 --show-output > test.log 2>&1 || code=$?
+          grep -E "^TIME|^test .*(FAILED|silence_tests)|^test result|^error" test.log
+          [ $code = 0 ] || sed -n '/^failures:/,$p' test.log | head -200
+          exit $code
+  guest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: {persist-credentials: false}
+      - run: |
+          rustup toolchain install 1.100.0 --profile minimal --target aarch64-unknown-linux-musl
+          rustup default 1.100.0
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends jq flite sox gcc-aarch64-linux-gnu libc6-dev-arm64-cross
+          sh tools/player-loop/ci/root.sh
+          tools/wake-word-models.sh target/aloop-ci
+          cd target/aloop-ci
+          for clip in word command; do
+            phrase="okay nabu"
+            if [ "$clip" = command ]; then phrase="lights on"; fi
+            flite -voice slt -t "$phrase" -o "$clip.wav"
+            sox -R "$clip.wav" -r 16000 -c 1 -b 16 -t raw "$clip.pcm" gain -n -6 silence 1 0.01 0.5% reverse silence 1 0.01 0.5% reverse
+          done
+      - run: |
+          docker build --iidfile target/aloop-ci/tools.id - <bootctl-ubi/lab/ci.Dockerfile
+          export ALOOP_IMAGE=$(cat target/aloop-ci/tools.id)
+          echo "ALOOP_IMAGE=$ALOOP_IMAGE" >> "$GITHUB_ENV"
+          curl --fail --location --retry 3 --proto '=https' -o target/linux.tar.xz https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.120.tar.xz
+          sh bootctl-ubi/lab/prepare-kernel-net.sh target/linux.tar.xz
+          ALOOP_TREE=$PWD/out/ubi-lab-net/linux sh tools/player-loop/ci/kernel.sh
+      - run: |
+          grep '^speaker_guest::' tools/player-loop/ci/cases > cases.now
+          cp cases.now tools/player-loop/ci/cases
+          sh tools/player-loop/ci/build.sh
+          sh tools/player-loop/ci/run.sh
+  today:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: {persist-credentials: false}
+      - run: |
+          rustup toolchain install 1.100.0 --profile minimal
+          rustup default 1.100.0
+          sha=$(awk '$1 == "read-ahead" {print $2}' tools/r9/trees.txt)
+          git fetch -q --depth 1 https://github.com/${{ github.repository }} "$sha"
+          git worktree add -q /tmp/src "$sha"
+          cp agent/src/announce/silence_tests.rs /tmp/src/agent/src/announce/
+          python3 -I tools/r9/today.py /tmp/src/agent/src/announce/silence_tests.rs
+          cd /tmp/src
+          printf '\n#[cfg(all(test, feature = "speaker-output"))]\n#[path = "announce/silence_tests.rs"]\nmod silence_tests;\n' >> agent/src/announce.rs
+          cargo test --locked -p opendot-agent --features speaker-output --bin opendot-agent -- silence_tests --show-output > test.log 2>&1 || true
+          grep -E "^TIME|^test .*silence_tests|^test result|^error|^the speaker stopped|stopped for good" test.log
+  pace:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with: {persist-credentials: false}
+      - run: |
+          rustup toolchain install 1.100.0 --profile minimal
+          rustup default 1.100.0
+          sha=$(awk '$1 == "read-ahead" {print $2}' tools/r9/trees.txt)
+          git fetch -q --depth 1 https://github.com/${{ github.repository }} "$sha"
+          git worktree add -q /tmp/old "$sha"
+          git worktree add -q /tmp/new HEAD
+          cp agent/src/announce/silence_tests.rs /tmp/old/agent/src/announce/
+          python3 -I tools/r9/today.py /tmp/old/agent/src/announce/silence_tests.rs
+          printf '\n#[cfg(all(test, feature = "speaker-output"))]\n#[path = "announce/silence_tests.rs"]\nmod silence_tests;\n' >> /tmp/old/agent/src/announce.rs
+          export CARGO_TARGET_DIR=/tmp/target
+          for tree in old new; do
+            cat tools/r9/pace_extra.rs >> /tmp/$tree/agent/src/announce/silence_tests.rs
+            bin=$(cd /tmp/$tree && cargo test --locked -p opendot-agent --features speaker-output --bin opendot-agent --no-run --message-format=json | jq -r 'select(.executable != null and .profile.test) | .executable' | tail -1)
+            cp "$bin" /tmp/$tree.test
+          done
+          for round in 1 2; do
+            for tree in old new; do
+              for part in lab_same lab_cost lab_pace; do
+                (cd /tmp/$tree/agent && /tmp/$tree.test "silence_tests::$part" --show-output --test-threads 1 > /tmp/out.log 2>&1) || tail -30 /tmp/out.log
+                grep -E "^(TIME|SAME|COST)" /tmp/out.log | sed "s/^/$tree /" || true
+              done
+            done
+          done
