@@ -40,6 +40,9 @@ const MODEL: &str = "Echo Dot (5th Gen)";
 pub const PROJECT_NAME: &str = "opendot.agent";
 const MAX_CLIENTS: usize = 4;
 const MAX_WAITING_BYTES: usize = 4096;
+const SEND: &str = "send";
+const SETSOCKOPT: &str = "setsockopt";
+const WAKE: &str = "socketpair or ioctl";
 
 pub const HELLO_REQUEST: u32 = 1;
 pub const HELLO_RESPONSE: u32 = 2;
@@ -415,27 +418,31 @@ impl<'a> Connection<'a> {
     }
 
     fn serve(&mut self) -> io::Result<&'static str> {
-        self.stream.set_nodelay(true)?;
         self.stream
-            .set_write_timeout(Some(self.config.write_timeout))?;
+            .set_nodelay(true)
+            .and_then(|()| {
+                self.stream
+                    .set_write_timeout(Some(self.config.write_timeout))
+            })
+            .map_err(failed(SETSOCKOPT))?;
         if let Some(voice) = self.config.voice.as_deref() {
-            limit_send_buffer(&self.stream)?;
-            self.voice = Some(voice.attach()?);
+            limit_send_buffer(&self.stream).map_err(failed(SETSOCKOPT))?;
+            self.voice = Some(voice.attach().map_err(failed(WAKE))?);
         }
         #[cfg(feature = "media-output")]
         if let Some(output) = self.config.output.as_deref() {
-            self.output = Some(output.attach()?);
+            self.output = Some(output.attach().map_err(failed(WAKE))?);
         }
         #[cfg(feature = "announce-https")]
         self.keep_time()?;
         if let Some(diagnostics) = self.config.diagnostics.as_deref() {
-            self.diagnostics = Some(diagnostics.attach()?);
+            self.diagnostics = Some(diagnostics.attach().map_err(failed(WAKE))?);
         }
         if let Some(ambient) = self.config.ambient.as_deref() {
-            self.ambient = Some(ambient.attach()?);
+            self.ambient = Some(ambient.attach().map_err(failed(WAKE))?);
         }
         if let Some(presence) = self.config.presence.as_deref() {
-            self.presence = Some(presence.attach()?);
+            self.presence = Some(presence.attach().map_err(failed(WAKE))?);
         }
         let mut chunk = [0u8; 1024];
         loop {
@@ -543,7 +550,8 @@ impl<'a> Connection<'a> {
             }
             if self.wakes().next().is_none() {
                 self.stream
-                    .set_read_timeout(Some(wait.max(Duration::from_millis(1))))?;
+                    .set_read_timeout(Some(wait.max(Duration::from_millis(1))))
+                    .map_err(failed(SETSOCKOPT))?;
             } else if !self.poll(wait, step)? || held {
                 continue;
             }
@@ -558,7 +566,7 @@ impl<'a> Connection<'a> {
                     continue;
                 }
                 Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
+                Err(e) => return Err(failed("read")(e)),
             }
         }
     }
@@ -649,7 +657,7 @@ impl<'a> Connection<'a> {
         if self.noise.is_none() || !needed {
             return Ok(());
         }
-        let (clock, wake) = Clock::pair(session_time::PATIENCE)?;
+        let (clock, wake) = Clock::pair(session_time::PATIENCE).map_err(failed(WAKE))?;
         let clock = Arc::new(clock);
         if let Some(link) = &mut self.voice {
             link.clock = Some(Arc::clone(&clock));
@@ -753,7 +761,7 @@ impl<'a> Connection<'a> {
             self.wakes()
                 .map(|wake| poll_fd(wake.as_raw_fd(), libc::POLLIN)),
         );
-        poll_all(&mut fds, wait)?;
+        poll_all(&mut fds, wait).map_err(failed("poll"))?;
         for (fd, wake) in fds[1..].iter().zip(self.wakes()) {
             if fd.revents != 0 {
                 voice::clear_wake(wake);
@@ -779,7 +787,7 @@ impl<'a> Connection<'a> {
                 Err(rejected) => Err(rejected),
             };
             match step {
-                Ok(Step::Reply(bytes)) => self.stream.write_all(&bytes)?,
+                Ok(Step::Reply(bytes)) => self.stream.write_all(&bytes).map_err(failed(SEND))?,
                 Ok(Step::Message(kind, payload)) => return Ok(Some(Frame { kind, payload })),
                 Err(rejected) => {
                     if !rejected.reply.is_empty() {
@@ -941,7 +949,7 @@ impl<'a> Connection<'a> {
     fn send(&mut self, kind: u32, payload: &[u8]) -> io::Result<()> {
         if self.voice.is_none() {
             let bytes = self.seal(kind, payload)?;
-            return self.stream.write_all(&bytes);
+            return self.stream.write_all(&bytes).map_err(failed(SEND));
         }
         let payload = Wiped::new(payload.to_vec());
         self.outbox.waiting.push_back((kind, payload));
@@ -968,7 +976,7 @@ impl<'a> Connection<'a> {
                     return Ok(());
                 }
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                Err(e) => return Err(e),
+                Err(e) => return Err(failed(SEND)(e)),
             }
         }
     }
@@ -980,7 +988,7 @@ impl Outlet for Connection<'_> {
             return Ok(false);
         }
         let mut fds = [poll_fd(self.stream.as_raw_fd(), libc::POLLOUT)];
-        poll_all(&mut fds, Duration::ZERO)?;
+        poll_all(&mut fds, Duration::ZERO).map_err(failed("poll"))?;
         Ok(fds[0].revents != 0)
     }
 
@@ -993,6 +1001,10 @@ impl Outlet for Connection<'_> {
         self.outbox.waiting.push_front((kind, payload));
         self.flush()
     }
+}
+
+fn failed(call: &'static str) -> impl FnOnce(io::Error) -> io::Error {
+    move |e| io::Error::new(e.kind(), format!("{call}: {e}"))
 }
 
 fn send_now(stream: &TcpStream, bytes: &[u8]) -> io::Result<usize> {
@@ -2515,6 +2527,44 @@ pub(crate) mod tests {
             stream.shutdown(std::net::Shutdown::Both).unwrap();
             writer.join().unwrap();
         });
+    }
+
+    #[test]
+    fn a_failed_call_is_named_and_keeps_its_kind() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        for voice in [None, Some(Arc::new(Voice::synthetic()))] {
+            let mut config = Config::new(identity(), Arc::new(|| None));
+            config.voice = voice;
+            let mut client = Client::connect(listener.local_addr().unwrap());
+            let (stream, _) = listener.accept().unwrap();
+            thread::scope(|scope| {
+                let server = scope.spawn(|| Connection::new(stream, &config, Instant::now()).run());
+                client.send(HELLO_REQUEST, &[]);
+                assert_eq!(client.0.peek(&mut [0]).unwrap(), 1);
+                drop(client);
+                let error = server.join().unwrap().unwrap_err();
+                assert_eq!(error.kind(), ErrorKind::ConnectionReset);
+                assert!(error.to_string().starts_with("read: "), "{error}");
+            });
+
+            let _client = Client::connect(listener.local_addr().unwrap());
+            let (stream, _) = listener.accept().unwrap();
+            stream.shutdown(std::net::Shutdown::Write).unwrap();
+            let mut connection = Connection::new(stream, &config, Instant::now());
+            if let Some(voice) = config.voice.as_deref() {
+                connection.voice = Some(voice.attach().unwrap());
+            }
+            let outlet: &mut dyn Outlet = &mut connection;
+            for error in [
+                outlet.send(PING_REQUEST, &[]).unwrap_err(),
+                outlet.send_first(PING_REQUEST, &[]).unwrap_err(),
+            ] {
+                assert_eq!(error.kind(), ErrorKind::BrokenPipe);
+                assert!(error.to_string().starts_with("send: "), "{error}");
+            }
+        }
+        let error = failed("poll")(io::Error::from_raw_os_error(libc::EFAULT));
+        assert_eq!(error.to_string(), "poll: Bad address (os error 14)");
     }
 
     #[test]
