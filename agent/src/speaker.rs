@@ -103,6 +103,7 @@ pub trait Board {
 
 struct Stream<P> {
     sink: AlsaSink<P>,
+    fed: Instant,
 }
 
 pub struct Speaker<B: Board, V: Voicing> {
@@ -113,6 +114,8 @@ pub struct Speaker<B: Board, V: Voicing> {
     latched: bool,
     reasons: Vec<String>,
     restarts: u32,
+    #[cfg(test)]
+    underruns: Vec<String>,
 }
 
 impl<B: Board, V: Voicing> Speaker<B, V> {
@@ -127,6 +130,8 @@ impl<B: Board, V: Voicing> Speaker<B, V> {
             latched: false,
             reasons: Vec::new(),
             restarts: 0,
+            #[cfg(test)]
+            underruns: Vec::new(),
         })
     }
 
@@ -141,6 +146,12 @@ impl<B: Board, V: Voicing> Speaker<B, V> {
             self.reasons.push(reason.to_owned());
             eprintln!("output: speaker stopped for good: {reason}");
         }
+    }
+
+    fn report_underrun(&mut self, details: String) {
+        eprintln!("output: speaker underrun {details}");
+        #[cfg(test)]
+        self.underruns.push(details);
     }
 
     fn wait_off(&mut self) -> bool {
@@ -201,7 +212,10 @@ impl<B: Board, V: Voicing> Speaker<B, V> {
         };
         let mut sink = AlsaSink::new(pcm, dl2::FORMAT, BUFFER_FRAMES);
         sink.begin(format);
-        self.stream = Some(Stream { sink });
+        self.stream = Some(Stream {
+            sink,
+            fed: Instant::now(),
+        });
         true
     }
 
@@ -264,6 +278,8 @@ impl<B: Board, V: Voicing> Speaker<B, V> {
                 return false;
             };
             let played = stream.sink.write(pcm, cancel);
+            let silent = stream.fed.elapsed().as_millis();
+            stream.fed = Instant::now();
             if self.board.fault() {
                 self.latch("the amplifier reports a fault");
                 self.finish();
@@ -276,21 +292,29 @@ impl<B: Board, V: Voicing> Speaker<B, V> {
                 stream.sink.fault() == Some(Fault::Xrun) && stream.sink.halt_error().is_none();
             self.finish();
             if underrun && !restart {
-                eprintln!("output: speaker underrun after the last sample");
+                self.report_underrun(format!(
+                    "after the last sample, {silent} ms after the last block"
+                ));
                 return !self.latched && !cancel.load(Ordering::SeqCst);
             }
             let Some(format) = self.pending else {
                 return false;
             };
-            if !underrun
-                || self.latched
-                || cancel.load(Ordering::SeqCst)
-                || self.restarts >= MAX_RESTARTS
-            {
+            if !underrun || self.latched || cancel.load(Ordering::SeqCst) {
+                return false;
+            }
+            if self.restarts >= MAX_RESTARTS {
+                self.report_underrun(format!(
+                    "{}, {silent} ms after the last block, given up",
+                    self.restarts + 1
+                ));
                 return false;
             }
             self.restarts += 1;
-            eprintln!("output: speaker underrun, playing on");
+            self.report_underrun(format!(
+                "{} of {MAX_RESTARTS}, {silent} ms after the last block, playing on",
+                self.restarts
+            ));
             if !self.start(format) {
                 return false;
             }
@@ -1263,6 +1287,92 @@ pub(crate) mod tests {
         assert_eq!(count(&handle, "silence"), 0);
         lock(&handle).xruns = 0;
         assert!(stream(&mut speaker, 500, &cancel));
+    }
+
+    fn after_the_last_block(details: &str, before: &str, after: &str) -> u64 {
+        details
+            .strip_prefix(before)
+            .and_then(|rest| rest.strip_suffix(after))
+            .and_then(|time| time.strip_suffix(" ms after the last block"))
+            .unwrap_or_else(|| panic!("{details}"))
+            .parse()
+            .unwrap()
+    }
+
+    #[test]
+    fn the_log_counts_the_underruns_and_says_how_long_nothing_came() {
+        const PAUSE: u64 = 120;
+        let cancel = AtomicBool::new(false);
+        let (mut speaker, handle) = fixture(-30);
+        speaker.begin(dl2::FORMAT);
+        for number in 1..=MAX_RESTARTS {
+            assert!(speaker.write(&data(500, 7), &cancel));
+            thread::sleep(Duration::from_millis(PAUSE));
+            lock(&handle).xruns = 1;
+            assert!(speaker.write(&data(500, 7), &cancel));
+            let silent = after_the_last_block(
+                speaker.underruns.last().unwrap(),
+                &format!("{number} of 8, "),
+                ", playing on",
+            );
+            assert!((PAUSE..PAUSE * 8).contains(&silent), "{silent}");
+        }
+        assert_eq!(speaker.underruns.len(), 8);
+        thread::sleep(Duration::from_millis(PAUSE));
+        lock(&handle).xruns = 1;
+        assert!(!speaker.write(&data(500, 7), &cancel));
+        assert_eq!(speaker.underruns.len(), 9);
+        let silent = after_the_last_block(&speaker.underruns[8], "9, ", ", given up");
+        assert!((PAUSE..PAUSE * 8).contains(&silent), "{silent}");
+        lock(&handle).xruns = 0;
+        speaker.begin(dl2::FORMAT);
+        assert!(speaker.write(&data(500, 7), &cancel));
+        thread::sleep(Duration::from_millis(PAUSE));
+        lock(&handle).xruns = 1;
+        assert!(speaker.drain(&cancel));
+        let silent = after_the_last_block(&speaker.underruns[9], "after the last sample, ", "");
+        assert!((PAUSE..PAUSE * 8).contains(&silent), "{silent}");
+        assert_eq!(speaker.underruns.len(), 10);
+    }
+
+    #[test]
+    fn a_second_underrun_in_one_block_does_not_count_the_same_silence_again() {
+        const PAUSE: u64 = 400;
+        let cancel = AtomicBool::new(false);
+        let (mut speaker, handle) = fixture(-30);
+        speaker.begin(dl2::FORMAT);
+        assert!(speaker.write(&data(500, 7), &cancel));
+        thread::sleep(Duration::from_millis(PAUSE));
+        lock(&handle).xruns = 2;
+        assert!(speaker.write(&data(500, 7), &cancel));
+        let silent = |at: usize| {
+            after_the_last_block(
+                &speaker.underruns[at],
+                &format!("{} of 8, ", at + 1),
+                ", playing on",
+            )
+        };
+        assert!(silent(0) >= PAUSE);
+        assert!(silent(1) < PAUSE);
+    }
+
+    #[test]
+    fn a_stop_or_another_error_is_not_reported_as_an_underrun() {
+        let (mut speaker, handle) = fixture(-30);
+        let cancel = Arc::new(AtomicBool::new(false));
+        {
+            let mut shared = lock(&handle);
+            shared.xruns = 1;
+            shared.cancel_on_xrun = Some(Arc::clone(&cancel));
+        }
+        speaker.begin(dl2::FORMAT);
+        assert!(!speaker.write(&data(500, 7), &cancel));
+        assert!(speaker.underruns.is_empty());
+        let (mut speaker, handle) = fixture(-30);
+        lock(&handle).write_error = Some((1, EIO));
+        speaker.begin(dl2::FORMAT);
+        assert!(!speaker.write(&data(500, 7), &AtomicBool::new(false)));
+        assert!(speaker.underruns.is_empty());
     }
 
     #[test]
