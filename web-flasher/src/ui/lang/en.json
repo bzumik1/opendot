@@ -307,13 +307,14 @@
     "back": "The return of the original software stopped",
     "differs": "The software of this Echo is not the one OpenDot was tested with, or a part of it could not be read.",
     "unchanged": "Nothing was changed.",
+    "earlier": "If OpenDot was already being installed on this Echo, do not unplug anything yet. The help explains what to do next.",
     "uncertain": {
       "text": "A part of the memory of the Echo is damaged or stored twice, and it is not certain which version is valid. This backup cannot be used.",
-      "next": "Unplug the power of the Echo and leave the USB cable connected. Plug the power in again, let the Echo start normally and wait until it is ready. That may help. Then click “Try again” to make a new backup. If this message comes back, OpenDot cannot be installed on this Echo: unplug the power and the USB cable, then plug the power in and use the Echo as before. Keep the backup."
+      "next": "If OpenDot was already being installed on this Echo and the installation ended early, do not unplug anything: the Echo may not start without this computer. Leave both cables connected, keep every backup and ask for help with OpenDot. Otherwise unplug the power of the Echo and leave the USB cable connected. Plug the power in again, let the Echo start normally and wait until it is ready. That may help. Then click “Try again” to make a new backup. If this message comes back, OpenDot cannot be installed on this Echo: unplug the power and the USB cable, then plug the power in and use the Echo as before. Keep the backup."
     },
     "unnamed": {
       "text": "The memory of the Echo holds data that the program cannot assign to anything. It may be a part of the original software that the backup would miss, so OpenDot cannot be installed on this Echo with this program.",
-      "next": "Trying again or starting the Echo normally will probably not solve this. Unplug the power and the USB cable, then plug the power in and use the Echo as before. Keep the backup."
+      "next": "Trying again or starting the Echo normally will probably not solve this. If OpenDot was already being installed on this Echo and the installation ended early, do not unplug anything: the Echo may not start without this computer. Leave both cables connected, keep every backup and ask for help with OpenDot. Otherwise unplug the power and the USB cable, then plug the power in and use the Echo as before. Keep the backup."
     },
     "retry": {
       "next": "Check both cables and leave the power connected.",
@@ -479,7 +480,7 @@
     },
     "other": {
       "q": "The Echo has different software",
-      "a": "OpenDot was not tried with it, so it cannot be installed there. Only if the screen says that nothing was changed: unplug the power and the USB cable, then plug the power in and use the Echo as before. Keep the backup. If the screen does not say so, the program may already have written to the Echo: leave both cables connected, keep the backup and ask for help with OpenDot. If the return of the original software stopped with this message, this program cannot bring it back. If the installation stopped with it, the program may refuse the return too."
+      "a": "OpenDot was not tried with the software of this Echo, or a part of it could not be read. So OpenDot cannot be installed there now. If OpenDot was already being installed on this Echo and the installation ended early, do not unplug anything: the Echo may not start without this computer. Leave both cables connected, keep every backup and ask for help with OpenDot. Otherwise, and only if the screen says that nothing was changed: unplug the power and the USB cable, then plug the power in and use the Echo as before. Keep the backup. If the screen does not say so, the program may already have written to the Echo: leave both cables connected, keep the backup and ask for help with OpenDot. If the return of the original software stopped with this message, this program cannot bring it back. If the installation stopped with it, the program may refuse the return too."
     },
     "unverified": {
       "q": "What if the start of OpenDot could not be verified?",
@@ -495,7 +496,11 @@
     },
     "unnamed": {
       "q": "The memory of the Echo holds data that nobody can assign",
-      "a": "A mark in the memory of the Echo that says what a piece of data belongs to is damaged. The piece may be unimportant, or it may be a part of the original software. The program cannot tell, and without a complete backup there would be no safe way back. So it wrote no part of OpenDot, and OpenDot cannot be installed on this Echo with this program. Trying again or starting the Echo normally will probably not solve this. Unplug the power and the USB cable, then plug the power in and use the Echo as before. Keep the backup."
+      "a": "A mark in the memory of the Echo that says what a piece of data belongs to is damaged. The piece may be unimportant, or it may be a part of the original software. The program cannot tell, and without a complete backup there would be no safe way back. So it wrote no part of OpenDot, and OpenDot cannot be installed on this Echo with this program. Trying again or starting the Echo normally will probably not solve this. If OpenDot was already being installed on this Echo and the installation ended early, do not unplug anything: the Echo may not start without this computer. Leave both cables connected, keep every backup and ask for help with OpenDot. Otherwise unplug the power and the USB cable, then plug the power in and use the Echo as before. Keep the backup."
+    },
+    "earlier": {
+      "q": "An earlier installation is on this Echo",
+      "a": "The program found OpenDot, or files of an earlier installation, on this Echo. It does not install over them. If the earlier installation ended early, the Echo may not start without this computer. So leave both cables connected and ask for help with OpenDot, also if you are not sure. Only if the Echo started normally just before you began here: unplug the power and the USB cable, then plug the power in and use the Echo as before. If you have a backup from before the earlier installation, keep it. It may be the only way back to the original software, because a part of that software may be missing in the new backup. Keep the new backup too, and never send a backup to anybody."
     },
     "stop": {
       "q": "The program stopped and offers no next step",

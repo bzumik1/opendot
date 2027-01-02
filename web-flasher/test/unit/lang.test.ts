@@ -140,13 +140,28 @@ describe('stops and results', () => {
   test('other software opens its own help entry', () => {
     expect(stopView(problem('E_DEVICE', ['misc']))).toMatchObject({ text: 'stopped.differs', action: 'help', entry: 'other' })
     expect(stopView(problem('E_DEVICE'))).toMatchObject({ text: 'stopped.codes.E_DEVICE', entry: 'stop' })
+    expect(stopView(problem('E_DEVICE', ['volume-table']))).toMatchObject({ next: 'stopped.earlier', action: 'help', entry: 'other' })
+    expect(stopView(problem('E_DEVICE'))).not.toHaveProperty('next')
+    expect(stopView(problem('E_DEVICE', ['volume-table']), true)).not.toHaveProperty('next')
+  })
+
+  test.each([['en', 'the installation ended early', /unplug the power/i], ['cs', 'instalace skončila předčasně', /odpojte napájení/i]] as const)('no advice to unplug comes before the warning about an installation that ended early (%s)', (name, warning, unplug) => {
+    for (const key of ['stopped.uncertain.next', 'stopped.unnamed.next', 'help.other.a', 'help.unnamed.a']) {
+      const text = translate(name, key)
+      expect(text.indexOf(warning), key).toBeGreaterThan(-1)
+      expect(text.search(unplug), key).toBeGreaterThan(text.indexOf(warning))
+    }
   })
 
   test('the companion says that an earlier installation may have replaced the original software', () => {
-    expect(stopView(problem('E_DEVICE', ['opendot']))).toMatchObject({ text: 'ended.reason.present', action: 'help', entry: 'other' })
-    expect(stopView(problem('E_DEVICE', ['userdata']))).toMatchObject({ text: 'ended.reason.leftover', action: 'help', entry: 'other' })
-    expect(stopView(problem('E_DEVICE', ['userdata', 'misc']))).toMatchObject({ text: 'stopped.differs' })
-    expect(stopView(problem('E_DEVICE', ['userdata']), true)).toMatchObject({ title: 'stopped.back', text: 'stopped.differs' })
+    expect(stopView(problem('E_DEVICE', ['opendot']))).toMatchObject({ title: 'stopped.title', text: 'ended.reason.present', action: 'help', entry: 'earlier' })
+    expect(stopView(problem('E_DEVICE', ['userdata']))).toMatchObject({ title: 'stopped.title', text: 'ended.reason.leftover', action: 'help', entry: 'earlier' })
+    expect(stopView(problem('E_DEVICE', ['userdata', 'misc']))).toMatchObject({ text: 'stopped.differs', entry: 'other' })
+    expect(stopView(problem('E_DEVICE', ['userdata']), true)).toMatchObject({ title: 'stopped.back', text: 'stopped.differs', entry: 'other' })
+  })
+
+  test('settings of the Echo that could not be checked are not called an earlier installation', () => {
+    expect(stopView(problem('E_DEVICE', ['userdata-state']))).toMatchObject({ text: 'stopped.differs', action: 'help', entry: 'other' })
   })
 
   test('an uncertain part of the backup says how to make a new one', () => {
@@ -218,7 +233,7 @@ describe('stops and results', () => {
   })
 
   test('the help has the entries of the stops', () => {
-    expect(QUESTIONS.map((entry) => entry.id)).toEqual(expect.arrayContaining(['other', 'unverified', 'address', 'return', 'stop']))
+    expect(QUESTIONS.map((entry) => entry.id)).toEqual(expect.arrayContaining(['other', 'earlier', 'unverified', 'address', 'return', 'stop']))
   })
 })
 
@@ -248,7 +263,7 @@ describe('the end of an installation in the page', () => {
       expect(endView(problem(code), WRITING).steps, code).toContain('ended.written.again')
     }
     expect(endView(problem('E_BL2'), CLEAN)).toMatchObject({ reason: 'ended.reason.missed', state: 'ended.clean.state', again: true })
-    expect(endView(problem('E_BACKUP', ['unread-block']), CLEAN)).toMatchObject({ reason: 'stopped.uncertain.text', again: true, report: false })
+    expect(endView(problem('E_BACKUP', ['unread-block']), CLEAN)).toMatchObject({ reason: 'stopped.uncertain.text', again: true, report: false, steps: ['ended.clean.earlier', 'ended.clean.power', 'ended.clean.again'] })
     for (const checks of [['unnamed-data'], ['unnamed-data', 'unread-block']]) {
       const end = endView(problem('E_BACKUP', checks), CLEAN)
       expect(end).toMatchObject({ reason: 'stopped.unnamed.text', entry: 'other', again: false, report: false })

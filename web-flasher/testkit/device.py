@@ -2014,6 +2014,9 @@ class FactoryFlash(Flash):
         if args:
             self.usage()
         self.access_gate()
+        refusal = self.sim.faults().get("access-check")
+        if refusal:
+            die(f"userdata {refusal}")
         for name in ("opendot", "opendot.before.tar", "opendot.before.tar.new", "techo5-linux", "techo5-linux.new"):
             if present(self.user / name):
                 die(f"userdata already holds {name}")

@@ -517,7 +517,7 @@ const Stopped = ({ simple, busy, send, reveal, openHelp, demo, machine }: Props 
     help: () => openHelp(view.entry ?? 'all'),
     restore: () => send({ go: 'restore-ask' }),
   }
-  const unchanged = problem.checks.length > 0 && simple.untouched
+  const unchanged = problem.checks.length > 0 && simple.untouched && view.entry !== 'earlier'
   return (
     <Card eyebrow={eyebrow} title={t(view.title)}>
       {view.text ? (

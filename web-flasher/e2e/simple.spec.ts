@@ -166,10 +166,11 @@ test('a stop shows one sentence and one next action', async ({ page }) => {
   await press(page, 'I unplugged the power')
   await mock.show(stopped('E_DEVICE', 'help', ['misc', 'volume-table']))
   await expect(page.locator('main').getByText('Nothing was changed.')).toBeVisible()
+  await expect(page.locator('main').getByText(en.stopped.earlier)).toBeVisible()
   await page.getByText('Details', { exact: true }).click()
   await expect(page.locator('.technical pre')).toContainText('misc, volume-table')
   await press(page, 'Open help')
-  await expect(page.getByRole('dialog').locator('details')).toHaveCount(12)
+  await expect(page.getByRole('dialog').locator('details')).toHaveCount(13)
   await expect(page.getByRole('dialog').locator('details[open]')).toHaveAttribute('data-entry', 'other')
   await expect(page.locator('details[data-entry=other] summary')).toBeFocused()
   await press(page, 'Close')
@@ -207,6 +208,22 @@ for (const [language, text] of [['en', en], ['cs', cs]] as const) {
       const open = page.getByRole('dialog').locator('details[open]')
       await expect(open).toHaveAttribute('data-entry', 'unnamed')
       await expect(open).toContainText(text.help.unnamed.a)
+    })
+  }
+}
+
+for (const [language, text] of [['en', en], ['cs', cs]] as const) {
+  for (const [check, reason] of [['opendot', text.ended.reason.present], ['userdata', text.ended.reason.leftover]] as const) {
+    test(`an Echo with an earlier installation gets its own help and no report (${language}, ${check})`, async ({ page }) => {
+      const mock = await mockCompanion(page, state({ screen: 'stopped', stage: 3, problem: stop('E_DEVICE', 'help', [check]) }), { lang: language })
+      await mock.open()
+      await look(page, text.stopped.title, 1)
+      await expect(page.locator('main .notice')).toHaveText(reason)
+      await expect(page.locator('details.compat')).toHaveCount(0)
+      await press(page, text.stopped.help.button)
+      const open = page.getByRole('dialog').locator('details[open]')
+      await expect(open).toHaveAttribute('data-entry', 'earlier')
+      await expect(open).toContainText(text.help.earlier.a)
     })
   }
 }
