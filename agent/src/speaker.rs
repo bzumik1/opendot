@@ -20,6 +20,11 @@ pub const CEILING_RANGE: std::ops::RangeInclusive<i32> = -60..=-12;
 pub const DEFAULT_CEILING: i32 = -31;
 pub const OFF_WAIT: Duration = Duration::from_millis(200);
 const MAX_RESTARTS: u32 = 8;
+const LOW_FRAMES: u64 = 2_880;
+const FILL_FRAMES: u64 = 1_920;
+const EDGE_FRAMES: u64 = 480;
+const QUIET_FRAMES: u64 = 60 * 96_000;
+const GAP_LINES: u32 = 8;
 const OFF_STEP: Duration = Duration::from_millis(10);
 const ENODATA: i32 = 61;
 const GAIN_ONE: i64 = 1 << 16;
@@ -101,6 +106,70 @@ pub trait Board {
     fn silence(&mut self) -> Result<(), String>;
 }
 
+#[derive(Default)]
+struct Silence {
+    last: [i16; 2],
+    faded: u64,
+    rising: Option<u64>,
+    gap: u64,
+    balance: u64,
+    gaps: u32,
+    total: u64,
+}
+
+impl Silence {
+    fn piece(&mut self) -> Vec<u8> {
+        let mut pcm = Vec::with_capacity(FILL_FRAMES as usize * 4);
+        for frame in self.faded..self.faded + FILL_FRAMES {
+            let left = EDGE_FRAMES.saturating_sub(frame + 1);
+            for sample in self.last {
+                pcm.extend_from_slice(&part(sample, left).to_le_bytes());
+            }
+        }
+        self.faded += FILL_FRAMES;
+        self.gap += FILL_FRAMES;
+        self.balance += FILL_FRAMES;
+        pcm
+    }
+
+    fn sound(&mut self, pcm: &mut [u8]) -> Option<u64> {
+        if std::mem::take(&mut self.faded) > 0 {
+            self.rising = Some(0);
+        }
+        let mut ended = None;
+        for frame in pcm.as_chunks_mut::<4>().0 {
+            let mut samples = [
+                i16::from_le_bytes([frame[0], frame[1]]),
+                i16::from_le_bytes([frame[2], frame[3]]),
+            ];
+            if let Some(done) = self.rising {
+                let done = done + 1;
+                samples = samples.map(|sample| part(sample, done));
+                frame[..2].copy_from_slice(&samples[0].to_le_bytes());
+                frame[2..].copy_from_slice(&samples[1].to_le_bytes());
+                self.rising = (done < EDGE_FRAMES).then_some(done);
+                if self.rising.is_none() {
+                    let gap = std::mem::take(&mut self.gap);
+                    self.gaps += 1;
+                    self.total += gap;
+                    ended = Some(gap);
+                }
+            }
+            self.last = samples;
+            self.balance = self.balance.saturating_sub(1);
+        }
+        ended
+    }
+}
+
+fn part(sample: i16, of_edge: u64) -> i16 {
+    (i64::from(sample) * of_edge as i64 / EDGE_FRAMES as i64) as i16
+}
+
+fn millis(frames: u64) -> u64 {
+    frames * 1_000 / u64::from(dl2::FORMAT.rate)
+}
+
 struct Stream<P> {
     sink: AlsaSink<P>,
     fed: Instant,
@@ -114,8 +183,11 @@ pub struct Speaker<B: Board, V: Voicing> {
     latched: bool,
     reasons: Vec<String>,
     restarts: u32,
+    silence: Silence,
     #[cfg(test)]
     underruns: Vec<String>,
+    #[cfg(test)]
+    filled: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
 }
 
 impl<B: Board, V: Voicing> Speaker<B, V> {
@@ -130,14 +202,22 @@ impl<B: Board, V: Voicing> Speaker<B, V> {
             latched: false,
             reasons: Vec::new(),
             restarts: 0,
+            silence: Silence::default(),
             #[cfg(test)]
             underruns: Vec::new(),
+            #[cfg(test)]
+            filled: std::sync::Arc::default(),
         })
     }
 
     #[cfg(test)]
     pub(crate) fn underruns(&self) -> &[String] {
         &self.underruns
+    }
+
+    #[cfg(test)]
+    pub(crate) fn filled(&self) -> std::sync::Arc<std::sync::Mutex<Vec<String>>> {
+        std::sync::Arc::clone(&self.filled)
     }
 
     #[cfg(test)]
@@ -157,6 +237,24 @@ impl<B: Board, V: Voicing> Speaker<B, V> {
         eprintln!("output: speaker underrun {details}");
         #[cfg(test)]
         self.underruns.push(details);
+    }
+
+    fn report_silence(&mut self, details: String) {
+        eprintln!("output: speaker {details}");
+        #[cfg(test)]
+        self.filled.lock().unwrap().push(details);
+    }
+
+    fn count_silence(&mut self) {
+        let Silence {
+            gap, gaps, total, ..
+        } = std::mem::take(&mut self.silence);
+        if total > 0 {
+            self.report_silence(format!("filled {gaps} gaps, {} ms in all", millis(total)));
+        }
+        if gap > 0 {
+            self.report_silence(format!("filled {} ms before the end", millis(gap)));
+        }
     }
 
     fn wait_off(&mut self) -> bool {
@@ -329,6 +427,7 @@ impl<B: Board, V: Voicing> Speaker<B, V> {
 
 impl<B: Board, V: Voicing> Sink for Speaker<B, V> {
     fn begin(&mut self, format: Format) {
+        self.count_silence();
         self.pending = Some(format);
         self.restarts = 0;
         self.voicing.begin();
@@ -359,17 +458,37 @@ impl<B: Board, V: Voicing> Sink for Speaker<B, V> {
                 return false;
             }
         }
-        self.shaped(pcm.to_vec(), cancel)
+        let mut pcm = pcm.to_vec();
+        if let Some(gap) = self.silence.sound(&mut pcm)
+            && self.silence.gaps <= GAP_LINES
+        {
+            self.report_silence(format!(
+                "gap {} filled with {} ms of silence, playing on",
+                self.silence.gaps,
+                millis(gap)
+            ));
+        }
+        self.shaped(pcm, cancel)
     }
 
     fn drain(&mut self, cancel: &AtomicBool) -> bool {
         if self.latched {
             return false;
         }
-        if self.stream.is_none() {
+        let ringing = self.voicing.tail_frames();
+        let silent = self
+            .silence
+            .gap
+            .saturating_sub(EDGE_FRAMES + ringing as u64);
+        self.count_silence();
+        let Some(stream) = self.stream.as_mut() else {
             return true;
+        };
+        if stream.sink.holds_less(silent) {
+            self.finish();
+            return !self.latched && !cancel.load(Ordering::SeqCst);
         }
-        let ringing = self.voicing.tail_frames() * dl2::FORMAT.frame_bytes();
+        let ringing = ringing * dl2::FORMAT.frame_bytes();
         if ringing > 0 && !self.shaped(vec![0; ringing], cancel) {
             self.finish();
             return false;
@@ -385,6 +504,7 @@ impl<B: Board, V: Voicing> Sink for Speaker<B, V> {
     }
 
     fn discard(&mut self) {
+        self.count_silence();
         self.finish();
     }
 
@@ -393,6 +513,31 @@ impl<B: Board, V: Voicing> Sink for Speaker<B, V> {
         self.stream
             .as_mut()
             .is_some_and(|stream| stream.sink.started())
+    }
+
+    #[cfg(feature = "announce")]
+    fn keep(&mut self, cancel: &AtomicBool) -> bool {
+        if self.latched {
+            return false;
+        }
+        let resumed = self.restarts > 0;
+        if !self
+            .stream
+            .as_mut()
+            .is_some_and(|stream| stream.sink.runs_out(LOW_FRAMES, resumed))
+        {
+            return true;
+        }
+        if self.silence.balance >= QUIET_FRAMES {
+            self.report_silence(format!(
+                "had {} s more silence than sound, given up",
+                millis(QUIET_FRAMES) / 1_000
+            ));
+            self.finish();
+            return false;
+        }
+        let pcm = self.silence.piece();
+        self.shaped(pcm, cancel)
     }
 
     fn healthy(&self) -> bool {
@@ -880,6 +1025,53 @@ pub(crate) mod tests {
             .iter()
             .map(|pair| i16::from_le_bytes(*pair))
             .collect()
+    }
+
+    #[test]
+    fn single_samples_do_not_keep_the_amplifier_on_for_longer_than_a_minute() {
+        let (mut speaker, handle) = fixture(-31);
+        let cancel = AtomicBool::new(false);
+        speaker.begin(dl2::FORMAT);
+        assert!(speaker.write(&data(9_600, 10_000), &cancel));
+        let mut pieces = 0;
+        while speaker.keep(&cancel) {
+            pieces += 1;
+            assert!(pieces <= 3_010, "no end");
+            if pieces % 10 == 0 {
+                assert!(speaker.write(&data(1, 10_000), &cancel));
+            }
+        }
+        assert!(
+            (3_000..=3_002).contains(&pieces),
+            "{pieces} pieces of 20 ms"
+        );
+        assert!(speaker.stream.is_none() && speaker.healthy());
+        assert_eq!(count(&handle, "close"), 1);
+        speaker.discard();
+        let lines = speaker.filled.lock().unwrap().clone();
+        assert_eq!(
+            lines[0], "had 60 s more silence than sound, given up",
+            "{lines:?}"
+        );
+    }
+
+    #[test]
+    fn a_source_that_plays_more_than_it_is_silent_goes_on_and_logs_eight_gaps() {
+        let (mut speaker, handle) = fixture(-31);
+        let cancel = AtomicBool::new(false);
+        speaker.begin(dl2::FORMAT);
+        assert!(speaker.write(&data(9_600, 10_000), &cancel));
+        for _ in 0..1_500 {
+            assert!(speaker.keep(&cancel));
+            assert!(speaker.write(&data(1_921, 10_000), &cancel));
+        }
+        assert!(speaker.write(&data(480, 10_000), &cancel));
+        speaker.discard();
+        assert_eq!(lock(&handle).opens, 1);
+        let lines = speaker.filled.lock().unwrap().clone();
+        assert_eq!(lines.len(), 9, "{lines:?}");
+        assert_eq!(lines[7], "gap 8 filled with 20 ms of silence, playing on");
+        assert_eq!(lines[8], "filled 1500 gaps, 30000 ms in all");
     }
 
     fn count(handle: &Handle, name: &str) -> usize {

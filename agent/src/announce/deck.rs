@@ -12,7 +12,7 @@ use std::{
     io::{self, Read},
     sync::{
         Arc, Mutex, MutexGuard, PoisonError, TryLockError,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, RecvTimeoutError, SyncSender},
     },
     thread::{self, JoinHandle},
@@ -26,6 +26,7 @@ pub const MAX_PENDING: usize = 16;
 const MAX_URL_BYTES: usize = 2048;
 const MAX_FAILURES: u32 = 3;
 const TICK: Duration = Duration::from_millis(20);
+const SILENT: Duration = Duration::from_millis(10);
 const PIECES_PER_SECOND: u32 = 50;
 const FADE_OUTS_PER_SECOND: u32 = 50;
 const FADE_INS_PER_SECOND: u32 = 5;
@@ -247,7 +248,6 @@ impl Deadline {
 struct Feed {
     events: Option<Receiver<Event>>,
     search: Deadline,
-    taken: Arc<AtomicU64>,
     cancel: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
@@ -257,7 +257,6 @@ impl Feed {
         let (sender, events) = mpsc::sync_channel(BLOCKS_AHEAD);
         let cancel = Arc::new(AtomicBool::new(false));
         let search = Deadline::default();
-        let taken = Arc::new(AtomicU64::new(0));
         let reader = Reader {
             entry: entry.clone(),
             desk: Arc::clone(desk),
@@ -265,7 +264,6 @@ impl Feed {
             cancel: Arc::clone(&cancel),
             sender,
             search: search.clone(),
-            taken: Arc::clone(&taken),
             #[cfg(feature = "announce-https")]
             kept: Cell::default(),
         };
@@ -276,7 +274,6 @@ impl Feed {
         Ok(Self {
             events: Some(events),
             search,
-            taken,
             cancel,
             thread: Some(thread),
         })
@@ -285,12 +282,7 @@ impl Feed {
     fn next(&self, wait: Duration) -> Option<Event> {
         let events = self.events.as_ref()?;
         match events.recv_timeout(wait) {
-            Ok(event) => {
-                if let Event::Block(block) = &event {
-                    self.taken.fetch_add(block.len() as u64, Ordering::SeqCst);
-                }
-                Some(event)
-            }
+            Ok(event) => Some(event),
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => {
                 Some(Event::Failed("the stream reader stopped".into()))
@@ -316,7 +308,6 @@ struct Reader {
     cancel: Arc<AtomicBool>,
     sender: SyncSender<Event>,
     search: Deadline,
-    taken: Arc<AtomicU64>,
     #[cfg(feature = "announce-https")]
     kept: Cell<http_source::Time>,
 }
@@ -413,32 +404,16 @@ impl Reader {
                 eprintln!("media: the stream reached its longest playing time");
                 return Ok(());
             }
-            let patience = limits.stall + self.spare(format, heard);
             decoder
                 .source()
-                .within(Instant::now() + patience, Refusal::Stalled);
+                .within(Instant::now() + limits.stall, Refusal::Stalled);
             (block, last) = gather(&mut decoder);
         }
     }
 
-    fn spare(&self, format: Format, heard: u64) -> Duration {
-        let waiting = heard.saturating_sub(self.taken.load(Ordering::SeqCst));
-        let room = ((BLOCKS_AHEAD * BLOCK_BYTES) as u64).saturating_sub(waiting);
-        let second = u64::from(format.rate) * format.frame_bytes() as u64;
-        Duration::from_millis(waiting.min(room) * 1000 / second)
-    }
-
     fn all_heard(&self) -> bool {
         let (sender, heard) = mpsc::sync_channel(1);
-        if self.sender.send(Event::Heard(sender)).is_err() {
-            return false;
-        }
-        loop {
-            match heard.recv_timeout(TICK) {
-                Err(RecvTimeoutError::Timeout) if !self.cancel.load(Ordering::SeqCst) => {}
-                answer => return answer.is_ok(),
-            }
-        }
+        self.sender.send(Event::Heard(sender)).is_ok() && heard.recv().is_ok()
     }
 
     fn time(&self) -> Result<http_source::Time, Refusal> {
@@ -919,7 +894,13 @@ impl Runner {
                     };
                 }
                 match item.last.take() {
-                    None => item.fill(TICK),
+                    None => {
+                        item.fill(SILENT);
+                        let silent = item.left() == 0 && item.last.is_none() && !item.gap;
+                        if open && silent && !sink.keep(cancel) {
+                            return Self::cut(sink, cancel);
+                        }
+                    }
                     Some(last) => {
                         if open && !sink.drain(cancel) {
                             return Self::cut(sink, cancel);

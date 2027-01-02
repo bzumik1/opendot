@@ -19,6 +19,7 @@ const MAX_URL_BYTES: usize = 2048;
 const MAX_HEAD_BYTES: usize = 8 * 1024;
 const MAX_CHUNK_LINE_BYTES: usize = 256;
 const READ_SLICE: Duration = Duration::from_millis(50);
+const SILENT_SLICE: Duration = Duration::from_millis(10);
 
 pub const SPEECH_RECEIVE_BYTES: usize = 64 * 1024;
 const MEDIA_RECEIVE_BYTES: usize = 192 * 1024;
@@ -436,14 +437,16 @@ struct Wire {
     stall: Duration,
     deadline: Option<Instant>,
     deadline_kind: Refusal,
+    waiting: Option<Instant>,
+    tells: bool,
     buffer: Box<[u8; 1024]>,
     start: usize,
     end: usize,
 }
 
 impl Wire {
-    fn fill(&mut self) -> io::Result<usize> {
-        let began = Instant::now();
+    fn fill(&mut self, tells: bool) -> io::Result<usize> {
+        let began = *self.waiting.get_or_insert_with(Instant::now);
         loop {
             if self.cancel.load(Ordering::SeqCst) {
                 return Err(refusal(Refusal::Cancelled));
@@ -456,6 +459,7 @@ impl Wire {
             }
             match self.stream.read(&mut self.buffer[..]) {
                 Ok(read) => {
+                    self.waiting = None;
                     self.start = 0;
                     self.end = read;
                     return Ok(read);
@@ -464,14 +468,26 @@ impl Wire {
                     if matches!(
                         e.kind(),
                         ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
-                    ) => {}
+                    ) =>
+                {
+                    if tells {
+                        return Err(ErrorKind::WouldBlock.into());
+                    }
+                }
                 Err(_) => return Err(refusal(Refusal::Io)),
             }
         }
     }
 
+    fn ready(&mut self) -> io::Result<()> {
+        if self.start == self.end {
+            self.fill(self.tells)?;
+        }
+        Ok(())
+    }
+
     fn byte(&mut self) -> io::Result<Option<u8>> {
-        if self.start == self.end && self.fill()? == 0 {
+        if self.start == self.end && self.fill(false)? == 0 {
             return Ok(None);
         }
         self.start += 1;
@@ -504,7 +520,7 @@ impl Read for Wire {
         if out.is_empty() {
             return Ok(0);
         }
-        if self.start == self.end && self.fill()? == 0 {
+        if self.start == self.end && self.fill(self.tells)? == 0 {
             return Ok(0);
         }
         let count = out.len().min(self.end - self.start);
@@ -542,6 +558,11 @@ impl Body {
     pub fn stalls_after(&mut self, stall: Duration) {
         self.wire.stall = stall;
         self.wire.deadline = None;
+    }
+
+    pub fn tells_when_silent(&mut self) {
+        let socket = self.wire.stream.socket();
+        self.wire.tells = socket.set_read_timeout(Some(SILENT_SLICE)).is_ok();
     }
 
     pub fn capacity(&self) -> usize {
@@ -594,6 +615,7 @@ impl Read for Body {
                     return Ok(0);
                 }
                 if *left == 0 {
+                    self.wire.ready()?;
                     let mut budget = MAX_CHUNK_LINE_BYTES * 2;
                     let line = self.wire.line(MAX_CHUNK_LINE_BYTES, &mut budget)?;
                     let size = line.split(';').next().unwrap_or_default().trim();
@@ -667,6 +689,8 @@ pub fn fetch_at(
         stall: limits.response,
         deadline: Some(late.unwrap_or(started + limits.response)),
         deadline_kind: Refusal::ResponseTimeout,
+        waiting: None,
+        tells: false,
         buffer: Box::new([0; 1024]),
         start: 0,
         end: 0,
@@ -1233,6 +1257,50 @@ pub mod tests {
         assert_eq!(Refusal::from_io(&error), Refusal::Cancelled);
         assert!(started.elapsed() < Duration::from_millis(300));
         drop(hold);
+    }
+
+    #[test]
+    fn a_source_that_tells_when_it_is_silent_loses_no_byte_and_keeps_its_stall_limit() {
+        let script = serve(|mut s| {
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n");
+            for part in ["3\r\nabc\r\n", "4", "\r\nde", "fg\r\n"] {
+                let _ = s.write_all(part.as_bytes());
+                thread::sleep(Duration::from_millis(100));
+            }
+            thread::sleep(Duration::from_secs(1));
+        });
+        let limits = Limits {
+            stall: Duration::from_millis(400),
+            ..quick()
+        };
+        let mut body = fetch(
+            &origin(script.addr),
+            "/announce/a.wav",
+            limits,
+            None,
+            Arc::default(),
+            &Order::now(),
+        )
+        .unwrap();
+        body.tells_when_silent();
+        let (mut heard, mut silent) = (Vec::new(), 0);
+        let mut last = Instant::now();
+        let error = loop {
+            let mut out = [0; 8];
+            match body.read(&mut out) {
+                Ok(read) => {
+                    heard.extend_from_slice(&out[..read]);
+                    (silent, last) = (0, Instant::now());
+                }
+                Err(error) if error.kind() == ErrorKind::WouldBlock => silent += 1,
+                Err(error) => break error,
+            }
+        };
+        assert_eq!(heard, b"abcdefg");
+        assert_eq!(Refusal::from_io(&error), Refusal::Stalled);
+        assert!(silent >= 8, "told {silent} times");
+        let waited = last.elapsed();
+        assert!(waited >= Duration::from_millis(390) && waited < Duration::from_millis(600));
     }
 
     #[cfg(target_os = "linux")]
